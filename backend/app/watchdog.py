@@ -165,7 +165,7 @@ def save_persisted_state(state: WatchdogState) -> None:
 async def _ping_http(url: str) -> bool:
     try:
         client = await get_http_client()
-        resp = await client.get(url, timeout=5.0)
+        resp = await client.get(url, timeout=5.0, follow_redirects=False)
         return resp.status_code < 500
     except Exception:  # noqa: BLE001 - network probe
         return False
