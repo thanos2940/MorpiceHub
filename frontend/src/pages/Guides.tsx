@@ -478,11 +478,11 @@ function InteractiveGuideViewer({
                 ))}
               </ul>
 
-              <div className="mt-6 flex w-full justify-center overflow-hidden">
+              <div className="mt-6 flex w-full justify-center">
                 <DeviceFrame
                   deviceType={activePlatform.deviceType}
+                  scene={currentStep.scene}
                   schematicType={activePlatform.schematicType}
-                  screenshotSrc={`/screenshots/${activePlatform.screenshotFilename}`}
                   altText={currentStep.action[lang]}
                   highlightLabel={currentStep.highlightLabel?.[lang]}
                   remoteTip={activePlatform.remoteTip?.[lang]}

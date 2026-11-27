@@ -19,8 +19,9 @@ frontend/dist/
 # Data, logs, backups & secrets
 .env
 .env.*
-data/
-logs/
+/data/
+backend/data/
+/logs/
 *.db
 *.db-*
 *.pem

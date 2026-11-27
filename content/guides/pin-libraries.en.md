@@ -11,33 +11,28 @@ order: 20
 By default Plex shows *your* libraries on the home screen, and shared ones are
 buried a couple of taps deep. Pinning fixes that permanently.
 
-## On your phone or tablet
+## On your phone or tablet (new Plex mobile app)
 
-1. Open Plex and tap your **profile picture** (top right).
-2. Go to **Settings**.
-3. Tap **Home** (on some versions this is **Customize Home** or
-   **Manage Home Selections**).
-4. You will see a list of every library from every server you have access to.
-5. Turn **on** the libraries from this server that you want — usually the
-   Movies and Series ones.
-6. Drag them with the handle on the right to put them in the order you want.
+1. Open Plex and tap **Libraries** in the **bottom navigation bar** (Home, Libraries, Live TV, On Demand, Discover).
+2. Tap the library picker at the top left (or **All Libraries**) to see **MorpiceServer**.
+3. Tap the **heart icon (♥)** next to **Movies** and **TV Shows** to add them to **Favorites** (this replaces old sidebar pinning).
+4. **Shortcut:** press and hold the **Libraries** tab in the bottom bar to jump straight to your favorites.
 
-Go back to the home screen and they will be there, with their own rows.
+Favorited libraries automatically populate your Home screen and sync across your Plex account.
 
 ## On a computer (web or desktop app)
 
-1. Open Plex and look at the **left sidebar**.
-2. Find the server's name — it sits below your own libraries.
-3. Hover over the library you want.
-4. Click the **pin icon** that appears next to it.
+1. Open Plex (`app.plex.tv` or Plex Desktop) and look at the **left sidebar**.
+2. Click **More >** and find **MorpiceServer**.
+3. Hover over the library you want, click the three dots (**⋮**), and select **Pin**.
 
 The library moves up into your pinned section and stays there.
 
 ## On a TV
 
-TV apps vary the most. Look under **Settings → Home** or **Customize Home** in
-the side menu. If your TV app has no such option, pin the libraries on your
-phone first — the choice usually syncs to your account and appears on the TV.
+1. Open the left navigation rail and scroll down to **More >**.
+2. Under **MorpiceServer**, open the three-dots menu (**⋮**) next to Movies and TV Shows and choose **Pin to Sidebar**.
+3. On newer Plex TV versions, libraries you favorite on mobile also sync automatically.
 
 ## If a library will not appear at all
 

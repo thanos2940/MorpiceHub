@@ -14,12 +14,12 @@ order: 50
 περισσότεροι δεν το αλλάζουν ποτέ. Αυτός είναι ο πιο συχνός λόγος που η εικόνα
 φαίνεται θολή ή που πέφτει συνέχεια η ανάλυση.
 
-1. **Φωτογραφία προφίλ → Settings → Video** (κινητό) ή
-   **Settings → Quality** (web/desktop).
-2. Βρες το **Remote streaming quality** — μερικές φορές γράφει
-   **Internet streaming**.
-3. Βάλ' το **Maximum** ή **Original**.
-4. Αν υπάρχει ξεχωριστό **Home streaming quality**, βάλε κι αυτό **Maximum**.
+1. **Κινητό:** Φωτογραφία προφίλ (πάνω δεξιά) → **Settings** (γρανάζι) → **Video & Audio / Quality**.
+   **Τηλεόραση:** Αριστερό μενού → **Settings** → **Video Quality**.
+   **Web / Desktop:** Εικονίδιο **Settings** (κλειδί πάνω δεξιά) → **Plex Web / Desktop** → **Quality**.
+2. Βάλε το **Remote Streaming Quality** (ή **Internet Streaming → Video Quality** στο Web) σε **Maximum** (ή **Original**).
+3. Κλείσε το **Auto Adjust Quality / Automatically adjust quality** (**Off / ξετσεκαρισμένο**) και ενεργοποίησε το **Play smaller videos at original quality** (**On**).
+4. Αν υπάρχει ξεχωριστό **Home Streaming Quality**, βάλε κι αυτό **Maximum** (και στο Web πάτα **Save Changes**).
 
 Κάν' το σε **κάθε συσκευή** που βλέπεις — η ρύθμιση δεν σε ακολουθεί από τη μία
 στην άλλη.

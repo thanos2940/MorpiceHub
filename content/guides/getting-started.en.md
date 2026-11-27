@@ -35,11 +35,9 @@ Sign in with the same Plex account that accepted the invitation.
 
 Shared libraries do not always appear on the home screen straight away.
 
-- **Mobile:** tap **More** at the bottom, then look for the server's name in
-  the list of sources.
-- **Web or desktop:** the server's name appears in the left sidebar, below your
-  own libraries.
-- **TV:** open the side menu and look for the server name.
+- **Mobile (new Plex app):** tap **Libraries** in the bottom bar, open **All Libraries**, and tap the heart (**♥**) next to Movies and TV Shows.
+- **Web or desktop:** click **More >** in the left sidebar, find the server, and choose **⋮ → Pin**.
+- **TV:** open the left navigation rail, scroll to **More >**, and select **⋮ → Pin to Sidebar**.
 
 If you want these libraries on your home screen permanently, see the guide on
 pinning libraries — it saves a lot of tapping.

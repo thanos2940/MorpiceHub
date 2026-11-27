@@ -92,9 +92,9 @@ Burned-in subtitles are one of the most common causes of buffering and a softer
 picture on this server. If playback gets worse the moment you turn subtitles
 on, that is almost certainly why.
 
-**The fix:** open the subtitle menu and look for another track for the same
-language. Tracks marked SRT are text; pick one of those instead. If only an
-image track exists, use **Search for subtitles** to fetch a text one.
+**The fix:**
+1. In Plex app settings (**Settings → Subtitles** on TV/Mobile or **Settings → Player** on Web/Desktop), set **Burn Subtitles** to **Only Image Formats** so SRT text tracks always Direct Play.
+2. Open the playback subtitle menu and pick a Greek track marked **SRT**. If only an image track (PGS/VOBSUB) exists, use **Search for subtitles** or request Greek SRT subtitles from MorpiceHub.
 
 If you are unsure, just ask here — the assistant can look at your stream and
 tell you whether subtitles are what is slowing it down.

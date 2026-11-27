@@ -14,13 +14,12 @@ Plex caps quality by default when you watch away from home, and most people
 never change it. This is the most common reason a stream looks soft or keeps
 dropping resolution.
 
-1. **Profile picture → Settings → Video** (mobile) or **Settings → Quality**
-   (web/desktop).
-2. Find **Remote streaming quality** — sometimes listed as **Internet
-   streaming**.
-3. Set it to **Maximum** or **Original**.
-4. If there is a separate **Home streaming quality**, set that to
-   **Maximum** too.
+1. **Mobile:** Profile avatar (top right) → **Settings** (gear) → **Video & Audio / Quality**.
+   **Smart TV:** Left rail → **Settings** → **Video Quality**.
+   **Web / Desktop:** Top-right **Settings** (wrench icon) → **Plex Web / Desktop** → **Quality**.
+2. Set **Remote Streaming Quality** (or **Internet Streaming → Video Quality** on Web) to **Maximum** (or **Original**).
+3. Turn **Auto Adjust Quality / Automatically adjust quality** **Off** (unchecked) and turn **Play smaller videos at original quality** **On**.
+4. If there is a separate **Home Streaming Quality**, set that to **Maximum** too (and click **Save Changes** on Web).
 
 Do this on every device you watch on — the setting does not follow you between
 them.
