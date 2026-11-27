@@ -1,0 +1,173 @@
+import { useState, type ReactNode } from "react";
+import { useTranslation } from "react-i18next";
+import { Link } from "react-router-dom";
+
+import { useAuth } from "../auth";
+import { Avatar } from "../components/Avatar";
+import {
+  ChevronRight,
+  LogOutIcon,
+  PhoneIcon,
+  ServerIcon,
+  ShieldIcon,
+} from "../components/Icons";
+import { NavBar } from "../components/NavBar";
+import { NotificationSettings } from "../components/Notifications";
+import { PWAInstallModal, usePWAInstall } from "../components/PWAInstallPrompt";
+import { Segmented } from "../components/Segmented";
+import { ConfirmSheet } from "../components/Sheet";
+
+/**
+ * Profile, laid out like iOS Settings: who you are, your one preference, the
+ * owner's tools, and signing out — each in its own inset group.
+ *
+ * This replaces the old account pop-up. A tab should lead somewhere, and a
+ * sheet that opened from a tab left the tab bar pointing at nothing.
+ */
+export default function AccountPage() {
+  const { t, i18n } = useTranslation();
+  const { user, signOut, setLocale } = useAuth();
+  const { isStandalone } = usePWAInstall();
+  const [showInstall, setShowInstall] = useState(false);
+  const [confirmSignOut, setConfirmSignOut] = useState(false);
+
+  const isAdmin = user?.role === "admin";
+  const language = i18n.language === "el" ? "el" : "en";
+
+  return (
+    <div className="pb-tabbar">
+      <NavBar title={t("nav.account")} large width="max-w-2xl" />
+
+      <div className="stagger mx-auto w-full max-w-2xl space-y-8 px-5 sm:px-6 lg:px-8">
+        {/* Identity */}
+        <section className="group-list">
+          <div className="flex items-center gap-4 px-4 py-4">
+            <Avatar user={user} size={60} />
+            <div className="min-w-0">
+              <p className="truncate text-title3 font-semibold text-label">{user?.username}</p>
+              <p className="mt-0.5 truncate text-subhead text-label-2">
+                {isAdmin ? t("account.owner") : t("account.member")}
+                {user?.email ? ` · ${user.email}` : ""}
+              </p>
+            </div>
+          </div>
+        </section>
+
+        <section>
+          <h2 className="group-header">{t("account.language")}</h2>
+          <Segmented
+            label={t("account.language")}
+            value={language}
+            onChange={(code) => void setLocale(code)}
+            options={[
+              { value: "el", label: "Ελληνικά" },
+              { value: "en", label: "English" },
+            ]}
+          />
+        </section>
+
+        <NotificationSettings />
+
+        {isAdmin && (
+          <section>
+            <h2 className="group-header">{t("account.ownerTools")}</h2>
+            <div className="group-list group-list-icons">
+              <LinkRow
+                to="/status"
+                tile="tile-green"
+                icon={<ServerIcon className="h-[18px] w-[18px] [stroke-width:2]" />}
+                title={t("account.serverStatus")}
+                subtitle={t("account.serverStatusSub")}
+              />
+              <LinkRow
+                to="/admin"
+                tile="tile-violet"
+                icon={<ShieldIcon className="h-[18px] w-[18px] [stroke-width:2]" />}
+                title={t("account.adminPanel")}
+                subtitle={t("account.adminPanelSub")}
+              />
+            </div>
+          </section>
+        )}
+
+        {!isStandalone && (
+          <section>
+            <h2 className="group-header">{t("account.app")}</h2>
+            <div className="group-list group-list-icons">
+              <button
+                type="button"
+                onClick={() => setShowInstall(true)}
+                className="row row-press"
+              >
+                <span className="icon-tile tile-orange">
+                  <PhoneIcon className="h-[18px] w-[18px] [stroke-width:2]" />
+                </span>
+                <RowText title={t("account.installApp")} subtitle={t("account.installAppSub")} />
+                <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
+              </button>
+            </div>
+          </section>
+        )}
+
+        <section className="group-list">
+          <button
+            type="button"
+            onClick={() => setConfirmSignOut(true)}
+            className="row row-press justify-center text-body font-medium text-danger"
+          >
+            <LogOutIcon className="h-5 w-5" />
+            <span>{t("nav.signOut")}</span>
+          </button>
+        </section>
+
+        <p className="pb-2 text-center text-footnote text-label-3">MorpiceHub</p>
+      </div>
+
+      <PWAInstallModal isOpen={showInstall} onClose={() => setShowInstall(false)} />
+
+      <ConfirmSheet
+        open={confirmSignOut}
+        onClose={() => setConfirmSignOut(false)}
+        title={t("account.signOutTitle")}
+        message={t("account.signOutBody")}
+        confirmLabel={t("nav.signOut")}
+        cancelLabel={t("account.cancel")}
+        onConfirm={() => {
+          setConfirmSignOut(false);
+          void signOut();
+        }}
+      />
+    </div>
+  );
+}
+
+function RowText({ title, subtitle }: { title: string; subtitle?: string }) {
+  return (
+    <span className="min-w-0 flex-1 py-0.5">
+      <span className="block truncate text-body text-label">{title}</span>
+      {subtitle && <span className="block truncate text-subhead text-label-2">{subtitle}</span>}
+    </span>
+  );
+}
+
+function LinkRow({
+  to,
+  tile,
+  icon,
+  title,
+  subtitle,
+}: {
+  to: string;
+  tile: string;
+  icon: ReactNode;
+  title: string;
+  subtitle?: string;
+}) {
+  return (
+    <Link to={to} className="row row-press">
+      <span className={`icon-tile ${tile}`}>{icon}</span>
+      <RowText title={title} subtitle={subtitle} />
+      <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
+    </Link>
+  );
+}

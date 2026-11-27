@@ -1,0 +1,49 @@
+# Everything here is either rebuilt inside the image, useless to it, or must
+# never reach it. Without this file the whole working tree — the virtualenv,
+# node_modules, the live SQLite database and .env — is uploaded to the Docker
+# daemon on every single build.
+
+# Secrets and live data
+.env
+.env.*
+!.env.example
+data/
+*.db
+*.db-wal
+*.db-shm
+logs/
+
+# Rebuilt inside the image
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# Tooling and caches
+.git/
+.gitignore
+.github/
+.pytest_cache/
+.ruff_cache/
+.vite/
+.claude/
+graphify-out/
+backend/tests/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Host-only helpers and docs — none of this is served
+*.bat
+docs/
+README.md
+mobile_experience_review.md
+scripts/

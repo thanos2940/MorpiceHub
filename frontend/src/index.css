@@ -1,0 +1,755 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ==========================================================================
+   Foundations
+   ========================================================================== */
+
+@layer base {
+  :root {
+    color-scheme: dark;
+
+    /* The installed app runs edge-to-edge under the status bar and home
+       indicator (`black-translucent` in index.html). Every screen edge that
+       can sit under hardware chrome must pad by these — forgetting the top
+       one is what put the chat header behind the clock on iPhone. */
+    --safe-top: env(safe-area-inset-top, 0px);
+    --safe-bottom: env(safe-area-inset-bottom, 0px);
+    --safe-left: env(safe-area-inset-left, 0px);
+    --safe-right: env(safe-area-inset-right, 0px);
+
+    /* Floating tab bar geometry. `--tabbar-space` is how much room a screen
+       must leave at its bottom so its last row can scroll clear of the bar. */
+    --tabbar-h: 64px;
+    --tabbar-bottom: max(calc(var(--safe-bottom) - 12px), 12px);
+    --tabbar-space: calc(var(--tabbar-h) + var(--tabbar-bottom) + 12px);
+  }
+
+  /* Phone on its side: the bar keeps its icons and drops its labels. */
+  @media (orientation: landscape) and (max-height: 500px) {
+    :root {
+      --tabbar-h: 50px;
+    }
+  }
+
+  /* The keyboard covers the bar anyway, so it steps aside and the composer
+     sits directly on the keyboard. Desktop has no bar at all. */
+  [data-keyboard="open"] {
+    --tabbar-space: 0px;
+  }
+  @media (min-width: 1024px) {
+    :root,
+    [data-keyboard="open"] {
+      --tabbar-space: 0px;
+    }
+  }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+    background-color: #141211;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    margin: 0;
+    background-color: #141211;
+    color: #ebe5de;
+    @apply font-sans antialiased;
+    /* The shell scrolls its own panes. Letting the document itself scroll is
+       what makes a home-screen web app rubber-band as a whole, header and
+       tab bar included — the clearest "this is a web page" tell there is. */
+    overflow: hidden;
+    overscroll-behavior: none;
+    font-feature-settings: "cv11", "ss01";
+    text-rendering: optimizeLegibility;
+  }
+
+  *,
+  *::before,
+  *::after {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button,
+  a,
+  input,
+  textarea,
+  select,
+  [role="button"] {
+    touch-action: manipulation;
+  }
+
+  /* Anything interactive is chrome, not content: no accidental text
+     selection or iOS callout when a finger lingers on a button. */
+  button,
+  [role="button"],
+  nav a {
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+
+  /* iOS zooms the page into any field under 16px. Components set their own
+     size (17px); this is the floor for anything that forgets to. */
+  input,
+  textarea,
+  select {
+    font-size: 16px;
+  }
+
+  input[type="search"]::-webkit-search-cancel-button,
+  input[type="search"]::-webkit-search-decoration {
+    -webkit-appearance: none;
+  }
+
+  ::selection {
+    background-color: rgba(216, 140, 90, 0.35);
+    color: #fffaf5;
+  }
+
+  :focus {
+    outline: none;
+  }
+  /* Keyboard users get a clear ring; touch and mouse never see it. */
+  :focus-visible {
+    outline: 2px solid #eba676;
+    outline-offset: 2px;
+  }
+
+  /* Stop background page scroll chaining when a modal dialog is open. */
+  dialog:modal {
+    overscroll-behavior: contain;
+  }
+  dialog::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+
+  /* Hide scrollbars on swipeable carousels. */
+  .scrollbar-none {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+  .scrollbar-none::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* Pointer-driven screens get slim warm scrollbars; phones use overlays. */
+  @media (hover: hover) and (pointer: fine) {
+    * {
+      scrollbar-width: thin;
+      scrollbar-color: #3d3733 transparent;
+    }
+    *::-webkit-scrollbar {
+      width: 10px;
+      height: 10px;
+    }
+    *::-webkit-scrollbar-thumb {
+      background-color: #36302c;
+      border-radius: 9999px;
+      border: 3px solid transparent;
+      background-clip: padding-box;
+    }
+    *::-webkit-scrollbar-thumb:hover {
+      background-color: #4a423d;
+    }
+  }
+
+  /* Apple's feel is a fast press-down and a long, gentle release. The slow
+     settle comes from the theme defaults; this keeps the press itself crisp. */
+  button:active,
+  a:active,
+  [role="button"]:active {
+    transition-duration: 90ms;
+  }
+
+  /* Respect the OS "reduce motion" setting rather than animating regardless. */
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+
+  /* One-shot entrances run on the compositor already. `will-change` is
+     deliberately not set: it is a standing hint, and on every chat bubble it
+     accumulated a permanent GPU layer per message. */
+  .animate-fade-up,
+  .animate-fade-down,
+  .animate-fade-in,
+  .animate-scale-in,
+  .animate-bubble-in,
+  .animate-page-in,
+  .animate-push-in {
+    backface-visibility: hidden;
+  }
+}
+
+/* ==========================================================================
+   Components
+   ========================================================================== */
+
+@layer components {
+  /* --- Safe areas -------------------------------------------------------- */
+  .pt-safe {
+    padding-top: var(--safe-top);
+  }
+  .pb-safe {
+    padding-bottom: var(--safe-bottom);
+  }
+  /* Leave room for the floating tab bar (and the home indicator). */
+  .pb-tabbar {
+    padding-bottom: calc(var(--tabbar-space) + 24px);
+  }
+
+  /* --- Materials --------------------------------------------------------- */
+  /* Translucent bars: content scrolling underneath stays faintly visible,
+     which is how iOS tells you there is more above. */
+  .material {
+    background-color: rgb(20 18 17 / 0.72);
+    -webkit-backdrop-filter: saturate(180%) blur(24px);
+    backdrop-filter: saturate(180%) blur(24px);
+  }
+  .material-thick {
+    background-color: rgb(29 26 24 / 0.9);
+    -webkit-backdrop-filter: saturate(180%) blur(30px);
+    backdrop-filter: saturate(180%) blur(30px);
+  }
+  /* Floating controls: tab bar, bar buttons, the jump-to-latest pill. */
+  .glass {
+    background-color: rgb(48 43 40 / 0.66);
+    -webkit-backdrop-filter: saturate(180%) blur(22px);
+    backdrop-filter: saturate(180%) blur(22px);
+    @apply shadow-glass;
+  }
+
+  /* --- Navigation bar ----------------------------------------------------- */
+  /* Transparent while the large title is on screen; takes on material and a
+     hairline once content scrolls beneath it. */
+  .nav-bar {
+    transition:
+      background-color 0.3s ease,
+      box-shadow 0.3s ease,
+      -webkit-backdrop-filter 0.3s ease,
+      backdrop-filter 0.3s ease;
+    box-shadow: inset 0 -0.5px 0 transparent;
+  }
+  .nav-bar[data-scrolled="true"] {
+    background-color: rgb(20 18 17 / 0.76);
+    -webkit-backdrop-filter: saturate(180%) blur(24px);
+    backdrop-filter: saturate(180%) blur(24px);
+    box-shadow: inset 0 -0.5px 0 rgb(255 248 240 / 0.09);
+  }
+
+  /* Round glass bar button (iOS 26 / M3 tonal style). 44px: Apple's minimum target. */
+  .bar-btn {
+    @apply relative flex h-11 min-w-[44px] shrink-0 items-center justify-center gap-1.5 rounded-full px-3.5 text-body font-semibold text-label transition-[transform,background-color,box-shadow,opacity] duration-300 active:scale-90 disabled:opacity-35;
+    background-color: rgb(255 246 236 / 0.09);
+    box-shadow:
+      inset 0 0.5px 0 rgb(255 248 240 / 0.14),
+      inset 0 0 0 0.5px rgb(255 248 240 / 0.08);
+    -webkit-backdrop-filter: saturate(160%) blur(18px);
+    backdrop-filter: saturate(160%) blur(18px);
+  }
+  .bar-btn:hover {
+    background-color: rgb(255 246 236 / 0.15);
+  }
+  .bar-btn-icon {
+    @apply h-11 w-11 px-0;
+  }
+
+  /* When the centred title needs the room, the back button gives up its
+     label and keeps only the chevron, as on iOS. */
+  .nav-leading {
+    container-type: inline-size;
+  }
+  @container (max-width: 110px) {
+    .back-label {
+      display: none;
+    }
+    .back-btn {
+      @apply w-11 px-0;
+    }
+  }
+
+  /* --- Tab bar ------------------------------------------------------------ */
+  .tab-item {
+    @apply relative z-10 flex min-w-0 flex-1 flex-col items-center justify-center gap-[3px] rounded-full text-label
+           transition-[color,transform] duration-300 active:scale-[0.92];
+  }
+  .tab-item[data-active="true"] {
+    @apply text-accent-text;
+  }
+  .tab-icon {
+    @apply h-6 w-6 shrink-0;
+  }
+  .tab-icon {
+    transition: transform 0.6s cubic-bezier(0.34, 1.4, 0.64, 1);
+  }
+  .tab-item[data-active="true"] .tab-icon {
+    stroke-width: 2.1;
+    transform: translateY(-1px) scale(1.08);
+  }
+  .tab-label {
+    @apply max-w-full truncate px-1 text-[11px] font-semibold leading-[13px] tracking-[-0.01em];
+  }
+  @media (orientation: landscape) and (max-height: 500px) {
+    .tab-label {
+      display: none;
+    }
+  }
+
+  /* --- Buttons ----------------------------------------------------------- */
+  .btn {
+    @apply relative inline-flex min-h-[44px] select-none items-center justify-center gap-2 whitespace-nowrap rounded-full px-5 text-subhead font-semibold
+           transition-[transform,background-color,color,opacity,box-shadow] duration-300 ease-spring
+           active:scale-[0.97] disabled:pointer-events-none disabled:opacity-40;
+  }
+  .btn-lg {
+    @apply min-h-[52px] px-6 text-body;
+  }
+  /* Compact (App Store "Get" style). The visual pill is 34px; the pseudo-
+     element extends the touch target to 44px without taking layout space. */
+  .btn-sm {
+    @apply min-h-[34px] px-4 text-subhead font-semibold;
+  }
+  .btn-sm::after {
+    content: "";
+    position: absolute;
+    inset: -5px -2px;
+  }
+
+  .btn-filled {
+    @apply bg-accent text-accent-on shadow-[0_6px_20px_-6px_rgb(216_140_90/0.45)] hover:bg-[#e39a69] hover:shadow-[0_10px_26px_-6px_rgb(216_140_90/0.6)] active:bg-[#c97f50];
+  }
+  .btn-tinted {
+    @apply bg-accent/[0.14] text-accent-text hover:bg-accent/[0.2] active:bg-accent/[0.26];
+  }
+  .btn-gray {
+    @apply bg-fill-2 text-label hover:bg-fill-3;
+  }
+  .btn-plain {
+    @apply min-h-[44px] px-2 text-accent-text hover:opacity-80 active:opacity-60;
+  }
+  .btn-destructive {
+    @apply bg-danger/[0.16] text-danger hover:bg-danger/[0.22];
+  }
+  .btn-destructive-tinted {
+    @apply bg-danger/[0.12] text-danger hover:bg-danger/[0.18];
+  }
+
+  /* Legacy names, mapped onto the new language so any screen not yet moved
+     over still looks like it belongs. */
+  .btn-primary {
+    @apply btn btn-filled;
+  }
+  .btn-ghost {
+    @apply btn btn-gray;
+  }
+  .btn-quiet {
+    @apply btn bg-transparent text-label-2 hover:bg-fill hover:text-label;
+  }
+  .btn-amber {
+    @apply btn bg-warning/[0.14] text-warning hover:bg-warning/[0.2];
+  }
+
+  /* --- Surfaces ---------------------------------------------------------- */
+  .card {
+    @apply rounded-card bg-surface;
+  }
+  .card-hover {
+    @apply card transition-[transform,background-color] duration-300 hover:bg-surface-2 active:scale-[0.99];
+  }
+  .card-glass {
+    @apply rounded-card material-thick;
+  }
+
+  /* Glass edge on every card and grouped list: a hairline rim and a lit top
+     edge. The ambient background is already soft, so no backdrop blur is
+     needed to read as glass — and none is paid for on every scrolling card. */
+  .card,
+  .group-list,
+  .rounded-card.bg-surface {
+    box-shadow:
+      inset 0 0 0 1px rgb(255 255 255 / 0.06),
+      inset 0 1px 0 rgb(255 255 255 / 0.07);
+  }
+
+  /* --- Ambient background ------------------------------------------------- */
+  /* Slow drifting light behind the whole app. Radial gradients (no filter
+     blur) moved by transform only, so it stays on the compositor. */
+  .ambient {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    pointer-events: none;
+    z-index: 0;
+  }
+  /* No will-change: a transform animation is composited anyway, and a
+     standing hint on layers this large only holds extra GPU memory. */
+  .ambient > span {
+    position: absolute;
+    border-radius: 9999px;
+  }
+  .ambient::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(180deg, rgb(20 18 17 / 0) 0%, rgb(20 18 17 / 0.4) 55%, rgb(20 18 17 / 0.88) 100%);
+  }
+
+  /* Children rise into place one after another. */
+  .stagger > * {
+    @apply animate-rise;
+  }
+  .stagger > *:nth-child(2) { animation-delay: 70ms; }
+  .stagger > *:nth-child(3) { animation-delay: 140ms; }
+  .stagger > *:nth-child(4) { animation-delay: 210ms; }
+  .stagger > *:nth-child(5) { animation-delay: 280ms; }
+  .stagger > *:nth-child(6) { animation-delay: 350ms; }
+  .stagger > *:nth-child(7) { animation-delay: 420ms; }
+  .stagger > *:nth-child(n + 8) { animation-delay: 490ms; }
+
+  /* A light that passes over the most important button now and then. */
+  .sheen {
+    @apply animate-sheen;
+    background-image: linear-gradient(100deg, transparent 30%, rgb(255 255 255 / 0.28) 50%, transparent 70%);
+    background-size: 200% 100%;
+    background-repeat: no-repeat;
+  }
+
+  .dot-live {
+    @apply animate-dot-pulse;
+  }
+
+  /* Warm gradient headline. */
+  .headline-gradient {
+    background: linear-gradient(120deg, #fff5ec 0%, #f3c39c 55%, #d9a6c4 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+
+  /* A field that is open (focused) glows softly around its gradient rim. */
+  .glow-field {
+    padding: 1px;
+    border-radius: 30px;
+    background: linear-gradient(120deg, rgb(240 181 138 / 0.55), rgb(255 255 255 / 0.1) 40%, rgb(200 160 200 / 0.4));
+    transition: box-shadow 0.6s cubic-bezier(0.22, 1, 0.36, 1), background 0.6s ease;
+  }
+  .glow-field:focus-within {
+    background: linear-gradient(120deg, rgb(240 181 138 / 0.9), rgb(255 255 255 / 0.18) 40%, rgb(200 160 200 / 0.7));
+    box-shadow: 0 0 0 6px rgb(216 140 90 / 0.08), 0 12px 40px -12px rgb(216 140 90 / 0.45);
+  }
+
+  /* Inset grouped list (iOS Settings). Rows separate with a hairline that
+     starts where the text does, not at the card edge. */
+  .group-list {
+    @apply overflow-hidden rounded-card bg-surface;
+    --sep-inset: 16px;
+  }
+  .group-list-icons {
+    --sep-inset: 60px;
+  }
+  .group-list > * {
+    position: relative;
+  }
+  .group-list > * + *::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    right: 0;
+    left: var(--sep-inset);
+    height: 0.5px;
+    background-color: rgb(255 248 240 / 0.08);
+    pointer-events: none;
+  }
+
+  /* Inside a sheet (itself a surface) groups step up one level. */
+  .sheet .group-list {
+    @apply bg-surface-2;
+  }
+
+  .row {
+    @apply flex min-h-[52px] w-full items-center gap-3 px-4 py-2.5 text-left;
+  }
+  /* The row lights up instantly under the finger and fades out slowly. */
+  .row-press {
+    transition: background-color 0.35s ease;
+  }
+  .row-press:active {
+    background-color: rgb(255 246 236 / 0.08);
+    transition-duration: 0s;
+  }
+  @media (hover: hover) {
+    .row-press:hover {
+      background-color: rgb(255 246 236 / 0.04);
+    }
+  }
+
+  /* Rounded-square glyph, as in Settings — but tinted, not saturated: a
+     soft wash with the glyph in the hue. A list of them reads as calm, and
+     real colour stays available for the things that need attention. */
+  .icon-tile {
+    @apply flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px];
+  }
+  .tile-orange {
+    @apply bg-accent/[0.16] text-accent-text;
+  }
+  .tile-amber {
+    @apply bg-warning/[0.15] text-warning;
+  }
+  .tile-green {
+    @apply bg-positive/[0.15] text-positive;
+  }
+  .tile-blue {
+    @apply bg-info/[0.15] text-info;
+  }
+  .tile-violet {
+    @apply bg-violet/[0.16] text-violet;
+  }
+  .tile-red {
+    @apply bg-danger/[0.15] text-danger;
+  }
+  .tile-teal {
+    background-color: rgb(134 197 191 / 0.15);
+    color: #86c5bf;
+  }
+  .tile-gray {
+    @apply bg-fill-2 text-label-2;
+  }
+
+  /* Headers and footers around grouped lists. */
+  .group-header {
+    @apply px-4 pb-2 text-footnote font-medium uppercase tracking-[0.04em] text-label-2;
+  }
+  .group-footer {
+    @apply px-4 pt-2 text-footnote text-label-2;
+  }
+  .section-title {
+    @apply px-1 pb-3 text-title3 font-bold text-label;
+  }
+
+  /* --- Controls ---------------------------------------------------------- */
+  .search-field {
+    @apply min-h-[48px] w-full rounded-[16px] bg-fill-2 py-2.5 pl-11 pr-11 text-body text-label placeholder:text-label-3
+           shadow-[inset_0_0_0_1px_rgb(255_255_255/0.06)] transition-[background-color,box-shadow] duration-500 ease-smooth focus:bg-fill-3;
+  }
+  /* Opening a field: a soft warm glow rather than a hard ring. */
+  .search-field:focus {
+    box-shadow:
+      0 0 0 1px rgb(216 140 90 / 0.45),
+      0 0 0 6px rgb(216 140 90 / 0.08),
+      0 12px 32px -14px rgb(216 140 90 / 0.5);
+  }
+
+  .field {
+    @apply w-full rounded-[14px] bg-fill-2 px-4 py-3 text-body text-label placeholder:text-label-3
+           transition-[background-color,box-shadow] duration-500 ease-smooth focus:bg-fill-3;
+  }
+  /* Opening a field: a soft warm glow rather than a hard ring. */
+  .field:focus {
+    box-shadow:
+      0 0 0 1px rgb(216 140 90 / 0.45),
+      0 0 0 6px rgb(216 140 90 / 0.08),
+      0 12px 32px -14px rgb(216 140 90 / 0.5);
+  }
+
+  /* Filter pill. The selected one takes a soft accent wash rather than a
+     bright solid block. */
+  .pill {
+    @apply inline-flex min-h-[40px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-fill-2 px-4 py-2 text-subhead font-semibold text-label-2
+           shadow-[inset_0_0_0_1px_rgb(255_255_255/0.07)] transition-[background-color,color,box-shadow,transform] duration-300 ease-spring active:scale-95;
+  }
+  .pill[aria-pressed="true"],
+  .pill-active {
+    @apply bg-accent/[0.18] text-accent-text shadow-[inset_0_0_0_1px_rgb(216_140_90/0.3)];
+  }
+
+  /* Status tag. Sentence case, not shouty uppercase micro-type. */
+  .tag {
+    @apply inline-flex min-h-[24px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-0.5 text-caption font-semibold;
+  }
+  .tag-green {
+    @apply bg-positive/[0.14] text-positive;
+  }
+  .tag-orange {
+    @apply bg-accent/[0.15] text-accent-text;
+  }
+  .tag-amber {
+    @apply bg-warning/[0.14] text-warning;
+  }
+  .tag-red {
+    @apply bg-danger/[0.14] text-danger;
+  }
+  .tag-blue {
+    @apply bg-info/[0.14] text-info;
+  }
+  .tag-gray {
+    @apply bg-fill-2 text-label-2;
+  }
+
+  .progress {
+    @apply h-1.5 w-full overflow-hidden rounded-full bg-fill-2;
+  }
+  .progress > span {
+    @apply block h-full rounded-full transition-[width] duration-700 ease-smooth;
+  }
+
+  progress.hub-progress {
+    appearance: none;
+    border: 0 solid;
+    overflow: clip;
+    border-radius: 9999px;
+    height: 6px;
+    width: 100%;
+    background: rgb(255 255 255 / 0.1);
+  }
+  progress.hub-progress::-webkit-progress-bar {
+    background: rgb(255 255 255 / 0.1);
+    border-radius: 9999px;
+  }
+  progress.hub-progress::-webkit-progress-value {
+    background: var(--progress-fill, #d88c5a);
+    border-radius: 9999px;
+    transition: inline-size 0.3s ease;
+  }
+  progress.hub-progress::-moz-progress-bar {
+    background: var(--progress-fill, #d88c5a);
+    border-radius: 9999px;
+    transition: inline-size 0.3s ease;
+  }
+  .hub-progress-warn {
+    --progress-fill: #f0b45a;
+  }
+  .hub-progress-danger {
+    --progress-fill: #e86b6b;
+  }
+  .hub-progress-ok {
+    --progress-fill: #5ec985;
+  }
+
+  /* Placeholder shape while content loads: the layout arrives before the
+     data, so nothing jumps when it lands. */
+  .skeleton {
+    @apply animate-shimmer rounded-lg bg-fill;
+    background-image: linear-gradient(
+      90deg,
+      transparent 0%,
+      rgb(255 246 236 / 0.05) 50%,
+      transparent 100%
+    );
+    background-size: 200% 100%;
+  }
+
+  /* Legacy helpers still referenced by the guide illustrations. */
+  .chip {
+    @apply inline-flex items-center gap-1.5 rounded-full bg-fill-2 px-3 py-1 text-footnote font-medium text-label-2;
+  }
+  .badge-tangerine {
+    @apply tag tag-orange;
+  }
+  .badge-tangerine-solid {
+    @apply tag bg-accent text-accent-on;
+  }
+  .badge-sage {
+    @apply tag tag-green;
+  }
+  .badge-amber {
+    @apply tag tag-amber;
+  }
+  .label {
+    @apply text-footnote font-medium uppercase tracking-[0.04em] text-label-2;
+  }
+}
+
+/* ==========================================================================
+   Markdown (assistant answers)
+   ========================================================================== */
+
+.prose-hub {
+  @apply text-body text-label;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.prose-hub > * + * {
+  @apply mt-4;
+}
+.prose-hub h1 {
+  @apply text-title2 font-bold text-label;
+}
+.prose-hub h2 {
+  @apply mt-7 text-title3 font-bold text-label;
+}
+.prose-hub h3 {
+  @apply mt-5 text-body font-semibold text-label;
+}
+.prose-hub p {
+  @apply text-label;
+}
+.prose-hub strong {
+  @apply font-semibold text-label;
+}
+.prose-hub a {
+  @apply font-medium text-accent-text underline decoration-accent/40 underline-offset-4;
+}
+.prose-hub ul {
+  @apply list-disc space-y-2 pl-6 marker:text-accent;
+}
+.prose-hub ol {
+  @apply list-decimal space-y-2 pl-6 marker:font-semibold marker:text-accent-text;
+}
+.prose-hub li {
+  @apply pl-1;
+}
+.prose-hub li > ul,
+.prose-hub li > ol {
+  @apply mt-2;
+}
+.prose-hub code {
+  @apply rounded-md bg-fill-2 px-1.5 py-0.5 font-mono text-[0.88em] text-label;
+}
+.prose-hub pre {
+  @apply overflow-x-auto rounded-[14px] bg-surface p-4 text-subhead;
+}
+.prose-hub pre code {
+  @apply bg-transparent p-0;
+}
+.prose-hub blockquote {
+  @apply rounded-r-xl border-l-[3px] border-accent/60 bg-accent/[0.06] py-2 pl-4 pr-3 text-label-2;
+}
+.prose-hub hr {
+  @apply border-sep;
+}
+.prose-hub table {
+  @apply block w-full overflow-x-auto border-collapse text-subhead;
+}
+.prose-hub th,
+.prose-hub td {
+  @apply border-b border-sep px-3 py-2 text-left;
+}
+.prose-hub th {
+  @apply font-semibold text-label;
+}
+
+/* Tighter rhythm inside a conversation. */
+.prose-hub.prose-chat > * + * {
+  @apply mt-3;
+}
+.prose-hub.prose-chat h2 {
+  @apply mt-5 text-body;
+}
+.prose-hub.prose-chat h3 {
+  @apply mt-4 text-body;
+}

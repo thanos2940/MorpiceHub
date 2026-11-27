@@ -1,0 +1,650 @@
+"""Per-user download privacy, release title cleaning, and telemetry filtering.
+
+Ensures users only see downloads they personally requested (via Pulsarr tags in
+Radarr/Sonarr) and sanitizes raw torrent release names into proper media titles.
+
+The view is assembled from the *arr queue rather than from qBittorrent, because
+the interesting failures are invisible from the torrent side: a release that
+finished downloading and was then rejected by Radarr ("not enough free space")
+is a healthy, seeding torrent as far as qBittorrent is concerned. Iterating the
+queue and attaching the torrent to it — instead of the other way round — is what
+lets those items surface at all. See `download_health` for the classification.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from typing import Any
+
+from app.integrations.arr import queue_status, radarr, sonarr
+from app.integrations.base import IntegrationError
+from app.integrations.download_health import diagnose, diagnose_arr_record
+from app.integrations.qbittorrent import (
+    ACTIVE_DOWNLOAD_STATES,
+    format_eta,
+    format_size,
+    format_speed,
+    normalize_progress,
+    qbittorrent,
+)
+from app.models import Role, User
+
+log = logging.getLogger(__name__)
+
+
+def clean_torrent_name(raw_name: str) -> str:
+    """Transform a raw torrent release name into a clean, human-friendly title.
+
+    Examples:
+        "Dune.Part.Two.2024.1080p.WEBRip.x264-GROUP" -> "Dune Part Two (2024)"
+        "Severance.S02E01.1080p.WEB-DL.DDP5.1.Atmos.H.264-FLUX" -> "Severance - S02E01"
+        "The.Matrix.1999.2160p.UHD.BluRay.x265-FLUX" -> "The Matrix (1999)"
+    """
+    if not raw_name:
+        return "Unknown"
+
+    name = raw_name.strip()
+
+    # 1. Match TV Show pattern: Name.S01E02... or Name S01E02...
+    tv_match = re.match(
+        r"^(.*?)[. _-]+[Ss](\d{1,2})[Ee](\d{1,2})(?:[. _-]+.*)?$",
+        name,
+        re.IGNORECASE,
+    )
+    if tv_match:
+        show_title = tv_match.group(1).replace(".", " ").replace("_", " ").strip()
+        season = int(tv_match.group(2))
+        episode = int(tv_match.group(3))
+        return f"{show_title} - S{season:02d}E{episode:02d}"
+
+    # 2. Match Movie pattern with 4-digit Year: Name.2024.1080p...
+    movie_match = re.match(
+        r"^(.*?)[. _-]+((?:19|20)\d{2})(?:[. _-]+.*)?$",
+        name,
+        re.IGNORECASE,
+    )
+    if movie_match:
+        movie_title = movie_match.group(1).replace(".", " ").replace("_", " ").strip()
+        year = movie_match.group(2)
+        # Avoid double year like "2024 (2024)"
+        if movie_title.endswith(year):
+            movie_title = movie_title[:-len(year)].strip()
+        return f"{movie_title} ({year})" if movie_title else f"Movie ({year})"
+
+    # 3. Fallback: Strip release scene tags, resolutions, codecs, audio, groups
+    cleaned = re.sub(
+        r"[. _-]+(?:1080p|720p|2160p|480p|4k|uhd|web-?dl|webrip|bluray|bdrip|brrip|hdtv|"
+        r"x264|x265|hevc|avc|h\.?264|h\.?265|ddp5\.?1|aac|ac3|dts|atmos|truehd|"
+        r"remux|repack|proper|internal|extended|unrated|directors\.cut).*",
+        "",
+        name,
+        flags=re.IGNORECASE,
+    )
+    # Strip release group at end: "-GROUP"
+    cleaned = re.sub(r"-[A-Za-z0-9_]+$", "", cleaned)
+    cleaned = cleaned.replace(".", " ").replace("_", " ").strip()
+    return cleaned or name
+
+
+def clean_media_title(
+    title: str,
+    year: int | None = None,
+    season: int | None = None,
+    episode: int | None = None,
+) -> str:
+    """Format an official title with year or season/episode."""
+    clean = (title or "").strip()
+    if season is not None and episode is not None:
+        return f"{clean} - S{season:02d}E{episode:02d}"
+    if year:
+        if f"({year})" not in clean and not clean.endswith(str(year)):
+            return f"{clean} ({year})"
+    return clean
+
+
+def is_arr_record_downloading(record: dict) -> bool:
+    """Check if a Radarr or Sonarr queue record is actively downloading.
+
+    Returns False for completed, imported, failed, or non-downloading items.
+    """
+    if not record:
+        return False
+    status = str(record.get("status") or "").strip().lower()
+    tracked_state = str(record.get("trackedDownloadState") or "").strip().lower()
+
+    # Reject items that are already completed, imported, or errored out
+    if status in {"completed", "downloaded", "failed", "error", "imported", "importing", "importpending"}:
+        return False
+    if tracked_state in {"failed", "importpending", "imported", "importing"}:
+        return False
+
+    # Accept standard active downloading states
+    if status in {"downloading", "warning", "queued", "paused"}:
+        return True
+    if tracked_state in {"downloading", "queued"}:
+        return True
+
+    # If neither status nor tracked state was specified (e.g. minimal test mock),
+    # treat presence in the active queue as downloading
+    if not status and not tracked_state:
+        return True
+
+    return False
+
+
+async def user_can_see_media_download(
+    user: User,
+    media_type: str | None,
+    item_tags: list[int] | None,
+) -> bool:
+    """Verify if the caller is permitted to see download status for a media item.
+
+    - Admins see all items.
+    - Regular users can only see items that carry their 'pulsarr-<username>' tag.
+    - If neither Radarr nor Sonarr is configured, allow (fallback for isolated test/dev envs).
+    """
+    is_admin = getattr(user, "role", None) in {Role.ADMIN, "admin"}
+    if is_admin:
+        return True
+
+    if not radarr.configured and not sonarr.configured:
+        return True
+
+    username = (getattr(user, "username", "") or "").strip().lower()
+    if not username:
+        return False
+
+    tags = set(item_tags or [])
+
+    if media_type in {"movie", None} and radarr.configured:
+        user_tags = await radarr.get_user_tag_ids(username)
+        if user_tags & tags:
+            return True
+
+    if media_type in {"show", None} and sonarr.configured:
+        user_tags = await sonarr.get_user_tag_ids(username)
+        if user_tags & tags:
+            return True
+
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Telemetry assembly
+# ---------------------------------------------------------------------------
+
+
+def _is_active_download(torrent: dict) -> bool:
+    """Whether a parsed torrent counts as an in-progress download.
+
+    Mirrors the filter `qbittorrent.get_download_telemetry` applies, so the
+    queue-first path here classifies items the same way the client-first path
+    always did.
+    """
+    return bool(
+        torrent.get("raw_state") in ACTIVE_DOWNLOAD_STATES
+        or (
+            float(torrent.get("progress") or 0) < 100.0
+            and torrent.get("state") not in {"completed", "seeding"}
+        )
+    )
+
+
+def _norm_key(text: str) -> str:
+    return re.sub(r"[^\w]+", " ", (text or "").lower()).strip()
+
+
+#: Release-name noise that carries no identity. Stripping it before comparing
+#: stops two unrelated 1080p WEB-DL releases from looking similar.
+_NOISE_TOKENS = frozenset(
+    """
+    1080p 720p 2160p 480p 4k uhd web webrip webdl dl bluray bdrip brrip hdtv
+    x264 x265 hevc avc h264 h265 ddp5 ddp aac ac3 dts atmos truehd remux
+    repack proper internal extended unrated directors cut multi dual
+    """.split()
+)
+
+#: Below this, two titles are not the same download. Measured against the
+#: LARGER token set on purpose: "Dune" is a subset of "Dune Part Two", so a
+#: subset test would happily bind a record to the wrong torrent.
+_TITLE_MATCH_THRESHOLD = 0.6
+
+
+def _title_tokens_for_match(text: str) -> tuple[frozenset[str], int | None]:
+    """Split a title into comparable word tokens plus its year, if any.
+
+    The year is held out of the token set rather than scored with it: a queue
+    record usually carries the bare title ("Dune") while the torrent carries
+    the release year ("Dune.1984.1080p..."), and counting the year as a missing
+    token was enough to push a correct pair below the threshold. Held aside, it
+    becomes a veto instead — which also stops a remake binding to the original.
+    """
+    tokens: set[str] = set()
+    year: int | None = None
+    for token in _norm_key(clean_torrent_name(text)).split():
+        if not token or token in _NOISE_TOKENS:
+            continue
+        if len(token) == 4 and token.isdigit() and 1900 <= int(token) <= 2099:
+            year = year or int(token)
+            continue
+        tokens.add(token)
+    return frozenset(tokens), year
+
+
+class _TorrentIndex:
+    """Look up the torrent behind an *arr queue record.
+
+    Built once per call. The previous implementation fell back to scanning
+    every torrent for every queue record and accepting any pair where either
+    raw name contained the other — quadratic on a seeding library of a few
+    thousand, on an endpoint every open chat screen polls every 12 seconds,
+    and loose enough that a record for "Dune" bound itself to a torrent for
+    "Dune Part Two" and reported that download's progress, ETA and stuck
+    verdict under the wrong request.
+    """
+
+    def __init__(self, torrents: list[dict]) -> None:
+        self._by_hash: dict[str, dict] = {}
+        self._by_title: dict[str, dict] = {}
+        self._by_token: dict[str, list[tuple[frozenset[str], int | None, dict]]] = {}
+
+        for torrent in torrents:
+            if hash_value := torrent.get("hash"):
+                self._by_hash[str(hash_value).lower()] = torrent
+            name = torrent.get("name")
+            if not name:
+                continue
+            self._by_title[str(name).strip().lower()] = torrent
+            tokens, year = _title_tokens_for_match(str(name))
+            if not tokens:
+                continue
+            for token in tokens:
+                self._by_token.setdefault(token, []).append((tokens, year, torrent))
+
+    def match(self, record: dict) -> dict | None:
+        download_id = str(record.get("downloadId") or "").strip().lower()
+        if download_id and download_id in self._by_hash:
+            return self._by_hash[download_id]
+
+        raw_title = str(record.get("title") or "").strip()
+        if not raw_title:
+            return None
+        if exact := self._by_title.get(raw_title.lower()):
+            return exact
+
+        wanted, wanted_year = _title_tokens_for_match(raw_title)
+        if not wanted:
+            return None
+
+        # Only torrents sharing at least one meaningful token are scored, so
+        # this touches a handful of candidates rather than the whole client.
+        best: dict | None = None
+        best_score = 0.0
+        seen: set[int] = set()
+        for token in wanted:
+            for tokens, year, torrent in self._by_token.get(token, ()):
+                key = id(torrent)
+                if key in seen:
+                    continue
+                seen.add(key)
+                # Both sides naming a year, and disagreeing, means a different
+                # cut or a remake — never the same download.
+                if wanted_year and year and abs(wanted_year - year) > 1:
+                    continue
+                score = len(wanted & tokens) / max(len(wanted), len(tokens))
+                if score > best_score:
+                    best_score, best = score, torrent
+
+        return best if best_score >= _TITLE_MATCH_THRESHOLD else None
+
+
+def _blank_health_fields(item: dict[str, Any]) -> dict[str, Any]:
+    item.setdefault("stuck", False)
+    item.setdefault("stuck_reason", None)
+    item.setdefault("stuck_message", None)
+    item.setdefault("stuck_for_seconds", None)
+    item.setdefault("needs_owner", False)
+    return item
+
+
+def _apply_health(item: dict[str, Any], health: dict | None, *, is_admin: bool) -> dict[str, Any]:
+    """Attach the stuck verdict to an item.
+
+    The raw upstream message is admin-only: it routinely contains absolute
+    server paths, and it is operator language a normal user cannot act on.
+    """
+    if not health:
+        return _blank_health_fields(item)
+
+    item["stuck"] = True
+    item["stuck_reason"] = health["reason"]
+    item["stuck_message"] = health["message"]
+    item["stuck_for_seconds"] = health["stuck_for_seconds"]
+    item["needs_owner"] = health["needs_owner"]
+    if is_admin and health.get("detail"):
+        item["stuck_detail"] = health["detail"]
+    return item
+
+
+def _item_from_record(record: dict) -> dict[str, Any]:
+    """Build a download-shaped item for a queue record with no live torrent.
+
+    Happens when the torrent was removed or never registered but the *arr queue
+    still holds the item — which is exactly the case for most import failures.
+    """
+    size = int(float(record.get("size") or 0))
+    left = int(float(record.get("sizeleft") or 0))
+    downloaded = max(0, size - left)
+    progress = normalize_progress((downloaded / size * 100) if size > 0 else 0)
+
+    return {
+        "hash": str(record.get("downloadId") or "").strip().lower(),
+        "name": str(record.get("title") or "Unknown"),
+        "progress": progress,
+        "download_speed": 0,
+        "download_speed_human": format_speed(0),
+        "upload_speed": 0,
+        "upload_speed_human": format_speed(0),
+        "eta": None,
+        "eta_human": format_eta(None),
+        "state": queue_status(record),
+        "raw_state": str(record.get("status") or ""),
+        "size": size,
+        "size_human": format_size(size),
+        "downloaded": downloaded,
+        "downloaded_human": format_size(downloaded),
+        "seeds": 0,
+        "peers": 0,
+    }
+
+
+def _group_title(records: list[dict], media_type: str, fallback: str) -> str:
+    """Human title for a group of queue records that share one torrent.
+
+    A season pack arrives as one queue record per episode; naming the group
+    after the first of them ("Severance - S02E01") would misdescribe a download
+    that actually contains eight episodes.
+    """
+    first = records[0]
+
+    if media_type == "movie":
+        movie = first.get("movie") or {}
+        title = movie.get("title")
+        return clean_media_title(title, year=movie.get("year")) if title else fallback
+
+    series = first.get("series") or {}
+    series_title = series.get("title")
+    if not series_title:
+        return fallback
+
+    episodes = [r.get("episode") or {} for r in records]
+    seasons = {e.get("seasonNumber") for e in episodes if e.get("seasonNumber") is not None}
+
+    if len(records) == 1:
+        episode = episodes[0]
+        return clean_media_title(
+            series_title,
+            year=series.get("year"),
+            season=episode.get("seasonNumber"),
+            episode=episode.get("episodeNumber"),
+        )
+
+    if len(seasons) == 1:
+        season = seasons.pop()
+        return f"{series_title} - S{int(season):02d} ({len(records)} episodes)"
+    return f"{series_title} ({len(records)} episodes)"
+
+
+def _record_tags(record: dict, media_type: str) -> set[int]:
+    entity = record.get("movie" if media_type == "movie" else "series") or {}
+    return set(entity.get("tags") or [])
+
+
+def _sort_key(item: dict) -> tuple:
+    """Problems first, then live downloads, then the furthest along."""
+    return (
+        1 if item.get("needs_owner") else 0,
+        1 if item.get("stuck") else 0,
+        1 if item.get("state") == "downloading" else 0,
+        float(item.get("progress") or 0),
+        int(item.get("download_speed") or 0),
+    )
+
+
+def _telemetry(
+    downloads: list[dict],
+    *,
+    available: bool = True,
+    reason: str | None = None,
+    connection_status: str = "unknown",
+    total_download_speed: int | None = None,
+    total_upload_speed: int | None = None,
+) -> dict[str, Any]:
+    total_dl = (
+        total_download_speed
+        if total_download_speed is not None
+        else sum(int(d.get("download_speed") or 0) for d in downloads)
+    )
+    total_up = (
+        total_upload_speed
+        if total_upload_speed is not None
+        else sum(int(d.get("upload_speed") or 0) for d in downloads)
+    )
+    payload: dict[str, Any] = {
+        "available": available,
+        "active_count": len(downloads),
+        "stuck_count": sum(1 for d in downloads if d.get("stuck")),
+        "needs_owner_count": sum(1 for d in downloads if d.get("needs_owner")),
+        "total_download_speed": total_dl,
+        "total_download_speed_human": format_speed(total_dl),
+        "total_upload_speed": total_up,
+        "total_upload_speed_human": format_speed(total_up),
+        "connection_status": connection_status,
+        "downloads": downloads,
+    }
+    if reason:
+        payload["reason"] = reason
+    return payload
+
+
+async def get_filtered_download_telemetry(
+    user: User,
+    *,
+    include_tags: bool = False,
+) -> dict[str, Any]:
+    """Fetch download telemetry, filtered strictly to the caller's own requests.
+
+    Includes both healthy in-progress downloads and stalled or failed ones, each
+    carrying a `stuck_reason` the UI and the agent can explain. Torrents in
+    qBittorrent that no *arr instance claims (the owner's unrelated personal
+    downloads) are never included.
+    """
+    if not qbittorrent.configured and not radarr.configured and not sonarr.configured:
+        return _telemetry([], available=False, reason="Download monitoring is not configured")
+
+    is_admin = getattr(user, "role", None) in {Role.ADMIN, "admin"}
+    username = (getattr(user, "username", "") or "").strip().lower()
+
+    # --- No *arr to attribute torrents to: show the client's own view --------
+    if not radarr.configured and not sonarr.configured:
+        if not qbittorrent.configured:
+            return _telemetry([], available=False, reason="Download monitoring is not configured")
+
+        telemetry = await qbittorrent.get_download_telemetry()
+        visible = []
+        for raw in telemetry.get("downloads", []):
+            item = dict(raw)
+            item["clean_title"] = clean_torrent_name(item["name"])
+            item["title"] = item["name"]
+            health = diagnose(identity=item.get("hash") or item["name"], torrent=item)
+            visible.append(_apply_health(item, health, is_admin=is_admin))
+
+        return _telemetry(
+            visible,
+            connection_status=telemetry.get("connection_status", "unknown"),
+            total_download_speed=telemetry.get("total_download_speed", 0),
+            total_upload_speed=telemetry.get("total_upload_speed", 0),
+        )
+
+    # --- Torrent client: best effort ----------------------------------------
+    # A dead qBittorrent is precisely when things are stuck, so its absence
+    # degrades the payload rather than emptying it — the *arr queue still knows
+    # what is wrong.
+    torrents: list[dict] = []
+    connection_status = "unknown"
+    qb_reason: str | None = None
+
+    if qbittorrent.configured:
+        try:
+            torrents, transfer = await asyncio.gather(
+                qbittorrent.get_all_torrents_summary(),
+                qbittorrent.get_transfer_info(),
+            )
+            connection_status = str(transfer.get("connection_status") or "unknown")
+        except IntegrationError as exc:
+            log.warning("qBittorrent unavailable, falling back to *arr queues only: %s", exc)
+            qb_reason = "qBittorrent is not responding"
+
+    torrent_index = _TorrentIndex(torrents)
+
+    # --- Queues and per-user tags -------------------------------------------
+    tasks: list[Any] = []
+    tasks.extend(
+        [radarr.get_queue(), radarr.get_user_tag_ids(username)]
+        if radarr.configured
+        else [_empty_list(), _empty_set()]
+    )
+    tasks.extend(
+        [sonarr.get_queue(), sonarr.get_user_tag_ids(username)]
+        if sonarr.configured
+        else [_empty_list(), _empty_set()]
+    )
+    radarr_queue, radarr_user_tags, sonarr_queue, sonarr_user_tags = await asyncio.gather(*tasks)
+
+    # --- Group the caller's queue records by the torrent behind them ---------
+    groups: dict[str, dict[str, Any]] = {}
+
+    for records, media_type, user_tags in (
+        (radarr_queue or [], "movie", radarr_user_tags),
+        (sonarr_queue or [], "show", sonarr_user_tags),
+    ):
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            if not is_admin and not (user_tags and (user_tags & _record_tags(record, media_type))):
+                continue
+
+            torrent = torrent_index.match(record)
+            fallback_title = clean_torrent_name(str(record.get("title") or ""))
+            key = (
+                torrent["hash"].lower()
+                if torrent and torrent.get("hash")
+                else f"{media_type}:{_norm_key(record.get('title') or fallback_title)}"
+            )
+
+            group = groups.setdefault(
+                key,
+                {
+                    "records": [],
+                    "torrent": torrent,
+                    "media_type": media_type,
+                    "fallback_title": fallback_title,
+                    "active": False,
+                    "tags": set(),
+                },
+            )
+            group["records"].append(record)
+            group["tags"].update(_record_tags(record, media_type))
+            group["torrent"] = group["torrent"] or torrent
+            if is_arr_record_downloading(record) and torrent and _is_active_download(torrent):
+                group["active"] = True
+
+    # --- One item per group, kept only if it is live or in trouble -----------
+    visible: list[dict[str, Any]] = []
+
+    for key, group in groups.items():
+        records: list[dict] = group["records"]
+        torrent: dict | None = group["torrent"]
+
+        # Diagnose once per group, on the unhappiest record in it, so a single
+        # failing episode of a season pack still speaks for the whole download.
+        representative = next((r for r in records if diagnose_arr_record(r)), records[0])
+        health = diagnose(identity=key, torrent=torrent, arr_record=representative)
+
+        if not health and not group["active"]:
+            continue
+
+        item = dict(torrent) if torrent else _item_from_record(representative)
+        title = _group_title(records, group["media_type"], group["fallback_title"])
+        item["title"] = title
+        item["name"] = title
+        item["clean_title"] = title
+        item["media_type"] = group["media_type"]
+        if include_tags:
+            item["_tags"] = sorted(group["tags"])
+        visible.append(_apply_health(item, health, is_admin=is_admin))
+
+    visible.sort(key=_sort_key, reverse=True)
+
+    return _telemetry(visible, connection_status=connection_status, reason=qb_reason)
+
+
+async def find_user_download(
+    user: User,
+    query: str,
+    telemetry: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Find a specific active download for this user matching query.
+
+    Only searches within downloads the caller is authorized to view. Pass
+    `telemetry` when the caller already has it: assembling it again means
+    re-grouping every queue record and re-running every diagnosis for an
+    answer that is already in hand.
+    """
+    if not query or not query.strip():
+        return None
+
+    if telemetry is None:
+        telemetry = await get_filtered_download_telemetry(user)
+    downloads = telemetry.get("downloads", [])
+    if not downloads:
+        return None
+
+    clean_query = re.sub(r"[^\w\s]", " ", query.lower()).strip()
+    query_words = set(clean_query.split())
+
+    scored = []
+    for item in downloads:
+        title_text = (item.get("title") or item.get("name") or "").lower()
+        clean_title = re.sub(r"[^\w\s]", " ", title_text).strip()
+        title_words = set(clean_title.split())
+
+        if not query_words:
+            continue
+
+        matched_words = query_words.intersection(title_words)
+        ratio = len(matched_words) / len(query_words)
+
+        if clean_query in clean_title or clean_title in clean_query:
+            ratio = max(ratio, 0.95)
+
+        if ratio >= 0.4:
+            is_dl = item.get("state") == "downloading"
+            priority = 2 if is_dl else 1
+            scored.append(((ratio, priority, item.get("progress", 0)), item))
+
+    if not scored:
+        return None
+
+    scored.sort(key=lambda s: s[0], reverse=True)
+    return scored[0][1]
+
+
+async def _empty_list() -> list:
+    return []
+
+
+async def _empty_set() -> set[int]:
+    return set()

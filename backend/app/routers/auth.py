@@ -1,0 +1,202 @@
+"""Sign-in, sign-out, and the current-user endpoint."""
+
+from __future__ import annotations
+
+import logging
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from pydantic import BaseModel
+from sqlmodel import Session, select
+
+from app.auth.deps import get_current_user
+from app.auth.plex_oauth import authorise, build_auth_url, plex_tv
+from app.config import settings
+from app.db import get_session
+from app.integrations.base import IntegrationError
+from app.integrations.pulsarr import pulsarr
+from app.models import Role, User, utcnow
+from app.security import (
+    COOKIE_NAME,
+    PIN_COOKIE_NAME,
+    SESSION_MAX_AGE,
+    encrypt_token,
+    issue_pin_cookie,
+    issue_session,
+    read_pin_cookie,
+)
+
+log = logging.getLogger(__name__)
+router = APIRouter(tags=["auth"])
+
+
+class PublicUser(BaseModel):
+    """What the browser is allowed to know about the signed-in user.
+
+    Deliberately excludes plex_token_encrypted and every internal mapping id.
+    """
+
+    id: int
+    username: str
+    email: str | None
+    avatar_url: str | None
+    role: Role
+    locale: str
+    can_request: bool
+
+    @classmethod
+    def of(cls, user: User) -> "PublicUser":
+        return cls(
+            id=user.id or 0,
+            username=user.username,
+            email=user.email,
+            avatar_url=user.avatar_url,
+            role=user.role,
+            locale=user.locale,
+            # Requests need a usable Plex token to write to the watchlist, and
+            # the owner can revoke request privileges per user.
+            can_request=bool(user.plex_token_encrypted) and bool(user.can_request),
+        )
+
+
+class LocaleUpdate(BaseModel):
+    locale: str
+
+
+@router.post("/pin")
+async def start_login(response: Response) -> dict:
+    """Begin the Plex PIN flow and hand the browser somewhere to send the user."""
+    try:
+        pin = await plex_tv.create_pin()
+    except IntegrationError as exc:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"Plex unavailable: {exc}") from exc
+
+    if not pin.get("id") or not pin.get("code"):
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Plex returned an unusable PIN")
+
+    response.set_cookie(
+        PIN_COOKIE_NAME,
+        issue_pin_cookie(int(pin["id"]), str(pin["code"])),
+        max_age=600,
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite="lax",
+    )
+    return {
+        "auth_url": build_auth_url(
+            str(pin["code"]), f"{settings.public_url.rstrip('/')}/auth/callback"
+        )
+    }
+
+
+@router.post("/claim", response_model=PublicUser)
+async def claim_login(
+    request: Request,
+    response: Response,
+    session: Session = Depends(get_session),
+) -> PublicUser:
+    """Exchange an approved PIN for a hub session.
+
+    Polled by the frontend after the Plex tab returns; 202 means "not yet".
+    """
+    pin = read_pin_cookie(request.cookies.get(PIN_COOKIE_NAME))
+    if pin is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "No login in progress")
+
+    pin_id, code = pin
+    try:
+        token = await plex_tv.check_pin(pin_id, code)
+    except IntegrationError as exc:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"Plex unavailable: {exc}") from exc
+
+    if not token:
+        # Still waiting on the user to approve in the Plex tab.
+        raise HTTPException(status.HTTP_202_ACCEPTED, "Waiting for Plex approval")
+
+    account = await plex_tv.get_account(token)
+    if not account.get("plex_uuid"):
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Plex returned no account")
+
+    decision = await authorise(account, token)
+    if not decision["allowed"]:
+        log.info("Rejected login for %s: %s", account.get("username"), decision["reason"])
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "This Plex account does not have access to the server. "
+            "Ask the owner for an invite first.",
+        )
+
+    user = session.exec(
+        select(User).where(User.plex_uuid == account["plex_uuid"])
+    ).first()
+
+    if user is None:
+        user = User(
+            plex_uuid=account["plex_uuid"],
+            plex_user_id=account["plex_user_id"],
+            username=account["username"] or "Unknown",
+            locale=settings.default_locale,
+        )
+        session.add(user)
+
+    # Refresh identity on every login; usernames and avatars change.
+    user.username = account["username"] or user.username
+    user.email = account.get("email") or user.email
+    user.avatar_url = account.get("avatar_url") or user.avatar_url
+    user.plex_user_id = account["plex_user_id"]
+    user.role = Role.ADMIN if decision["is_admin"] else Role.USER
+    user.last_seen_at = utcnow()
+    if decision["tautulli_user_id"]:
+        user.tautulli_user_id = decision["tautulli_user_id"]
+
+    # Needed to add items to this user's own watchlist, which is Pulsarr's
+    # only input. Encrypted at rest; never returned by any endpoint.
+    user.plex_token_encrypted = encrypt_token(token)
+
+    if pulsarr.configured and not user.pulsarr_user_id:
+        try:
+            if (record := await pulsarr.find_user(user.username, user.plex_uuid)) and record.get("id") is not None:
+                user.pulsarr_user_id = str(record["id"])
+        except Exception as exc:  # noqa: BLE001 - non-fatal mapping
+            log.warning("Could not map %s onto a Pulsarr user: %s", user.username, exc)
+
+    session.add(user)
+    session.commit()
+    session.refresh(user)
+
+    response.delete_cookie(PIN_COOKIE_NAME)
+    response.set_cookie(
+        COOKIE_NAME,
+        issue_session(user.id),  # type: ignore[arg-type]
+        max_age=SESSION_MAX_AGE,
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite="lax",
+    )
+    log.info("Signed in %s (%s)", user.username, decision["reason"])
+    return PublicUser.of(user)
+
+
+@router.get("/me", response_model=PublicUser)
+async def me(user: User = Depends(get_current_user)) -> PublicUser:
+    return PublicUser.of(user)
+
+
+@router.patch("/me", response_model=PublicUser)
+async def update_me(
+    payload: LocaleUpdate,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> PublicUser:
+    if payload.locale not in {"el", "en"}:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unsupported locale")
+    user.locale = payload.locale
+    session.add(user)
+    session.commit()
+    session.refresh(user)
+    return PublicUser.of(user)
+
+
+@router.post("/logout")
+async def logout(response: Response) -> dict:
+    response.delete_cookie(COOKIE_NAME)
+    return {"status": "signed out"}

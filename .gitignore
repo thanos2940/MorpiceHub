@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+.venv/
+backend/.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Node / Frontend build
+node_modules/
+dist/
+frontend/dist/
+.vite/
+*.tsbuildinfo
+
+# Data, logs, backups & secrets
+.env
+.env.*
+data/
+logs/
+*.db
+*.db-*
+*.pem
+*.bak
+*.bak_*
+*.zip
+
+# Scratch / Agent metadata
+graphify-out/
+.agents/
+.claude/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

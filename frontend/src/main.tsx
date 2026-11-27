@@ -1,0 +1,124 @@
+import React from "react";
+import ReactDOM from "react-dom/client";
+import { BrowserRouter } from "react-router-dom";
+
+import App from "./App";
+import { AuthProvider } from "./auth";
+import "./i18n";
+import "./index.css";
+
+/**
+ * Follow the reader's text-size preference, as native apps do.
+ *
+ * On iPhone and iPad, `font: -apple-system-body` resolves to the Dynamic Type
+ * body size chosen in Settings (17px at the default). Everywhere else the
+ * browser's own default font size stands in for it. The ratio lands in --dt,
+ * which every text style in tailwind.config.js multiplies by. It is capped:
+ * past ~1.45x the layouts stop fitting a phone, and the largest accessibility
+ * sizes are better served by the OS zoom.
+ *
+ * Re-read on return to the app, since the setting is changed in Settings.
+ * macOS Safari is excluded on purpose: its "system body" is 13px, which would
+ * read as a request for smaller text.
+ */
+function applyTextSize() {
+  const root = document.documentElement;
+  const ua = navigator.userAgent;
+  const isIOS =
+    /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+  let scale = 1;
+  try {
+    if (isIOS && CSS.supports("font", "-apple-system-body")) {
+      const probe = document.createElement("span");
+      probe.style.cssText = "font: -apple-system-body; position: absolute; visibility: hidden;";
+      root.appendChild(probe);
+      const size = parseFloat(getComputedStyle(probe).fontSize);
+      probe.remove();
+      if (size) scale = size / 17;
+    } else {
+      root.style.removeProperty("--dt");
+      const size = parseFloat(getComputedStyle(root).fontSize);
+      if (size) scale = size / 16;
+    }
+  } catch {
+    /* keep the default scale */
+  }
+  scale = Math.min(1.45, Math.max(0.95, scale));
+  root.style.setProperty("--dt", scale.toFixed(3));
+}
+/** Opening the app counts as having seen what the icon badge was counting. */
+function clearBadge() {
+  const nav = navigator as Navigator & { clearAppBadge?: () => Promise<void> };
+  nav.clearAppBadge?.().catch(() => undefined);
+}
+
+applyTextSize();
+clearBadge();
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    applyTextSize();
+    clearBadge();
+  }
+});
+
+const basename = import.meta.env.BASE_URL ? import.meta.env.BASE_URL.replace(/\/$/, "") : "";
+
+// If the browser loaded the subpath without a trailing slash (e.g. /hub),
+// normalize the browser URL immediately to /hub/ so the document matches
+// the PWA scope, manifest start_url, and relative asset resolution.
+if (basename && window.location.pathname === basename) {
+  window.history.replaceState(
+    null,
+    "",
+    `${basename}/${window.location.search}${window.location.hash}`,
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")!).render(
+  <React.StrictMode>
+    <BrowserRouter
+      basename={basename}
+      future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+    >
+      <AuthProvider>
+        <App />
+      </AuthProvider>
+    </BrowserRouter>
+  </React.StrictMode>,
+);
+
+// Register PWA service worker for offline shell and installability in production only;
+// in Vite dev, clear any leftover localhost registration so cached SW never hijacks HMR/API.
+if ("serviceWorker" in navigator) {
+  if (import.meta.env.PROD) {
+    window.addEventListener("load", () => {
+      const base = import.meta.env.BASE_URL || "/";
+      const swUrl = `${base.replace(/\/$/, "")}/sw.js`;
+      const swScope = base.endsWith("/") ? base : `${base}/`;
+      navigator.serviceWorker
+        .register(swUrl, { scope: swScope })
+        .then((reg) => {
+          const checkForUpdate = () => {
+            reg.update().catch(() => {});
+          };
+          // Check for updates on window focus and on visibility resume (crucial for iOS/Android)
+          window.addEventListener("focus", checkForUpdate);
+          document.addEventListener("visibilitychange", () => {
+            if (document.visibilityState === "visible") {
+              checkForUpdate();
+            }
+          });
+        })
+        .catch((err) => {
+          console.debug("ServiceWorker registration error:", err);
+        });
+    });
+  } else {
+    navigator.serviceWorker.getRegistrations().then((regs) => {
+      for (const reg of regs) {
+        reg.unregister().catch(() => {});
+      }
+    });
+  }
+}
+

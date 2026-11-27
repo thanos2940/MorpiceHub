@@ -1,0 +1,1539 @@
+import { useCallback, useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
+
+import {
+  api,
+  ApiError,
+  type AdminApprovalItem,
+  type AdminEscalation,
+  type AdminOverview,
+  type AdminQuotaUser,
+  type AdminRequest,
+  type AdminUser,
+  type DownloadItem,
+  type DownloadTelemetry,
+  type PlaybackSession,
+  type PlexLibrarySection,
+  type QuotaMeter,
+  type ServerLoad,
+  type SharedMutationItem,
+} from "../api";
+import {
+  AlertIcon,
+  ChatIcon,
+  CheckIcon,
+  FilmIcon,
+  FlameIcon,
+  PlayIcon,
+  SendIcon,
+  Spinner,
+  XIcon,
+} from "../components/Icons";
+import { BarButton, NavBar } from "../components/NavBar";
+import { PullToRefresh } from "../components/PullToRefresh";
+import { RowsSkeleton } from "../components/Skeleton";
+import { Switch } from "../components/Switch";
+import { Toast, type ToastData } from "../components/Toast";
+import { getCleanMediaTitle } from "../utils/media";
+
+type Tab =
+  | "escalations"
+  | "approvals"
+  | "downloads"
+  | "streams"
+  | "quotas"
+  | "users"
+  | "mutations"
+  | "requests"
+  | "integrations";
+
+type EscalationFilter = "all" | "open" | "resolved";
+
+const VALID_TABS: Tab[] = [
+  "escalations",
+  "approvals",
+  "downloads",
+  "streams",
+  "quotas",
+  "users",
+  "mutations",
+  "requests",
+  "integrations",
+];
+
+function RefreshGlyph({ className = "h-5 w-5" }: { className?: string }) {
+  return (
+    <svg
+      className={className}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+      <path d="M21 3v6h-6" />
+    </svg>
+  );
+}
+
+function formatDateTime(iso: string | null | undefined, lang: "el" | "en"): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return new Intl.DateTimeFormat(lang === "el" ? "el-GR" : "en-US", {
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(d);
+}
+
+function formatDateOnly(iso: string | null | undefined, lang: "el" | "en"): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return new Intl.DateTimeFormat(lang === "el" ? "el-GR" : "en-US", {
+    dateStyle: "medium",
+  }).format(d);
+}
+
+function errorMessage(err: unknown, fallback: string): string {
+  if (err instanceof ApiError && typeof err.detail === "string" && err.detail) {
+    return err.detail;
+  }
+  if (err instanceof Error && err.message && err.message !== "network_unavailable") {
+    return err.message;
+  }
+  return fallback;
+}
+
+export default function AdminPage() {
+  const { t, i18n } = useTranslation();
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
+
+  const initialTabParam = searchParams.get("tab") as Tab | null;
+  const [tab, setTab] = useState<Tab>(
+    initialTabParam && VALID_TABS.includes(initialTabParam) ? initialTabParam : "escalations",
+  );
+
+  useEffect(() => {
+    const param = searchParams.get("tab") as Tab | null;
+    if (param && VALID_TABS.includes(param) && param !== tab) {
+      setTab(param);
+    }
+  }, [searchParams, tab]);
+
+  const selectTab = (next: Tab) => {
+    setTab(next);
+    if (searchParams.has("tab")) {
+      setSearchParams({ tab: next }, { replace: true });
+    }
+  };
+
+  const [overview, setOverview] = useState<AdminOverview | null>(null);
+  const [escalations, setEscalations] = useState<AdminEscalation[]>([]);
+  const [escalationFilter, setEscalationFilter] = useState<EscalationFilter>("all");
+  const [approvals, setApprovals] = useState<AdminApprovalItem[]>([]);
+  const [approvalsConfigured, setApprovalsConfigured] = useState(true);
+  const [approvalNotes, setApprovalNotes] = useState<Record<string, string>>({});
+  const [decidingApprovalId, setDecidingApprovalId] = useState<string | null>(null);
+
+  const [downloads, setDownloads] = useState<DownloadTelemetry | null>(null);
+  const [busyDownloadAction, setBusyDownloadAction] = useState<string | null>(null);
+  const [sessionsData, setSessionsData] = useState<{
+    available: boolean;
+    sessions: PlaybackSession[];
+    server_load: ServerLoad | null;
+  } | null>(null);
+
+  const [quotas, setQuotas] = useState<AdminQuotaUser[]>([]);
+  const [quotasConfigured, setQuotasConfigured] = useState(true);
+
+  const [mutations, setMutations] = useState<SharedMutationItem[]>([]);
+  const [revertingId, setRevertingId] = useState<number | null>(null);
+
+  const [requests, setRequests] = useState<AdminRequest[]>([]);
+  const [users, setUsers] = useState<AdminUser[]>([]);
+  const [updatingUserId, setUpdatingUserId] = useState<number | null>(null);
+
+  const [integrations, setIntegrations] = useState<
+    Record<string, { configured: boolean; reachable: boolean }>
+  >({});
+
+  const [loadedTabs, setLoadedTabs] = useState<Set<Tab>>(new Set());
+  const [tabLoading, setTabLoading] = useState(false);
+  const [tabErrors, setTabErrors] = useState<Partial<Record<Tab, string>>>({});
+  const [refreshing, setRefreshing] = useState(false);
+
+  const [replies, setReplies] = useState<Record<number, string>>({});
+  const [savingId, setSavingId] = useState<number | null>(null);
+  const [toast, setToast] = useState<ToastData | null>(null);
+
+  // Invite & onboarding state
+  const [libraries, setLibraries] = useState<PlexLibrarySection[]>([]);
+  const [selectedLibs, setSelectedLibs] = useState<Set<number>>(new Set());
+  const [emailConfigured, setEmailConfigured] = useState(true);
+  const [inviteIdentifier, setInviteIdentifier] = useState("");
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [sendWelcome, setSendWelcome] = useState(true);
+  const [inviting, setInviting] = useState(false);
+  const [inviteFeedback, setInviteFeedback] = useState<{
+    tone: "success" | "warn" | "error";
+    text: string;
+  } | null>(null);
+
+  const loadOverview = useCallback(async () => {
+    try {
+      const ov = await api.adminOverview();
+      setOverview(ov);
+    } catch {
+      /* Overview bar is supplementary; tab requests surface explicit errors. */
+    }
+  }, []);
+
+  const loadTab = useCallback(
+    async (targetTab: Tab, force = false) => {
+      if (!force && loadedTabs.has(targetTab)) return;
+      setTabLoading(true);
+      setTabErrors((prev) => {
+        const next = { ...prev };
+        delete next[targetTab];
+        return next;
+      });
+      try {
+        if (targetTab === "escalations") {
+          const e = await api.escalations();
+          setEscalations(e.escalations);
+        } else if (targetTab === "approvals") {
+          const a = await api.adminApprovals();
+          setApprovalsConfigured(a.configured);
+          setApprovals(a.approvals ?? []);
+        } else if (targetTab === "downloads") {
+          const d = await api.adminDownloads();
+          setDownloads(d);
+        } else if (targetTab === "streams") {
+          const s = await api.adminSessions();
+          setSessionsData(s);
+        } else if (targetTab === "quotas") {
+          const q = await api.adminQuotas();
+          setQuotasConfigured(q.configured);
+          setQuotas(q.users ?? []);
+        } else if (targetTab === "mutations") {
+          const m = await api.adminSharedMutations();
+          setMutations(m.mutations ?? []);
+        } else if (targetTab === "requests") {
+          const r = await api.requestAudit();
+          setRequests(r.requests);
+        } else if (targetTab === "users") {
+          const [uRes, lRes] = await Promise.allSettled([
+            api.adminUsers(),
+            api.plexLibraries(),
+          ]);
+          if (uRes.status === "fulfilled") {
+            setUsers(uRes.value.users);
+          } else {
+            throw uRes.reason;
+          }
+          if (lRes.status === "fulfilled") {
+            setLibraries(lRes.value.libraries);
+            setEmailConfigured(lRes.value.email_configured);
+            setSelectedLibs((prev) =>
+              prev.size > 0
+                ? prev
+                : new Set(
+                    lRes.value.libraries
+                      .filter((lib) => lib.default_selected)
+                      .map((lib) => lib.id),
+                  ),
+            );
+          }
+        } else if (targetTab === "integrations") {
+          const i = await api.integrations();
+          setIntegrations(i);
+        }
+        setLoadedTabs((prev) => new Set([...prev, targetTab]));
+      } catch (err) {
+        const msg = errorMessage(err, t("admin.loadError"));
+        setTabErrors((prev) => ({ ...prev, [targetTab]: msg }));
+        if (force) {
+          setToast({
+            id: `admin-load-err-${Date.now()}`,
+            type: "error",
+            title: t("common.error"),
+            message: msg,
+          });
+        }
+      } finally {
+        setTabLoading(false);
+      }
+    },
+    [loadedTabs, t],
+  );
+
+  useEffect(() => {
+    void loadOverview();
+  }, [loadOverview]);
+
+  useEffect(() => {
+    void loadTab(tab);
+  }, [tab, loadTab]);
+
+  const handleManualRefresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await Promise.all([loadOverview(), loadTab(tab, true)]);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const updateEscalation = useCallback(
+    async (id: number, status: string) => {
+      const replyText = (replies[id] ?? "").trim();
+      setSavingId(id);
+      setToast(null);
+      try {
+        const res = await api.updateEscalation(id, status, replyText || undefined);
+        setEscalations((prev) =>
+          prev.map((e) =>
+            e.id === id
+              ? {
+                  ...e,
+                  status,
+                  admin_reply: res.admin_reply ?? (replyText || e.admin_reply),
+                  replied_at: res.replied_at ?? e.replied_at,
+                }
+              : e,
+          ),
+        );
+        if (replyText) {
+          setReplies((prev) => {
+            const copy = { ...prev };
+            delete copy[id];
+            return copy;
+          });
+        }
+        setToast({
+          id: `esc-${Date.now()}-${id}`,
+          type: "success",
+          title:
+            status === "resolved"
+              ? t("admin.escalationResolvedToast")
+              : t("admin.escalationAcknowledgedToast"),
+          message: replyText || `#${id}`,
+        });
+        void loadOverview();
+      } catch (err) {
+        setToast({
+          id: `esc-err-${Date.now()}-${id}`,
+          type: "error",
+          title: t("common.error"),
+          message: errorMessage(err, t("admin.escalationUpdateFailed")),
+        });
+      } finally {
+        setSavingId((cur) => (cur === id ? null : cur));
+      }
+    },
+    [replies, t, loadOverview],
+  );
+
+  const handleApprovalDecision = async (
+    item: AdminApprovalItem,
+    decision: "approve" | "reject",
+  ) => {
+    const notes = (approvalNotes[item.id] ?? "").trim() || undefined;
+    setDecidingApprovalId(item.id);
+    setToast(null);
+    try {
+      if (decision === "approve") {
+        await api.approvePulsarrRequest(item.id, notes);
+      } else {
+        await api.rejectPulsarrRequest(item.id, notes);
+      }
+      setApprovals((prev) => prev.filter((a) => a.id !== item.id));
+      setApprovalNotes((prev) => {
+        const copy = { ...prev };
+        delete copy[item.id];
+        return copy;
+      });
+      setToast({
+        id: `appr-${Date.now()}-${item.id}`,
+        type: "success",
+        title:
+          decision === "approve"
+            ? t("admin.ops.approvedToast")
+            : t("admin.ops.rejectedToast"),
+        message: item.title,
+      });
+      void loadOverview();
+    } catch (err) {
+      setToast({
+        id: `appr-err-${Date.now()}-${item.id}`,
+        type: "error",
+        title: t("common.error"),
+        message: errorMessage(err, t("admin.ops.approvalFailed")),
+      });
+    } finally {
+      setDecidingApprovalId(null);
+    }
+  };
+
+  const handleDownloadAction = async (
+    item: DownloadItem,
+    action: "blocklist_and_research" | "resume_torrent",
+  ) => {
+    const cleanTitle = getCleanMediaTitle(item);
+    const key = `${item.hash || item.name}:${action}`;
+    setBusyDownloadAction(key);
+    setToast(null);
+    try {
+      await api.remediateDownload({
+        action,
+        queue_id: item.queue_id ?? null,
+        item_id: item.item_id ?? null,
+        episode_ids: item.episode_ids ?? null,
+        torrent_hash: item.hash || null,
+        media_type: item.media_type ?? null,
+        title: cleanTitle,
+      });
+      setToast({
+        id: `dl-${Date.now()}`,
+        type: "success",
+        title:
+          action === "blocklist_and_research"
+            ? t("admin.ops.blocklistSuccessTitle")
+            : t("admin.ops.resumeSuccessTitle"),
+        message: cleanTitle,
+      });
+      await Promise.all([loadTab("downloads", true), loadOverview()]);
+    } catch (err) {
+      setToast({
+        id: `dl-err-${Date.now()}`,
+        type: "error",
+        title: t("admin.ops.remediateFailedTitle"),
+        message: errorMessage(err, cleanTitle),
+      });
+    } finally {
+      setBusyDownloadAction(null);
+    }
+  };
+
+  const handleRevertMutation = async (item: SharedMutationItem) => {
+    setRevertingId(item.id);
+    setToast(null);
+    try {
+      await api.revertSharedMutation(item.id);
+      setToast({
+        id: `rev-${Date.now()}-${item.id}`,
+        type: "success",
+        title: t("admin.ops.revertedToast"),
+        message: item.title,
+      });
+      await loadTab("mutations", true);
+    } catch (err) {
+      setToast({
+        id: `rev-err-${Date.now()}-${item.id}`,
+        type: "error",
+        title: t("common.error"),
+        message: errorMessage(err, t("admin.ops.revertFailed")),
+      });
+    } finally {
+      setRevertingId(null);
+    }
+  };
+
+  const handleToggleCanRequest = async (target: AdminUser, next: boolean) => {
+    setUpdatingUserId(target.id);
+    setToast(null);
+    try {
+      const res = await api.updateAdminUser(target.id, { can_request: next });
+      setUsers((prev) => prev.map((u) => (u.id === target.id ? res.user : u)));
+      setToast({
+        id: `user-${Date.now()}-${target.id}`,
+        type: "success",
+        title: target.username,
+        message: next
+          ? t("admin.ops.canRequestEnabled")
+          : t("admin.ops.canRequestDisabled"),
+      });
+    } catch (err) {
+      setToast({
+        id: `user-err-${Date.now()}-${target.id}`,
+        type: "error",
+        title: t("common.error"),
+        message: errorMessage(err, t("admin.ops.userUpdateFailed")),
+      });
+    } finally {
+      setUpdatingUserId(null);
+    }
+  };
+
+  const toggleLibrary = (id: number) => {
+    setSelectedLibs((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const submitInvite = async (mode: "full" | "emailOnly") => {
+    const cleanId = inviteIdentifier.trim();
+    const cleanEmail = inviteEmail.trim();
+    if (mode === "full" && !cleanId) return;
+    const effectiveEmail = cleanEmail || (cleanId.includes("@") ? cleanId : "");
+    if (mode === "emailOnly" && !effectiveEmail) return;
+
+    setInviting(true);
+    setInviteFeedback(null);
+    try {
+      const res = await api.inviteUser({
+        identifier: cleanId,
+        email: cleanEmail || null,
+        library_section_ids: selectedLibs.size > 0 ? [...selectedLibs] : null,
+        send_plex_invite: mode === "full",
+        send_welcome_email: mode === "emailOnly" ? true : sendWelcome && emailConfigured,
+      });
+
+      const target = res.resolved_username || res.resolved_email || cleanId;
+      if (mode === "emailOnly") {
+        setInviteFeedback({
+          tone: "success",
+          text: t("admin.invite.successEmailOnly", { email: res.resolved_email || effectiveEmail }),
+        });
+      } else if (res.email_sent && res.resolved_email) {
+        setInviteFeedback({
+          tone: "success",
+          text:
+            res.plex_status === "already_shared"
+              ? t("admin.invite.successAlreadyBoth", { email: res.resolved_email })
+              : t("admin.invite.successBoth", { email: res.resolved_email }),
+        });
+        setInviteIdentifier("");
+        setInviteEmail("");
+      } else if (res.email_reason === "missing_email") {
+        setInviteFeedback({
+          tone: "warn",
+          text: t("admin.invite.successPlexMissingEmail", { target }),
+        });
+      } else if (res.email_reason === "send_failed") {
+        setInviteFeedback({
+          tone: "warn",
+          text: t("admin.invite.successPlexEmailFailed", { target }),
+        });
+      } else {
+        setInviteFeedback({
+          tone: "success",
+          text: t("admin.invite.successPlexOnly", { target }),
+        });
+        setInviteIdentifier("");
+        setInviteEmail("");
+      }
+    } catch (err) {
+      const detail =
+        err instanceof ApiError && typeof err.detail === "string" && err.detail
+          ? err.detail
+          : t("admin.invite.errorGeneric");
+      setInviteFeedback({ tone: "error", text: detail });
+    } finally {
+      setInviting(false);
+    }
+  };
+
+  const openEscalationsCount = escalations.filter((e) => e.status !== "resolved").length;
+  const resolvedEscalationsCount = escalations.filter((e) => e.status === "resolved").length;
+  const filteredEscalations = escalations.filter((e) => {
+    if (escalationFilter === "open") return e.status !== "resolved";
+    if (escalationFilter === "resolved") return e.status === "resolved";
+    return true;
+  });
+
+  const tabs: { key: Tab; label: string; count?: number }[] = [
+    { key: "escalations", label: t("admin.escalations"), count: overview?.open_escalations },
+    { key: "approvals", label: t("admin.ops.approvalsTab"), count: overview?.pending_approvals },
+    { key: "downloads", label: t("admin.ops.downloadsTab"), count: overview?.stuck_downloads },
+    { key: "streams", label: t("status.streams"), count: overview?.active_streams },
+    { key: "quotas", label: t("admin.ops.quotasTab") },
+    { key: "users", label: t("admin.users") },
+    { key: "mutations", label: t("admin.ops.mutationsTab") },
+    { key: "requests", label: t("admin.requests") },
+    { key: "integrations", label: t("admin.integrations") },
+  ];
+
+  const currentTabError = tabErrors[tab];
+
+  return (
+    <div className="pb-tabbar">
+      <PullToRefresh onRefresh={() => Promise.all([loadOverview(), loadTab(tab, true)])} />
+      <NavBar
+        title={t("admin.title")}
+        large
+        back={{ label: t("nav.account"), onClick: () => navigate("/account"), desktop: false }}
+        trailing={
+          <BarButton label={t("requests.refresh")} onClick={() => void handleManualRefresh()}>
+            <RefreshGlyph className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
+          </BarButton>
+        }
+      >
+        {overview && (
+          <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <button
+              type="button"
+              onClick={() => selectTab("escalations")}
+              className="rounded-[14px] bg-surface px-3 py-2.5 text-left transition-colors hover:bg-surface-2"
+            >
+              <span className="block text-caption text-label-2">{t("admin.escalations")}</span>
+              <span
+                className={`mt-0.5 block text-title3 font-bold tabular-nums ${
+                  overview.open_escalations > 0 ? "text-warning" : "text-label"
+                }`}
+              >
+                {overview.open_escalations}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => selectTab("approvals")}
+              className="rounded-[14px] bg-surface px-3 py-2.5 text-left transition-colors hover:bg-surface-2"
+            >
+              <span className="block text-caption text-label-2">{t("admin.ops.approvalsTab")}</span>
+              <span
+                className={`mt-0.5 block text-title3 font-bold tabular-nums ${
+                  overview.pending_approvals > 0 ? "text-accent-text" : "text-label"
+                }`}
+              >
+                {overview.pending_approvals}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => selectTab("downloads")}
+              className="rounded-[14px] bg-surface px-3 py-2.5 text-left transition-colors hover:bg-surface-2"
+            >
+              <span className="block text-caption text-label-2">{t("admin.ops.stuckLabel")}</span>
+              <span
+                className={`mt-0.5 block text-title3 font-bold tabular-nums ${
+                  overview.stuck_downloads > 0 ? "text-danger" : "text-label"
+                }`}
+              >
+                {overview.stuck_downloads}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => selectTab("streams")}
+              className="rounded-[14px] bg-surface px-3 py-2.5 text-left transition-colors hover:bg-surface-2"
+            >
+              <span className="block text-caption text-label-2">{t("status.streams")}</span>
+              <span className="mt-0.5 block text-title3 font-bold tabular-nums text-label">
+                {overview.active_streams}
+              </span>
+            </button>
+          </div>
+        )}
+
+        <div className="-mx-5 mt-4 flex gap-2 overflow-x-auto px-5 scrollbar-none sm:-mx-6 sm:px-6 lg:-mx-8 lg:px-8">
+          {tabs.map(({ key, label, count }) => (
+            <button
+              key={key}
+              type="button"
+              aria-pressed={tab === key}
+              onClick={() => selectTab(key)}
+              className="pill"
+            >
+              <span>{label}</span>
+              {count != null && count > 0 && (
+                <span className="tabular-nums opacity-75">{count}</span>
+              )}
+            </button>
+          ))}
+        </div>
+      </NavBar>
+
+      <div className="mx-auto w-full max-w-3xl px-5 sm:px-6 lg:px-8">
+        {tabLoading && !loadedTabs.has(tab) ? (
+          <RowsSkeleton />
+        ) : currentTabError && !loadedTabs.has(tab) ? (
+          <div className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
+            <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
+              <AlertIcon className="h-6 w-6" />
+            </span>
+            <p className="mt-3 text-body font-semibold text-label">{t("admin.loadError")}</p>
+            <p className="mt-1 text-subhead text-label-2">{currentTabError}</p>
+            <button
+              type="button"
+              onClick={() => void loadTab(tab, true)}
+              className="btn btn-sm btn-gray mt-4"
+            >
+              {t("common.retry")}
+            </button>
+          </div>
+        ) : (
+          <div key={tab} className="animate-fade-in">
+            {tab === "escalations" && (
+              <div className="space-y-4">
+                <div className="flex flex-wrap gap-2">
+                  {(
+                    [
+                      { key: "all", label: t("requests.tabs.all"), count: escalations.length },
+                      { key: "open", label: t("admin.escalationFilterOpen"), count: openEscalationsCount },
+                      {
+                        key: "resolved",
+                        label: t("admin.escalationFilterResolved"),
+                        count: resolvedEscalationsCount,
+                      },
+                    ] as const
+                  ).map((f) => (
+                    <button
+                      key={f.key}
+                      type="button"
+                      aria-pressed={escalationFilter === f.key}
+                      onClick={() => setEscalationFilter(f.key)}
+                      className="pill"
+                    >
+                      <span>{f.label}</span>
+                      <span className="tabular-nums opacity-60">{f.count}</span>
+                    </button>
+                  ))}
+                </div>
+
+                {filteredEscalations.length === 0 ? (
+                  <Empty text={t("admin.noEscalations")} />
+                ) : (
+                  <div className="stagger space-y-3">
+                    {filteredEscalations.map((item) => (
+                      <article key={item.id} className="rounded-card bg-surface p-4 sm:p-5">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <p className="truncate text-body font-semibold text-label">{item.user}</p>
+                            <p className="text-footnote text-label-2">
+                              {formatDateTime(item.created_at, lang)}
+                            </p>
+                          </div>
+                          <span
+                            className={`tag ${
+                              item.status === "open"
+                                ? "tag-amber"
+                                : item.status === "resolved"
+                                  ? "tag-green"
+                                  : "tag-gray"
+                            }`}
+                          >
+                            {t(`admin.escalationStatus.${item.status}`, {
+                              defaultValue: item.status,
+                            })}
+                          </span>
+                        </div>
+
+                        <p className="mt-3 text-body text-label">{item.summary}</p>
+
+                        {item.context.sessions?.map((session) => (
+                          <div key={session.session_key} className="mt-3 rounded-[14px] bg-surface-2 p-3.5">
+                            <p className="text-subhead font-semibold text-label">
+                              {session.title} · {session.player}
+                            </p>
+                            <p className="mt-1 font-mono text-footnote text-label-2">
+                              {session.diagnosis.decision} · {session.source_resolution ?? "?"} →{" "}
+                              {session.stream_resolution ?? "?"} ·{" "}
+                              {(session.bandwidth_kbps / 1000).toFixed(1)} Mbps
+                            </p>
+                            {session.diagnosis.reasons.map((reason) => (
+                              <p key={reason} className="mt-1 text-footnote text-label-2">
+                                • {reason}
+                              </p>
+                            ))}
+                          </div>
+                        ))}
+
+                        {item.admin_reply && (
+                          <div className="mt-3 rounded-[14px] bg-accent/[0.1] p-3.5">
+                            <p className="text-footnote font-semibold text-accent-text">
+                              {t("admin.ownerReplyLabel")}
+                            </p>
+                            <p className="mt-1 text-subhead text-label">{item.admin_reply}</p>
+                          </div>
+                        )}
+
+                        {item.status !== "resolved" && (
+                          <div className="mt-4 space-y-2.5 border-t border-sep pt-3">
+                            <textarea
+                              rows={2}
+                              maxLength={1500}
+                              value={replies[item.id] ?? ""}
+                              onChange={(e) =>
+                                setReplies((prev) => ({ ...prev, [item.id]: e.target.value }))
+                              }
+                              placeholder={t("admin.replyPlaceholder")}
+                              aria-label={t("admin.replyPlaceholder")}
+                              className="w-full resize-none rounded-[12px] bg-surface-2 px-3 py-2 text-subhead text-label ring-1 ring-inset ring-white/[0.08] placeholder:text-label-3 focus:ring-accent/50"
+                            />
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                disabled={savingId === item.id}
+                                onClick={() => void updateEscalation(item.id, "resolved")}
+                                className="btn btn-sm btn-filled"
+                              >
+                                {savingId === item.id ? (
+                                  <Spinner className="h-4 w-4" />
+                                ) : (
+                                  <CheckIcon className="h-4 w-4 [stroke-width:2.4]" />
+                                )}
+                                <span>
+                                  {(replies[item.id] ?? "").trim()
+                                    ? t("admin.sendReplyAndResolve")
+                                    : t("admin.markResolved")}
+                                </span>
+                              </button>
+                              {item.status === "open" && (
+                                <button
+                                  type="button"
+                                  disabled={savingId === item.id}
+                                  onClick={() => void updateEscalation(item.id, "acknowledged")}
+                                  className="btn btn-sm btn-gray"
+                                >
+                                  {t("admin.acknowledge")}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </article>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {tab === "approvals" && (
+              <div className="stagger space-y-3">
+                {!approvalsConfigured ? (
+                  <Empty text={t("admin.ops.pulsarrNotConfigured")} />
+                ) : approvals.length === 0 ? (
+                  <Empty text={t("admin.ops.noApprovals")} />
+                ) : (
+                  approvals.map((item) => {
+                    const busy = decidingApprovalId === item.id;
+                    const requester = item.username || item.requester || item.user_id || "—";
+                    return (
+                      <article key={item.id} className="rounded-card bg-surface p-4 sm:p-5">
+                        <div className="flex gap-3.5">
+                          {item.thumb ? (
+                            <img
+                              src={item.thumb}
+                              alt={item.title}
+                              className="h-20 w-14 shrink-0 rounded-lg object-cover ring-1 ring-white/10"
+                            />
+                          ) : (
+                            <span className="flex h-20 w-14 shrink-0 items-center justify-center rounded-lg bg-fill-2 text-label-3">
+                              <FilmIcon className="h-6 w-6" />
+                            </span>
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <h3 className="text-body font-semibold text-label">{item.title}</h3>
+                            <p className="mt-0.5 text-subhead text-label-2">
+                              {requester} ·{" "}
+                              {item.media_type === "movie"
+                                ? t("subtitles.movie")
+                                : t("subtitles.show")}
+                            </p>
+                            {item.created_at && (
+                              <p className="mt-0.5 text-footnote text-label-3">
+                                {formatDateTime(item.created_at, lang)}
+                              </p>
+                            )}
+                            {item.reason && (
+                              <p className="mt-2 rounded-[10px] bg-warning/[0.1] px-2.5 py-1.5 text-footnote text-label-2">
+                                {item.reason}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="mt-3 space-y-2.5 border-t border-sep pt-3">
+                          <input
+                            type="text"
+                            maxLength={500}
+                            value={approvalNotes[item.id] ?? ""}
+                            onChange={(e) =>
+                              setApprovalNotes((prev) => ({ ...prev, [item.id]: e.target.value }))
+                            }
+                            placeholder={t("admin.ops.approvalNotesPlaceholder")}
+                            aria-label={t("admin.ops.approvalNotesPlaceholder")}
+                            className="w-full rounded-[12px] bg-surface-2 px-3 py-2 text-subhead text-label ring-1 ring-inset ring-white/[0.08] placeholder:text-label-3 focus:ring-accent/50"
+                          />
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleApprovalDecision(item, "approve")}
+                              aria-label={`${t("admin.ops.approve")} — ${item.title}`}
+                              className="btn btn-sm btn-filled gap-1.5"
+                            >
+                              {busy ? <Spinner className="h-4 w-4" /> : <CheckIcon className="h-4 w-4" />}
+                              <span>{t("admin.ops.approve")}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleApprovalDecision(item, "reject")}
+                              aria-label={`${t("admin.ops.reject")} — ${item.title}`}
+                              className="btn btn-sm btn-destructive gap-1.5"
+                            >
+                              <XIcon className="h-4 w-4" />
+                              <span>{t("admin.ops.reject")}</span>
+                            </button>
+                          </div>
+                        </div>
+                      </article>
+                    );
+                  })
+                )}
+              </div>
+            )}
+
+            {tab === "downloads" && (
+              <div className="stagger space-y-3">
+                {!downloads || !downloads.available || downloads.downloads.length === 0 ? (
+                  <Empty text={t("status.noDownloads")} />
+                ) : (
+                  downloads.downloads.map((item) => {
+                    const cleanTitle = getCleanMediaTitle(item);
+                    const baseKey = item.hash || item.name;
+                    const blockKey = `${baseKey}:blocklist_and_research`;
+                    const resumeKey = `${baseKey}:resume_torrent`;
+                    const canBlocklist =
+                      item.queue_id != null ||
+                      item.media_type === "movie" ||
+                      item.media_type === "show";
+                    const canResume =
+                      Boolean(item.hash) &&
+                      (item.state === "paused" || item.state === "stalled" || Boolean(item.stuck));
+                    return (
+                      <article
+                        key={baseKey}
+                        className={`rounded-card bg-surface p-4 sm:p-5 ${
+                          item.stuck ? "ring-1 ring-inset ring-warning/25" : ""
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0 flex-1">
+                            <h3 className="truncate text-body font-semibold text-label">
+                              {cleanTitle}
+                            </h3>
+                            <p className="mt-0.5 text-footnote text-label-2">
+                              {[
+                                item.download_speed_human,
+                                item.eta_human !== "unknown" ? item.eta_human : null,
+                                item.size_human,
+                              ]
+                                .filter(Boolean)
+                                .join(" · ")}
+                            </p>
+                          </div>
+                          <span className={`tag ${item.stuck ? "tag-amber" : "tag-orange"}`}>
+                            {item.stuck ? t("status.stuck.badge") : `${item.progress}%`}
+                          </span>
+                        </div>
+
+                        <progress
+                          className={`hub-progress mt-3 ${
+                            item.stuck ? "hub-progress-warn" : ""
+                          }`}
+                          value={Math.max(0, Math.min(100, item.progress))}
+                          max={100}
+                          aria-label={t("chat.widgets.progressLabel", { title: cleanTitle })}
+                        />
+
+                        {(item.stuck_message || item.stuck_detail) && (
+                          <p className="mt-2.5 break-all rounded-[10px] bg-surface-2 px-3 py-2 font-mono text-footnote text-label-2">
+                            {item.stuck_detail || item.stuck_message}
+                          </p>
+                        )}
+
+                        <div className="mt-3 flex flex-wrap gap-2 border-t border-sep pt-3">
+                          {canBlocklist && (
+                            <button
+                              type="button"
+                              disabled={busyDownloadAction !== null}
+                              onClick={() => void handleDownloadAction(item, "blocklist_and_research")}
+                              aria-label={`${t("admin.ops.blocklistAndResearch")} — ${cleanTitle}`}
+                              className="btn btn-sm btn-filled gap-1.5"
+                            >
+                              {busyDownloadAction === blockKey && <Spinner className="h-3.5 w-3.5" />}
+                              <span>{t("admin.ops.blocklistAndResearch")}</span>
+                            </button>
+                          )}
+                          {canResume && (
+                            <button
+                              type="button"
+                              disabled={busyDownloadAction !== null}
+                              onClick={() => void handleDownloadAction(item, "resume_torrent")}
+                              aria-label={`${t("admin.ops.resumeTorrent")} — ${cleanTitle}`}
+                              className="btn btn-sm btn-tinted gap-1.5"
+                            >
+                              {busyDownloadAction === resumeKey && <Spinner className="h-3.5 w-3.5" />}
+                              <span>{t("admin.ops.resumeTorrent")}</span>
+                            </button>
+                          )}
+                        </div>
+                      </article>
+                    );
+                  })
+                )}
+              </div>
+            )}
+
+            {tab === "streams" && (
+              <div className="stagger space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-card bg-surface px-4 py-3">
+                  <div className="flex flex-wrap items-center gap-2 text-subhead text-label-2">
+                    <span className="font-medium text-label">
+                      {t("status.allStreamsTitle")}
+                    </span>
+                    {sessionsData?.server_load && (
+                      <span className="tag tag-gray tabular-nums">
+                        {sessionsData.server_load.total_bandwidth_mbps} Mbps ·{" "}
+                        {t("status.transcodes")}: {sessionsData.server_load.transcode_count}
+                      </span>
+                    )}
+                  </div>
+                  <Link to="/status" className="btn btn-sm btn-gray">
+                    {t("account.serverStatus")}
+                  </Link>
+                </div>
+
+                {!sessionsData?.available ? (
+                  <Empty text={t("status.unavailable")} />
+                ) : sessionsData.sessions.length === 0 ? (
+                  <Empty text={t("status.noActiveStreams")} />
+                ) : (
+                  sessionsData.sessions.map((session) => {
+                    const isDirect = !session.diagnosis.is_transcoding;
+                    const mbps = session.bandwidth_kbps
+                      ? `${(session.bandwidth_kbps / 1000).toFixed(1)} Mbps`
+                      : null;
+                    return (
+                      <article
+                        key={session.session_key}
+                        className={`rounded-card bg-surface p-4 sm:p-5 ${
+                          isDirect ? "" : "ring-1 ring-inset ring-warning/25"
+                        }`}
+                      >
+                        <div className="flex items-start gap-3">
+                          <span
+                            className={`icon-tile h-10 w-10 rounded-[11px] ${
+                              isDirect ? "tile-green" : "tile-amber"
+                            }`}
+                          >
+                            <PlayIcon className="h-5 w-5 fill-current [stroke-width:1.5]" />
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="tag tag-gray font-semibold text-label">
+                                {session.user || t("chat.widgets.unknownUser")}
+                              </span>
+                              <p className="min-w-0 truncate text-body font-semibold text-label">
+                                {session.title || "Plex"}
+                              </p>
+                            </div>
+                            <p className="mt-0.5 truncate text-subhead text-label-2">
+                              {[session.player, session.product, session.location?.toUpperCase(), mbps]
+                                .filter(Boolean)
+                                .join(" · ")}
+                            </p>
+                            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                              <span className={`tag ${isDirect ? "tag-green" : "tag-amber"}`}>
+                                {isDirect ? (
+                                  <CheckIcon className="h-3.5 w-3.5 [stroke-width:2.6]" />
+                                ) : (
+                                  <FlameIcon className="h-3.5 w-3.5" />
+                                )}
+                                {isDirect ? t("status.directPlay") : t("status.transcoding")}
+                              </span>
+                              {session.source_resolution && (
+                                <span className="tag tag-gray font-mono">
+                                  {session.source_resolution}
+                                  {session.stream_resolution &&
+                                  session.stream_resolution !== session.source_resolution
+                                    ? ` → ${session.stream_resolution}`
+                                    : ""}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              navigate("/", {
+                                state: {
+                                  attachedStream: session,
+                                  prompt: isDirect
+                                    ? t("status.askAboutAdminStreamPrompt", {
+                                        user: session.user || t("chat.widgets.unknownUser"),
+                                        title: session.title || "Plex",
+                                      })
+                                    : t("status.askAboutAdminTranscodePrompt", {
+                                        user: session.user || t("chat.widgets.unknownUser"),
+                                        title: session.title || "Plex",
+                                      }),
+                                },
+                              })
+                            }
+                            className="btn btn-sm btn-gray shrink-0 gap-1.5"
+                          >
+                            <ChatIcon className="h-4 w-4" />
+                            <span>{t("status.askAboutIt")}</span>
+                          </button>
+                        </div>
+                        <progress
+                          className={`hub-progress mt-3 ${
+                            isDirect ? "hub-progress-ok" : "hub-progress-warn"
+                          }`}
+                          value={Math.max(0, Math.min(100, session.progress_percent))}
+                          max={100}
+                          aria-label={t("status.watchedPercent", { percent: session.progress_percent })}
+                        />
+                      </article>
+                    );
+                  })
+                )}
+              </div>
+            )}
+
+            {tab === "quotas" && (
+              <div className="stagger space-y-3">
+                {!quotasConfigured ? (
+                  <Empty text={t("admin.ops.pulsarrNotConfigured")} />
+                ) : quotas.length === 0 ? (
+                  <Empty text={t("admin.ops.noQuotas")} />
+                ) : (
+                  quotas.map((qUser) => {
+                    const movieMeter = qUser.quota?.movie ?? extractFallbackMeter(qUser.quota, "movie");
+                    const showMeter = qUser.quota?.show ?? extractFallbackMeter(qUser.quota, "show");
+                    const heldTotal =
+                      (qUser.pending_held?.movie ?? 0) + (qUser.pending_held?.show ?? 0);
+                    return (
+                      <article key={qUser.user_id} className="rounded-card bg-surface p-4 sm:p-5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-2">
+                            <h3 className="truncate text-body font-semibold text-label">
+                              {qUser.username}
+                            </h3>
+                            {qUser.role === "admin" && (
+                              <span className="tag tag-orange">{t("account.owner")}</span>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {!qUser.can_request && (
+                              <span className="tag tag-red">{t("admin.ops.requestsDisabledTag")}</span>
+                            )}
+                            {heldTotal > 0 && (
+                              <span className="tag tag-amber">
+                                {t("chat.widgets.pendingHeld", { count: heldTotal })}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {!qUser.pulsarr_user_id ? (
+                          <p className="mt-2 text-footnote text-label-3">
+                            {t("admin.ops.unlinkedPulsarr")}
+                          </p>
+                        ) : (
+                          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            <QuotaMeterRow
+                              label={t("chat.widgets.moviesQuota")}
+                              meter={movieMeter}
+                            />
+                            <QuotaMeterRow
+                              label={t("chat.widgets.showsQuota")}
+                              meter={showMeter}
+                            />
+                          </div>
+                        )}
+                      </article>
+                    );
+                  })
+                )}
+              </div>
+            )}
+
+            {tab === "mutations" && (
+              <div className="stagger space-y-3">
+                {mutations.length === 0 ? (
+                  <Empty text={t("admin.ops.noMutations")} />
+                ) : (
+                  mutations.map((item) => {
+                    const isTiming = item.kind === "subtitle_timing";
+                    const canRevert = isTiming && !item.reverted_at;
+                    const detail = (item.detail && typeof item.detail === "object"
+                      ? item.detail
+                      : {}) as Record<string, unknown>;
+                    const offsetMs =
+                      typeof detail.offset_ms === "number"
+                        ? detail.offset_ms
+                        : typeof detail.amount_ms === "number"
+                          ? detail.amount_ms
+                          : null;
+                    return (
+                      <article key={item.id} className="rounded-card bg-surface p-4 sm:p-5">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0 flex-1">
+                            <h3 className="text-body font-semibold text-label">{item.title}</h3>
+                            <p className="mt-0.5 text-footnote text-label-2">
+                              {item.username} · {formatDateTime(item.created_at, lang)}
+                            </p>
+                          </div>
+                          <span
+                            className={`tag ${
+                              item.reverted_at
+                                ? "tag-gray"
+                                : isTiming
+                                  ? "tag-orange"
+                                  : "tag-blue"
+                            }`}
+                          >
+                            {t(`admin.ops.mutationKind.${item.kind}`, { defaultValue: item.kind })}
+                          </span>
+                        </div>
+
+                        {offsetMs != null && (
+                          <p className="mt-2 font-mono text-footnote text-label-2">
+                            {t("admin.ops.timingOffset", {
+                              offset: offsetMs > 0 ? `+${offsetMs}ms` : `${offsetMs}ms`,
+                            })}
+                          </p>
+                        )}
+
+                        {item.reverted_at ? (
+                          <p className="mt-2 text-footnote text-label-3">
+                            {t("admin.ops.revertedMeta", {
+                              user: item.reverted_by_username || t("account.owner"),
+                              date: formatDateTime(item.reverted_at, lang),
+                            })}
+                          </p>
+                        ) : (
+                          canRevert && (
+                            <div className="mt-3 border-t border-sep pt-3">
+                              <button
+                                type="button"
+                                disabled={revertingId === item.id}
+                                onClick={() => void handleRevertMutation(item)}
+                                aria-label={`${t("admin.ops.revertTiming")} — ${item.title}`}
+                                className="btn btn-sm btn-tinted gap-1.5"
+                              >
+                                {revertingId === item.id && <Spinner className="h-3.5 w-3.5" />}
+                                <span>{t("admin.ops.revertTiming")}</span>
+                              </button>
+                            </div>
+                          )
+                        )}
+                      </article>
+                    );
+                  })
+                )}
+              </div>
+            )}
+
+            {tab === "requests" &&
+              (requests.length === 0 ? (
+                <Empty text={t("admin.noRequests")} />
+              ) : (
+                <ul className="group-list">
+                  {requests.map((item) => (
+                    <li key={item.id} className="row">
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-body text-label">{item.title}</p>
+                        <p className="truncate text-footnote text-label-2">
+                          {item.user} · {formatDateTime(item.created_at, lang)}
+                        </p>
+                      </div>
+                      <span
+                        className={`tag ${
+                          item.result === "submitted" || item.result === "completed"
+                            ? "tag-green"
+                            : item.result === "cancelled"
+                              ? "tag-gray"
+                              : "tag-red"
+                        }`}
+                      >
+                        {t(`admin.requestResult.${item.result}`, { defaultValue: item.result })}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              ))}
+
+            {tab === "users" && (
+              <div className="space-y-4">
+                <section className="rounded-card bg-surface p-4 sm:p-5">
+                  <h2 className="text-body font-semibold text-label">{t("admin.invite.title")}</h2>
+                  <p className="mt-0.5 text-footnote text-label-2">{t("admin.invite.subtitle")}</p>
+
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void submitInvite("full");
+                    }}
+                    className="mt-4 space-y-3"
+                  >
+                    <input
+                      type="text"
+                      value={inviteIdentifier}
+                      onChange={(e) => setInviteIdentifier(e.target.value)}
+                      placeholder={t("admin.invite.identifierPlaceholder")}
+                      aria-label={t("admin.invite.identifierPlaceholder")}
+                      className="w-full rounded-[12px] bg-surface-2 px-3.5 py-2.5 text-subhead text-label ring-1 ring-inset ring-white/[0.08] placeholder:text-label-3 focus:ring-accent/50"
+                    />
+                    <input
+                      type="email"
+                      value={inviteEmail}
+                      onChange={(e) => setInviteEmail(e.target.value)}
+                      placeholder={t("admin.invite.emailPlaceholder")}
+                      aria-label={t("admin.invite.emailPlaceholder")}
+                      className="w-full rounded-[12px] bg-surface-2 px-3.5 py-2.5 text-subhead text-label ring-1 ring-inset ring-white/[0.08] placeholder:text-label-3 focus:ring-accent/50"
+                    />
+
+                    {libraries.length > 0 && (
+                      <div>
+                        <p className="mb-2 text-footnote font-medium text-label-2">
+                          {t("admin.invite.librariesLabel")}
+                        </p>
+                        <div className="flex flex-wrap gap-2">
+                          {libraries.map((lib) => {
+                            const active = selectedLibs.has(lib.id);
+                            return (
+                              <button
+                                key={lib.id}
+                                type="button"
+                                aria-pressed={active}
+                                onClick={() => toggleLibrary(lib.id)}
+                                className="pill"
+                              >
+                                {lib.title}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {emailConfigured && (
+                      <label className="flex cursor-pointer items-center gap-2.5 pt-0.5 text-subhead text-label-2">
+                        <input
+                          type="checkbox"
+                          checked={sendWelcome}
+                          onChange={(e) => setSendWelcome(e.target.checked)}
+                          className="h-4 w-4 accent-[#d88c5a]"
+                        />
+                        <span>{t("admin.invite.sendWelcomeToggle")}</span>
+                      </label>
+                    )}
+
+                    {inviteFeedback && (
+                      <div
+                        role={inviteFeedback.tone === "error" ? "alert" : "status"}
+                        className={`rounded-[12px] px-3.5 py-2.5 text-footnote ${
+                          inviteFeedback.tone === "success"
+                            ? "bg-positive/[0.12] text-positive"
+                            : inviteFeedback.tone === "warn"
+                              ? "bg-warning/[0.12] text-warning"
+                              : "bg-danger/[0.12] text-danger"
+                        }`}
+                      >
+                        {inviteFeedback.text}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="submit"
+                        disabled={inviting || !inviteIdentifier.trim()}
+                        className="btn btn-sm btn-filled gap-1.5"
+                      >
+                        {inviting ? (
+                          <Spinner className="h-4 w-4" />
+                        ) : (
+                          <SendIcon className="h-4 w-4" />
+                        )}
+                        <span>
+                          {inviting ? t("admin.invite.sendingBtn") : t("admin.invite.submitBtn")}
+                        </span>
+                      </button>
+
+                      {emailConfigured &&
+                        (inviteEmail.trim().includes("@") ||
+                          inviteIdentifier.trim().includes("@")) && (
+                          <button
+                            type="button"
+                            disabled={inviting}
+                            onClick={() => void submitInvite("emailOnly")}
+                            className="btn btn-sm btn-gray"
+                          >
+                            {t("admin.invite.emailOnlyBtn")}
+                          </button>
+                        )}
+                    </div>
+                  </form>
+                </section>
+
+                <ul className="group-list">
+                  {users.map((item) => (
+                    <li key={item.id} className="row flex-wrap justify-between gap-3 py-3">
+                      <div className="min-w-0 flex-1">
+                        <p className="flex min-w-0 items-center gap-2 text-body text-label">
+                          <span className="truncate font-medium">{item.username}</span>
+                          {item.role === "admin" && (
+                            <span className="tag tag-orange">{t("account.owner")}</span>
+                          )}
+                        </p>
+                        <p className="truncate text-footnote text-label-2">
+                          {t("admin.lastSeen")}: {formatDateOnly(item.last_seen_at, lang)}
+                        </p>
+                        <div className="mt-2 flex flex-wrap gap-1">
+                          {(
+                            [
+                              { key: "tautulli", label: "Tautulli" },
+                              { key: "pulsarr", label: "Pulsarr" },
+                              { key: "plex_token", label: "Plex" },
+                            ] as const
+                          ).map(({ key, label }) => (
+                            <span
+                              key={key}
+                              className={`tag px-2 ${item.linked[key] ? "tag-green" : "tag-gray"}`}
+                            >
+                              {label}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-2.5">
+                        <span className="text-footnote text-label-2">
+                          {t("admin.ops.canRequestLabel")}
+                        </span>
+                        <Switch
+                          checked={item.can_request}
+                          disabled={updatingUserId === item.id || item.role === "admin"}
+                          onChange={(next) => void handleToggleCanRequest(item, next)}
+                          label={`${t("admin.ops.canRequestLabel")} — ${item.username}`}
+                        />
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {tab === "integrations" && (
+              <ul className="group-list">
+                {Object.entries(integrations).map(([name, state]) => (
+                  <li key={name} className="row">
+                    <span
+                      className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                        state.reachable ? "bg-positive" : "bg-danger"
+                      }`}
+                    />
+                    <p className="min-w-0 flex-1 truncate text-body capitalize text-label">{name}</p>
+                    <span className={`tag ${state.configured ? "tag-gray" : "tag-amber"}`}>
+                      {t("admin.configured")}: {state.configured ? "✓" : "—"}
+                    </span>
+                    <span className={`tag ${state.reachable ? "tag-green" : "tag-red"}`}>
+                      {state.reachable ? (
+                        <CheckIcon className="h-3.5 w-3.5 [stroke-width:2.6]" />
+                      ) : (
+                        <XIcon className="h-3.5 w-3.5 [stroke-width:2.6]" />
+                      )}
+                      {t("admin.reachable")}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </div>
+
+      <Toast toast={toast} onClose={() => setToast(null)} />
+    </div>
+  );
+}
+
+function extractFallbackMeter(
+  rawQuota: unknown,
+  mediaType: "movie" | "show",
+): QuotaMeter | null {
+  if (!rawQuota || typeof rawQuota !== "object") return null;
+  const q = rawQuota as Record<string, unknown>;
+  const nested = q[mediaType];
+  if (nested && typeof nested === "object") {
+    return nested as QuotaMeter;
+  }
+  return null;
+}
+
+function QuotaMeterRow({
+  label,
+  meter,
+}: {
+  label: string;
+  meter: QuotaMeter | null;
+}) {
+  const { t } = useTranslation();
+  if (!meter) {
+    return (
+      <div className="rounded-[12px] bg-surface-2 px-3 py-2.5 text-footnote text-label-3">
+        {label}: —
+      </div>
+    );
+  }
+  const hasLimit = meter.limit != null && meter.limit > 0;
+  return (
+    <div className="space-y-1.5 rounded-[12px] bg-surface-2 px-3 py-2.5">
+      <div className="flex items-center justify-between gap-2 text-footnote">
+        <span className="font-medium text-label">{label}</span>
+        <span className="tabular-nums text-label-2">
+          {hasLimit
+            ? t("chat.widgets.quotaCount", { used: meter.used, limit: meter.limit })
+            : t("chat.widgets.quotaUsedUnlimited", { used: meter.used })}
+        </span>
+      </div>
+      {hasLimit && meter.limit != null && (
+        <progress
+          className={`hub-progress ${
+            meter.exceeded || meter.watchlist_cap_exceeded
+              ? "hub-progress-danger"
+              : meter.used / meter.limit >= 0.8
+                ? "hub-progress-warn"
+                : "hub-progress-ok"
+          }`}
+          value={Math.min(meter.used, meter.limit)}
+          max={meter.limit}
+          aria-label={label}
+        />
+      )}
+      {meter.watchlist_cap != null && meter.watchlist_cap > 0 && meter.watchlist_usage != null && (
+        <p className="text-caption text-label-3 tabular-nums">
+          {t("chat.widgets.watchlistCapCount", {
+            used: meter.watchlist_usage,
+            limit: meter.watchlist_cap,
+          })}
+        </p>
+      )}
+    </div>
+  );
+}
+
+function Empty({ text }: { text: string }) {
+  return (
+    <div className="rounded-card bg-surface px-6 py-10 text-center">
+      <p className="text-body text-label-2">{text}</p>
+    </div>
+  );
+}

@@ -1,0 +1,282 @@
+import { useEffect, useRef, useState, type PointerEvent } from "react";
+import { createPortal } from "react-dom";
+import { useTranslation } from "react-i18next";
+import { AnimatePresence, motion } from "framer-motion";
+
+import { SPRING_SNAPPY } from "./Motion";
+
+import {
+  AlertIcon,
+  CheckCircleIcon,
+  InfoIcon,
+  XIcon,
+} from "./Icons";
+
+export type ToastType = "success" | "error" | "info" | "warning";
+
+export interface ToastDiagnostic {
+  code?: string | number;
+  service?: "radarr" | "sonarr" | "database" | "network" | "pulsarr";
+  detail?: string;
+}
+
+export interface ToastData {
+  id: string;
+  type: ToastType;
+  title: string;
+  message: string;
+  badge?: string;
+  commandName?: string;
+  createdNew?: boolean;
+  monitored?: boolean;
+  diagnostic?: ToastDiagnostic | string;
+  durationMs?: number;
+}
+
+interface ToastProps {
+  toast: ToastData | null;
+  onClose: () => void;
+}
+
+export function Toast({ toast, onClose }: ToastProps) {
+  const { t, i18n } = useTranslation();
+  const [isPaused, setIsPaused] = useState(false);
+  const timerRef = useRef<number | null>(null);
+  const dragRef = useRef<number | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const durationMs = toast?.durationMs ?? 5000;
+  const remainingRef = useRef(durationMs);
+  const startedAtRef = useRef(0);
+  const lastToastIdRef = useRef<string | null>(null);
+  const [progressScale, setProgressScale] = useState(1);
+  const [activeDurationSec, setActiveDurationSec] = useState(durationMs / 1000);
+
+  if ((toast?.id ?? null) !== lastToastIdRef.current) {
+    lastToastIdRef.current = toast?.id ?? null;
+    remainingRef.current = durationMs;
+  }
+
+  // Safely fall back in SSR / isolated test environments where i18next is uninitialized.
+  const tr = (key: string, fallback: string) => {
+    if (!i18n?.isInitialized) return fallback;
+    const value = t(key, { defaultValue: fallback });
+    return !value || value === key ? fallback : value;
+  };
+
+  useEffect(() => {
+    setIsPaused(false);
+    remainingRef.current = durationMs;
+    setProgressScale(1);
+    setActiveDurationSec(durationMs / 1000);
+  }, [toast?.id, durationMs]);
+
+  useEffect(() => {
+    if (!toast) return;
+    if (isPaused) {
+      setProgressScale(durationMs > 0 ? remainingRef.current / durationMs : 0);
+      return;
+    }
+
+    const remaining = remainingRef.current;
+    if (remaining <= 0) {
+      onCloseRef.current();
+      return;
+    }
+
+    startedAtRef.current = Date.now();
+    setProgressScale(durationMs > 0 ? remaining / durationMs : 0);
+    setActiveDurationSec(remaining / 1000);
+
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      startedAtRef.current = 0;
+      remainingRef.current = 0;
+      onCloseRef.current();
+    }, remaining);
+
+    return () => {
+      if (timerRef.current != null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+        if (startedAtRef.current > 0) {
+          const elapsed = Date.now() - startedAtRef.current;
+          remainingRef.current = Math.max(0, remainingRef.current - elapsed);
+          startedAtRef.current = 0;
+        }
+      }
+    };
+  }, [toast, isPaused, durationMs]);
+
+  const diagnosticText =
+    toast &&
+    (typeof toast.diagnostic === "string"
+      ? toast.diagnostic
+      : toast.diagnostic?.detail || (toast.diagnostic?.code ? `Error ${toast.diagnostic.code}` : undefined));
+
+  const tone =
+    toast?.type === "success"
+      ? { tile: "tile-green", bar: "bg-positive/70", badge: "tag-green", Icon: CheckCircleIcon }
+      : toast?.type === "warning"
+        ? { tile: "tile-amber", bar: "bg-warning/70", badge: "tag-amber", Icon: AlertIcon }
+        : toast?.type === "info"
+          ? { tile: "tile-blue", bar: "bg-info/70", badge: "tag-blue", Icon: InfoIcon }
+          : { tile: "tile-red", bar: "bg-danger/70", badge: "tag-red", Icon: AlertIcon };
+
+  // Flick the banner up to dismiss it, as with an iOS notification.
+  const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    if ((event.target as HTMLElement).closest("button")) return;
+    dragRef.current = event.clientY;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    event.currentTarget.style.transition = "none";
+  };
+  const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
+    if (dragRef.current === null) return;
+    const dy = Math.min(0, event.clientY - dragRef.current);
+    event.currentTarget.style.transform = `translateY(${dy}px)`;
+  };
+  const onPointerUp = (event: PointerEvent<HTMLDivElement>) => {
+    if (dragRef.current === null) return;
+    const dy = event.clientY - dragRef.current;
+    dragRef.current = null;
+    const el = event.currentTarget;
+    el.style.transition = "transform 0.35s cubic-bezier(0.32, 0.72, 0, 1), opacity 0.35s";
+    if (dy < -36) {
+      el.style.transform = "translateY(-140%)";
+      el.style.opacity = "0";
+      window.setTimeout(() => onCloseRef.current(), 250);
+    } else {
+      el.style.transform = "";
+    }
+  };
+
+  const canPortal = typeof document !== "undefined";
+  if (!toast && !canPortal) {
+    return null;
+  }
+
+  const isError = toast?.type === "error";
+  const cardClassName =
+    "material-thick pointer-events-auto relative w-full max-w-md touch-none select-none overflow-hidden rounded-[24px] p-3.5 shadow-[0_16px_40px_-12px_rgb(0_0_0/0.75)] ring-1 ring-inset ring-white/[0.1]";
+
+  const renderToastBody = (item: ToastData) => (
+    <>
+      <div className="flex items-start gap-3">
+        <span className={`icon-tile mt-0.5 h-9 w-9 rounded-[10px] ${tone.tile}`}>
+          <tone.Icon className="h-5 w-5 [stroke-width:2]" />
+        </span>
+
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <h4 className="text-subhead font-semibold text-label">{item.title}</h4>
+            {item.badge && (
+              <span
+                className={`tag h-5 px-2 ${
+                  item.createdNew
+                    ? "bg-tangerine-500/20 text-tangerine-300 ring-1 ring-inset ring-tangerine-500/30"
+                    : tone.badge
+                }`}
+              >
+                {item.badge}
+              </span>
+            )}
+            {item.commandName && (
+              <span className="tag tag-gray h-5 px-2 font-mono">{item.commandName}</span>
+            )}
+          </div>
+
+          <p className="mt-0.5 break-words text-subhead text-label-2">{item.message}</p>
+
+          {diagnosticText && (
+            <div className="mt-2.5 rounded-[12px] bg-danger/[0.1] px-3 py-2">
+              <div className="flex items-center justify-between gap-2 text-caption font-semibold text-danger">
+                <span>{tr("requests.diagnosticLabel", "Diagnostics")}</span>
+                {typeof item.diagnostic === "object" && item.diagnostic?.code && (
+                  <span className="font-mono">{item.diagnostic.code}</span>
+                )}
+              </div>
+              <p className="mt-0.5 break-all font-mono text-footnote text-label-2">
+                {diagnosticText}
+              </p>
+            </div>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label={tr("common.close", "Close")}
+          className="-mr-1.5 -mt-1.5 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-transform active:scale-90"
+        >
+          <XIcon className="h-[18px] w-[18px] [stroke-width:2.2]" />
+        </button>
+      </div>
+      {canPortal && !isPaused ? (
+        <motion.span
+          key={`bar-${item.id}-${activeDurationSec}`}
+          aria-hidden="true"
+          initial={{ scaleX: progressScale }}
+          animate={{ scaleX: 0 }}
+          transition={{ duration: activeDurationSec, ease: "linear" }}
+          className={`absolute bottom-0 left-5 right-5 h-[2px] origin-left rounded-full ${tone.bar}`}
+        />
+      ) : (
+        <span
+          aria-hidden="true"
+          style={{ transform: `scaleX(${progressScale})` }}
+          className={`absolute bottom-0 left-5 right-5 h-[2px] origin-left rounded-full ${tone.bar}`}
+        />
+      )}
+    </>
+  );
+
+  const content = (
+    <div
+      className="pointer-events-none fixed inset-x-0 top-0 z-[70] flex justify-center px-3 pt-[calc(var(--safe-top)+8px)]"
+      role="region"
+      aria-label={tr("common.notifications", "Notifications")}
+    >
+      {canPortal ? (
+        <AnimatePresence mode="wait">
+          {toast && (
+            <motion.div
+              key={toast.id}
+              initial={{ opacity: 0, y: -48, scale: 0.95 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -48, scale: 0.95 }}
+              transition={SPRING_SNAPPY}
+              onMouseEnter={() => setIsPaused(true)}
+              onMouseLeave={() => setIsPaused(false)}
+              onFocus={() => setIsPaused(true)}
+              onBlur={() => setIsPaused(false)}
+              onPointerDown={onPointerDown}
+              onPointerMove={onPointerMove}
+              onPointerUp={onPointerUp}
+              onPointerCancel={onPointerUp}
+              className={cardClassName}
+              role={isError ? "alert" : "status"}
+              aria-live={isError ? "assertive" : "polite"}
+            >
+              {renderToastBody(toast)}
+            </motion.div>
+          )}
+        </AnimatePresence>
+      ) : (
+        toast && (
+          <div
+            className={cardClassName}
+            role={isError ? "alert" : "status"}
+            aria-live={isError ? "assertive" : "polite"}
+          >
+            {renderToastBody(toast)}
+          </div>
+        )
+      )}
+    </div>
+  );
+
+  // Portalled: pages animate in with a transform, and a fixed element inside
+  // a transformed ancestor is positioned against that ancestor, not the screen.
+  return canPortal ? createPortal(content, document.body) : content;
+}

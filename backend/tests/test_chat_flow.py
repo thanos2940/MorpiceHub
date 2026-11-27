@@ -1,0 +1,846 @@
+"""End-to-end chat turns with a mocked model.
+
+Exercises the whole path: HTTP -> orchestration loop -> tool dispatch ->
+follow-up model call -> SSE frames on the wire.
+"""
+
+import json
+
+import httpx
+import pytest
+import respx
+
+from app.integrations.tautulli import tautulli
+
+ENDPOINT = "https://generativelanguage.googleapis.com/v1/interactions"
+
+ACTIVITY = {
+    "stream_count": "2",
+    "total_bandwidth": 25000,
+    "sessions": [
+        {
+            "session_key": "1",
+            "user_id": "1001",
+            "friendly_name": "nikos",
+            "media_type": "movie",
+            "full_title": "Dune: Part Two",
+            "state": "buffering",
+            "transcode_decision": "transcode",
+            "video_decision": "transcode",
+            "video_full_resolution": "4k",
+            "stream_video_full_resolution": "1080p",
+            "player": "Chrome",
+            "bandwidth": 12000,
+        },
+        {
+            "session_key": "2",
+            "user_id": "2002",
+            "friendly_name": "maria",
+            "media_type": "movie",
+            "full_title": "Heat",
+            "state": "playing",
+            "transcode_decision": "direct play",
+            "player": "Apple TV",
+        },
+    ],
+}
+
+
+def sse(*frames: str) -> bytes:
+    return ("".join(f"data: {frame}\n\n" for frame in frames)).encode()
+
+
+def parse_sse(body: str) -> list[dict]:
+    events = []
+    for block in body.split("\n\n"):
+        payload = "\n".join(
+            line[5:].lstrip() for line in block.split("\n") if line.startswith("data:")
+        )
+        if payload.strip():
+            events.append(json.loads(payload))
+    return events
+
+
+@pytest.fixture(autouse=True)
+def stub_tautulli(monkeypatch):
+    from app.integrations.pulsarr import pulsarr
+
+    async def fake_activity():
+        return ACTIVITY
+
+    monkeypatch.setattr(tautulli, "get_activity", fake_activity)
+    monkeypatch.setattr(type(tautulli), "configured", property(lambda self: True))
+    monkeypatch.setattr(pulsarr, "base_url", None)
+    monkeypatch.setattr(pulsarr, "api_key", None)
+    for meth in ("list_users", "get_quota_status", "get_pending_held_count", "get_user_watchlist", "get_approval_requests"):
+        fn = getattr(pulsarr, meth, None)
+        if fn is not None and hasattr(fn, "cache_clear"):
+            fn.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def gemini_key(monkeypatch):
+    from app.agent.gemini import breaker, gemini
+
+    monkeypatch.setattr(gemini, "api_key", "test-key")
+    breaker.record_success()  # start each test with a closed breaker
+
+
+@respx.mock
+def test_full_turn_calls_a_tool_then_answers(as_viewer):
+    """The model asks for playback data, we run it, and it answers from the result."""
+    respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_1"}',
+                    '{"event_type":"interaction.completed","interaction":{"id":"int_1",'
+                    '"status":"requires_action","steps":[{"type":"function_call",'
+                    '"id":"call_1","name":"get_my_playback","arguments":{}}]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"step.delta","index":0,"delta":'
+                    '{"text":"Κολλάει επειδή γίνεται transcode."}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_2","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    response = as_viewer.post("/api/chat/stream", json={"message": "γιατί κολλάει;"})
+    assert response.status_code == 200
+
+    events = parse_sse(response.text)
+    kinds = [e["type"] for e in events]
+
+    assert "tool" in kinds
+    assert "text" in kinds
+    assert kinds[-1] == "done"
+
+    tool_events = [e for e in events if e["type"] == "tool"]
+    assert tool_events[0]["name"] == "get_my_playback"
+    assert {e["status"] for e in tool_events} == {"running", "done"}
+
+    text = "".join(e["text"] for e in events if e["type"] == "text")
+    assert "transcode" in text
+
+
+@respx.mock
+def test_tool_result_sent_back_carries_only_the_callers_session(as_viewer):
+    """The follow-up request must not contain another user's data."""
+    respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.completed","interaction":{"id":"int_1",'
+                    '"status":"requires_action","steps":[{"type":"function_call",'
+                    '"id":"call_1","name":"get_my_playback","arguments":{}}]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"step.delta","index":0,"delta":{"text":"ok"}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_2","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    as_viewer.post("/api/chat/stream", json={"message": "γιατί κολλάει;"})
+
+    follow_up = json.loads(respx.calls[1].request.content)
+    payload = json.dumps(follow_up)
+
+    assert "Dune: Part Two" in payload  # the caller's own stream
+    assert "maria" not in payload.lower()  # someone else's
+    assert "Heat" not in payload
+
+    # And the turn is chained to the interaction that requested the tool.
+    assert follow_up["previous_interaction_id"] == "int_1"
+    assert follow_up["input"][0]["type"] == "function_result"
+    assert follow_up["input"][0]["call_id"] == "call_1"
+
+
+@respx.mock
+def test_write_tool_emits_a_confirmation_and_does_not_execute(as_viewer, viewer, db):
+    """A request_media call must surface a card, not add anything."""
+    from app.integrations.plex_discover import plex_discover
+    from app.security import encrypt_token
+
+    viewer.plex_token_encrypted = encrypt_token("token-abc")
+    db.add(viewer)
+    db.commit()
+
+    added: list[str] = []
+
+    async def fake_search(query, token, *, media_type=None, limit=6):
+        return [
+            {
+                "title": "Dune: Part Two",
+                "year": 2024,
+                "media_type": "movie",
+                "rating_key": "rk-1",
+                "guid": "plex://movie/x",
+                "summary": "",
+                "thumb": None,
+            }
+        ]
+
+    async def fake_add(rating_key, token):
+        added.append(rating_key)
+        return True
+
+    plex_discover.search = fake_search  # type: ignore[method-assign]
+    plex_discover.add_to_watchlist = fake_add  # type: ignore[method-assign]
+
+    respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.completed","interaction":{"id":"int_1",'
+                    '"status":"requires_action","steps":[{"type":"function_call",'
+                    '"id":"c1","name":"request_media","arguments":'
+                    '{"title":"Dune Part Two"}}]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"step.delta","index":0,"delta":'
+                    '{"text":"Επιβεβαίωσε παρακάτω."}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_2","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    response = as_viewer.post("/api/chat/stream", json={"message": "φέρε το Dune"})
+    events = parse_sse(response.text)
+
+    confirmations = [e for e in events if e["type"] == "confirmation"]
+    assert len(confirmations) == 1
+    assert confirmations[0]["kind"] == "request_media"
+    assert confirmations[0]["payload"]["candidates"][0]["title"] == "Dune: Part Two"
+
+    # Nothing was written — that needs the confirm endpoint.
+    assert added == []
+
+    # Now confirm, and it goes through.
+    confirm = as_viewer.post(
+        "/api/chat/confirm",
+        json={"token": confirmations[0]["token"], "rating_key": "rk-1"},
+    )
+    assert confirm.status_code == 200
+    assert confirm.json()["ok"] is True
+    assert added == ["rk-1"]
+
+
+@respx.mock
+def test_model_error_becomes_a_graceful_event(as_viewer):
+    respx.post(ENDPOINT).mock(return_value=httpx.Response(429, json={"error": "quota"}))
+
+    response = as_viewer.post("/api/chat/stream", json={"message": "hi"})
+    assert response.status_code == 200
+
+    events = parse_sse(response.text)
+    assert events[-1]["type"] == "error"
+    assert events[-1]["code"] == "assistant_rate_limited"
+
+
+def test_rate_limited_user_gets_429(as_viewer, viewer, db, monkeypatch):
+    from app.agent.loop import record_usage
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "rate_limit_messages_per_hour", 2)
+    for _ in range(2):
+        record_usage(db, viewer)
+
+    response = as_viewer.post("/api/chat/stream", json={"message": "hi"})
+    assert response.status_code == 429
+    assert response.json()["detail"]["code"] == "rate_limited"
+
+
+def test_conversation_history_is_scoped_to_its_owner(as_viewer, owner, db, client):
+    from app.models import Conversation
+    from app.security import COOKIE_NAME, issue_session
+
+    conversation = Conversation(user_id=owner.id or 0, title="owner's chat")
+    db.add(conversation)
+    db.commit()
+    db.refresh(conversation)
+
+    # The viewer must not be able to read the owner's conversation.
+    response = as_viewer.get(f"/api/chat/conversations/{conversation.id}")
+    assert response.status_code == 404
+
+    client.cookies.set(COOKIE_NAME, issue_session(owner.id))
+    assert client.get(f"/api/chat/conversations/{conversation.id}").status_code == 200
+
+
+def test_timestamps_are_serialised_as_utc(as_viewer, viewer, db):
+    from app.models import Conversation
+
+    db.add(Conversation(user_id=viewer.id or 0, title="t"))
+    db.commit()
+
+    body = as_viewer.get("/api/chat/conversations").json()
+    updated = body["conversations"][0]["updated_at"]
+    # Without an offset the browser would read this as local time.
+    assert updated.endswith("+00:00")
+
+
+@respx.mock
+def test_chat_flow_get_download_status(as_viewer, monkeypatch):
+    """End-to-end test: user asks about downloads, model calls get_download_status, and streams response."""
+    from app.config import settings
+    from app.integrations.qbittorrent import qbittorrent
+
+    qb_url = "http://qbittorrent-chat-test:8080"
+    monkeypatch.setattr(settings, "qbittorrent_url", qb_url)
+    monkeypatch.setattr(settings, "qbittorrent_username", "admin")
+    monkeypatch.setattr(settings, "qbittorrent_password", "pass")
+    qbittorrent.base_url = qb_url
+    qbittorrent.username = "admin"
+    qbittorrent.password = "pass"
+    qbittorrent._sid = "test-sid"
+    qbittorrent.get_transfer_info.cache_clear()
+    qbittorrent.get_torrents.cache_clear()
+
+    respx.get(f"{qb_url}/api/v2/transfer/info").respond(
+        status_code=200,
+        json={"connection_status": "connected", "dl_info_speed": 15728640, "up_info_speed": 0},
+    )
+    respx.get(f"{qb_url}/api/v2/torrents/info").respond(
+        status_code=200,
+        json=[
+            {
+                "hash": "dune-hash",
+                "name": "Dune.Part.Two.2024.2160p",
+                "progress": 0.734,
+                "dlspeed": 15728640,
+                "upspeed": 0,
+                "eta": 450,
+                "state": "downloading",
+                "size": 50000000000,
+                "completed": 36700000000,
+                "num_seeds": 50,
+                "num_leechs": 10,
+            }
+        ],
+    )
+
+    respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_dl_1"}',
+                    '{"event_type":"interaction.completed","interaction":{"id":"int_dl_1",'
+                    '"status":"requires_action","steps":[{"type":"function_call",'
+                    '"id":"call_dl_1","name":"get_download_status","arguments":{"query":"Dune"}}]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"step.delta","index":0,"delta":'
+                    '{"text":"Το Dune Part Two κατεβαίνει στο 73.4% με ταχύτητα 15.0 MB/s και απομένουν περίπου 7 λεπτά."}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_dl_2","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    response = as_viewer.post("/api/chat/stream", json={"message": "Πώς πάει το Dune;"})
+    assert response.status_code == 200
+
+    events = parse_sse(response.text)
+    kinds = [e["type"] for e in events]
+
+    assert "tool" in kinds
+    assert "text" in kinds
+    assert kinds[-1] == "done"
+
+    tool_events = [e for e in events if e["type"] == "tool"]
+    assert tool_events[0]["name"] == "get_download_status"
+    assert {e["status"] for e in tool_events} == {"running", "done"}
+
+    text = "".join(e["text"] for e in events if e["type"] == "text")
+    assert "73.4%" in text
+    assert "15.0 MB/s" in text
+
+
+def test_prepare_escalation_endpoint(as_viewer):
+    response = as_viewer.post(
+        "/api/chat/prepare-escalation",
+        json={"summary": "Buffering on TV"},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert "token" in data
+    assert data["kind"] == "contact_owner"
+    assert data["payload"]["summary"] == "Buffering on TV"
+    assert "session_count" in data["payload"]
+
+
+def _stub_arr_for_download(monkeypatch, *, in_library: bool = True):
+    """Radarr and Sonarr configured, returning one title (in library by default)."""
+    from app.integrations.arr import radarr, sonarr
+
+    for client in (radarr, sonarr):
+        monkeypatch.setattr(type(client), "configured", property(lambda self: True))
+
+    async def lookup(term):
+        return [{"title": term, "year": None, "tmdbId": 27205, "tvdbId": 9001}]
+
+    async def get_ext(_external_id):
+        if not in_library:
+            return None
+        return {
+            "id": 101,
+            "title": "Library Item",
+            "tmdbId": 27205,
+            "tvdbId": 9001,
+            "monitored": True,
+            "hasFile": False,
+            "seasons": [
+                {"seasonNumber": 1, "monitored": True, "statistics": {"episodeFileCount": 0, "totalEpisodeCount": 8}},
+                {"seasonNumber": 2, "monitored": True, "statistics": {"episodeFileCount": 0, "totalEpisodeCount": 8}},
+            ],
+            "tags": [],
+        }
+
+    for client in (radarr, sonarr):
+        monkeypatch.setattr(client, "lookup", lookup)
+        monkeypatch.setattr(client, "get_by_external_id", get_ext)
+
+
+@respx.mock
+def test_chat_flow_download_media_movie_kickstart(as_viewer, monkeypatch):
+    """A movie kickstart for a library item shows a card. Nothing is searched until the user confirms."""
+    from app.integrations.arr import radarr
+
+    dispatched = []
+
+    async def fake_add_movie(*args, **kwargs):
+        dispatched.append(kwargs)
+        return {
+            "ok": True,
+            "action": "searched_existing",
+            "already_existed": True,
+            "movie_id": 55,
+            "title": "Inception",
+            "year": 2010,
+            "has_file": False,
+            "search_initiated": True,
+            "command": {"name": "MoviesSearch"},
+            "message": "Movie 'Inception' already exists in Radarr. Initiated search.",
+        }
+
+    _stub_arr_for_download(monkeypatch, in_library=True)
+    monkeypatch.setattr(radarr, "add_or_search_movie", fake_add_movie)
+
+    respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_kick_1"}',
+                    '{"event_type":"interaction.completed","interaction":{"id":"int_kick_1",'
+                    '"status":"requires_action","steps":[{"type":"function_call",'
+                    '"id":"call_kick_1","name":"download_media","arguments":{"title":"Inception","media_type":"movie","year":2010}}]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"step.delta","index":0,"delta":'
+                    '{"text":"Ετοίμασα την αναζήτηση για το **Inception**. Πάτα επιβεβαίωση."}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_kick_2","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    response = as_viewer.post("/api/chat/stream", json={"message": "Kickstart Inception"})
+    assert response.status_code == 200
+
+    events = parse_sse(response.text)
+    card = next(e for e in events if e["type"] == "confirmation")
+    assert card["kind"] == "download_media"
+    assert card["payload"]["download"]["title"] == "Inception"
+    assert card["payload"]["download"]["media_type"] == "movie"
+    assert dispatched == []
+    assert events[-1]["type"] == "done"
+
+    follow_up = json.loads(respx.calls[1].request.content)
+    result_payload = json.loads(follow_up["input"][0]["result"][0]["text"])
+    assert "created_new" not in result_payload
+    assert "note" in result_payload
+
+
+@respx.mock
+def test_chat_flow_download_media_series_kickstart(as_viewer, monkeypatch):
+    """A season kickstart shows a card for that season. Nothing is searched until confirmed."""
+    from app.integrations.arr import sonarr
+
+    dispatched = []
+
+    async def fake_add_series(*args, **kwargs):
+        dispatched.append(kwargs)
+        return {
+            "ok": True,
+            "action": "searched_existing_season",
+            "already_existed": True,
+            "series_id": 77,
+            "title": "Severance",
+            "year": 2022,
+            "season": 2,
+            "has_file": False,
+            "search_initiated": True,
+            "command": {"name": "SeasonSearch"},
+            "message": "Initiated search for season 2 of Severance on Sonarr.",
+        }
+
+    _stub_arr_for_download(monkeypatch)
+    monkeypatch.setattr(sonarr, "add_or_search_series", fake_add_series)
+
+    respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_son_1"}',
+                    '{"event_type":"interaction.completed","interaction":{"id":"int_son_1",'
+                    '"status":"requires_action","steps":[{"type":"function_call",'
+                    '"id":"call_son_1","name":"download_media","arguments":{"title":"Severance","media_type":"show","season":2}}]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"step.delta","index":0,"delta":{"text":"Ετοίμασα την αναζήτηση για τη σεζόν 2."}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_son_2","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    response = as_viewer.post("/api/chat/stream", json={"message": "Search season 2 of Severance on Sonarr"})
+    assert response.status_code == 200
+
+    events = parse_sse(response.text)
+    card = next(e for e in events if e["type"] == "confirmation")
+    assert card["kind"] == "download_media"
+    assert card["payload"]["download"]["season"] == 2
+    assert dispatched == []
+
+
+@respx.mock
+def test_chat_flow_download_media_service_error_handling(as_viewer, monkeypatch):
+    """When Radarr is unconfigured, download_media returns structured error diagnosis to the agent."""
+    from app.integrations.arr import radarr
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: False))
+
+    respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_err_1"}',
+                    '{"event_type":"interaction.completed","interaction":{"id":"int_err_1",'
+                    '"status":"requires_action","steps":[{"type":"function_call",'
+                    '"id":"call_err_1","name":"download_media","arguments":{"title":"Gladiator","media_type":"movie"}}]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"step.delta","index":0,"delta":'
+                    '{"text":"• Could not kickstart **Gladiator**: Radarr is not configured on this server.\\n• The download manager may be offline.\\n[Options: Try again | Check downloads | Notify Thanos]"}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_err_2","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    response = as_viewer.post("/api/chat/stream", json={"message": "Kickstart Gladiator"})
+    assert response.status_code == 200
+
+    events = parse_sse(response.text)
+    kinds = [e["type"] for e in events]
+
+    assert "tool" in kinds
+    assert "text" in kinds
+
+    follow_up = json.loads(respx.calls[1].request.content)
+    result_payload = json.loads(follow_up["input"][0]["result"][0]["text"])
+    assert result_payload["ok"] is False
+    assert result_payload["error_diagnosis"] == "Radarr is not configured on this server."
+    assert result_payload["search_fired"] is False
+
+    text = "".join(e["text"] for e in events if e["type"] == "text")
+    assert "Gladiator" in text
+    assert "Radarr is not configured" in text
+
+
+@respx.mock
+def test_chat_flow_subtitles_interstellar_emits_confirmation_and_completes(as_viewer, monkeypatch):
+    """Multi-turn subtitle request for Interstellar emits confirmation card without hitting loop cap."""
+    from app import subtitles
+    from app.integrations.omnisub import omnisub
+
+    interstellar = {
+        "key": "movie:157336",
+        "media_type": "movie",
+        "title": "Interstellar",
+        "year": 2014,
+        "tmdb_id": 157336,
+        "tvdb_id": None,
+        "has_file": True,
+        "poster": "https://img/interstellar.jpg",
+        "seasons": [],
+    }
+
+    async def fake_find(query, media_type=None, year=None, limit=4):
+        return [interstellar]
+
+    async def fake_lookup(body):
+        return {
+            "title": "Interstellar",
+            "year": 2014,
+            "language": "el",
+            "episodes": [{"episode_name": "Interstellar", "state": "requestable", "source": "embedded"}],
+            "summary": {"available": 0, "requestable": 1, "unavailable": 0},
+        }
+
+    async def fake_caps():
+        return {"max_episodes": 30, "languages": ["el"], "can_retranslate": True}
+
+    monkeypatch.setattr(subtitles, "find_library_titles", fake_find)
+    monkeypatch.setattr(type(omnisub), "configured", property(lambda self: True))
+    monkeypatch.setattr(omnisub, "lookup", fake_lookup)
+    monkeypatch.setattr(omnisub, "capabilities", fake_caps)
+
+    respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_sub_1"}',
+                    '{"event_type":"interaction.completed","interaction":{"id":"int_sub_1",'
+                    '"status":"requires_action","steps":[{"type":"function_call",'
+                    '"id":"call_sub_1","name":"check_subtitles","arguments":{"title":"Interstellar"}}]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_sub_2"}',
+                    '{"event_type":"interaction.completed","interaction":{"id":"int_sub_2",'
+                    '"status":"requires_action","steps":[{"type":"function_call",'
+                    '"id":"call_sub_2","name":"request_subtitles","arguments":{"title":"Interstellar","media_type":"movie"}}]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"step.delta","index":0,"delta":{"text":"Ετοίμασα το αίτημα ελληνικών υποτίτλων για το Interstellar."}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_sub_3","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    response = as_viewer.post("/api/chat/stream", json={"message": "Interstellar"})
+    assert response.status_code == 200
+
+    events = parse_sse(response.text)
+    card = next(e for e in events if e["type"] == "confirmation")
+    assert card["kind"] == "request_subtitles"
+    assert card["payload"]["subtitle"]["title"] == "Interstellar"
+    assert card["payload"]["subtitle"]["media_type"] == "movie"
+    text = "".join(e["text"] for e in events if e["type"] == "text")
+    assert "Interstellar" in text
+    assert "tool-round cap" not in text
+
+
+@respx.mock
+def test_chat_flow_wrapup_turn_after_max_rounds_avoids_cap_error(as_viewer, monkeypatch):
+    """If tool rounds reach MAX_TOOL_ROUNDS, a final tool-less wrap-up turn finishes cleanly."""
+    from app import subtitles
+    from app.agent import loop as loop_module
+    from app.integrations.omnisub import omnisub
+
+    monkeypatch.setattr(loop_module, "MAX_TOOL_ROUNDS", 2)
+
+    interstellar = {
+        "key": "movie:157336",
+        "media_type": "movie",
+        "title": "Interstellar",
+        "year": 2014,
+        "tmdb_id": 157336,
+        "tvdb_id": None,
+        "has_file": True,
+        "poster": None,
+        "seasons": [],
+    }
+
+    async def fake_find(query, media_type=None, year=None, limit=4):
+        return [interstellar]
+
+    async def fake_lookup(body):
+        return {
+            "title": "Interstellar",
+            "year": 2014,
+            "language": "el",
+            "episodes": [{"episode_name": "Interstellar", "state": "requestable", "source": "embedded"}],
+            "summary": {"available": 0, "requestable": 1, "unavailable": 0},
+        }
+
+    async def fake_caps():
+        return {"max_episodes": 30, "languages": ["el"]}
+
+    monkeypatch.setattr(subtitles, "find_library_titles", fake_find)
+    monkeypatch.setattr(type(omnisub), "configured", property(lambda self: True))
+    monkeypatch.setattr(omnisub, "lookup", fake_lookup)
+    monkeypatch.setattr(omnisub, "capabilities", fake_caps)
+
+    respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_w_1"}',
+                    '{"event_type":"interaction.completed","interaction":{"id":"int_w_1",'
+                    '"status":"requires_action","steps":[{"type":"function_call",'
+                    '"id":"call_w_1","name":"check_subtitles","arguments":{"title":"Interstellar"}}]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_w_2"}',
+                    '{"event_type":"interaction.completed","interaction":{"id":"int_w_2",'
+                    '"status":"requires_action","steps":[{"type":"function_call",'
+                    '"id":"call_w_2","name":"request_subtitles","arguments":{"title":"Interstellar"}}]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"step.delta","index":0,"delta":{"text":"Πάτα Επιβεβαίωση στην κάρτα για το Interstellar."}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_w_3","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    response = as_viewer.post("/api/chat/stream", json={"message": "Interstellar subtitles"})
+    assert response.status_code == 200
+    events = parse_sse(response.text)
+    assert any(e["type"] == "confirmation" and e["kind"] == "request_subtitles" for e in events)
+    text = "".join(e["text"] for e in events if e["type"] == "text")
+    assert "Interstellar" in text
+    assert "tool-round cap" not in text
+
+    wrapup_body = json.loads(respx.calls[2].request.content)
+    assert "tools" not in wrapup_body
+
+
+@respx.mock
+def test_chat_flow_duplicate_tool_call_short_circuits(as_viewer, monkeypatch):
+    """Repeated identical tool calls return duplicate_tool_call without re-running the handler."""
+    from app import subtitles
+    from app.integrations.omnisub import omnisub
+
+    calls = 0
+
+    async def fake_find(query, media_type=None, year=None, limit=4):
+        nonlocal calls
+        calls += 1
+        return []
+
+    monkeypatch.setattr(subtitles, "find_library_titles", fake_find)
+    monkeypatch.setattr(type(omnisub), "configured", property(lambda self: True))
+
+    respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_dup_1"}',
+                    '{"event_type":"interaction.completed","interaction":{"id":"int_dup_1",'
+                    '"status":"requires_action","steps":[{"type":"function_call",'
+                    '"id":"call_dup_1","name":"check_subtitles","arguments":{"title":"UnknownFilm"}}]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_dup_2"}',
+                    '{"event_type":"interaction.completed","interaction":{"id":"int_dup_2",'
+                    '"status":"requires_action","steps":[{"type":"function_call",'
+                    '"id":"call_dup_2","name":"check_subtitles","arguments":{"title":"UnknownFilm"}}]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"step.delta","index":0,"delta":{"text":"Δεν βρέθηκε στον server."}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_dup_3","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    response = as_viewer.post("/api/chat/stream", json={"message": "Subs for UnknownFilm"})
+    assert response.status_code == 200
+    assert calls == 1
+    follow_up = json.loads(respx.calls[2].request.content)
+    dup_payload = json.loads(follow_up["input"][0]["result"][0]["text"])
+    assert "already run in this turn" in dup_payload["error"]
+
+
+

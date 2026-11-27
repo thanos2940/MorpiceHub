@@ -1,0 +1,266 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { Link } from "react-router-dom";
+
+import { api, ApiError, PIN_PENDING } from "../api";
+import { useAuth } from "../auth";
+import { AlertIcon, BookIcon, CheckIcon, Spinner } from "../components/Icons";
+import { BrandMark } from "../components/Layout";
+import { Segmented } from "../components/Segmented";
+import { isStandalone } from "../utils/platform";
+
+// "handoff": Plex approved the sign-in in a browser that did not start it —
+// typically Safari, when the sign-in began in the home-screen app. The app
+// itself completes the login; this window only needs to say so.
+type Phase = "idle" | "waiting" | "denied" | "failed" | "handoff";
+
+const POLL_INTERVAL = 2000;
+const POLL_TIMEOUT = 5 * 60 * 1000;
+
+export default function LoginPage() {
+  const { t, i18n } = useTranslation();
+  const { refresh } = useAuth();
+  const [phase, setPhase] = useState<Phase>("idle");
+  const [authUrl, setAuthUrl] = useState<string | null>(null);
+  const timer = useRef<number | null>(null);
+  const cancelled = useRef(false);
+  const tickNow = useRef<(() => void) | null>(null);
+  const onCallback = window.location.pathname.endsWith("/auth/callback");
+
+  const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
+
+  const stopPolling = useCallback(() => {
+    cancelled.current = true;
+    if (timer.current !== null) {
+      window.clearTimeout(timer.current);
+      timer.current = null;
+    }
+  }, []);
+
+  useEffect(() => stopPolling, [stopPolling]);
+
+  /**
+   * Poll the claim endpoint until Plex reports the PIN approved.
+   *
+   * A self-scheduling chain rather than `setInterval`: the PIN is single-use,
+   * so a claim that outlives the interval and gets a second request stacked on
+   * top means one of the two loses the race and reports "sign-in didn't
+   * complete" over a login that actually succeeded.
+   */
+  const startPolling = useCallback(() => {
+    stopPolling();
+    cancelled.current = false;
+    const startedAt = Date.now();
+
+    const tick = async () => {
+      if (cancelled.current) return;
+
+      if (Date.now() - startedAt > POLL_TIMEOUT) {
+        stopPolling();
+        setPhase("failed");
+        return;
+      }
+
+      try {
+        const result = await api.claimLogin();
+        if (cancelled.current) return;
+        if (result !== PIN_PENDING) {
+          stopPolling();
+          await refresh();
+          return;
+        }
+        // PIN_PENDING: the user has not approved in Plex yet. Keep waiting.
+      } catch (error) {
+        if (cancelled.current) return;
+        // A dropped connection mid-flow is not a rejected login — the Plex tab
+        // may still be open and about to be approved, so keep polling.
+        if (error instanceof ApiError) {
+          if (error.status === 403) {
+            stopPolling();
+            setPhase("denied");
+            return;
+          }
+          if (error.status === 400) {
+            // No sign-in in progress *here*. Landing on the callback like
+            // that means another window (the installed app) started it.
+            stopPolling();
+            setPhase(onCallback ? "handoff" : "failed");
+            return;
+          }
+        }
+      }
+
+      if (cancelled.current) return;
+      timer.current = window.setTimeout(() => void tick(), POLL_INTERVAL);
+    };
+
+    // First attempt runs straight away: on the same-tab return from Plex the
+    // PIN is usually already approved, and waiting 2s to find that out reads
+    // as the app being slow.
+    tickNow.current = () => {
+      if (timer.current !== null) window.clearTimeout(timer.current);
+      timer.current = null;
+      void tick();
+    };
+    void tick();
+  }, [refresh, stopPolling, onCallback]);
+
+  // Coming back from the Plex window: check at once rather than on the next
+  // two-second beat, so the app is signed in by the time it is on screen.
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === "visible" && !cancelled.current) tickNow.current?.();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, []);
+
+  // A same-tab return from Plex lands on /auth/callback: claim immediately.
+  useEffect(() => {
+    if (onCallback) {
+      setPhase("waiting");
+      startPolling();
+    }
+  }, [startPolling, onCallback]);
+
+  const signIn = useCallback(async () => {
+    setPhase("waiting");
+    try {
+      const { auth_url } = await api.startLogin();
+      setAuthUrl(auth_url);
+      // The installed app signs in within its own window: Plex opens in the
+      // app's in-app browser and its redirect comes straight back here, with
+      // this app's cookies. Opening a new window would hand the approval to
+      // Safari instead, which does not share them.
+      if (isStandalone()) {
+        window.location.href = auth_url;
+        return;
+      }
+      // Not "noopener" in the features: with it, window.open always returns
+      // null, which made the fallback below fire every time and open Plex in
+      // this tab as well as the new one. Cutting the opener link by hand
+      // keeps the same protection.
+      const opened = window.open(auth_url, "_blank");
+      if (!opened) {
+        window.location.href = auth_url;
+        return;
+      }
+      opened.opener = null;
+      startPolling();
+    } catch {
+      setPhase("failed");
+    }
+  }, [startPolling]);
+
+  return (
+    <div className="mx-auto flex min-h-full w-full max-w-md flex-col px-6 pb-[calc(var(--safe-bottom)+24px)] pt-[calc(var(--safe-top)+40px)] sm:justify-center sm:py-12">
+      {/* Welcome */}
+      <div className="flex flex-1 flex-col items-center justify-center text-center animate-fade-up sm:flex-none">
+        <BrandMark size={84} />
+        <h1 className="mt-7 text-large font-bold text-label">
+          Morpice<span className="text-accent-text">Hub</span>
+        </h1>
+        <p className="mt-2 text-title3 font-semibold text-label">{t("login.tagline")}</p>
+        <p className="mt-3 max-w-sm text-body text-label-2">{t("login.blurb")}</p>
+      </div>
+
+      {/* Actions, within thumb reach */}
+      <div className="mt-10 w-full animate-fade-up [animation-delay:80ms]">
+        {phase === "denied" && (
+          <div className="mb-4 flex gap-3 rounded-[16px] bg-danger/[0.1] p-4 text-left animate-fade-down">
+            <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-danger" />
+            <p className="text-subhead text-label">{t("login.denied")}</p>
+          </div>
+        )}
+
+        {phase === "failed" && (
+          <div className="mb-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4 text-left animate-fade-down">
+            <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+            <p className="text-subhead text-label">{t("login.failed")}</p>
+          </div>
+        )}
+
+        {phase === "handoff" ? (
+          <div className="flex flex-col items-center text-center animate-fade-up">
+            <span className="flex h-14 w-14 items-center justify-center rounded-full tile-green">
+              <CheckIcon className="h-7 w-7 [stroke-width:2.4]" />
+            </span>
+            <h2 className="mt-4 text-title3 font-semibold text-label">{t("login.handoffTitle")}</h2>
+            <p className="mt-2 text-body text-label-2">{t("login.handoffBody")}</p>
+            <button
+              type="button"
+              onClick={() => void signIn()}
+              className="btn btn-lg btn-gray mt-6 w-full"
+            >
+              {t("login.signInHere")}
+            </button>
+          </div>
+        ) : phase === "waiting" ? (
+          <div className="flex flex-col items-center gap-3 text-center">
+            <div className="flex items-center gap-2.5 py-2 text-body font-semibold text-label">
+              <Spinner className="h-5 w-5 text-accent-text" />
+              <span>{t("login.connecting")}</span>
+            </div>
+            <p className="text-subhead text-label-2">{t("login.openedTab")}</p>
+            {authUrl && (
+              <a
+                href={authUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn btn-lg btn-gray mt-2 w-full"
+              >
+                {lang === "el" ? "Άνοιξε το Plex ξανά" : "Open Plex Sign-In"}
+              </a>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                stopPolling();
+                setPhase("idle");
+              }}
+              className="btn btn-plain"
+            >
+              {t("login.retry")}
+            </button>
+          </div>
+        ) : (
+          <>
+            <button
+              type="button"
+              onClick={() => void signIn()}
+              className="btn btn-lg btn-filled w-full"
+            >
+              <svg viewBox="0 0 24 24" className="h-4 w-4 fill-current" aria-hidden="true">
+                <path d="M8 5l11 7-11 7z" />
+              </svg>
+              <span>{t("login.signIn")}</span>
+            </button>
+            <p className="mt-3 px-4 text-center text-footnote text-label-2">
+              {lang === "el"
+                ? "Συνδέσου με τον δωρεάν λογαριασμό Plex που έλαβε την πρόσκληση."
+                : "Sign in with the free Plex account that was invited to Morpice."}
+            </p>
+          </>
+        )}
+
+        <div className="mt-6 flex justify-center">
+          <Link to="/guides" className="btn btn-plain">
+            <BookIcon className="h-5 w-5" />
+            <span className="text-body">{t("login.guestGuides")}</span>
+          </Link>
+        </div>
+
+        <Segmented
+          className="mx-auto mt-6 max-w-[260px]"
+          label={lang === "el" ? "Γλώσσα" : "Language"}
+          value={lang}
+          onChange={(code) => void i18n.changeLanguage(code)}
+          options={[
+            { value: "el", label: "Ελληνικά" },
+            { value: "en", label: "English" },
+          ]}
+        />
+      </div>
+    </div>
+  );
+}

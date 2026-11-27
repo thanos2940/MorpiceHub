@@ -1,0 +1,260 @@
+/**
+ * MorpiceHub PWA Service Worker
+ * Provides offline shell caching, instant load, and PWA installability on iOS and Android.
+ */
+
+// Bump on deploy when the shell itself changes. `activate` deletes every cache
+// that is not this one, so a bump is what actually evicts a stale offline
+// shell — with a constant name the cleanup loop below could never match
+// anything and old entries lived forever.
+const CACHE_NAME = "morpicehub-pwa-v7";
+const SCOPE_PATH = new URL(self.registration.scope).pathname.replace(/\/$/, "");
+const STATIC_ASSETS = [
+  `${SCOPE_PATH}/`,
+  `${SCOPE_PATH}/index.html`,
+  `${SCOPE_PATH}/manifest.webmanifest`,
+  `${SCOPE_PATH}/manifest.json`,
+  `${SCOPE_PATH}/icons/icon-192.png`,
+  `${SCOPE_PATH}/icons/icon-512.png`,
+  `${SCOPE_PATH}/icons/icon-maskable-192.png`,
+  `${SCOPE_PATH}/icons/icon-maskable-512.png`,
+  `${SCOPE_PATH}/icons/apple-touch-icon.png`,
+  `${SCOPE_PATH}/apple-touch-icon.png`,
+  `${SCOPE_PATH}/favicon-32x32.png`,
+  `${SCOPE_PATH}/favicon.ico`,
+];
+
+// Install: precache core app shell AND bundled Vite assets.
+self.addEventListener("install", (event) => {
+  event.waitUntil(
+    caches.open(CACHE_NAME).then(async (cache) => {
+      // 1. Precache static assets one at a time for resiliency
+      await Promise.all(
+        STATIC_ASSETS.map(async (asset) => {
+          try {
+            await cache.add(new Request(asset, { cache: "reload" }));
+          } catch (err) {
+            console.warn("[SW] Could not precache", asset, err);
+          }
+        })
+      );
+
+      // 2. Discover and precache entry JS/CSS bundles referenced in index.html
+      // This guarantees the app shell scripts/styles are cached before first offline use.
+      try {
+        const indexResponse =
+          (await cache.match(`${SCOPE_PATH}/index.html`)) ||
+          (await fetch(`${SCOPE_PATH}/index.html`, { cache: "reload" }));
+        if (indexResponse && indexResponse.ok) {
+          const htmlText = await indexResponse.clone().text();
+          const bundleUrls = new Set();
+          const regex = /(?:src|href)=["']([^"']+\/assets\/[^"']+)["']/g;
+          let match;
+          while ((match = regex.exec(htmlText)) !== null) {
+            bundleUrls.add(match[1]);
+          }
+          await Promise.all(
+            Array.from(bundleUrls).map(async (bundleUrl) => {
+              try {
+                await cache.add(new Request(bundleUrl, { cache: "reload" }));
+              } catch (err) {
+                console.warn("[SW] Could not precache discovered bundle", bundleUrl, err);
+              }
+            })
+          );
+        }
+      } catch (err) {
+        console.warn("[SW] Could not parse index.html for bundle precaching", err);
+      }
+    })
+  );
+  self.skipWaiting();
+});
+
+// Activate: clean up outdated caches
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    caches.keys().then((keys) => {
+      return Promise.all(
+        keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))
+      );
+    }).then(() => self.clients.claim())
+  );
+});
+
+// Fetch routing
+self.addEventListener("fetch", (event) => {
+  const { request } = event;
+  const url = new URL(request.url);
+
+  // Skip non-GET requests or non-HTTP protocols
+  if (request.method !== "GET" || !url.protocol.startsWith("http")) {
+    return;
+  }
+
+  // 1. API calls & SSE streams: Network-only
+  if (
+    url.pathname.includes("/api/") ||
+    url.pathname.endsWith("/api") ||
+    url.pathname === `${SCOPE_PATH}/api`
+  ) {
+    event.respondWith(
+      fetch(request).catch(() => {
+        return new Response(
+          JSON.stringify({ error: "offline", detail: "Network unavailable" }),
+          { status: 503, headers: { "Content-Type": "application/json" } }
+        );
+      })
+    );
+    return;
+  }
+
+  // 2. Navigation requests (SPA page loads): Network-first with /index.html fallback
+  if (request.mode === "navigate") {
+    event.respondWith(
+      fetch(request)
+        .then((response) => {
+          if (response.ok) {
+            const contentType = response.headers.get("content-type") || "";
+            // Only cache valid HTML pages under navigation requests
+            if (contentType.includes("text/html")) {
+              const clone = response.clone();
+              caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
+            }
+          }
+          return response;
+        })
+        .catch(async () => {
+          const cached = await caches.match(request, { ignoreSearch: true });
+          if (cached) return cached;
+          const fallback =
+            (await caches.match(`${SCOPE_PATH}/index.html`, { ignoreSearch: true })) ||
+            (await caches.match(`${SCOPE_PATH}/`, { ignoreSearch: true })) ||
+            (await caches.match("/index.html", { ignoreSearch: true })) ||
+            (await caches.match("/", { ignoreSearch: true }));
+          if (fallback) return fallback;
+          return new Response("MorpiceHub is currently offline.", {
+            status: 503,
+            headers: { "Content-Type": "text/plain; charset=utf-8" },
+          });
+        })
+    );
+    return;
+  }
+
+  // 3. Static assets (Vite /assets/ bundle, icons, fonts, images): Cache-first with network fallback
+  const isStaticAsset =
+    url.pathname.includes("/assets/") ||
+    url.pathname.includes("/icons/") ||
+    /\.(?:js|css|png|jpg|jpeg|svg|webp|woff2?|ico)$/i.test(url.pathname) ||
+    url.hostname === "fonts.gstatic.com";
+
+  const isExcludedFromCacheFirst =
+    url.pathname.endsWith("/sw.js") ||
+    url.pathname.includes("manifest.");
+
+  if (isStaticAsset && !isExcludedFromCacheFirst) {
+    event.respondWith(
+      caches.match(request, { ignoreSearch: true }).then((cached) => {
+        if (cached) return cached;
+        return fetch(request)
+          .then((networkResponse) => {
+            const contentType = networkResponse.headers.get("content-type") || "";
+            // Never cache HTML responses as static JS/CSS/image assets
+            if (networkResponse.ok && !contentType.includes("text/html")) {
+              const clone = networkResponse.clone();
+              caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
+            }
+            return networkResponse;
+          })
+          .catch(() => {
+            return new Response(null, { status: 503, statusText: "Offline" });
+          });
+      })
+    );
+    return;
+  }
+
+  // 4. Default: Stale-while-revalidate with offline resilience (manifests, fonts CSS, etc.)
+  event.respondWith(
+    caches.match(request, { ignoreSearch: true }).then((cached) => {
+      const fetchPromise = fetch(request)
+        .then((networkResponse) => {
+          if (networkResponse.ok) {
+            const contentType = networkResponse.headers.get("content-type") || "";
+            // Guard against caching HTML responses for non-HTML/manifest requests
+            if (
+              !contentType.includes("text/html") ||
+              url.pathname.endsWith(".html") ||
+              url.pathname.endsWith("/")
+            ) {
+              const clone = networkResponse.clone();
+              caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
+            }
+          }
+          return networkResponse;
+        })
+        .catch(() => {
+          return cached || new Response(null, { status: 503, statusText: "Offline" });
+        });
+      return cached || fetchPromise;
+    })
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Push notifications
+// ---------------------------------------------------------------------------
+// The hub sends {title, body, url, tag}, encrypted to this device. `url` is an
+// in-app path ("/requests"). iOS requires every push to show a notification.
+
+self.addEventListener("push", (event) => {
+  let data = {};
+  try {
+    data = event.data ? event.data.json() : {};
+  } catch {
+    data = { body: event.data ? event.data.text() : "" };
+  }
+  const path = typeof data.url === "string" && data.url.startsWith("/") ? data.url : "/";
+
+  event.waitUntil(
+    (async () => {
+      await self.registration.showNotification(data.title || "MorpiceHub", {
+        body: data.body || "",
+        icon: `${SCOPE_PATH}/icons/icon-192.png`,
+        badge: `${SCOPE_PATH}/icons/icon-192.png`,
+        tag: data.tag || undefined,
+        data: { path },
+      });
+      // The red number on the Home Screen icon: how many are waiting. The
+      // app clears it when opened.
+      if (self.navigator.setAppBadge) {
+        try {
+          const shown = await self.registration.getNotifications();
+          await self.navigator.setAppBadge(shown.length || 1);
+        } catch {
+          /* badges are optional */
+        }
+      }
+    })()
+  );
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const path = (event.notification.data && event.notification.data.path) || "/";
+
+  event.waitUntil(
+    (async () => {
+      const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+      const open = windows.find((client) => client.url.startsWith(self.registration.scope));
+      if (open) {
+        // Route inside the running app instead of reloading it.
+        await open.focus();
+        open.postMessage({ type: "open-path", path });
+        return;
+      }
+      await self.clients.openWindow(`${SCOPE_PATH}${path}`);
+    })()
+  );
+});

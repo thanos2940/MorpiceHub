@@ -1,0 +1,131 @@
+import { Component, type ErrorInfo, type ReactNode } from "react";
+
+import i18n from "i18next";
+
+import { api } from "../api";
+import { AlertIcon } from "./Icons";
+
+interface Props {
+  children: ReactNode;
+  /** Changing this clears the error — used to recover on navigation. */
+  resetKey?: string;
+}
+
+interface State {
+  error: Error | null;
+  ownerName: string;
+}
+
+const COPY = {
+  el: {
+    title: "Κάτι χάλασε σε αυτή τη σελίδα",
+    blurb: (owner: string) =>
+      `Δεν φταις εσύ. Δοκίμασε ξανά — αν συνεχίσει, στείλε μήνυμα στον ${owner}.`,
+    retry: "Δοκίμασε ξανά",
+    reload: "Άνοιξε την εφαρμογή από την αρχή",
+  },
+  en: {
+    title: "Something broke on this page",
+    blurb: (owner: string) =>
+      `It's not you. Try again — if it keeps happening, message ${owner}.`,
+    retry: "Try again",
+    reload: "Restart the app",
+  },
+};
+
+/**
+ * Without this, a render error anywhere blanks the whole app: React unmounts
+ * the tree and the user is left staring at the background colour with no way
+ * back. The message deliberately avoids naming the failure — the people using
+ * this hub can't act on a stack trace, and it goes to the console anyway.
+ */
+export default class ErrorBoundary extends Component<Props, State> {
+  state: State = { error: null, ownerName: "Thanos" };
+  private mounted = false;
+
+  static getDerivedStateFromError(error: Error): Partial<State> {
+    return { error };
+  }
+
+  componentDidMount() {
+    this.mounted = true;
+    void api
+      .config()
+      .then((cfg) => {
+        if (this.mounted && cfg.owner_name) {
+          this.setState({ ownerName: cfg.owner_name });
+        }
+      })
+      .catch(() => {
+        /* fallback owner name remains "Thanos" */
+      });
+  }
+
+  componentWillUnmount() {
+    this.mounted = false;
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error("Render error caught by ErrorBoundary:", error, info);
+  }
+
+  componentDidUpdate(prev: Props) {
+    // Navigating away from a broken page should give the user a working app
+    // again rather than a sticky error screen.
+    if (this.state.error && prev.resetKey !== this.props.resetKey) {
+      this.setState({ error: null });
+    }
+  }
+
+  render() {
+    if (!this.state.error) return this.props.children;
+
+    const lang = i18n.language === "el" ? "el" : "en";
+    const copy = COPY[lang];
+    const owner = this.state.ownerName || "Thanos";
+    const title = i18n.isInitialized
+      ? i18n.t("errorBoundary.title", { defaultValue: copy.title })
+      : copy.title;
+    const blurb = i18n.isInitialized
+      ? i18n.t("errorBoundary.blurb", { owner, defaultValue: copy.blurb(owner) })
+      : copy.blurb(owner);
+    const retry = i18n.isInitialized
+      ? i18n.t("errorBoundary.retry", { defaultValue: copy.retry })
+      : copy.retry;
+    const reload = i18n.isInitialized
+      ? i18n.t("errorBoundary.reload", { defaultValue: copy.reload })
+      : copy.reload;
+
+    return (
+      <div className="flex min-h-0 flex-1 items-center justify-center p-6 pt-[calc(var(--safe-top)+24px)]">
+        <div className="flex w-full max-w-sm flex-col items-center text-center">
+          <span className="flex h-16 w-16 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
+            <AlertIcon className="h-8 w-8" />
+          </span>
+
+          <h2 className="mt-5 text-title3 font-semibold text-label">{title}</h2>
+          <p className="mt-2 text-body text-label-2">{blurb}</p>
+
+          <div className="mt-8 flex w-full flex-col gap-2.5">
+            <button
+              type="button"
+              onClick={() => this.setState({ error: null })}
+              className="btn btn-lg btn-filled w-full"
+            >
+              {retry}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                window.location.href = import.meta.env.BASE_URL || "/";
+              }}
+              className="btn btn-lg btn-gray w-full"
+            >
+              {reload}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+}

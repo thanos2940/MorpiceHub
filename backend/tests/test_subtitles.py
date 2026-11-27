@@ -1,0 +1,839 @@
+"""Greek subtitles on demand: the assistant tools, the /subtitles API and the poller.
+
+Omnisub itself is faked at the client boundary; what is under test is the hub's
+side of the contract — the confirmation gate, de-duplication, whole-show
+batches, retranslation, timing fixes, notifications, and refreshing Plex
+exactly once per finished episode.
+"""
+
+import asyncio
+import json
+import sys
+
+import httpx
+import pytest
+from sqlmodel import select
+
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+from app import subtitles
+from app.agent import loop as loop_module
+from app.agent.handlers import ToolContext, check_subtitles
+from app.agent.loop import execute_confirmation, pending
+from app.agent.tools import TOOL_DECLARATIONS, WRITE_TOOLS
+from app.config import settings
+from app.integrations import omnisub as omnisub_module
+from app.integrations.omnisub import OmnisubError, omnisub
+from app.integrations.plex import plex
+from app.models import SubtitleRequest
+
+SEVERANCE = {
+    "key": "show:371980",
+    "media_type": "show",
+    "title": "Severance",
+    "year": 2022,
+    "tmdb_id": 95396,
+    "tvdb_id": 371980,
+    "has_file": True,
+    "poster": "https://img/severance.jpg",
+    "seasons": [
+        {"season": 1, "episode_file_count": 9, "episode_count": 9},
+        {"season": 2, "episode_file_count": 3, "episode_count": 10},
+    ],
+}
+
+
+def _episode(n, state, **extra):
+    return {"episode_name": f"S01E{n:02d}", "season": 1, "episode": n, "title": f"Ep {n}",
+            "state": state, **extra}
+
+
+LOOKUP = {
+    "title": "Severance",
+    "year": 2022,
+    "language": "el",
+    "episodes": [
+        _episode(1, "available", detail="Severance.S01E01.el.srt"),
+        _episode(2, "requestable", source="sidecar"),
+        _episode(3, "requestable", source="embedded"),
+        _episode(4, "unavailable", detail="image_subtitles_only"),
+    ],
+    "summary": {"available": 1, "requestable": 2, "unavailable": 1},
+}
+
+CREATED = {
+    "id": "od-1",
+    "status": "in_progress",
+    "title": "Severance",
+    "year": 2022,
+    "language": "el",
+    "summary": {"queued": 1, "extracting": 1},
+    "episodes": [_episode(2, "queued"), _episode(3, "extracting")],
+}
+
+
+OVERVIEW = {
+    "title": "Severance",
+    "year": 2022,
+    "language": "el",
+    "episodes": [],
+    "seasons": [
+        {"season": 1, "episodes": 9, "downloaded": 9, "with_subtitle": 9},
+        {"season": 2, "episodes": 10, "downloaded": 3, "with_subtitle": 1},
+        {"season": 3, "episodes": 8, "downloaded": 4, "with_subtitle": 0},
+    ],
+}
+
+
+@pytest.fixture
+def fake_omnisub(monkeypatch):
+    """Omnisub answering from canned data; records every call it receives."""
+    state = {"calls": [], "lookup": LOOKUP, "overview": OVERVIEW, "created": CREATED, "status": None,
+             "caps": {"max_episodes": 30}, "shifted": {"files": ["x.el.srt"], "total_offset_ms": None}}
+    monkeypatch.setattr(omnisub, "base_url", "http://omnisub:8000")
+
+    async def lookup(query):
+        state["calls"].append(("lookup", query))
+        return state["overview"] if query.get("season") is None and query["media_type"] == "series" \
+            else state["lookup"]
+
+    async def request_subtitles(query):
+        state["calls"].append(("request", query))
+        created = state["created"]
+        return {**created, "id": f"od-{len(_requests(state))}"} if query.get("season") else created
+
+    async def get_request(request_id):
+        state["calls"].append(("get", request_id))
+        return state["status"]
+
+    async def capabilities():
+        return state["caps"]
+
+    async def shift(query):
+        state["calls"].append(("shift", query))
+        return state["shifted"]
+
+    async def find(query, media_type=None, year=None, limit=4):
+        return [SEVERANCE]
+
+    monkeypatch.setattr(omnisub, "lookup", lookup)
+    monkeypatch.setattr(omnisub, "request_subtitles", request_subtitles)
+    monkeypatch.setattr(omnisub, "get_request", get_request)
+    monkeypatch.setattr(omnisub, "capabilities", capabilities)
+    monkeypatch.setattr(omnisub, "shift", shift)
+    monkeypatch.setattr(subtitles, "find_library_titles", find)
+    return state
+
+
+@pytest.fixture
+def pushes(monkeypatch):
+    """Every subtitle notification that would be sent."""
+    from app import push
+
+    sent: list[dict] = []
+
+    async def notify(user_id, kind, title, scope, request_id, *, done=0, total=0):
+        sent.append({"user": user_id, "kind": kind, "title": title, "scope": scope,
+                     "id": request_id, "done": done, "total": total})
+
+    monkeypatch.setattr(push, "notify_subtitles", notify)
+    monkeypatch.setattr(push, "locale_of", lambda user_id: "el")
+    return sent
+
+
+@pytest.fixture
+def fake_plex(monkeypatch):
+    refreshed: list[str] = []
+    monkeypatch.setattr(plex, "base_url", "http://plex:32400")
+
+    async def search(query, limit=8):
+        return [{"title": "Severance", "year": 2022, "media_type": "show", "rating_key": "show-rk"}]
+
+    async def episode_keys(show_key, season, episodes):
+        assert show_key == "show-rk"
+        return [f"ep-{season}-{e}" for e in episodes]
+
+    async def refresh_item(rating_key):
+        refreshed.append(rating_key)
+
+    monkeypatch.setattr(plex, "search", search)
+    monkeypatch.setattr(plex, "episode_keys", episode_keys)
+    monkeypatch.setattr(plex, "refresh_item", refresh_item)
+    return refreshed
+
+
+def _requests(state):
+    return [c[1] for c in state["calls"] if c[0] == "request"]
+
+
+# --------------------------------------------------------------------------
+# The confirmation gate
+# --------------------------------------------------------------------------
+
+def test_request_subtitles_is_a_gated_write_tool():
+    declared = {tool["name"] for tool in TOOL_DECLARATIONS}
+    assert {"check_subtitles", "request_subtitles"} <= declared
+    assert "request_subtitles" in WRITE_TOOLS
+    assert "check_subtitles" not in WRITE_TOOLS
+
+
+async def test_the_model_calling_request_subtitles_only_prepares_a_card(viewer, db, fake_omnisub):
+    ctx = ToolContext(user=viewer, session=db)
+    output = await loop_module._dispatch(ctx, "request_subtitles", {"title": "Severance", "season": 1})
+
+    card = output["confirmation"]
+    assert card["kind"] == "request_subtitles"
+    # Only what can actually be made; the rest is reported, not requested.
+    assert card["episodes"] == [2, 3]
+    assert card["skipped"] == {"available": 1, "unavailable": 1}
+    assert _requests(fake_omnisub) == []
+    assert db.exec(select(SubtitleRequest)).all() == []
+
+
+async def test_confirming_files_exactly_one_request(viewer, db, fake_omnisub):
+    ctx = ToolContext(user=viewer, session=db)
+    prepared = await loop_module._dispatch(ctx, "request_subtitles", {"title": "Severance", "season": 1})
+    token = pending.add(viewer.id, 1, prepared["confirmation"])
+
+    first = await execute_confirmation(ctx, token, None)
+    second = await execute_confirmation(ctx, token, None)
+
+    assert first["ok"] is True
+    assert "Severance" in first["message"] and "σεζόν 1" in first["message"]
+    assert second["ok"] is False
+    [sent] = _requests(fake_omnisub)
+    assert sent["media_type"] == "series"
+    assert sent["tvdb_id"] == 371980
+    assert sent["season"] == 1
+    assert sent["episodes"] == [2, 3]
+    assert sent["requested_by"] == "nikos"
+
+    [row] = db.exec(select(SubtitleRequest)).all()
+    assert (row.omnisub_id, row.status, row.user_id) == ("od-1", "in_progress", viewer.id)
+
+
+async def test_no_season_means_the_whole_show_on_one_card(viewer, db, fake_omnisub):
+    ctx = ToolContext(user=viewer, session=db)
+    output = await loop_module._dispatch(ctx, "request_subtitles", {"title": "Severance"})
+    card = output["confirmation"]
+    assert card["whole_show"] is True
+    # Season 1 is complete; 2 and 3 have missing episodes.
+    assert card["seasons"] == [{"season": 2, "episodes": 2}, {"season": 3, "episodes": 4}]
+    assert card["total"] == 6
+    assert _requests(fake_omnisub) == []
+
+
+async def test_confirming_a_whole_show_files_one_batch(viewer, db, fake_omnisub):
+    ctx = ToolContext(user=viewer, session=db)
+    prepared = await loop_module._dispatch(ctx, "request_subtitles", {"title": "Severance"})
+    token = pending.add(viewer.id, 1, prepared["confirmation"])
+    result = await execute_confirmation(ctx, token, None)
+
+    assert result["ok"] is True
+    assert "όλη τη σειρά" in result["message"]
+    assert [q["season"] for q in _requests(fake_omnisub)] == [2, 3]
+    rows = db.exec(select(SubtitleRequest)).all()
+    assert len(rows) == 2 and len({r.batch_id for r in rows}) == 1 and rows[0].batch_id
+
+
+async def test_a_whole_show_chunks_seasons_over_the_episode_cap(viewer, db, fake_omnisub):
+    fake_omnisub["caps"] = {"max_episodes": 2}
+    fake_omnisub["overview"] = {**OVERVIEW, "seasons": [
+        {"season": 1, "episodes": 4, "downloaded": 4, "with_subtitle": 0}]}
+    fake_omnisub["lookup"] = {**LOOKUP, "episodes": [_episode(n, "requestable") for n in (1, 2, 3, 4)]}
+    rows, _ = await subtitles.submit_show(db, viewer, SEVERANCE)
+    assert [q["episodes"] for q in _requests(fake_omnisub)] == [[1, 2], [3, 4]]
+    assert len({r.batch_id for r in rows}) == 1
+
+
+async def test_a_complete_show_has_nothing_to_request(viewer, db, fake_omnisub):
+    fake_omnisub["overview"] = {**OVERVIEW, "seasons": [
+        {"season": 1, "episodes": 9, "downloaded": 9, "with_subtitle": 9},
+        {"season": 2, "episodes": 9, "downloaded": 9, "with_subtitle": 9}]}
+    ctx = ToolContext(user=viewer, session=db)
+    output = await loop_module._dispatch(ctx, "request_subtitles", {"title": "Severance"})
+    assert "confirmation" not in output
+    assert output["already_available"] is True
+    with pytest.raises(subtitles.SubtitleError) as exc:
+        await subtitles.submit_show(db, viewer, SEVERANCE)
+    assert exc.value.code == "nothing_to_do"
+
+
+async def test_nothing_requestable_but_greek_there_asks_about_a_retranslation(viewer, db, fake_omnisub):
+    fake_omnisub["lookup"] = {**LOOKUP, "episodes": [
+        _episode(1, "available", detail="x.el.srt", origin="other", retranslatable=True)]}
+    ctx = ToolContext(user=viewer, session=db)
+    output = await loop_module._dispatch(ctx, "request_subtitles", {"title": "Severance", "season": 1})
+    assert "confirmation" not in output
+    assert output["nothing_to_request"] is True
+    assert output["already_available"] is True and output["can_redo"] is True
+    assert "retranslate" in output["note"]
+
+
+# --------------------------------------------------------------------------
+# Retranslation
+# --------------------------------------------------------------------------
+
+REDO_LOOKUP = {**LOOKUP, "episodes": [
+    _episode(1, "available", detail="Severance.S01E01.el.srt", origin="other", retranslatable=True),
+    _episode(2, "available", detail="Severance.S01E02.el.srt", origin="omnisub", retranslatable=True),
+    _episode(3, "available", detail="Severance.S01E03.el.srt", origin="other", retranslatable=False),
+    _episode(4, "requestable", source="sidecar"),
+    _episode(5, "available", detail="embedded_text", origin="embedded", retranslatable=True),
+]}
+
+
+async def test_a_retranslation_card_lists_what_will_be_redone(viewer, db, fake_omnisub):
+    fake_omnisub["lookup"] = REDO_LOOKUP
+    ctx = ToolContext(user=viewer, session=db)
+    output = await loop_module._dispatch(
+        ctx, "request_subtitles", {"title": "Severance", "season": 1, "retranslate": True})
+    card = output["confirmation"]
+    assert card["retranslate"] is True
+    assert card["episodes"] == [1, 2, 4, 5]          # not 3: nothing to translate from
+    assert (card["redo"], card["gaps"], card["replaces_other"], card["beside_embedded"]) == (3, 1, 1, 1)
+    assert card["skipped"] == {"available": 1}
+    public = loop_module._public_confirmation(card)["subtitle"]
+    assert public["retranslate"] is True and public["replaces_other"] == 1
+
+
+async def test_confirming_a_retranslation_sends_the_flag(viewer, db, fake_omnisub):
+    fake_omnisub["lookup"] = REDO_LOOKUP
+    ctx = ToolContext(user=viewer, session=db)
+    prepared = await loop_module._dispatch(
+        ctx, "request_subtitles", {"title": "Severance", "season": 1, "retranslate": True})
+    token = pending.add(viewer.id, 1, prepared["confirmation"])
+    result = await execute_confirmation(ctx, token, None)
+    assert result["ok"] is True
+    assert "νέα μετάφραση" in result["message"]
+    [sent] = _requests(fake_omnisub)
+    assert sent["retranslate"] is True
+    [row] = db.exec(select(SubtitleRequest)).all()
+    assert row.retranslate is True
+
+
+async def test_nothing_redoable_means_no_retranslation_card(viewer, db, fake_omnisub):
+    fake_omnisub["lookup"] = {**LOOKUP, "episodes": [
+        _episode(3, "available", detail="x.el.srt", origin="other", retranslatable=False)]}
+    ctx = ToolContext(user=viewer, session=db)
+    output = await loop_module._dispatch(
+        ctx, "request_subtitles", {"title": "Severance", "season": 1, "retranslate": True})
+    assert "confirmation" not in output and output["nothing_to_redo"] is True
+
+
+async def test_a_retranslation_is_not_a_duplicate_of_a_normal_request(viewer, db, fake_omnisub):
+    first, _ = await subtitles.submit(db, viewer, SEVERANCE, 1, [2, 3])
+    redo, response = await subtitles.submit(db, viewer, SEVERANCE, 1, [2], retranslate=True)
+    assert response is not None and redo.id != first.id
+
+
+# --------------------------------------------------------------------------
+# Timing fix
+# --------------------------------------------------------------------------
+
+def test_fix_subtitle_timing_is_a_gated_write_tool():
+    assert "fix_subtitle_timing" in WRITE_TOOLS
+    assert "fix_subtitle_timing" in {t["name"] for t in TOOL_DECLARATIONS}
+
+
+async def test_timing_fix_prepares_a_card_and_shifts_only_on_confirm(viewer, db, fake_omnisub, fake_plex):
+    fake_omnisub["lookup"] = {**LOOKUP, "episodes": [_episode(3, "available", detail="Severance.S01E03.el.srt")]}
+    ctx = ToolContext(user=viewer, session=db)
+    prepared = await loop_module._dispatch(ctx, "fix_subtitle_timing", {
+        "title": "Severance", "season": 1, "episode": 3, "direction": "early", "amount_ms": 1500})
+    card = prepared["confirmation"]
+    assert (card["kind"], card["direction"], card["amount_ms"]) == ("fix_subtitle_timing", "early", 1500)
+    assert [c for c in fake_omnisub["calls"] if c[0] == "shift"] == []
+
+    token = pending.add(viewer.id, 1, card)
+    result = await execute_confirmation(ctx, token, None)
+    assert result["ok"] is True
+    assert "1,5 δευτ. αργότερα" in result["message"]
+    [(_, sent)] = [c for c in fake_omnisub["calls"] if c[0] == "shift"]
+    # Came early -> shown later: a positive offset.
+    assert (sent["season"], sent["episodes"], sent["offset_ms"]) == (1, [3], 1500)
+    assert fake_plex == ["ep-1-3"]
+
+
+async def test_subtitles_that_came_late_are_moved_earlier(viewer, db, fake_omnisub):
+    fake_omnisub["lookup"] = {**LOOKUP, "episodes": [_episode(3, "available", detail="x.el.srt")]}
+    ctx = ToolContext(user=viewer, session=db)
+    prepared = await loop_module._dispatch(ctx, "fix_subtitle_timing", {
+        "title": "Severance", "season": 1, "episode": 3, "direction": "late", "amount_ms": 500})
+    await execute_confirmation(ctx, pending.add(viewer.id, 1, prepared["confirmation"]), None)
+    [(_, sent)] = [c for c in fake_omnisub["calls"] if c[0] == "shift"]
+    assert sent["offset_ms"] == -500
+
+
+async def test_timing_fix_refuses_embedded_or_missing_subtitles(viewer, db, fake_omnisub):
+    ctx = ToolContext(user=viewer, session=db)
+    fake_omnisub["lookup"] = {**LOOKUP, "episodes": [_episode(3, "available", detail="embedded_text")]}
+    out = await loop_module._dispatch(ctx, "fix_subtitle_timing", {
+        "title": "Severance", "season": 1, "episode": 3, "direction": "late", "amount_ms": 500})
+    assert "confirmation" not in out and "error" in out
+    out = await loop_module._dispatch(ctx, "fix_subtitle_timing", {
+        "title": "Severance", "season": 1, "direction": "late", "amount_ms": 500})
+    assert "episode" in out["error"]
+    out = await loop_module._dispatch(ctx, "fix_subtitle_timing", {
+        "title": "Severance", "season": 1, "episode": 3, "direction": "late", "amount_ms": 90_000})
+    assert "error" in out
+
+
+async def test_check_subtitles_explains_each_episode(viewer, db, fake_omnisub):
+    ctx = ToolContext(user=viewer, session=db)
+    result = await check_subtitles(ctx, title="Severance", season=1)
+    rows = {r["episode"]: r for r in result["episodes"]}
+    assert rows["S01E01"]["status"] == "available"
+    assert rows["S01E02"]["status"] == "requestable"
+    assert "picture-based" in rows["S01E04"]["why"]
+    assert _requests(fake_omnisub) == []
+
+
+async def test_check_subtitles_reports_origin_and_my_waiting_requests(viewer, db, fake_omnisub):
+    fake_omnisub["lookup"] = REDO_LOOKUP
+    fake_omnisub["created"] = {**CREATED, "throughput": {"reason": "quota",
+                                                         "paused_until": "2026-10-31T12:00:00+00:00"},
+                               "episodes": [_episode(2, "queued", queue_position=4)]}
+    await subtitles.submit(db, viewer, SEVERANCE, 1, [2])
+
+    ctx = ToolContext(user=viewer, session=db)
+    result = await check_subtitles(ctx, title="Severance", season=1)
+    rows = {r["episode"]: r for r in result["episodes"]}
+    assert rows["S01E01"]["origin"] == "other" and rows["S01E01"]["can_redo"] is True
+    assert rows["S01E03"]["can_redo"] is False
+    assert "elsewhere" in rows["S01E01"]["why"]
+    [mine] = result["my_requests"]
+    assert mine["status"] == "in_progress"
+    assert mine["still_working"] == [{"episode": "S01E02", "stage": "queued", "place_in_line": 4}]
+    # 12:00 UTC on 31 October (after the clocks went back) is 14:00 in Greece.
+    assert "today's limit" in mine["why_waiting"] and "14:00 Greek time" in mine["why_waiting"]
+
+
+def test_greek_time_follows_the_eu_summer_rule():
+    from datetime import datetime, timezone
+
+    assert subtitles.athens(datetime(2026, 7, 1, 12, tzinfo=timezone.utc)).hour == 15
+    assert subtitles.athens(datetime(2026, 1, 1, 12, tzinfo=timezone.utc)).hour == 14
+    # The switch: last Sunday of October 2026 is the 25th, at 01:00 UTC.
+    assert subtitles.athens(datetime(2026, 10, 25, 0, 59, tzinfo=timezone.utc)).hour == 3
+    assert subtitles.athens(datetime(2026, 10, 25, 1, 0, tzinfo=timezone.utc)).hour == 3
+    assert subtitles.athens(datetime(2026, 10, 25, 1, 0, tzinfo=timezone.utc)).minute == 0
+
+
+async def test_check_subtitles_without_omnisub_points_at_the_guides(viewer, db):
+    ctx = ToolContext(user=viewer, session=db)
+    result = await check_subtitles(ctx, title="Severance")
+    assert "guide" in result["error"]
+
+
+# --------------------------------------------------------------------------
+# Duplicates, and no per-user cap
+# --------------------------------------------------------------------------
+
+async def test_a_second_identical_request_points_at_the_first(viewer, db, fake_omnisub):
+    first, response = await subtitles.submit(db, viewer, SEVERANCE, 1, [2, 3])
+    again, again_response = await subtitles.submit(db, viewer, SEVERANCE, 1, [3])
+
+    assert response is not None and again_response is None
+    assert again.id == first.id
+    assert len(_requests(fake_omnisub)) == 1
+
+
+async def test_there_is_no_daily_cap(viewer, db, fake_omnisub):
+    assert not hasattr(settings, "subtitle_requests_per_day")
+    for season in range(1, 16):
+        await subtitles.submit(db, viewer, SEVERANCE, season, [1])
+    assert len(_requests(fake_omnisub)) == 15
+
+
+# --------------------------------------------------------------------------
+# Notifications
+# --------------------------------------------------------------------------
+
+async def test_a_finished_request_notifies_once(viewer, db, fake_omnisub, pushes):
+    row, _ = await subtitles.submit(db, viewer, SEVERANCE, 1, [2, 3])
+    fake_omnisub["status"] = {**CREATED, "status": "completed",
+                              "episodes": [_episode(2, "completed"), _episode(3, "completed")]}
+    await subtitles.refresh(db, row)
+    await subtitles.refresh(db, row)
+    assert pushes == [{"user": viewer.id, "kind": "completed", "title": "Severance",
+                       "scope": " (σεζόν 1)", "id": row.id, "done": 2, "total": 2}]
+
+
+async def test_a_failed_request_is_notified_too(viewer, db, fake_omnisub, pushes):
+    row, _ = await subtitles.submit(db, viewer, SEVERANCE, 1, [2])
+    fake_omnisub["status"] = {**CREATED, "status": "failed", "episodes": [_episode(2, "failed")]}
+    await subtitles.refresh(db, row)
+    assert [p["kind"] for p in pushes] == ["failed"]
+
+
+async def test_a_retranslation_gets_its_own_wording(viewer, db, fake_omnisub, pushes):
+    row, _ = await subtitles.submit(db, viewer, SEVERANCE, 1, [2], retranslate=True)
+    fake_omnisub["status"] = {**CREATED, "status": "completed", "episodes": [_episode(2, "completed")]}
+    await subtitles.refresh(db, row)
+    assert [(p["kind"], p["scope"]) for p in pushes] == [("redo", " (S01E02)")]
+
+
+async def test_a_whole_show_notifies_once_when_every_season_is_done(viewer, db, fake_omnisub, pushes):
+    rows, _ = await subtitles.submit_show(db, viewer, SEVERANCE)
+    assert len(rows) == 2
+
+    fake_omnisub["status"] = {**CREATED, "status": "completed", "episodes": [_episode(2, "completed")]}
+    await subtitles.refresh(db, rows[0])
+    assert pushes == [], "season 3 is still going"
+
+    fake_omnisub["status"] = {**CREATED, "status": "partial",
+                              "episodes": [_episode(1, "completed"), _episode(2, "unavailable")]}
+    await subtitles.refresh(db, rows[1])
+    [push_] = pushes
+    assert (push_["kind"], push_["scope"], push_["done"], push_["total"]) == ("partial", " (όλη η σειρά)", 2, 3)
+
+
+async def test_quota_pause_sends_at_most_one_progress_push_a_day(viewer, db, fake_omnisub, pushes):
+    row, _ = await subtitles.submit(db, viewer, SEVERANCE, 1, [2, 3])
+    fake_omnisub["status"] = {**CREATED, "throughput": {"reason": "quota", "paused_until": None},
+                              "episodes": [_episode(2, "completed"), _episode(3, "queued")]}
+    await subtitles.refresh(db, row)
+    await subtitles.refresh(db, row)
+    assert [(p["kind"], p["done"], p["total"]) for p in pushes] == [("progress", 1, 2)]
+
+
+# --------------------------------------------------------------------------
+# The in-app badge
+# --------------------------------------------------------------------------
+
+def test_finished_requests_count_until_the_page_is_opened(as_viewer, viewer, db, fake_omnisub):
+    created = as_viewer.post("/api/subtitles/request", json=BODY)
+    assert created.status_code == 200
+    assert as_viewer.get("/api/subtitles/unseen").json() == {"unseen": 0}, "still in progress"
+
+    row = db.exec(select(SubtitleRequest)).one()
+    row.status = "completed"
+    db.add(row)
+    db.commit()
+    assert as_viewer.get("/api/subtitles/unseen").json() == {"unseen": 1}
+
+    mine = as_viewer.get("/api/subtitles/me").json()
+    assert mine["requests"][0]["unseen"] is True
+    assert as_viewer.get("/api/subtitles/unseen").json() == {"unseen": 0}
+
+
+def test_new_columns_are_added_to_an_old_table(tmp_path, monkeypatch):
+    """A database from before this change gains the new columns on start."""
+    import sqlite3
+
+    from sqlmodel import SQLModel, create_engine
+
+    from app import db as db_module
+
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE subtitle_requests (id INTEGER PRIMARY KEY, user_id INTEGER, omnisub_id TEXT,"
+                 " media_type TEXT, title TEXT, language TEXT, status TEXT, created_at TEXT, updated_at TEXT)")
+    conn.commit()
+    conn.close()
+
+    old = create_engine(f"sqlite:///{path}")
+    monkeypatch.setattr(db_module, "engine", old)
+    SQLModel.metadata.create_all(old)
+    db_module._add_missing_columns()
+    db_module._add_missing_columns()  # idempotent
+
+    conn = sqlite3.connect(path)
+    columns = {r[1]: r for r in conn.execute("PRAGMA table_info(subtitle_requests)")}
+    conn.close()
+    assert {"retranslate", "batch_id", "throughput_json", "seen_at", "last_progress_push_at"} <= set(columns)
+    assert columns["retranslate"][4] == "0"  # default
+
+
+# --------------------------------------------------------------------------
+# Polling and the Plex refresh
+# --------------------------------------------------------------------------
+
+async def test_poll_refreshes_plex_once_per_finished_episode(viewer, db, fake_omnisub, fake_plex):
+    row, _ = await subtitles.submit(db, viewer, SEVERANCE, 1, [2, 3])
+    assert row.plex_rating_key == "show-rk"
+
+    fake_omnisub["status"] = {**CREATED, "episodes": [_episode(2, "completed"), _episode(3, "translating")]}
+    await subtitles.refresh(db, row)
+    await subtitles.refresh(db, row)  # nothing new finished
+    assert fake_plex == ["ep-1-2"]
+    assert row.status == "in_progress"
+
+    fake_omnisub["status"] = {**CREATED, "status": "completed",
+                              "episodes": [_episode(2, "completed"), _episode(3, "completed")]}
+    checked = await subtitles.poll_once()
+
+    assert checked == 1
+    assert fake_plex == ["ep-1-2", "ep-1-3"]
+    db.refresh(row)
+    assert row.status == "completed" and row.completed_at is not None
+    assert await subtitles.poll_once() == 0, "finished requests are no longer polled"
+
+
+async def test_a_request_omnisub_forgot_stops_being_in_progress(viewer, db, fake_omnisub, monkeypatch):
+    row, _ = await subtitles.submit(db, viewer, SEVERANCE, 1, [2])
+
+    async def gone(request_id):
+        raise OmnisubError("http_404", "Unknown request id.", status_code=404)
+
+    monkeypatch.setattr(omnisub, "get_request", gone)
+    await subtitles.refresh(db, row)
+    assert row.status == "failed"
+
+
+# --------------------------------------------------------------------------
+# REST
+# --------------------------------------------------------------------------
+
+BODY = {"media_type": "show", "title": "Severance", "year": 2022, "tvdb_id": 371980,
+        "season": 1, "episodes": [2, 3]}
+
+
+def test_manual_request_and_listing(as_viewer, fake_omnisub):
+    created = as_viewer.post("/api/subtitles/request", json=BODY)
+    assert created.status_code == 200, created.text
+    assert created.json()["ok"] is True
+    assert created.json()["request"]["total"] == 2
+
+    mine = as_viewer.get("/api/subtitles/me").json()
+    assert mine["configured"] is True
+    assert "quota" not in mine
+    assert [r["title"] for r in mine["requests"]] == ["Severance"]
+
+
+def test_manual_whole_show_is_one_item(as_viewer, fake_omnisub):
+    created = as_viewer.post("/api/subtitles/request", json={**BODY, "season": None, "episodes": None})
+    assert created.status_code == 200, created.text
+    item = created.json()["request"]
+    assert item["whole_show"] is True and item["seasons"] == [2, 3]
+
+    mine = as_viewer.get("/api/subtitles/me").json()["requests"]
+    assert len(mine) == 1 and mine[0]["whole_show"] is True
+
+
+def test_manual_retranslation(as_viewer, fake_omnisub):
+    created = as_viewer.post("/api/subtitles/request", json={**BODY, "retranslate": True})
+    assert created.status_code == 200
+    assert created.json()["request"]["retranslate"] is True
+    assert _requests(fake_omnisub)[0]["retranslate"] is True
+
+
+def test_manual_request_validation(as_viewer, fake_omnisub):
+    no_id = {**BODY, "tvdb_id": None}
+    assert as_viewer.post("/api/subtitles/request", json=no_id).status_code == 422
+    movie_without_id = {"media_type": "movie", "title": "Arrival"}
+    assert as_viewer.post("/api/subtitles/request", json=movie_without_id).status_code == 422
+
+
+def test_omnisub_errors_map_to_http_status(as_viewer, fake_omnisub, monkeypatch):
+    async def refuse(query):
+        raise OmnisubError("not_in_library", "not here", status_code=404)
+
+    monkeypatch.setattr(omnisub, "request_subtitles", refuse)
+    response = as_viewer.post("/api/subtitles/request", json=BODY)
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "not_in_library"
+
+
+def test_raw_errors_reach_the_owner_but_not_viewers(as_viewer, fake_omnisub):
+    raw = "Media file is not reachable: \\\\Morpiceserver\\d\\Shows\\x.mkv"
+    fake_omnisub["lookup"] = {**LOOKUP, "episodes": [
+        _episode(1, "unavailable", detail="image_subtitles_only"),
+        _episode(2, "failed", detail=raw),
+    ]}
+    rows = as_viewer.post("/api/subtitles/lookup", json=BODY).json()["episodes"]
+    assert rows[0]["detail"] == "image_subtitles_only"
+    assert rows[1]["detail"] is None
+    assert subtitles.safe_detail(raw, admin=True) == raw
+
+
+def test_subtitle_endpoints_need_a_session(client):
+    assert client.get("/api/subtitles/me").status_code == 401
+    assert client.post("/api/subtitles/request", json=BODY).status_code == 401
+
+
+# --------------------------------------------------------------------------
+# The Omnisub client
+# --------------------------------------------------------------------------
+
+@pytest.fixture
+def transport(monkeypatch):
+    """Route the Omnisub client through an in-process handler."""
+    state = {"handler": None, "calls": 0}
+    monkeypatch.setattr(omnisub, "base_url", "http://omnisub:8000")
+    monkeypatch.setattr(omnisub, "api_key", "secret-key")
+    monkeypatch.setattr(omnisub_module.asyncio, "sleep", _no_sleep)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        state["calls"] += 1
+        return state["handler"](request)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+
+    async def get_client():
+        return client
+
+    monkeypatch.setattr(omnisub_module, "get_http_client", get_client)
+    return state
+
+
+async def _no_sleep(_seconds):
+    return None
+
+
+async def test_client_sends_the_key_and_returns_codes(transport):
+    seen = {}
+
+    def handler(request):
+        seen["key"] = request.headers.get("X-Api-Key")
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(404, json={"detail": "Not in Sonarr.", "code": "not_in_library"})
+
+    transport["handler"] = handler
+    with pytest.raises(OmnisubError) as exc:
+        await omnisub.lookup({"media_type": "series", "tvdb_id": 1})
+
+    assert seen["key"] == "secret-key"
+    assert seen["body"]["language"] == "el"
+    assert (exc.value.code, exc.value.status_code, exc.value.detail) == ("not_in_library", 404, "Not in Sonarr.")
+
+
+async def test_client_reports_a_bad_key_as_unauthorized(transport):
+    transport["handler"] = lambda request: httpx.Response(401, json={"detail": "Unauthorized"})
+    with pytest.raises(OmnisubError) as exc:
+        await omnisub.capabilities()
+    assert exc.value.code == "unauthorized"
+
+
+async def test_client_retries_only_when_nothing_was_sent(transport):
+    def refuse_connection(request):
+        raise httpx.ConnectError("refused", request=request)
+
+    transport["handler"] = refuse_connection
+    with pytest.raises(OmnisubError):
+        await omnisub.request_subtitles({"media_type": "movie", "tmdb_id": 1})
+    assert transport["calls"] == 3
+
+    def time_out(request):
+        raise httpx.ReadTimeout("slow", request=request)
+
+    transport["calls"] = 0
+    transport["handler"] = time_out
+    with pytest.raises(OmnisubError) as exc:
+        await omnisub.request_subtitles({"media_type": "movie", "tmdb_id": 1})
+    # The server may have filed it; a retry could file it twice.
+    assert transport["calls"] == 1
+    assert exc.value.code == "unreachable"
+
+
+async def test_client_reports_403_and_strips_whitespace(transport, monkeypatch):
+    monkeypatch.setattr(omnisub, "base_url", " http://omnisub:8000/ ")
+    monkeypatch.setattr(omnisub, "api_key", " secret-key \n")
+    seen = {}
+
+    def handler(request):
+        seen["key"] = request.headers.get("X-Api-Key")
+        seen["url"] = str(request.url)
+        return httpx.Response(403, json={"detail": "Forbidden"})
+
+    transport["handler"] = handler
+    with pytest.raises(OmnisubError) as exc:
+        await omnisub.capabilities()
+    assert seen["key"] == "secret-key"
+    assert seen["url"] == "http://omnisub:8000/api/on-demand/status"
+    assert exc.value.code == "unauthorized"
+
+
+async def test_find_library_titles_strips_year_and_falls_back_to_library(monkeypatch):
+    from app.integrations.arr import radarr, sonarr
+
+    seen_queries = []
+
+    async def fake_radarr_lookup(query):
+        seen_queries.append(query)
+        return []
+
+    async def fake_radarr_library():
+        return [
+            {
+                "title": "Interstellar: Nolan Odyssey",
+                "year": 2015,
+                "tmdbId": 999999,
+                "hasFile": True,
+                "images": [{"coverType": "poster", "remoteUrl": "https://img/other.jpg"}],
+            },
+            {
+                "title": "Interstellar",
+                "year": 2014,
+                "tmdbId": 157336,
+                "hasFile": True,
+                "images": [{"coverType": "poster", "remoteUrl": "https://img/interstellar.jpg"}],
+            },
+        ]
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(radarr, "lookup", fake_radarr_lookup)
+    monkeypatch.setattr(radarr, "get_library_movies", fake_radarr_library)
+
+    matches = await subtitles.find_library_titles("Interstellar (2014)", media_type="movie")
+    assert seen_queries == ["Interstellar"]
+    assert matches
+    # Exact normalized title match ("Interstellar") sorts before partial match.
+    assert matches[0]["title"] == "Interstellar"
+    assert matches[0]["tmdb_id"] == 157336
+    assert matches[0]["poster"] == "https://img/interstellar.jpg"
+
+
+async def test_check_subtitles_movie_clamps_season_and_avoids_check_media_loop(
+    db, viewer, monkeypatch
+):
+    from app.integrations.arr import radarr
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(omnisub), "configured", property(lambda self: True))
+    movie_rec = [
+        {
+            "title": "Interstellar",
+            "year": 2014,
+            "tmdbId": 157336,
+            "hasFile": True,
+            "images": [{"coverType": "poster", "remoteUrl": "https://img/interstellar.jpg"}],
+        }
+    ]
+    monkeypatch.setattr(radarr, "lookup", lambda q: _async_val(movie_rec))
+    monkeypatch.setattr(radarr, "get_library_movies", lambda: _async_val(movie_rec))
+
+    seen_bodies = []
+
+    async def fake_lookup_requestable(body):
+        seen_bodies.append(body)
+        return {
+            "episodes": [{"episode_name": "Interstellar", "state": "requestable", "source": "embedded"}],
+            "summary": {"available": 0, "requestable": 1, "unavailable": 0},
+        }
+
+    monkeypatch.setattr(omnisub, "lookup", fake_lookup_requestable)
+    ctx = ToolContext(session=db, user=viewer, conversation_id=None)
+    result = await check_subtitles(ctx, title="Interstellar", media_type="movie", season=1, episode=2)
+    assert result["found"] is True
+    assert result["media_type"] == "movie"
+    assert seen_bodies[-1]["season"] is None
+    assert seen_bodies[-1]["episodes"] is None
+    # Requestable items must not prompt search_guides calls.
+    assert "search_guides" not in result.get("note", "")
+
+    async def fake_lookup_not_in_lib(_body):
+        raise OmnisubError("not_in_library", "Not in Radarr.", status_code=404)
+
+    monkeypatch.setattr(omnisub, "lookup", fake_lookup_not_in_lib)
+    err_result = await check_subtitles(ctx, title="Interstellar", media_type="movie")
+    assert err_result["found"] is False
+    assert "Do NOT call check_subtitles, check_media" in err_result["note"]
+
+
+async def _async_val(val):
+    return val
+

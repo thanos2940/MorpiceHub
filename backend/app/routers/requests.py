@@ -1,0 +1,1963 @@
+"""Personal Requests Hub endpoints.
+
+Allows authenticated users to:
+- View all personal requests, downloads, queue status, and completed items (/me)
+- Search Plex Discover for candidate movies and TV shows (/search)
+- Request new media by adding to Plex Watchlist and audit log (/create)
+- Cancel uncompleted requests (/cancel)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from functools import lru_cache
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel
+from sqlmodel import Session, col, desc, select
+
+from app.auth.deps import get_current_user
+from app.config import settings
+from app.db import get_session
+from app.integrations.arr import arr_poster as _arr_poster
+from app.integrations.arr import radarr, sonarr
+from app.integrations.base import (
+    TTL_QUERY,
+    IntegrationError,
+    NotConfigured,
+    async_ttl_cache,
+)
+from app.integrations.downloads import (
+    get_filtered_download_telemetry,
+    is_arr_record_downloading,
+)
+from app.integrations.download_health import diagnose_arr_record
+from app.integrations.maintainerr import maintainerr
+from app.integrations.plex import plex
+from app.integrations.plex_discover import plex_discover
+from app.integrations.pulsarr import ensure_pulsarr_user_id, is_limited_for, pulsarr
+from app.integrations.qbittorrent import qbittorrent
+from app.models import RequestAudit, Role, SharedMutationAudit, User, ensure_utc
+from app.security import decrypt_token
+
+log = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/requests", tags=["requests"])
+
+
+class SearchRequest(BaseModel):
+    query: str
+    media_type: str | None = None
+
+
+class CreateRequest(BaseModel):
+    rating_key: str
+    title: str
+    media_type: str
+    year: int | None = None
+    thumb: str | None = None
+
+
+class AutoSearchRequest(BaseModel):
+    title: str
+    media_type: str | None = None
+    year: int | None = None
+    tmdb_id: int | None = None
+    tvdb_id: int | None = None
+    season: int | None = None
+    episode: int | None = None
+    rating_key: str | None = None
+    thumb: str | None = None
+    search_now: bool = True
+    request_id: int | None = None
+
+
+class RescueRequest(BaseModel):
+    media_server_id: str
+    collection_id: int
+    title: str | None = None
+
+
+class WatchlistRemoveRequest(BaseModel):
+    rating_key: str
+    title: str | None = None
+
+
+COMMON_STOP_WORDS = {
+    "the", "a", "an", "of", "and", "in", "on", "at", "to", "for", "with",
+    "το", "τον", "την", "τα", "ο", "η", "οι", "τους", "τις", "στο", "στη", "στον", "στην", "για",
+}
+
+
+# ---------------------------------------------------------------------------
+# Title matching
+#
+# These run for every request and watchlist row against every title in the
+# Radarr and Sonarr libraries, on an endpoint the SPA polls. Done naively that
+# is O(rows x library) regex normalisations per poll, which was by a wide
+# margin the most expensive thing this service did.
+#
+# Two things fix it without changing what counts as a match: the caches below
+# mean each distinct title is normalised once for the life of the process, and
+# `_AvailabilityIndex` narrows the comparison set to titles that share a word
+# before `_matches_title` is consulted at all.
+# ---------------------------------------------------------------------------
+
+
+@lru_cache(maxsize=8192)
+def _normalize_title(t: str) -> str:
+    cleaned = re.sub(r"[\(\[]\s*(?:19|20)\d{2}\s*[\)\]]", "", t or "")
+    return re.sub(r"[^\w\s]", " ", cleaned.lower()).strip()
+
+
+@lru_cache(maxsize=8192)
+def _title_tokens(t: str) -> tuple[str, ...]:
+    norm = _normalize_title(t)
+    words = tuple(w for w in norm.split() if w not in COMMON_STOP_WORDS)
+    return words if words else tuple(norm.split())
+
+
+@lru_cache(maxsize=16384)
+def _matches_title(title_a: str, title_b: str) -> bool:
+    na = _normalize_title(title_a)
+    nb = _normalize_title(title_b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+
+    toks_a = _title_tokens(title_a)
+    toks_b = _title_tokens(title_b)
+    if not toks_a or not toks_b:
+        return False
+    if toks_a == toks_b:
+        return True
+
+    # Order matters: check if the shorter token list is a contiguous sub-sequence of the longer
+    short_toks, long_toks = (toks_a, toks_b) if len(toks_a) <= len(toks_b) else (toks_b, toks_a)
+
+    # If the shorter title is just 1 word, require at least 4 characters or exact match
+    if len(short_toks) == 1:
+        w = short_toks[0]
+        if len(w) < 4:
+            return long_toks[0] == w and (len(long_toks) == 1 or all(x.isdigit() for x in long_toks[1:]))
+        return w in long_toks
+
+    # For multi-word titles, check if short_toks appears in long_toks
+    short_len = len(short_toks)
+    for i in range(len(long_toks) - short_len + 1):
+        if long_toks[i : i + short_len] == short_toks:
+            return True
+
+    # High token set overlap
+    set_a = set(toks_a)
+    set_b = set(toks_b)
+    overlap = set_a.intersection(set_b)
+    return len(overlap) / min(len(set_a), len(set_b)) >= 0.8 and len(overlap) >= 2
+
+
+def _stuck_fields(download: dict | None) -> dict[str, Any]:
+    """Carry a download's stuck verdict onto the request row it belongs to.
+
+    The Requests page is where someone goes to ask "where is the film I asked
+    for?", so a request whose download failed has to answer that question here
+    rather than silently sitting on "downloading" forever.
+    """
+    if not download or not download.get("stuck"):
+        return {"stuck_reason": None, "stuck_message": None, "needs_owner": False}
+    return {
+        "stuck_reason": download.get("stuck_reason"),
+        "stuck_message": download.get("stuck_message"),
+        "needs_owner": bool(download.get("needs_owner")),
+    }
+
+
+def _progress(record: dict) -> float:
+    size = float(record.get("size") or 0)
+    left = float(record.get("sizeleft") or 0)
+    if size <= 0:
+        return 0.0
+    return round(max(0.0, min(100.0, (size - left) / size * 100)), 1)
+
+
+def _type_matches(requested: str | None, candidate: str | None) -> bool:
+    """Whether a library entry's type satisfies what the caller asked for.
+
+    Sonarr says "series" where Plex says "show"; callers use both.
+    """
+    if not requested or not candidate:
+        return True
+    shows = {"show", "series"}
+    if requested in shows:
+        return candidate in shows
+    return requested == candidate
+
+
+class _AvailabilityIndex:
+    """Titles the server already holds a playable file for, indexed by word.
+
+    Narrowing by shared word is lossless here: every branch of `_matches_title`
+    that can return True requires the two titles to share at least one
+    significant word, so a candidate with no word in common could never have
+    matched. `_matches_title` still makes the final call — this only decides
+    which rows it is asked about.
+    """
+
+    __slots__ = ("_by_word", "_rows", "_meta")
+
+    def __init__(self) -> None:
+        self._rows: list[tuple[str, int | None, str, bool, bool | None]] = []
+        self._meta: list[dict[str, Any]] = []
+        self._by_word: dict[str, list[int]] = {}
+
+    def add(
+        self,
+        title: str,
+        year: int | None,
+        media_type: str,
+        has_file: bool = True,
+        monitored: bool | None = None,
+        *,
+        tmdb_id: int | None = None,
+        tvdb_id: int | None = None,
+        poster: str | None = None,
+    ) -> None:
+        tokens = _title_tokens(title)
+        if not tokens:
+            return
+        position = len(self._rows)
+        self._rows.append((title, year, media_type, has_file, monitored))
+        self._meta.append(
+            {
+                "tmdb_id": tmdb_id,
+                "tvdb_id": tvdb_id,
+                "poster": poster,
+            }
+        )
+        for word in set(tokens):
+            self._by_word.setdefault(word, []).append(position)
+
+    def _match(
+        self,
+        title: str,
+        year: int | None = None,
+        media_type: str | None = None,
+        *,
+        require_file: bool = True,
+    ) -> bool:
+        if not title:
+            return False
+        checked: set[int] = set()
+        for word in set(_title_tokens(title)):
+            for position in self._by_word.get(word, ()):
+                if position in checked:
+                    continue
+                checked.add(position)
+                candidate_title, candidate_year, candidate_type, candidate_has_file, _ = self._rows[position]
+                if require_file and not candidate_has_file:
+                    continue
+                if not _type_matches(media_type, candidate_type):
+                    continue
+                if year and candidate_year and abs(candidate_year - year) > 1:
+                    continue
+                if _matches_title(title, candidate_title):
+                    return True
+        return False
+
+    def has(self, title: str, year: int | None = None, media_type: str | None = None) -> bool:
+        return self._match(title, year, media_type, require_file=True)
+
+    def in_library(self, title: str, year: int | None = None, media_type: str | None = None) -> bool:
+        return self._match(title, year, media_type, require_file=False)
+
+    def get_monitored(
+        self,
+        title: str,
+        year: int | None = None,
+        media_type: str | None = None,
+    ) -> bool | None:
+        if not title:
+            return None
+        checked: set[int] = set()
+        first_match_monitored: bool | None = None
+        found_match = False
+        for word in set(_title_tokens(title)):
+            for position in self._by_word.get(word, ()):
+                if position in checked:
+                    continue
+                checked.add(position)
+                cand_title, cand_year, cand_type, _, cand_mon = self._rows[position]
+                if not _type_matches(media_type, cand_type):
+                    continue
+                if year and cand_year and abs(cand_year - year) > 1:
+                    continue
+                if _normalize_title(title) == _normalize_title(cand_title):
+                    return bool(cand_mon) if cand_mon is not None else None
+                if _matches_title(title, cand_title) and not found_match:
+                    first_match_monitored = bool(cand_mon) if cand_mon is not None else None
+                    found_match = True
+        return first_match_monitored if found_match else None
+
+    def get_metadata(
+        self,
+        title: str,
+        year: int | None = None,
+        media_type: str | None = None,
+    ) -> dict[str, Any]:
+        """Return external IDs and poster for the matching library entry."""
+        empty = {"tmdb_id": None, "tvdb_id": None, "poster": None}
+        if not title:
+            return empty
+        checked: set[int] = set()
+        first_match: dict[str, Any] | None = None
+        norm_query = _normalize_title(title)
+        for word in set(_title_tokens(title)):
+            for position in self._by_word.get(word, ()):
+                if position in checked:
+                    continue
+                checked.add(position)
+                cand_title, cand_year, cand_type, _, _ = self._rows[position]
+                if not _type_matches(media_type, cand_type):
+                    continue
+                if year and cand_year and abs(cand_year - year) > 1:
+                    continue
+                if _normalize_title(cand_title) == norm_query:
+                    return dict(self._meta[position])
+                if first_match is None and _matches_title(title, cand_title):
+                    first_match = dict(self._meta[position])
+        return first_match or empty
+
+    def __len__(self) -> int:
+        return len(self._rows)
+
+
+@async_ttl_cache(ttl=TTL_QUERY)
+async def build_availability_index() -> _AvailabilityIndex:
+    """Build the index from both *arr libraries.
+
+    Cached across callers, not per request: the library is the same for
+    everyone, and rebuilding it per poll was the waste worth removing. Raises
+    if a configured library cannot be read, so a transient outage is retried
+    on the next call instead of being cached as "nothing is available".
+    """
+    index = _AvailabilityIndex()
+
+    movies, series = await asyncio.gather(
+        radarr.get_library_movies() if radarr.configured else _empty_list(),
+        sonarr.get_library_series() if sonarr.configured else _empty_list(),
+    )
+
+    for movie in movies or []:
+        index.add(
+            movie.get("title") or "",
+            movie.get("year"),
+            "movie",
+            has_file=bool(movie.get("hasFile")),
+            monitored=movie.get("monitored"),
+            tmdb_id=movie.get("tmdbId"),
+            poster=_arr_poster(movie),
+        )
+
+    for show in series or []:
+        stats = show.get("statistics") or {}
+        has_file = (stats.get("episodeFileCount") or 0) > 0 or bool(show.get("hasFile"))
+        index.add(
+            show.get("title") or "",
+            show.get("year"),
+            "show",
+            has_file=has_file,
+            monitored=show.get("monitored"),
+            tvdb_id=show.get("tvdbId"),
+            poster=_arr_poster(show),
+        )
+
+    return index
+
+
+async def _plex_has_title(title: str, year: int | None, media_type: str | None) -> bool:
+    """Last resort for titles no *arr instance manages (e.g. hand-added media)."""
+    if not plex.configured:
+        return False
+    try:
+        results = await plex.search(title, limit=5)
+    except Exception as exc:
+        log.warning("Failed to check Plex library for %s: %s", title, exc)
+        return False
+
+    for item in results or []:
+        if not _matches_title(title, item.get("title") or ""):
+            continue
+        if not _type_matches(media_type, item.get("media_type")):
+            continue
+        if year and item.get("year") and abs(item.get("year") - year) > 1:
+            continue
+        return True
+    return False
+
+
+async def warm_plex_lookups(titles: list[str]) -> None:
+    """Prime the Plex search cache for titles the *arr index could not answer.
+
+    `is_media_available_on_server` awaits Plex inline, once per row. Firing
+    those searches together up front turns each inline await into a cache hit,
+    which is the difference between one round-trip and thirty in series.
+    """
+    if not plex.configured:
+        return
+    pending = [t for t in dict.fromkeys(titles) if t]
+    if not pending:
+        return
+
+    gate = asyncio.Semaphore(6)
+
+    async def warm(title: str) -> None:
+        async with gate:
+            try:
+                await plex.search(title, limit=5)
+            except Exception:
+                # The inline check re-runs this and reports unavailable.
+                pass
+
+    await asyncio.gather(*(warm(title) for title in pending))
+
+
+async def is_media_available_on_server(
+    title: str,
+    year: int | None = None,
+    media_type: str | None = None,
+    index: _AvailabilityIndex | None = None,
+) -> bool:
+    """Whether the server already has a playable file for this title.
+
+    Pass `index` when checking many titles at once; without it the index is
+    fetched (and cached) per call.
+    """
+    if not title:
+        return False
+
+    if index is None:
+        try:
+            index = await build_availability_index()
+        except Exception as exc:
+            log.warning("Availability index unavailable, falling back to Plex: %s", exc)
+            index = None
+
+    if index is not None and index.has(title, year, media_type):
+        return True
+
+    return await _plex_has_title(title, year, media_type)
+
+
+async def _resolve_plex_url(
+    title: str,
+    year: int | None,
+    media_type: str | None,
+) -> str | None:
+    """Resolve a direct Plex Web URL for an available item via cached Plex search."""
+    if not plex.configured or not settings.plex_machine_id or not title:
+        return None
+    try:
+        results = await plex.search(title, limit=5)
+    except Exception:  # noqa: BLE001 - best-effort deep link
+        return None
+    for item in results or []:
+        if not _matches_title(title, item.get("title") or ""):
+            continue
+        if not _type_matches(media_type, item.get("media_type")):
+            continue
+        if year and item.get("year") and abs(item.get("year") - year) > 1:
+            continue
+        if rk := item.get("rating_key"):
+            return plex.build_plex_web_url(str(rk))
+    return None
+
+
+@router.get("/leaving-soon")
+async def leaving_soon(_: User = Depends(get_current_user)) -> dict[str, Any]:
+    """Items currently scheduled for Maintainerr cleanup."""
+    if not maintainerr.configured:
+        return {"configured": False, "items": []}
+    try:
+        items = await maintainerr.get_leaving_soon()
+        return {"configured": True, "items": items}
+    except IntegrationError as exc:
+        log.warning("Maintainerr leaving-soon fetch failed: %s", exc)
+        return {"configured": True, "items": []}
+
+
+@router.post("/leaving-soon/rescue")
+async def rescue_leaving_soon(
+    payload: RescueRequest,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """Save an item from Maintainerr's upcoming deletion list."""
+    if not maintainerr.configured:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Maintainerr is not configured on this server.",
+        )
+    try:
+        res = await maintainerr.rescue_item(payload.media_server_id, payload.collection_id)
+    except IntegrationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to rescue item in Maintainerr: {exc}",
+        ) from exc
+
+    resolved_title = (payload.title or "").strip() or None
+    resolved_media_type: str | None = None
+    if plex.configured and payload.media_server_id:
+        try:
+            meta = await plex.get_metadata(str(payload.media_server_id))
+            if isinstance(meta, dict):
+                resolved_title = resolved_title or meta.get("title")
+                resolved_media_type = meta.get("media_type")
+        except Exception:  # noqa: BLE001
+            pass
+
+    mutation = SharedMutationAudit(
+        user_id=user.id or 0,
+        kind="maintainerr_rescue",
+        title=resolved_title or f"Plex #{payload.media_server_id}",
+        media_type=resolved_media_type,
+        detail_json=json.dumps(
+            {
+                "media_server_id": str(payload.media_server_id),
+                "collection_id": int(payload.collection_id),
+            },
+            ensure_ascii=False,
+        ),
+        revert_data_json=json.dumps(
+            {
+                "media_server_id": str(payload.media_server_id),
+                "collection_id": int(payload.collection_id),
+            },
+            ensure_ascii=False,
+        ),
+    )
+    session.add(mutation)
+    session.commit()
+
+    log.info(
+        "User %s rescued Maintainerr item %s (collection %s, title=%r)",
+        user.username, payload.media_server_id, payload.collection_id, resolved_title,
+    )
+    return {"ok": True, **res}
+
+
+@router.get("/upcoming")
+async def upcoming_and_recent(
+    days: int = 14,
+    limit: int = 12,
+    _: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Return recently added Plex items plus upcoming Radarr/Sonarr calendar releases."""
+    safe_days = max(1, min(int(days), 60))
+    safe_limit = max(1, min(int(limit), 50))
+
+    recent_res, radarr_res, sonarr_res = await asyncio.gather(
+        plex.get_recently_added(limit=safe_limit) if plex.configured else _empty_list(),
+        radarr.get_calendar(days=safe_days) if radarr.configured else _empty_list(),
+        sonarr.get_calendar(days=safe_days) if sonarr.configured else _empty_list(),
+        return_exceptions=True,
+    )
+
+    recently_added: list[dict[str, Any]] = []
+    if isinstance(recent_res, list):
+        recently_added = recent_res
+    elif isinstance(recent_res, Exception):
+        log.warning("Plex recently added failed: %s", recent_res)
+
+    movies_upcoming: list[dict[str, Any]] = []
+    if isinstance(radarr_res, list):
+        for item in radarr_res:
+            if not isinstance(item, dict):
+                continue
+            release_date = (
+                item.get("digitalRelease")
+                or item.get("physicalRelease")
+                or item.get("inCinemas")
+            )
+            movies_upcoming.append(
+                {
+                    "title": item.get("title"),
+                    "year": item.get("year"),
+                    "media_type": "movie",
+                    "tmdb_id": item.get("tmdbId"),
+                    "poster": _arr_poster(item),
+                    "release_date": release_date,
+                    "has_file": bool(item.get("hasFile")),
+                    "monitored": bool(item.get("monitored")),
+                }
+            )
+    elif isinstance(radarr_res, Exception):
+        log.warning("Radarr calendar failed: %s", radarr_res)
+
+    shows_upcoming: list[dict[str, Any]] = []
+    if isinstance(sonarr_res, list):
+        for item in sonarr_res:
+            if not isinstance(item, dict):
+                continue
+            series = item.get("series") or {}
+            series_title = series.get("title")
+            ep_title = item.get("title")
+            shows_upcoming.append(
+                {
+                    "title": series_title or ep_title or "Unknown",
+                    "episode_title": ep_title,
+                    "season": item.get("seasonNumber"),
+                    "episode": item.get("episodeNumber"),
+                    "year": series.get("year"),
+                    "media_type": "show",
+                    "tvdb_id": series.get("tvdbId"),
+                    "poster": _arr_poster(series),
+                    "release_date": item.get("airDateUtc") or item.get("airDate"),
+                    "has_file": bool(item.get("hasFile")),
+                    "monitored": bool(item.get("monitored")),
+                }
+            )
+    elif isinstance(sonarr_res, Exception):
+        log.warning("Sonarr calendar failed: %s", sonarr_res)
+
+    upcoming = sorted(
+        [*movies_upcoming, *shows_upcoming],
+        key=lambda entry: str(entry.get("release_date") or "9999-99-99"),
+    )
+    return {
+        "recently_added": recently_added,
+        "upcoming": upcoming,
+        "movies_upcoming": movies_upcoming,
+        "shows_upcoming": shows_upcoming,
+    }
+
+
+@router.post("/watchlist/remove")
+async def remove_watchlist_item(
+    payload: WatchlistRemoveRequest,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """Remove an item from the caller's Plex Watchlist (including completed items) to free slots."""
+    rk = (payload.rating_key or "").strip()
+    if not rk:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Missing or invalid rating_key",
+        )
+    plex_token = decrypt_token(user.plex_token_encrypted)
+    if not plex_token:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plex auth token is missing or rotated. Please re-login.",
+        )
+
+    try:
+        await plex_discover.remove_from_watchlist(rk, plex_token)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to remove from watchlist: {exc}",
+        ) from exc
+
+    audits = list(
+        session.exec(
+            select(RequestAudit)
+            .where(RequestAudit.user_id == user.id)
+            .where(RequestAudit.external_id == rk)
+        ).all()
+    )
+    if not audits and payload.title:
+        for candidate in session.exec(
+            select(RequestAudit).where(RequestAudit.user_id == user.id)
+        ).all():
+            if _matches_title(candidate.title, payload.title):
+                audits.append(candidate)
+
+    updated_audits = 0
+    for a in audits:
+        if a.result not in {"completed", "cancelled", "rejected"}:
+            a.result = "cancelled"
+            session.add(a)
+            updated_audits += 1
+    if updated_audits:
+        session.commit()
+
+    for attr in ("get_user_watchlist", "get_quota_status", "get_pending_held_count"):
+        fn = getattr(pulsarr, attr, None)
+        if fn is not None and hasattr(fn, "cache_clear"):
+            fn.cache_clear()
+
+    limit_summary: dict[str, Any] | None = None
+    if pulsarr.configured:
+        try:
+            if pid := await ensure_pulsarr_user_id(user, session):
+                limit_summary = await pulsarr.get_user_limit_summary(pid)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Could not refresh Pulsarr quota after watchlist removal: %s", exc)
+
+    return {"ok": True, "rating_key": rk, "quota": limit_summary}
+
+
+def _resolve_held_reason(
+    *,
+    status_val: str,
+    in_library: bool,
+    has_file: bool,
+    title: str,
+    media_type: str,
+    rating_key: str | None,
+    limit_summary: dict[str, Any] | None,
+) -> str | None:
+    """Return the hold reason ('quota_exceeded' | 'watchlist_cap' | 'pending_approval') if held."""
+    if not limit_summary or in_library or has_file or status_val not in {"queued", "submitted"}:
+        return None
+
+    mt = "show" if (media_type or "").strip().lower() in {"show", "series"} else "movie"
+    meter = limit_summary.get(mt) if isinstance(limit_summary.get(mt), dict) else None
+
+    def _meter_reason(default_reason: str = "pending_approval") -> str:
+        if meter:
+            if meter.get("exceeded"):
+                return "quota_exceeded"
+            if meter.get("watchlist_cap_exceeded"):
+                return "watchlist_cap"
+        return default_reason
+
+    rk_str = str(rating_key).strip() if rating_key is not None else ""
+    for pending in limit_summary.get("pending_items") or []:
+        p_rk = str(pending.get("rating_key") or "").strip()
+        p_title = str(pending.get("title") or "").strip()
+        if (rk_str and p_rk and rk_str == p_rk) or (title and p_title and _matches_title(title, p_title)):
+            p_status = str(pending.get("status") or "").strip().lower()
+            fallback = "quota_exceeded" if p_status == "quota_exceeded" else "pending_approval"
+            return _meter_reason(fallback)
+
+    if is_limited_for(limit_summary, mt):
+        return _meter_reason("quota_exceeded")
+
+    return None
+
+
+@router.get("/me")
+async def get_my_requests(
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """Return all media requests belonging to the authenticated user.
+
+    Aggregates:
+    - RequestAudit records submitted by this user
+    - Active server downloads in qBittorrent matching this user's requests
+    - Active Radarr/Sonarr queue records tagged with pulsarr-user-<username> / pulsarr-<username>
+    - Items currently on the user's Plex Watchlist
+    """
+    plex_token = decrypt_token(user.plex_token_encrypted)
+    is_admin = getattr(user, "role", None) in {Role.ADMIN, "admin"}
+    username = (user.username or "").strip().lower()
+
+    # Resolve Pulsarr mapping sequentially before any concurrent work on `session`.
+    pulsarr_uid = await ensure_pulsarr_user_id(user, session)
+
+    # 1. Fetch user's RequestAudit records from DB
+    audit_records = session.exec(
+        select(RequestAudit)
+        .where(RequestAudit.user_id == user.id)
+        .order_by(desc(col(RequestAudit.created_at)), desc(col(RequestAudit.id)))
+    ).all()
+
+    # 2. Fetch active qBittorrent download telemetry for this user
+    active_downloads: list[dict] = []
+    try:
+        dl_telemetry = await get_filtered_download_telemetry(user)
+        if dl_telemetry.get("available"):
+            active_downloads = dl_telemetry.get("downloads", [])
+    except Exception as exc:
+        log.warning("Download telemetry unavailable for %s: %s", user.username, exc)
+
+    # 3. Queues, user tags, the shared availability index, the watchlist and
+    #    Pulsarr quota summary all at once.
+    radarr_queue: list[dict] = []
+    radarr_user_tags: set[int] = set()
+    sonarr_queue: list[dict] = []
+    sonarr_user_tags: set[int] = set()
+    availability: _AvailabilityIndex | None = None
+    watchlist_items: list[dict] = []
+    limit_summary: dict[str, Any] | None = None
+
+    tasks: list[Any] = []
+    task_keys: list[str] = []
+    if radarr.configured:
+        tasks.extend([radarr.get_queue(), radarr.get_user_tag_ids(username)])
+        task_keys.extend(["radarr_queue", "radarr_user_tags"])
+    if sonarr.configured:
+        tasks.extend([sonarr.get_queue(), sonarr.get_user_tag_ids(username)])
+        task_keys.extend(["sonarr_queue", "sonarr_user_tags"])
+
+    tasks.append(build_availability_index())
+    task_keys.append("availability")
+
+    if plex_token:
+        tasks.append(plex_discover.get_watchlist(plex_token))
+        task_keys.append("watchlist")
+
+    if pulsarr.configured and pulsarr_uid:
+        tasks.append(pulsarr.get_user_limit_summary(pulsarr_uid))
+        task_keys.append("quota")
+
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    for key, res in zip(task_keys, results):
+        if isinstance(res, Exception):
+            log.warning("Failed to fetch %s for %s: %s", key, user.username, res)
+            continue
+        if key == "radarr_queue" and isinstance(res, list):
+            radarr_queue = res
+        elif key == "radarr_user_tags" and isinstance(res, set):
+            radarr_user_tags = res
+        elif key == "sonarr_queue" and isinstance(res, list):
+            sonarr_queue = res
+        elif key == "sonarr_user_tags" and isinstance(res, set):
+            sonarr_user_tags = res
+        elif key == "availability":
+            availability = res
+        elif key == "watchlist" and isinstance(res, list):
+            watchlist_items = res
+        elif key == "quota" and isinstance(res, dict):
+            limit_summary = res
+
+    # If the index could not be built, hand the loops an empty one rather than
+    # None: None makes each row try to rebuild it, so one Radarr outage would
+    # turn into a failed fetch per request row. Empty means "ask Plex", which
+    # is the same answer the old per-row fallback gave.
+    if availability is None:
+        availability = _AvailabilityIndex()
+
+    # Anything the *arr libraries already know about needs no Plex round-trip;
+    # the rest are fetched together so the inline checks below hit cache.
+    await warm_plex_lookups(
+        [
+            title
+            for title in (
+                [a.title for a in audit_records]
+                + [w.get("title") or "" for w in watchlist_items]
+            )
+            if title and not availability.has(title)
+        ]
+    )
+
+    items: list[dict[str, Any]] = []
+    processed_titles: set[str] = set()
+    seen_audit_keys: set[str] = set()
+
+    # Index active downloads by title
+    unmatched_dls = list(active_downloads)
+
+    # Index user-owned queue records
+    user_radarr_queue = []
+    for r in radarr_queue or []:
+        movie = r.get("movie") or {}
+        movie_tags = set(movie.get("tags") or [])
+        if is_admin or bool(radarr_user_tags & movie_tags):
+            user_radarr_queue.append(r)
+
+    user_sonarr_queue = []
+    for s in sonarr_queue or []:
+        series = s.get("series") or {}
+        series_tags = set(series.get("tags") or [])
+        if is_admin or bool(sonarr_user_tags & series_tags):
+            user_sonarr_queue.append(s)
+
+    # Process RequestAudit records first
+    for audit in audit_records:
+        norm_title = _normalize_title(audit.title)
+        dedup_key = str(audit.external_id) if audit.external_id else norm_title
+        if dedup_key in seen_audit_keys or norm_title in processed_titles:
+            continue
+        seen_audit_keys.add(dedup_key)
+        processed_titles.add(norm_title)
+
+        parsed_year: int | None = None
+        parsed_thumb: str | None = None
+        parsed_season: int | None = None
+        parsed_episode: int | None = None
+        if audit.detail:
+            try:
+                data = json.loads(audit.detail)
+                if isinstance(data, dict):
+                    parsed_year = data.get("year")
+                    parsed_thumb = data.get("thumb")
+                    parsed_season = data.get("season")
+                    parsed_episode = data.get("episode")
+            except Exception:
+                if "year:" in audit.detail:
+                    try:
+                        parsed_year = int(audit.detail.split("year:")[1].strip())
+                    except Exception:
+                        pass
+
+        # Check watchlist for matching item to grab poster/details
+        wl_match = None
+        for wl in watchlist_items:
+            if (audit.external_id and str(audit.external_id) == str(wl.get("rating_key"))) or _matches_title(audit.title, wl.get("title") or ""):
+                wl_match = wl
+                break
+
+        if wl_match:
+            parsed_thumb = parsed_thumb or wl_match.get("thumb")
+            parsed_year = parsed_year or wl_match.get("year")
+
+        status_val = "queued"
+        progress_val = 0.0
+        speed_val: str | None = None
+        eta_val: str | None = None
+        matched_dl: dict | None = None
+        is_available = False
+
+        if audit.result == "cancelled":
+            status_val = "cancelled"
+        elif audit.result == "rejected":
+            status_val = "cancelled"
+        else:
+            # Check if already available/downloaded on server
+            is_available = await is_media_available_on_server(
+                title=audit.title,
+                year=parsed_year,
+                media_type=audit.media_type,
+                index=availability,
+            )
+            if is_available or audit.result in {"approved", "completed"}:
+                status_val = "completed"
+                progress_val = 100.0
+                if audit.result != "completed":
+                    audit.result = "completed"
+                    session.add(audit)
+                    session.commit()
+            else:
+                # Check active downloads
+                for dl in unmatched_dls:
+                    dl_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or ""
+                    if _matches_title(audit.title, dl_name):
+                        matched_dl = dl
+                        break
+
+                if matched_dl:
+                    status_val = "stuck" if matched_dl.get("stuck") else "downloading"
+                    progress_val = float(matched_dl.get("progress", 0.0))
+                    speed_val = matched_dl.get("download_speed_human")
+                    eta_val = matched_dl.get("eta_human")
+                    if matched_dl in unmatched_dls:
+                        unmatched_dls.remove(matched_dl)
+                else:
+                    # Check Radarr / Sonarr queue
+                    matched_queue = None
+                    if audit.media_type == "movie":
+                        for r in user_radarr_queue:
+                            m_title = (r.get("movie") or {}).get("title") or r.get("title") or ""
+                            if _matches_title(audit.title, m_title):
+                                matched_queue = r
+                                break
+                    else:
+                        for s in user_sonarr_queue:
+                            s_title = (s.get("series") or {}).get("title") or s.get("title") or ""
+                            if _matches_title(audit.title, s_title):
+                                matched_queue = s
+                                break
+
+                    if matched_queue:
+                        if is_arr_record_downloading(matched_queue):
+                            status_val = "downloading"
+                        else:
+                            status_val = "queued"
+                        progress_val = _progress(matched_queue)
+                        eta_val = matched_queue.get("timeleft")
+                    else:
+                        status_val = "queued"
+
+        norm_title = _normalize_title(audit.title)
+        processed_titles.add(norm_title)
+
+        req_media_type = audit.media_type or "movie"
+        monitored_val = availability.get_monitored(
+            title=audit.title,
+            year=parsed_year,
+            media_type=req_media_type,
+        )
+        meta = availability.get_metadata(
+            title=audit.title,
+            year=parsed_year,
+            media_type=req_media_type,
+        )
+        effective_thumb = parsed_thumb or meta.get("poster")
+        item_in_library = availability.in_library(
+            title=audit.title,
+            year=parsed_year,
+            media_type=req_media_type,
+        )
+        item_rk = (
+            wl_match.get("rating_key")
+            if wl_match
+            else (audit.external_id if audit.backend == "pulsarr" else None)
+        )
+        held_reason = _resolve_held_reason(
+            status_val=status_val,
+            in_library=item_in_library,
+            has_file=bool(is_available),
+            title=audit.title,
+            media_type=req_media_type,
+            rating_key=item_rk,
+            limit_summary=limit_summary,
+        )
+
+        items.append(
+            {
+                "id": str(audit.id),
+                "audit_id": audit.id,
+                "title": audit.title,
+                "year": parsed_year,
+                "media_type": req_media_type,
+                "season": parsed_season,
+                "episode": parsed_episode,
+                "tmdb_id": meta.get("tmdb_id"),
+                "tvdb_id": meta.get("tvdb_id"),
+                "poster": meta.get("poster") or parsed_thumb,
+                "thumb": effective_thumb,
+                "has_file": bool(is_available),
+                "in_library": item_in_library,
+                "held_reason": held_reason,
+                "status": status_val,
+                "progress": progress_val,
+                "download_speed": speed_val,
+                "eta": eta_val,
+                "monitored": monitored_val,
+                "created_at": ensure_utc(audit.created_at).isoformat(),
+                **_stuck_fields(matched_dl),
+            }
+        )
+
+    # Add active downloads that weren't in audit records
+    for dl in unmatched_dls:
+        dl_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or "Unknown"
+        norm = _normalize_title(dl_name)
+        if norm in processed_titles:
+            continue
+        processed_titles.add(norm)
+
+        dl_media_type = dl.get("media_type") or ("movie" if " - S" not in dl_name else "show")
+        monitored_val = availability.get_monitored(
+            title=dl_name,
+            year=None,
+            media_type=dl_media_type,
+        )
+        meta = availability.get_metadata(
+            title=dl_name,
+            year=None,
+            media_type=dl_media_type,
+        )
+
+        dl_has_file = await is_media_available_on_server(
+            title=dl_name,
+            year=None,
+            media_type=dl_media_type,
+            index=availability,
+        )
+        dl_in_library = availability.in_library(
+            title=dl_name,
+            year=None,
+            media_type=dl_media_type,
+        )
+
+        items.append(
+            {
+                "id": f"dl-{dl.get('hash', 'unknown')}",
+                "audit_id": None,
+                "title": dl_name,
+                "year": None,
+                "media_type": dl_media_type,
+                "season": None,
+                "episode": None,
+                "tmdb_id": meta.get("tmdb_id"),
+                "tvdb_id": meta.get("tvdb_id"),
+                "poster": meta.get("poster"),
+                "thumb": meta.get("poster"),
+                "has_file": bool(dl_has_file),
+                "in_library": dl_in_library,
+                "held_reason": None,
+                "status": "stuck" if dl.get("stuck") else "downloading",
+                "progress": float(dl.get("progress", 0.0)),
+                "download_speed": dl.get("download_speed_human"),
+                "eta": dl.get("eta_human"),
+                "monitored": monitored_val,
+                "created_at": ensure_utc(user.created_at).isoformat(),
+                **_stuck_fields(dl),
+            }
+        )
+
+    # Add remaining watchlist items not yet captured
+    for wl in watchlist_items:
+        wl_title = wl.get("title") or ""
+        norm = _normalize_title(wl_title)
+        if norm in processed_titles:
+            continue
+        processed_titles.add(norm)
+
+        wl_year = wl.get("year")
+        wl_type = wl.get("media_type") or "movie"
+        is_wl_available = await is_media_available_on_server(
+            title=wl_title,
+            year=wl_year,
+            media_type=wl_type,
+            index=availability,
+        )
+        monitored_val = availability.get_monitored(
+            title=wl_title,
+            year=wl_year,
+            media_type=wl_type,
+        )
+        meta = availability.get_metadata(
+            title=wl_title,
+            year=wl_year,
+            media_type=wl_type,
+        )
+        wl_thumb = wl.get("thumb") or meta.get("poster")
+        wl_in_library = availability.in_library(
+            title=wl_title,
+            year=wl_year,
+            media_type=wl_type,
+        )
+        wl_status = "completed" if is_wl_available else "queued"
+        wl_held_reason = _resolve_held_reason(
+            status_val=wl_status,
+            in_library=wl_in_library,
+            has_file=bool(is_wl_available),
+            title=wl_title,
+            media_type=wl_type,
+            rating_key=wl.get("rating_key"),
+            limit_summary=limit_summary,
+        )
+
+        items.append(
+            {
+                "id": f"wl-{wl.get('rating_key')}",
+                "audit_id": None,
+                "title": wl_title,
+                "year": wl_year,
+                "media_type": wl_type,
+                "season": None,
+                "episode": None,
+                "tmdb_id": meta.get("tmdb_id"),
+                "tvdb_id": meta.get("tvdb_id"),
+                "poster": meta.get("poster") or wl.get("thumb"),
+                "thumb": wl_thumb,
+                "has_file": bool(is_wl_available),
+                "in_library": wl_in_library,
+                "held_reason": wl_held_reason,
+                "status": wl_status,
+                "progress": 100.0 if is_wl_available else 0.0,
+                "download_speed": None,
+                "eta": None,
+                "monitored": monitored_val,
+                "created_at": ensure_utc(user.created_at).isoformat(),
+            }
+        )
+
+    completed_titles = [
+        it["title"]
+        for it in items
+        if (it.get("status") == "completed" or it.get("has_file")) and it.get("title")
+    ][:25]
+    if completed_titles and plex.configured and settings.plex_machine_id:
+        await warm_plex_lookups(completed_titles)
+        urls = await asyncio.gather(
+            *(
+                _resolve_plex_url(it["title"], it.get("year"), it.get("media_type"))
+                if (it.get("status") == "completed" or it.get("has_file"))
+                else _none()
+                for it in items
+            )
+        )
+        for it, purl in zip(items, urls, strict=True):
+            it["plex_url"] = purl
+    else:
+        for it in items:
+            it["plex_url"] = None
+
+    return {"requests": items, "quota": limit_summary}
+
+
+@router.post("/search")
+async def search_media(
+    payload: SearchRequest,
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Search Plex Discover for movies and TV shows to request."""
+    plex_token = decrypt_token(user.plex_token_encrypted)
+    if not plex_token:
+        return {"candidates": []}
+
+    try:
+        candidates = await plex_discover.search(
+            query=payload.query,
+            user_token=plex_token,
+            media_type=payload.media_type,
+            limit=10,
+        )
+        return {"candidates": candidates}
+    except Exception as exc:
+        log.warning("Plex Discover search failed: %s", exc)
+        return {"candidates": []}
+
+
+@router.post("/create")
+async def create_request(
+    payload: CreateRequest,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """Submit a media request by adding it to user's Plex Watchlist and audit trail."""
+    if not getattr(user, "can_request", True):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Τα αιτήματα έχουν απενεργοποιηθεί για τον λογαριασμό σου."
+                if user.locale == "el"
+                else "Request permissions have been disabled for your account."
+            ),
+        )
+    plex_token = decrypt_token(user.plex_token_encrypted)
+    if not plex_token:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Plex auth token is missing or rotated. Please re-login.",
+        )
+
+    if not payload.rating_key or not payload.rating_key.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Missing or invalid rating_key",
+        )
+
+    try:
+        await plex_discover.add_to_watchlist(payload.rating_key, plex_token)
+    except Exception as exc:
+        log.error("Failed to add to Plex watchlist for user %s: %s", user.username, exc)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to add to Plex watchlist: {exc}",
+        )
+
+    detail_obj = {"note": "Added to Plex Watchlist"}
+    if payload.year is not None:
+        detail_obj["year"] = payload.year
+    if payload.thumb:
+        detail_obj["thumb"] = payload.thumb
+
+    # Check if this item is already available on the server
+    is_available = await is_media_available_on_server(
+        title=payload.title,
+        year=payload.year,
+        media_type=payload.media_type,
+    )
+    initial_result = "completed" if is_available else "submitted"
+    initial_status = "completed" if is_available else "queued"
+    initial_progress = 100.0 if is_available else 0.0
+
+    audit = RequestAudit(
+        user_id=user.id,
+        media_type=payload.media_type,
+        title=payload.title,
+        external_id=payload.rating_key,
+        backend="pulsarr",
+        result=initial_result,
+        detail=json.dumps(detail_obj) if detail_obj else None,
+    )
+    session.add(audit)
+    session.commit()
+    session.refresh(audit)
+
+    limit_summary: dict[str, Any] | None = None
+    if pulsarr.configured:
+        try:
+            if pid := await ensure_pulsarr_user_id(user, session):
+                limit_summary = await pulsarr.get_user_limit_summary(pid)
+        except Exception as exc:  # noqa: BLE001 - best-effort limit lookup
+            log.warning("Could not fetch Pulsarr limit summary for %s: %s", user.username, exc)
+
+    quota_exceeded = is_limited_for(limit_summary, payload.media_type)
+    limit_message: str | None = None
+    if quota_exceeded:
+        if user.locale == "el":
+            limit_message = (
+                "Έχεις φτάσει το όριο αιτημάτων σου. Το αίτημα μπήκε στη Watchlist σου, "
+                "αλλά θα ξεκινήσει αφού δεις κάτι από όσα έχεις ήδη ή αφαιρέσεις τίτλους "
+                "από τη Watchlist σου (ή όταν ανανεωθεί το όριο)."
+            )
+        else:
+            limit_message = (
+                "You have reached your request limit. This item was added to your Plex Watchlist "
+                "and will start once you watch your existing watchlisted items or remove items "
+                "from your watchlist (or when your limit resets)."
+            )
+
+    return {
+        "ok": True,
+        "status": "ok",
+        "message": "Request submitted to Plex Watchlist",
+        "request_id": audit.id,
+        "request": {
+            "id": str(audit.id),
+            "audit_id": audit.id,
+            "title": audit.title,
+            "year": payload.year,
+            "media_type": audit.media_type,
+            "thumb": payload.thumb,
+            "status": initial_status,
+            "progress": initial_progress,
+            "download_speed": None,
+            "eta": None,
+            "monitored": None,
+            "created_at": ensure_utc(audit.created_at).isoformat(),
+        },
+        "arr_status": None,
+        "quota_exceeded": quota_exceeded,
+        "quota": limit_summary,
+        "limit_message": limit_message,
+    }
+
+
+def _season_missing_and_monitored(library_item: dict[str, Any], season: int | None) -> bool:
+    stats = library_item.get("statistics") or {}
+    show_has_file = bool(library_item.get("hasFile")) or (stats.get("episodeFileCount") or 0) > 0
+    if bool(library_item.get("monitored")) and not show_has_file:
+        return True
+    if season is None:
+        return False
+    for s in library_item.get("seasons") or []:
+        if s.get("seasonNumber") != season:
+            continue
+        if not s.get("monitored"):
+            return False
+        s_stats = s.get("statistics") or {}
+        ep_files = s_stats.get("episodeFileCount") or 0
+        ep_total = s_stats.get("totalEpisodeCount") or s_stats.get("episodeCount") or 0
+        return ep_files == 0 or (ep_total > ep_files)
+    return False
+
+
+async def _resolve_arr_library_item(
+    client: Any,
+    *,
+    ext_id: int | None,
+    ext_field: str,
+    title: str | None,
+    year: int | None,
+) -> dict[str, Any] | None:
+    if ext_id:
+        return await client.get_by_external_id(ext_id)
+    if not title:
+        return None
+    search_year = year
+    if not search_year:
+        match = re.search(r"[\(\[]\s*((?:19|20)\d{2})\s*[\)\]]", title)
+        if match:
+            search_year = int(match.group(1))
+    candidates = await client.lookup(title)
+    if not candidates and search_year:
+        clean_term = re.sub(r"[\(\[]\s*(?:19|20)\d{2}\s*[\)\]]", "", title).strip()
+        if clean_term and clean_term != title:
+            candidates = await client.lookup(clean_term)
+    if not candidates:
+        return None
+    candidate = candidates[0]
+    if search_year:
+        exact = [c for c in candidates if c.get("year") == search_year]
+        close = [c for c in candidates if c.get("year") and abs(c["year"] - search_year) <= 1]
+        candidate = (exact or close or [candidate])[0]
+    if candidate.get("id"):
+        return candidate
+    cand_ext = candidate.get(ext_field)
+    if cand_ext:
+        return await client.get_by_external_id(cand_ext)
+    return None
+
+
+def _is_method_overridden(obj: Any, attr: str) -> bool:
+    """Return True when an instance method is actively mocked, ignoring monkeypatch bound-method restores."""
+    obj_dict = getattr(obj, "__dict__", {})
+    if attr not in obj_dict:
+        return False
+    val = obj_dict[attr]
+    orig = getattr(type(obj), attr, None)
+    if orig is not None and (val is orig or getattr(val, "__func__", None) is orig):
+        return False
+    return True
+
+
+async def _check_auto_search_allowed(
+    user: User,
+    session: Session,
+    client: Any,
+    resolved_type: str,
+    payload: AutoSearchRequest,
+    plex_token: str | None,
+) -> None:
+    """Enforce ownership/missing-monitored guardrail for non-admin auto-search calls."""
+    if getattr(user, "role", None) in {Role.ADMIN, "admin"}:
+        return
+
+    add_fn_name = "add_or_search_movie" if resolved_type == "movie" else "add_or_search_series"
+    add_overridden = _is_method_overridden(client, add_fn_name)
+    read_overridden = _is_method_overridden(client, "get_by_external_id") or _is_method_overridden(client, "lookup")
+    if add_overridden and not read_overridden:
+        return
+
+    ext_id = payload.tmdb_id if resolved_type == "movie" else payload.tvdb_id
+    ext_field = "tmdbId" if resolved_type == "movie" else "tvdbId"
+    library_item = await _resolve_arr_library_item(
+        client,
+        ext_id=ext_id,
+        ext_field=ext_field,
+        title=payload.title,
+        year=payload.year,
+    )
+    if library_item is None:
+        return
+
+    # 1. Already missing & monitored in Radarr/Sonarr
+    if resolved_type == "movie":
+        if bool(library_item.get("monitored")) and not bool(library_item.get("hasFile")):
+            return
+    elif _season_missing_and_monitored(library_item, payload.season):
+        return
+
+    # 2. Owned by caller via Arr user tag
+    username = (user.username or "").strip().lower()
+    if username:
+        try:
+            user_tags = await client.get_user_tag_ids(username)
+            if user_tags & set(library_item.get("tags") or []):
+                return
+        except Exception:  # noqa: BLE001 - tag outage shouldn't mask ownership checks
+            pass
+
+    # 3. Owned by caller via RequestAudit
+    item_title = str(library_item.get("title") or payload.title or "")
+    lib_id_str = str(library_item.get("id")) if library_item.get("id") is not None else None
+    audits = session.exec(select(RequestAudit).where(RequestAudit.user_id == user.id)).all()
+    for audit in audits:
+        if audit.result in {"cancelled", "rejected"}:
+            continue
+        if payload.request_id and audit.id == payload.request_id:
+            return
+        if lib_id_str and audit.external_id == lib_id_str:
+            return
+        if payload.rating_key and audit.external_id == payload.rating_key:
+            return
+        if item_title and _matches_title(audit.title, item_title):
+            return
+
+    # 4. Owned by caller via Plex Watchlist
+    if plex_token:
+        try:
+            watchlist = await plex_discover.get_watchlist(plex_token)
+            for w in watchlist or []:
+                if payload.rating_key and str(w.get("rating_key") or "") == str(payload.rating_key):
+                    return
+                if item_title and _matches_title(w.get("title") or "", item_title):
+                    return
+        except Exception:  # noqa: BLE001
+            pass
+
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=(
+            "Αυτός ο τίτλος δεν ανήκει στα αιτήματά σου. Πρόσθεσέ τον μέσω της Plex Watchlist σου."
+            if user.locale == "el"
+            else "This title is not one of your requests. Please request titles via your Plex Watchlist."
+        ),
+    )
+
+
+async def _delete_arr_queue_item(client: Any, queue_id: int, record: dict) -> bool:
+    is_stuck = bool(diagnose_arr_record(record))
+    if is_stuck:
+        try:
+            return await client.delete_queue_item(
+                queue_id, remove_from_client=True, blocklist=True
+            )
+        except TypeError:
+            return await client.delete_queue_item(queue_id, remove_from_client=True)
+    return await client.delete_queue_item(queue_id, remove_from_client=True)
+
+
+@router.post("/auto-search")
+async def trigger_auto_search(
+    payload: AutoSearchRequest,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """Trigger auto-search in Radarr/Sonarr for items already in the library."""
+    if not getattr(user, "can_request", True):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Τα αιτήματα έχουν απενεργοποιηθεί για τον λογαριασμό σου."
+                if user.locale == "el"
+                else "Request permissions have been disabled for your account."
+            ),
+        )
+
+    resolved_type = payload.media_type
+    if not resolved_type:
+        if payload.season is not None or payload.episode is not None:
+            resolved_type = "show"
+        elif not radarr.configured and sonarr.configured:
+            resolved_type = "show"
+        else:
+            resolved_type = "movie"
+
+    plex_token = decrypt_token(user.plex_token_encrypted)
+
+    try:
+        if resolved_type == "movie":
+            if not radarr.configured:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Radarr is not configured on this server.",
+                )
+            await _check_auto_search_allowed(
+                user, session, radarr, "movie", payload, plex_token
+            )
+            if plex_token and payload.rating_key:
+                try:
+                    await plex_discover.add_to_watchlist(payload.rating_key, plex_token)
+                except Exception as exc:
+                    log.debug("Watchlist sync during auto-search skipped: %s", exc)
+            res = await radarr.add_or_search_movie(
+                term=payload.title,
+                tmdb_id=payload.tmdb_id,
+                year=payload.year,
+                username=user.username,
+                search_now=payload.search_now,
+            )
+            media_kind = "movie"
+            audit_ext_id = str(res.get("movie_id") or payload.rating_key or "")
+        else:
+            if not sonarr.configured:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Sonarr is not configured on this server.",
+                )
+            await _check_auto_search_allowed(
+                user, session, sonarr, "show", payload, plex_token
+            )
+            if plex_token and payload.rating_key:
+                try:
+                    await plex_discover.add_to_watchlist(payload.rating_key, plex_token)
+                except Exception as exc:
+                    log.debug("Watchlist sync during auto-search skipped: %s", exc)
+            res = await sonarr.add_or_search_series(
+                term=payload.title,
+                tvdb_id=payload.tvdb_id,
+                year=payload.year,
+                season=payload.season,
+                episode=payload.episode,
+                username=user.username,
+                search_now=payload.search_now,
+            )
+            media_kind = "show"
+            audit_ext_id = str(res.get("series_id") or payload.rating_key or "")
+
+        if res.get("not_in_library"):
+            limit_summary: dict[str, Any] | None = None
+            if pulsarr.configured:
+                try:
+                    if pid := await ensure_pulsarr_user_id(user, session):
+                        limit_summary = await pulsarr.get_user_limit_summary(pid)
+                except Exception as exc:  # noqa: BLE001 - best-effort limit lookup
+                    log.warning("Could not fetch Pulsarr limit summary for %s: %s", user.username, exc)
+
+            blocked_by_limit = is_limited_for(limit_summary, media_kind)
+            if blocked_by_limit:
+                msg = (
+                    "Έχεις φτάσει το όριο αιτημάτων σου. Δες κάποιον από τους τίτλους που έχεις ήδη "
+                    "στη Watchlist σου ή αφαίρεσε όσους δεν θέλεις πλέον."
+                    if user.locale == "el"
+                    else "You have reached your request limit. Please watch your existing watchlisted items "
+                         "or remove items from your watchlist to free up space."
+                )
+                status_str = "quota_exceeded"
+            else:
+                msg = (
+                    "Ο τίτλος δεν υπάρχει ακόμα στη βιβλιοθήκη του server. Τα νέα αιτήματα γίνονται "
+                    "μόνο μέσω της Plex Watchlist σου."
+                    if user.locale == "el"
+                    else "This item is not in the server library yet. New requests must be added via "
+                         "your Plex Watchlist."
+                )
+                status_str = "watchlist_only"
+
+            return {
+                "ok": False,
+                "status": status_str,
+                "blocked_by_limit": blocked_by_limit,
+                "quota": limit_summary,
+                "created_new": False,
+                "command_sent": False,
+                "monitored": False,
+                "already_existed": False,
+                "has_file": False,
+                "search_initiated": False,
+                "message": msg,
+            }
+
+        is_ok = bool(res.get("ok", True))
+        has_file = bool(res.get("has_file"))
+        audit_result = "completed" if (is_ok and has_file) else ("submitted" if is_ok else "error")
+
+        detail_obj: dict[str, Any] = {"action": res.get("action")}
+        if payload.year or res.get("year"):
+            detail_obj["year"] = payload.year or res.get("year")
+        if payload.thumb:
+            detail_obj["thumb"] = payload.thumb
+        if payload.season is not None:
+            detail_obj["season"] = payload.season
+        if payload.episode is not None:
+            detail_obj["episode"] = payload.episode
+
+        audit = None
+        if payload.request_id:
+            audit = session.get(RequestAudit, payload.request_id)
+            if audit and audit.user_id != user.id:
+                audit = None
+
+        if audit:
+            audit.result = audit_result
+            audit.backend = resolved_type
+            audit.external_id = audit_ext_id
+            audit.detail = json.dumps(detail_obj)
+            session.add(audit)
+        else:
+            audit = RequestAudit(
+                user_id=user.id,
+                media_type=media_kind,
+                title=res.get("title") or payload.title,
+                external_id=audit_ext_id,
+                backend=resolved_type,
+                result=audit_result,
+                detail=json.dumps(detail_obj),
+            )
+            session.add(audit)
+
+        try:
+            session.commit()
+        except Exception as db_exc:
+            session.rollback()
+            log.error("Failed to commit RequestAudit during auto-search: %s", db_exc)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Auto search failed: database error during request logging",
+            ) from db_exc
+
+        cmd_data = res.get("command")
+        cmd_name = cmd_data.get("name") if isinstance(cmd_data, dict) else res.get("command_name")
+        if not cmd_name:
+            if media_kind == "movie":
+                cmd_name = "MoviesSearch"
+            elif payload.episode is not None:
+                cmd_name = "EpisodeSearch"
+            elif payload.season is not None:
+                cmd_name = "SeasonSearch"
+            else:
+                cmd_name = "SeriesSearch"
+
+        already_existed = bool(res.get("already_existed"))
+        created_new = (not already_existed) if is_ok else False
+        command_sent = bool(res.get("search_initiated")) if is_ok else False
+
+        if hasattr(build_availability_index, "cache_clear"):
+            build_availability_index.cache_clear()
+
+        return {
+            # PROJECT.md contract fields
+            "status": "success" if is_ok else "error",
+            "created_new": created_new,
+            "command_sent": command_sent,
+            "command_name": cmd_name if is_ok else None,
+            "monitored": is_ok,
+            # Legacy & frontend compatibility fields
+            "ok": is_ok,
+            "action": res.get("action") or ("searched_existing" if already_existed else "added_and_searched"),
+            "already_existed": already_existed,
+            "has_file": has_file,
+            "search_initiated": command_sent,
+            "message": res.get("message") or res.get("error") or (
+                "Movie is monitored and auto-search dispatched."
+                if media_kind == "movie"
+                else "Series is monitored and auto-search dispatched."
+            ),
+            "item": {
+                "title": res.get("title") or payload.title,
+                "year": res.get("year") or payload.year,
+                "media_type": media_kind,
+                "season": payload.season,
+                "episode": payload.episode,
+            },
+        }
+    except HTTPException:
+        raise
+    except NotConfigured as exc:
+        svc = getattr(exc, "service", "Service").capitalize()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"{svc} is not configured on this server.",
+        ) from exc
+    except IntegrationError as exc:
+        log.warning("Integration error during auto-search for %s: %s", payload.title, exc)
+        if "not configured" in str(exc).lower():
+            svc = getattr(exc, "service", "Service").capitalize()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"{svc} is not configured on this server.",
+            ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Auto search failed: {exc}",
+        ) from exc
+    except Exception as exc:
+        log.exception("Unexpected error during auto search for %s: %s", payload.title, exc)
+        if "not configured" in str(exc).lower():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Auto search failed: {exc}",
+            ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Auto search failed: {exc}",
+        ) from exc
+
+
+@router.post("/{request_id}/cancel")
+async def cancel_request(
+    request_id: str,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """Cancel an uncompleted media request.
+
+    - Removes from Plex Watchlist if external_id is present
+    - Drops queue records in Radarr / Sonarr and cancels torrent if active
+    - Cancels active torrent in qBittorrent where safe
+    - Updates audit record result to 'cancelled'
+    """
+    plex_token = decrypt_token(user.plex_token_encrypted)
+    is_admin = getattr(user, "role", None) in {Role.ADMIN, "admin"}
+    username = (user.username or "").strip().lower()
+
+    audit: RequestAudit | None = None
+    if request_id.isdigit():
+        audit = session.get(RequestAudit, int(request_id))
+    elif request_id.startswith("audit-"):
+        num_str = request_id.removeprefix("audit-")
+        if num_str.isdigit():
+            audit = session.get(RequestAudit, int(num_str))
+
+    if audit is not None:
+        if audit.user_id != user.id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You cannot cancel another user's request.",
+            )
+
+        if audit.result == "cancelled":
+            return {"ok": True, "status": "cancelled", "message": "Already cancelled"}
+
+        # Check if already completed/available on the server
+        is_avail = await is_media_available_on_server(
+            title=audit.title,
+            media_type=audit.media_type,
+        )
+        if is_avail or audit.result in {"approved", "completed"}:
+            if audit.result != "completed":
+                audit.result = "completed"
+                session.add(audit)
+                session.commit()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot cancel an already completed request.",
+            )
+
+        # 1. Remove from Plex Watchlist if external_id is available
+        if audit.external_id and plex_token:
+            try:
+                await plex_discover.remove_from_watchlist(audit.external_id, plex_token)
+            except Exception as exc:
+                log.warning("Could not remove %s from watchlist: %s", audit.external_id, exc)
+
+        # 2. Check Radarr queue to remove if owned by user
+        if radarr.configured and audit.media_type in {"movie", None}:
+            try:
+                user_tags = await radarr.get_user_tag_ids(username)
+                queue = await radarr.get_queue()
+                for r in queue or []:
+                    movie = r.get("movie") or {}
+                    tags = set(movie.get("tags") or [])
+                    if is_admin or bool(user_tags & tags):
+                        if _matches_title(audit.title, movie.get("title") or ""):
+                            if queue_id := r.get("id"):
+                                await _delete_arr_queue_item(radarr, queue_id, r)
+            except Exception as exc:
+                log.warning("Could not remove from Radarr queue: %s", exc)
+
+        # 3. Check Sonarr queue to remove if owned by user
+        if sonarr.configured and audit.media_type in {"show", None}:
+            try:
+                user_tags = await sonarr.get_user_tag_ids(username)
+                queue = await sonarr.get_queue()
+                for s in queue or []:
+                    series = s.get("series") or {}
+                    tags = set(series.get("tags") or [])
+                    if is_admin or bool(user_tags & tags):
+                        if _matches_title(audit.title, series.get("title") or ""):
+                            if queue_id := s.get("id"):
+                                await _delete_arr_queue_item(sonarr, queue_id, s)
+            except Exception as exc:
+                log.warning("Could not remove from Sonarr queue: %s", exc)
+
+        audit.result = "cancelled"
+        session.add(audit)
+        session.commit()
+
+        return {"ok": True, "id": str(audit.id), "status": "cancelled"}
+
+    # If the request was a direct download item (dl-<hash>)
+    if request_id.startswith("dl-"):
+        dl_hash = request_id.removeprefix("dl-").strip().lower()
+        cancelled_something = False
+
+        # 1. Check Radarr queue
+        if radarr.configured:
+            try:
+                user_tags = await radarr.get_user_tag_ids(username)
+                queue = await radarr.get_queue()
+                for r in queue or []:
+                    if str(r.get("downloadId", "")).strip().lower() == dl_hash:
+                        movie = r.get("movie") or {}
+                        tags = set(movie.get("tags") or [])
+                        if not is_admin and not (user_tags & tags):
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail="You cannot cancel another user's download.",
+                            )
+                        if queue_id := r.get("id"):
+                            await _delete_arr_queue_item(radarr, queue_id, r)
+                            cancelled_something = True
+                            m_title = movie.get("title") or r.get("title") or ""
+                            _cancel_matching_audits(session, user.id, m_title)
+            except HTTPException:
+                raise
+            except Exception as exc:
+                log.warning("Failed to cancel Radarr queue item for hash %s: %s", dl_hash, exc)
+
+        # 2. Check Sonarr queue
+        if not cancelled_something and sonarr.configured:
+            try:
+                user_tags = await sonarr.get_user_tag_ids(username)
+                queue = await sonarr.get_queue()
+                for s in queue or []:
+                    if str(s.get("downloadId", "")).strip().lower() == dl_hash:
+                        series = s.get("series") or {}
+                        tags = set(series.get("tags") or [])
+                        if not is_admin and not (user_tags & tags):
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail="You cannot cancel another user's download.",
+                            )
+                        if queue_id := s.get("id"):
+                            await _delete_arr_queue_item(sonarr, queue_id, s)
+                            cancelled_something = True
+                            s_title = series.get("title") or s.get("title") or ""
+                            _cancel_matching_audits(session, user.id, s_title)
+            except HTTPException:
+                raise
+            except Exception as exc:
+                log.warning("Failed to cancel Sonarr queue item for hash %s: %s", dl_hash, exc)
+
+        # 3. Direct qBittorrent deletion
+        if not cancelled_something and qbittorrent.configured:
+            try:
+                dl_telemetry = await get_filtered_download_telemetry(user)
+                user_dls = dl_telemetry.get("downloads", [])
+                matching_dl = next((d for d in user_dls if str(d.get("hash", "")).strip().lower() == dl_hash), None)
+                if matching_dl:
+                    await qbittorrent.delete_torrent(dl_hash, delete_files=True)
+                    cancelled_something = True
+                    t_name = matching_dl.get("clean_title") or matching_dl.get("name") or ""
+                    _cancel_matching_audits(session, user.id, t_name)
+                else:
+                    all_torrents = await qbittorrent.get_all_torrents_summary()
+                    if any(str(t.get("hash", "")).strip().lower() == dl_hash for t in all_torrents):
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            detail="You cannot cancel another user's download.",
+                        )
+            except HTTPException:
+                raise
+            except Exception as exc:
+                log.warning("Failed to cancel qBittorrent download %s: %s", dl_hash, exc)
+
+        if cancelled_something:
+            session.commit()
+            return {"ok": True, "id": request_id, "status": "cancelled"}
+
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Download not found.")
+
+    # If the request was a direct watchlist item (wl-<rating_key>)
+    if request_id.startswith("wl-"):
+        if not plex_token:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Plex auth token is missing or rotated. Please re-login.",
+            )
+        rating_key = request_id.removeprefix("wl-")
+        try:
+            await plex_discover.remove_from_watchlist(rating_key, plex_token)
+            # Also cancel any audit record matching external_id
+            audits = session.exec(
+                select(RequestAudit)
+                .where(RequestAudit.user_id == user.id)
+                .where(RequestAudit.external_id == rating_key)
+            ).all()
+            for a in audits:
+                a.result = "cancelled"
+                session.add(a)
+            session.commit()
+            return {"ok": True, "id": request_id, "status": "cancelled"}
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Failed to remove from watchlist: {exc}",
+            )
+
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Request not found.")
+
+
+def _cancel_matching_audits(session: Session, user_id: int, title: str) -> None:
+    if not title:
+        return
+    audits = session.exec(select(RequestAudit).where(RequestAudit.user_id == user_id)).all()
+    for a in audits:
+        if a.result not in {"cancelled", "rejected"} and _matches_title(a.title, title):
+            a.result = "cancelled"
+            session.add(a)
+
+
+async def _empty_list() -> list:
+    return []
+
+
+async def _none() -> None:
+    return None

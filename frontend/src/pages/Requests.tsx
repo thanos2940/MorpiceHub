@@ -1,0 +1,1581 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useTranslation } from "react-i18next";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
+
+import { usePolling } from "../hooks/usePolling";
+import { humanEtaLabel } from "../utils/media";
+
+import {
+  api,
+  ApiError,
+  NetworkError,
+  type LeavingSoonItem,
+  type RequestSearchCandidate,
+  type SubtitleRequestItem,
+  type UserQuotaSummary,
+  type UserRequestItem,
+} from "../api";
+import {
+  AlertIcon,
+  BookmarkIcon,
+  ChatIcon,
+  CheckIcon,
+  ChevronRight,
+  ClockIcon,
+  ExternalLinkIcon,
+  FilmIcon,
+  HeartIcon,
+  PlayIcon,
+  SearchIcon,
+  Spinner,
+  SubtitlesIcon,
+  TrashIcon,
+  XIcon,
+} from "../components/Icons";
+import { AnimatedProgress } from "../components/Motion";
+import { BarButton, NavBar } from "../components/NavBar";
+import { NotifyPrompt } from "../components/Notifications";
+import { PullToRefresh } from "../components/PullToRefresh";
+import { CardSkeleton, FadeImage } from "../components/Skeleton";
+import { ConfirmSheet } from "../components/Sheet";
+import { StuckBanner, StuckReasonBlock } from "../components/StuckNotice";
+import { Toast, type ToastData } from "../components/Toast";
+
+const POLL_INTERVAL = 10_000;
+const IDLE_POLL_INTERVAL = 45_000;
+
+type TabKey = "all" | "downloading" | "queued" | "watchlist" | "completed" | "stuck" | "leaving";
+type MediaTypeFilter = "all" | "movie" | "show";
+type CardSubtitleState = "available" | "in_progress";
+
+type RequestItemWithKey = UserRequestItem & { rating_key?: string | null };
+
+const ACTIVE_SUB_STATES = new Set([
+  "in_progress",
+  "queued",
+  "extracting",
+  "translating",
+  "paused",
+]);
+
+const DONE_SUB_STATES = new Set(["available", "completed", "complete"]);
+
+function normalizeTitleKey(value: string | null | undefined): string {
+  return (value ?? "")
+    .toLowerCase()
+    .replace(/\(\s*(?:19|20)\d{2}\s*\)/g, "")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+function matchSubtitleStatusForCard(
+  item: UserRequestItem,
+  mySubs: SubtitleRequestItem[],
+): CardSubtitleState | null {
+  const mediaType = item.media_type === "movie" ? "movie" : "show";
+  const norm = normalizeTitleKey(item.title);
+  const matches = mySubs.filter((sub) => {
+    if (sub.media_type !== mediaType) return false;
+    if (normalizeTitleKey(sub.title) !== norm) return false;
+    if (item.year != null && sub.year != null && Math.abs(item.year - sub.year) > 1) {
+      return false;
+    }
+    if (mediaType === "show" && item.season != null && !sub.whole_show) {
+      if (sub.seasons?.length) return sub.seasons.includes(item.season);
+      if (sub.season != null) return sub.season === item.season;
+    }
+    return true;
+  });
+
+  if (matches.some((m) => ACTIVE_SUB_STATES.has(m.status))) {
+    return "in_progress";
+  }
+  if (
+    mediaType === "movie" &&
+    matches.some((m) => DONE_SUB_STATES.has(m.status))
+  ) {
+    return "available";
+  }
+  return null;
+}
+
+export function canKickstart(item: UserRequestItem): boolean {
+  if (!item.in_library || Boolean(item.held_reason)) {
+    return false;
+  }
+  if (item.status === "completed" || item.status === "cancelled") {
+    return false;
+  }
+  if (item.status === "queued" || item.status === "stuck") {
+    return true;
+  }
+  if (item.monitored === false) {
+    return true;
+  }
+  if (item.status === "downloading") {
+    const isIdleSpeed = !item.download_speed || item.download_speed === "0 B/s" || item.download_speed.startsWith("0 ");
+    const isZeroProgress = Number(item.progress || 0) === 0;
+    return isZeroProgress && isIdleSpeed;
+  }
+  return false;
+}
+
+function RefreshGlyph({ className = "h-5 w-5" }: { className?: string }) {
+  return (
+    <svg
+      className={className}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+      <path d="M21 3v6h-6" />
+    </svg>
+  );
+}
+
+export default function RequestsPage() {
+  const { t, i18n } = useTranslation();
+  const navigate = useNavigate();
+  const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
+  const [searchParams, setSearchParams] = useSearchParams();
+
+  const [requests, setRequests] = useState<UserRequestItem[]>([]);
+  const [quota, setQuota] = useState<UserQuotaSummary | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [activeTab, setActiveTab] = useState<TabKey>(() => {
+    const param = searchParams.get("tab");
+    return param === "leaving" || param === "watchlist" ? param : "all";
+  });
+
+  // Leaving Soon (Maintainerr) state
+  const [leavingConfigured, setLeavingConfigured] = useState(false);
+  const [leavingItems, setLeavingItems] = useState<LeavingSoonItem[]>([]);
+  const [leavingLoading, setLeavingLoading] = useState(true);
+  const [rescuingIds, setRescuingIds] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    const param = searchParams.get("tab");
+    if (param === "leaving" || param === "watchlist") {
+      setActiveTab(param);
+    }
+  }, [searchParams]);
+
+  const selectTab = (next: TabKey) => {
+    setActiveTab(next);
+    if (next !== "leaving" && next !== "watchlist" && searchParams.has("tab")) {
+      setSearchParams({}, { replace: true });
+    }
+  };
+
+  // Search state
+  const [query, setQuery] = useState("");
+  const [searchType, setSearchType] = useState<MediaTypeFilter>("all");
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState(false);
+  const [searchNonce, setSearchNonce] = useState(0);
+  const [candidates, setCandidates] = useState<RequestSearchCandidate[]>([]);
+  const [hasSearched, setHasSearched] = useState(false);
+  const [requestingKeys, setRequestingKeys] = useState<Record<string, boolean>>({});
+  const [requestedKeys, setRequestedKeys] = useState<Record<string, boolean>>({});
+  const [autoSearchingKeys, setAutoSearchingKeys] = useState<Record<string, boolean>>({});
+  const [removingWatchlistKeys, setRemovingWatchlistKeys] = useState<Record<string, boolean>>({});
+  const [removedWatchlistKeys, setRemovedWatchlistKeys] = useState<Record<string, boolean>>({});
+  const [toast, setToast] = useState<ToastData | null>(null);
+
+  // Cancel dialog state
+  const [itemToCancel, setItemToCancel] = useState<UserRequestItem | null>(null);
+  const [cancelling, setCancelling] = useState(false);
+  // Kept separate from toast: cancel error lives inside the cancel modal
+  const [cancelError, setCancelError] = useState<string | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+
+  // Subtitles badge state
+  const [subtitlesConfigured, setSubtitlesConfigured] = useState(true);
+  const [mySubtitles, setMySubtitles] = useState<SubtitleRequestItem[]>([]);
+
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  // Only the newest search may write results. Without this a slower earlier
+  // response could land last and replace the results for the query the user
+  // is actually looking at.
+  const searchSeqRef = useRef(0);
+
+  const fetchMySubtitles = useCallback(async () => {
+    try {
+      const res = await api.mySubtitles();
+      setSubtitlesConfigured(res.configured);
+      setMySubtitles(res.requests ?? []);
+    } catch {
+      /* Subtitle status is supplementary on the Requests page. */
+    }
+  }, []);
+
+  const fetchLeavingSoon = useCallback(async () => {
+    try {
+      const res = await api.leavingSoon();
+      setLeavingConfigured(Boolean(res.configured));
+      setLeavingItems(res.items ?? []);
+    } catch {
+      /* Leaving Soon is supplementary on the Requests page. */
+    } finally {
+      setLeavingLoading(false);
+    }
+  }, []);
+
+  const fetchRequests = useCallback(async () => {
+    try {
+      const res = await api.myRequests();
+      setRequests(res.requests);
+      setQuota(res.quota ?? null);
+      setRemovedWatchlistKeys({});
+      setLoadFailed(false);
+    } catch (err) {
+      console.warn("Could not fetch user requests:", err);
+      // Otherwise a failed load looks exactly like "you have no requests".
+      setLoadFailed(true);
+    } finally {
+      setLoading(false);
+    }
+    void fetchMySubtitles();
+    void fetchLeavingSoon();
+  }, [fetchMySubtitles, fetchLeavingSoon]);
+
+  const handleManualRefresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await fetchRequests();
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const handleRescue = async (item: LeavingSoonItem) => {
+    const key = `${item.collection_id}:${item.media_server_id}`;
+    setRescuingIds((prev) => ({ ...prev, [key]: true }));
+    setToast(null);
+    try {
+      await api.rescueLeavingSoon({
+        media_server_id: item.media_server_id,
+        collection_id: item.collection_id,
+        title: item.title,
+      });
+      setLeavingItems((prev) =>
+        prev.filter(
+          (x) =>
+            !(x.collection_id === item.collection_id && x.media_server_id === item.media_server_id),
+        ),
+      );
+      setToast({
+        id: `rescue-${Date.now()}-${item.media_server_id}`,
+        type: "success",
+        title: t("requests.rescuedTitle"),
+        message: t("requests.rescuedToast", { title: item.title }),
+      });
+    } catch {
+      setToast({
+        id: `rescue-err-${Date.now()}-${item.media_server_id}`,
+        type: "error",
+        title: t("common.error"),
+        message: t("requests.rescueFailedToast"),
+      });
+    } finally {
+      setRescuingIds((prev) => ({ ...prev, [key]: false }));
+    }
+  };
+
+  // A page full of settled requests changes about as often as the library
+  // does; one with a live download changes every few seconds.
+  const hasMovingRequest = requests.some(
+    (r) => r.status === "downloading" || r.status === "stuck",
+  );
+  usePolling(fetchRequests, {
+    activeMs: POLL_INTERVAL,
+    idleMs: IDLE_POLL_INTERVAL,
+    isActive: hasMovingRequest,
+  });
+
+  // Debounced search on Discover
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setCandidates([]);
+      setHasSearched(false);
+      setSearchError(false);
+      return;
+    }
+
+    const timer = window.setTimeout(async () => {
+      const seq = ++searchSeqRef.current;
+      setSearching(true);
+      setSearchError(false);
+      try {
+        const res = await api.searchMedia(
+          trimmed,
+          searchType === "all" ? undefined : searchType,
+        );
+        if (seq !== searchSeqRef.current) return; // a newer search has started
+        setCandidates(res.candidates);
+        setHasSearched(true);
+      } catch (err) {
+        if (seq !== searchSeqRef.current) return;
+        console.warn("Discover search error:", err);
+        setCandidates([]);
+        setSearchError(true);
+        setHasSearched(true);
+      } finally {
+        if (seq === searchSeqRef.current) setSearching(false);
+      }
+    }, 350);
+
+    return () => window.clearTimeout(timer);
+  }, [query, searchType, searchNonce]);
+
+  const handleAutoSearch = async (
+    title: string,
+    mediaType?: string | null,
+    year?: number | null,
+    ratingKey?: string | null,
+    season?: number | null,
+    episode?: number | null,
+    keyId?: string,
+    requestId?: number,
+  ) => {
+    const id = keyId || ratingKey || title;
+    setAutoSearchingKeys((prev) => ({ ...prev, [id]: true }));
+    setToast(null);
+    try {
+      const res = await api.autoSearch({
+        title,
+        media_type: mediaType ?? (season != null || episode != null ? "show" : "movie"),
+        year: year ?? null,
+        rating_key: ratingKey ?? null,
+        season: season ?? null,
+        episode: episode ?? null,
+        search_now: true,
+        request_id: requestId ?? null,
+      });
+      if (res.quota) {
+        setQuota(res.quota);
+      }
+      if (res.ok || res.status === "success") {
+        const isCreatedNew = Boolean(res.created_new || (!res.already_existed && res.action?.includes("added")));
+        const cmd = res.command_name || (res.media_type === "movie" ? "MoviesSearch" : "SeriesSearch");
+
+        setToast({
+          id: `${Date.now()}-${id}`,
+          type: "success",
+          title: isCreatedNew
+            ? t("requests.kickstartCreatedTitle")
+            : t("requests.kickstartExistingTitle"),
+          message:
+            res.message ||
+            (isCreatedNew
+              ? t("requests.kickstartCreated")
+              : t("requests.kickstartDispatched")),
+          badge: isCreatedNew
+            ? t("requests.createdNewBadge")
+            : t("requests.existingBadge"),
+          commandName: cmd,
+          createdNew: isCreatedNew,
+          monitored: true,
+        });
+        void fetchRequests();
+      } else if (res.blocked_by_limit || res.status === "quota_exceeded") {
+        setToast({
+          id: `${Date.now()}-${id}`,
+          type: "warning",
+          title: t("requests.quotaBannerTitle"),
+          message: res.message || t("requests.quotaBannerBody"),
+        });
+      } else if (res.status === "watchlist_only") {
+        setToast({
+          id: `${Date.now()}-${id}`,
+          type: "info",
+          title: t("requests.watchlistOnlyTitle"),
+          message: res.message,
+        });
+      } else {
+        setToast({
+          id: `${Date.now()}-${id}`,
+          type: "error",
+          title: t("requests.kickstartFailedTitle"),
+          message: res.message || t("requests.autoSearchFailed", { title, error: res.status }),
+          diagnostic: `Status: ${res.status}`,
+        });
+      }
+    } catch (err: unknown) {
+      console.error("Auto-search error:", err);
+      let diagnosticDetail = "";
+      let diagnosticCode: string | number | undefined;
+
+      if (err instanceof ApiError) {
+        diagnosticCode = err.status;
+        diagnosticDetail = typeof err.detail === "string" ? err.detail : JSON.stringify(err.detail);
+      } else if (err instanceof NetworkError) {
+        diagnosticCode = "OFFLINE";
+        diagnosticDetail = t("common.offline");
+      } else {
+        diagnosticDetail = err instanceof Error ? err.message : String(err);
+      }
+
+      setToast({
+        id: `${Date.now()}-${id}`,
+        type: "error",
+        title: t("requests.kickstartFailedTitle"),
+        message: t("requests.autoSearchFailed", { title, error: diagnosticDetail || t("common.error") }),
+        diagnostic: {
+          code: diagnosticCode,
+          detail: diagnosticDetail,
+        },
+      });
+    } finally {
+      setAutoSearchingKeys((prev) => ({ ...prev, [id]: false }));
+    }
+  };
+
+  const handleCreateRequest = async (candidate: RequestSearchCandidate) => {
+    setRequestingKeys((prev) => ({ ...prev, [candidate.rating_key]: true }));
+    setToast(null);
+    try {
+      const res = await api.createRequest({
+        rating_key: candidate.rating_key,
+        title: candidate.title,
+        media_type: candidate.media_type,
+        year: candidate.year,
+        thumb: candidate.thumb,
+      });
+      if (res.quota) {
+        setQuota(res.quota);
+      }
+      setRequestedKeys((prev) => ({ ...prev, [candidate.rating_key]: true }));
+      if (res.quota_exceeded && res.limit_message) {
+        setToast({
+          id: `${Date.now()}-${candidate.rating_key}`,
+          type: "warning",
+          title: t("requests.requestQuotaTitle"),
+          message: res.limit_message,
+        });
+      } else {
+        setToast({
+          id: `${Date.now()}-${candidate.rating_key}`,
+          type: "success",
+          title: t("requests.requestCreatedTitle"),
+          message: res.message || t("requests.requestSuccess"),
+          badge: t("requests.watchlistBadge"),
+        });
+      }
+      void fetchRequests();
+    } catch (err: unknown) {
+      console.error("Create request failed:", err);
+      let diagnosticDetail = "";
+      if (err instanceof ApiError) {
+        diagnosticDetail = typeof err.detail === "string" ? err.detail : JSON.stringify(err.detail);
+      } else if (err instanceof NetworkError) {
+        diagnosticDetail = t("common.offline");
+      } else {
+        diagnosticDetail = err instanceof Error ? err.message : String(err);
+      }
+      setToast({
+        id: `${Date.now()}-${candidate.rating_key}`,
+        type: "error",
+        title: t("requests.requestFailedTitle"),
+        message: t("requests.failedToRequest"),
+        diagnostic: diagnosticDetail,
+      });
+    } finally {
+      setRequestingKeys((prev) => ({ ...prev, [candidate.rating_key]: false }));
+    }
+  };
+
+  const handleConfirmCancel = async () => {
+    if (!itemToCancel) return;
+    const cancelledTitle = itemToCancel.title;
+    setCancelling(true);
+    setCancelError(null);
+    try {
+      await api.cancelRequest(itemToCancel.id);
+      setItemToCancel(null);
+      setToast({
+        id: `cancel-${Date.now()}`,
+        type: "success",
+        title: t("requests.cancelSuccess"),
+        message: cancelledTitle,
+      });
+      void fetchRequests();
+    } catch (err) {
+      console.error("Cancel request failed:", err);
+      setCancelError(t("requests.failedToCancel"));
+    } finally {
+      setCancelling(false);
+    }
+  };
+
+  const handleRemoveWatchlist = async (item: RequestItemWithKey) => {
+    const ratingKey = item.rating_key || (item.id.startsWith("wl-") ? item.id.replace(/^wl-/, "") : "");
+    if (!ratingKey) return;
+    setRemovingWatchlistKeys((prev) => ({ ...prev, [ratingKey]: true }));
+    setToast(null);
+    try {
+      const res = await api.removeWatchlistItem(ratingKey, item.title);
+      if (res.quota !== undefined) {
+        setQuota(res.quota ?? null);
+      }
+      setRemovedWatchlistKeys((prev) => ({ ...prev, [ratingKey]: true }));
+      setToast({
+        id: `wl-rm-${Date.now()}-${ratingKey}`,
+        type: "success",
+        title: t("requests.watchlistRemovedTitle"),
+        message: t("requests.watchlistRemovedToast", { title: item.title }),
+      });
+      void fetchRequests();
+    } catch (err) {
+      setToast({
+        id: `wl-rm-err-${Date.now()}-${ratingKey}`,
+        type: "error",
+        title: t("common.error"),
+        message:
+          err instanceof ApiError && typeof err.detail === "string" && err.detail
+            ? err.detail
+            : t("requests.watchlistRemoveFailed"),
+      });
+    } finally {
+      setRemovingWatchlistKeys((prev) => ({ ...prev, [ratingKey]: false }));
+    }
+  };
+
+  // Index watchlist rating_keys from `quota.watchlist_items` / `quota.pending_items`
+  // so completed or held audit items on the user's watchlist can also be removed in 1 tap.
+  const watchlistKeyByTitle = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const w of [...(quota?.watchlist_items ?? []), ...(quota?.pending_items ?? [])]) {
+      const rk = w.rating_key?.trim();
+      const norm = normalizeTitleKey(w.title);
+      if (rk && norm && !removedWatchlistKeys[rk] && !map.has(norm)) {
+        map.set(norm, rk);
+      }
+    }
+    return map;
+  }, [quota, removedWatchlistKeys]);
+
+  const resolveRatingKey = useCallback(
+    (item: RequestItemWithKey): string | null => {
+      const direct = item.rating_key?.trim();
+      if (direct && !removedWatchlistKeys[direct]) return direct;
+      if (item.id.startsWith("wl-")) {
+        const wlKey = item.id.replace(/^wl-/, "").trim();
+        if (wlKey && !removedWatchlistKeys[wlKey]) return wlKey;
+      }
+      return watchlistKeyByTitle.get(normalizeTitleKey(item.title)) ?? null;
+    },
+    [watchlistKeyByTitle, removedWatchlistKeys],
+  );
+
+  // Build unified Watchlist / Held list across `requests` + `quota.watchlist_items` / `pending_items`.
+  const watchlistHeldItems = useMemo<RequestItemWithKey[]>(() => {
+    const out: RequestItemWithKey[] = [];
+    const seenKeys = new Set<string>();
+    const seenTitles = new Set<string>();
+
+    for (const r of requests) {
+      const rk = resolveRatingKey(r);
+      const isWatchlisted = r.id.startsWith("wl-") || Boolean(rk);
+      const isHeld = Boolean(r.held_reason);
+      if (!isWatchlisted && !isHeld) continue;
+      if (r.status === "cancelled" && !rk) continue;
+      out.push({ ...r, rating_key: rk });
+      if (rk) seenKeys.add(rk);
+      seenTitles.add(normalizeTitleKey(r.title));
+    }
+
+    for (const w of [...(quota?.pending_items ?? []), ...(quota?.watchlist_items ?? [])]) {
+      const rk = w.rating_key?.trim() || null;
+      const norm = normalizeTitleKey(w.title);
+      if (rk && (removedWatchlistKeys[rk] || seenKeys.has(rk))) continue;
+      if (norm && seenTitles.has(norm)) continue;
+      if (rk) seenKeys.add(rk);
+      if (norm) seenTitles.add(norm);
+      const wStatus = (w.status || "").toLowerCase();
+      const isCompleted = wStatus === "available" || wStatus === "completed";
+      const heldReason: UserRequestItem["held_reason"] =
+        wStatus === "quota_exceeded"
+          ? "quota_exceeded"
+          : wStatus === "watchlist_cap"
+            ? "watchlist_cap"
+            : wStatus === "pending_approval" || wStatus === "pending" || wStatus === "held"
+              ? "pending_approval"
+              : null;
+
+      out.push({
+        id: rk ? `wl-${rk}` : `wl-${norm || w.title}`,
+        rating_key: rk,
+        title: w.title,
+        year: (w as { year?: number | null }).year ?? null,
+        media_type: w.media_type || "movie",
+        thumb: w.thumb ?? null,
+        poster: w.thumb ?? null,
+        has_file: isCompleted,
+        status: isCompleted ? "completed" : "queued",
+        progress: isCompleted ? 100 : 0,
+        download_speed: null,
+        eta: null,
+        created_at: new Date().toISOString(),
+        held_reason: heldReason,
+      });
+    }
+
+    return out;
+  }, [requests, quota, resolveRatingKey, removedWatchlistKeys]);
+
+  // Existing request status lookup for Discover search candidates
+  const requestStatusByNorm = useMemo(() => {
+    const map = new Map<string, UserRequestItem["status"]>();
+    for (const r of requests) {
+      if (r.status === "cancelled") continue;
+      const norm = normalizeTitleKey(r.title);
+      if (norm && !map.has(norm)) {
+        map.set(norm, r.status);
+      }
+    }
+    return map;
+  }, [requests]);
+
+  // Filter requests according to tab
+  const filteredRequests: RequestItemWithKey[] =
+    activeTab === "watchlist"
+      ? watchlistHeldItems
+      : requests.filter((r) => {
+          if (activeTab === "all") return true;
+          if (activeTab === "downloading") return r.status === "downloading";
+          if (activeTab === "queued") return r.status === "queued";
+          if (activeTab === "completed") return r.status === "completed";
+          if (activeTab === "stuck") return r.status === "stuck";
+          return true;
+        });
+
+  const countDownloading = requests.filter((r) => r.status === "downloading").length;
+  const countQueued = requests.filter((r) => r.status === "queued").length;
+  const countCompleted = requests.filter((r) => r.status === "completed").length;
+
+  // A stuck request is the one thing on this page nobody can resolve by
+  // waiting, so it gets its own tab and a summary the owner can act on.
+  const stuckRequests = requests.filter((r) => r.status === "stuck");
+  const stuckSummary =
+    stuckRequests.length === 0
+      ? ""
+      : t("requests.stuckSummary", {
+          titles: stuckRequests.map((r) => r.title).join(", "),
+        });
+
+  const tabs: { key: TabKey; label: string; count: number; live?: boolean }[] = [
+    { key: "all", label: t("requests.tabs.all"), count: requests.length },
+    {
+      key: "downloading",
+      label: t("requests.tabs.downloading"),
+      count: countDownloading,
+      live: countDownloading > 0,
+    },
+    { key: "queued", label: t("requests.tabs.queued"), count: countQueued },
+    { key: "watchlist", label: t("requests.tabs.watchlist"), count: watchlistHeldItems.length },
+    { key: "completed", label: t("requests.tabs.completed"), count: countCompleted },
+    ...(stuckRequests.length > 0
+      ? [{ key: "stuck" as const, label: t("requests.tabs.stuck"), count: stuckRequests.length }]
+      : []),
+    ...(leavingConfigured && (leavingItems.length > 0 || activeTab === "leaving")
+      ? [{ key: "leaving" as const, label: t("requests.tabs.leaving"), count: leavingItems.length }]
+      : []),
+  ];
+
+  const hasQuotaLimits = Boolean(
+    quota &&
+      (quota.any_exceeded ||
+        (quota.movie && quota.movie.limit != null && quota.movie.limit > 0) ||
+        (quota.show && quota.show.limit != null && quota.show.limit > 0) ||
+        (quota.movie && quota.movie.watchlist_cap != null && quota.movie.watchlist_cap > 0) ||
+        (quota.show && quota.show.watchlist_cap != null && quota.show.watchlist_cap > 0)),
+  );
+
+  const searchActive = query.trim().length > 0;
+
+  const askAssistantForRequest = (item: UserRequestItem) => {
+    const prompt = item.held_reason
+      ? t("requests.askAssistantHeldPrompt", { title: item.title })
+      : item.status === "stuck"
+        ? t("requests.askAssistantStuckPrompt", { title: item.title })
+        : t("requests.askAssistantQueuedPrompt", { title: item.title });
+    navigate("/", { state: { prompt } });
+  };
+
+  return (
+    <div className="pb-tabbar">
+      <PullToRefresh onRefresh={fetchRequests} />
+      <NavBar
+        title={t("requests.title")}
+        large
+        trailing={
+          <BarButton
+            label={t("requests.refresh")}
+            onClick={() => void handleManualRefresh()}
+          >
+            <RefreshGlyph className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
+          </BarButton>
+        }
+      >
+        <div className="relative mt-3 flex items-center">
+          <SearchIcon className="pointer-events-none absolute left-3.5 h-5 w-5 text-label-3" />
+          <input
+            ref={searchInputRef}
+            type="text"
+            inputMode="search"
+            enterKeyHint="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder={t("requests.searchPlaceholder")}
+            aria-label={t("requests.searchPlaceholder")}
+            className="search-field"
+          />
+          {searching ? (
+            <Spinner className="absolute right-3.5 h-5 w-5 text-label-3" />
+          ) : query ? (
+            <button
+              type="button"
+              onClick={() => {
+                setQuery("");
+                setCandidates([]);
+                setHasSearched(false);
+                setSearchError(false);
+              }}
+              className="absolute right-0 flex h-11 w-11 items-center justify-center"
+              aria-label={t("requests.clearSearch")}
+            >
+              <span className="flex h-5 w-5 items-center justify-center rounded-full bg-label-3 text-canvas">
+                <XIcon className="h-3 w-3 [stroke-width:3]" />
+              </span>
+            </button>
+          ) : null}
+        </div>
+      </NavBar>
+
+      <div className="mx-auto w-full max-w-3xl px-5 sm:px-6 lg:px-8">
+        {searchActive ? (
+          /* Search results replace the list while a query is typed, as in any
+             iOS search: two stacked lists competed for the same attention. */
+          <section className="animate-fade-in">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex gap-2" role="group" aria-label={t("requests.typeFilterAria")}>
+                {(
+                  [
+                    { key: "all", label: t("requests.tabs.all") },
+                    { key: "movie", label: t("requests.filterMovies") },
+                    { key: "show", label: t("requests.filterShows") },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    aria-pressed={searchType === opt.key}
+                    onClick={() => setSearchType(opt.key)}
+                    className="pill"
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <h2 className="group-header pb-0">
+                {searching && candidates.length === 0
+                  ? t("requests.searching")
+                  : t("requests.resultsCount", { count: candidates.length })}
+              </h2>
+            </div>
+
+            {candidates.length > 0 ? (
+              <ul className="group-list stagger">
+                {candidates.map((c) => {
+                  const isRequesting = Boolean(requestingKeys[c.rating_key]);
+                  const existingStatus = requestStatusByNorm.get(normalizeTitleKey(c.title));
+                  const isRequested = Boolean(requestedKeys[c.rating_key] || existingStatus);
+                  return (
+                    <li key={c.rating_key} className="row gap-3.5 py-3">
+                      <Poster src={c.thumb} alt={c.title} className="h-[72px] w-12 rounded-lg" />
+                      <div className="min-w-0 flex-1">
+                        <p className="line-clamp-2 text-body font-medium text-label" title={c.title}>
+                          {c.title}
+                        </p>
+                        <p className="text-subhead text-label-2">
+                          {[c.year, c.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show")]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </p>
+                        {c.summary && (
+                          <p className="mt-0.5 line-clamp-1 text-footnote text-label-3">
+                            {c.summary}
+                          </p>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isRequesting || isRequested}
+                        onClick={() => void handleCreateRequest(c)}
+                        className={[
+                          "btn btn-sm shrink-0 disabled:opacity-100",
+                          isRequested ? "bg-positive/[0.12] text-positive" : "btn-tinted",
+                        ].join(" ")}
+                      >
+                        {isRequesting ? (
+                          <Spinner className="h-4 w-4" />
+                        ) : isRequested ? (
+                          <>
+                            <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
+                            <span>
+                              {existingStatus === "completed"
+                                ? t("requests.status.completed")
+                                : t("requests.requested")}
+                            </span>
+                          </>
+                        ) : (
+                          <span>{t("requests.request")}</span>
+                        )}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : hasSearched && !searching ? (
+              searchError ? (
+                <div className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
+                  <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
+                    <AlertIcon className="h-6 w-6" />
+                  </span>
+                  <p className="mt-3 text-body font-semibold text-label">{t("requests.searchFailed")}</p>
+                  <button
+                    type="button"
+                    onClick={() => setSearchNonce((n) => n + 1)}
+                    className="btn btn-sm btn-gray mt-4"
+                  >
+                    {t("common.retry")}
+                  </button>
+                </div>
+              ) : (
+                <p className="px-4 py-12 text-center text-body text-label-2">
+                  {t("requests.noCandidates", { query: query.trim() })}
+                </p>
+              )
+            ) : null}
+          </section>
+        ) : (
+          <>
+            {/* Filters */}
+            <div className="-mx-5 flex gap-2 overflow-x-auto px-5 pb-1 scrollbar-none sm:-mx-6 sm:px-6 lg:-mx-8 lg:px-8">
+              {tabs.map((tab) => (
+                <button
+                  key={tab.key}
+                  type="button"
+                  aria-pressed={activeTab === tab.key}
+                  onClick={() => selectTab(tab.key)}
+                  className="pill"
+                >
+                  {tab.live && (
+                    <span className="relative flex h-2 w-2">
+                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-accent opacity-70" />
+                      <span className="relative inline-flex h-2 w-2 rounded-full bg-accent" />
+                    </span>
+                  )}
+                  <span>{tab.label}</span>
+                  <span className="tabular-nums opacity-60">{tab.count}</span>
+                </button>
+              ))}
+            </div>
+
+            <div className="mt-5">
+              {activeTab !== "leaving" && hasQuotaLimits && quota && (
+                <QuotaMeterBanner quota={quota} lang={lang} />
+              )}
+              {activeTab === "leaving" ? (
+                leavingLoading && leavingItems.length === 0 ? (
+                  <CardSkeleton />
+                ) : leavingItems.length > 0 ? (
+                  <div className="space-y-4">
+                    <p className="text-subhead text-label-2">{t("requests.leavingSoonBlurb")}</p>
+                    <div className="stagger grid grid-cols-1 gap-3 md:grid-cols-2">
+                      {leavingItems.map((item) => {
+                        const key = `${item.collection_id}:${item.media_server_id}`;
+                        return (
+                          <LeavingSoonCard
+                            key={key}
+                            item={item}
+                            rescuing={Boolean(rescuingIds[key])}
+                            onRescue={() => void handleRescue(item)}
+                          />
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : (
+                  <EmptyState
+                    icon={<ClockIcon className="h-7 w-7" />}
+                    title={t("requests.leavingEmpty")}
+                    blurb={t("requests.leavingEmptyBlurb")}
+                    action={
+                      <button
+                        type="button"
+                        onClick={() => selectTab("all")}
+                        className="btn btn-gray"
+                      >
+                        {t("requests.tabs.all")}
+                      </button>
+                    }
+                  />
+                )
+              ) : loading ? (
+                <CardSkeleton />
+              ) : filteredRequests.length > 0 ? (
+                <>
+                  {activeTab !== "completed" && activeTab !== "watchlist" && (
+                    <StuckBanner count={stuckRequests.length} summary={stuckSummary} />
+                  )}
+                  {activeTab === "watchlist" && (
+                    <p className="mb-3 text-subhead text-label-2">{t("requests.watchlistTabBlurb")}</p>
+                  )}
+                  {/* After the stuck warning: that one needs acting on, this
+                      one is only an offer. */}
+                  <NotifyPrompt
+                    variant="requests"
+                    show={requests.some((r) => ["downloading", "queued", "stuck"].includes(r.status))}
+                  />
+                  <div className="stagger grid grid-cols-1 gap-3 md:grid-cols-2">
+                    {filteredRequests.map((item) => {
+                      const rk = resolveRatingKey(item);
+                      const subBadge = matchSubtitleStatusForCard(item, mySubtitles);
+                      return (
+                        <RequestCard
+                          key={item.id}
+                          item={{ ...item, rating_key: rk }}
+                          lang={lang}
+                          searchingNow={Boolean(autoSearchingKeys[item.id])}
+                          removingWatchlist={Boolean(rk && removingWatchlistKeys[rk])}
+                          subtitlesConfigured={subtitlesConfigured}
+                          subBadge={subBadge}
+                          onSearchNow={() =>
+                            void handleAutoSearch(
+                              item.title,
+                              item.media_type,
+                              item.year,
+                              undefined,
+                              item.season,
+                              item.episode,
+                              item.id,
+                              item.audit_id ? Number(item.audit_id) : (Number(item.id) || undefined),
+                            )
+                          }
+                          onRemoveWatchlist={
+                            rk ? () => void handleRemoveWatchlist({ ...item, rating_key: rk }) : undefined
+                          }
+                          onAskAssistant={() => askAssistantForRequest(item)}
+                          onCancel={() => setItemToCancel(item)}
+                        />
+                      );
+                    })}
+                  </div>
+                </>
+              ) : loadFailed && requests.length === 0 ? (
+                /* A failed load is not an empty list — say which one it is. */
+                <EmptyState
+                  tone="amber"
+                  icon={<AlertIcon className="h-7 w-7" />}
+                  title={t("requests.loadFailed")}
+                  blurb={t("requests.loadFailedBlurb")}
+                  action={
+                    <button
+                      type="button"
+                      onClick={() => void fetchRequests()}
+                      className="btn btn-gray"
+                    >
+                      {t("common.retry")}
+                    </button>
+                  }
+                />
+              ) : (
+                <EmptyState
+                  icon={<BookmarkIcon className="h-7 w-7" />}
+                  title={
+                    activeTab === "all"
+                      ? t("requests.emptyAll")
+                      : activeTab === "downloading"
+                        ? t("requests.emptyDownloading")
+                        : activeTab === "queued"
+                          ? t("requests.emptyQueued")
+                          : activeTab === "watchlist"
+                            ? t("requests.emptyWatchlist")
+                            : activeTab === "stuck"
+                              ? t("requests.emptyStuck")
+                              : t("requests.emptyCompleted")
+                  }
+                  blurb={
+                    activeTab === "all"
+                      ? t("requests.emptyAllBlurb")
+                      : activeTab === "downloading"
+                        ? t("requests.emptyDownloadingBlurb")
+                        : activeTab === "queued"
+                          ? t("requests.emptyQueuedBlurb")
+                          : activeTab === "watchlist"
+                            ? t("requests.emptyWatchlistBlurb")
+                            : activeTab === "stuck"
+                              ? t("requests.emptyStuckBlurb")
+                              : t("requests.emptyCompletedBlurb")
+                  }
+                  action={
+                    activeTab !== "all" ? (
+                      <button
+                        type="button"
+                        onClick={() => selectTab("all")}
+                        className="btn btn-gray"
+                      >
+                        {t("requests.tabs.all")}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => searchInputRef.current?.focus()}
+                        className="btn btn-filled"
+                      >
+                        <SearchIcon className="h-[18px] w-[18px]" />
+                        <span>{t("requests.searchBtn")}</span>
+                      </button>
+                    )
+                  }
+                />
+              )}
+            </div>
+          </>
+        )}
+      </div>
+
+      <ConfirmSheet
+        open={itemToCancel !== null}
+        onClose={() => {
+          setItemToCancel(null);
+          setCancelError(null);
+        }}
+        title={t("requests.cancelConfirmTitle")}
+        message={
+          itemToCancel ? t("requests.cancelConfirmBlurb", { title: itemToCancel.title }) : undefined
+        }
+        confirmLabel={t("requests.confirmCancel")}
+        cancelLabel={t("requests.keepRequest")}
+        busy={cancelling}
+        error={cancelError}
+        onConfirm={() => void handleConfirmCancel()}
+      />
+
+      {/* Floating Viewport-Sticky Toast Notification */}
+      <Toast toast={toast} onClose={() => setToast(null)} />
+    </div>
+  );
+}
+
+function Poster({ src, alt, className }: { src: string | null; alt: string; className: string }) {
+  return src ? (
+    <FadeImage src={src} alt={alt} className={`${className} ring-1 ring-white/10`} />
+  ) : (
+    <span className={`${className} flex shrink-0 items-center justify-center bg-fill-2 text-label-3`}>
+      <FilmIcon className="h-6 w-6" />
+    </span>
+  );
+}
+
+const STATUS_TAG: Record<UserRequestItem["status"], string> = {
+  stuck: "tag-amber",
+  downloading: "tag-orange",
+  completed: "tag-green",
+  queued: "tag-gray",
+  cancelled: "tag-red",
+};
+
+function RequestCard({
+  item,
+  lang,
+  searchingNow,
+  removingWatchlist,
+  subtitlesConfigured,
+  subBadge,
+  onSearchNow,
+  onRemoveWatchlist,
+  onAskAssistant,
+  onCancel,
+}: {
+  item: RequestItemWithKey;
+  lang: "el" | "en";
+  searchingNow: boolean;
+  removingWatchlist: boolean;
+  subtitlesConfigured: boolean;
+  subBadge: CardSubtitleState | null;
+  onSearchNow: () => void;
+  onRemoveWatchlist?: () => void;
+  onAskAssistant: () => void;
+  onCancel: () => void;
+}) {
+  const { t } = useTranslation();
+  const isDownloading = item.status === "downloading";
+  const isCompleted = item.status === "completed";
+  const isCancelled = item.status === "cancelled";
+  const isStuck = item.status === "stuck";
+  const isQueued = item.status === "queued";
+  const eta = humanEtaLabel(item.eta, lang);
+  const progress = Math.max(0, Math.min(100, Number(item.progress || 0)));
+  const showSubtitlesAction =
+    subtitlesConfigured && (isCompleted || item.has_file === true) && !isCancelled;
+  const showPlexLink = Boolean(
+    item.plex_url && (isCompleted || item.has_file === true) && !isCancelled,
+  );
+  const showAskAssistant = Boolean(item.held_reason) || isQueued || isStuck;
+  const showRemoveWatchlist = Boolean(isCompleted && onRemoveWatchlist);
+  const showCancel = !isCompleted && !isCancelled;
+
+  const subtitlesDeepLink = `/subtitles?title=${encodeURIComponent(item.title)}&type=${encodeURIComponent(
+    item.media_type === "movie" ? "movie" : "show",
+  )}${item.year != null ? `&year=${item.year}` : ""}`;
+
+  const hasActions =
+    canKickstart(item) ||
+    showCancel ||
+    showRemoveWatchlist ||
+    showSubtitlesAction ||
+    showPlexLink ||
+    showAskAssistant;
+
+  return (
+    <article
+      className={`flex flex-col rounded-card bg-surface p-4 transition-colors duration-200 hover:bg-surface-2 ${
+        isStuck ? "ring-1 ring-inset ring-warning/25" : ""
+      }`}
+    >
+      <div className="flex gap-3.5">
+        <Poster
+          src={item.poster ?? item.thumb}
+          alt={item.title}
+          className="h-24 w-16 rounded-[10px]"
+        />
+
+        <div className="min-w-0 flex-1">
+          <h3 className="line-clamp-2 text-body font-semibold text-label" title={item.title}>
+            {item.title}
+          </h3>
+          <p className="mt-0.5 text-subhead text-label-2">
+            {[
+              item.year,
+              item.season != null
+                ? item.episode != null
+                  ? `S${String(item.season).padStart(2, "0")}E${String(item.episode).padStart(2, "0")}`
+                  : `${t("requests.season")} ${item.season}`
+                : null,
+              item.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show"),
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </p>
+
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            <span className={`tag ${STATUS_TAG[item.status] ?? "tag-gray"}`}>
+              {isDownloading && (
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 rounded-full bg-current animate-dot-pulse"
+                />
+              )}
+              {t(`requests.status.${item.status}`)}
+            </span>
+            {subBadge === "in_progress" && (
+              <span className="tag tag-orange">
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 rounded-full bg-current animate-dot-pulse"
+                />
+                {t("requests.subtitlesInProgressBadge")}
+              </span>
+            )}
+            {subBadge === "available" && (
+              <span className="tag tag-green">{t("requests.subtitlesReadyBadge")}</span>
+            )}
+            {item.monitored === false && (
+              <span className="tag tag-gray">{t("requests.unmonitored")}</span>
+            )}
+            {item.held_reason && (
+              <span className="tag tag-amber">{t("requests.heldTag")}</span>
+            )}
+            <span className="ml-1 text-footnote text-label-3">
+              {new Date(item.created_at).toLocaleDateString(lang === "el" ? "el-GR" : "en-US", {
+                month: "short",
+                day: "numeric",
+              })}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {/* Live download progress */}
+      {isDownloading && (
+        <div className="mt-4">
+          <div className="flex items-baseline justify-between gap-3 text-footnote">
+            <span className="min-w-0 truncate text-label-2">
+              {eta ? t("now.timeLeft", { time: eta }) : t("requests.status.downloading")}
+              {item.download_speed && (
+                <span className="tabular-nums text-label-3"> · {item.download_speed}</span>
+              )}
+            </span>
+            <span className="shrink-0 font-semibold tabular-nums text-label">
+              {Math.round(progress)}%
+            </span>
+          </div>
+          <AnimatedProgress
+            value={Math.max(2, progress)}
+            active={isDownloading}
+            className="mt-1.5"
+            toneClass="bg-accent"
+          />
+        </div>
+      )}
+
+      {item.held_reason && (
+        <div className="mt-3 flex items-start gap-2.5 rounded-[14px] bg-warning/[0.1] p-3 ring-1 ring-inset ring-warning/20">
+          <AlertIcon className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
+          <p className="text-footnote text-label-2">
+            {t(`requests.heldReason.${item.held_reason}`, {
+              defaultValue: t("requests.heldReason.pending_approval"),
+            })}
+          </p>
+        </div>
+      )}
+
+      {isStuck && (
+        <StuckReasonBlock
+          reason={item.stuck_reason}
+          message={item.stuck_message}
+          lang={lang}
+          summary={t("requests.stuckCardSummary", { title: item.title })}
+        />
+      )}
+
+      {hasActions && (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-sep pt-3">
+          <div className="flex flex-wrap items-center gap-2">
+            {showPlexLink && (
+              <a
+                href={item.plex_url!}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label={`${t("requests.watchOnPlex")} — ${item.title}`}
+                className="btn btn-sm btn-filled gap-1.5"
+              >
+                <PlayIcon className="h-3.5 w-3.5 fill-current" />
+                <span>{t("requests.watchOnPlex")}</span>
+                <ExternalLinkIcon className="h-3.5 w-3.5 opacity-80" />
+              </a>
+            )}
+            {canKickstart(item) && (
+              <button
+                type="button"
+                disabled={searchingNow}
+                onClick={onSearchNow}
+                aria-label={`${t("requests.searchNow")} — ${item.title}`}
+                className="btn btn-sm btn-gray"
+              >
+                {searchingNow ? <Spinner className="h-4 w-4" /> : <SearchIcon className="h-4 w-4" />}
+                <span>{t("requests.searchNow")}</span>
+              </button>
+            )}
+            {showSubtitlesAction && (
+              <Link
+                to={subtitlesDeepLink}
+                aria-label={`${
+                  subBadge != null ? t("requests.openSubtitles") : t("requests.requestSubtitles")
+                } — ${item.title}`}
+                className={`btn btn-sm gap-1.5 ${subBadge != null ? "btn-gray" : "btn-tinted"}`}
+              >
+                <SubtitlesIcon className="h-4 w-4 shrink-0" />
+                <span>
+                  {subBadge != null ? t("requests.openSubtitles") : t("requests.requestSubtitles")}
+                </span>
+                {subBadge != null && <ChevronRight className="h-3.5 w-3.5 text-label-3" />}
+              </Link>
+            )}
+            {showAskAssistant && (
+              <button
+                type="button"
+                onClick={onAskAssistant}
+                aria-label={`${t("requests.askAssistant")} — ${item.title}`}
+                className="btn btn-sm btn-tinted gap-1.5"
+              >
+                <ChatIcon className="h-4 w-4 shrink-0" />
+                <span>{t("requests.askAssistant")}</span>
+              </button>
+            )}
+          </div>
+          {showRemoveWatchlist ? (
+            <button
+              type="button"
+              disabled={removingWatchlist}
+              onClick={onRemoveWatchlist}
+              aria-label={`${t("requests.removeFromWatchlist")} — ${item.title}`}
+              className="btn btn-sm btn-gray gap-1.5 text-label-2 hover:text-danger"
+            >
+              {removingWatchlist ? <Spinner className="h-3.5 w-3.5" /> : <TrashIcon className="h-3.5 w-3.5" />}
+              <span>{t("requests.removeFromWatchlist")}</span>
+            </button>
+          ) : showCancel ? (
+            <button
+              type="button"
+              onClick={onCancel}
+              aria-label={`${t("requests.cancelRequest")} — ${item.title}`}
+              className="btn btn-sm -mr-2 px-3 text-danger"
+            >
+              {t("requests.cancelRequest")}
+            </button>
+          ) : null}
+        </div>
+      )}
+    </article>
+  );
+}
+
+function LeavingSoonCard({
+  item,
+  rescuing,
+  onRescue,
+}: {
+  item: LeavingSoonItem;
+  rescuing: boolean;
+  onRescue: () => void;
+}) {
+  const { t } = useTranslation();
+  const countdown =
+    item.days_left <= 0
+      ? t("requests.daysLeftToday")
+      : item.days_left === 1
+        ? t("requests.daysLeftOne")
+        : t("requests.daysLeft", { days: item.days_left });
+  const urgent = item.days_left <= 3;
+
+  return (
+    <article className="flex flex-col rounded-card bg-surface p-4 transition-colors duration-200 hover:bg-surface-2">
+      <div className="flex gap-3.5">
+        <Poster src={item.poster} alt={item.title} className="h-24 w-16 rounded-[10px]" />
+
+        <div className="min-w-0 flex-1">
+          <h3 className="line-clamp-2 text-body font-semibold text-label" title={item.title}>
+            {item.title}
+          </h3>
+          <p className="mt-0.5 text-subhead text-label-2">
+            {[
+              item.year,
+              item.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show"),
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </p>
+
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            <span className={`tag ${urgent ? "tag-red" : "tag-amber"}`}>
+              <ClockIcon className="h-3.5 w-3.5" />
+              {countdown}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-sep pt-3">
+        <button
+          type="button"
+          disabled={rescuing}
+          onClick={onRescue}
+          className="btn btn-sm btn-filled gap-1.5"
+        >
+          {rescuing ? <Spinner className="h-4 w-4" /> : <HeartIcon className="h-4 w-4" />}
+          <span>{rescuing ? t("requests.rescuing") : t("requests.rescue")}</span>
+        </button>
+        {item.plex_url && (
+          <a
+            href={item.plex_url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="btn btn-sm btn-gray gap-1.5"
+          >
+            <PlayIcon className="h-3.5 w-3.5 fill-current" />
+            <span>{t("requests.watchOnPlex")}</span>
+            <ExternalLinkIcon className="h-3.5 w-3.5 opacity-80" />
+          </a>
+        )}
+      </div>
+    </article>
+  );
+}
+
+function formatQuotaResetDate(raw: string | null | undefined, lang: "el" | "en"): string | null {
+  if (!raw) return null;
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return raw;
+  return parsed.toLocaleDateString(lang === "el" ? "el-GR" : "en-US", {
+    month: "short",
+    day: "numeric",
+  });
+}
+
+function QuotaMeterBanner({
+  quota,
+  lang,
+}: {
+  quota: UserQuotaSummary;
+  lang: "el" | "en";
+}) {
+  const { t } = useTranslation();
+  const rawReset = quota.movie?.reset_date || quota.show?.reset_date;
+  const resetDate = formatQuotaResetDate(rawReset, lang);
+  const exceeded = Boolean(quota.any_exceeded);
+
+  const movieCap = quota.movie?.watchlist_cap;
+  const movieUsage = quota.movie?.watchlist_usage;
+  const showCap = quota.show?.watchlist_cap;
+  const showUsage = quota.show?.watchlist_usage;
+  const watchlistCap = movieCap ?? showCap ?? null;
+  const watchlistUsage = movieUsage ?? showUsage ?? null;
+
+  const hasMovieBar = Boolean(quota.movie && quota.movie.limit != null && quota.movie.limit > 0);
+  const hasShowBar = Boolean(quota.show && quota.show.limit != null && quota.show.limit > 0);
+
+  return (
+    <section
+      aria-label={exceeded ? t("requests.quotaBannerTitle") : t("requests.quotaMeterTitle")}
+      className={`mb-4 rounded-card bg-surface animate-fade-down ${
+        exceeded
+          ? "p-4 ring-1 ring-inset ring-warning/25 sm:p-5"
+          : "px-4 py-3.5"
+      }`}
+    >
+      <div className="flex items-start gap-3">
+        {exceeded && (
+          <span className="icon-tile tile-amber">
+            <AlertIcon className="h-[18px] w-[18px] [stroke-width:2]" />
+          </span>
+        )}
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className={exceeded ? "text-body font-semibold text-label" : "text-subhead font-semibold text-label"}>
+              {exceeded ? t("requests.quotaBannerTitle") : t("requests.quotaMeterTitle")}
+            </h3>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {watchlistCap != null && watchlistCap > 0 && watchlistUsage != null && (
+                <span
+                  className={`tag tabular-nums ${
+                    watchlistUsage >= watchlistCap ? "tag-amber" : "tag-gray"
+                  }`}
+                >
+                  {t("chat.widgets.watchlistCapCount", {
+                    used: watchlistUsage,
+                    limit: watchlistCap,
+                  })}
+                </span>
+              )}
+              {resetDate && (
+                <span className="tag tag-gray">
+                  {t("requests.quotaBannerReset", { date: resetDate })}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {exceeded && (
+            <p className="mt-1 text-subhead text-label-2">{t("requests.quotaBannerBody")}</p>
+          )}
+
+          {(hasMovieBar || hasShowBar) && (
+            <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              {hasMovieBar && quota.movie && quota.movie.limit != null && (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-caption text-label-2 tabular-nums">
+                    <span>{t("chat.widgets.moviesQuota")}</span>
+                    <span>
+                      {quota.movie.used}/{quota.movie.limit}
+                    </span>
+                  </div>
+                  <progress
+                    className={`hub-progress ${
+                      quota.movie.exceeded || quota.movie.watchlist_cap_exceeded
+                        ? "hub-progress-danger"
+                        : quota.movie.used / quota.movie.limit >= 0.8
+                          ? "hub-progress-warn"
+                          : "hub-progress-ok"
+                    }`}
+                    value={Math.min(quota.movie.used, quota.movie.limit)}
+                    max={quota.movie.limit}
+                    aria-label={t("requests.quotaBannerMovies", {
+                      used: quota.movie.used,
+                      limit: quota.movie.limit,
+                    })}
+                  />
+                </div>
+              )}
+              {hasShowBar && quota.show && quota.show.limit != null && (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-caption text-label-2 tabular-nums">
+                    <span>{t("chat.widgets.showsQuota")}</span>
+                    <span>
+                      {quota.show.used}/{quota.show.limit}
+                    </span>
+                  </div>
+                  <progress
+                    className={`hub-progress ${
+                      quota.show.exceeded || quota.show.watchlist_cap_exceeded
+                        ? "hub-progress-danger"
+                        : quota.show.used / quota.show.limit >= 0.8
+                          ? "hub-progress-warn"
+                          : "hub-progress-ok"
+                    }`}
+                    value={Math.min(quota.show.used, quota.show.limit)}
+                    max={quota.show.limit}
+                    aria-label={t("requests.quotaBannerShows", {
+                      used: quota.show.used,
+                      limit: quota.show.limit,
+                    })}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function EmptyState({
+  icon,
+  title,
+  blurb,
+  action,
+  tone = "neutral",
+}: {
+  icon: ReactNode;
+  title: string;
+  blurb: string;
+  action?: ReactNode;
+  tone?: "neutral" | "amber";
+}) {
+  return (
+    <div className="flex flex-col items-center px-6 py-14 text-center animate-fade-up">
+      <span
+        className={`flex h-16 w-16 items-center justify-center rounded-full ${
+          tone === "amber" ? "bg-warning/[0.12] text-warning" : "bg-fill-2 text-label-2"
+        }`}
+      >
+        {icon}
+      </span>
+      <h3 className="mt-5 text-title3 font-semibold text-label">{title}</h3>
+      <p className="mt-1.5 max-w-sm text-subhead text-label-2">{blurb}</p>
+      {action && <div className="mt-6">{action}</div>}
+    </div>
+  );
+}

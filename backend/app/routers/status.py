@@ -1,0 +1,376 @@
+"""Live server status.
+
+The dashboard this powers earns its keep independently of the agent: a visible
+"6 streams, 2 transcoding, heavy load" answers a large share of "why is it
+slow?" before anyone opens the chat.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+
+from typing import Any
+
+from fastapi import APIRouter, Depends
+from sqlmodel import Session, col, desc, select
+
+from app.auth.deps import get_current_user, require_admin
+from app.config import settings
+from app.db import get_session
+from app.integrations.arr import radarr, sonarr
+from app.integrations.base import IntegrationError, TTL_METADATA, async_ttl_cache
+from app.integrations.maintainerr import maintainerr
+from app.integrations.omnisub import omnisub
+from app.integrations.plex import plex
+from app.integrations.pulsarr import pulsarr
+from app.integrations.qbittorrent import qbittorrent
+from app.integrations.tautulli import normalise_session, tautulli
+from app.models import Escalation, Role, User, ensure_utc
+
+log = logging.getLogger(__name__)
+router = APIRouter(tags=["status"])
+
+
+def get_disk_metrics() -> list[dict[str, Any]]:
+    """Return free/used/total space and watchdog thresholds for configured drives."""
+    from app.watchdog import _default_disk_usage, get_disk_thresholds
+
+    disks: list[dict[str, Any]] = []
+    for drive, warn_gb, recover_gb in get_disk_thresholds():
+        usage = _default_disk_usage(drive)
+        if usage is None:
+            continue
+        total_b, used_b, free_b = usage
+        free_gb = round(free_b / (1024**3), 2)
+        disks.append(
+            {
+                "path": drive,
+                "total_gb": round(total_b / (1024**3), 2),
+                "used_gb": round(used_b / (1024**3), 2),
+                "free_gb": free_gb,
+                "warn_gb": warn_gb,
+                "recover_gb": recover_gb,
+                "low": free_gb < warn_gb,
+            }
+        )
+    return disks
+
+
+async def get_arr_health_summary() -> dict[str, list[dict[str, Any]]]:
+    """Fetch Radarr & Sonarr /health warnings safely."""
+    rad_res, son_res = await asyncio.gather(
+        radarr.get_health() if radarr.configured else _empty_list(),
+        sonarr.get_health() if sonarr.configured else _empty_list(),
+        return_exceptions=True,
+    )
+
+    def _norm(items: Any) -> list[dict[str, Any]]:
+        if not isinstance(items, list):
+            return []
+        return [
+            {
+                "type": it.get("type"),
+                "message": it.get("message"),
+                "source": it.get("source"),
+                "wiki_url": it.get("wikiUrl"),
+            }
+            for it in items
+            if isinstance(it, dict)
+        ]
+
+    return {
+        "radarr": _norm(rad_res),
+        "sonarr": _norm(son_res),
+    }
+
+
+async def _empty_list() -> list:
+    return []
+
+
+@router.get("")
+async def server_status(user: User = Depends(get_current_user)) -> dict:
+    """Anonymised, server-wide load for viewers; extended ops metrics for Role.ADMIN.
+
+    Privacy is enforced in `tautulli.get_server_load`, which builds a structure
+    containing no usernames or titles at all — regular users never see
+    sessions, Arr health, or disk paths.
+    """
+    is_admin = getattr(user, "role", None) in {Role.ADMIN, "admin"}
+
+    if not tautulli.configured:
+        payload: dict[str, Any] = {
+            "available": False,
+            "is_online": False,
+            "app_name": settings.app_name,
+            "reason": "Tautulli is not configured",
+        }
+        if is_admin:
+            payload["sessions"] = []
+            payload["arr_health"] = await get_arr_health_summary()
+            payload["disks"] = get_disk_metrics()
+        return payload
+
+    try:
+        load = await tautulli.get_server_load()
+    except IntegrationError as exc:
+        log.warning("Status unavailable: %s", exc)
+        payload = {
+            "available": False,
+            "is_online": False,
+            "app_name": settings.app_name,
+            "reason": "Tautulli is not responding",
+        }
+        if is_admin:
+            payload["sessions"] = []
+            payload["arr_health"] = await get_arr_health_summary()
+            payload["disks"] = get_disk_metrics()
+        return payload
+
+    result: dict[str, Any] = {
+        "available": True,
+        "is_online": True,
+        "app_name": settings.app_name,
+        **load,
+    }
+    if is_admin:
+        sessions: list[dict[str, Any]] = []
+        try:
+            activity = await tautulli.get_activity()
+            sessions = [
+                normalise_session(s, include_identity=True)
+                for s in (activity or {}).get("sessions", [])
+            ]
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Admin sessions lookup skipped: %s", exc)
+        arr_health = await get_arr_health_summary()
+        result["sessions"] = sessions
+        result["arr_health"] = arr_health
+        result["disks"] = get_disk_metrics()
+    return result
+
+
+@router.get("/me")
+async def my_status(user: User = Depends(get_current_user)) -> dict:
+    """The caller's own streams, in full detail.
+
+    `tautulli_user_id` comes from the session, never from the request, so a
+    user cannot ask for anyone else's sessions.
+    """
+    if not tautulli.configured or not user.tautulli_user_id:
+        return {"sessions": [], "available": False}
+
+    try:
+        sessions = await tautulli.get_user_sessions(user.tautulli_user_id)
+    except IntegrationError as exc:
+        log.warning("Could not read sessions for %s: %s", user.username, exc)
+        return {"sessions": [], "available": False}
+
+    return {"available": True, "sessions": sessions}
+
+
+def _no_downloads(reason: str) -> dict:
+    return {
+        "available": False,
+        "reason": reason,
+        "downloads": [],
+        "total_download_speed": 0,
+        "total_download_speed_human": "0 B/s",
+        "total_upload_speed": 0,
+        "total_upload_speed_human": "0 B/s",
+        "active_count": 0,
+        "stuck_count": 0,
+        "needs_owner_count": 0,
+    }
+
+
+@router.get("/downloads")
+async def download_status(user: User = Depends(get_current_user)) -> dict:
+    """The caller's downloads — in progress and stuck alike.
+
+    Radarr and Sonarr are enough on their own here: an item that finished
+    downloading but never made it into the library is a queue problem, and the
+    queue still describes it after the torrent is gone.
+    """
+    from app.integrations.downloads import get_filtered_download_telemetry
+
+    if not qbittorrent.configured and not radarr.configured and not sonarr.configured:
+        return _no_downloads("Download monitoring is not configured")
+
+    try:
+        return await get_filtered_download_telemetry(user)
+    except IntegrationError as exc:
+        log.warning("Download status unavailable: %s", exc)
+        return _no_downloads("The download services are not responding")
+
+
+@async_ttl_cache(ttl=30)
+async def _probe_integrations() -> dict:
+    """Ping every upstream once, and hold the answer briefly.
+
+    The admin dashboard polls this every ten seconds. Uncached that is six
+    round-trips per tick against services the page is there to reassure you
+    about — so a stuttering Plex got a health check on top of its actual load.
+    """
+    clients = {
+        "plex": plex,
+        "tautulli": tautulli,
+        "radarr": radarr,
+        "sonarr": sonarr,
+        "pulsarr": pulsarr,
+        "qbittorrent": qbittorrent,
+        "omnisub": omnisub,
+        "maintainerr": maintainerr,
+    }
+    configured = {name: client.configured for name, client in clients.items()}
+
+    reachable = await asyncio.gather(
+        *(client.ping() if client.configured else _false() for client in clients.values())
+    )
+
+    return {
+        name: {"configured": configured[name], "reachable": ok}
+        for name, ok in zip(clients, reachable, strict=True)
+    }
+
+
+@router.get("/integrations")
+async def integration_health(_: User = Depends(require_admin)) -> dict:
+    """Live reachability of every upstream. Owner-only."""
+    return await _probe_integrations()
+
+
+async def _false() -> bool:
+    return False
+
+
+_WEB_PLAYERS = {"chrome", "firefox", "edge", "safari", "opera", "plex web"}
+_TV_UNSUPPORTED_AUDIO = {"dca", "dts", "truehd"}
+_TV_HINTS = ("tizen", "samsung", "webos", "lg", "vidaa", "roku", "android tv", "fire tv", "tv")
+
+
+@async_ttl_cache(ttl=TTL_METADATA)
+async def _compute_playback_checkup(tautulli_user_id: str) -> dict | None:
+    rows = await tautulli.get_user_history(tautulli_user_id, length=10, grouping=0)
+    if not rows:
+        return None
+
+    transcode_rows = [
+        r for r in rows
+        if (r.get("transcode_decision") or "").lower() == "transcode"
+    ]
+    if not transcode_rows:
+        return None
+
+    row_ids = [r.get("row_id") or r.get("id") for r in transcode_rows[:8]]
+    stream_infos = await asyncio.gather(
+        *(tautulli.get_stream_data(rid) if rid else _empty_dict() for rid in row_ids),
+        return_exceptions=True,
+    )
+
+    downscale_devices: list[tuple[str, str, str]] = []
+    burn_devices: list[str] = []
+    web_devices: list[str] = []
+    tv_audio_devices: list[tuple[str, str]] = []
+
+    for row, info in zip(transcode_rows[:8], stream_infos, strict=True):
+        sd = info if isinstance(info, dict) else {}
+        player = (row.get("player") or row.get("platform") or "Plex").strip()
+        platform = (row.get("platform") or "").strip().lower()
+        product = (row.get("product") or "").strip().lower()
+        src_res = (sd.get("video_full_resolution") or "").strip()
+        dst_res = (sd.get("stream_video_full_resolution") or "").strip()
+        sub_dec = (sd.get("stream_subtitle_decision") or row.get("subtitle_decision") or "").strip().lower()
+        audio_dec = (sd.get("audio_decision") or row.get("audio_decision") or "").strip().lower()
+        audio_codec = (sd.get("audio_codec") or "").strip().lower()
+
+        if src_res and dst_res and src_res != dst_res and dst_res in {"480p", "576p", "720p", "SD"}:
+            downscale_devices.append((player, src_res, dst_res))
+        if sub_dec == "burn":
+            burn_devices.append(player)
+        is_web = platform in _WEB_PLAYERS or player.lower() in _WEB_PLAYERS
+        if is_web:
+            web_devices.append(player)
+        is_tv = any(h in f"{platform} {player.lower()} {product}" for h in _TV_HINTS) or not is_web
+        if audio_dec == "transcode" and audio_codec in _TV_UNSUPPORTED_AUDIO and is_tv:
+            tv_audio_devices.append((player, "TrueHD" if audio_codec == "truehd" else "DTS"))
+
+    if len(downscale_devices) >= 2:
+        device, from_res, to_res = downscale_devices[0]
+        return {
+            "kind": "quality_downscale",
+            "count": len(downscale_devices),
+            "device": device,
+            "from_res": from_res,
+            "to_res": to_res,
+            "guide_id": "playback-quality",
+        }
+    if len(burn_devices) >= 2:
+        return {
+            "kind": "subtitle_burn",
+            "count": len(burn_devices),
+            "device": burn_devices[0],
+            "guide_id": "subtitles",
+        }
+    if len(web_devices) >= 2:
+        return {
+            "kind": "web_player",
+            "count": len(web_devices),
+            "device": web_devices[0],
+            "guide_id": "getting-started",
+        }
+    if len(tv_audio_devices) >= 1:
+        device, codec = tv_audio_devices[0]
+        return {
+            "kind": "tv_audio_transcode",
+            "count": len(tv_audio_devices),
+            "device": device,
+            "codec": codec,
+            "guide_id": "playback-quality",
+        }
+    return None
+
+
+async def _empty_dict() -> dict:
+    return {}
+
+
+@router.get("/playback-checkup")
+async def playback_checkup(user: User = Depends(get_current_user)) -> dict:
+    """Detect recurring transcodes on the caller's own recent plays."""
+    if not tautulli.configured or not user.tautulli_user_id:
+        return {"issue": None}
+    try:
+        issue = await _compute_playback_checkup(user.tautulli_user_id)
+    except IntegrationError as exc:
+        log.debug("Playback checkup skipped for %s: %s", user.username, exc)
+        return {"issue": None}
+    return {"issue": issue}
+
+
+@router.get("/escalations/mine")
+async def my_escalations(
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict:
+    """The caller's own reports, including any reply from the owner."""
+    rows = session.exec(
+        select(Escalation)
+        .where(Escalation.user_id == user.id)
+        .order_by(desc(col(Escalation.created_at)))
+        .limit(10)
+    ).all()
+    return {
+        "escalations": [
+            {
+                "id": e.id,
+                "summary": e.summary,
+                "status": e.status,
+                "admin_reply": e.admin_reply,
+                "replied_at": ensure_utc(e.replied_at).isoformat() if e.replied_at else None,
+                "created_at": ensure_utc(e.created_at).isoformat(),
+            }
+            for e in rows
+        ]
+    }

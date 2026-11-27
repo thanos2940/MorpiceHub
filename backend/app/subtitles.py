@@ -1,0 +1,1287 @@
+"""Greek subtitles on demand.
+
+Shared by the assistant (check_subtitles / request_subtitles / fix_subtitle_timing),
+the /subtitles page and the background poller, so all three resolve titles,
+group requests and describe states the same way.
+
+The division of labour with Omnisub is strict: this module decides *what* to
+ask for (a library title, a season, some episodes, a whole show; new or a
+retranslation) and *who* asked; Omnisub decides *how* each episode gets a
+subtitle — sidecar translation, extraction from the container, or "nothing to
+translate from". The hub never guesses at that; it reports Omnisub's
+per-episode state.
+
+There is no per-user quota (owner's decision, 2026-10-31). The real limit is
+Omnisub's daily model quota, so the state of each episode — its place in line,
+"waiting for the daily limit, continues around 14:00" — is passed through to
+the people waiting for it.
+
+Once an episode's subtitle lands, the poller refreshes that Plex item so the
+subtitle appears in the player without waiting for a scheduled library scan,
+and the requester is notified once per request (or once per whole-show batch).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import unicodedata
+import uuid
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from sqlmodel import Session, col, select
+
+from app.config import settings
+from app.db import engine
+from app.integrations.arr import radarr, sonarr
+from app.integrations.base import IntegrationError
+from app.integrations.omnisub import OmnisubError, omnisub
+from app.integrations.plex import plex
+from app.models import Role, SubtitleRequest, User, ensure_utc, utcnow
+
+log = logging.getLogger(__name__)
+
+# Omnisub's per-episode states that mean work is still happening.
+ACTIVE_STATES = {"queued", "extracting", "translating", "paused"}
+# Request-level statuses that mean work is still in flight and needs polling.
+IN_PROGRESS = "in_progress"
+ACTIVE_REQUEST_STATUSES = {IN_PROGRESS, "queued", "extracting", "translating", "paused"}
+# Episode states that mean the episode has a Greek subtitle now.
+DONE_STATES = {"completed", "complete", "available"}
+ERROR_STATES = {"failed", "errored"}
+
+LANGUAGE_NAMES = {"el": ("Greek", "Ελληνικά")}
+
+# Omnisub's per-request episode cap when its /status cannot be read.
+_DEFAULT_MAX_EPISODES = 30
+# The "partly ready, waiting for the daily limit" push: at most this often.
+_PROGRESS_PUSH_EVERY = timedelta(hours=20)
+
+
+class SubtitleError(Exception):
+    """A request the hub refuses before it reaches Omnisub, with a stable code."""
+
+    def __init__(self, code: str, extra: dict | None = None):
+        super().__init__(code)
+        self.code = code
+        self.extra = extra or {}
+
+
+# --------------------------------------------------------------------------
+# Library resolution
+# --------------------------------------------------------------------------
+
+def _poster(record: dict) -> str | None:
+    for image in record.get("images") or []:
+        if image.get("coverType") == "poster":
+            return image.get("remoteUrl") or image.get("url")
+    return record.get("remotePoster")
+
+
+def _movie_item(candidate: dict, library: dict) -> dict:
+    return {
+        "key": f"movie:{candidate.get('tmdbId')}",
+        "media_type": "movie",
+        "title": library.get("title") or candidate.get("title"),
+        "year": library.get("year") or candidate.get("year"),
+        "tmdb_id": candidate.get("tmdbId"),
+        "tvdb_id": None,
+        "has_file": bool(library.get("hasFile")),
+        "poster": _poster(library) or _poster(candidate),
+        "seasons": [],
+    }
+
+
+def _show_item(candidate: dict, library: dict) -> dict:
+    seasons = []
+    for entry in library.get("seasons") or []:
+        number = entry.get("seasonNumber") or 0
+        if number <= 0:
+            continue
+        stats = entry.get("statistics") or {}
+        seasons.append({
+            "season": number,
+            "episode_file_count": stats.get("episodeFileCount") or 0,
+            "episode_count": stats.get("totalEpisodeCount") or stats.get("episodeCount") or 0,
+        })
+    stats = library.get("statistics") or {}
+    return {
+        "key": f"show:{candidate.get('tvdbId')}",
+        "media_type": "show",
+        "title": library.get("title") or candidate.get("title"),
+        "year": library.get("year") or candidate.get("year"),
+        "tmdb_id": library.get("tmdbId") or candidate.get("tmdbId"),
+        "tvdb_id": candidate.get("tvdbId"),
+        "has_file": bool(stats.get("episodeFileCount")),
+        "poster": _poster(library) or _poster(candidate),
+        "seasons": sorted(seasons, key=lambda s: s["season"]),
+    }
+
+
+_YEAR_IN_QUERY_RE = re.compile(r"\s*[\(\[]\s*((?:19|20)\d{2})\s*[\)\]]\s*")
+
+
+async def _library_matches(client, id_field: str, build, query: str, limit: int) -> list[dict]:
+    candidates = [c for c in (await client.lookup(query))[:limit] if c.get(id_field)]
+    libraries = await asyncio.gather(
+        *(client.get_by_external_id(c[id_field]) for c in candidates),
+        return_exceptions=True,
+    )
+    matches = [
+        build(candidate, library)
+        for candidate, library in zip(candidates, libraries, strict=True)
+        if isinstance(library, dict)
+    ]
+    if matches:
+        return matches
+
+    # Fallback: scan the cached local library if metadata /lookup missed an existing item.
+    wanted = _normalise(query)
+    if not wanted:
+        return []
+    if id_field == "tmdbId" and hasattr(client, "get_library_movies"):
+        library_rows = await client.get_library_movies()
+    elif id_field == "tvdbId" and hasattr(client, "get_library_series"):
+        library_rows = await client.get_library_series()
+    else:
+        return []
+
+    found: list[dict] = []
+    for record in library_rows or []:
+        if not isinstance(record, dict) or not record.get(id_field):
+            continue
+        title_norm = _normalise(record.get("title"))
+        if not title_norm:
+            continue
+        if title_norm == wanted or wanted in title_norm or title_norm in wanted:
+            found.append(build(record, record))
+            if len(found) >= limit:
+                break
+    return found
+
+
+async def find_library_titles(
+    query: str,
+    media_type: str | None = None,
+    year: int | None = None,
+    limit: int = 4,
+) -> list[dict]:
+    """Titles matching `query` that are actually in the server's library.
+
+    Subtitles can only be made for something the server has, so candidates the
+    metadata search knows about but the library lacks are dropped here rather
+    than offered and then refused.
+    """
+    if not query or not query.strip():
+        return []
+    clean_query = query.strip()
+    if match := _YEAR_IN_QUERY_RE.search(clean_query):
+        if year is None:
+            year = int(match.group(1))
+        stripped = _YEAR_IN_QUERY_RE.sub(" ", clean_query).strip()
+        if stripped:
+            clean_query = stripped
+
+    lookups = []
+    if media_type in (None, "movie") and radarr.configured:
+        lookups.append(_library_matches(radarr, "tmdbId", _movie_item, clean_query, limit))
+    if media_type in (None, "show") and sonarr.configured:
+        lookups.append(_library_matches(sonarr, "tvdbId", _show_item, clean_query, limit))
+
+    items: list[dict] = []
+    for batch in await asyncio.gather(*lookups, return_exceptions=True):
+        if isinstance(batch, Exception):
+            log.warning("Library lookup for subtitles failed: %s", batch)
+            continue
+        items.extend(batch)
+
+    items = [i for i in items if i["has_file"]]
+    wanted_norm = _normalise(clean_query)
+    items.sort(
+        key=lambda i: (
+            _normalise(i.get("title")) != wanted_norm,
+            (i.get("year") != year) if year else False,
+        )
+    )
+    return items
+
+
+def omnisub_query(item: dict) -> dict:
+    return {
+        "media_type": "movie" if item.get("media_type") == "movie" else "series",
+        "tmdb_id": item.get("tmdb_id"),
+        "tvdb_id": item.get("tvdb_id"),
+        "title": item.get("title"),
+        "year": item.get("year"),
+    }
+
+
+async def lookup(item: dict, season: int | None = None, episodes: list[int] | None = None) -> dict:
+    return await omnisub.lookup({
+        **omnisub_query(item),
+        "season": season,
+        "episodes": sorted(set(episodes)) if episodes else None,
+    })
+
+
+def retranslatable(entry: dict) -> bool:
+    """An episode that has Greek now and could be translated again."""
+    return entry.get("state") == "available" and entry.get("retranslatable") is not False
+
+
+# --------------------------------------------------------------------------
+# Requests
+# --------------------------------------------------------------------------
+
+def is_admin(user: User) -> bool:
+    return getattr(user, "role", None) in {Role.ADMIN, "admin"}
+
+
+def _episode_numbers(row: SubtitleRequest) -> set[int]:
+    return {e.get("episode") for e in json.loads(row.episodes_json or "[]") if e.get("episode") is not None}
+
+
+def _find_duplicate(
+    session: Session,
+    user: User,
+    item: dict,
+    season: int | None,
+    episodes: list[int] | None,
+    retranslate: bool,
+) -> SubtitleRequest | None:
+    """The user's still-running request that already covers this one, if any.
+
+    A double tap, or asking the assistant again while the first is working,
+    should point at the request in flight rather than file a second.
+    """
+    ext_id = item.get("tmdb_id") if item.get("media_type") == "movie" else item.get("tvdb_id")
+    if not ext_id:
+        return None
+    id_clause = (
+        SubtitleRequest.tmdb_id == ext_id
+        if item.get("media_type") == "movie"
+        else SubtitleRequest.tvdb_id == ext_id
+    )
+    rows = session.exec(
+        select(SubtitleRequest)
+        .where(
+            SubtitleRequest.user_id == user.id,
+            SubtitleRequest.media_type == item.get("media_type"),
+            col(SubtitleRequest.status).in_(ACTIVE_REQUEST_STATUSES),
+            SubtitleRequest.season == season,
+            SubtitleRequest.retranslate == retranslate,
+            id_clause,
+        )
+        .order_by(col(SubtitleRequest.created_at).desc())
+    ).all()
+    for row in rows:
+        if item.get("media_type") == "movie" or (episodes and set(episodes) <= _episode_numbers(row)):
+            return row
+        if not episodes and season is not None:
+            return row  # "the whole season" again while the whole season is running
+    return None
+
+
+def _normalise(value: str | None) -> str:
+    text = unicodedata.normalize("NFKD", value or "").lower()
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return re.sub(r"[^\w]+", " ", text).strip()
+
+
+async def _plex_key(item: dict) -> str | None:
+    """The local Plex rating key for a movie or show, best effort."""
+    if not plex.configured or not item.get("title"):
+        return None
+    try:
+        hits = await plex.search(item["title"])
+    except IntegrationError as exc:
+        log.info("Plex lookup for %s failed: %s", item.get("title"), exc)
+        return None
+    same_type = [h for h in hits if h.get("media_type") == item.get("media_type")]
+    wanted, year = _normalise(item.get("title")), item.get("year")
+
+    def close_year(hit: dict) -> bool:
+        # TMDB and Plex disagree by a year often enough (festival vs release).
+        return not year or not hit.get("year") or abs(int(hit["year"]) - int(year)) <= 1
+
+    for hit in same_type:
+        if _normalise(hit.get("title")) == wanted and close_year(hit):
+            return str(hit.get("rating_key") or "") or None
+    return None
+
+
+async def submit(
+    session: Session,
+    user: User,
+    item: dict,
+    season: int | None,
+    episodes: list[int] | None,
+    retranslate: bool = False,
+    batch_id: str | None = None,
+    plex_rating_key: str | None = None,
+) -> tuple[SubtitleRequest, dict | None]:
+    """File one request with Omnisub and record it. Returns (row, omnisub response).
+
+    The response is None when an identical request was already in flight and
+    that one is returned instead. A whole show goes through `submit_show`.
+    """
+    if not omnisub.configured:
+        raise SubtitleError("not_configured")
+    if item.get("media_type") not in ("movie", "show"):
+        raise SubtitleError("bad_request")
+    if item.get("media_type") == "show" and season is None:
+        raise SubtitleError("season_required")
+
+    if duplicate := _find_duplicate(session, user, item, season, episodes, retranslate):
+        return duplicate, None
+
+    response = await omnisub.request_subtitles({
+        **omnisub_query(item),
+        "season": season,
+        "episodes": sorted(set(episodes)) if episodes else None,
+        "retranslate": retranslate,
+        "requested_by": user.username,
+        "client_ref": str(user.id),
+    })
+
+    status = response.get("status") or IN_PROGRESS
+    row = SubtitleRequest(
+        user_id=user.id or 0,
+        omnisub_id=str(response.get("id") or ""),
+        media_type=item["media_type"],
+        title=response.get("title") or item.get("title") or "?",
+        year=response.get("year") or item.get("year"),
+        tmdb_id=item.get("tmdb_id"),
+        tvdb_id=item.get("tvdb_id"),
+        season=season,
+        poster=item.get("poster"),
+        language=response.get("language") or omnisub.language,
+        status=status,
+        episodes_json=json.dumps(response.get("episodes") or [], ensure_ascii=False),
+        error=_extract_error(response),
+        logs_json=_logs_json(response),
+        throughput_json=_throughput_json(response),
+        plex_rating_key=plex_rating_key or await _plex_key(item),
+        retranslate=retranslate,
+        batch_id=batch_id,
+        completed_at=None if status in ACTIVE_REQUEST_STATUSES else utcnow(),
+    )
+    session.add(row)
+    session.commit()
+    session.refresh(row)
+    log.info(
+        "Subtitle request %s (%s) filed for %s%s: %s",
+        row.id, row.omnisub_id, user.username, " (retranslate)" if retranslate else "",
+        response.get("summary"),
+    )
+    return row, response
+
+
+async def max_episodes() -> int:
+    try:
+        caps = await omnisub.capabilities()
+        return max(1, int(caps.get("max_episodes") or _DEFAULT_MAX_EPISODES))
+    except (OmnisubError, TypeError, ValueError):
+        return _DEFAULT_MAX_EPISODES
+
+
+async def show_plan(item: dict, retranslate: bool) -> list[dict]:
+    """Which seasons of a show a whole-show request covers, with episode counts.
+
+    New subtitles: seasons where some downloaded episode lacks Greek.
+    Retranslation: every season with downloaded episodes.
+    """
+    overview = await lookup(item, None)
+    plan = []
+    for s in overview.get("seasons") or []:
+        downloaded = int(s.get("downloaded") or 0)
+        missing = max(0, downloaded - int(s.get("with_subtitle") or 0))
+        work = downloaded if retranslate else missing
+        if work > 0:
+            plan.append({"season": s["season"], "downloaded": downloaded, "missing": missing, "episodes": work})
+    return plan
+
+
+async def submit_show(
+    session: Session,
+    user: User,
+    item: dict,
+    retranslate: bool = False,
+    seasons: list[int] | None = None,
+) -> tuple[list[SubtitleRequest], list[dict | None]]:
+    """A whole show (or selected seasons) as one request: one Omnisub request per
+    season with work, chunked at Omnisub's episode cap, all under one batch id.
+
+    Raises `nothing_to_do` when every downloaded episode already has Greek (and
+    this is not a retranslation).
+    """
+    if not omnisub.configured:
+        raise SubtitleError("not_configured")
+    if item.get("media_type") != "show":
+        raise SubtitleError("bad_request")
+    plan = await show_plan(item, retranslate)
+    if seasons:
+        wanted_seasons = set(seasons)
+        plan = [p for p in plan if p["season"] in wanted_seasons]
+    if not plan:
+        raise SubtitleError("nothing_to_do")
+
+    cap = await max_episodes()
+    batch_id = uuid.uuid4().hex
+    plex_key = await _plex_key(item)
+    rows: list[SubtitleRequest] = []
+    responses: list[dict | None] = []
+    for entry in plan:
+        chunks: list[list[int] | None] = [None]
+        if entry["downloaded"] > cap:
+            detail = await lookup(item, entry["season"])
+            wanted = [
+                e["episode"] for e in detail.get("episodes") or []
+                if e.get("episode") is not None and (
+                    e.get("state") == "requestable" or (retranslate and retranslatable(e))
+                )
+            ]
+            chunks = [wanted[i:i + cap] for i in range(0, len(wanted), cap)] or [None]
+        for chunk in chunks:
+            row, response = await submit(
+                session, user, item, entry["season"], chunk, retranslate,
+                batch_id=batch_id, plex_rating_key=plex_key,
+            )
+            rows.append(row)
+            responses.append(response)
+    return rows, responses
+
+
+def _throughput_json(data: dict) -> str | None:
+    value = data.get("throughput")
+    return json.dumps(value) if isinstance(value, dict) else None
+
+
+def _extract_error(data: dict) -> str | None:
+    err = data.get("error") or data.get("last_error")
+    if isinstance(err, str) and err.strip():
+        return err.strip()[:1000]
+    for ep in data.get("episodes") or []:
+        if ep.get("state") in (*ERROR_STATES, "unavailable", "paused"):
+            ep_err = ep.get("error") or ep.get("last_error") or ep.get("detail")
+            if isinstance(ep_err, str) and ep_err.strip():
+                return ep_err.strip()[:1000]
+    return None
+
+
+def _logs_json(data: dict) -> str | None:
+    logs = data.get("logs")
+    if not isinstance(logs, list) or not logs:
+        return None
+    cleaned = [str(line)[:500] for line in logs[-50:] if line is not None]
+    return json.dumps(cleaned, ensure_ascii=False) if cleaned else None
+
+
+def _logs(row: SubtitleRequest) -> list[str]:
+    try:
+        value = json.loads(row.logs_json or "[]")
+    except ValueError:
+        return []
+    return [str(x) for x in value] if isinstance(value, list) else []
+
+
+def _throughput(row: SubtitleRequest) -> dict:
+    try:
+        value = json.loads(row.throughput_json or "null")
+    except ValueError:
+        value = None
+    return value if isinstance(value, dict) else {"reason": None, "paused_until": None}
+
+
+async def refresh(session: Session, row: SubtitleRequest) -> SubtitleRequest:
+    """Pull the latest state from Omnisub; refresh Plex for newly finished episodes."""
+    try:
+        data = await omnisub.get_request(row.omnisub_id)
+    except OmnisubError as exc:
+        if exc.status_code == 404:
+            # Omnisub no longer knows it (its database was reset). Nothing will
+            # ever finish, so stop presenting it as in progress.
+            was = row.status
+            row.status = "failed"
+            row.error = row.error or "Request not found in translator"
+            row.completed_at = row.completed_at or utcnow()
+            row.updated_at = utcnow()
+            session.add(row)
+            session.commit()
+            if was in ACTIVE_REQUEST_STATUSES:
+                await _notify(session, row)
+        else:
+            log.info("Could not refresh subtitle request %s: %s", row.id, exc)
+        return row
+
+    previous = {
+        e.get("episode_name"): e.get("state") for e in json.loads(row.episodes_json or "[]")
+    }
+    episodes = data.get("episodes") or []
+    newly_done = [
+        e for e in episodes
+        if e.get("state") in ("completed", "complete")
+        and previous.get(e.get("episode_name")) not in ("completed", "complete")
+    ]
+
+    was = row.status
+    row.status = data.get("status") or row.status
+    row.episodes_json = json.dumps(episodes, ensure_ascii=False)
+    row.error = _extract_error(data) or row.error
+    row.logs_json = _logs_json(data) or row.logs_json
+    row.throughput_json = _throughput_json(data) or row.throughput_json
+    row.updated_at = utcnow()
+    if row.status not in ACTIVE_REQUEST_STATUSES and row.completed_at is None:
+        row.completed_at = utcnow()
+    session.add(row)
+    session.commit()
+
+    if newly_done:
+        await _refresh_plex(session, row, newly_done)
+    if was in ACTIVE_REQUEST_STATUSES and row.status not in ACTIVE_REQUEST_STATUSES:
+        await _notify(session, row)
+    elif row.status in ACTIVE_REQUEST_STATUSES:
+        await _maybe_progress_push(session, row)
+    return row
+
+
+def batch_rows(session: Session, row: SubtitleRequest) -> list[SubtitleRequest]:
+    if not row.batch_id:
+        return [row]
+    return list(session.exec(
+        select(SubtitleRequest)
+        .where(SubtitleRequest.batch_id == row.batch_id)
+        .order_by(col(SubtitleRequest.id))
+    ).all())
+
+
+def rollup(statuses: list[str]) -> str:
+    """One status for a batch, from its rows' Omnisub rollups."""
+    active = [s for s in statuses if s in ACTIVE_REQUEST_STATUSES]
+    if active:
+        unique = set(active)
+        if len(unique) == 1:
+            return active[0]
+        return IN_PROGRESS
+    if statuses and all(s in ("completed", "complete") for s in statuses):
+        return "completed"
+    if any(s in ("completed", "complete", "partial") for s in statuses):
+        return "partial"
+    if any(s in ERROR_STATES for s in statuses):
+        return "failed"
+    if any(s == "cancelled" for s in statuses):
+        return "cancelled"
+    return "unavailable"
+
+
+def _counts(rows: list[SubtitleRequest]) -> tuple[int, int]:
+    episodes = [e for r in rows for e in json.loads(r.episodes_json or "[]")]
+    done = sum(1 for e in episodes if e.get("state") in DONE_STATES)
+    return done, len(episodes)
+
+
+async def _notify(session: Session, row: SubtitleRequest) -> None:
+    """Tell the requester, once the request — or its whole batch — has finished."""
+    rows = batch_rows(session, row)
+    status = rollup([r.status for r in rows])
+    if status in ACTIVE_REQUEST_STATUSES or status == "cancelled":
+        return  # still going, or user-cancelled
+    if any(r.notified_at is not None for r in rows):
+        return  # already notified for this request/batch
+
+    now = utcnow()
+    for r in rows:
+        r.notified_at = now
+        session.add(r)
+    session.commit()
+
+    # Imported here to keep this module importable without the push
+    # machinery (and its key file) in tests that never notify.
+    from app import push
+
+    done, total = _counts(rows)
+    if status == "completed":
+        kind = "redo" if rows[0].retranslate else "completed"
+    elif status == "partial":
+        kind = "partial"
+    else:
+        kind = "failed"
+    lead = rows[0]
+    scope = push_scope(rows, push.locale_of(lead.user_id))
+    await push.notify_subtitles(lead.user_id, kind, lead.title, scope, lead.id, done=done, total=total)
+
+
+async def _maybe_progress_push(session: Session, row: SubtitleRequest) -> None:
+    """While the daily quota holds the rest back, say once a day how far it got."""
+    if _throughput(row).get("reason") != "quota":
+        return
+    rows = batch_rows(session, row)
+    lead = rows[0]
+    done, total = _counts(rows)
+    if not done or done >= total:
+        return
+    last = lead.last_progress_push_at
+    if last and utcnow() - ensure_utc(last) < _PROGRESS_PUSH_EVERY:
+        return
+    lead.last_progress_push_at = utcnow()
+    session.add(lead)
+    session.commit()
+    from app import push
+
+    scope = push_scope(rows, push.locale_of(lead.user_id))
+    await push.notify_subtitles(lead.user_id, "progress", lead.title, scope, lead.id, done=done, total=total)
+
+
+async def _refresh_plex(session: Session, row: SubtitleRequest, episodes: list[dict]) -> None:
+    if not plex.configured:
+        return
+    if not row.plex_rating_key:
+        # The item may have reached Plex after the request was filed.
+        row.plex_rating_key = await _plex_key({
+            "title": row.title, "year": row.year, "media_type": row.media_type,
+        })
+        if not row.plex_rating_key:
+            return
+        session.add(row)
+        session.commit()
+
+    try:
+        keys = [row.plex_rating_key]
+        if row.media_type == "show":
+            by_season: dict[int, list[int]] = {}
+            for e in episodes:
+                if e.get("season") is not None and e.get("episode") is not None:
+                    by_season.setdefault(e["season"], []).append(e["episode"])
+            episode_keys: list[str] = []
+            for number, wanted in by_season.items():
+                episode_keys += await plex.episode_keys(row.plex_rating_key, number, wanted)
+            keys = episode_keys or keys
+        for key in keys:
+            await plex.refresh_item(key)
+        log.info("Refreshed %d Plex item(s) for subtitle request %s", len(keys), row.id)
+    except IntegrationError as exc:
+        # The subtitle is on disk regardless; Plex's next scheduled scan finds it.
+        log.warning("Plex refresh after subtitle request %s failed: %s", row.id, exc)
+
+
+async def cancel_request(session: Session, row: SubtitleRequest) -> list[SubtitleRequest]:
+    """Cancel an active subtitle request (or its whole batch) on Omnisub and locally."""
+    rows = batch_rows(session, row)
+    active = [r for r in rows if r.status in ACTIVE_REQUEST_STATUSES]
+    if not active:
+        if rollup([r.status for r in rows]) == "cancelled":
+            return rows
+        raise SubtitleError("already_finished")
+
+    now = utcnow()
+    for r in active:
+        if r.omnisub_id:
+            try:
+                await omnisub.cancel_request(r.omnisub_id)
+            except OmnisubError as exc:
+                if exc.status_code != 404:
+                    raise
+        episodes = json.loads(r.episodes_json or "[]")
+        for ep in episodes:
+            if ep.get("state") in ACTIVE_STATES or ep.get("state") == IN_PROGRESS:
+                ep["state"] = "cancelled"
+        r.episodes_json = json.dumps(episodes, ensure_ascii=False)
+        r.status = "cancelled"
+        r.completed_at = r.completed_at or now
+        r.updated_at = now
+        r.seen_at = r.seen_at or now
+        session.add(r)
+    session.commit()
+    return rows
+
+
+async def poll_once() -> int:
+    """Refresh every request still in progress. Returns how many were checked."""
+    if not omnisub.configured:
+        return 0
+    with Session(engine, expire_on_commit=False) as session:
+        rows = session.exec(
+            select(SubtitleRequest).where(col(SubtitleRequest.status).in_(ACTIVE_REQUEST_STATUSES))
+        ).all()
+        for row in rows:
+            await refresh(session, row)
+        return len(rows)
+
+
+async def poll_loop() -> None:
+    """Background watcher: keeps statuses current and refreshes Plex as episodes land."""
+    while True:
+        await asyncio.sleep(max(15, settings.subtitle_poll_interval))
+        try:
+            await poll_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - a bad poll must not end the loop
+            log.exception("Subtitle request poll failed")
+
+
+# --------------------------------------------------------------------------
+# Timing fix
+# --------------------------------------------------------------------------
+
+async def shift_timing(item: dict, season: int | None, episode: int | None, offset_ms: int) -> dict:
+    """Ask Omnisub to move one episode's (or a movie's) Greek subtitles, then refresh Plex."""
+    query = {**omnisub_query(item), "offset_ms": int(offset_ms)}
+    if item.get("media_type") == "show":
+        query.update({"season": season, "episodes": [episode]})
+    result = await omnisub.shift(query)
+
+    if plex.configured:
+        try:
+            key = await _plex_key(item)
+            if key and item.get("media_type") == "show":
+                keys = await plex.episode_keys(key, season, [episode])
+            else:
+                keys = [key] if key else []
+            for k in keys:
+                await plex.refresh_item(k)
+        except IntegrationError as exc:
+            log.warning("Plex refresh after timing fix failed: %s", exc)
+    return result
+
+
+# --------------------------------------------------------------------------
+# Seen / unseen (the in-app badge for people without push)
+# --------------------------------------------------------------------------
+
+def _finished_unseen(session: Session, user: User) -> list[SubtitleRequest]:
+    return list(session.exec(
+        select(SubtitleRequest).where(
+            SubtitleRequest.user_id == user.id,
+            ~col(SubtitleRequest.status).in_(ACTIVE_REQUEST_STATUSES),
+            SubtitleRequest.status != "cancelled",
+            SubtitleRequest.seen_at == None,  # noqa: E711 - SQL IS NULL
+        )
+    ).all())
+
+
+def unseen_count(session: Session, user: User) -> int:
+    """Finished requests (a batch counts once) the user has not looked at yet."""
+    keys = {r.batch_id or f"row-{r.id}" for r in _finished_unseen(session, user)}
+    return len(keys)
+
+
+def mark_seen(session: Session, user: User) -> None:
+    now = utcnow()
+    for row in _finished_unseen(session, user):
+        row.seen_at = now
+        session.add(row)
+    session.commit()
+
+
+# --------------------------------------------------------------------------
+# Presentation
+# --------------------------------------------------------------------------
+
+# Omnisub detail codes that are safe and meaningful to show anyone. Anything
+# else (raw errors, which can carry server paths) is for the owner only.
+_SAFE_DETAIL = re.compile(r"^(?:[a-z_]+|[^\\/:]+\.(?:srt|ass|ssa))$")
+
+
+def safe_detail(detail: Any, admin: bool) -> str | None:
+    if not detail:
+        return None
+    text = str(detail)
+    return text if admin or _SAFE_DETAIL.match(text) else None
+
+
+_PATH_RE = re.compile(r"(?:[A-Za-z]:\\|\\\\|/)[^\s\"']+")
+
+
+def _sanitize_error(text: str) -> str:
+    return _PATH_RE.sub("[server-path]", text).strip()
+
+
+def _plain_error(
+    rows: list[SubtitleRequest],
+    episodes: list[dict],
+    throughput: dict | None,
+    admin: bool,
+) -> str | None:
+    if note := throughput_note(throughput):
+        return note
+    raw_errors = [r.error for r in rows if r.error]
+    if raw_errors:
+        err = raw_errors[0]
+        if err in _ERRORS:
+            return error_message(err, "en")
+        return err if admin else _sanitize_error(err)
+    for ep in episodes:
+        state = ep.get("state")
+        if state in (*ERROR_STATES, "unavailable", "paused"):
+            if ep_err := (ep.get("error") or ep.get("last_error")):
+                return str(ep_err) if admin else _sanitize_error(str(ep_err))
+            if why := reason(state, ep.get("source"), ep.get("detail"), ep.get("origin")):
+                return why
+    return None
+
+
+def _public_episode(e: dict, admin: bool) -> dict:
+    state = e.get("state")
+    ep_err = e.get("error") or e.get("last_error")
+    plain_ep_err = None
+    if ep_err:
+        plain_ep_err = str(ep_err) if admin else _sanitize_error(str(ep_err))
+    elif state in (*ERROR_STATES, "unavailable", "paused"):
+        plain_ep_err = reason(state, e.get("source"), e.get("detail"), e.get("origin"))
+    return {
+        "season": e.get("season"),
+        "episode": e.get("episode"),
+        "title": e.get("title"),
+        "state": state,
+        "detail": safe_detail(e.get("detail"), admin),
+        "error": plain_ep_err,
+        "progress": e.get("progress"),
+        "queue_position": e.get("queue_position"),
+        "retranslate": bool(e.get("retranslate")),
+    }
+
+
+def _derive_stage(status: str, episodes: list[dict]) -> str:
+    if status not in ACTIVE_REQUEST_STATUSES:
+        return status
+    if status != IN_PROGRESS:
+        return status
+    states = {e.get("state") for e in episodes}
+    for candidate in ("translating", "extracting", "paused", "queued"):
+        if candidate in states:
+            return candidate
+    return IN_PROGRESS
+
+
+def _derive_progress(episodes: list[dict], done: int, total: int) -> int | None:
+    if total <= 0:
+        return None
+    pcts = [
+        float(e["progress"])
+        for e in episodes
+        if isinstance(e.get("progress"), (int, float))
+    ]
+    if pcts and len(pcts) == total:
+        return max(0, min(100, round(sum(pcts) / total)))
+    return max(0, min(100, round((done / total) * 100)))
+
+
+def public_group(rows: list[SubtitleRequest], admin: bool = False, unseen: bool = False) -> dict:
+    """One request — or one whole-show batch — as the page shows it."""
+    lead = rows[0]
+    episodes = [e for r in rows for e in json.loads(r.episodes_json or "[]")]
+    counts = Counter(e.get("state") for e in episodes)
+    seasons = sorted({r.season for r in rows if r.season is not None})
+    finished = [r.completed_at for r in rows if r.completed_at]
+    status = rollup([r.status for r in rows])
+    is_active = status in ACTIVE_REQUEST_STATUSES
+    done = counts["completed"] + counts["complete"] + counts["available"]
+    total = len(episodes)
+    throughput = next((_throughput(r) for r in rows if r.status in ACTIVE_REQUEST_STATUSES), None) \
+        or {"reason": None, "paused_until": None}
+    recent_logs = [line for r in rows for line in _logs(r)][-30:]
+    return {
+        "id": lead.id,
+        "omnisub_id": lead.omnisub_id,
+        "omnisub_ids": [r.omnisub_id for r in rows if r.omnisub_id],
+        "batch_id": lead.batch_id,
+        "media_type": lead.media_type,
+        "title": lead.title,
+        "year": lead.year,
+        "season": seasons[0] if len(seasons) == 1 and not lead.batch_id else None,
+        "seasons": seasons,
+        "whole_show": bool(lead.batch_id),
+        "poster": lead.poster,
+        "language": lead.language,
+        "retranslate": lead.retranslate,
+        "status": status,
+        "stage": _derive_stage(status, episodes),
+        "progress": _derive_progress(episodes, done, total),
+        "can_cancel": is_active,
+        "total": total,
+        "done": done,
+        "summary": {k: v for k, v in counts.items() if k},
+        "throughput": throughput if is_active else {"reason": None, "paused_until": None},
+        "error": _plain_error(rows, episodes, throughput if is_active else None, admin),
+        "logs": recent_logs,
+        "unseen": unseen,
+        "episodes": [_public_episode(e, admin) for e in episodes],
+        "created_at": ensure_utc(lead.created_at).isoformat(),
+        "updated_at": ensure_utc(max(r.updated_at for r in rows)).isoformat(),
+        "completed_at": (
+            ensure_utc(max(finished)).isoformat() if finished and not is_active else None
+        ),
+    }
+
+
+def chat_context(rows: list[SubtitleRequest], admin: bool = False) -> str:
+    """Format a subtitle request (or batch) as concise context for the AI concierge."""
+    view = public_group(rows, admin=admin)
+    lines = [
+        f"Title: {view['title']}" + (f" ({view['year']})" if view.get("year") else ""),
+        f"Type: {view['media_type']} | Status: {view['status']} | Progress: {view['done']}/{view['total']}",
+    ]
+    if view.get("seasons"):
+        lines.append(f"Seasons: {', '.join(str(s) for s in view['seasons'])}")
+    if view.get("error"):
+        lines.append(f"Error/Reason: {view['error']}")
+    problem_eps = [
+        ep for ep in view["episodes"]
+        if ep.get("state") in (*ERROR_STATES, "unavailable", "paused", "cancelled", *ACTIVE_STATES)
+    ]
+    if problem_eps:
+        ep_parts = []
+        for ep in problem_eps[:15]:
+            lbl = episode_label(ep) or ep.get("title") or "Movie"
+            part = f"{lbl}: {ep.get('state')}"
+            if ep.get("error"):
+                part += f" ({ep['error']})"
+            ep_parts.append(part)
+        lines.append("Episodes: " + "; ".join(ep_parts))
+    if view.get("logs"):
+        lines.append("Recent logs:\n" + "\n".join(view["logs"][-10:]))
+    return "\n".join(lines)
+
+
+def public(row: SubtitleRequest, admin: bool = False) -> dict:
+    return public_group([row], admin)
+
+
+def group_rows(rows: list[SubtitleRequest]) -> list[list[SubtitleRequest]]:
+    """Rows (newest first) folded into batches, keeping that order."""
+    groups: dict[str, list[SubtitleRequest]] = {}
+    for row in rows:
+        groups.setdefault(row.batch_id or f"row-{row.id}", []).append(row)
+    return [sorted(g, key=lambda r: r.id or 0) for g in groups.values()]
+
+
+def public_lookup(result: dict, admin: bool = False) -> dict:
+    """A lookup trimmed to what the page needs: no project internals."""
+    return {
+        "title": result.get("title"),
+        "year": result.get("year"),
+        "language": result.get("language"),
+        "seasons": result.get("seasons") or [],
+        "summary": result.get("summary") or {},
+        "episodes": [
+            {
+                "season": e.get("season"),
+                "episode": e.get("episode"),
+                "title": e.get("title"),
+                "state": e.get("state"),
+                "source": e.get("source"),
+                "detail": safe_detail(e.get("detail"), admin),
+                "progress": e.get("progress"),
+                "origin": e.get("origin"),
+                "retranslatable": e.get("retranslatable"),
+            }
+            for e in result.get("episodes") or []
+        ],
+    }
+
+
+# Plain-English reasons for the assistant to render in the user's language.
+_REASONS = {
+    ("available", "omnisub"): "Greek subtitles made by this server are already next to the video.",
+    ("available", "other"): "A Greek subtitle file from elsewhere is already next to the video.",
+    ("available", "file"): "A Greek subtitle file is already next to the video.",
+    ("available", "embedded_text"): "The video file itself already contains a Greek subtitle track.",
+    ("available", "embedded_image"): (
+        "The video file contains a picture-based Greek subtitle track. It works, but on "
+        "some devices it makes the server convert the video."
+    ),
+    ("requestable", "sidecar"): "An English subtitle exists, so a Greek one can be translated from it.",
+    ("requestable", "embedded"): "The English subtitle is inside the video file; it can be pulled out and translated.",
+    ("requestable", "unknown"): "Can most likely be translated; the file is checked when the request is made.",
+    ("unavailable", "image_subtitles_only"): (
+        "The file only has picture-based subtitles, which cannot be translated automatically."
+    ),
+    ("unavailable", "no_subtitles"): "The file has no subtitles at all to translate from.",
+    ("unavailable", "no_source_language"): "The file has subtitles, but none in English to translate from.",
+    ("unavailable", "media_unreachable"): "The video file could not be read right now.",
+    ("unavailable", "ffmpeg_unavailable"): "The server could not look inside this file.",
+    ("unavailable", "probe_failed"): "The server could not look inside this file.",
+    ("not_downloaded", None): "Not downloaded yet, so there is nothing to translate.",
+    ("in_progress", None): "Greek subtitles for this are already being made.",
+    ("queued", None): "Waiting in line for the translator.",
+    ("extracting", None): "The English subtitle is being pulled out of the video file.",
+    ("translating", None): "Being translated right now.",
+    ("paused", "daily_quota"): (
+        "Waiting: the translator's daily limit was reached. It continues by itself when the limit resets."
+    ),
+    ("failed", None): "The translation did not succeed.",
+    ("errored", None): "The translation did not succeed.",
+    ("cancelled", None): "This translation request was cancelled.",
+    ("completed", None): "Greek subtitles are ready.",
+    ("complete", None): "Greek subtitles are ready.",
+}
+
+
+def reason(state: str | None, source: str | None, detail: str | None, origin: str | None = None) -> str | None:
+    if state == "available":
+        if detail in ("embedded_text", "embedded_image"):
+            return _REASONS[("available", detail)]
+        return _REASONS.get(("available", origin or "file")) or _REASONS[("available", "file")]
+    if state == "requestable":
+        return _REASONS.get(("requestable", source or "unknown"))
+    if state == "unavailable":
+        return _REASONS.get(("unavailable", detail)) or "There is no subtitle in this file to translate from."
+    if state == "paused":
+        return _REASONS[("paused", "daily_quota")]
+    return _REASONS.get((state, None))
+
+
+def local_time(iso: str | None) -> str | None:
+    """An ISO timestamp as "HH:MM" in Greek time ("Tue 14:00" when not today)."""
+    if not iso:
+        return None
+    try:
+        moment = datetime.fromisoformat(str(iso))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    local = athens(moment)
+    today = athens(datetime.now(timezone.utc)).date()
+    return local.strftime("%H:%M") if local.date() == today else local.strftime("%a %H:%M")
+
+
+def athens(moment: datetime) -> datetime:
+    """Greek local time without a tz database (Windows Pythons ship none).
+
+    EU rule: UTC+3 from the last Sunday of March 01:00 UTC to the last Sunday
+    of October 01:00 UTC, UTC+2 otherwise.
+    """
+    utc = moment.astimezone(timezone.utc)
+
+    def last_sunday(month: int) -> datetime:
+        day = datetime(utc.year, month, 31, 1, tzinfo=timezone.utc)
+        return day - timedelta(days=(day.weekday() + 1) % 7)
+
+    summer = last_sunday(3) <= utc < last_sunday(10)
+    return (utc + timedelta(hours=3 if summer else 2)).replace(tzinfo=None)
+
+
+def throughput_note(throughput: dict | None) -> str | None:
+    """Why queued episodes are not moving, in plain English for the assistant."""
+    if not throughput or not throughput.get("reason"):
+        return None
+    reason_code, until = throughput["reason"], local_time(throughput.get("paused_until"))
+    if reason_code == "quota":
+        when = f" It continues by itself around {until} Greek time." if until else \
+            " It continues by itself when the limit resets."
+        return "The translator has used up today's limit, so queued episodes are waiting." + when
+    if reason_code == "paused":
+        return "The owner has paused translations for now; queued episodes wait until they are resumed."
+    if reason_code == "stopped":
+        return "The translator is not running right now, so queued episodes are waiting for the owner to start it."
+    return None
+
+
+def episode_label(entry: dict) -> str | None:
+    if entry.get("season") is None or entry.get("episode") is None:
+        return None
+    return f"S{int(entry['season']):02d}E{int(entry['episode']):02d}"
+
+
+def language_name(code: str, locale: str) -> str:
+    en, el = LANGUAGE_NAMES.get(code, (code, code))
+    return el if locale == "el" else en
+
+
+def push_scope(rows: list[SubtitleRequest], locale: str) -> str:
+    """" (σεζόν 2)", " (S01E03)", " (όλη η σειρά)" or "" for a movie."""
+    lead = rows[0]
+    el = locale == "el"
+    if lead.media_type != "show":
+        return ""
+    if lead.batch_id:
+        return " (όλη η σειρά)" if el else " (whole show)"
+    numbers = sorted(_episode_numbers(lead))
+    if len(numbers) == 1 and lead.season is not None:
+        return f" (S{lead.season:02d}E{numbers[0]:02d})"
+    return f" (σεζόν {lead.season})" if el else f" (season {lead.season})"
+
+
+def _scope(row: SubtitleRequest, count: int, locale: str) -> str:
+    if row.media_type != "show":
+        return ""
+    numbers = sorted(_episode_numbers(row))
+    if count == 1 and len(numbers) == 1 and row.season is not None:
+        return f" (S{row.season:02d}E{numbers[0]:02d})"
+    if locale == "el":
+        return f" (σεζόν {row.season}, {count} επεισόδια)"
+    return f" (season {row.season}, {count} episodes)"
+
+
+def _started(response: dict | None) -> int:
+    summary = (response or {}).get("summary") or {}
+    return sum(summary.get(state, 0) for state in ACTIVE_STATES)
+
+
+def outcome_message(row: SubtitleRequest, response: dict | None, locale: str) -> str:
+    """What the user is told once a request has been filed."""
+    el = locale == "el"
+    title = row.title
+    if response is None:
+        return (
+            f"Οι υπότιτλοι για «{title}» ετοιμάζονται ήδη — την πρόοδο τη βλέπεις στη σελίδα «Υπότιτλοι»."
+            if el
+            else f"Subtitles for {title} are already being made — you can follow them on the Subtitles page."
+        )
+
+    summary = response.get("summary") or {}
+    started = _started(response)
+    if started and row.retranslate:
+        scope = _scope(row, started, locale)
+        return (
+            f"Ξεκίνησε νέα μετάφραση για «{title}»{scope}. Οι καινούριοι υπότιτλοι θα πάρουν τη θέση "
+            "των τωρινών στο Plex μόλις ετοιμαστούν, και θα σε ειδοποιήσω."
+            if el
+            else (
+                f"A new translation of {title}{scope} has started. The new subtitles replace the "
+                "current ones in Plex once ready, and you'll get a notification."
+            )
+        )
+    if started:
+        scope = _scope(row, started, locale)
+        return (
+            f"Ξεκίνησε η δημιουργία ελληνικών υποτίτλων για «{title}»{scope}. Θα εμφανιστούν "
+            "μόνοι τους στο Plex μόλις ετοιμαστούν — συνήθως σε λίγα λεπτά ανά επεισόδιο. "
+            "Την πρόοδο τη βλέπεις στη σελίδα «Υπότιτλοι»."
+            if el
+            else (
+                f"Greek subtitles for {title}{scope} are on their way. They will appear in "
+                "Plex by themselves once ready — usually a few minutes per episode. You can "
+                "follow progress on the Subtitles page."
+            )
+        )
+    if summary.get("available") and not row.retranslate:
+        return (
+            f"Τελικά το «{title}» έχει ήδη ελληνικούς υπότιτλους — διάλεξέ τους από το μενού υποτίτλων στο Plex."
+            if el
+            else f"It turns out {title} already has Greek subtitles — pick them from the subtitle menu in Plex."
+        )
+    if row.retranslate:
+        return (
+            f"Δεν μπορεί να γίνει νέα μετάφραση για «{title}»: δεν υπάρχει αγγλικός υπότιτλος για να "
+            "μεταφραστεί από την αρχή. Οι τωρινοί υπότιτλοι μένουν όπως είναι."
+            if el
+            else (
+                f"{title} can't be translated again: there is no English subtitle to start from. "
+                "The current subtitles stay as they are."
+            )
+        )
+    return (
+        f"Δυστυχώς δεν βρέθηκαν υπότιτλοι στο «{title}» για να μεταφραστούν."
+        if el
+        else f"Unfortunately there was no subtitle in {title} to translate from."
+    )
+
+
+def show_outcome_message(rows: list[SubtitleRequest], responses: list[dict | None], locale: str) -> str:
+    """What the user is told once a whole show has been filed."""
+    el = locale == "el"
+    title = rows[0].title
+    started = sum(_started(r) for r in responses)
+    seasons = len({r.season for r in rows})
+    redo = rows[0].retranslate
+    if started:
+        if el:
+            what = "νέα μετάφραση" if redo else "η δημιουργία ελληνικών υποτίτλων"
+            return (
+                f"Ξεκίνησε {what} για όλη τη σειρά «{title}» ({started} επεισόδια σε "
+                f"{seasons} σεζόν). Θα πάρει λίγη ώρα — θα σε "
+                "ειδοποιήσω μόλις τελειώσουν όλα. Την πρόοδο τη βλέπεις στους «Υπότιτλους»."
+            )
+        what = "A new translation" if redo else "Greek subtitles"
+        verb = "has started" if redo else "are on their way"
+        return (
+            f"{what} for all of {title} {verb} ({started} episodes across {seasons} "
+            f"season{'s' if seasons != 1 else ''}). It will take a while — you'll get a notification "
+            "when everything is done. Progress is on the Subtitles page."
+        )
+    return outcome_message(rows[0], responses[0] if responses else None, locale)
+
+
+_ERRORS = {
+    "not_configured": (
+        "Τα αιτήματα υποτίτλων δεν είναι ενεργά σε αυτόν τον server.",
+        "Subtitle requests aren't enabled on this server.",
+    ),
+    "season_required": ("Διάλεξε σεζόν.", "Please choose a season."),
+    "single_season_required": ("Διάλεξε μία σεζόν για συγκεκριμένα επεισόδια.", "Please choose a single season when selecting specific episodes."),
+    "not_in_library": (
+        "Αυτός ο τίτλος δεν υπάρχει στον server.",
+        "That title isn't on the server.",
+    ),
+    "no_episodes": (
+        "Δεν βρέθηκαν κατεβασμένα επεισόδια για αυτή την επιλογή.",
+        "No downloaded episodes matched that selection.",
+    ),
+    "nothing_to_do": (
+        "Όλα τα κατεβασμένα επεισόδια έχουν ήδη ελληνικούς υπότιτλους.",
+        "Every downloaded episode already has Greek subtitles.",
+    ),
+    "too_many_episodes": (
+        "Πάρα πολλά επεισόδια σε ένα αίτημα (όριο {limit}). Διάλεξε λιγότερα.",
+        "Too many episodes in one request (limit {limit}). Please pick fewer.",
+    ),
+    "unreachable": (
+        "Η υπηρεσία υποτίτλων δεν απαντά αυτή τη στιγμή. Δοκίμασε ξανά σε λίγο.",
+        "The subtitle service isn't responding right now. Please try again shortly.",
+    ),
+    "no_target": (
+        "Δεν υπάρχει αρχείο ελληνικών υποτίτλων δίπλα στο βίντεο για να διορθωθεί.",
+        "There's no Greek subtitle file next to the video to fix.",
+    ),
+    "not_downloaded": (
+        "Αυτό το επεισόδιο δεν έχει κατέβει ακόμα.",
+        "That episode isn't downloaded yet.",
+    ),
+    "media_unreachable": (
+        "Το αρχείο του βίντεο δεν είναι προσβάσιμο αυτή τη στιγμή. Δοκίμασε ξανά σε λίγο.",
+        "The video file can't be reached right now. Please try again shortly.",
+    ),
+    "bad_offset": (
+        "Η μετατόπιση πρέπει να είναι μέχρι 60 δευτερόλεπτα.",
+        "The shift must be at most 60 seconds.",
+    ),
+    "already_finished": (
+        "Αυτό το αίτημα έχει ήδη ολοκληρωθεί και δεν μπορεί να ακυρωθεί.",
+        "This request has already finished and cannot be cancelled.",
+    ),
+    "unauthorized": (
+        "Η υπηρεσία υποτίτλων απέρριψε τη σύνδεση (λάθος API key). Ενημέρωσε τον διαχειριστή.",
+        "The subtitle service rejected authentication (check API key). Please notify the owner.",
+    ),
+    "bad_response": (
+        "Η υπηρεσία υποτίτλων έστειλε μη έγκυρη απάντηση. Δοκίμασε ξανά σε λίγο.",
+        "The subtitle service returned an invalid response. Please try again shortly.",
+    ),
+}
+_GENERIC_ERROR = (
+    "Κάτι πήγε στραβά με το αίτημα υποτίτλων. Δοκίμασε ξανά.",
+    "Something went wrong with the subtitle request. Please try again.",
+)
+
+
+def error_message(code: str, locale: str, extra: dict | None = None) -> str:
+    el_text, en_text = _ERRORS.get(code, _GENERIC_ERROR)
+    template = el_text if locale == "el" else en_text
+    try:
+        return template.format(**{"limit": "?", **(extra or {})})
+    except (KeyError, IndexError, ValueError):
+        return template
+
+
+def format_offset(ms: int, locale: str) -> str:
+    """1500 -> "1,5 δευτ." / "1.5 s"."""
+    seconds = abs(ms) / 1000
+    text = f"{seconds:.1f}".rstrip("0").rstrip(".") if seconds % 1 else f"{int(seconds)}"
+    return f"{text.replace('.', ',')} δευτ." if locale == "el" else f"{text} s"

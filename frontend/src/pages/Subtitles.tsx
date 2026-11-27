@@ -1,0 +1,1662 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
+
+import {
+  api,
+  ApiError,
+  type SubtitleCandidate,
+  type SubtitleEpisode,
+  type SubtitleLookup,
+  type SubtitleRequestItem,
+  type SubtitleThroughput,
+} from "../api";
+import { useAppConfig } from "../appConfig";
+import {
+  AlertIcon,
+  ChatIcon,
+  CheckIcon,
+  ChevronLeft,
+  ChevronRight,
+  ClockIcon,
+  DiscordIcon,
+  FilmIcon,
+  SearchIcon,
+  Spinner,
+  SubtitlesIcon,
+  XIcon,
+} from "../components/Icons";
+import { AnimatedProgress, StaggerItem } from "../components/Motion";
+import { BarButton, NavBar } from "../components/NavBar";
+import { NotifyPrompt } from "../components/Notifications";
+import { CardSkeleton, FadeImage } from "../components/Skeleton";
+import { PullToRefresh } from "../components/PullToRefresh";
+import { ConfirmSheet, Sheet } from "../components/Sheet";
+import { Toast, type ToastData } from "../components/Toast";
+import { usePolling } from "../hooks/usePolling";
+import { useSwipeBack } from "../hooks/useSwipeBack";
+import { useTabReselect } from "../hooks/useTabReselect";
+
+// A request in flight moves every few minutes per episode; nothing moving
+// means the list only changes when the user acts.
+const ACTIVE_POLL_MS = 15_000;
+const IDLE_POLL_MS = 60_000;
+
+type MySubtitles = Awaited<ReturnType<typeof api.mySubtitles>>;
+/** A season number, or the whole show. */
+type Scope = number | "all";
+type RequestFilter = "all" | "in_progress" | "completed" | "failed";
+
+const DONE_TONE = "tag-green";
+const WORKING_TONE = "tag-orange";
+const WAITING_TONE = "tag-amber";
+const BAD_TONE = "tag-red";
+const QUIET_TONE = "tag-gray";
+
+const TONE: Record<string, string> = {
+  available: DONE_TONE,
+  completed: DONE_TONE,
+  complete: DONE_TONE,
+  requestable: WAITING_TONE,
+  in_progress: WORKING_TONE,
+  queued: WORKING_TONE,
+  extracting: WORKING_TONE,
+  translating: WORKING_TONE,
+  paused: WAITING_TONE,
+  partial: WAITING_TONE,
+  unavailable: BAD_TONE,
+  failed: BAD_TONE,
+  errored: BAD_TONE,
+  cancelled: QUIET_TONE,
+  not_downloaded: QUIET_TONE,
+};
+
+const ACTIVE_STATUSES = new Set(["in_progress", "queued", "extracting", "translating", "paused"]);
+const PROBLEM_STATUSES = new Set(["failed", "errored", "unavailable", "partial", "paused"]);
+
+function episodeLabel(e: { season: number | null; episode: number | null }): string | null {
+  if (e.season == null || e.episode == null) return null;
+  return `S${String(e.season).padStart(2, "0")}E${String(e.episode).padStart(2, "0")}`;
+}
+
+/** An episode that has Greek now and could be translated again. */
+function redoable(e: SubtitleEpisode): boolean {
+  return e.state === "available" && e.retranslatable !== false;
+}
+
+/** The hub answers refusals as `{ detail: { code, message } }` with a localised message. */
+function refusalMessage(err: unknown, fallback: string): string {
+  if (err instanceof ApiError && err.detail && typeof err.detail === "object") {
+    const message = (err.detail as { message?: unknown }).message;
+    if (typeof message === "string" && message) return message;
+  }
+  return fallback;
+}
+
+/** "14:00", or "Tue 14:00" when it is not today, in the device's own time. */
+function clockTime(iso: string, language: string): string {
+  const when = new Date(iso);
+  const today = new Date().toDateString() === when.toDateString();
+  return new Intl.DateTimeFormat(language.startsWith("el") ? "el-GR" : "en-GB", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+    ...(today ? {} : { weekday: "short" }),
+  }).format(when);
+}
+
+function StateBadge({ state, group = "state" }: { state: string; group?: "state" | "status" }) {
+  const { t } = useTranslation();
+  const isLive = state === "translating" || state === "extracting" || state === "in_progress";
+  return (
+    <span className={`tag ${TONE[state] ?? QUIET_TONE}`}>
+      {isLive && (
+        <span
+          aria-hidden="true"
+          className="h-1.5 w-1.5 rounded-full bg-current animate-dot-pulse"
+        />
+      )}
+      {t(`subtitles.${group}.${state}`, { defaultValue: state })}
+    </span>
+  );
+}
+
+function Poster({ src, className }: { src: string | null; className: string }) {
+  return src ? (
+    <FadeImage src={src} className={`${className} ring-1 ring-white/10`} />
+  ) : (
+    <span className={`${className} flex shrink-0 items-center justify-center bg-fill-2 text-label-3`}>
+      <FilmIcon className="h-6 w-6" />
+    </span>
+  );
+}
+
+function RefreshGlyph({ className = "h-5 w-5" }: { className?: string }) {
+  return (
+    <svg
+      className={className}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+      <path d="M21 3v6h-6" />
+    </svg>
+  );
+}
+
+function normalizeTitleMatch(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/\(\s*(?:19|20)\d{2}\s*\)/g, "")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+function pickBestSubtitleCandidate(
+  candidates: SubtitleCandidate[],
+  title: string,
+  mediaType?: string | null,
+  year?: number | null,
+): SubtitleCandidate | null {
+  if (candidates.length === 0) return null;
+  const targetNorm = normalizeTitleMatch(title);
+  const typeFiltered = mediaType
+    ? candidates.filter((c) => c.media_type === (mediaType === "movie" ? "movie" : "show"))
+    : candidates;
+  const pool = typeFiltered.length > 0 ? typeFiltered : candidates;
+  const exactYear = pool.find(
+    (c) =>
+      normalizeTitleMatch(c.title) === targetNorm &&
+      (year == null || c.year == null || Math.abs(c.year - year) <= 1),
+  );
+  if (exactYear) return exactYear;
+  return pool.find((c) => normalizeTitleMatch(c.title) === targetNorm) ?? pool[0] ?? null;
+}
+
+export default function SubtitlesPage() {
+  const { t } = useTranslation();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const { owner_name: owner } = useAppConfig();
+
+  const [mine, setMine] = useState<MySubtitles | null>(null);
+  const [mineError, setMineError] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [requestFilter, setRequestFilter] = useState<RequestFilter>("all");
+  const [retryingId, setRetryingId] = useState<number | null>(null);
+
+  const [query, setQuery] = useState("");
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState(false);
+  const [searchNonce, setSearchNonce] = useState(0);
+  const [hasSearched, setHasSearched] = useState(false);
+  const [candidates, setCandidates] = useState<SubtitleCandidate[]>([]);
+
+  const [selected, setSelected] = useState<SubtitleCandidate | null>(null);
+  const [scope, setScope] = useState<Scope | null>(null);
+  const [lookup, setLookup] = useState<SubtitleLookup | null>(null);
+  const [lookupLoading, setLookupLoading] = useState(false);
+  const [lookupError, setLookupError] = useState<string | null>(null);
+  // Bumped after a request so the episode list re-reads its new states.
+  const [lookupNonce, setLookupNonce] = useState(0);
+  const [picked, setPicked] = useState<Set<number>>(new Set());
+  const [pickedSeasons, setPickedSeasons] = useState<Set<number>>(new Set());
+  // "Translate again" mode: existing Greek subtitles are the ones to pick.
+  const [redo, setRedo] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [toast, setToast] = useState<ToastData | null>(null);
+  const [recentItems, setRecentItems] = useState<SubtitleCandidate[]>([]);
+
+  const [cancelTarget, setCancelTarget] = useState<SubtitleRequestItem | null>(null);
+  const [cancelling, setCancelling] = useState(false);
+  const [cancelError, setCancelError] = useState<string | null>(null);
+
+  const [discordTarget, setDiscordTarget] = useState<SubtitleRequestItem | null>(null);
+  const [discordMessage, setDiscordMessage] = useState("");
+  const [discordSending, setDiscordSending] = useState(false);
+  const [discordError, setDiscordError] = useState<string | null>(null);
+
+  const searchSeqRef = useRef(0);
+  const lookupSeqRef = useRef(0);
+  const handledParamRef = useRef<string | null>(null);
+  const skipNextDebounceRef = useRef<string | null>(null);
+  const selectionRef = useRef<HTMLElement>(null);
+
+  const fetchMine = useCallback(async () => {
+    try {
+      const res = await api.mySubtitles();
+      setMine(res);
+      setMineError(false);
+    } catch {
+      setMineError(true);
+    }
+  }, []);
+  const hasActive = (mine?.requests ?? []).some((r) => ACTIVE_STATUSES.has(r.status));
+  usePolling(fetchMine, { activeMs: ACTIVE_POLL_MS, idleMs: IDLE_POLL_MS, isActive: hasActive });
+
+  const handleManualRefresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await fetchMine();
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const configured = mine?.configured ?? true;
+
+  const choose = useCallback((candidate: SubtitleCandidate) => {
+    setSelected(candidate);
+    setRedo(false);
+    const downloaded = candidate.seasons.filter((s) => s.episode_file_count > 0);
+    const fallbackScope: Scope =
+      candidate.seasons.length === 1 ? candidate.seasons[0].season : "all";
+    setScope(
+      candidate.media_type === "show"
+        ? (downloaded[downloaded.length - 1]?.season ?? fallbackScope)
+        : null,
+    );
+  }, []);
+
+  useEffect(() => {
+    const titleParam = searchParams.get("title")?.trim();
+    if (!titleParam) return;
+    const typeParam = searchParams.get("type")?.trim() || null;
+    const yearRaw = searchParams.get("year")?.trim();
+    const yearParam = yearRaw ? Number(yearRaw) : null;
+    const paramKey = `${location.key}:${titleParam}:${typeParam ?? ""}:${yearRaw ?? ""}`;
+    if (handledParamRef.current === paramKey) return;
+    handledParamRef.current = paramKey;
+    skipNextDebounceRef.current = titleParam;
+
+    setQuery(titleParam);
+    setSelected(null);
+    setSearchError(false);
+    setSearching(true);
+    const seq = ++searchSeqRef.current;
+
+    void api
+      .searchSubtitleTitles(titleParam)
+      .then((res) => {
+        if (seq !== searchSeqRef.current) return;
+        setCandidates(res.candidates);
+        setHasSearched(true);
+        const match = pickBestSubtitleCandidate(
+          res.candidates,
+          titleParam,
+          typeParam,
+          Number.isFinite(yearParam) ? yearParam : null,
+        );
+        if (match) {
+          choose(match);
+        }
+      })
+      .catch(() => {
+        if (seq !== searchSeqRef.current) return;
+        setCandidates([]);
+        setSearchError(true);
+        setHasSearched(true);
+      })
+      .finally(() => {
+        if (seq === searchSeqRef.current) setSearching(false);
+        setSearchParams({}, { replace: true });
+      });
+  }, [searchParams, location.key, choose, setSearchParams]);
+
+  useEffect(() => {
+    if (!configured) return;
+    let active = true;
+    void api
+      .recentSubtitles()
+      .then((res) => {
+        if (active) setRecentItems(res.items ?? []);
+      })
+      .catch(() => {
+        /* Recent watched quick-pick is supplementary. */
+      });
+    return () => {
+      active = false;
+    };
+  }, [configured]);
+
+  // Debounced library search: only titles the server actually has.
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed || !configured) {
+      skipNextDebounceRef.current = null;
+      setCandidates([]);
+      setHasSearched(false);
+      setSearchError(false);
+      return;
+    }
+    if (skipNextDebounceRef.current === trimmed) {
+      skipNextDebounceRef.current = null;
+      return;
+    }
+    const timer = window.setTimeout(async () => {
+      const seq = ++searchSeqRef.current;
+      setSearching(true);
+      setSearchError(false);
+      try {
+        const res = await api.searchSubtitleTitles(trimmed);
+        if (seq !== searchSeqRef.current) return;
+        setCandidates(res.candidates);
+      } catch {
+        if (seq !== searchSeqRef.current) return;
+        setCandidates([]);
+        setSearchError(true);
+      } finally {
+        if (seq === searchSeqRef.current) {
+          setHasSearched(true);
+          setSearching(false);
+        }
+      }
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [query, configured, searchNonce]);
+
+  const isShow = selected?.media_type === "show";
+  const isWhole = isShow && scope === "all";
+
+  // Per-episode state for the chosen title: one season at a time for shows,
+  // or the per-season overview for "Whole series".
+  useEffect(() => {
+    if (!selected || (selected.media_type === "show" && scope == null)) return;
+    const seq = ++lookupSeqRef.current;
+    setLookupLoading(true);
+    setLookupError(null);
+    setLookup(null);
+    api
+      .lookupSubtitles({
+        media_type: selected.media_type,
+        title: selected.title,
+        year: selected.year,
+        tmdb_id: selected.tmdb_id,
+        tvdb_id: selected.tvdb_id,
+        season: selected.media_type === "show" && scope !== "all" ? scope : null,
+      })
+      .then((res) => {
+        if (seq === lookupSeqRef.current) setLookup(res);
+      })
+      .catch((err) => {
+        if (seq !== lookupSeqRef.current) return;
+        setLookupError(refusalMessage(err, t("subtitles.lookupFailed")));
+      })
+      .finally(() => {
+        if (seq === lookupSeqRef.current) setLookupLoading(false);
+      });
+  }, [selected, scope, lookupNonce, t]);
+
+  const episodes = useMemo(() => lookup?.episodes ?? [], [lookup]);
+  const requestable = episodes.filter((e) => e.state === "requestable");
+  const redoCandidates = episodes.filter(redoable);
+  const seasons = useMemo(() => (isWhole ? (lookup?.seasons ?? []) : []), [isWhole, lookup]);
+  const workSeasons = useMemo(
+    () =>
+      seasons.filter((s) =>
+        redo ? s.downloaded > 0 : Math.max(0, s.downloaded - s.with_subtitle) > 0,
+      ),
+    [seasons, redo],
+  );
+  useEffect(() => {
+    setPickedSeasons(new Set(workSeasons.map((s) => s.season)));
+  }, [workSeasons]);
+
+  const missingInShow = seasons.reduce((n, s) => n + Math.max(0, s.downloaded - s.with_subtitle), 0);
+  const greekInShow = seasons.reduce((n, s) => n + s.with_subtitle, 0);
+  const downloadedInShow = seasons.reduce((n, s) => n + s.downloaded, 0);
+  const selectedSeasonEpisodes = seasons
+    .filter((s) => pickedSeasons.has(s.season))
+    .reduce((n, s) => n + (redo ? s.downloaded : Math.max(0, s.downloaded - s.with_subtitle)), 0);
+  const allWorkSeasonsSelected =
+    workSeasons.length > 0 && pickedSeasons.size === workSeasons.length;
+
+  // Everything that can be picked is picked to start with; the mode decides which.
+  const pickable = useMemo(
+    () => (redo ? episodes.filter(redoable) : episodes.filter((e) => e.state === "requestable")),
+    [episodes, redo],
+  );
+  useEffect(() => {
+    setPicked(new Set(pickable.filter((e) => e.episode != null).map((e) => e.episode as number)));
+  }, [pickable]);
+
+  const canOfferRedo = isWhole ? greekInShow > 0 : redoCandidates.length > 0;
+  const hasWork = isWhole
+    ? redo ? downloadedInShow > 0 : missingInShow > 0
+    : redo ? redoCandidates.length > 0 : requestable.length > 0;
+  const selectionCount = isWhole
+    ? selectedSeasonEpisodes
+    : isShow
+      ? picked.size
+      : hasWork ? 1 : 0;
+
+  const chooseFromUi = useCallback(
+    (candidate: SubtitleCandidate) => {
+      choose(candidate);
+    },
+    [choose],
+  );
+
+  const closeSelection = () => {
+    lookupSeqRef.current++;
+    setSelected(null);
+    setLookup(null);
+    setLookupError(null);
+    setLookupLoading(false);
+    setRedo(false);
+  };
+
+  const pickScope = (next: Scope) => {
+    setScope(next);
+    setRedo(false);
+  };
+
+  // The chosen title is a pushed screen in all but URL: swipe from the left
+  // edge closes it, like its back button.
+  useSwipeBack(selectionRef, selected ? closeSelection : undefined);
+  // Tapping the Subtitles tab again returns to the list.
+  useTabReselect("/subtitles", closeSelection);
+
+  const togglePick = (episode: number) =>
+    setPicked((current) => {
+      const next = new Set(current);
+      if (next.has(episode)) next.delete(episode);
+      else next.add(episode);
+      return next;
+    });
+
+  const toggleSeason = (season: number) =>
+    setPickedSeasons((current) => {
+      const next = new Set(current);
+      if (next.has(season)) next.delete(season);
+      else next.add(season);
+      return next;
+    });
+
+  const submit = async () => {
+    if (!selected || selectionCount === 0) return;
+    setSubmitting(true);
+    try {
+      const chosenSeasons =
+        isWhole && !allWorkSeasonsSelected
+          ? [...pickedSeasons].sort((a, b) => a - b)
+          : null;
+      const res = await api.requestSubtitles({
+        media_type: selected.media_type,
+        title: selected.title,
+        year: selected.year,
+        tmdb_id: selected.tmdb_id,
+        tvdb_id: selected.tvdb_id,
+        poster: selected.poster,
+        season: isShow && scope !== "all" ? scope : null,
+        seasons: chosenSeasons,
+        episodes: isShow && scope !== "all" ? [...picked].sort((a, b) => a - b) : null,
+        retranslate: redo,
+      });
+      setToast({
+        id: `sub-${Date.now()}`,
+        type: "success",
+        title: redo ? t("subtitles.redoTitle") : t("subtitles.requestedToast"),
+        message: res.message,
+      });
+      setRedo(false);
+      setLookupNonce((n) => n + 1);
+      void fetchMine();
+    } catch (err) {
+      setToast({
+        id: `sub-${Date.now()}`,
+        type: "error",
+        title: t("subtitles.failedToast"),
+        message: refusalMessage(err, t("common.error")),
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const confirmCancel = async () => {
+    if (!cancelTarget) return;
+    setCancelling(true);
+    setCancelError(null);
+    try {
+      await api.cancelSubtitles(cancelTarget.id);
+      setToast({
+        id: `sub-cancel-${Date.now()}`,
+        type: "success",
+        title: t("subtitles.cancelledToast"),
+        message: cancelTarget.title,
+      });
+      setCancelTarget(null);
+      setLookupNonce((n) => n + 1);
+      void fetchMine();
+    } catch (err) {
+      setCancelError(refusalMessage(err, t("subtitles.cancelFailedToast")));
+    } finally {
+      setCancelling(false);
+    }
+  };
+
+  const openDiscordModal = (req: SubtitleRequestItem) => {
+    setDiscordTarget(req);
+    setDiscordMessage("");
+    setDiscordError(null);
+  };
+
+  const sendDiscordMessage = async () => {
+    if (!discordTarget) return;
+    const trimmed = discordMessage.trim();
+    if (!trimmed) {
+      setDiscordError(t("subtitles.discordMessageRequired"));
+      return;
+    }
+    setDiscordSending(true);
+    setDiscordError(null);
+    try {
+      const res = await api.escalateSubtitleRequest(discordTarget.id, trimmed);
+      setToast({
+        id: `sub-discord-${Date.now()}`,
+        type: "success",
+        title: t("subtitles.discordSentTitle"),
+        message: res.message,
+      });
+      setDiscordTarget(null);
+      setDiscordMessage("");
+    } catch (err) {
+      setDiscordError(refusalMessage(err, t("subtitles.discordFailedToast")));
+    } finally {
+      setDiscordSending(false);
+    }
+  };
+
+  const askAi = (req: SubtitleRequestItem) => {
+    navigate("/", {
+      state: {
+        prompt: t("subtitles.askAiPrompt", { title: req.title }),
+        subtitleRequestId: req.id,
+        subtitleContext: {
+          request_id: req.id,
+          title: req.title,
+          media_type: req.media_type,
+          status: req.status,
+          stage: req.stage ?? null,
+          error: req.error ?? null,
+          logs: (req.logs ?? []).slice(-15),
+        },
+      },
+    });
+  };
+
+  const retryFailedRequest = async (req: SubtitleRequestItem) => {
+    if (retryingId !== null) return;
+    setRetryingId(req.id);
+    setToast(null);
+    try {
+      const searchRes = await api.searchSubtitleTitles(req.title);
+      const match = pickBestSubtitleCandidate(
+        searchRes.candidates,
+        req.title,
+        req.media_type,
+        req.year,
+      );
+      if (!match) {
+        throw new Error(t("subtitles.lookupFailed"));
+      }
+      const retryEps =
+        !req.whole_show && req.season != null
+          ? req.episodes
+              .filter(
+                (e) =>
+                  e.episode != null &&
+                  ["failed", "errored", "unavailable", "requestable"].includes(e.state),
+              )
+              .map((e) => e.episode as number)
+          : null;
+      const res = await api.requestSubtitles({
+        media_type: match.media_type,
+        title: match.title,
+        year: match.year,
+        tmdb_id: match.tmdb_id,
+        tvdb_id: match.tvdb_id,
+        poster: match.poster ?? req.poster,
+        season: req.whole_show ? null : req.season,
+        seasons: req.whole_show && req.seasons.length > 0 ? req.seasons : null,
+        episodes: retryEps && retryEps.length > 0 ? retryEps : null,
+        retranslate: req.retranslate,
+      });
+      setToast({
+        id: `sub-retry-${Date.now()}-${req.id}`,
+        type: "success",
+        title: t("subtitles.requestedToast"),
+        message: res.message,
+      });
+      setLookupNonce((n) => n + 1);
+      void fetchMine();
+    } catch (err) {
+      setToast({
+        id: `sub-retry-err-${Date.now()}-${req.id}`,
+        type: "error",
+        title: t("subtitles.failedToast"),
+        message: refusalMessage(err, t("subtitles.lookupFailed")),
+      });
+    } finally {
+      setRetryingId(null);
+    }
+  };
+
+  const allRequests = mine?.requests ?? [];
+  const countInProgress = allRequests.filter((r) => ACTIVE_STATUSES.has(r.status)).length;
+  const countCompleted = allRequests.filter(
+    (r) => r.status === "completed" || r.status === "complete" || r.status === "partial",
+  ).length;
+  const countFailed = allRequests.filter(
+    (r) => r.status === "failed" || r.status === "errored" || r.status === "unavailable",
+  ).length;
+  const filteredRequests = allRequests.filter((r) => {
+    if (requestFilter === "in_progress") return ACTIVE_STATUSES.has(r.status);
+    if (requestFilter === "completed") {
+      return r.status === "completed" || r.status === "complete" || r.status === "partial";
+    }
+    if (requestFilter === "failed") {
+      return r.status === "failed" || r.status === "errored" || r.status === "unavailable";
+    }
+    return true;
+  });
+
+  const downloadedSeasons = selected?.seasons.filter((s) => s.episode_file_count > 0) ?? [];
+  const submitLabel = isWhole
+    ? allWorkSeasonsSelected
+      ? redo
+        ? t("subtitles.redoShow")
+        : t("subtitles.requestShow", { count: missingInShow })
+      : redo
+        ? t("subtitles.redoSeasons", { count: pickedSeasons.size })
+        : t("subtitles.requestSeasons", {
+            count: pickedSeasons.size,
+            episodes: selectedSeasonEpisodes,
+          })
+    : isShow
+      ? redo
+        ? t("subtitles.redoEpisodes", { count: selectionCount })
+        : t("subtitles.requestEpisodes", { count: selectionCount })
+      : redo
+        ? t("subtitles.redoMovie")
+        : t("subtitles.requestMovie");
+  const redoHint = isWhole
+    ? t("subtitles.redoShowHint")
+    : isShow
+      ? t("subtitles.redoHint")
+      : t("subtitles.redoMovieHint");
+
+  return (
+    <div className="pb-tabbar">
+      <PullToRefresh onRefresh={fetchMine} />
+      <NavBar
+        title={t("subtitles.title")}
+        large
+        trailing={
+          <BarButton label={t("requests.refresh")} onClick={() => void handleManualRefresh()}>
+            <RefreshGlyph className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
+          </BarButton>
+        }
+      >
+        <p className="mt-1.5 text-subhead text-label-2">{t("subtitles.blurb")}</p>
+
+        {!configured ? (
+          <div className="mt-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4">
+            <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+            <p className="text-subhead text-label">{t("subtitles.notConfigured")}</p>
+          </div>
+        ) : (
+          <div className="relative mt-4 flex items-center">
+            <SearchIcon className="pointer-events-none absolute left-3.5 h-5 w-5 text-label-3" />
+            <input
+              type="text"
+              inputMode="search"
+              enterKeyHint="search"
+              value={query}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                closeSelection();
+              }}
+              placeholder={t("subtitles.searchPlaceholder")}
+              aria-label={t("subtitles.searchPlaceholder")}
+              className="search-field"
+            />
+            {searching ? (
+              <Spinner className="absolute right-3.5 h-5 w-5 text-label-3" />
+            ) : query ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setQuery("");
+                  closeSelection();
+                }}
+                className="absolute right-0 flex h-11 w-11 items-center justify-center"
+                aria-label={t("subtitles.clear")}
+              >
+                <span className="flex h-5 w-5 items-center justify-center rounded-full bg-label-3 text-canvas">
+                  <XIcon className="h-3 w-3 [stroke-width:3]" />
+                </span>
+              </button>
+            ) : null}
+          </div>
+        )}
+      </NavBar>
+
+      <div className="mx-auto w-full max-w-3xl space-y-8 px-5 sm:px-6 lg:px-8">
+        {/* Search results */}
+        {configured && query.trim() && !selected && (
+          <section className="animate-fade-in">
+            {candidates.length > 0 ? (
+              <ul className="group-list stagger">
+                {candidates.map((c) => (
+                  <li key={c.key}>
+                    <button
+                      type="button"
+                      onClick={() => chooseFromUi(c)}
+                      className="row row-press gap-3.5 py-3"
+                    >
+                      <Poster src={c.poster} className="h-[72px] w-12 rounded-lg" />
+                      <span className="min-w-0 flex-1">
+                        <span className="line-clamp-2 text-body font-medium text-label">
+                          {c.title}
+                        </span>
+                        <span className="block text-subhead text-label-2">
+                          {[c.year, c.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show")]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </span>
+                      </span>
+                      <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : hasSearched && !searching && searchError ? (
+              <div className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
+                <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
+                  <AlertIcon className="h-6 w-6" />
+                </span>
+                <p className="mt-3 text-body font-semibold text-label">{t("subtitles.searchFailed")}</p>
+                <button
+                  type="button"
+                  onClick={() => setSearchNonce((n) => n + 1)}
+                  className="btn btn-sm btn-gray mt-4"
+                >
+                  {t("common.retry")}
+                </button>
+              </div>
+            ) : (
+              <p className="px-4 py-12 text-center text-body text-label-2">
+                {hasSearched && !searching
+                  ? t("subtitles.noResults", { query: query.trim() })
+                  : t("subtitles.searching")}
+              </p>
+            )}
+          </section>
+        )}
+
+        {/* The chosen title */}
+        {selected && (
+          <section ref={selectionRef} className="animate-push-in">
+            <button
+              type="button"
+              onClick={closeSelection}
+              className="bar-btn pl-2.5 pr-4"
+            >
+              <ChevronLeft className="h-[20px] w-[20px] [stroke-width:2.2]" />
+              <span className="text-subhead font-semibold">{t("subtitles.back")}</span>
+            </button>
+
+            <div className="relative mt-3 overflow-hidden rounded-[22px] bg-surface/60 p-4 ring-1 ring-inset ring-white/[0.07]">
+              {selected.poster && (
+                <img
+                  src={selected.poster}
+                  alt=""
+                  aria-hidden="true"
+                  className="pointer-events-none absolute -inset-6 h-[calc(100%+48px)] w-[calc(100%+48px)] scale-125 object-cover opacity-20 blur-3xl saturate-150"
+                />
+              )}
+              <div className="relative flex gap-4">
+                <Poster
+                  src={selected.poster}
+                  className="h-28 w-[76px] rounded-xl shadow-[0_12px_24px_-8px_rgb(0_0_0/0.65)] ring-1 ring-white/[0.1]"
+                />
+                <div className="min-w-0 flex-1 pt-1">
+                  <h2 className="text-title2 font-bold text-label">{selected.title}</h2>
+                  <p className="mt-1 text-subhead text-label-2">
+                    {[selected.year, selected.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show")]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {isShow && (
+              <div className="-mx-5 mt-5 flex gap-2 overflow-x-auto px-5 pb-1 scrollbar-none sm:-mx-6 sm:px-6 lg:-mx-8 lg:px-8">
+                {downloadedSeasons.length > 1 && (
+                  <button
+                    type="button"
+                    aria-pressed={scope === "all"}
+                    onClick={() => pickScope("all")}
+                    className="pill"
+                  >
+                    {t("subtitles.wholeShow")}
+                  </button>
+                )}
+                {downloadedSeasons.map((s) => (
+                  <button
+                    key={s.season}
+                    type="button"
+                    aria-pressed={scope === s.season}
+                    onClick={() => pickScope(s.season)}
+                    className="pill"
+                  >
+                    {t("subtitles.season", { season: s.season })}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="mt-5">
+              {lookupLoading ? (
+                <div className="flex items-center justify-center gap-2.5 py-12 text-subhead text-label-2">
+                  <Spinner className="h-5 w-5" />
+                  {t("subtitles.checking")}
+                </div>
+              ) : lookupError ? (
+                <div className="flex gap-3 rounded-[16px] bg-warning/[0.1] p-4">
+                  <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+                  <p className="text-subhead text-label">{lookupError}</p>
+                </div>
+              ) : lookup ? (
+                <>
+                  {redo && (
+                    <div className="mb-4 flex items-start gap-3 rounded-[16px] bg-accent/[0.1] p-4 animate-fade-up">
+                      <SubtitlesIcon className="mt-0.5 h-5 w-5 shrink-0 text-accent-text" />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-body font-semibold text-label">{t("subtitles.redoTitle")}</p>
+                        <p className="mt-0.5 text-subhead text-label-2">{redoHint}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setRedo(false)}
+                        className="btn btn-plain -my-2 -mr-2 shrink-0 text-subhead"
+                      >
+                        {t("subtitles.redoCancel")}
+                      </button>
+                    </div>
+                  )}
+
+                  {isWhole ? (
+                    <>
+                      {workSeasons.length > 1 && (
+                        <div className="mb-2.5 flex items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setPickedSeasons(new Set(workSeasons.map((s) => s.season)))}
+                            className="btn btn-sm btn-tinted"
+                          >
+                            {t("subtitles.selectAll")}
+                          </button>
+                          {pickedSeasons.size > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setPickedSeasons(new Set())}
+                              className="btn btn-sm btn-gray text-label-2"
+                            >
+                              {t("subtitles.clear")}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      <ul className="group-list stagger">
+                        {seasons.map((s) => {
+                          const canSelect = redo
+                            ? s.downloaded > 0
+                            : Math.max(0, s.downloaded - s.with_subtitle) > 0;
+                          return (
+                            <SeasonRow
+                              key={s.season}
+                              season={s}
+                              selectable={canSelect}
+                              checked={pickedSeasons.has(s.season)}
+                              onToggle={() => toggleSeason(s.season)}
+                              onOpen={() => pickScope(s.season)}
+                            />
+                          );
+                        })}
+                      </ul>
+                    </>
+                  ) : (
+                    <>
+                      {isShow && pickable.length > 1 && (
+                        <div className="mb-2.5 flex items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPicked(new Set(pickable.map((e) => e.episode as number)))
+                            }
+                            className="btn btn-sm btn-tinted"
+                          >
+                            {redo ? t("subtitles.selectAll") : t("subtitles.selectMissing")}
+                          </button>
+                          {picked.size > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setPicked(new Set())}
+                              className="btn btn-sm btn-gray text-label-2"
+                            >
+                              {t("subtitles.clear")}
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      <ul className="group-list stagger">
+                        {episodes.map((e, i) => (
+                          <EpisodeRow
+                            key={`${e.season}-${e.episode}-${i}`}
+                            episode={e}
+                            redoMode={redo}
+                            selectable={
+                              isShow && e.episode != null && (redo ? redoable(e) : e.state === "requestable")
+                            }
+                            checked={e.episode != null && picked.has(e.episode)}
+                            onToggle={() => e.episode != null && togglePick(e.episode)}
+                          />
+                        ))}
+                      </ul>
+                    </>
+                  )}
+
+                  {!hasWork ? (
+                    // While something is being made its badge says so; "nothing
+                    // missing" would read as if the request had been dropped.
+                    !episodes.some((e) => e.state === "in_progress") && (
+                      <div className="rounded-card bg-surface px-4 py-4">
+                        <p className="text-subhead text-label-2">
+                          {isShow && downloadedSeasons.length === 0
+                            ? t("subtitles.noDownloadedEpisodes")
+                            : redo
+                              ? t("subtitles.redoNone")
+                              : t("subtitles.nothingMissing")}
+                        </p>
+                      </div>
+                    )
+                  ) : (
+                    // Floats above the tab bar so it is reachable from anywhere
+                    // in a long episode list.
+                    <div
+                      className="sticky z-20 mt-4"
+                      style={{ bottom: "calc(var(--tabbar-space) + 8px)" }}
+                    >
+                      <button
+                        type="button"
+                        disabled={submitting || selectionCount === 0}
+                        onClick={() => void submit()}
+                        className="btn btn-lg btn-filled w-full shadow-[0_10px_30px_-8px_rgb(0_0_0/0.7)] disabled:opacity-100 disabled:bg-surface-3 disabled:text-label-3"
+                      >
+                        {submitting ? (
+                          <>
+                            <Spinner className="h-5 w-5" />
+                            <span>{t("subtitles.requesting")}</span>
+                          </>
+                        ) : (
+                          <>
+                            <SubtitlesIcon className="h-5 w-5 shrink-0" />
+                            <span className="truncate">{submitLabel}</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
+
+                  {/* The way to a new translation stays quiet: most visits
+                      are for missing subtitles, not bad ones. */}
+                  {!redo && canOfferRedo && (
+                    <div className="mt-3 flex justify-center">
+                      <button
+                        type="button"
+                        onClick={() => setRedo(true)}
+                        className="btn btn-plain text-subhead text-label-2"
+                      >
+                        {t("subtitles.redoLink")}
+                      </button>
+                    </div>
+                  )}
+                </>
+              ) : null}
+            </div>
+          </section>
+        )}
+
+        {/* Recently watched quick-pick */}
+        {configured && !query.trim() && !selected && recentItems.length > 0 && (
+          <section className="animate-fade-in">
+            <div className="mb-2.5">
+              <h2 className="section-title mb-0">{t("subtitles.recentTitle")}</h2>
+              <p className="mt-0.5 text-footnote text-label-2">{t("subtitles.recentSub")}</p>
+            </div>
+            <ul className="group-list stagger">
+              {recentItems.map((item) => (
+                <li key={item.key}>
+                  <button
+                    type="button"
+                    onClick={() => chooseFromUi(item)}
+                    className="row row-press gap-3.5 py-2.5"
+                  >
+                    <Poster src={item.poster} className="h-14 w-9 rounded-md" />
+                    <span className="min-w-0 flex-1">
+                      <span className="line-clamp-1 text-body font-medium text-label">
+                        {item.title}
+                      </span>
+                      <span className="block text-footnote text-label-2">
+                        {[
+                          item.year,
+                          item.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show"),
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </span>
+                    </span>
+                    <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+
+        {/* The user's own requests */}
+        <section>
+          <h2 className="section-title">{t("subtitles.myRequests")}</h2>
+          <NotifyPrompt variant="subtitles" show={hasActive} />
+
+          {mine !== null && mineError && (
+            <div className="mb-4 flex items-center justify-between gap-3 rounded-card bg-warning/[0.1] px-4 py-3">
+              <div className="flex items-center gap-2.5 text-subhead text-label">
+                <AlertIcon className="h-5 w-5 shrink-0 text-warning" />
+                <span>{t("subtitles.loadFailed")}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void fetchMine()}
+                className="btn btn-sm btn-gray shrink-0"
+              >
+                {t("common.retry")}
+              </button>
+            </div>
+          )}
+
+          {mine !== null && allRequests.length > 0 && (
+            <div className="-mx-5 mb-4 flex gap-2 overflow-x-auto px-5 pb-1 scrollbar-none sm:-mx-6 sm:px-6 lg:-mx-8 lg:px-8">
+              {(
+                [
+                  { key: "all", label: t("subtitles.filters.all"), count: allRequests.length },
+                  { key: "in_progress", label: t("subtitles.filters.inProgress"), count: countInProgress },
+                  { key: "completed", label: t("subtitles.filters.completed"), count: countCompleted },
+                  { key: "failed", label: t("subtitles.filters.failed"), count: countFailed },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.key}
+                  type="button"
+                  aria-pressed={requestFilter === tab.key}
+                  onClick={() => setRequestFilter(tab.key)}
+                  className="pill"
+                >
+                  <span>{tab.label}</span>
+                  <span className="tabular-nums opacity-60">{tab.count}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {mine === null ? (
+            mineError ? (
+              <div className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
+                <span className="flex h-14 w-14 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
+                  <AlertIcon className="h-7 w-7" />
+                </span>
+                <h3 className="mt-4 text-body font-semibold text-label">{t("subtitles.loadFailed")}</h3>
+                <p className="mt-1 max-w-xs text-subhead text-label-2">{t("subtitles.loadFailedBlurb")}</p>
+                <button
+                  type="button"
+                  onClick={() => void fetchMine()}
+                  className="btn btn-sm btn-gray mt-5"
+                >
+                  {t("common.retry")}
+                </button>
+              </div>
+            ) : (
+              <CardSkeleton count={2} />
+            )
+          ) : allRequests.length === 0 ? (
+            <div className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
+              <span className="flex h-14 w-14 items-center justify-center rounded-full bg-fill-2 text-label-2">
+                <SubtitlesIcon className="h-7 w-7" />
+              </span>
+              <p className="mt-4 max-w-xs text-subhead text-label-2">{t("subtitles.empty")}</p>
+            </div>
+          ) : filteredRequests.length === 0 ? (
+            <div className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
+              <p className="max-w-xs text-subhead text-label-2">{t("subtitles.filterEmpty")}</p>
+              <button
+                type="button"
+                onClick={() => setRequestFilter("all")}
+                className="btn btn-sm btn-gray mt-4"
+              >
+                {t("subtitles.filters.all")}
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-3.5 sm:gap-4 md:grid-cols-2">
+              {filteredRequests.map((r, index) => (
+                <StaggerItem key={r.batch_id ?? r.id} index={index}>
+                  <RequestCard
+                    request={r}
+                    retrying={retryingId === r.id}
+                    onRetry={(req) => void retryFailedRequest(req)}
+                    onCancel={(req) => {
+                      setCancelError(null);
+                      setCancelTarget(req);
+                    }}
+                    onAskAi={askAi}
+                    onDiscord={openDiscordModal}
+                  />
+                </StaggerItem>
+              ))}
+            </div>
+          )}
+        </section>
+      </div>
+
+      <ConfirmSheet
+        open={cancelTarget !== null}
+        onClose={() => {
+          if (!cancelling) {
+            setCancelTarget(null);
+            setCancelError(null);
+          }
+        }}
+        title={t("subtitles.cancelTitle")}
+        message={
+          cancelTarget ? t("subtitles.cancelBody", { title: cancelTarget.title }) : undefined
+        }
+        confirmLabel={t("subtitles.cancelConfirm")}
+        cancelLabel={t("subtitles.cancelKeep")}
+        onConfirm={() => void confirmCancel()}
+        busy={cancelling}
+        destructive
+        error={cancelError}
+      />
+
+      <Sheet
+        open={discordTarget !== null}
+        onClose={() => {
+          if (!discordSending) {
+            setDiscordTarget(null);
+            setDiscordError(null);
+          }
+        }}
+        title={t("subtitles.discordTitle")}
+        footer={
+          <div className="flex flex-col gap-2 sm:flex-row-reverse">
+            <button
+              type="button"
+              disabled={discordSending || !discordMessage.trim()}
+              onClick={() => void sendDiscordMessage()}
+              className="btn btn-lg btn-filled w-full sm:w-auto"
+            >
+              {discordSending ? (
+                <>
+                  <Spinner className="h-[18px] w-[18px]" />
+                  <span>{t("subtitles.discordSending")}</span>
+                </>
+              ) : (
+                <>
+                  <DiscordIcon className="h-[18px] w-[18px]" />
+                  <span>{t("subtitles.discordSend")}</span>
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              disabled={discordSending}
+              onClick={() => setDiscordTarget(null)}
+              className="btn btn-lg btn-gray w-full sm:w-auto"
+            >
+              {t("common.close")}
+            </button>
+          </div>
+        }
+      >
+        {discordTarget && (
+          <div className="space-y-4">
+            <p className="text-subhead text-label-2">
+              {t("subtitles.discordSubtitle", { title: discordTarget.title, owner })}
+            </p>
+            <div className="rounded-[12px] bg-fill px-3.5 py-2.5 text-footnote text-label-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-label">{discordTarget.title}</span>
+                <StateBadge state={discordTarget.status} group="status" />
+              </div>
+              {discordTarget.error && (
+                <p className="mt-1.5 text-danger">{discordTarget.error}</p>
+              )}
+            </div>
+            <textarea
+              value={discordMessage}
+              onChange={(e) => setDiscordMessage(e.target.value)}
+              placeholder={t("subtitles.discordPlaceholder")}
+              maxLength={2000}
+              rows={4}
+              className="w-full resize-none rounded-[14px] bg-fill px-3.5 py-3 text-body text-label placeholder:text-label-3 focus:ring-2 focus:ring-accent"
+            />
+            {discordError && (
+              <div className="flex items-start gap-2.5 rounded-[14px] bg-danger/[0.1] px-3.5 py-3 text-subhead text-label">
+                <AlertIcon className="mt-0.5 h-[18px] w-[18px] shrink-0 text-danger" />
+                <span>{discordError}</span>
+              </div>
+            )}
+          </div>
+        )}
+      </Sheet>
+
+      <Toast toast={toast} onClose={() => setToast(null)} />
+    </div>
+  );
+}
+
+function SeasonRow({
+  season,
+  selectable = false,
+  checked = false,
+  onToggle,
+  onOpen,
+}: {
+  season: SubtitleLookup["seasons"][number];
+  selectable?: boolean;
+  checked?: boolean;
+  onToggle?: () => void;
+  onOpen: () => void;
+}) {
+  const { t } = useTranslation();
+  const missing = Math.max(0, season.downloaded - season.with_subtitle);
+  return (
+    <li className="flex items-center">
+      {selectable && onToggle && (
+        <button
+          type="button"
+          role="checkbox"
+          aria-checked={checked}
+          aria-label={t("subtitles.season", { season: season.season })}
+          onClick={onToggle}
+          className="flex h-12 w-12 shrink-0 items-center justify-center pl-2"
+        >
+          <span
+            className={[
+              "flex h-6 w-6 items-center justify-center rounded-full transition-all duration-300 ease-spring",
+              checked ? "bg-accent text-accent-on" : "ring-[1.5px] ring-inset ring-label-3",
+            ].join(" ")}
+          >
+            {checked && <CheckIcon className="h-3.5 w-3.5 [stroke-width:3]" />}
+          </span>
+        </button>
+      )}
+      <button
+        type="button"
+        onClick={onOpen}
+        className={`row row-press flex-1 ${selectable ? "pl-1" : ""}`}
+      >
+        <div className="min-w-0 flex-1">
+          <p className="text-body text-label">{t("subtitles.season", { season: season.season })}</p>
+          <p className="mt-0.5 text-footnote text-label-2">
+            {t("subtitles.seasonHave", { have: season.with_subtitle, downloaded: season.downloaded })}
+          </p>
+        </div>
+        {missing > 0 ? (
+          <span className={`tag ${WAITING_TONE}`}>{t("subtitles.seasonMissing", { count: missing })}</span>
+        ) : (
+          <StateBadge state="available" />
+        )}
+        <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
+      </button>
+    </li>
+  );
+}
+
+function EpisodeRow({
+  episode,
+  redoMode,
+  selectable,
+  checked,
+  onToggle,
+}: {
+  episode: SubtitleEpisode;
+  redoMode: boolean;
+  selectable: boolean;
+  checked: boolean;
+  onToggle: () => void;
+}) {
+  const { t } = useTranslation();
+  const label = episodeLabel(episode);
+
+  // One quiet line under the title: what is happening, where it came from, or why not.
+  let note = "";
+  if (episode.state === "in_progress" && episode.detail) {
+    note = t(`subtitles.state.${episode.detail}`, { defaultValue: "" });
+  } else if (episode.queue_position) {
+    note = t("subtitles.queuePosition", { n: episode.queue_position });
+  } else if (episode.state === "available") {
+    note =
+      redoMode && episode.retranslatable === false
+        ? t("subtitles.notRedoable")
+        : episode.origin
+          ? t(`subtitles.origin.${episode.origin}`)
+          : episode.detail
+            ? t(`subtitles.reason.${episode.detail}`, { defaultValue: "" })
+            : "";
+  } else if (episode.detail) {
+    note = t(`subtitles.reason.${episode.detail}`, { defaultValue: "" });
+  }
+
+  const body = (
+    <>
+      {selectable && (
+        <span
+          className={[
+            "flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-all duration-300 ease-spring",
+            checked ? "bg-accent text-accent-on" : "ring-[1.5px] ring-inset ring-label-3",
+          ].join(" ")}
+        >
+          {checked && <CheckIcon className="h-3.5 w-3.5 [stroke-width:3]" />}
+        </span>
+      )}
+      <div className="min-w-0 flex-1">
+        {label && <p className="font-mono text-footnote text-label-2">{label}</p>}
+        <p className="truncate text-body text-label">{episode.title}</p>
+        {note && <p className="mt-0.5 text-footnote text-label-2">{note}</p>}
+      </div>
+      <StateBadge state={episode.state} />
+    </>
+  );
+
+  return (
+    <li className={redoMode && !selectable && episode.state !== "requestable" ? "opacity-60" : undefined}>
+      {selectable ? (
+        <button
+          type="button"
+          role="checkbox"
+          aria-checked={checked}
+          onClick={onToggle}
+          className="row row-press"
+        >
+          {body}
+        </button>
+      ) : (
+        <div className="row">{body}</div>
+      )}
+    </li>
+  );
+}
+
+/** Why the queued episodes of a request are not moving, if they are not. */
+function WaitNote({ throughput }: { throughput: SubtitleThroughput }) {
+  const { t, i18n } = useTranslation();
+  const { owner_name: owner } = useAppConfig();
+  if (!throughput.reason) return null;
+  const text =
+    throughput.reason === "quota"
+      ? throughput.paused_until
+        ? t("subtitles.waitQuota", { time: clockTime(throughput.paused_until, i18n.language) })
+        : t("subtitles.waitQuotaSoon")
+      : throughput.reason === "paused"
+        ? t("subtitles.waitPaused", { owner })
+        : t("subtitles.waitStopped");
+  return (
+    <p className="mt-3 flex items-start gap-2 rounded-[12px] bg-fill px-3 py-2.5 text-footnote text-label-2">
+      <ClockIcon className="mt-px h-4 w-4 shrink-0 text-warning" />
+      <span>{text}</span>
+    </p>
+  );
+}
+
+function RequestCard({
+  request,
+  retrying = false,
+  onRetry,
+  onCancel,
+  onAskAi,
+  onDiscord,
+}: {
+  request: SubtitleRequestItem;
+  retrying?: boolean;
+  onRetry: (req: SubtitleRequestItem) => void;
+  onCancel: (req: SubtitleRequestItem) => void;
+  onAskAi: (req: SubtitleRequestItem) => void;
+  onDiscord: (req: SubtitleRequestItem) => void;
+}) {
+  const { t } = useTranslation();
+  const working = ACTIVE_STATUSES.has(request.status);
+  const percent =
+    request.progress != null
+      ? Math.max(0, Math.min(100, Math.round(request.progress)))
+      : request.total
+        ? Math.round((request.done / request.total) * 100)
+        : 0;
+  const canCancel = request.can_cancel ?? working;
+
+  const scope = request.whole_show
+    ? t("subtitles.wholeShow")
+    : request.seasons && request.seasons.length > 1
+      ? t("subtitles.seasonsList", { seasons: request.seasons.join(", ") })
+      : request.season != null
+        ? t("subtitles.season", { season: request.season })
+        : t("subtitles.movie");
+
+  // A whole show (or multi-season batch with many episodes) groups by season.
+  const perSeason = useMemo(() => {
+    if (!request.whole_show && request.episodes.length <= 16) return [];
+    const bySeason = new Map<number, { done: number; total: number }>();
+    for (const e of request.episodes) {
+      if (e.season == null) continue;
+      const entry = bySeason.get(e.season) ?? { done: 0, total: 0 };
+      entry.total += 1;
+      if (e.state === "completed" || e.state === "complete" || e.state === "available") {
+        entry.done += 1;
+      }
+      bySeason.set(e.season, entry);
+    }
+    return [...bySeason.entries()].sort((a, b) => a[0] - b[0]);
+  }, [request]);
+
+  const inlineError = useMemo(() => {
+    if (request.error) return request.error;
+    for (const ep of request.episodes) {
+      if (ep.error) return ep.error;
+      if (
+        (ep.state === "failed" || ep.state === "errored" || ep.state === "unavailable") &&
+        ep.detail
+      ) {
+        return t(`subtitles.reason.${ep.detail}`, { defaultValue: ep.detail });
+      }
+    }
+    return null;
+  }, [request.error, request.episodes, t]);
+
+  const hasProblem =
+    PROBLEM_STATUSES.has(request.status) ||
+    Boolean(inlineError) ||
+    Boolean(request.throughput?.reason);
+  const isFailure =
+    request.status === "failed" ||
+    request.status === "errored" ||
+    request.status === "unavailable";
+
+  return (
+    <article className="flex h-full flex-col rounded-card bg-surface p-4 transition-colors duration-200 hover:bg-surface-2 sm:p-5">
+      <div className="flex gap-3.5">
+        <Poster src={request.poster} className="h-24 w-16 rounded-[10px]" />
+        <div className="min-w-0 flex-1">
+          <h3 className="line-clamp-2 text-body font-semibold text-label" title={request.title}>
+            {request.title}
+          </h3>
+          <p className="mt-0.5 text-subhead text-label-2">
+            {[request.year, scope].filter(Boolean).join(" · ")}
+          </p>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            <StateBadge state={request.status} group="status" />
+            {working && request.stage && request.stage !== request.status && (
+              <StateBadge state={request.stage} group="state" />
+            )}
+            {request.retranslate && <span className={`tag ${QUIET_TONE}`}>{t("subtitles.redoTag")}</span>}
+            {request.unseen && <span className={`tag ${WORKING_TONE}`}>{t("subtitles.newTag")}</span>}
+          </div>
+        </div>
+      </div>
+
+      {request.total > 0 && (
+        <div className="mt-4">
+          <div className="flex justify-between gap-3 text-footnote">
+            <span className="text-label-2">
+              {t("subtitles.progress", { done: request.done, total: request.total })}
+            </span>
+            <span className="font-semibold tabular-nums text-label">{percent}%</span>
+          </div>
+          <AnimatedProgress
+            value={Math.max(2, percent)}
+            active={working}
+            className="mt-1.5"
+            toneClass={
+              isFailure
+                ? "bg-danger"
+                : working
+                  ? "bg-accent"
+                  : request.status === "cancelled"
+                    ? "bg-label-3"
+                    : "bg-positive"
+            }
+          />
+        </div>
+      )}
+
+      {request.media_type === "movie" && request.episodes[0]?.queue_position ? (
+        <p className="mt-2 text-footnote text-label-2">
+          {t("subtitles.queuePosition", { n: request.episodes[0].queue_position })}
+        </p>
+      ) : null}
+
+      {(working || request.throughput?.reason) && <WaitNote throughput={request.throughput} />}
+
+      {inlineError && (
+        <div
+          className={`mt-3 flex items-start gap-2 rounded-[12px] px-3 py-2.5 text-footnote text-label ${
+            isFailure ? "bg-danger/[0.1]" : "bg-warning/[0.1]"
+          }`}
+        >
+          <AlertIcon
+            className={`mt-px h-4 w-4 shrink-0 ${isFailure ? "text-danger" : "text-warning"}`}
+          />
+          <span className="min-w-0 break-words">{inlineError}</span>
+        </div>
+      )}
+
+      {perSeason.length > 0 ? (
+        <ul className="mt-3 space-y-1 border-t border-sep pt-3">
+          {perSeason.map(([season, counts]) => (
+            <li key={season} className="flex justify-between gap-3 text-footnote">
+              <span className="text-label-2">{t("subtitles.season", { season })}</span>
+              <span className="tabular-nums text-label">
+                {t("subtitles.progress", { done: counts.done, total: counts.total })}
+              </span>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        request.media_type === "show" &&
+        request.episodes.length > 0 && (
+          <div className="mt-3 flex flex-wrap gap-1.5 border-t border-sep pt-3">
+            {request.episodes.map((e, i) => {
+              const epProgress =
+                e.progress != null && e.progress > 0 && e.progress < 100
+                  ? ` ${Math.round(e.progress)}%`
+                  : "";
+              return (
+                <span
+                  key={`${e.season}-${e.episode}-${i}`}
+                  title={[
+                    t(`subtitles.state.${e.state}`, { defaultValue: e.state }),
+                    e.queue_position ? t("subtitles.queuePosition", { n: e.queue_position }) : "",
+                    e.error ?? (e.detail ? t(`subtitles.reason.${e.detail}`, { defaultValue: e.detail }) : ""),
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                  className={`tag font-mono ${TONE[e.state] ?? QUIET_TONE}`}
+                >
+                  {(episodeLabel(e) ?? "—") + epProgress}
+                </span>
+              );
+            })}
+          </div>
+        )
+      )}
+
+      {(canCancel || hasProblem) && (
+        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-sep pt-3">
+          {isFailure && (
+            <button
+              type="button"
+              disabled={retrying}
+              onClick={() => onRetry(request)}
+              aria-label={`${t("common.retry")} — ${request.title}`}
+              className="btn btn-sm btn-filled gap-1.5"
+            >
+              {retrying ? <Spinner className="h-4 w-4" /> : <RefreshGlyph className="h-4 w-4" />}
+              <span>{t("common.retry")}</span>
+            </button>
+          )}
+          {hasProblem && (
+            <button
+              type="button"
+              onClick={() => onAskAi(request)}
+              className="btn btn-sm btn-tinted flex-1 gap-1.5"
+            >
+              <ChatIcon className="h-4 w-4 shrink-0" />
+              <span className="truncate">{t("subtitles.askAi")}</span>
+            </button>
+          )}
+          {hasProblem && (
+            <button
+              type="button"
+              onClick={() => onDiscord(request)}
+              className="btn btn-sm btn-gray flex-1 gap-1.5"
+            >
+              <DiscordIcon className="h-4 w-4 shrink-0" />
+              <span className="truncate">{t("subtitles.messageDiscord")}</span>
+            </button>
+          )}
+          {canCancel && (
+            <button
+              type="button"
+              onClick={() => onCancel(request)}
+              className="btn btn-sm btn-destructive gap-1.5"
+            >
+              <XIcon className="h-4 w-4 shrink-0" />
+              <span>{t("subtitles.cancelRequest")}</span>
+            </button>
+          )}
+        </div>
+      )}
+    </article>
+  );
+}

@@ -1,0 +1,530 @@
+"""Chat: streaming turns, confirmations, and conversation history."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import json
+import logging
+import re
+from collections.abc import AsyncIterator
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+from sqlmodel import Session, col, desc, select
+
+from app import subtitles
+from app.agent.handlers import ToolContext, prepare_contact_owner
+from app.agent.loop import (
+    _public_confirmation,
+    check_rate_limit,
+    execute_confirmation,
+    pending,
+    record_usage,
+    run_turn,
+)
+from app.auth.deps import get_current_user
+from app.db import engine, get_session
+from app.models import (
+    Conversation,
+    Message,
+    MessageRole,
+    SubtitleRequest,
+    User,
+    ensure_utc,
+    utcnow,
+)
+
+log = logging.getLogger(__name__)
+router = APIRouter(tags=["chat"])
+
+ALLOWED_IMAGE_MIMES = frozenset({"image/jpeg", "image/png", "image/webp"})
+MAX_IMAGE_BYTES = 4 * 1024 * 1024  # 4 MB
+SSE_KEEPALIVE_SECONDS = 12.0
+_DATA_URL_RE = re.compile(r"^data:([^;]+);base64,(.*)$", re.DOTALL | re.IGNORECASE)
+_STREAM_CONTEXT_KEYS = frozenset(
+    {"session_key", "player", "state", "transcode_decision", "is_transcoding"}
+)
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(default="", max_length=8000)
+    conversation_id: int | None = None
+    subtitle_request_id: int | None = None
+    context: dict | None = None
+    image_base64: str | None = None
+    image_mime_type: str | None = None
+
+
+class ConfirmRequest(BaseModel):
+    token: str
+    # For a media request with several matches, which one the user picked.
+    rating_key: str | None = None
+
+
+class CancelConfirmRequest(BaseModel):
+    token: str
+
+
+class PrepareEscalationRequest(BaseModel):
+    summary: str | None = None
+    conversation_id: int | None = None
+
+
+def _sse(payload: dict) -> str:
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _validate_image(
+    image_base64: str | None, image_mime_type: str | None
+) -> dict[str, str] | None:
+    if image_base64 is None and image_mime_type is None:
+        return None
+    if not image_base64 or not image_mime_type:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "Both image_base64 and image_mime_type are required when attaching an image.",
+        )
+
+    mime = image_mime_type.strip().lower()
+    if mime not in ALLOWED_IMAGE_MIMES:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "Unsupported image_mime_type. Allowed: image/jpeg, image/png, image/webp.",
+        )
+
+    raw_b64 = image_base64.strip()
+    if match := _DATA_URL_RE.match(raw_b64):
+        raw_b64 = match.group(2).strip()
+
+    try:
+        decoded = base64.b64decode(raw_b64, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, "Invalid base64 image payload."
+        ) from exc
+
+    if not decoded or len(decoded) > MAX_IMAGE_BYTES:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "Image size must be between 1 byte and 4 MB.",
+        )
+
+    return {
+        "data": base64.b64encode(decoded).decode("ascii"),
+        "mime_type": mime,
+    }
+
+
+def _format_request_context(
+    session: Session, user: User, payload: ChatRequest
+) -> str | None:
+    parts: list[str] = []
+    if payload.subtitle_request_id is not None:
+        sub_row = session.get(SubtitleRequest, payload.subtitle_request_id)
+        if sub_row is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Subtitle request not found")
+        if sub_row.user_id != user.id and not subtitles.is_admin(user):
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN, "Not allowed to access this subtitle request"
+            )
+        sub_rows = subtitles.batch_rows(session, sub_row)
+        sub_ctx = subtitles.chat_context(sub_rows, admin=subtitles.is_admin(user))
+        parts.append(f"[Preloaded Subtitle Context]\n{sub_ctx}")
+
+    if payload.context:
+        ctx = dict(payload.context)
+        attached_stream = ctx.pop("attached_stream", None)
+        if attached_stream is not None:
+            parts.append(
+                "[Attached Stream Context]\n"
+                + json.dumps(attached_stream, ensure_ascii=False, default=str)[:3000]
+            )
+        elif _STREAM_CONTEXT_KEYS & set(ctx.keys()):
+            parts.append(
+                "[Attached Stream Context]\n"
+                + json.dumps(ctx, ensure_ascii=False, default=str)[:3000]
+            )
+            ctx = {}
+
+        if ctx:
+            parts.append(
+                "[Additional Context]\n"
+                + json.dumps(ctx, ensure_ascii=False, default=str)[:3000]
+            )
+
+    return "\n\n".join(parts) if parts else None
+
+
+def _sync_confirmation_state(
+    session: Session,
+    conversation_id: int,
+    token: str,
+    *,
+    state: str,
+    outcome: str | None = None,
+) -> None:
+    rows = session.exec(
+        select(Message)
+        .where(
+            Message.conversation_id == conversation_id,
+            col(Message.confirmations_json).is_not(None),
+        )
+        .order_by(col(Message.id).desc())
+        .limit(20)
+    ).all()
+    for msg in rows:
+        try:
+            entries = json.loads(msg.confirmations_json or "[]")
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(entries, list):
+            continue
+        changed = False
+        for item in entries:
+            if isinstance(item, dict) and item.get("token") == token:
+                item["state"] = state
+                if outcome is not None:
+                    item["outcome"] = outcome
+                changed = True
+        if changed:
+            msg.confirmations_json = json.dumps(entries, ensure_ascii=False)
+            session.add(msg)
+            break
+
+
+def _resolve_conversation(
+    session: Session, user: User, conversation_id: int | None
+) -> Conversation:
+    if conversation_id is not None:
+        conversation = session.get(Conversation, conversation_id)
+        if conversation is None or conversation.user_id != user.id:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+        return conversation
+
+    conversation = Conversation(user_id=user.id or 0)
+    session.add(conversation)
+    session.commit()
+    session.refresh(conversation)
+    return conversation
+
+
+@router.post("/stream")
+async def stream_chat(
+    payload: ChatRequest,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> StreamingResponse:
+    """Run one turn and stream it back as Server-Sent Events.
+
+    Event shapes:
+      {"type":"thinking"}                             model reasoning started
+      {"type":"text","text":"…"}                      incremental reply
+      {"type":"tool","name":"…","status":"running"}   activity indicator
+      {"type":"widget","widget":{…}}                  interactive rich card
+      {"type":"options","options":[…]}                quick-action reply pills
+      {"type":"confirmation","token":"…","kind":"…"}  awaiting a click
+      {"type":"done","conversation_id":n}
+      {"type":"error","code":"…"}
+    """
+    image = _validate_image(payload.image_base64, payload.image_mime_type)
+    if not payload.message.strip() and image is None:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, "Message or image is required."
+        )
+
+    if wait := check_rate_limit(session, user):
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"code": "rate_limited", "retry_after": wait},
+        )
+
+    model_context = _format_request_context(session, user, payload)
+    conversation = _resolve_conversation(session, user, payload.conversation_id)
+    conversation_id = conversation.id
+    user_id = user.id
+
+    record_usage(session, user)
+
+    async def generator() -> AsyncIterator[str]:
+        # A dedicated session: FastAPI closes dependency-scoped ones before a
+        # streaming body finishes, which would detach these ORM objects.
+        with Session(engine, expire_on_commit=False) as own_session:
+            own_user = own_session.get(User, user_id)
+            own_conversation = own_session.get(Conversation, conversation_id)
+            if own_user is None or own_conversation is None:
+                yield _sse({"type": "error", "code": "assistant_error"})
+                return
+
+            ctx = ToolContext(
+                user=own_user,
+                session=own_session,
+                conversation_id=own_conversation.id,
+            )
+
+            turn_iter = run_turn(
+                ctx,
+                own_conversation,
+                payload.message,
+                model_context=model_context,
+                image=image,
+            ).__aiter__()
+            next_task: asyncio.Task[dict] | None = asyncio.create_task(
+                turn_iter.__anext__()
+            )
+            try:
+                while next_task is not None:
+                    done, _ = await asyncio.wait(
+                        {next_task}, timeout=SSE_KEEPALIVE_SECONDS
+                    )
+                    if not done:
+                        yield ": ping\n\n"
+                        continue
+                    try:
+                        event = next_task.result()
+                    except StopAsyncIteration:
+                        next_task = None
+                        break
+                    yield _sse(event)
+                    next_task = asyncio.create_task(turn_iter.__anext__())
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # never break the stream contract
+                log.exception("Chat turn failed for %s", own_user.username)
+                yield _sse({"type": "error", "code": "assistant_error"})
+            finally:
+                if next_task is not None and not next_task.done():
+                    next_task.cancel()
+                    try:
+                        await next_task
+                    except (asyncio.CancelledError, StopAsyncIteration, Exception):
+                        pass
+                aclose = getattr(turn_iter, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
+
+    return StreamingResponse(
+        generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            # Stops nginx buffering the stream into one lump.
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post("/confirm")
+async def confirm(
+    payload: ConfirmRequest,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict:
+    """Carry out an action the user just approved on screen.
+
+    This is the only path to a side effect. The token is single-use and bound
+    to the user it was issued to.
+    """
+    ctx = ToolContext(user=user, session=session)
+    choice = {"rating_key": payload.rating_key} if payload.rating_key else None
+    result = await execute_confirmation(ctx, payload.token, choice)
+
+    # Record the outcome so it survives a page reload and so Gemini sees it
+    # from DB transcript history on the following turn.
+    conversation_id = result.pop("conversation_id", None)
+    if conversation_id is not None:
+        conversation = session.get(Conversation, conversation_id)
+        if conversation is not None and conversation.user_id == user.id:
+            if result.get("ok"):
+                _sync_confirmation_state(
+                    session,
+                    conversation.id or 0,
+                    payload.token,
+                    state="resolved",
+                    outcome=result.get("message"),
+                )
+                # Reset interaction chain so next turn replays DB history
+                # including the confirmation outcome.
+                conversation.gemini_interaction_id = None
+            if result.get("message"):
+                session.add(
+                    Message(
+                        conversation_id=conversation.id or 0,
+                        role=MessageRole.ASSISTANT,
+                        content=result["message"],
+                    )
+                )
+            conversation.updated_at = utcnow()
+            session.add(conversation)
+            session.commit()
+
+    return result
+
+
+@router.post("/confirm/cancel")
+async def cancel_confirm(
+    payload: CancelConfirmRequest,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict:
+    """Cancel a pending confirmation card and keep conversation state in sync."""
+    el = user.locale == "el"
+    entry = pending.cancel(payload.token, user.id or 0)
+    if entry is None:
+        return {
+            "ok": False,
+            "message": (
+                "Αυτή η επιβεβαίωση έχει ήδη ολοκληρωθεί ή έληξε."
+                if el
+                else "That confirmation has already been resolved or expired."
+            ),
+        }
+
+    cancel_msg = (
+        "Ακύρωσες την ενέργεια."
+        if el
+        else "You cancelled that action."
+    )
+    conversation_id = entry.get("conversation_id")
+    if conversation_id is not None:
+        conversation = session.get(Conversation, conversation_id)
+        if conversation is not None and conversation.user_id == user.id:
+            _sync_confirmation_state(
+                session,
+                conversation.id or 0,
+                payload.token,
+                state="cancelled",
+                outcome=cancel_msg,
+            )
+            session.add(
+                Message(
+                    conversation_id=conversation.id or 0,
+                    role=MessageRole.ASSISTANT,
+                    content=cancel_msg,
+                )
+            )
+            conversation.gemini_interaction_id = None
+            conversation.updated_at = utcnow()
+            session.add(conversation)
+            session.commit()
+
+    return {"ok": True, "cancelled": True, "message": cancel_msg}
+
+
+@router.post("/prepare-escalation")
+async def prepare_escalation(
+    payload: PrepareEscalationRequest,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict:
+    """Prepares an immediate 1-tap Discord escalation card for the user."""
+    conversation = _resolve_conversation(session, user, payload.conversation_id)
+    ctx = ToolContext(user=user, session=session, conversation_id=conversation.id)
+    summary = payload.summary
+    if not summary or any(w in summary.lower() for w in ("ειδοποίησε", "notify", "discord", "thanos", "θάνο")):
+        last_user_msg = session.exec(
+            select(Message)
+            .where(Message.conversation_id == conversation.id, Message.role == MessageRole.USER)
+            .order_by(col(Message.id).desc())
+            .limit(1)
+        ).first()
+        if last_user_msg and len(last_user_msg.content.strip()) > 3:
+            summary = last_user_msg.content.strip()
+        else:
+            summary = (
+                "Αίτημα υποστήριξης από τον χρήστη" if user.locale == "el" else "User requested assistance"
+            )
+
+    result = await prepare_contact_owner(ctx, summary)
+    confirmation = result["confirmation"]
+    token = pending.add(user.id or 0, conversation.id or 0, confirmation)
+    return {
+        "token": token,
+        "kind": "contact_owner",
+        "payload": _public_confirmation(confirmation),
+        "conversation_id": conversation.id,
+    }
+
+
+@router.get("/conversations")
+async def list_conversations(
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict:
+    conversations = session.exec(
+        select(Conversation)
+        .where(Conversation.user_id == user.id)
+        .order_by(desc(col(Conversation.updated_at)))
+        .limit(30)
+    ).all()
+    return {
+        "conversations": [
+            {
+                "id": c.id,
+                "title": c.title,
+                "updated_at": ensure_utc(c.updated_at).isoformat(),
+            }
+            for c in conversations
+        ]
+    }
+
+
+@router.get("/conversations/{conversation_id}")
+async def conversation_detail(
+    conversation_id: int,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict:
+    conversation = session.get(Conversation, conversation_id)
+    if conversation is None or conversation.user_id != user.id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+
+    messages = session.exec(
+        select(Message)
+        .where(Message.conversation_id == conversation_id)
+        .order_by(col(Message.created_at).asc())
+    ).all()
+
+    return {
+        "id": conversation.id,
+        "title": conversation.title,
+        "messages": [
+            {
+                "role": m.role,
+                "content": m.content,
+                "tools": json.loads(m.tool_calls_json) if m.tool_calls_json else [],
+                "widgets": json.loads(m.widgets_json) if m.widgets_json else [],
+                "options": json.loads(m.options_json) if m.options_json else [],
+                "confirmations": (
+                    json.loads(m.confirmations_json) if m.confirmations_json else []
+                ),
+                "created_at": ensure_utc(m.created_at).isoformat(),
+            }
+            for m in messages
+        ],
+    }
+
+
+@router.delete("/conversations/{conversation_id}")
+async def delete_conversation(
+    conversation_id: int,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict:
+    conversation = session.get(Conversation, conversation_id)
+    if conversation is None or conversation.user_id != user.id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+
+    for message in session.exec(
+        select(Message).where(Message.conversation_id == conversation_id)
+    ).all():
+        session.delete(message)
+    session.delete(conversation)
+    session.commit()
+    return {"status": "deleted"}

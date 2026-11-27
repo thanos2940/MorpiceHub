@@ -1,0 +1,416 @@
+"""Greek subtitles on demand — the manual path.
+
+The /subtitles page lets someone find a title the server has, see which of its
+episodes have Greek subtitles, and request the missing ones — for a season or
+the whole show — or a new translation of ones that are there but bad. A click
+on that page is the human confirmation, the same as a click on the assistant's
+card, so these endpoints act directly. The library check, the duplicate guard
+and batching live in app/subtitles.py and apply to both paths alike.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import timedelta
+from typing import Any, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, Field
+from sqlmodel import Session, col, select
+
+from app import subtitles
+from app.auth.deps import get_current_user
+from app.db import get_session
+from app.integrations.base import IntegrationError
+from app.integrations.discord import discord
+from app.integrations.omnisub import OmnisubError, omnisub
+from app.integrations.tautulli import tautulli
+from app.models import Escalation, SubtitleRequest, User, ensure_utc, utcnow
+
+log = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/subtitles", tags=["subtitles"])
+
+# Rows the page shows at once, and how many in-progress ones a single page load
+# may refresh inline. The poller keeps the rest current; this only stops a
+# freshly opened page from showing a status that is a poll interval stale.
+_PAGE_SIZE = 60
+_INLINE_REFRESH = 4
+_INLINE_REFRESH_AGE = timedelta(seconds=20)
+
+
+class SearchBody(BaseModel):
+    query: str = Field(min_length=1, max_length=200)
+    media_type: Literal["movie", "show"] | None = None
+
+
+class TargetBody(BaseModel):
+    media_type: Literal["movie", "show"]
+    title: str = Field(min_length=1, max_length=300)
+    year: int | None = None
+    tmdb_id: int | None = None
+    tvdb_id: int | None = None
+    poster: str | None = Field(default=None, max_length=1000)
+    # For a show: None = the whole show (request) / a per-season overview (lookup).
+    season: int | None = Field(default=None, ge=0)
+    seasons: list[int] | None = Field(default=None, max_length=50)
+    episodes: list[int] | None = Field(default=None, max_length=100)
+    retranslate: bool = False
+
+
+class EscalateBody(BaseModel):
+    message: str = Field(min_length=1, max_length=2000)
+
+
+def _item(body: TargetBody) -> dict:
+    if body.media_type == "movie" and not body.tmdb_id:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "tmdb_id is required for a movie")
+    if body.media_type == "show" and not body.tvdb_id:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "tvdb_id is required for a show")
+    return body.model_dump(include={"media_type", "title", "year", "tmdb_id", "tvdb_id", "poster"})
+
+
+_STATUS_FOR_CODE = {
+    "not_configured": status.HTTP_503_SERVICE_UNAVAILABLE,
+    "unreachable": status.HTTP_503_SERVICE_UNAVAILABLE,
+    # Not 404: the app-wide 404 handler flattens every 404 body to "Not found",
+    # which would swallow the message the page shows.
+    "not_in_library": status.HTTP_422_UNPROCESSABLE_CONTENT,
+    "no_episodes": status.HTTP_422_UNPROCESSABLE_CONTENT,
+    "nothing_to_do": status.HTTP_422_UNPROCESSABLE_CONTENT,
+    "season_required": status.HTTP_400_BAD_REQUEST,
+    "single_season_required": status.HTTP_400_BAD_REQUEST,
+    "too_many_episodes": status.HTTP_400_BAD_REQUEST,
+    "ambiguous": status.HTTP_400_BAD_REQUEST,
+    "bad_request": status.HTTP_400_BAD_REQUEST,
+    "already_finished": status.HTTP_400_BAD_REQUEST,
+}
+
+
+def _refuse(code: str, user: User, extra: dict | None = None) -> HTTPException:
+    # Anything unlisted is Omnisub misbehaving (a bad key, a 500), not the caller.
+    return HTTPException(
+        status_code=_STATUS_FOR_CODE.get(code, status.HTTP_502_BAD_GATEWAY),
+        detail={"code": code, "message": subtitles.error_message(code, user.locale, extra)},
+    )
+
+
+@router.get("/me")
+async def my_subtitle_requests(
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """The caller's requests (a whole-show batch is one item). Opening the page
+    is seeing them, so finished ones stop counting towards the tab badge."""
+    admin = subtitles.is_admin(user)
+    rows = session.exec(
+        select(SubtitleRequest)
+        .where(SubtitleRequest.user_id == user.id)
+        .order_by(col(SubtitleRequest.created_at).desc(), col(SubtitleRequest.id).desc())
+        .limit(_PAGE_SIZE)
+    ).all()
+
+    if omnisub.configured:
+        cutoff = utcnow() - _INLINE_REFRESH_AGE
+        stale = [
+            r for r in rows
+            if r.status in subtitles.ACTIVE_REQUEST_STATUSES and ensure_utc(r.updated_at) < cutoff
+        ][:_INLINE_REFRESH]
+        for row in stale:
+            await subtitles.refresh(session, row)
+
+    groups = subtitles.group_rows(list(rows))
+    items = [
+        subtitles.public_group(
+            g, admin,
+            unseen=any(
+                r.status not in subtitles.ACTIVE_REQUEST_STATUSES
+                and r.status != "cancelled"
+                and r.seen_at is None
+                for r in g
+            ),
+        )
+        for g in groups
+    ]
+    subtitles.mark_seen(session, user)
+    return {
+        "configured": omnisub.configured,
+        "language": omnisub.language,
+        "requests": items,
+    }
+
+
+@router.get("/unseen")
+async def unseen_subtitle_requests(
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict[str, int]:
+    """Finished requests not yet looked at — the Subtitles tab badge."""
+    return {"unseen": subtitles.unseen_count(session, user)}
+
+
+@router.get("/recent")
+async def recent_watched_for_subtitles(
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Unique recently watched titles for the caller that exist in the library."""
+    if not omnisub.configured or not tautulli.configured or not user.tautulli_user_id:
+        return {"items": []}
+
+    try:
+        history = await tautulli.get_user_history(user.tautulli_user_id, length=15)
+    except IntegrationError as exc:
+        log.debug("Recent history for subtitles skipped: %s", exc)
+        return {"items": []}
+
+    seen: set[tuple[str, str]] = set()
+    queries: list[tuple[str, str, int | None]] = []
+    for row in history:
+        mtype = "show" if row.get("media_type") == "episode" else (
+            "movie" if row.get("media_type") == "movie" else None
+        )
+        if not mtype:
+            continue
+        title = (
+            (row.get("grandparent_title") if mtype == "show" else row.get("title"))
+            or row.get("full_title")
+            or ""
+        ).strip()
+        if not title:
+            continue
+        norm_key = (mtype, title.lower())
+        if norm_key in seen:
+            continue
+        seen.add(norm_key)
+        raw_year = row.get("year")
+        try:
+            year = int(raw_year) if raw_year else None
+        except (TypeError, ValueError):
+            year = None
+        queries.append((title, mtype, year))
+        if len(queries) >= 6:
+            break
+
+    if not queries:
+        return {"items": []}
+
+    import asyncio
+
+    results = await asyncio.gather(
+        *(subtitles.find_library_titles(q, mtype, year=yr, limit=1) for q, mtype, yr in queries),
+        return_exceptions=True,
+    )
+    items: list[dict] = []
+    seen_keys: set[str] = set()
+    for batch in results:
+        if isinstance(batch, list) and batch:
+            cand = batch[0]
+            ckey = cand.get("key") or f"{cand.get('media_type')}:{cand.get('title')}"
+            if ckey not in seen_keys:
+                seen_keys.add(ckey)
+                items.append(cand)
+    return {"items": items}
+
+
+@router.post("/search")
+async def search_library(
+    body: SearchBody,
+    _: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Library titles matching a query — only things the server actually has."""
+    if not omnisub.configured:
+        return {"candidates": []}
+    return {"candidates": await subtitles.find_library_titles(body.query, body.media_type, limit=6)}
+
+
+@router.post("/lookup")
+async def lookup_subtitles(
+    body: TargetBody,
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Per-episode Greek subtitle state for one title (a season, for shows; no
+    season = a per-season overview)."""
+    if not omnisub.configured:
+        raise _refuse("not_configured", user)
+    try:
+        result = await subtitles.lookup(_item(body), body.season, body.episodes)
+    except OmnisubError as exc:
+        raise _refuse(exc.code, user, exc.extra) from exc
+    return subtitles.public_lookup(result, subtitles.is_admin(user))
+
+
+@router.post("/request")
+async def request_subtitles(
+    body: TargetBody,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    item = _item(body)
+    admin = subtitles.is_admin(user)
+    try:
+        if item["media_type"] == "show" and (body.season is None or body.seasons):
+            rows, responses = await subtitles.submit_show(
+                session, user, item, body.retranslate, seasons=body.seasons,
+            )
+            return {
+                "ok": True,
+                "duplicate": all(r is None for r in responses),
+                "message": subtitles.show_outcome_message(rows, responses, user.locale),
+                "request": subtitles.public_group(rows, admin),
+            }
+        row, response = await subtitles.submit(
+            session, user, item, body.season, body.episodes, body.retranslate,
+        )
+    except subtitles.SubtitleError as exc:
+        raise _refuse(exc.code, user, exc.extra) from exc
+    except OmnisubError as exc:
+        log.warning("Subtitle request by %s failed: %s", user.username, exc)
+        raise _refuse(exc.code, user, exc.extra) from exc
+
+    return {
+        "ok": True,
+        "duplicate": response is None,
+        "message": subtitles.outcome_message(row, response, user.locale),
+        "request": subtitles.public(row, admin),
+    }
+
+
+def _load_owned_request(session: Session, request_id: int, user: User) -> SubtitleRequest:
+    row = session.get(SubtitleRequest, request_id)
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Subtitle request not found")
+    if row.user_id != user.id and not subtitles.is_admin(user):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Not allowed to access this subtitle request")
+    return row
+
+
+@router.get("/{request_id}")
+async def get_subtitle_request(
+    request_id: int,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """Detailed status, per-episode breakdown, error, and recent logs for one request."""
+    row = _load_owned_request(session, request_id, user)
+    rows = subtitles.batch_rows(session, row)
+    if omnisub.configured:
+        for r in rows:
+            if r.status in subtitles.ACTIVE_REQUEST_STATUSES:
+                await subtitles.refresh(session, r)
+    return {"request": subtitles.public_group(rows, subtitles.is_admin(user))}
+
+
+@router.post("/{request_id}/cancel")
+async def cancel_subtitle_request(
+    request_id: int,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """Cancel a pending/active subtitle request (owner or admin)."""
+    row = _load_owned_request(session, request_id, user)
+    try:
+        rows = await subtitles.cancel_request(session, row)
+    except subtitles.SubtitleError as exc:
+        raise _refuse(exc.code, user, exc.extra) from exc
+    except OmnisubError as exc:
+        log.warning("Subtitle cancel by %s failed: %s", user.username, exc)
+        raise _refuse(exc.code, user, exc.extra) from exc
+    return {
+        "ok": True,
+        "request": subtitles.public_group(rows, subtitles.is_admin(user)),
+    }
+
+
+@router.post("/{request_id}/escalate")
+async def escalate_subtitle_request(
+    request_id: int,
+    body: EscalateBody,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """Send a user message about a subtitle request to the admin via Discord."""
+    row = _load_owned_request(session, request_id, user)
+    rows = subtitles.batch_rows(session, row)
+    view = subtitles.public_group(rows, admin=True)
+
+    ep_summaries = [
+        f"{subtitles.episode_label(e) or e.get('title') or 'Movie'} ({e.get('state')})"
+        for e in view["episodes"]
+    ]
+    if view["media_type"] == "movie":
+        scope = "Movie"
+    elif view["seasons"]:
+        scope = (
+            f"Season {view['seasons'][0]}"
+            if len(view["seasons"]) == 1
+            else f"Seasons {', '.join(str(s) for s in view['seasons'])}"
+        )
+    elif view["whole_show"]:
+        scope = "Whole show"
+    elif view["season"] is not None:
+        scope = f"Season {view['season']}"
+    else:
+        scope = "Show"
+
+    subtitle_context = {
+        "request_id": row.id,
+        "omnisub_id": view["omnisub_id"],
+        "omnisub_ids": view["omnisub_ids"],
+        "title": view["title"],
+        "year": view["year"],
+        "media_type": view["media_type"],
+        "scope": scope,
+        "status": view["status"],
+        "episodes": ep_summaries,
+        "error": view["error"],
+        "logs": view["logs"],
+    }
+    severity = (
+        "problem" if view["status"] in subtitles.ERROR_STATES
+        else ("degraded" if view["status"] == "paused" else "ok")
+    )
+
+    delivered = False
+    if discord.configured:
+        try:
+            await discord.send_escalation(
+                username=user.username,
+                summary=body.message.strip(),
+                severity=severity,
+                subtitle_context=subtitle_context,
+            )
+            delivered = True
+        except IntegrationError as exc:
+            log.error("Discord subtitle escalation failed: %s", exc)
+
+    escalation = Escalation(
+        user_id=user.id or 0,
+        conversation_id=None,
+        summary=f"[Subtitles: {view['title']}] {body.message.strip()}",
+        context_json=json.dumps(subtitle_context, ensure_ascii=False, default=str),
+    )
+    session.add(escalation)
+    session.commit()
+    session.refresh(escalation)
+
+    el = user.locale == "el"
+    msg = (
+        "✓ Το μήνυμά σου στάλθηκε στον Thanos στο Discord."
+        if delivered and el
+        else (
+            "✓ Your message was sent to Thanos on Discord."
+            if delivered
+            else (
+                "✓ Η αναφορά σου καταγράφηκε για τον Thanos (η ειδοποίηση Discord δεν έφυγε)."
+                if el
+                else "✓ Your report was saved for Thanos (Discord notification did not go through)."
+            )
+        )
+    )
+    return {
+        "ok": True,
+        "delivered": delivered,
+        "escalation_id": escalation.id,
+        "message": msg,
+    }

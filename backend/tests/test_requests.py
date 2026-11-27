@@ -1,0 +1,656 @@
+import asyncio
+import json
+import sys
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlmodel import Session, select
+
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+from app.integrations.arr import radarr, sonarr
+from app.integrations.base import IntegrationError
+from app.integrations.plex import plex
+from app.integrations.plex_discover import plex_discover
+from app.models import RequestAudit, User
+from app.security import COOKIE_NAME, encrypt_token, issue_session
+
+
+@pytest.fixture(autouse=True)
+def hermetic_downloads(monkeypatch):
+    async def fake_dl(user):
+        return {"available": True, "downloads": []}
+
+    monkeypatch.setattr("app.routers.requests.get_filtered_download_telemetry", fake_dl)
+
+
+@pytest.fixture
+def linked_viewer(viewer: User, db: Session) -> User:
+    viewer.plex_token_encrypted = encrypt_token("user-token-abc")
+    db.add(viewer)
+    db.commit()
+    db.refresh(viewer)
+    return viewer
+
+
+@pytest.fixture
+def other_user(db: Session) -> User:
+    user = User(
+        plex_uuid="uuid-other",
+        plex_user_id="2002",
+        username="maria",
+        locale="el",
+        plex_token_encrypted=encrypt_token("other-token-xyz"),
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+@pytest.fixture
+def stub_plex_discover(monkeypatch):
+    calls: list[tuple] = []
+
+    async def fake_search(query, user_token=None, *, media_type=None, limit=6):
+        calls.append(("search", query, user_token, media_type))
+        return [
+            {
+                "title": "Dune: Part Two",
+                "year": 2024,
+                "media_type": "movie",
+                "rating_key": "rk-dune-2",
+                "guid": "plex://movie/dune2",
+                "summary": "Paul Atreides unites with Chani...",
+                "thumb": "https://image.tmdb.org/dune2.jpg",
+            }
+        ]
+
+    async def fake_add(rating_key, token):
+        calls.append(("add", rating_key, token))
+        return True
+
+    async def fake_remove(rating_key, token):
+        calls.append(("remove", rating_key, token))
+        return True
+
+    async def fake_watchlist(token, *, limit=50):
+        calls.append(("watchlist", token))
+        return [
+            {
+                "title": "Challengers",
+                "year": 2024,
+                "media_type": "movie",
+                "rating_key": "rk-challengers",
+                "guid": "plex://movie/challengers",
+                "summary": "Tennis romance drama",
+                "thumb": "https://image.tmdb.org/challengers.jpg",
+            }
+        ]
+
+    monkeypatch.setattr(plex_discover, "search", fake_search)
+    monkeypatch.setattr(plex_discover, "add_to_watchlist", fake_add)
+    monkeypatch.setattr(plex_discover, "remove_from_watchlist", fake_remove)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+    return calls
+
+
+def test_get_my_requests_empty(client: TestClient, linked_viewer: User, stub_plex_discover):
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.get("/api/requests/me")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "requests" in data
+    # Contains watchlist items
+    assert len(data["requests"]) == 1
+    assert data["requests"][0]["title"] == "Challengers"
+    assert data["requests"][0]["status"] == "queued"
+
+
+def test_requests_privacy_isolation(client: TestClient, linked_viewer: User, other_user: User, db: Session, stub_plex_discover):
+    # Create audit record for linked_viewer
+    audit1 = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Severance",
+        external_id="rk-sev",
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(audit1)
+    db.commit()
+
+    # linked_viewer sees their request
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp1 = client.get("/api/requests/me")
+    assert resp1.status_code == 200
+    titles_viewer = [r["title"] for r in resp1.json()["requests"]]
+    assert "Severance" in titles_viewer
+
+    # other_user does NOT see linked_viewer's request
+    client.cookies.set(COOKIE_NAME, issue_session(other_user.id))
+    resp2 = client.get("/api/requests/me")
+    assert resp2.status_code == 200
+    titles_other = [r["title"] for r in resp2.json()["requests"]]
+    assert "Severance" not in titles_other
+
+
+def test_search_media(client: TestClient, linked_viewer: User, stub_plex_discover):
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post("/api/requests/search", json={"query": "Dune", "media_type": "movie"})
+    assert resp.status_code == 200
+    candidates = resp.json().get("candidates", [])
+    assert len(candidates) == 1
+    assert candidates[0]["title"] == "Dune: Part Two"
+    assert candidates[0]["rating_key"] == "rk-dune-2"
+
+
+def test_create_request(client: TestClient, linked_viewer: User, db: Session, stub_plex_discover):
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    payload = {
+        "rating_key": "rk-dune-2",
+        "title": "Dune: Part Two",
+        "media_type": "movie",
+        "year": 2024,
+        "thumb": "https://image.tmdb.org/dune2.jpg",
+    }
+    resp = client.post("/api/requests/create", json=payload)
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["ok"] is True
+    assert data["request"]["title"] == "Dune: Part Two"
+    assert data["request"]["status"] == "queued"
+
+    # Verify audit record in DB
+    audit = db.exec(select(RequestAudit).where(RequestAudit.user_id == linked_viewer.id)).first()
+    assert audit is not None
+    assert audit.title == "Dune: Part Two"
+    assert audit.result == "submitted"
+
+
+def test_cancel_request_flow(client: TestClient, linked_viewer: User, other_user: User, db: Session, stub_plex_discover):
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Oppenheimer",
+        external_id="rk-opp",
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    # other_user tries to cancel linked_viewer's request -> 403 Forbidden
+    client.cookies.set(COOKIE_NAME, issue_session(other_user.id))
+    forbidden_resp = client.post(f"/api/requests/{audit.id}/cancel")
+    assert forbidden_resp.status_code == 403
+
+    # linked_viewer cancels their own request -> 200 OK
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    ok_resp = client.post(f"/api/requests/{audit.id}/cancel")
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["ok"] is True
+
+    # Check status changed in DB
+    db.refresh(audit)
+    assert audit.result == "cancelled"
+
+    # In /api/requests/me, the status is now cancelled
+    me_resp = client.get("/api/requests/me")
+    requests_list = me_resp.json()["requests"]
+    opp_item = next(r for r in requests_list if r["title"] == "Oppenheimer")
+    assert opp_item["status"] == "cancelled"
+
+
+def test_cancel_nonexistent_request(client: TestClient, linked_viewer: User):
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post("/api/requests/99999/cancel")
+    assert resp.status_code == 404
+
+
+def test_cannot_cancel_completed_request(client: TestClient, linked_viewer: User, db: Session):
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Inception",
+        external_id="rk-inc",
+        backend="pulsarr",
+        result="approved",  # already completed/approved
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post(f"/api/requests/{audit.id}/cancel")
+    assert resp.status_code == 400
+    assert "already completed" in resp.json()["detail"]
+
+
+def test_title_matching_accuracy():
+    from app.routers.requests import _matches_title
+
+    # Exact matches and variations with year / release tags
+    assert _matches_title("Dune: Part Two", "Dune Part Two 2024") is True
+    assert _matches_title("Dune Part Two", "Dune.Part.Two.2024.1080p.WEBRip.x264") is True
+    assert _matches_title("Severance", "Severance - S02E01") is True
+    assert _matches_title("Her", "Her (2013)") is True
+
+    # False positive prevention on short words and substrings
+    assert _matches_title("Her", "Sherlock") is False
+    assert _matches_title("It", "Split") is False
+    assert _matches_title("The", "The Matrix") is False
+    assert _matches_title("The Room", "The Matrix") is False
+    assert _matches_title("Tar", "Avatar") is False
+    assert _matches_title("Air", "Fair Game") is False
+
+
+def test_get_my_requests_deduplication(client: TestClient, linked_viewer: User, db: Session, stub_plex_discover):
+    # Two audit records for the same movie (e.g. cancelled then re-submitted)
+    audit1 = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Gladiator II",
+        external_id="rk-glad-2",
+        backend="pulsarr",
+        result="cancelled",
+    )
+    db.add(audit1)
+    db.commit()
+
+    audit2 = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Gladiator II",
+        external_id="rk-glad-2",
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(audit2)
+    db.commit()
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.get("/api/requests/me")
+    assert resp.status_code == 200
+    requests_list = resp.json()["requests"]
+
+    # Only one entry should appear for Gladiator II, and it should reflect the latest status ("queued")
+    glad_items = [r for r in requests_list if r["title"] == "Gladiator II"]
+    assert len(glad_items) == 1
+    assert glad_items[0]["status"] == "queued"
+
+
+def test_get_my_requests_fault_tolerance(client: TestClient, linked_viewer: User, monkeypatch, stub_plex_discover):
+    # Simulate Radarr raising IntegrationError
+    from app.integrations.base import IntegrationError
+
+    async def broken_queue():
+        raise IntegrationError("radarr", "Connection timed out")
+
+    monkeypatch.setattr(radarr, "get_queue", broken_queue)
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    # Should not raise 500
+    resp = client.get("/api/requests/me")
+    assert resp.status_code == 200
+    assert "requests" in resp.json()
+
+
+def test_cancel_wl_request(client: TestClient, linked_viewer: User, stub_plex_discover):
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post("/api/requests/wl-rk-challengers/cancel")
+    assert resp.status_code == 200
+    assert resp.json()["ok"] is True
+    assert resp.json()["status"] == "cancelled"
+
+
+def test_cancel_dl_request_authorized_and_unauthorized(
+    client: TestClient, linked_viewer: User, other_user: User, monkeypatch
+):
+    # Mock Radarr queue with a download tagged for linked_viewer
+    async def fake_queue():
+        return [
+            {
+                "id": 101,
+                "downloadId": "hash12345",
+                "title": "Challengers",
+                "movie": {"id": 1, "title": "Challengers", "tags": [42]},
+            }
+        ]
+
+    deleted_queue_ids = []
+
+    async def fake_delete(queue_id, remove_from_client=True):
+        deleted_queue_ids.append(queue_id)
+        return True
+
+    async def fake_tag(username):
+        return 42 if username == linked_viewer.username else 99
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_queue", fake_queue)
+    monkeypatch.setattr(radarr, "get_tag_id_for_user", fake_tag)
+    monkeypatch.setattr(radarr, "delete_queue_item", fake_delete)
+
+    # other_user tries to cancel hash12345 -> 403 Forbidden
+    client.cookies.set(COOKIE_NAME, issue_session(other_user.id))
+    resp1 = client.post("/api/requests/dl-hash12345/cancel")
+    assert resp1.status_code == 403
+
+    # linked_viewer cancels hash12345 -> 200 OK
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp2 = client.post("/api/requests/dl-hash12345/cancel")
+    assert resp2.status_code == 200
+    assert resp2.json()["ok"] is True
+    assert 101 in deleted_queue_ids
+
+
+def test_get_my_requests_considers_downloaded_items_completed(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch, stub_plex_discover
+):
+    # User submitted Dune: Part Two in the past (result="submitted")
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Dune: Part Two",
+        external_id="rk-dune-2",
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(audit)
+    db.commit()
+
+    # Mock Radarr library: Dune: Part Two hasFile=True
+    async def fake_radarr_movies():
+        return [
+            {"id": 10, "title": "Dune: Part Two", "year": 2024, "hasFile": True}
+        ]
+
+    # Mock Plex search: Challengers (from watchlist) is in Plex local library
+    async def fake_plex_search(query, limit=8):
+        if "Challengers" in query:
+            return [{"title": "Challengers", "year": 2024, "media_type": "movie"}]
+        return []
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_library_movies", fake_radarr_movies)
+    monkeypatch.setattr(type(plex), "configured", property(lambda self: True))
+    monkeypatch.setattr(plex, "search", fake_plex_search)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.get("/api/requests/me")
+    assert resp.status_code == 200
+    requests_list = resp.json()["requests"]
+
+    # Both Dune: Part Two and Challengers should be marked completed with 100% progress
+    dune = next(r for r in requests_list if r["title"] == "Dune: Part Two")
+    assert dune["status"] == "completed"
+    assert dune["progress"] == 100.0
+
+    challengers = next(r for r in requests_list if r["title"] == "Challengers")
+    assert challengers["status"] == "completed"
+    assert challengers["progress"] == 100.0
+
+    # DB audit record for Dune should be updated to completed
+    db.refresh(audit)
+    assert audit.result == "completed"
+
+
+def test_create_request_already_available_marks_completed(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch, stub_plex_discover
+):
+    # Mock Radarr library containing Oppenheimer with hasFile=True
+    async def fake_radarr_movies():
+        return [
+            {"id": 12, "title": "Oppenheimer", "year": 2023, "hasFile": True}
+        ]
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_library_movies", fake_radarr_movies)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    payload = {
+        "rating_key": "rk-oppenheimer",
+        "title": "Oppenheimer",
+        "media_type": "movie",
+        "year": 2023,
+    }
+    resp = client.post("/api/requests/create", json=payload)
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["ok"] is True
+    assert data["request"]["status"] == "completed"
+    assert data["request"]["progress"] == 100.0
+
+    # Check database
+    audit = db.exec(select(RequestAudit).where(RequestAudit.title == "Oppenheimer")).first()
+    assert audit is not None
+    assert audit.result == "completed"
+
+
+def test_cannot_cancel_already_downloaded_item(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch
+):
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Interstellar",
+        external_id="rk-interstellar",
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(audit)
+    db.commit()
+
+    # Mock Radarr: Interstellar is downloaded and hasFile=True
+    async def fake_radarr_movies():
+        return [
+            {"id": 99, "title": "Interstellar", "year": 2014, "hasFile": True}
+        ]
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_library_movies", fake_radarr_movies)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post(f"/api/requests/{audit.id}/cancel")
+    assert resp.status_code == 400
+    assert "Cannot cancel an already completed request" in resp.json()["detail"]
+
+    # Audit in DB should now be marked completed
+    db.refresh(audit)
+    assert audit.result == "completed"
+
+
+def test_create_request_does_not_inject_into_arr(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch, stub_plex_discover
+):
+    called_arr = []
+
+    async def fake_add_movie(*args, **kwargs):
+        called_arr.append(("movie", args, kwargs))
+        return {"status": "success"}
+
+    async def fake_add_series(*args, **kwargs):
+        called_arr.append(("series", args, kwargs))
+        return {"status": "success"}
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "add_or_search_movie", fake_add_movie)
+    monkeypatch.setattr(sonarr, "add_or_search_series", fake_add_series)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    payload = {
+        "rating_key": "rk-dune-2",
+        "title": "Dune: Part Two",
+        "media_type": "movie",
+        "year": 2024,
+        "thumb": "https://image.tmdb.org/dune2.jpg",
+    }
+    resp = client.post("/api/requests/create", json=payload)
+    assert resp.status_code == 200
+    assert len(called_arr) == 0, "create_request must NOT invoke radarr or sonarr directly"
+    data = resp.json()
+    assert data["ok"] is True
+    assert data["status"] == "ok"
+    assert data["message"] == "Request submitted to Plex Watchlist"
+    assert data["arr_status"] is None
+    assert data["request"]["status"] == "queued"
+
+    audit = db.exec(select(RequestAudit).where(RequestAudit.user_id == linked_viewer.id)).first()
+    assert audit is not None
+    assert audit.backend == "pulsarr"
+    assert audit.result == "submitted"
+    assert audit.external_id == "rk-dune-2"
+    detail = json.loads(audit.detail)
+    assert detail["note"] == "Added to Plex Watchlist"
+    assert detail["year"] == 2024
+    assert detail["thumb"] == "https://image.tmdb.org/dune2.jpg"
+
+
+def test_create_request_watchlist_failure_raises_502(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch
+):
+    async def broken_add(rating_key, token):
+        raise IntegrationError("plex_discover", "Plex API unreachable")
+
+    monkeypatch.setattr(plex_discover, "add_to_watchlist", broken_add)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    payload = {
+        "rating_key": "rk-dune-2",
+        "title": "Dune: Part Two",
+        "media_type": "movie",
+        "year": 2024,
+    }
+    resp = client.post("/api/requests/create", json=payload)
+    assert resp.status_code == 502
+    assert "Failed to add to Plex watchlist" in resp.json()["detail"]
+
+    # Verify no audit record was written
+    audit = db.exec(select(RequestAudit).where(RequestAudit.user_id == linked_viewer.id)).first()
+    assert audit is None
+
+
+def test_create_request_unlinked_viewer_returns_400(
+    client: TestClient, viewer: User
+):
+    client.cookies.set(COOKIE_NAME, issue_session(viewer.id))
+    payload = {
+        "rating_key": "rk-dune-2",
+        "title": "Dune: Part Two",
+        "media_type": "movie",
+        "year": 2024,
+    }
+    resp = client.post("/api/requests/create", json=payload)
+    assert resp.status_code == 400
+    assert "Plex auth token is missing" in resp.json()["detail"]
+
+
+def test_create_request_empty_rating_key_returns_400(
+    client: TestClient, linked_viewer: User
+):
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    payload = {
+        "rating_key": "   ",
+        "title": "Dune: Part Two",
+        "media_type": "movie",
+        "year": 2024,
+    }
+    resp = client.post("/api/requests/create", json=payload)
+    assert resp.status_code == 400
+    assert "rating_key" in resp.json()["detail"]
+
+
+def test_get_my_requests_includes_subtitle_metadata_for_completed_items(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch
+):
+    from app.integrations.arr import radarr, sonarr
+
+    async def fake_movies():
+        return [
+            {
+                "title": "Interstellar",
+                "year": 2014,
+                "tmdbId": 157336,
+                "hasFile": True,
+                "monitored": True,
+                "images": [{"coverType": "poster", "remoteUrl": "https://img/interstellar.jpg"}],
+            }
+        ]
+
+    async def fake_series():
+        return [
+            {
+                "title": "Severance",
+                "year": 2022,
+                "tvdbId": 371980,
+                "monitored": True,
+                "statistics": {"episodeFileCount": 9},
+                "images": [{"coverType": "poster", "remoteUrl": "https://img/severance.jpg"}],
+            }
+        ]
+
+    async def fake_watchlist(token):
+        return [
+            {
+                "title": "Interstellar",
+                "year": 2014,
+                "media_type": "movie",
+                "rating_key": "rk-interstellar",
+                "thumb": None,
+            }
+        ]
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_library_movies", fake_movies)
+    monkeypatch.setattr(sonarr, "get_library_series", fake_series)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+
+    db.add(
+        RequestAudit(
+            user_id=linked_viewer.id,
+            media_type="show",
+            title="Severance",
+            external_id="rk-sev",
+            backend="pulsarr",
+            result="submitted",
+            detail=json.dumps({"year": 2022, "season": 1, "episode": 3}),
+        )
+    )
+    db.commit()
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.get("/api/requests/me")
+    assert resp.status_code == 200
+    items = {item["title"]: item for item in resp.json()["requests"]}
+
+    sev = items["Severance"]
+    assert sev["media_type"] == "show"
+    assert sev["status"] == "completed"
+    assert sev["tvdb_id"] == 371980
+    assert sev["tmdb_id"] is None
+    assert sev["season"] == 1
+    assert sev["episode"] == 3
+    assert sev["poster"] == "https://img/severance.jpg"
+    assert sev["thumb"] == "https://img/severance.jpg"
+    assert sev["has_file"] is True
+
+    movie = items["Interstellar"]
+    assert movie["media_type"] == "movie"
+    assert movie["status"] == "completed"
+    assert movie["tmdb_id"] == 157336
+    assert movie["tvdb_id"] is None
+    assert movie["season"] is None
+    assert movie["episode"] is None
+    assert movie["year"] == 2014
+    assert movie["poster"] == "https://img/interstellar.jpg"
+    assert movie["thumb"] == "https://img/interstellar.jpg"
+    assert movie["has_file"] is True
+
+
+

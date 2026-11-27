@@ -1,0 +1,737 @@
+"""Web Push notifications for the installed app.
+
+Implements the three standards a push service expects, using only the
+`cryptography` package the hub already depends on:
+
+- RFC 8292 (VAPID): each request carries a short-lived ES256 JWT signed with
+  this server's key, so the push service knows who is sending.
+- RFC 8291 (message encryption): the payload is encrypted to the browser's
+  own key, so neither Apple nor Google can read it.
+- RFC 8188 (`aes128gcm` content coding): the envelope around that ciphertext.
+
+The VAPID key pair is generated on first use and kept in the data directory.
+Nothing needs configuring; the browser learns the public half from /api/push/key.
+Rotating it (deleting the file) invalidates every existing subscription.
+
+iPhone only delivers pushes to a web app added to the Home Screen (iOS 16.4+).
+
+Everything here is best-effort. A notification that cannot be delivered is
+logged and dropped; it must never fail the request or poll that triggered it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import os
+import re
+import time
+from datetime import timedelta
+from functools import lru_cache
+from typing import Any
+from urllib.parse import urlparse
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from sqlmodel import Session, col, select
+
+from app.config import settings
+from app.db import engine
+from app.integrations.base import get_http_client
+from app.models import PushSubscription, ReadyWatch, RequestAudit, Role, User, ensure_utc, utcnow
+
+log = logging.getLogger(__name__)
+
+KEY_FILE = "vapid_private_key.pem"
+RECORD_SIZE = 4096
+TTL_SECONDS = 24 * 3600
+JWT_LIFETIME = 12 * 3600
+
+# How far back a request is still worth watching for "it's on the server".
+READY_WATCH_WINDOW = timedelta(days=30)
+# How long to wait for OmniSub to generate Greek subtitles before falling back
+# to a standard "Ready on Plex" notification.
+_SUBTITLE_WAIT_GRACE = timedelta(minutes=15)
+
+
+# --------------------------------------------------------------------------
+# Encoding helpers
+# --------------------------------------------------------------------------
+
+
+def b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def b64url_decode(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def _point(public_key: ec.EllipticCurvePublicKey) -> bytes:
+    """Uncompressed P-256 point: 0x04 || X || Y, 65 bytes."""
+    return public_key.public_bytes(
+        serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
+    )
+
+
+# --------------------------------------------------------------------------
+# VAPID
+# --------------------------------------------------------------------------
+
+
+@lru_cache(maxsize=1)
+def vapid_private_key() -> ec.EllipticCurvePrivateKey:
+    path = settings.data_dir / KEY_FILE
+    if path.exists():
+        key = serialization.load_pem_private_key(path.read_bytes(), password=None)
+        if not isinstance(key, ec.EllipticCurvePrivateKey):
+            raise RuntimeError(f"{path} does not hold an EC private key")
+        return key
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    # Written owner-read-only: this key is what lets a sender reach every
+    # subscribed phone.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(pem)
+    log.info("Generated a new Web Push (VAPID) key at %s", path)
+    return key
+
+
+def public_key() -> str:
+    """The application server key browsers subscribe with (base64url)."""
+    return b64url(_point(vapid_private_key().public_key()))
+
+
+def _subject() -> str:
+    # Apple rejects pushes without a contact; an https URL or mailto both do.
+    if settings.vapid_subject:
+        return settings.vapid_subject
+    if settings.public_url.startswith("https://"):
+        return settings.public_url
+    return "mailto:noreply@morpicehub.local"
+
+
+def vapid_authorization(endpoint: str, now: float | None = None) -> str:
+    """The `Authorization` header value for a push to `endpoint`."""
+    parsed = urlparse(endpoint)
+    claims = {
+        "aud": f"{parsed.scheme}://{parsed.netloc}",
+        "exp": int(now if now is not None else time.time()) + JWT_LIFETIME,
+        "sub": _subject(),
+    }
+    header = {"typ": "JWT", "alg": "ES256"}
+    signing_input = ".".join(
+        b64url(json.dumps(part, separators=(",", ":")).encode()) for part in (header, claims)
+    )
+    der = vapid_private_key().sign(signing_input.encode("ascii"), ec.ECDSA(hashes.SHA256()))
+    r, s = decode_dss_signature(der)
+    signature = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+    return f"vapid t={signing_input}.{b64url(signature)}, k={public_key()}"
+
+
+# --------------------------------------------------------------------------
+# RFC 8291 encryption
+# --------------------------------------------------------------------------
+
+
+def _hkdf(salt: bytes, ikm: bytes, info: bytes, length: int) -> bytes:
+    return HKDF(algorithm=hashes.SHA256(), length=length, salt=salt, info=info).derive(ikm)
+
+
+def encrypt(
+    payload: bytes,
+    p256dh: str,
+    auth: str,
+    *,
+    salt: bytes | None = None,
+    sender_key: ec.EllipticCurvePrivateKey | None = None,
+) -> bytes:
+    """Encrypt `payload` for one subscription, as an `aes128gcm` body.
+
+    `salt` and `sender_key` are fresh random values per message; they are
+    parameters only so tests can pin them.
+    """
+    ua_public_bytes = b64url_decode(p256dh)
+    auth_secret = b64url_decode(auth)
+    ua_public = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), ua_public_bytes)
+
+    sender = sender_key or ec.generate_private_key(ec.SECP256R1())
+    sender_public = _point(sender.public_key())
+    salt = salt or os.urandom(16)
+
+    shared = sender.exchange(ec.ECDH(), ua_public)
+    ikm = _hkdf(auth_secret, shared, b"WebPush: info\x00" + ua_public_bytes + sender_public, 32)
+    cek = _hkdf(salt, ikm, b"Content-Encoding: aes128gcm\x00", 16)
+    nonce = _hkdf(salt, ikm, b"Content-Encoding: nonce\x00", 12)
+
+    # A single record: the payload, then the 0x02 "last record" delimiter.
+    if len(payload) + 1 + 16 > RECORD_SIZE:
+        raise ValueError("push payload too large for one record")
+    ciphertext = AESGCM(cek).encrypt(nonce, payload + b"\x02", None)
+
+    header = salt + RECORD_SIZE.to_bytes(4, "big") + bytes([len(sender_public)]) + sender_public
+    return header + ciphertext
+
+
+# --------------------------------------------------------------------------
+# Endpoint validation & delivery
+# --------------------------------------------------------------------------
+
+_ALLOWED_PUSH_HOSTS: frozenset[str] = frozenset(
+    {
+        "fcm.googleapis.com",
+        "updates.push.services.mozilla.com",
+        "web.push.apple.com",
+    }
+)
+_ALLOWED_PUSH_SUFFIXES: tuple[str, ...] = (
+    ".push.services.mozilla.com",
+    ".push.apple.com",
+    ".notify.windows.com",
+)
+
+
+def is_allowed_push_endpoint(endpoint: str) -> bool:
+    """Only allow HTTPS endpoints hosted by standard browser Web Push providers."""
+    parsed = urlparse((endpoint or "").strip())
+    if parsed.scheme != "https" or not parsed.hostname:
+        return False
+    if parsed.username or parsed.password:
+        return False
+    host = parsed.hostname.lower().rstrip(".")
+    if host in _ALLOWED_PUSH_HOSTS:
+        return True
+    return any(host.endswith(suffix) and len(host) > len(suffix) for suffix in _ALLOWED_PUSH_SUFFIXES)
+
+
+async def _deliver(subscription: PushSubscription, message: dict) -> int:
+    if not is_allowed_push_endpoint(subscription.endpoint):
+        raise ValueError("push endpoint host is not in the allowed Web Push provider list")
+    body = encrypt(
+        json.dumps(message, ensure_ascii=False).encode("utf-8"),
+        subscription.p256dh,
+        subscription.auth,
+    )
+    client = await get_http_client()
+    response = await client.post(
+        subscription.endpoint,
+        content=body,
+        headers={
+            "Authorization": vapid_authorization(subscription.endpoint),
+            "Content-Encoding": "aes128gcm",
+            "Content-Type": "application/octet-stream",
+            "TTL": str(TTL_SECONDS),
+            "Urgency": "normal",
+        },
+        timeout=15.0,
+        follow_redirects=False,
+    )
+    return response.status_code
+
+
+async def notify_user(
+    user_id: int,
+    title: str,
+    body: str,
+    url: str = "/",
+    tag: str | None = None,
+) -> int:
+    """Send one notification to every device the user subscribed. Returns how
+    many push services accepted it. Never raises."""
+    message = {"title": title, "body": body, "url": url, "tag": tag}
+    delivered = 0
+    try:
+        with Session(engine, expire_on_commit=False) as session:
+            subscriptions = session.exec(
+                select(PushSubscription).where(PushSubscription.user_id == user_id)
+            ).all()
+            for subscription in subscriptions:
+                try:
+                    status_code = await _deliver(subscription, message)
+                except Exception as exc:  # noqa: BLE001 - one bad device must not stop the rest
+                    log.warning("Push to subscription %s failed: %s", subscription.id, exc)
+                    continue
+                if status_code in (404, 410):
+                    # The browser unsubscribed or the app was deleted.
+                    session.delete(subscription)
+                    session.commit()
+                elif status_code >= 400:
+                    log.warning(
+                        "Push service refused subscription %s with HTTP %s",
+                        subscription.id, status_code,
+                    )
+                else:
+                    subscription.last_success_at = utcnow()
+                    session.add(subscription)
+                    session.commit()
+                    delivered += 1
+    except Exception:  # noqa: BLE001 - notifications are best-effort
+        log.exception("Could not send notifications to user %s", user_id)
+    return delivered
+
+
+# --------------------------------------------------------------------------
+# What gets said, in the user's language
+# --------------------------------------------------------------------------
+
+_COPY = {
+    "el": {
+        "ready_title": "Είναι έτοιμο για προβολή",
+        "ready_body": "Το «{title}» είναι πλέον διαθέσιμο στο Plex.",
+        "ready_subs_title": "Είναι έτοιμο με ελληνικούς υπότιτλους",
+        "ready_subs_body": "Το «{title}» μπήκε στο Plex μαζί με ελληνικούς υπότιτλους.",
+        "subs_title": "Οι ελληνικοί υπότιτλοι είναι έτοιμοι",
+        "subs_body": "{title}{scope}: εμφανίζονται πλέον στο Plex.",
+        "subs_redo_title": "Οι νέοι ελληνικοί υπότιτλοι είναι έτοιμοι",
+        "subs_redo_body": "{title}{scope}: αν βλέπεις ακόμα τους παλιούς, διάλεξε ξανά «Ελληνικά» στο μενού υποτίτλων.",
+        "subs_partial_title": "Μέρος των υποτίτλων είναι έτοιμο",
+        "subs_partial_body": "{title}{scope}: {done} από {total} είναι στο Plex. Για τους υπόλοιπους δες τους «Υπότιτλους».",
+        "subs_failed_title": "Οι υπότιτλοι δεν έγιναν",
+        "subs_failed_body": "{title}{scope}: δες τον λόγο στους «Υπότιτλους».",
+        "subs_progress_title": "Οι υπότιτλοι προχωράνε",
+        "subs_progress_body": "{title}{scope}: {done} από {total} έτοιμοι. Οι υπόλοιποι συνεχίζουν μόλις ανανεωθεί το ημερήσιο όριο.",
+        # Phrased around the accusative ("στον …", "από τον …"): the owner's
+        # display name is configured in that form (e.g. "Θάνο").
+        "ack_title": "Η αναφορά σου έφτασε στον {owner}",
+        "ack_body": "Την είδε και θα σε ενημερώσει.",
+        "resolved_title": "Η αναφορά σου λύθηκε",
+        "resolved_body": "Το πρόβλημα σημειώθηκε ως λυμένο από τον {owner}.",
+        "reply_title": "Απάντηση από τον {owner}",
+        "test_title": "Οι ειδοποιήσεις λειτουργούν",
+        "test_body": "Θα σε ενημερώνουμε όταν κάτι που ζήτησες είναι έτοιμο.",
+        "dl_stuck_title": "Πρόβλημα με λήψη",
+        "dl_stuck_body": "Το «{title}» κόλλησε: {reason_text}",
+        "leaving_soon_title": "Αφαιρείται σύντομα από το Plex",
+        "leaving_soon_body_today": "Το «{title}» διαγράφεται σήμερα από τον server — σώσε το αν θέλεις να μείνει.",
+        "leaving_soon_body_one": "Το «{title}» διαγράφεται σε 1 ημέρα από τον server — σώσε το αν θέλεις να μείνει.",
+        "leaving_soon_body": "Το «{title}» διαγράφεται σε {days} ημέρες από τον server — σώσε το αν θέλεις να μείνει.",
+    },
+    "en": {
+        "ready_title": "Ready to watch",
+        "ready_body": "“{title}” is now available on Plex.",
+        "ready_subs_title": "Ready with Greek subtitles",
+        "ready_subs_body": "“{title}” is now on Plex with Greek subtitles ready.",
+        "subs_title": "Greek subtitles are ready",
+        "subs_body": "{title}{scope}: they now show up in Plex.",
+        "subs_redo_title": "The new Greek subtitles are ready",
+        "subs_redo_body": "{title}{scope}: if you still see the old ones, pick “Greek” again in the subtitle menu.",
+        "subs_partial_title": "Some of the subtitles are ready",
+        "subs_partial_body": "{title}{scope}: {done} of {total} are in Plex. See Subtitles for the rest.",
+        "subs_failed_title": "The subtitles could not be made",
+        "subs_failed_body": "{title}{scope}: see Subtitles for why.",
+        "subs_progress_title": "Your subtitles are on their way",
+        "subs_progress_body": "{title}{scope}: {done} of {total} ready. The rest continue once the daily limit resets.",
+        "ack_title": "{owner} has seen your report",
+        "ack_body": "They are looking into it and will let you know.",
+        "resolved_title": "Your report is resolved",
+        "resolved_body": "{owner} marked the problem as fixed.",
+        "reply_title": "Reply from {owner}",
+        "test_title": "Notifications are working",
+        "test_body": "You'll hear from us when something you asked for is ready.",
+        "dl_stuck_title": "Download issue",
+        "dl_stuck_body": "“{title}” is stuck: {reason_text}",
+        "leaving_soon_title": "Leaving Plex soon",
+        "leaving_soon_body_today": "“{title}” is leaving Plex today — rescue it if you still want to keep it.",
+        "leaving_soon_body_one": "“{title}” is leaving Plex in 1 day — rescue it if you still want to keep it.",
+        "leaving_soon_body": "“{title}” is leaving Plex in {days} days — rescue it if you still want to keep it.",
+    },
+}
+
+_STUCK_REASONS: dict[str, dict[str, str]] = {
+    "el": {
+        "no_space": "Δεν υπάρχει αρκετός χώρος στον server — ενημέρωσε τον {owner}.",
+        "import_failed": "Το αρχείο κατέβηκε, αλλά απέτυχε η εισαγωγή στη βιβλιοθήκη.",
+        "import_stuck": "Το αρχείο περιμένει πολλή ώρα να μπει στη βιβλιοθήκη.",
+        "permissions": "Υπάρχει θέμα δικαιωμάτων στον server — ενημέρωσε τον {owner}.",
+        "no_seeds": "Δεν υπάρχουν διαθέσιμοι διαμοιραστές (seeds) αυτή τη στιγμή.",
+        "stalled": "Η λήψη έχει κολλήσει χωρίς ταχύτητα.",
+        "no_metadata": "Δεν μπόρεσε να ξεκινήσει η λήψη (λείπουν πληροφορίες αρχείου).",
+        "download_error": "Παρουσιάστηκε σφάλμα κατά τη λήψη.",
+        "client_offline": "Η εφαρμογή λήψεων είναι προσωρινά εκτός σύνδεσης.",
+        "paused": "Η λήψη είναι σε παύση.",
+        "unknown": "Η λήψη κόλλησε και χρειάζεται έλεγχο από τον {owner}.",
+    },
+    "en": {
+        "no_space": "The server ran out of disk space — let {owner} know.",
+        "import_failed": "Finished downloading, but importing into the library failed.",
+        "import_stuck": "Finished downloading and is waiting to be imported.",
+        "permissions": "Server permissions blocked import — let {owner} know.",
+        "no_seeds": "No seeders are currently available for this release.",
+        "stalled": "The download stalled with no incoming data.",
+        "no_metadata": "Could not fetch torrent metadata to start downloading.",
+        "download_error": "The download client reported an error.",
+        "client_offline": "The download client is currently offline.",
+        "paused": "This download is currently paused.",
+        "unknown": "This download appears stuck and needs {owner} to check it.",
+    },
+}
+
+
+def _slug_tag(text: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
+    return slug[:36] or "item"
+
+
+def _copy(session: Session, user_id: int) -> dict[str, str]:
+    user = session.get(User, user_id)
+    locale = (user.locale if user else None) or settings.default_locale
+    return _COPY.get(locale, _COPY["el"])
+
+
+def _fmt(text: str, **values: str) -> str:
+    return text.format(owner=settings.owner_display_name, **values)
+
+
+def has_subscriptions(user_id: int) -> bool:
+    with Session(engine) as session:
+        return (
+            session.exec(
+                select(PushSubscription.id).where(PushSubscription.user_id == user_id)
+            ).first()
+            is not None
+        )
+
+
+async def notify_test(user_id: int) -> int:
+    with Session(engine) as session:
+        copy = _copy(session, user_id)
+    return await notify_user(user_id, copy["test_title"], copy["test_body"], "/account", "test")
+
+
+def locale_of(user_id: int) -> str:
+    with Session(engine) as session:
+        user = session.get(User, user_id)
+        return (user.locale if user else None) or settings.default_locale
+
+
+async def notify_subtitles(
+    user_id: int,
+    kind: str,
+    title: str,
+    scope: str,
+    request_id: int,
+    *,
+    done: int = 0,
+    total: int = 0,
+) -> None:
+    """One subtitle notification. `kind`: completed | redo | partial | failed | progress.
+
+    `scope` is already localised (" (σεζόν 2)", " (S01E03)", "") — see
+    subtitles.push_scope. The tag is per request (or batch), so a later message
+    about the same request replaces the earlier one on the device.
+    """
+    if not has_subscriptions(user_id):
+        return
+    with Session(engine) as session:
+        copy = _copy(session, user_id)
+    key = {"completed": "subs", "redo": "subs_redo", "partial": "subs_partial",
+           "failed": "subs_failed", "progress": "subs_progress"}.get(kind)
+    if key is None:
+        return
+    title_key = f"{key}_title" if f"{key}_title" in copy else "subs_title"
+    body = _fmt(copy[f"{key}_body"], title=title, scope=scope, done=str(done), total=str(total))
+    await notify_user(user_id, copy[title_key], body, "/subtitles", f"subs-{request_id}")
+
+
+async def notify_escalation(
+    user_id: int,
+    status: str,
+    escalation_id: int,
+    reply: str | None = None,
+) -> None:
+    if not has_subscriptions(user_id):
+        return
+    clean_reply = (reply or "").strip()
+    if clean_reply:
+        with Session(engine) as session:
+            copy = _copy(session, user_id)
+        await notify_user(
+            user_id,
+            _fmt(copy["reply_title"]),
+            clean_reply[:240],
+            "/",
+            f"escalation-{escalation_id}",
+        )
+        return
+    if status not in {"acknowledged", "resolved"}:
+        return
+    with Session(engine) as session:
+        copy = _copy(session, user_id)
+    key = "ack" if status == "acknowledged" else "resolved"
+    await notify_user(
+        user_id,
+        _fmt(copy[f"{key}_title"]),
+        _fmt(copy[f"{key}_body"]),
+        "/",
+        f"escalation-{escalation_id}",
+    )
+
+
+async def notify_admins(
+    title: str,
+    body: str,
+    url: str = "/admin",
+    tag: str = "admin-alert",
+) -> int:
+    """Send a Web Push notification to all admin users. Best-effort, never raises."""
+    delivered = 0
+    try:
+        with Session(engine) as session:
+            admin_ids = list(
+                session.exec(select(User.id).where(User.role == Role.ADMIN)).all()
+            )
+        for admin_id in admin_ids:
+            if admin_id is None:
+                continue
+            delivered += await notify_user(admin_id, title, body, url, tag)
+    except Exception:  # noqa: BLE001 - best-effort notifications
+        log.exception("Could not notify admins")
+    return delivered
+
+
+async def notify_user_stuck_download(
+    user_id: int,
+    title: str,
+    reason: str,
+) -> int:
+    """Notify a user via Web Push when one of their tracked downloads becomes stuck."""
+    try:
+        with Session(engine) as session:
+            user = session.get(User, user_id)
+            locale = (user.locale if user else None) or settings.default_locale
+            copy = _COPY.get(locale, _COPY["el"])
+        reason_map = _STUCK_REASONS.get(locale, _STUCK_REASONS["el"])
+        reason_tpl = reason_map.get(reason)
+        reason_text = _fmt(reason_tpl) if reason_tpl else (reason or _fmt(reason_map["unknown"]))
+        body = _fmt(copy["dl_stuck_body"], title=title, reason_text=reason_text)
+        return await notify_user(
+            user_id,
+            copy["dl_stuck_title"],
+            body,
+            "/requests",
+            f"stuck-{user_id}-{_slug_tag(title)}",
+        )
+    except Exception:  # noqa: BLE001
+        log.exception("Could not send stuck download push to user %s", user_id)
+        return 0
+
+
+async def notify_user_leaving_soon(
+    user_id: int,
+    title: str,
+    days_left: int,
+) -> int:
+    """Notify a user via Web Push when a requested/watchlisted item is leaving Plex soon."""
+    try:
+        with Session(engine) as session:
+            copy = _copy(session, user_id)
+        days = max(0, int(days_left))
+        if days <= 0:
+            body = _fmt(copy["leaving_soon_body_today"], title=title)
+        elif days == 1:
+            body = _fmt(copy["leaving_soon_body_one"], title=title)
+        else:
+            body = _fmt(copy["leaving_soon_body"], title=title, days=str(days))
+        return await notify_user(
+            user_id,
+            copy["leaving_soon_title"],
+            body,
+            "/requests",
+            f"leaving-{user_id}-{_slug_tag(title)}",
+        )
+    except Exception:  # noqa: BLE001
+        log.exception("Could not send leaving-soon push to user %s", user_id)
+        return 0
+
+
+async def _has_greek_subtitles(audit: RequestAudit, index: Any) -> bool:
+    """Best-effort check whether Greek subtitles exist in OmniSub for a newly landed item."""
+    from app.integrations.omnisub import omnisub
+
+    if not omnisub.configured:
+        return False
+
+    parsed_year: int | None = None
+    if audit.detail:
+        try:
+            detail_data = json.loads(audit.detail)
+            if isinstance(detail_data, dict):
+                parsed_year = detail_data.get("year")
+        except Exception:
+            pass
+
+    meta = (
+        index.get_metadata(title=audit.title, year=parsed_year, media_type=audit.media_type)
+        if index is not None and hasattr(index, "get_metadata")
+        else {}
+    )
+    query: dict[str, Any] = {
+        "media_type": "movie" if audit.media_type == "movie" else "series",
+        "title": audit.title,
+        "year": parsed_year,
+        "tmdb_id": meta.get("tmdb_id"),
+        "tvdb_id": meta.get("tvdb_id"),
+    }
+    try:
+        res = await omnisub.lookup(query)
+    except Exception as exc:  # noqa: BLE001 - best-effort check
+        log.debug("Ready watcher: OmniSub lookup skipped for %r: %s", audit.title, exc)
+        return False
+
+    episodes = (res or {}).get("episodes") or []
+    if episodes:
+        has_avail = any(e.get("state") == "available" for e in episodes)
+        still_missing = any(
+            e.get("state") in {"requestable", "in_progress", "queued", "extracting", "translating"}
+            for e in episodes
+        )
+        return has_avail and not still_missing
+
+    seasons = (res or {}).get("seasons") or []
+    if not seasons:
+        return False
+    return any(
+        isinstance(s, dict)
+        and int(s.get("downloaded") or 0) > 0
+        and int(s.get("with_subtitle") or 0) > 0
+        for s in seasons
+    )
+
+
+# --------------------------------------------------------------------------
+# "It's on the server" watcher
+# --------------------------------------------------------------------------
+
+
+async def check_ready_once() -> int:
+    """Notify for requests that have become available since the last look.
+
+    Only a *transition* notifies. The first time a request is seen it is only
+    recorded — as "waiting" if it is not on the server yet, or "skipped" if it
+    already is — so switching notifications on never replays old requests.
+    Returns how many notifications went out.
+    """
+    # Imported here: the requests router imports half the app, and this
+    # module is imported by some of that half.
+    from app.routers.requests import build_availability_index, is_media_available_on_server
+
+    now = utcnow()
+    sent = 0
+    with Session(engine, expire_on_commit=False) as session:
+        user_ids = set(session.exec(select(PushSubscription.user_id)).all())
+        if not user_ids:
+            return 0
+
+        audits = session.exec(
+            select(RequestAudit).where(
+                col(RequestAudit.user_id).in_(user_ids),
+                # The Requests page marks rows "completed" when it sees the
+                # file; one it had seen as "waiting" still deserves the push.
+                col(RequestAudit.result).in_(["submitted", "approved", "completed"]),
+            )
+        ).all()
+        audits = [a for a in audits if ensure_utc(a.created_at) >= now - READY_WATCH_WINDOW]
+        if not audits:
+            return 0
+
+        watches = {
+            w.audit_id: w
+            for w in session.exec(
+                select(ReadyWatch).where(col(ReadyWatch.audit_id).in_([a.id for a in audits]))
+            ).all()
+        }
+        pending = [
+            a
+            for a in audits
+            if (a.id not in watches and a.result != "completed")
+            or (a.id in watches and watches[a.id].state == "waiting")
+        ]
+        if not pending:
+            return 0
+
+        try:
+            index = await build_availability_index()
+        except Exception as exc:  # noqa: BLE001 - try again next round
+            log.info("Ready watcher: library index unavailable (%s)", exc)
+            return 0
+
+        for audit in pending:
+            try:
+                available = audit.result == "completed" or await is_media_available_on_server(
+                    audit.title, None, audit.media_type, index=index
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.info("Ready watcher: could not check %r: %s", audit.title, exc)
+                continue
+
+            watch = watches.get(audit.id)
+            if watch is None:
+                session.add(
+                    ReadyWatch(
+                        audit_id=audit.id,
+                        state="skipped" if available else "waiting",
+                        checked_at=now,
+                    )
+                )
+                session.commit()
+                continue
+
+            watch.checked_at = now
+            if not available:
+                session.add(watch)
+                session.commit()
+                continue
+
+            from app.integrations.omnisub import omnisub
+
+            has_subs = False
+            if omnisub.configured:
+                if watch.available_since is None:
+                    watch.available_since = now
+                has_subs = await _has_greek_subtitles(audit, index)
+                if not has_subs and (now - ensure_utc(watch.available_since)) < _SUBTITLE_WAIT_GRACE:
+                    session.add(watch)
+                    session.commit()
+                    continue
+
+            watch.state = "sent"
+            watch.notified_at = now
+            session.add(watch)
+            session.commit()
+
+            copy = _copy(session, audit.user_id)
+            title_key = "ready_subs_title" if has_subs else "ready_title"
+            body_key = "ready_subs_body" if has_subs else "ready_body"
+            delivered = await notify_user(
+                audit.user_id,
+                copy[title_key],
+                _fmt(copy[body_key], title=audit.title),
+                "/requests",
+                f"ready-{audit.id}",
+            )
+            sent += 1 if delivered else 0
+    return sent
+
+
+async def ready_poll_loop() -> None:
+    """Background watcher. Idle (one query per interval) until someone subscribes."""
+    while True:
+        await asyncio.sleep(max(60, settings.push_ready_poll_interval))
+        try:
+            await check_ready_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - a bad round must not end the loop
+            log.exception("Ready-notification poll failed")

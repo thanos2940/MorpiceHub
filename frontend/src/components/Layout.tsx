@@ -1,0 +1,604 @@
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
+import { motion } from "framer-motion";
+import { useTranslation } from "react-i18next";
+import { NavLink, useLocation, useNavigate } from "react-router-dom";
+
+import { SPRING_SNAPPY } from "./Motion";
+
+import { api } from "../api";
+import { useAppConfig } from "../appConfig";
+import { useAuth } from "../auth";
+import { announceTabReselect } from "../hooks/useTabReselect";
+import { setOwnerNameVariable } from "../i18n";
+import { syncPush } from "../utils/push";
+import { Ambient } from "./Ambient";
+import { Avatar } from "./Avatar";
+import { BookIcon, BookmarkIcon, ChatIcon, ServerIcon, ShieldIcon, SubtitlesIcon } from "./Icons";
+import { SidebarSlotProvider } from "./SidebarSlot";
+
+type Tab = {
+  to: string;
+  label: string;
+  end: boolean;
+  icon: (props: { className?: string }) => JSX.Element;
+};
+
+export default function Layout({ children }: { children: ReactNode }) {
+  const { t } = useTranslation();
+  const { user, offline } = useAuth();
+  const { owner_name: ownerName } = useAppConfig();
+  useEffect(() => {
+    setOwnerNameVariable(ownerName);
+  }, [ownerName]);
+  const location = useLocation();
+  const navigate = useNavigate();
+  const shellRef = useRef<HTMLDivElement>(null);
+  const mainRef = useRef<HTMLElement>(null);
+  const keyboardOpen = useSoftKeyboard();
+  useVisualViewportFit(shellRef);
+
+  // Pages render into this through <SidebarSlot>. Held in state rather than a
+  // ref so a page mounting alongside the sidebar re-renders once the node
+  // actually exists.
+  const [slotNode, setSlotNode] = useState<HTMLElement | null>(null);
+  const slotRef = useCallback((node: HTMLDivElement | null) => setSlotNode(node), []);
+
+  // Every screen shares one scroller, so a new section must start at its top
+  // rather than wherever the previous one was left.
+  const section = location.pathname.split("/")[1] ?? "";
+  useEffect(() => {
+    mainRef.current?.scrollTo({ top: 0 });
+  }, [section]);
+
+  const isAdmin = user?.role === "admin";
+  const unseenSubtitles = useUnseenSubtitles(Boolean(user?.id), section);
+  const adminAttentionCount = useAdminAttentionCount(Boolean(user?.id) && isAdmin, section);
+  const badges: Record<string, number> = {
+    "/subtitles": section === "subtitles" ? 0 : unseenSubtitles,
+    "/admin": isAdmin ? adminAttentionCount : 0,
+  };
+
+  // Keep this device's notification subscription filed under whoever is
+  // signed in on it now.
+  useEffect(() => {
+    if (user?.id) void syncPush();
+  }, [user?.id]);
+
+  // A tapped notification opens its screen inside the running app (see the
+  // service worker) rather than reloading it.
+  useEffect(() => {
+    if (!("serviceWorker" in navigator)) return;
+    const onMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; path?: string } | null;
+      if (data?.type === "open-path" && typeof data.path === "string" && data.path.startsWith("/")) {
+        navigate(data.path);
+      }
+    };
+    navigator.serviceWorker.addEventListener("message", onMessage);
+    return () => navigator.serviceWorker.removeEventListener("message", onMessage);
+  }, [navigate]);
+
+  // Five tabs at most, as on iOS. Server and Admin are owner-only and rare,
+  // so on phones they live one level down, under Profile.
+  const tabs: Tab[] = [
+    { to: "/", icon: ChatIcon, label: t("nav.chat"), end: true },
+    { to: "/requests", icon: BookmarkIcon, label: t("nav.requests"), end: false },
+    { to: "/subtitles", icon: SubtitlesIcon, label: t("nav.subtitles"), end: false },
+    { to: "/guides", icon: BookIcon, label: t("nav.guides"), end: false },
+  ];
+  const sidebarLinks: Tab[] = [
+    ...tabs.slice(0, 3),
+    ...(isAdmin ? [{ to: "/status", icon: ServerIcon, label: t("nav.status"), end: false }] : []),
+    tabs[3],
+    ...(isAdmin ? [{ to: "/admin", icon: ShieldIcon, label: t("nav.admin"), end: false }] : []),
+  ];
+
+  const matches = (tab: { to: string; end: boolean }) =>
+    tab.end ? location.pathname === tab.to : location.pathname.startsWith(tab.to);
+  const accountActive = ["/account", "/status", "/admin"].some((p) =>
+    location.pathname.startsWith(p),
+  );
+  const activeIndex = accountActive ? tabs.length : tabs.findIndex(matches);
+
+  // Tapping the tab you are already on goes back to the top of it, as on
+  // iOS. From a screen deeper in the section (a guide, Server under Profile)
+  // the link's own navigation already returns to the section's first screen.
+  const onTabClick = (to: string) => (event: MouseEvent<HTMLAnchorElement>) => {
+    if (location.pathname !== to) return;
+    event.preventDefault();
+    mainRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+    announceTabReselect(to);
+  };
+
+  return (
+    <div
+      ref={shellRef}
+      data-keyboard={keyboardOpen ? "open" : "closed"}
+      className="relative flex h-screen w-full overflow-hidden bg-canvas text-label supports-[height:100dvh]:h-[100dvh]"
+      style={{ paddingLeft: "var(--safe-left)", paddingRight: "var(--safe-right)" }}
+    >
+      <Ambient />
+      {/* ---------------------------------------------------------------
+          Desktop sidebar. Replaces the tab bar from `lg` up: a bottom bar is
+          a thumb pattern, and on a mouse-driven screen it puts navigation as
+          far from the eye as possible.
+         --------------------------------------------------------------- */}
+      <aside className="relative z-[1] hidden w-[272px] shrink-0 flex-col border-r border-sep bg-[rgb(23_21_20/0.6)] backdrop-blur-xl lg:flex">
+        <NavLink
+          to="/"
+          onClick={onTabClick("/")}
+          className="flex items-center gap-3 px-5 pb-4 pt-6 transition-opacity hover:opacity-80"
+        >
+          <BrandMark />
+          <span className="text-title3 font-bold text-label">
+            Morpice<span className="text-accent-text">Hub</span>
+          </span>
+        </NavLink>
+
+        <nav aria-label={t("nav.primaryAria", { defaultValue: "Primary" })} className="px-3">
+          <ul className="space-y-0.5">
+            {sidebarLinks.map(({ to, icon: Icon, label, end }) => (
+              <li key={to}>
+                <NavLink
+                  to={to}
+                  end={end}
+                  onClick={onTabClick(to)}
+                  className={({ isActive }) =>
+                    [
+                      "relative flex h-11 items-center gap-3 rounded-xl px-3 text-callout font-medium transition-colors duration-200",
+                      isActive ? "text-label" : "text-label-2 hover:bg-fill hover:text-label",
+                    ].join(" ")
+                  }
+                >
+                  {({ isActive }) => (
+                    <>
+                      {isActive && (
+                        <motion.span
+                          layoutId="sidebar-active-pill"
+                          transition={SPRING_SNAPPY}
+                          aria-hidden="true"
+                          className="absolute inset-0 -z-10 rounded-xl bg-fill-2 shadow-[inset_0_0.5px_0_rgb(255_255_255/0.09)]"
+                        />
+                      )}
+                      <Icon
+                        className={`h-5 w-5 transition-transform duration-200 ${
+                          isActive ? "scale-105 text-accent-text [stroke-width:2.1]" : ""
+                        }`}
+                      />
+                      <span className="flex-1">{label}</span>
+                      {(badges[to] ?? 0) > 0 && (
+                        <CountBadge
+                          count={badges[to]}
+                          label={
+                            to === "/admin"
+                              ? t("admin.tabBadge", { count: badges[to] })
+                              : t("subtitles.tabBadge", { count: badges[to] })
+                          }
+                        />
+                      )}
+                    </>
+                  )}
+                </NavLink>
+              </li>
+            ))}
+          </ul>
+        </nav>
+
+        {/* Pages contribute here — the chat puts its conversation list in it. */}
+        <div ref={slotRef} className="mt-3 flex min-h-0 flex-1 flex-col overflow-hidden" />
+
+        <div className="border-t border-sep p-3">
+          <NavLink
+            to="/account"
+            className={({ isActive }) =>
+              `flex items-center gap-3 rounded-xl px-2.5 py-2 transition-colors ${
+                isActive ? "bg-fill-2" : "hover:bg-fill"
+              }`
+            }
+          >
+            <Avatar user={user} size={34} />
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-subhead font-semibold text-label">
+                {user?.username}
+              </span>
+              <span className="block truncate text-footnote text-label-2">
+                {isAdmin ? t("account.owner") : t("account.member")}
+              </span>
+            </span>
+          </NavLink>
+        </div>
+      </aside>
+
+      <div className="relative z-[1] flex min-w-0 flex-1 flex-col">
+        <main
+          ref={mainRef}
+          className="relative flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden overscroll-contain"
+        >
+          <SidebarSlotProvider value={slotNode}>{children}</SidebarSlotProvider>
+        </main>
+
+        {/* Silence used to be the only signal that the hub was unreachable:
+            lists stopped updating and nothing said why. Floats under the bar
+            so it never pushes the screen around. */}
+        {offline && (
+          <div
+            role="status"
+            className="pointer-events-none absolute inset-x-0 top-[calc(var(--safe-top)+68px)] z-40 flex justify-center px-5 sm:px-6 lg:px-8"
+          >
+            <div className="glass flex max-w-full items-center gap-2 rounded-full px-4 py-2 text-footnote font-medium text-label animate-banner-in">
+              <span className="h-2 w-2 shrink-0 rounded-full bg-warning" />
+              <span className="truncate">{t("common.offline")}</span>
+            </div>
+          </div>
+        )}
+
+        {/* Floating glass tab bar — phones and portrait tablets. */}
+        <nav
+          aria-label={t("nav.tabBarAria", { defaultValue: "Tabs" })}
+          className={[
+            "pointer-events-none absolute inset-x-0 bottom-0 z-40 flex justify-center px-5 transition-[transform,opacity] duration-300 ease-smooth sm:px-6 lg:hidden",
+            keyboardOpen ? "translate-y-[calc(100%+24px)] opacity-0" : "translate-y-0 opacity-100",
+          ].join(" ")}
+          style={{ paddingBottom: "var(--tabbar-bottom)" }}
+          aria-hidden={keyboardOpen || undefined}
+        >
+          <div
+            className="glass pointer-events-auto relative flex w-full max-w-[460px] rounded-full p-1 md:max-w-2xl"
+            style={{ height: "var(--tabbar-h)" }}
+          >
+            {tabs.map(({ to, icon: Icon, label, end }, index) => {
+              const active = index === activeIndex;
+              return (
+                <NavLink
+                  key={to}
+                  to={to}
+                  end={end}
+                  tabIndex={keyboardOpen ? -1 : undefined}
+                  onClick={onTabClick(to)}
+                  className="tab-item relative"
+                  data-active={active}
+                >
+                  {active && (
+                    <motion.span
+                      layoutId="mobile-tab-pill"
+                      transition={SPRING_SNAPPY}
+                      aria-hidden="true"
+                      className="absolute inset-0 -z-10 rounded-full bg-gradient-to-b from-[rgb(255_246_236/0.2)] to-[rgb(255_246_236/0.09)] shadow-[inset_0_1px_0_rgb(255_255_255/0.14)]"
+                    />
+                  )}
+                  <span className="relative">
+                    <Icon className={`tab-icon transition-transform duration-200 ${active ? "scale-105" : ""}`} />
+                    {(badges[to] ?? 0) > 0 && (
+                      <CountBadge
+                        count={badges[to]}
+                        label={t("subtitles.tabBadge", { count: badges[to] })}
+                        className="absolute -right-2.5 -top-1.5"
+                      />
+                    )}
+                  </span>
+                  <span className="tab-label">{label}</span>
+                </NavLink>
+              );
+            })}
+            <NavLink
+              to="/account"
+              tabIndex={keyboardOpen ? -1 : undefined}
+              onClick={onTabClick("/account")}
+              className="tab-item relative"
+              data-active={accountActive}
+            >
+              {accountActive && (
+                <motion.span
+                  layoutId="mobile-tab-pill"
+                  transition={SPRING_SNAPPY}
+                  aria-hidden="true"
+                  className="absolute inset-0 -z-10 rounded-full bg-gradient-to-b from-[rgb(255_246_236/0.2)] to-[rgb(255_246_236/0.09)] shadow-[inset_0_1px_0_rgb(255_255_255/0.14)]"
+                />
+              )}
+              <span className="relative tab-icon flex items-center justify-center">
+                <Avatar
+                  user={user}
+                  size={24}
+                  className={accountActive ? "ring-2 !ring-accent-text" : ""}
+                />
+                {isAdmin && adminAttentionCount > 0 && (
+                  <CountBadge
+                    count={adminAttentionCount}
+                    label={t("admin.tabBadge", { count: adminAttentionCount })}
+                    className="absolute -right-2.5 -top-1.5"
+                  />
+                )}
+              </span>
+              <span className="tab-label">{t("nav.account")}</span>
+            </NavLink>
+          </div>
+        </nav>
+      </div>
+    </div>
+  );
+}
+
+/** A small count on a tab, like an app-icon badge. */
+function CountBadge({ count, label, className = "" }: { count: number; label: string; className?: string }) {
+  return (
+    <span
+      role="status"
+      aria-label={label}
+      className={`flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-accent px-1 text-[11px] font-bold leading-none tabular-nums text-accent-on shadow-[0_0_0_2px_rgb(23_21_20)] animate-scale-in ${className}`}
+    >
+      {count > 9 ? "9+" : count}
+    </span>
+  );
+}
+
+/**
+ * Finished subtitle requests the user hasn't looked at yet — the in-app
+ * signal for people who never turned notifications on. Re-read on every
+ * section change (opening Subtitles clears it), when the app comes back to
+ * the foreground, and once a minute while it is visible.
+ */
+function useUnseenSubtitles(signedIn: boolean, section: string): number {
+  const [count, setCount] = useState(0);
+  useEffect(() => {
+    if (!signedIn) return;
+    let alive = true;
+    const load = () => {
+      if (document.visibilityState !== "visible") return;
+      api
+        .unseenSubtitles()
+        .then((res) => alive && setCount(res.unseen))
+        .catch(() => undefined);
+    };
+    load();
+    const timer = window.setInterval(load, 60_000);
+    document.addEventListener("visibilitychange", load);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", load);
+    };
+  }, [signedIn, section]);
+  return count;
+}
+
+/** Open escalations and pending Pulsarr approvals needing owner action. */
+function useAdminAttentionCount(enabled: boolean, section: string): number {
+  const [count, setCount] = useState(0);
+  useEffect(() => {
+    if (!enabled) {
+      setCount(0);
+      return;
+    }
+    let alive = true;
+    const load = () => {
+      if (document.visibilityState !== "visible") return;
+      api
+        .adminOverview()
+        .then((res) => {
+          if (!alive) return;
+          setCount((res.open_escalations ?? 0) + (res.pending_approvals ?? 0));
+        })
+        .catch(() => undefined);
+    };
+    load();
+    const timer = window.setInterval(load, 60_000);
+    document.addEventListener("visibilitychange", load);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", load);
+    };
+  }, [enabled, section]);
+  return count;
+}
+
+/** The brand glyph: a play triangle on a warm rounded tile. */
+export function BrandMark({ size = 36 }: { size?: number }) {
+  const uid = useId().replace(/:/g, "");
+  const gradId = `bm-grad-${uid}`;
+  const bloomId = `bm-bloom-${uid}`;
+  const coneId = `bm-cone-${uid}`;
+  const rimId = `bm-rim-${uid}`;
+  const clipId = `bm-clip-${uid}`;
+  const pathId = `bm-path-${uid}`;
+
+  return (
+    <span
+      className="relative flex shrink-0 items-center justify-center overflow-hidden rounded-[26%] bg-[#141211] shadow-[0_8px_20px_-10px_rgb(242_114_18/0.45),inset_0_0.5px_0_rgb(255_240_226/0.22),inset_0_0_0_0.5px_rgb(216_140_90/0.22)]"
+      style={{ width: size, height: size }}
+    >
+      <svg viewBox="0 0 512 512" className="h-full w-full" aria-hidden="true">
+        <defs>
+          <radialGradient id={bloomId} cx="54%" cy="50%" r="58%">
+            <stop offset="0%" stopColor="#f27212" stopOpacity="0.24" />
+            <stop offset="50%" stopColor="#d88c5a" stopOpacity="0.07" />
+            <stop offset="100%" stopColor="#141211" stopOpacity="0" />
+          </radialGradient>
+          <linearGradient id={gradId} x1="10%" y1="45%" x2="94%" y2="55%">
+            <stop offset="0%" stopColor="#fff8f2" />
+            <stop offset="22%" stopColor="#f7ccb0" />
+            <stop offset="56%" stopColor="#f27212" />
+            <stop offset="86%" stopColor="#d88c5a" />
+            <stop offset="100%" stopColor="#b04a14" />
+          </linearGradient>
+          <radialGradient id={coneId} cx="18%" cy="50%" r="82%">
+            <stop offset="0%" stopColor="#fff8f2" stopOpacity="0.45" />
+            <stop offset="44%" stopColor="#f27212" stopOpacity="0.22" />
+            <stop offset="100%" stopColor="#141211" stopOpacity="0" />
+          </radialGradient>
+          <linearGradient id={rimId} x1="10%" y1="20%" x2="90%" y2="80%">
+            <stop offset="0%" stopColor="#fff8f2" stopOpacity="0.62" />
+            <stop offset="50%" stopColor="#fff8f2" stopOpacity="0.18" />
+            <stop offset="100%" stopColor="#f27212" stopOpacity="0.08" />
+          </linearGradient>
+          <path
+            id={pathId}
+            d="M 112 188 C 112 162, 136 148, 160 160 C 190 176, 218 210, 240 232 C 246 238, 254 238, 260 231 C 288 198, 324 144, 354 122 C 376 106, 404 120, 404 150 L 404 362 C 404 388, 384 400, 366 400 C 348 400, 336 384, 336 360 L 336 244 C 336 236, 330 235, 325 241 C 302 270, 280 298, 262 314 C 252 321, 242 320, 232 312 C 212 295, 192 270, 175 248 C 170 242, 166 243, 166 251 L 166 328 C 166 348, 152 360, 138 360 C 122 360, 112 346, 112 328 Z"
+          />
+          <clipPath id={clipId}>
+            <use href={`#${pathId}`} />
+          </clipPath>
+        </defs>
+        <rect width="512" height="512" fill={`url(#${bloomId})`} />
+        <use href={`#${pathId}`} fill={`url(#${gradId})`} />
+        <g clipPath={`url(#${clipId})`}>
+          <path d="M 100 182 L 425 96 L 425 416 L 100 330 Z" fill={`url(#${coneId})`} />
+        </g>
+        <use href={`#${pathId}`} fill="none" stroke={`url(#${rimId})`} strokeWidth="2.4" />
+      </svg>
+    </span>
+  );
+}
+
+/**
+ * Whether a text field has focus on a touch device — i.e. whether the
+ * on-screen keyboard is up. Native apps lose the tab bar behind the keyboard;
+ * here it steps aside so the composer can sit directly on top of it.
+ */
+function useSoftKeyboard(): boolean {
+  const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    if (!window.matchMedia("(pointer: coarse)").matches) return;
+    const isTextField = (el: Element | null) =>
+      el instanceof HTMLElement &&
+      el.matches(
+        'textarea, [contenteditable="true"], input:not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="range"])',
+      );
+
+    let timer: number | undefined;
+    let baselineHeight = Math.max(window.innerHeight, window.visualViewport?.height ?? 0);
+    let sawShrink = false;
+
+    const currentHeight = () => window.visualViewport?.height ?? window.innerHeight;
+
+    const onFocusIn = (event: FocusEvent) => {
+      if (!isTextField(event.target as Element)) return;
+      window.clearTimeout(timer);
+      sawShrink = false;
+      const h = currentHeight();
+      if (h > baselineHeight) baselineHeight = h;
+      setOpen(true);
+    };
+    // Focus hopping between two fields passes through "nothing focused" for
+    // a moment; waiting a beat stops the bar flickering in between.
+    const onFocusOut = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        const stillFocused = isTextField(document.activeElement);
+        if (!stillFocused) sawShrink = false;
+        setOpen(stillFocused);
+      }, 120);
+    };
+
+    // On Android, pressing the system Back button or keyboard-dismiss key
+    // hides the soft keyboard WITHOUT firing `focusout` on the focused input.
+    // Watching viewport height lets us detect that dismissal, blur the field,
+    // and restore the bottom tab bar immediately instead of stranding the UI.
+    const onViewportResize = () => {
+      const h = currentHeight();
+      const focused = isTextField(document.activeElement);
+      if (!focused) {
+        if (h > baselineHeight) baselineHeight = h;
+        return;
+      }
+      if (h > baselineHeight) baselineHeight = h;
+      const loss = baselineHeight - h;
+      if (loss > 100) {
+        sawShrink = true;
+      } else if (sawShrink && loss < 80) {
+        sawShrink = false;
+        window.clearTimeout(timer);
+        setOpen(false);
+        (document.activeElement as HTMLElement).blur();
+        if (window.scrollY !== 0) window.scrollTo(0, 0);
+      }
+    };
+
+    const onOrientationChange = () => {
+      sawShrink = false;
+      window.setTimeout(() => {
+        if (!isTextField(document.activeElement)) {
+          baselineHeight = currentHeight();
+        }
+      }, 300);
+    };
+
+    document.addEventListener("focusin", onFocusIn);
+    document.addEventListener("focusout", onFocusOut);
+    window.addEventListener("resize", onViewportResize);
+    window.addEventListener("orientationchange", onOrientationChange);
+    window.visualViewport?.addEventListener("resize", onViewportResize);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("focusin", onFocusIn);
+      document.removeEventListener("focusout", onFocusOut);
+      window.removeEventListener("resize", onViewportResize);
+      window.removeEventListener("orientationchange", onOrientationChange);
+      window.visualViewport?.removeEventListener("resize", onViewportResize);
+    };
+  }, []);
+
+  return open;
+}
+
+/**
+ * Keep the whole app inside the part of the screen the iOS keyboard leaves.
+ *
+ * iOS does not resize a page for its keyboard; it slides the page up under
+ * it. For a chat that means the header disappears off the top and the
+ * conversation behind the keyboard, leaving the composer floating alone.
+ * While the keyboard is up this pins the shell to the visible area instead,
+ * so header, messages and composer all stay in view, as in Messages.
+ *
+ * Android does not need it: `interactive-widget=resizes-content` in the
+ * viewport meta already makes the layout itself shrink.
+ */
+function useVisualViewportFit(shellRef: RefObject<HTMLElement>) {
+  useEffect(() => {
+    const vv = window.visualViewport;
+    const shell = shellRef.current;
+    const isIOS =
+      /iphone|ipad|ipod/i.test(navigator.userAgent) ||
+      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    if (!vv || !shell || !isIOS) return;
+
+    let frame = 0;
+    const apply = () => {
+      frame = 0;
+      // A pinch-zoom also shrinks the visual viewport; only a keyboard-sized
+      // loss at normal scale counts.
+      const keyboardUp = window.innerHeight - vv.height > 120 && Math.abs(vv.scale - 1) < 0.01;
+      if (keyboardUp) {
+        if (window.scrollY !== 0) window.scrollTo(0, 0);
+        shell.style.height = `${vv.height}px`;
+        shell.style.transform = vv.offsetTop > 0 ? `translateY(${vv.offsetTop}px)` : "";
+      } else {
+        shell.style.height = "";
+        shell.style.transform = "";
+      }
+    };
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(apply);
+    };
+
+    vv.addEventListener("resize", schedule);
+    vv.addEventListener("scroll", schedule);
+    return () => {
+      cancelAnimationFrame(frame);
+      vv.removeEventListener("resize", schedule);
+      vv.removeEventListener("scroll", schedule);
+      shell.style.height = "";
+      shell.style.transform = "";
+    };
+  }, [shellRef]);
+}

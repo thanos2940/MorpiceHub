@@ -1,0 +1,4592 @@
+"""Tool implementations.
+
+Every handler is given a `ToolContext` built from the session cookie. Nothing
+the model emits can change whose data is read — arguments carry titles and
+search terms, never identities.
+
+Handlers never raise into the conversation. An unreachable Radarr becomes
+`{"error": "..."}` in the tool result, so the agent can say "the download
+manager is not responding right now" instead of the whole turn collapsing.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from collections import Counter
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlmodel import Session, col, desc, select
+
+from app import subtitles
+from app.agent.log_analysis import extract_relevant_lines
+from app.config import settings
+from app.guides import search_guides as search_guide_docs
+from app.integrations.arr import radarr, sonarr
+from app.integrations.base import IntegrationError
+from app.integrations.omnisub import OmnisubError, omnisub
+from app.integrations.plex import plex
+from app.integrations.plex_discover import plex_discover
+from app.integrations.pulsarr import ensure_pulsarr_user_id, is_limited_for, pulsarr
+from app.integrations.qbittorrent import qbittorrent
+from app.integrations.tautulli import normalise_session, tautulli
+from app.models import (
+    Escalation,
+    EscalationStatus,
+    Message,
+    RequestAudit,
+    Role,
+    SharedMutationAudit,
+    SubtitleRequest,
+    User,
+    ensure_utc,
+    utcnow,
+)
+from app.security import decrypt_token
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class ToolContext:
+    user: User
+    session: Session
+    conversation_id: int | None = None
+
+    @property
+    def locale(self) -> str:
+        return self.user.locale
+
+    def plex_token(self) -> str | None:
+        return decrypt_token(self.user.plex_token_encrypted)
+
+
+# --------------------------------------------------------------------------
+# Shared widget & quota helpers
+# --------------------------------------------------------------------------
+
+async def _fetch_limit_summary(ctx: ToolContext) -> dict[str, Any] | None:
+    """Resolve the user's Pulsarr id lazily and return their limit summary."""
+    if not pulsarr.configured:
+        return None
+    try:
+        pid = await ensure_pulsarr_user_id(ctx.user, ctx.session)
+    except Exception as exc:  # noqa: BLE001 - limits never break core chat
+        log.warning("Could not resolve Pulsarr user for %s: %s", ctx.user.username, exc)
+        return None
+    if not pid:
+        return None
+    try:
+        return await pulsarr.get_user_limit_summary(pid)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Could not read Pulsarr limit summary for %s: %s", pid, exc)
+        return None
+
+
+async def _enrich_watchlist_items(raw_items: list[dict], *, limit: int = 25) -> list[dict]:
+    """Attach best-effort library availability (`on_server`) and `plex_url` to watchlist items."""
+    if not raw_items:
+        return []
+
+    from app.routers.requests import (
+        _AvailabilityIndex,
+        _resolve_plex_url,
+        build_availability_index,
+        is_media_available_on_server,
+        warm_plex_lookups,
+    )
+
+    try:
+        index = await build_availability_index()
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Availability index unavailable while enriching watchlist: %s", exc)
+        index = _AvailabilityIndex()
+
+    slice_items = raw_items[:limit]
+    titles_to_warm = [
+        str(it.get("title") or "")
+        for it in slice_items
+        if it.get("title") and not index.has(str(it.get("title")), it.get("year"), it.get("media_type"))
+    ]
+    if titles_to_warm and plex.configured:
+        try:
+            await warm_plex_lookups(titles_to_warm)
+        except Exception:  # noqa: BLE001
+            pass
+
+    enriched: list[dict] = []
+    for raw in raw_items:
+        title = str(raw.get("title") or "").strip()
+        year = raw.get("year")
+        media_type = raw.get("media_type") or "movie"
+        if media_type == "series":
+            media_type = "show"
+        rating_key = str(raw.get("rating_key")) if raw.get("rating_key") else None
+
+        on_server = False
+        plex_url: str | None = None
+        thumb = raw.get("thumb")
+
+        if title:
+            try:
+                on_server = await is_media_available_on_server(
+                    title=title,
+                    year=year,
+                    media_type=media_type,
+                    index=index,
+                )
+            except Exception:  # noqa: BLE001
+                on_server = False
+
+            if not thumb:
+                meta = index.get_metadata(title, year, media_type)
+                thumb = meta.get("poster")
+
+            if on_server and plex.configured and settings.plex_machine_id:
+                try:
+                    plex_url = await _resolve_plex_url(title, year, media_type)
+                except Exception:  # noqa: BLE001
+                    plex_url = None
+
+        status_val = str(raw.get("status") or ("available" if on_server else "watchlisted"))
+        if on_server and status_val in {"watchlisted", "pending"}:
+            status_val = "available"
+
+        enriched.append(
+            {
+                "title": title or "Unknown",
+                "year": year,
+                "media_type": media_type,
+                "rating_key": rating_key,
+                "status": status_val,
+                "thumb": thumb,
+                "on_server": bool(on_server),
+                "plex_url": plex_url,
+            }
+        )
+    return enriched
+
+
+def _build_quota_watchlist_widget(
+    limit_summary: dict[str, Any] | None,
+    items: list[dict],
+    *,
+    focus_media_type: str | None = None,
+) -> dict[str, Any]:
+    summary = limit_summary or {}
+    movie_exceeded = bool(summary.get("movie_exceeded"))
+    show_exceeded = bool(summary.get("show_exceeded"))
+    if focus_media_type == "movie" and movie_exceeded:
+        media_type_limited: str | None = "movie"
+    elif focus_media_type in {"show", "series"} and show_exceeded:
+        media_type_limited = "show"
+    elif movie_exceeded:
+        media_type_limited = "movie"
+    elif show_exceeded:
+        media_type_limited = "show"
+    else:
+        media_type_limited = None
+
+    return {
+        "kind": "quota_watchlist",
+        "limited": bool(summary.get("any_exceeded")),
+        "media_type_limited": media_type_limited,
+        "movie_quota": summary.get("movie"),
+        "show_quota": summary.get("show"),
+        "items": items,
+    }
+
+
+def _compact_quota(limit_summary: dict[str, Any] | None) -> dict[str, Any]:
+    if not limit_summary:
+        return {"note": "No request limit is set for this user."}
+    out = {
+        k: v
+        for k, v in limit_summary.items()
+        if k not in {"watchlist_items", "pending_items"}
+    }
+    return {
+        "movie": out.get("movie"),
+        "show": out.get("show"),
+        "any_exceeded": bool(out.get("any_exceeded")),
+        "movie_exceeded": bool(out.get("movie_exceeded")),
+        "show_exceeded": bool(out.get("show_exceeded")),
+        **{
+            k: v
+            for k, v in out.items()
+            if k not in {"movie", "show", "any_exceeded", "movie_exceeded", "show_exceeded"}
+        },
+    }
+
+
+def _pick_exceeded_meter(
+    limit_summary: dict[str, Any] | None,
+    media_type: str | None,
+) -> dict[str, Any]:
+    if not limit_summary:
+        return {}
+    if media_type == "movie":
+        return limit_summary.get("movie") or {}
+    if media_type in {"show", "series"}:
+        return limit_summary.get("show") or {}
+    for key in ("movie", "show"):
+        meter = limit_summary.get(key)
+        if isinstance(meter, dict) and (meter.get("exceeded") or meter.get("watchlist_cap_exceeded")):
+            return meter
+    return limit_summary.get("movie") or limit_summary.get("show") or {}
+
+
+async def _resolve_plex_url_from_hits(
+    hits: list[dict],
+    title: str,
+    year: int | None,
+    media_type: str | None,
+) -> str | None:
+    if not plex.configured or not settings.plex_machine_id or not title:
+        return None
+    from app.routers.requests import _matches_title, _type_matches
+
+    def _pick(pool: list[dict]) -> str | None:
+        for h in pool:
+            if not _matches_title(title, h.get("title") or ""):
+                continue
+            if not _type_matches(media_type, h.get("media_type")):
+                continue
+            if year and h.get("year") and abs(int(h["year"]) - int(year)) > 1:
+                continue
+            if rk := h.get("rating_key"):
+                return plex.build_plex_web_url(str(rk))
+        return None
+
+    if url := _pick(hits):
+        return url
+    try:
+        extra = await plex.search(title, limit=5)
+    except Exception:  # noqa: BLE001
+        return None
+    return _pick(extra or [])
+
+
+def _confirm_note(button_label: str, extra: str = "") -> str:
+    base = (
+        f"A confirmation card has been shown to the user. Instruct them to tap the "
+        f"exact button «{button_label}» on the card below (do NOT say 'OK' and do "
+        f"NOT emit [Options: ...])."
+    )
+    return f"{base} {extra}".strip() if extra else base
+
+
+def _opt(
+    label: str,
+    *,
+    prompt: str | None = None,
+    intent: str = "prompt",
+) -> dict[str, str]:
+    item: dict[str, str] = {"label": label, "intent": intent}
+    if prompt:
+        item["prompt"] = prompt
+    return item
+
+
+def _escalate_option(locale: str, prompt: str | None = None) -> dict[str, str]:
+    owner = settings.owner_display_name
+    if locale == "el":
+        return _opt(
+            f"Ειδοποίησε τον {owner}",
+            prompt=prompt or f"Ειδοποίησε τον {owner} για αυτό το πρόβλημα.",
+            intent="escalate",
+        )
+    return _opt(
+        f"Notify {owner}",
+        prompt=prompt or f"Notify {owner} about this issue.",
+        intent="escalate",
+    )
+
+
+def _solved_option(locale: str) -> dict[str, str]:
+    if locale == "el":
+        return _opt("Λύθηκε! Ευχαριστώ", prompt="Λύθηκε! Ευχαριστώ.", intent="solved")
+    return _opt("Fixed! Thanks", prompt="Fixed! Thanks.", intent="solved")
+
+
+def _failed_option(locale: str) -> dict[str, str]:
+    if locale == "el":
+        return _opt("Δεν δούλεψε", prompt="Δεν δούλεψε, το πρόβλημα συνεχίζεται.", intent="failed")
+    return _opt("Didn't work", prompt="It didn't work, the problem is still happening.", intent="failed")
+
+
+def _troubleshoot_options(locale: str, *, escalate_prompt: str | None = None) -> list[dict[str, str]]:
+    return [
+        _solved_option(locale),
+        _failed_option(locale),
+        _escalate_option(locale, prompt=escalate_prompt),
+    ]
+
+
+def _playback_guide_id(session: dict) -> str | None:
+    diag = session.get("diagnosis") or {}
+    reasons = " ".join(str(r) for r in (diag.get("reasons") or [])).lower()
+    player_blob = " ".join(
+        str(session.get(k) or "") for k in ("player", "product", "platform")
+    ).lower()
+    if "subtitle" in reasons or "burn" in reasons:
+        return "subtitles"
+    if any(k in reasons for k in ("quality", "resolution", "transcod", "downscal")):
+        return "playback-quality"
+    if "web" in reasons or any(
+        b in player_blob for b in ("chrome", "safari", "firefox", "edge", "web", "browser")
+    ):
+        if diag.get("is_transcoding") or diag.get("severity") != "ok" or "web" in reasons:
+            return "getting-started"
+    return None
+
+
+def _format_unix_iso(raw: Any) -> str | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, (int, float)):
+        try:
+            return datetime.fromtimestamp(float(raw), tz=timezone.utc).isoformat()
+        except (OSError, OverflowError, ValueError):
+            return None
+    text = str(raw).strip()
+    if text.isdigit():
+        try:
+            return datetime.fromtimestamp(float(text), tz=timezone.utc).isoformat()
+        except (OSError, OverflowError, ValueError):
+            return text
+    return text or None
+
+
+# --------------------------------------------------------------------------
+# Read tools
+# --------------------------------------------------------------------------
+
+async def get_my_playback(ctx: ToolContext) -> dict:
+    el = ctx.locale == "el"
+    if not tautulli.configured:
+        return {"error": "Stream monitoring is not configured on this server."}
+    if not ctx.user.tautulli_user_id:
+        return {
+            "sessions": [],
+            "note": (
+                "This user has no viewing history on the server yet, so their "
+                "streams cannot be matched."
+            ),
+            "_options": [_escalate_option(ctx.locale)],
+        }
+
+    try:
+        sessions = await tautulli.get_user_sessions(ctx.user.tautulli_user_id)
+    except IntegrationError as exc:
+        log.warning("get_my_playback failed: %s", exc)
+        return {
+            "error": "The stream monitor is not responding right now.",
+            "_options": [_escalate_option(ctx.locale)],
+        }
+
+    if not sessions:
+        return {
+            "sessions": [],
+            "note": (
+                "Nothing is playing for this user right now. If they are reporting "
+                "a problem, try get_my_playback_history or ask them to start playing something."
+            ),
+            "_options": [
+                _opt(
+                    "Ιστορικό προβολών" if el else "Recent playback history",
+                    prompt=(
+                        "Δες το πρόσφατο ιστορικό προβολών μου."
+                        if el
+                        else "Check my recent playback history."
+                    ),
+                    intent="prompt",
+                )
+            ],
+        }
+    widgets = []
+    needs_troubleshoot = False
+    for s in sessions:
+        diag = s.get("diagnosis") or {}
+        severity = diag.get("severity")
+        if severity not in {"ok", "degraded", "problem"}:
+            severity = "ok"
+        if (
+            diag.get("is_transcoding")
+            or severity in {"degraded", "problem"}
+            or str(s.get("state") or "").lower() == "buffering"
+        ):
+            needs_troubleshoot = True
+        widgets.append(
+            {
+                "kind": "playback",
+                "title": s.get("title") or "Plex Stream",
+                "player": str(s.get("player") or s.get("product") or "Plex"),
+                "state": str(s.get("state") or "playing"),
+                "is_transcoding": bool(diag.get("is_transcoding")),
+                "source_resolution": s.get("source_resolution"),
+                "stream_resolution": s.get("stream_resolution"),
+                "transcode_speed": diag.get("transcode_speed"),
+                "reasons": [str(r) for r in (diag.get("reasons") or [])],
+                "severity": severity,
+                "guide_id": _playback_guide_id(s),
+            }
+        )
+    out: dict[str, Any] = {"sessions": sessions, "_widgets": widgets}
+    if needs_troubleshoot:
+        first_title = sessions[0].get("title") or "Plex"
+        out["_options"] = _troubleshoot_options(
+            ctx.locale,
+            escalate_prompt=(
+                f"Ειδοποίησε τον {settings.owner_display_name} για πρόβλημα αναπαραγωγής στο «{first_title}»."
+                if el
+                else f"Notify {settings.owner_display_name} about a playback issue with {first_title}."
+            ),
+        )
+    return out
+
+
+async def get_my_playback_history(ctx: ToolContext, limit: int = 8) -> dict:
+    """Recent Plex playback history and recurring transcode checkup for the caller."""
+    el = ctx.locale == "el"
+    if not tautulli.configured:
+        return {"error": "Stream monitoring is not configured on this server."}
+    if not ctx.user.tautulli_user_id:
+        return {
+            "history": [],
+            "checkup": None,
+            "note": "This user has no recorded Plex viewing history yet.",
+            "_options": [_escalate_option(ctx.locale)],
+        }
+
+    safe_limit = max(1, min(int(limit or 8), 25))
+    try:
+        get_hist_fn = getattr(tautulli, "get_history", None)
+        if callable(get_hist_fn):
+            rows = await get_hist_fn(user_id=ctx.user.tautulli_user_id, length=safe_limit)
+        else:
+            rows = await tautulli.get_user_history(ctx.user.tautulli_user_id, length=safe_limit)
+    except IntegrationError as exc:
+        log.warning("get_my_playback_history failed: %s", exc)
+        return {
+            "error": "The stream monitor is not responding right now.",
+            "_options": [_escalate_option(ctx.locale)],
+        }
+
+    checkup_issue: dict[str, Any] | None = None
+    try:
+        from app.routers import status as status_router
+
+        checkup_issue = await status_router._compute_playback_checkup(ctx.user.tautulli_user_id)
+    except Exception as exc:  # noqa: BLE001 - best-effort checkup
+        log.debug("get_my_playback_history checkup skipped: %s", exc)
+
+    history: list[dict[str, Any]] = []
+    had_transcode = False
+    for row in (rows or [])[:safe_limit]:
+        if not isinstance(row, dict):
+            continue
+        mtype = row.get("media_type")
+        if mtype == "episode" and row.get("grandparent_title"):
+            try:
+                s_num = int(row.get("parent_media_index") or 0)
+                e_num = int(row.get("media_index") or 0)
+                ep_code = f"S{s_num:02d}E{e_num:02d}" if (s_num or e_num) else ""
+            except (TypeError, ValueError):
+                ep_code = ""
+            ep_title = row.get("title") or ""
+            base_title = f"{row.get('grandparent_title')} {ep_code}".strip()
+            clean_title = f"{base_title} — {ep_title}" if ep_title else base_title
+        else:
+            clean_title = row.get("full_title") or row.get("title") or "Unknown"
+
+        decision = str(row.get("transcode_decision") or "").strip().lower()
+        is_transcoding = decision == "transcode"
+        if is_transcoding:
+            had_transcode = True
+
+        entry: dict[str, Any] = {
+            "title": clean_title,
+            "media_type": mtype,
+            "player": row.get("player") or row.get("product") or row.get("platform"),
+            "is_transcoding": is_transcoding,
+            "transcode_decision": row.get("transcode_decision"),
+        }
+        if row.get("video_decision"):
+            entry["video_decision"] = row["video_decision"]
+        if row.get("audio_decision"):
+            entry["audio_decision"] = row["audio_decision"]
+        if row.get("subtitle_decision"):
+            entry["subtitle_decision"] = row["subtitle_decision"]
+        if row.get("percent_complete") is not None:
+            entry["percent_complete"] = row["percent_complete"]
+        if watched := _format_unix_iso(row.get("stopped") or row.get("date") or row.get("started")):
+            entry["watched_at"] = watched
+        history.append(entry)
+
+    out: dict[str, Any] = {
+        "history": history,
+        "count": len(history),
+        "checkup": checkup_issue,
+    }
+    if not history:
+        out["note"] = "No recent stopped or past streams were found for this user."
+    elif checkup_issue or had_transcode:
+        out["note"] = (
+            "Explain any recurring conversion or quality bottleneck in plain words "
+            "(unless caller is admin) and suggest the relevant fix."
+        )
+        out["_options"] = _troubleshoot_options(
+            ctx.locale,
+            escalate_prompt=(
+                f"Ειδοποίησε τον {settings.owner_display_name} για πρόβλημα ποιότητας/αναπαραγωγής."
+                if el
+                else f"Notify {settings.owner_display_name} about a playback quality issue."
+            ),
+        )
+    return out
+
+
+async def get_server_load(ctx: ToolContext) -> dict:
+    if not tautulli.configured:
+        return {"error": "Stream monitoring is not configured on this server."}
+    try:
+        load = await tautulli.get_server_load()
+    except IntegrationError as exc:
+        log.warning("get_server_load failed: %s", exc)
+        return {"error": "The stream monitor is not responding right now."}
+
+    return {
+        **load,
+        "privacy_note": (
+            "These are anonymous totals. You do not know who is watching or what "
+            "they are watching, and must not guess or imply otherwise."
+        ),
+    }
+
+
+async def check_media(
+    ctx: ToolContext,
+    title: str,
+    media_type: str | None = None,
+    season: int | None = None,
+) -> dict:
+    """Availability and download progress for one title."""
+    el = ctx.locale == "el"
+    if not title or not title.strip():
+        return {"error": "No title was provided."}
+
+    results: list[dict] = []
+    errors: list[str] = []
+
+    if media_type in (None, "movie") and radarr.configured:
+        try:
+            if found := await radarr.describe(title):
+                results.append(found)
+        except IntegrationError as exc:
+            log.warning("Radarr lookup failed for %r: %s", title, exc)
+            errors.append("the movie manager")
+
+    if media_type in (None, "show") and sonarr.configured:
+        try:
+            if found := await sonarr.describe(title, season):
+                results.append(found)
+        except IntegrationError as exc:
+            log.warning("Sonarr lookup failed for %r: %s", title, exc)
+            errors.append("the series manager")
+
+    # Plex is authoritative for anything added by hand, outside the *arrs.
+    plex_hits: list[dict] = []
+    if plex.configured:
+        try:
+            plex_hits = await plex.search(title)
+        except IntegrationError as exc:
+            log.warning("Plex search failed for %r: %s", title, exc)
+
+    if not results:
+        if plex_hits:
+            best = plex_hits[0]
+            rk = best.get("rating_key")
+            plex_url = (
+                plex.build_plex_web_url(str(rk))
+                if rk and plex.configured and settings.plex_machine_id
+                else None
+            )
+            mtype = best.get("media_type") or "movie"
+            return {
+                "found": True,
+                "title": best["title"],
+                "year": best.get("year"),
+                "media_type": mtype,
+                "on_server": True,
+                "in_library": True,
+                "note": "Found directly in the Plex library.",
+                "_widgets": [
+                    {
+                        "kind": "media_status",
+                        "title": best["title"],
+                        "year": best.get("year"),
+                        "media_type": mtype,
+                        "poster": None,
+                        "on_server": True,
+                        "in_library": True,
+                        "plex_url": plex_url,
+                        "resolution": None,
+                        "held_by_limit": False,
+                        "downloading": None,
+                    }
+                ],
+            }
+        # Fallback to direct qBittorrent lookup ONLY if neither Radarr nor Sonarr is configured (isolated test mode)
+        if not radarr.configured and not sonarr.configured and qbittorrent.configured:
+            try:
+                if qb_match := await qbittorrent.find_download(title):
+                    st = qb_match["state"]
+                    if st == "downloading":
+                        note = (
+                            f"Currently downloading in qBittorrent ({qb_match['progress']}%, "
+                            f"speed: {qb_match['download_speed_human']}, ETA: {qb_match['eta_human']})."
+                        )
+                    elif st == "paused":
+                        note = f"Download is paused in qBittorrent ({qb_match['progress']}%)."
+                    elif st in ("seeding", "completed"):
+                        note = f"Download is complete in qBittorrent ({st}, {qb_match['progress']}%)."
+                    else:
+                        note = (
+                            f"Download status in qBittorrent: {st} ({qb_match['progress']}%, "
+                            f"ETA: {qb_match['eta_human']})."
+                        )
+
+                    clean_match_title = qb_match.get("title") or qb_match["name"]
+                    dl_info = {
+                        "status": qb_match["state"],
+                        "progress_percent": qb_match["progress"],
+                        "download_speed": qb_match["download_speed_human"],
+                        "eta": qb_match["eta_human"],
+                        "name": clean_match_title,
+                    }
+                    return {
+                        "found": True,
+                        "title": clean_match_title,
+                        "on_server": False,
+                        "in_library": False,
+                        "downloading": dl_info,
+                        "note": note,
+                        "_widgets": [
+                            {
+                                "kind": "media_status",
+                                "title": clean_match_title,
+                                "year": None,
+                                "media_type": media_type or "movie",
+                                "poster": None,
+                                "on_server": False,
+                                "in_library": False,
+                                "plex_url": None,
+                                "resolution": None,
+                                "held_by_limit": False,
+                                "downloading": {
+                                    "status": str(qb_match["state"]),
+                                    "progress_percent": float(qb_match["progress"] or 0),
+                                    "speed": qb_match["download_speed_human"],
+                                    "eta": qb_match["eta_human"],
+                                    "stuck": False,
+                                    "stuck_explanation": None,
+                                    "needs_owner": False,
+                                },
+                            }
+                        ],
+                    }
+            except IntegrationError:
+                pass
+        clean_title = title.strip()
+        not_found_options = [
+            _opt(
+                f"Αίτημα «{clean_title}»" if el else f"Request {clean_title}",
+                prompt=(
+                    f"Θέλω να ζητήσω το «{clean_title}»."
+                    if el
+                    else f"Please request {clean_title}."
+                ),
+                intent="prompt",
+            ),
+            _opt(
+                "Τι προστέθηκε πρόσφατα" if el else "What's new on Plex",
+                prompt=(
+                    "Τι προστέθηκε πρόσφατα στο Plex;"
+                    if el
+                    else "What was recently added to Plex?"
+                ),
+                intent="prompt",
+            ),
+        ]
+        if errors:
+            not_found_options.append(_escalate_option(ctx.locale))
+        return {
+            "found": False,
+            "title": title,
+            "on_server": False,
+            "note": (
+                "No match. Check the spelling with the user, or offer to request it."
+                + (f" Note: {' and '.join(errors)} did not respond." if errors else "")
+            ),
+            "_options": not_found_options,
+        }
+
+    # Prefer a result that is actually playable, then one that is at least known.
+    results.sort(key=lambda r: (r.get("available", False), r.get("in_library", False)),
+                 reverse=True)
+    best = results[0]
+
+    plex_titles = {h["title"].lower() for h in plex_hits if h.get("title")}
+    on_server = bool(best.get("available")) or (
+        str(best.get("title", "")).lower() in plex_titles
+    )
+    in_library = bool(best.get("in_library"))
+    poster = best.get("poster")
+
+    plex_url: str | None = None
+    if on_server and plex.configured and settings.plex_machine_id:
+        plex_url = await _resolve_plex_url_from_hits(
+            plex_hits,
+            str(best.get("title") or title),
+            best.get("year"),
+            best.get("media_type"),
+        )
+
+    payload: dict[str, Any] = {
+        "found": True,
+        "title": best.get("title"),
+        "year": best.get("year"),
+        "media_type": best.get("media_type"),
+        "on_server": on_server,
+        "in_library": in_library,
+    }
+    if best.get("resolution"):
+        payload["resolution"] = best.get("resolution")
+    compact_alts = [
+        {"title": a.get("title"), "year": a.get("year")}
+        for a in (best.get("alternatives") or [])[:3]
+        if isinstance(a, dict) and a.get("title")
+    ]
+    if compact_alts:
+        payload["alternatives"] = compact_alts
+
+    from app.integrations.downloads import (
+        clean_media_title,
+        find_user_download,
+        user_can_see_media_download,
+    )
+
+    clean_name = clean_media_title(best.get("title") or title, year=best.get("year"))
+
+    can_see_dl = await user_can_see_media_download(
+        ctx.user, best.get("media_type"), best.get("tags")
+    )
+
+    non_special_seasons = [
+        {
+            "season": s.get("season"),
+            "episode_file_count": s.get("episode_file_count"),
+            "episode_count": s.get("episode_count"),
+        }
+        for s in (best.get("seasons") or [])
+        if s.get("season") is not None and int(s.get("season")) > 0
+    ]
+
+    if can_see_dl:
+        if best.get("media_type") == "show":
+            if non_special_seasons:
+                payload["seasons_summary"] = ", ".join(
+                    f"S{s['season']}:{s.get('episode_file_count') or 0}/{s.get('episode_count') or 0}"
+                    for s in non_special_seasons[:12]
+                )
+            if best.get("episode_file_count") is not None:
+                payload["episode_file_count"] = best.get("episode_file_count")
+            if best.get("episode_count") is not None:
+                payload["episode_count"] = best.get("episode_count")
+            if downloads := best.get("downloads"):
+                payload["downloading"] = downloads
+        elif download := best.get("download"):
+            payload["downloading"] = download
+
+        if not payload.get("downloading") and qbittorrent.configured:
+            try:
+                if qb_match := await find_user_download(ctx.user, best.get("title") or title):
+                    payload["downloading"] = {
+                        "status": qb_match["state"],
+                        "progress_percent": qb_match["progress"],
+                        "download_speed": qb_match["download_speed_human"],
+                        "eta": qb_match["eta_human"],
+                        "name": clean_name or qb_match.get("title") or qb_match["name"],
+                        **_stuck_fields(qb_match),
+                    }
+            except IntegrationError as exc:
+                log.debug("qBittorrent check_media lookup failed: %s", exc)
+        elif payload.get("downloading") and qbittorrent.configured:
+            try:
+                if qb_match := await find_user_download(ctx.user, best.get("title") or title):
+                    if isinstance(payload["downloading"], dict):
+                        payload["downloading"]["download_speed"] = qb_match["download_speed_human"]
+                        if qb_match["eta_human"] != "unknown":
+                            payload["downloading"]["eta"] = qb_match["eta_human"]
+                        payload["downloading"]["name"] = clean_name or qb_match.get("title") or qb_match["name"]
+                        # Without this a stuck item reads as "downloading, 100%",
+                        # which is the single most misleading thing the agent
+                        # could say about a request that has actually failed.
+                        payload["downloading"].update(_stuck_fields(qb_match))
+            except IntegrationError:
+                pass
+
+    held_by_limit = False
+    if not on_server and pulsarr.configured:
+        limit_summary = await _fetch_limit_summary(ctx)
+        if limit_summary:
+            from app.routers.requests import _matches_title
+
+            cand_title = str(best.get("title") or title)
+            pending_items = limit_summary.get("pending_items") or []
+            wl_items = limit_summary.get("watchlist_items") or []
+            if any(_matches_title(cand_title, p.get("title") or "") for p in pending_items):
+                held_by_limit = True
+            elif (
+                not in_library
+                and is_limited_for(limit_summary, best.get("media_type"))
+                and any(_matches_title(cand_title, w.get("title") or "") for w in wl_items)
+            ):
+                held_by_limit = True
+    payload["held_by_limit"] = held_by_limit
+
+    if not on_server and not payload.get("downloading"):
+        if held_by_limit:
+            payload["note"] = (
+                "On the user's Plex watchlist, currently held because their request "
+                "limit is reached. Tell them to watch existing watchlisted items or "
+                "remove items they no longer want."
+            )
+        else:
+            payload["note"] = (
+                "Not on the server and not downloading. Offer to request it."
+                if not in_library
+                else "Tracked by the server but no file yet — nothing is downloading "
+                     "at the moment."
+            )
+    if errors:
+        payload["partial"] = f"{' and '.join(errors)} did not respond."
+
+    dl_widget: dict[str, Any] | None = None
+    raw_dl = payload.get("downloading")
+    if isinstance(raw_dl, dict):
+        dl_widget = {
+            "status": str(raw_dl.get("status") or "downloading"),
+            "progress_percent": float(raw_dl.get("progress_percent") or 0),
+            "speed": raw_dl.get("speed") or raw_dl.get("download_speed"),
+            "eta": raw_dl.get("eta"),
+            "stuck": bool(raw_dl.get("stuck")),
+            "stuck_explanation": raw_dl.get("stuck_explanation"),
+            "needs_owner": bool(raw_dl.get("needs_owner")),
+        }
+    elif isinstance(raw_dl, list) and raw_dl:
+        first_dl = raw_dl[0]
+        dl_widget = {
+            "status": str(first_dl.get("status") or "downloading"),
+            "progress_percent": float(first_dl.get("progress_percent") or 0),
+            "speed": first_dl.get("speed") or first_dl.get("download_speed"),
+            "eta": first_dl.get("eta"),
+            "stuck": bool(first_dl.get("stuck")),
+            "stuck_explanation": first_dl.get("stuck_explanation"),
+            "needs_owner": bool(first_dl.get("needs_owner")),
+        }
+
+    resolved_title = str(payload.get("title") or title)
+    if held_by_limit:
+        payload["_options"] = [
+            _opt(
+                "Αιτήματα & Watchlist" if el else "My requests & Watchlist",
+                prompt=(
+                    "Δείξε μου τα αιτήματά μου και τη watchlist μου."
+                    if el
+                    else "Show my requests and watchlist."
+                ),
+                intent="prompt",
+            ),
+            _opt(
+                "Οδηγός Watchlist" if el else "Watchlist guide",
+                prompt=(
+                    "Πώς διαχειρίζομαι τα αιτήματα στη watchlist;"
+                    if el
+                    else "How do I manage items on my watchlist?"
+                ),
+                intent="prompt",
+            ),
+            _escalate_option(
+                ctx.locale,
+                prompt=(
+                    f"Ειδοποίησε τον {settings.owner_display_name} για το όριο αιτημάτων μου ({resolved_title})."
+                    if el
+                    else f"Notify {settings.owner_display_name} about my request limit for {resolved_title}."
+                ),
+            ),
+        ]
+    elif dl_widget and dl_widget.get("stuck"):
+        dl_opts: list[dict[str, str]] = []
+        if dl_widget.get("needs_owner"):
+            dl_opts.append(
+                _escalate_option(
+                    ctx.locale,
+                    prompt=(
+                        f"Ειδοποίησε τον {settings.owner_display_name} ότι κόλλησε η λήψη για το «{resolved_title}»."
+                        if el
+                        else f"Notify {settings.owner_display_name} that the download for {resolved_title} is stuck."
+                    ),
+                )
+            )
+        dl_opts.append(
+            _opt(
+                "Κατάσταση λήψεων" if el else "Check downloads",
+                prompt="Πώς πάνε οι λήψεις μου;" if el else "Check my active downloads.",
+                intent="prompt",
+            )
+        )
+        payload["_options"] = dl_opts
+
+    widget: dict[str, Any] = {
+        "kind": "media_status",
+        "title": resolved_title,
+        "year": payload.get("year"),
+        "media_type": str(payload.get("media_type") or "movie"),
+        "poster": poster,
+        "on_server": on_server,
+        "in_library": in_library,
+        "plex_url": plex_url,
+        "resolution": payload.get("resolution"),
+        "held_by_limit": held_by_limit,
+        "downloading": dl_widget,
+    }
+    if payload.get("media_type") == "show" and non_special_seasons:
+        widget["seasons"] = non_special_seasons
+    payload["_widgets"] = [widget]
+
+    return payload
+
+
+_MEDIA_YEAR_RE = re.compile(r"\s*[\(\[]\s*((?:19|20)\d{2})\s*[\)\]]\s*")
+
+
+async def get_media_tracks(
+    ctx: ToolContext,
+    title: str,
+    media_type: str | None = None,
+    year: int | None = None,
+    season: int | None = None,
+    episode: int | None = None,
+) -> dict:
+    """Inspect Plex video, HDR/Dolby Vision, audio, and subtitle tracks for a title."""
+    el = ctx.locale == "el"
+    if not plex.configured:
+        return {"error": "Plex is not configured on this server."}
+    if not title or not title.strip():
+        return {"error": "No title was provided."}
+
+    clean_query = title.strip()
+    inferred_year = year
+    if match := _MEDIA_YEAR_RE.search(clean_query):
+        if inferred_year is None:
+            inferred_year = int(match.group(1))
+        stripped = _MEDIA_YEAR_RE.sub(" ", clean_query).strip()
+        if stripped:
+            clean_query = stripped
+
+    try:
+        hits = await plex.search(title.strip(), limit=8)
+        if not hits and clean_query != title.strip():
+            hits = await plex.search(clean_query, limit=8)
+    except IntegrationError as exc:
+        log.warning("get_media_tracks search failed for %r: %s", title, exc)
+        return {"error": "Plex is not responding right now."}
+
+    wanted_type = media_type
+    if not wanted_type and (season is not None or episode is not None):
+        wanted_type = "show"
+
+    pool = [h for h in (hits or []) if isinstance(h, dict)]
+    if wanted_type in {"movie", "show"}:
+        pool = [h for h in pool if h.get("media_type") == wanted_type]
+
+    if not pool:
+        return {
+            "found": False,
+            "title": title,
+            "note": f"'{title}' was not found in the Plex library.",
+            "_options": [
+                _opt(
+                    f"Έλεγχος «{clean_query}»" if el else f"Check {clean_query}",
+                    prompt=(
+                        f"Υπάρχει το «{clean_query}» στον server;"
+                        if el
+                        else f"Is {clean_query} on the server?"
+                    ),
+                    intent="prompt",
+                )
+            ],
+        }
+
+    from app.routers.requests import _matches_title
+
+    def _hit_score(h: dict) -> tuple[int, int, int]:
+        h_title = str(h.get("title") or "")
+        exact = 1 if h_title.strip().lower() == clean_query.lower() else 0
+        matched = 1 if (exact or _matches_title(clean_query, h_title)) else 0
+        h_year = h.get("year")
+        year_ok = 1 if (inferred_year and h_year and abs(int(h_year) - int(inferred_year)) <= 1) else 0
+        return (exact, year_ok, matched)
+
+    pool.sort(key=_hit_score, reverse=True)
+    best = pool[0]
+    rk = str(best.get("rating_key") or "")
+    resolved_type = str(best.get("media_type") or wanted_type or "movie")
+    resolved_title = str(best.get("title") or clean_query)
+    resolved_year = best.get("year") or inferred_year
+    resolved_season = int(season) if season is not None else None
+    resolved_episode = int(episode) if episode is not None else None
+
+    target_rk = rk
+    sampled_note: str | None = None
+    if resolved_type == "show":
+        if resolved_season is not None and resolved_episode is not None:
+            try:
+                ep_keys = await plex.episode_keys(rk, resolved_season, [resolved_episode])
+            except IntegrationError as exc:
+                log.warning("get_media_tracks episode lookup failed: %s", exc)
+                return {"error": "Plex could not load episode details right now."}
+            if not ep_keys:
+                return {
+                    "found": False,
+                    "title": resolved_title,
+                    "media_type": "show",
+                    "season": resolved_season,
+                    "episode": resolved_episode,
+                    "note": (
+                        f"S{resolved_season:02d}E{resolved_episode:02d} of '{resolved_title}' "
+                        "was not found on Plex."
+                    ),
+                }
+            target_rk = str(ep_keys[0])
+        else:
+            sample_season = resolved_season if resolved_season is not None else 1
+            ep_keys = []
+            try:
+                ep_keys = await plex.episode_keys(rk, sample_season, [1])
+            except IntegrationError:
+                ep_keys = []
+            if ep_keys:
+                target_rk = str(ep_keys[0])
+                resolved_season = sample_season
+                resolved_episode = 1
+                sampled_note = (
+                    f"Sampled S{resolved_season:02d}E01 since no specific episode was requested."
+                )
+
+    tracks = await plex.get_media_tracks(target_rk)
+    if tracks is None:
+        return {
+            "found": False,
+            "title": resolved_title,
+            "note": f"Could not read media tracks for '{resolved_title}' from Plex.",
+        }
+
+    video = tracks.get("video")
+    audio = list(tracks.get("audio") or [])
+    subs = list(tracks.get("subtitles") or [])
+
+    if resolved_type == "show" and (resolved_season is None or resolved_episode is None) and not (
+        video or audio or subs
+    ):
+        return {
+            "found": False,
+            "title": resolved_title,
+            "media_type": "show",
+            "note": "Specify both season and episode to inspect tracks for this TV series.",
+        }
+
+    plex_url = plex.build_plex_web_url(target_rk) if settings.plex_machine_id else None
+    is_admin = getattr(ctx.user, "role", None) == Role.ADMIN
+
+    compact_audio = [
+        {
+            k: v
+            for k, v in {
+                "language": a.get("language"),
+                "codec": a.get("codec") if is_admin else None,
+                "channels": a.get("channels"),
+                "title": a.get("title"),
+            }.items()
+            if v is not None
+        }
+        for a in audio[:12]
+    ]
+    compact_subs = [
+        {
+            k: v
+            for k, v in {
+                "language": s.get("language"),
+                "codec": s.get("codec") if is_admin else None,
+                "forced": s.get("forced") or None,
+                "external": s.get("external") or None,
+            }.items()
+            if v is not None
+        }
+        for s in subs[:20]
+    ]
+    compact_video = None
+    if isinstance(video, dict):
+        compact_video = {
+            k: v
+            for k, v in {
+                "resolution": video.get("resolution"),
+                "hdr": video.get("hdr"),
+                "dovi": video.get("dovi"),
+                "codec": video.get("codec") if is_admin else None,
+                "bitrate": video.get("bitrate") if is_admin else None,
+            }.items()
+            if v is not None
+        }
+
+    out: dict[str, Any] = {
+        "found": True,
+        "title": resolved_title,
+        "year": resolved_year,
+        "media_type": resolved_type,
+        "season": resolved_season,
+        "episode": resolved_episode,
+        "video": compact_video,
+        "audio": compact_audio,
+        "subtitles": compact_subs,
+        "note": (
+            sampled_note
+            or (
+                "An interactive tracks card is shown below. Summarize concisely without listing every track."
+            )
+        ),
+        "_widgets": [
+            {
+                "kind": "media_tracks",
+                "title": resolved_title,
+                "year": resolved_year,
+                "media_type": resolved_type,
+                "season": resolved_season,
+                "episode": resolved_episode,
+                "plex_url": plex_url,
+                "video": video,
+                "audio": audio,
+                "subtitles": subs,
+            }
+        ],
+    }
+    if not any(
+        "greek" in str(s.get("language") or "").lower()
+        or str(s.get("language_code") or "").lower() in {"el", "ell", "gre"}
+        for s in subs
+    ) and omnisub.configured:
+        out["_options"] = [
+            _opt(
+                "Έλεγχος ελληνικών υποτίτλων" if el else "Check Greek subtitles",
+                prompt=(
+                    f"Έχει ελληνικούς υπότιτλους το «{resolved_title}»;"
+                    if el
+                    else f"Does {resolved_title} have Greek subtitles?"
+                ),
+                intent="prompt",
+            )
+        ]
+    return out
+
+
+async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> dict:
+    """Recently added Plex titles and upcoming Radarr/Sonarr calendar releases."""
+    clean_kind = (kind or "both").strip().lower()
+    if clean_kind not in {"recent", "upcoming", "both"}:
+        clean_kind = "both"
+
+    want_recent = clean_kind in {"recent", "both"}
+    want_upcoming = clean_kind in {"upcoming", "both"}
+
+    async def _empty_list() -> list:
+        return []
+
+    recent_coro = (
+        plex.get_recently_added(limit=12)
+        if (want_recent and plex.configured)
+        else _empty_list()
+    )
+    radarr_coro = (
+        radarr.get_calendar(days=14)
+        if (want_upcoming and radarr.configured)
+        else _empty_list()
+    )
+    sonarr_coro = (
+        sonarr.get_calendar(days=14)
+        if (want_upcoming and sonarr.configured)
+        else _empty_list()
+    )
+
+    recent_res, radarr_res, sonarr_res = await asyncio.gather(
+        recent_coro, radarr_coro, sonarr_coro, return_exceptions=True
+    )
+
+    errors: list[str] = []
+    recently_added: list[dict[str, Any]] = []
+    if want_recent:
+        if isinstance(recent_res, Exception):
+            log.warning("get_whats_new_and_upcoming Plex recently added failed: %s", recent_res)
+            errors.append("Plex")
+        elif isinstance(recent_res, list):
+            for item in recent_res[:12]:
+                if not isinstance(item, dict):
+                    continue
+                row: dict[str, Any] = {
+                    "title": item.get("title"),
+                    "media_type": item.get("media_type"),
+                    "year": item.get("year"),
+                }
+                if added := _format_unix_iso(item.get("added_at")):
+                    row["added_at"] = added
+                recently_added.append(row)
+
+    upcoming: list[dict[str, Any]] = []
+    if want_upcoming:
+        if isinstance(radarr_res, Exception):
+            log.warning("get_whats_new_and_upcoming Radarr calendar failed: %s", radarr_res)
+            errors.append("movies calendar")
+        elif isinstance(radarr_res, list):
+            for item in radarr_res:
+                if not isinstance(item, dict):
+                    continue
+                release_date = (
+                    item.get("digitalRelease")
+                    or item.get("physicalRelease")
+                    or item.get("inCinemas")
+                )
+                upcoming.append(
+                    {
+                        "title": item.get("title"),
+                        "year": item.get("year"),
+                        "media_type": "movie",
+                        "release_date": release_date,
+                        "has_file": bool(item.get("hasFile")),
+                    }
+                )
+
+        if isinstance(sonarr_res, Exception):
+            log.warning("get_whats_new_and_upcoming Sonarr calendar failed: %s", sonarr_res)
+            errors.append("series calendar")
+        elif isinstance(sonarr_res, list):
+            for item in sonarr_res:
+                if not isinstance(item, dict):
+                    continue
+                series = item.get("series") or {}
+                upcoming.append(
+                    {
+                        "title": series.get("title") or item.get("title") or "Unknown",
+                        "episode_title": item.get("title"),
+                        "season": item.get("seasonNumber"),
+                        "episode": item.get("episodeNumber"),
+                        "year": series.get("year"),
+                        "media_type": "show",
+                        "release_date": item.get("airDateUtc") or item.get("airDate"),
+                        "has_file": bool(item.get("hasFile")),
+                    }
+                )
+
+        upcoming.sort(key=lambda entry: str(entry.get("release_date") or "9999-99-99"))
+        upcoming = upcoming[:15]
+
+    out: dict[str, Any] = {"kind": clean_kind}
+    if want_recent:
+        out["recently_added"] = recently_added
+    if want_upcoming:
+        out["upcoming"] = upcoming
+    if errors:
+        out["partial"] = f"Could not load {', '.join(errors)}."
+        out["_options"] = [_escalate_option(ctx.locale)]
+    return out
+
+
+GENERIC_DOWNLOAD_QUERIES = {
+    "all",
+    "active",
+    "downloads",
+    "download",
+    "current",
+    "everything",
+    "all downloads",
+    "active downloads",
+    "current downloads",
+    "λήψεις",
+    "λήψη",
+    "όλα",
+    "ενεργά",
+    "κατεβάσματα",
+    "κατέβασμα",
+}
+
+
+def _stuck_fields(item: dict) -> dict:
+    """The stuck verdict, in the shape the model should repeat back.
+
+    `stuck_explanation` is deliberately a whole sentence rather than a code:
+    the model has to render it in Greek or English, and a sentence survives
+    that translation where "import_failed" does not.
+    """
+    if not item.get("stuck"):
+        return {"stuck": False}
+
+    fields = {
+        "stuck": True,
+        "stuck_reason": item.get("stuck_reason"),
+        "stuck_explanation": item.get("stuck_message"),
+        "needs_owner": bool(item.get("needs_owner")),
+    }
+    if (seconds := item.get("stuck_for_seconds")) and seconds >= 3600:
+        fields["stuck_for"] = f"{int(seconds) // 3600}h"
+    return fields
+
+
+def _stuck_note(stuck: list[dict]) -> str:
+    """Tell the model what to do about stuck items, not just that they exist."""
+    titles = ", ".join((d.get("title") or d.get("name") or "?") for d in stuck[:3])
+    needs_owner = any(d.get("needs_owner") for d in stuck)
+    note = (
+        f"{len(stuck)} download(s) are stuck and will not finish on their own: {titles}. "
+        "Explain the reason in plain words, without technical terms like 'import', "
+        "'Radarr', 'Sonarr', 'seeds' or 'torrent'."
+    )
+    if needs_owner:
+        note += (
+            f" The user cannot fix this themselves — offer to notify "
+            f"{settings.owner_display_name}."
+        )
+    return note
+
+
+def _download_widget_item(item: dict) -> dict[str, Any]:
+    stuck_info = _stuck_fields(item)
+    return {
+        "title": item.get("title") or item.get("name") or "Unknown",
+        "progress_percent": float(
+            item.get("progress") if "progress" in item else item.get("progress_percent") or 0
+        ),
+        "speed": item.get("download_speed_human") or item.get("download_speed") or item.get("speed"),
+        "eta": item.get("eta_human") or item.get("eta"),
+        "state": str(item.get("state") or "downloading"),
+        "stuck": bool(stuck_info.get("stuck")),
+        "stuck_reason": stuck_info.get("stuck_reason"),
+        "stuck_explanation": stuck_info.get("stuck_explanation"),
+        "needs_owner": bool(stuck_info.get("needs_owner")),
+    }
+
+
+def _stuck_download_options(locale: str, stuck: list[dict]) -> list[dict[str, str]]:
+    el = locale == "el"
+    first_title = str(stuck[0].get("title") or stuck[0].get("name") or "?")
+    needs_owner = any(d.get("needs_owner") for d in stuck)
+    opts: list[dict[str, str]] = []
+    if needs_owner:
+        opts.append(
+            _escalate_option(
+                locale,
+                prompt=(
+                    f"Ειδοποίησε τον {settings.owner_display_name} για την κολλημένη λήψη «{first_title}»."
+                    if el
+                    else f"Notify {settings.owner_display_name} about stuck download {first_title}."
+                ),
+            )
+        )
+    else:
+        opts.append(
+            _opt(
+                "Ψάξε ξανά" if el else "Search again",
+                prompt=(
+                    f"Ψάξε ξανά το «{first_title}»."
+                    if el
+                    else f"Search again for {first_title}."
+                ),
+                intent="prompt",
+            )
+        )
+    opts.append(
+        _opt(
+            "Τα αιτήματά μου" if el else "My requests",
+            prompt="Δείξε μου τα αιτήματά μου." if el else "Show my requests.",
+            intent="prompt",
+        )
+    )
+    return opts
+
+
+async def get_download_status(ctx: ToolContext, query: str | None = None) -> dict:
+    """Current torrent downloads, speeds and ETA from qBittorrent, filtered by user privacy."""
+    el = ctx.locale == "el"
+    if not qbittorrent.configured:
+        return {"error": "Download monitoring (qBittorrent) is not configured on this server."}
+
+    from app.integrations.downloads import (
+        find_user_download,
+        get_filtered_download_telemetry,
+    )
+
+    try:
+        telemetry = await get_filtered_download_telemetry(ctx.user)
+    except IntegrationError as exc:
+        log.warning("get_download_status failed: %s", exc)
+        return {
+            "error": "The download client (qBittorrent) is not responding right now.",
+            "_options": [_escalate_option(ctx.locale)],
+        }
+
+    downloads = telemetry.get("downloads", [])
+    total_dl_speed = telemetry.get("total_download_speed_human")
+
+    clean_q = query.strip().lower() if query else ""
+    if clean_q in GENERIC_DOWNLOAD_QUERIES:
+        query = None
+
+    if query and query.strip():
+        match = await find_user_download(ctx.user, query, telemetry=telemetry)
+        if match:
+            clean_title = match.get("title") or match["name"]
+            stuck_info = _stuck_fields(match)
+            out: dict[str, Any] = {
+                "found": True,
+                "query": query,
+                "title": clean_title,
+                "progress_percent": match["progress"],
+                "download_speed": match["download_speed_human"],
+                "eta": match["eta_human"],
+                "state": match["state"],
+                "total_download_speed": total_dl_speed,
+                **stuck_info,
+                "_widgets": [
+                    {
+                        "kind": "downloads",
+                        "total_download_speed": total_dl_speed,
+                        "items": [_download_widget_item(match)],
+                    }
+                ],
+            }
+            if stuck_info.get("stuck"):
+                out["note"] = _stuck_note([match])
+                out["_options"] = _stuck_download_options(ctx.locale, [match])
+            return out
+        clean_missing_q = query.strip()
+        out_missing: dict[str, Any] = {
+            "found": False,
+            "query": query,
+            "active_downloads_count": len(downloads),
+            "active_downloads": [d.get("title") or d["name"] for d in downloads[:5]],
+            "total_download_speed": total_dl_speed,
+            "note": f"No download matching '{query}' was found for your requests.",
+            "_options": [
+                _opt(
+                    f"Έλεγχος «{clean_missing_q}»" if el else f"Check {clean_missing_q}",
+                    prompt=(
+                        f"Υπάρχει το «{clean_missing_q}» στον server;"
+                        if el
+                        else f"Is {clean_missing_q} on the server?"
+                    ),
+                    intent="prompt",
+                ),
+                _opt(
+                    "Τα αιτήματά μου" if el else "My requests",
+                    prompt="Δείξε μου τα αιτήματά μου." if el else "Show my requests.",
+                    intent="prompt",
+                ),
+            ],
+        }
+        if downloads:
+            out_missing["_widgets"] = [
+                {
+                    "kind": "downloads",
+                    "total_download_speed": total_dl_speed,
+                    "items": [_download_widget_item(d) for d in downloads],
+                }
+            ]
+        return out_missing
+
+    if not downloads:
+        return {
+            "active_downloads": [],
+            "count": 0,
+            "total_download_speed": total_dl_speed or "0 B/s",
+            "note": "You have no active downloads in progress right now."
+            if getattr(ctx.user, "role", None) != Role.ADMIN
+            else "There are no active downloads in progress right now.",
+        }
+
+    stuck = [d for d in downloads if d.get("stuck")]
+
+    payload: dict[str, Any] = {
+        "active_downloads": [
+            {
+                "name": d.get("title") or d["name"],
+                "progress_percent": d["progress"],
+                "download_speed": d["download_speed_human"],
+                "eta": d["eta_human"],
+                "state": d["state"],
+                **_stuck_fields(d),
+            }
+            for d in downloads
+        ],
+        "count": len(downloads),
+        "stuck_count": len(stuck),
+        "total_download_speed": total_dl_speed,
+        "_widgets": [
+            {
+                "kind": "downloads",
+                "total_download_speed": total_dl_speed,
+                "items": [_download_widget_item(d) for d in downloads],
+            }
+        ],
+    }
+    if stuck:
+        payload["note"] = _stuck_note(stuck)
+        payload["_options"] = _stuck_download_options(ctx.locale, stuck)
+    return payload
+
+
+async def get_playback_logs(ctx: ToolContext) -> dict:
+    """Recent Plex server log lines relevant to this user's playback.
+
+    The log is server-wide, so the filtering in `log_analysis` is not a nicety:
+    it is what makes this tool safe to expose to someone who is not the owner.
+    Lines naming another user are dropped, and IPs, tokens, emails and file
+    paths are redacted from whatever survives.
+    """
+    if not plex.configured:
+        return {"error": "Direct server access is not configured."}
+
+    is_admin = getattr(ctx.user, "role", None) == Role.ADMIN
+    own: list[str] = [ctx.user.username] if ctx.user.username else []
+    own_lower: set[str] = {ctx.user.username.strip().lower()} if ctx.user.username else set()
+    watching: str | None = None
+
+    # A user's own markers: their name, the player they are on, and the title
+    # they are watching. Without these almost nothing is attributable to them.
+    if tautulli.configured and ctx.user.tautulli_user_id:
+        try:
+            for session in await tautulli.get_user_sessions(ctx.user.tautulli_user_id):
+                watching = watching or session.get("title")
+                own.extend(
+                    str(v)
+                    for v in (
+                        session.get("title"),
+                        session.get("player"),
+                        session.get("product"),
+                        session.get("session_key"),
+                    )
+                    if v
+                )
+        except IntegrationError:
+            pass
+
+    foreign_markers: list[str] = []
+    if not is_admin:
+        seen_foreign: set[str] = set()
+
+        def _add_foreign(raw_name: str | None) -> None:
+            if not raw_name:
+                return
+            clean = str(raw_name).strip()
+            low = clean.lower()
+            if len(clean) > 1 and low not in own_lower and low not in seen_foreign:
+                seen_foreign.add(low)
+                foreign_markers.append(clean)
+
+        tautulli_users: list[dict] = []
+        if tautulli.configured:
+            try:
+                tautulli_users = await tautulli.get_users()
+            except IntegrationError:
+                tautulli_users = []
+
+        for tu in tautulli_users:
+            if not isinstance(tu, dict):
+                continue
+            if ctx.user.tautulli_user_id and str(tu.get("user_id") or "") == str(ctx.user.tautulli_user_id):
+                for key in ("username", "friendly_name"):
+                    if val := tu.get(key):
+                        clean_val = str(val).strip()
+                        if clean_val:
+                            own_lower.add(clean_val.lower())
+                            own.append(clean_val)
+
+        for row in ctx.session.exec(select(User.username)).all():
+            _add_foreign(row[0] if isinstance(row, tuple) else row)
+
+        for tu in tautulli_users:
+            if not isinstance(tu, dict):
+                continue
+            if ctx.user.tautulli_user_id and str(tu.get("user_id") or "") == str(ctx.user.tautulli_user_id):
+                continue
+            for key in ("username", "friendly_name"):
+                _add_foreign(tu.get(key))
+
+    try:
+        raw = await plex.get_server_log()
+    except IntegrationError as exc:
+        log.warning("get_playback_logs failed: %s", exc)
+        return {
+            "error": "The server logs are not reachable right now.",
+            "_options": [_escalate_option(ctx.locale)],
+        }
+
+    report = extract_relevant_lines(
+        raw,
+        own_markers=[m for m in own if len(m) > 2],
+        foreign_markers=foreign_markers,
+        admin_unfiltered=is_admin,
+    )
+
+    if not report["lines"]:
+        return {
+            "lines": [],
+            "note": (
+                "No relevant log activity in the last 30 minutes. Either the "
+                "problem is not happening right now, or it leaves no trace in "
+                "the server log. Ask them to reproduce it and try again."
+            ),
+            "_options": [_escalate_option(ctx.locale)],
+        }
+
+    out: dict[str, Any] = {
+        "lines": report["lines"],
+        "watching": watching,
+        "truncated": report["truncated"],
+        "_options": _troubleshoot_options(ctx.locale),
+    }
+    if is_admin:
+        out["reading_note"] = (
+            "Admin diagnostics mode: you may reference exact errors, codecs, bitrates, "
+            "and affected users or paths directly."
+        )
+    else:
+        out["privacy_note"] = (
+            "These lines are filtered to this user and to server-level errors, "
+            "with addresses and file paths removed. Do not speculate about "
+            "other users from them."
+        )
+        out["reading_note"] = (
+            "Explain what these mean in plain language. Never quote a raw log "
+            "line to the user and never use words like transcode, bitrate or "
+            "codec in your reply."
+        )
+    return out
+
+
+def _compact_watchlist_for_model(items: list[dict]) -> list[dict[str, Any]]:
+    return [
+        {
+            k: v
+            for k, v in {
+                "title": item.get("title"),
+                "year": item.get("year"),
+                "media_type": item.get("media_type"),
+                "status": item.get("status"),
+                "on_server": item.get("on_server"),
+            }.items()
+            if v is not None
+        }
+        for item in items[:15]
+    ]
+
+
+async def get_my_requests(ctx: ToolContext) -> dict:
+    el = ctx.locale == "el"
+    if not pulsarr.configured:
+        return {"error": "The request system is not configured on this server."}
+
+    pid = await ensure_pulsarr_user_id(ctx.user, ctx.session)
+    token = ctx.plex_token()
+
+    if not pid:
+        watchlist_fallback: list[dict] = []
+        if token:
+            try:
+                watchlist_fallback = await plex_discover.get_watchlist(token)
+            except IntegrationError:
+                watchlist_fallback = []
+        if watchlist_fallback:
+            enriched = await _enrich_watchlist_items(watchlist_fallback)
+            out_fb: dict[str, Any] = {
+                "requests": [],
+                "watchlist": _compact_watchlist_for_model(enriched),
+                "_widgets": [_build_quota_watchlist_widget(None, enriched)],
+                "note": (
+                    "This user is not yet linked to the quota system, but their Plex "
+                    "watchlist items are shown in the interactive card below."
+                ),
+            }
+            if len(enriched) > 15:
+                out_fb["watchlist_total"] = len(enriched)
+            return out_fb
+        return {
+            "requests": [],
+            "note": (
+                "This user is not yet known to the request system. That usually "
+                "resolves itself once they have requested something for the first "
+                "time."
+            ),
+        }
+
+    req_res, limit_res = await asyncio.gather(
+        pulsarr.get_user_requests(pid),
+        pulsarr.get_user_limit_summary(pid),
+        return_exceptions=True,
+    )
+    if isinstance(req_res, IntegrationError):
+        log.warning("Pulsarr requests failed: %s", req_res)
+        return {"error": "The request system is not responding right now."}
+    if isinstance(req_res, Exception):
+        log.warning("Pulsarr requests failed unexpectedly: %s", req_res)
+        return {"error": "The request system is not responding right now."}
+
+    limit_summary: dict[str, Any] | None = (
+        limit_res if isinstance(limit_res, dict) else None
+    )
+    if isinstance(limit_res, Exception):
+        log.warning("Pulsarr limit summary failed for %s: %s", pid, limit_res)
+
+    raw_watchlist = list((limit_summary or {}).get("watchlist_items") or [])
+    if not raw_watchlist and token:
+        try:
+            raw_watchlist = await plex_discover.get_watchlist(token)
+        except IntegrationError:
+            raw_watchlist = []
+
+    enriched_items = await _enrich_watchlist_items(raw_watchlist)
+    widget = _build_quota_watchlist_widget(limit_summary, enriched_items)
+
+    any_exceeded = bool((limit_summary or {}).get("any_exceeded"))
+    if any_exceeded:
+        note = (
+            "The user has reached their request limit. Explain their remaining/used "
+            "allowance and reset date (if available), and tell them to watch their "
+            "existing watchlisted items or remove items they no longer want using the "
+            "interactive watchlist card below (or ask to remove one with remove_from_watchlist)."
+        )
+    else:
+        note = (
+            "An interactive quota & watchlist card is shown below. Summarize their "
+            "status concisely in 1-2 short sentences without repeating every item."
+        )
+
+    compact_requests = [
+        {
+            k: v
+            for k, v in {
+                "title": r.get("title"),
+                "media_type": r.get("media_type"),
+                "status": r.get("status"),
+                "reason": r.get("reason"),
+                "notes": r.get("notes"),
+                "expires_at": r.get("expires_at"),
+            }.items()
+            if v is not None
+        }
+        for r in (req_res or [])[:20]
+        if isinstance(r, dict)
+    ]
+    compact_quota = _compact_quota(limit_summary)
+
+    out_req: dict[str, Any] = {
+        "requests": compact_requests,
+        "quota": compact_quota,
+        "watchlist": _compact_watchlist_for_model(enriched_items),
+        "_widgets": [widget],
+        "note": note,
+    }
+    if len(enriched_items) > 15:
+        out_req["watchlist_total"] = len(enriched_items)
+
+    if any_exceeded:
+        limit_opts: list[dict[str, str]] = []
+        removable = next((i for i in enriched_items if i.get("on_server") and i.get("title")), None)
+        if removable:
+            r_title = str(removable["title"])
+            limit_opts.append(
+                _opt(
+                    f"Αφαίρεση «{r_title}»" if el else f"Remove {r_title}",
+                    prompt=(
+                        f"Αφαίρεσε το «{r_title}» από τη watchlist μου."
+                        if el
+                        else f"Remove {r_title} from my watchlist."
+                    ),
+                    intent="prompt",
+                )
+            )
+        limit_opts.append(
+            _opt(
+                "Οδηγός Watchlist" if el else "Watchlist guide",
+                prompt=(
+                    "Πώς λειτουργεί η watchlist και τα όρια αιτημάτων;"
+                    if el
+                    else "How do watchlist requests and limits work?"
+                ),
+                intent="prompt",
+            )
+        )
+        limit_opts.append(
+            _escalate_option(
+                ctx.locale,
+                prompt=(
+                    f"Ειδοποίησε τον {settings.owner_display_name} για το όριο αιτημάτων μου."
+                    if el
+                    else f"Notify {settings.owner_display_name} about my request limit."
+                ),
+            )
+        )
+        out_req["_options"] = limit_opts
+    return out_req
+
+
+async def search_guides(ctx: ToolContext, query: str) -> dict:
+    from app.guides import get_guide, load_guides
+
+    primary_locale = (ctx.locale or settings.default_locale or "el").strip().lower()
+    all_locales = sorted({g.locale for g in load_guides().values()} | {"el", "en"})
+    ordered_locales = [primary_locale] + [loc for loc in all_locales if loc != primary_locale]
+
+    matches: list[Any] = []
+    seen_ids: set[str] = set()
+    for loc in ordered_locales:
+        for g in search_guide_docs(query, loc, limit=3):
+            if g.id in seen_ids:
+                continue
+            seen_ids.add(g.id)
+            matches.append(get_guide(g.id, primary_locale) or g)
+            if len(matches) >= 3:
+                break
+        if len(matches) >= 3:
+            break
+
+    if not matches:
+        return {
+            "guides": [],
+            "note": (
+                "No tutorial covers this. Answer from the other tools if you can, "
+                "or offer to contact the owner."
+            ),
+            "_options": [_escalate_option(ctx.locale)],
+        }
+    return {
+        "guides": [
+            {"id": g.id, "title": g.title, "locale": g.locale, "content": g.body}
+            for g in matches
+        ],
+        "note": (
+            "Follow these steps as written. Do not invent extra steps or menu names."
+        ),
+    }
+
+
+_SUBTITLES_OFF = {
+    "error": (
+        "Subtitle requests are not set up on this server. Answer from the "
+        "subtitles guide (search_guides) instead."
+    )
+}
+
+
+def _subtitle_error(exc: OmnisubError) -> dict:
+    if exc.code == "unreachable":
+        return {"error": "The subtitle service is not responding right now."}
+    if exc.code == "unauthorized":
+        return {
+            "error": (
+                "The subtitle service rejected authentication (invalid or missing API key). "
+                "Do not retry; explain that subtitles are temporarily unavailable due to server "
+                "configuration and offer to notify the owner."
+            )
+        }
+    if exc.code == "not_in_library":
+        return {
+            "found": False,
+            "note": (
+                "The subtitle service does not see this title in its library index yet. "
+                "Do NOT call check_subtitles, check_media, or request_subtitles again for this title; "
+                "explain plainly and offer to notify the owner if it was recently added."
+            ),
+        }
+    log.warning("Subtitle service error: %s", exc)
+    return {"error": "The subtitle service could not answer that right now."}
+
+
+def _subtitle_rows(result: dict) -> list[dict]:
+    rows = []
+    for entry in result.get("episodes") or []:
+        state = entry.get("state")
+        row: dict[str, Any] = {"status": state}
+        if label := subtitles.episode_label(entry):
+            row["episode"] = label
+        if why := subtitles.reason(state, entry.get("source"), entry.get("detail"), entry.get("origin")):
+            row["why"] = why
+        if state == "in_progress" and entry.get("detail"):
+            row["stage"] = entry["detail"]  # queued / extracting / translating / paused
+        if state == "available":
+            if entry.get("origin"):
+                row["origin"] = entry["origin"]  # omnisub / other / embedded
+            row["can_redo"] = subtitles.retranslatable(entry)
+        if entry.get("queue_position"):
+            row["place_in_line"] = entry["queue_position"]
+        rows.append(row)
+    return rows
+
+
+def _my_recent_requests(ctx: ToolContext, item: dict) -> list[dict]:
+    """The caller's own requests for this title, newest first — 'are mine ready?'."""
+    ext_id = item.get("tmdb_id") if item.get("media_type") == "movie" else item.get("tvdb_id")
+    if not ext_id:
+        return []
+    id_clause = (
+        SubtitleRequest.tmdb_id == ext_id
+        if item.get("media_type") == "movie"
+        else SubtitleRequest.tvdb_id == ext_id
+    )
+    rows = ctx.session.exec(
+        select(SubtitleRequest)
+        .where(SubtitleRequest.user_id == ctx.user.id, id_clause)
+        .order_by(col(SubtitleRequest.created_at).desc())
+        .limit(12)
+    ).all()
+    out = []
+    for group in subtitles.group_rows(list(rows))[:4]:
+        view = subtitles.public_group(group)
+        entry: dict[str, Any] = {
+            "request_id": view["id"],
+            "scope": "whole show" if view["whole_show"] else (
+                f"season {view['season']}" if view["season"] is not None else "movie"),
+            "status": view["status"],
+            "ready": f"{view['done']} of {view['total']}",
+            "retranslation": view["retranslate"],
+        }
+        waiting = [e for e in view["episodes"] if e["state"] in subtitles.ACTIVE_STATES]
+        if waiting:
+            entry["still_working"] = [
+                {"episode": subtitles.episode_label(e), "stage": e["state"],
+                 **({"place_in_line": e["queue_position"]} if e.get("queue_position") else {})}
+                for e in waiting[:10]
+            ]
+        failed = [e for e in view["episodes"] if e["state"] in (*subtitles.ERROR_STATES, "unavailable")]
+        if failed:
+            entry["failed_episodes"] = [
+                {"episode": subtitles.episode_label(e), "state": e["state"],
+                 **({"error": e["error"]} if e.get("error") else {})}
+                for e in failed[:10]
+            ]
+        if view.get("error"):
+            entry["error"] = view["error"]
+        if note := subtitles.throughput_note(view["throughput"]):
+            entry["why_waiting"] = note
+        out.append(entry)
+    return out
+
+
+async def check_subtitles(
+    ctx: ToolContext,
+    title: str,
+    media_type: str | None = None,
+    year: int | None = None,
+    season: int | None = None,
+    episode: int | None = None,
+) -> dict:
+    """Which Greek subtitles exist for a library title, and which can be made."""
+    if not omnisub.configured:
+        return _SUBTITLES_OFF
+    if not title or not title.strip():
+        return {"error": "No title was provided."}
+
+    items = await subtitles.find_library_titles(title, media_type, year)
+    if not items:
+        el = ctx.locale == "el"
+        return {
+            "found": False,
+            "title": title,
+            "note": (
+                "Not on the server with a downloaded file yet. Subtitles can only be "
+                "made for titles the server has — check_media can tell them whether it is "
+                "downloading or needs to be requested. Do NOT call check_subtitles or "
+                "request_subtitles again for this title in this turn."
+            ),
+            "_options": [
+                _opt(
+                    "Έλεγξε τη διαθεσιμότητα" if el else "Check availability",
+                    prompt=(
+                        f"Έλεγξε τη διαθεσιμότητα για «{title}»."
+                        if el
+                        else f"Check availability for {title}."
+                    ),
+                ),
+                _escalate_option(
+                    ctx.locale,
+                    prompt=(
+                        f"Ειδοποίησε τον {settings.owner_display_name} για τους υπότιτλους του «{title}»."
+                        if el
+                        else f"Notify {settings.owner_display_name} about subtitles for {title}."
+                    ),
+                ),
+            ],
+        }
+    item = items[0]
+    if item["media_type"] == "movie":
+        season = None
+        episode = None
+    try:
+        result = await subtitles.lookup(
+            item,
+            season,
+            [episode] if episode is not None and season is not None else None,
+        )
+    except OmnisubError as exc:
+        return _subtitle_error(exc)
+
+    payload: dict[str, Any] = {
+        "found": True,
+        "title": item["title"],
+        "year": item["year"],
+        "media_type": item["media_type"],
+        "language": subtitles.language_name(result.get("language") or omnisub.language, "en"),
+    }
+    widget_seasons: list[dict[str, Any]] | None = None
+    requestable_count = 0
+    available_count = 0
+    in_progress_count = 0
+    unavailable_count = 0
+    summary_note: str | None = None
+
+    if result.get("seasons"):
+        payload["seasons"] = [
+            {
+                "season": s["season"],
+                "downloaded_episodes": s.get("downloaded"),
+                "with_greek_subtitles": s.get("with_subtitle"),
+            }
+            for s in result["seasons"]
+        ]
+        widget_seasons = [
+            {
+                "season": s["season"],
+                "downloaded": int(s.get("downloaded") or 0),
+                "with_greek": int(s.get("with_subtitle") or 0),
+            }
+            for s in result["seasons"]
+        ]
+        available_count = sum(s["with_greek"] for s in widget_seasons)
+        requestable_count = sum(
+            max(0, s["downloaded"] - s["with_greek"]) for s in widget_seasons
+        )
+        unavailable_count = int((result.get("summary") or {}).get("unavailable") or 0)
+        payload["note"] = (
+            "Per-season overview. If the user asked for a whole show, you can call "
+            "request_subtitles with no season; if they asked for a specific season, call "
+            "check_subtitles with that season or request_subtitles directly."
+        )
+    else:
+        rows = _subtitle_rows(result)
+        payload["episodes"] = rows
+        payload["summary"] = result.get("summary") or {}
+        available_count = sum(1 for r in rows if r.get("status") == "available")
+        requestable_count = sum(1 for r in rows if r.get("status") == "requestable")
+        in_progress_count = sum(
+            1 for r in rows if r.get("status") in subtitles.ACTIVE_REQUEST_STATUSES
+        )
+        unavailable_count = sum(1 for r in rows if r.get("status") == "unavailable")
+        if unavailable_count > 0:
+            first_why = next((r.get("why") for r in rows if r.get("status") == "unavailable" and r.get("why")), None)
+            if first_why:
+                summary_note = str(first_why)
+        states = {r.get("status") for r in rows}
+        notes: list[str] = []
+        if "requestable" in states:
+            notes.append(
+                "Some/all are 'requestable': if the user wants Greek subtitles made/found, "
+                "call request_subtitles ONCE now to show the confirmation card."
+            )
+        if "available" in states:
+            notes.append(
+                "For 'available', tell them Greek subtitles are ready in the player's subtitle "
+                "menu; if they say those subtitles are bad and can_redo is true, offer "
+                "request_subtitles with retranslate=true."
+            )
+        if "unavailable" in states:
+            notes.append("Explain 'unavailable' using its 'why' field in plain words.")
+        if states & subtitles.ACTIVE_REQUEST_STATUSES:
+            notes.append("Report active progress, queue position, or why_waiting.")
+        if not notes:
+            notes.append("No actionable episodes were returned; answer the user directly without looping.")
+        payload["note"] = " ".join(notes)
+    if mine := _my_recent_requests(ctx, item):
+        payload["my_requests"] = mine
+        if not summary_note:
+            summary_note = next((m.get("why_waiting") for m in mine if m.get("why_waiting")), None)
+    if len(items) > 1:
+        payload["alternatives"] = [
+            {"title": i["title"], "year": i["year"], "media_type": i["media_type"]}
+            for i in items[1:4]
+        ]
+
+    sub_widget: dict[str, Any] = {
+        "kind": "subtitles_status",
+        "title": item["title"],
+        "year": item["year"],
+        "media_type": item["media_type"],
+        "poster": item.get("poster"),
+        "requestable_count": requestable_count,
+        "available_count": available_count,
+        "in_progress_count": in_progress_count,
+        "unavailable_count": unavailable_count,
+        "summary_note": summary_note,
+    }
+    if widget_seasons is not None:
+        sub_widget["seasons"] = widget_seasons
+    payload["_widgets"] = [sub_widget]
+    if unavailable_count > 0 and requestable_count == 0 and available_count == 0 and in_progress_count == 0:
+        owner = settings.owner_display_name
+        payload["_options"] = [
+            _escalate_option(
+                ctx.locale,
+                prompt=(
+                    f"Ειδοποίησε τον {owner} ότι οι υπότιτλοι για «{item['title']}» δεν είναι διαθέσιμοι."
+                    if ctx.locale == "el"
+                    else f"Notify {owner} that subtitles for {item['title']} are unavailable."
+                ),
+            )
+        ]
+    return payload
+
+
+def _format_download_message(
+    *,
+    el: bool,
+    is_ok: bool,
+    resolved_type: str,
+    title: str,
+    season: int | None,
+    episode: int | None,
+    res: dict[str, Any],
+) -> str:
+    if is_ok:
+        if resolved_type == "show" and season is not None and episode is not None:
+            return (
+                f"Ξεκίνησε νέα αναζήτηση για το «{title}» (S{season:02d}E{episode:02d})."
+                if el
+                else f"Started a new search for {title} (S{season:02d}E{episode:02d})."
+            )
+        if resolved_type == "show" and season is not None:
+            return (
+                f"Ξεκίνησε νέα αναζήτηση για το «{title}» (σεζόν {season})."
+                if el
+                else f"Started a new search for {title} (season {season})."
+            )
+        return (
+            f"Ξεκίνησε νέα αναζήτηση για το «{title}»."
+            if el
+            else f"Started a new search for {title}."
+        )
+    if res.get("not_in_library"):
+        return (
+            f"Το «{title}» δεν υπάρχει ακόμα στη βιβλιοθήκη του server — "
+            "τα νέα αιτήματα γίνονται μόνο μέσω της Plex Watchlist σου."
+            if el
+            else f"{title} is not in the server library yet — new requests must go through your Plex Watchlist."
+        )
+    err = res.get("error") or res.get("message") or ("Search failed." if not el else "Η αναζήτηση απέτυχε.")
+    return (
+        f"Δεν μπόρεσα να ξεκινήσω αναζήτηση για το «{title}»: {err}"
+        if el
+        else f"Could not start a search for {title}: {err}"
+    )
+
+
+async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
+    """Re-search on Radarr or Sonarr, for an exact library item the user confirmed.
+
+    `payload` is the confirmation prepared by `prepare_download_media`: it
+    carries the resolved TMDB or TVDB id, so the click acts on the title shown
+    on the card and not on whatever a fresh search would return.
+    """
+    el = ctx.locale == "el"
+    if ctx.user.role != Role.ADMIN and not getattr(ctx.user, "can_request", True):
+        return {
+            "ok": False,
+            "message": (
+                f"Τα αιτήματα είναι απενεργοποιημένα για τον λογαριασμό σου. Μίλα με τον {settings.owner_display_name}."
+                if el
+                else f"Media requests are disabled on your account. Contact {settings.owner_display_name}."
+            ),
+        }
+    resolved_type = payload["media_type"]
+    title = payload["title"]
+    year = payload.get("year")
+    season = payload.get("season")
+    episode = payload.get("episode")
+    username = ctx.user.username
+
+    try:
+        if resolved_type == "movie":
+            if not radarr.configured:
+                return _download_failure("radarr", title, "Radarr is not configured on this server.")
+            res = await radarr.add_or_search_movie(
+                term=title,
+                tmdb_id=payload.get("tmdb_id"),
+                year=year,
+                username=username,
+                search_now=True,
+            )
+            service = "radarr"
+            ext_id = str(res.get("movie_id") or "")
+            default_cmd = "MoviesSearch"
+        else:
+            if not sonarr.configured:
+                return _download_failure("sonarr", title, "Sonarr is not configured on this server.")
+            res = await sonarr.add_or_search_series(
+                term=title,
+                tvdb_id=payload.get("tvdb_id"),
+                year=year,
+                season=season,
+                episode=episode,
+                username=username,
+                search_now=True,
+            )
+            service = "sonarr"
+            ext_id = str(res.get("series_id") or "")
+            if episode is not None:
+                default_cmd = "EpisodeSearch"
+            elif season is not None:
+                default_cmd = "SeasonSearch"
+            else:
+                default_cmd = "SeriesSearch"
+
+        is_ok = bool(res.get("ok", True))
+        has_file = bool(res.get("has_file"))
+        already_existed = bool(res.get("already_existed"))
+        search_fired = bool(res.get("search_initiated", True)) and is_ok
+        resolved_title = str(res.get("title") or title)
+
+        if is_ok:
+            detail_obj: dict[str, Any] = {
+                "year": res.get("year") or year,
+                "action": res.get("action"),
+            }
+            if resolved_type != "movie":
+                detail_obj["season"] = season
+                detail_obj["episode"] = episode
+            ctx.session.add(
+                RequestAudit(
+                    user_id=ctx.user.id or 0,
+                    media_type="movie" if resolved_type == "movie" else "show",
+                    title=resolved_title,
+                    external_id=ext_id,
+                    backend=service,
+                    result="completed" if has_file else "submitted",
+                    detail=json.dumps(detail_obj),
+                )
+            )
+            ctx.session.commit()
+
+        cmd_data = res.get("command")
+        cmd_name = cmd_data.get("name") if isinstance(cmd_data, dict) else res.get("command_name")
+        if not cmd_name:
+            cmd_name = default_cmd
+        err_diag = (
+            None
+            if is_ok
+            else (res.get("error") or res.get("message") or f"{service.title()} search failed.")
+        )
+        localized_msg = _format_download_message(
+            el=el,
+            is_ok=is_ok,
+            resolved_type=resolved_type,
+            title=resolved_title,
+            season=season,
+            episode=episode,
+            res=res,
+        )
+
+        out: dict[str, Any] = {
+            "ok": is_ok,
+            "service": service,
+            "action": res.get("action"),
+            "already_existed": already_existed,
+            "title": resolved_title,
+            "year": res.get("year"),
+            "has_file": has_file,
+            "search_initiated": search_fired,
+            "not_in_library": bool(res.get("not_in_library")),
+            "message": localized_msg,
+            # Canonical F6 diagnostic fields:
+            "created_new": not already_existed if is_ok else False,
+            "already_present": already_existed,
+            "search_fired": search_fired,
+            "command_name": cmd_name if is_ok else None,
+            "monitored": bool(is_ok),
+            "error_diagnosis": err_diag,
+        }
+        if resolved_type != "movie":
+            out["season"] = season
+            out["episode"] = episode
+        return out
+
+    except Exception as exc:
+        log.warning("download_media failed for %s: %s", title, exc)
+        err_msg = str(exc)
+        svc_name = "radarr" if resolved_type == "movie" else "sonarr"
+        return {
+            "ok": False,
+            "title": title,
+            "media_type": resolved_type,
+            "service": svc_name,
+            "error": err_msg,
+            "error_diagnosis": f"Service error ({svc_name.title()}): {err_msg}",
+            "message": (
+                f"Δεν μπόρεσα να ξεκινήσω αναζήτηση για το «{title}»: {err_msg}"
+                if el
+                else f"Failed to process search for {title}: {err_msg}"
+            ),
+            "created_new": False,
+            "already_present": False,
+            "search_fired": False,
+            "command_name": None,
+            "monitored": False,
+        }
+
+
+# --------------------------------------------------------------------------
+# Write tools — phase 1: prepare a confirmation card (no side effects)
+# --------------------------------------------------------------------------
+
+def _download_failure(service: str, title: str, message: str) -> dict:
+    """The structured failure shape the chat and the UI both read."""
+    return {
+        "ok": False,
+        "service": service,
+        "title": title,
+        "error": message,
+        "error_diagnosis": message,
+        "created_new": False,
+        "already_present": False,
+        "search_fired": False,
+        "command_name": None,
+        "monitored": False,
+    }
+
+
+async def _caller_can_research_library_item(
+    ctx: ToolContext,
+    *,
+    client: Any,
+    resolved_type: str,
+    resolved_title: str,
+    library: dict[str, Any],
+    season: int | None,
+) -> bool:
+    """Allow non-admin re-search if item is missing & monitored OR owned by caller."""
+    from app.routers.requests import _matches_title, _season_missing_and_monitored
+
+    if resolved_type == "movie":
+        if bool(library.get("monitored")) and not bool(library.get("hasFile")):
+            return True
+    elif _season_missing_and_monitored(library, season):
+        return True
+
+    username = (ctx.user.username or "").strip().lower()
+    if username:
+        try:
+            user_tags = await client.get_user_tag_ids(username)
+            if user_tags & set(library.get("tags") or []):
+                return True
+        except Exception:  # noqa: BLE001 - tag outage shouldn't block remaining checks
+            pass
+
+    lib_id_str = str(library.get("id")) if library.get("id") is not None else None
+    if ctx.user.id is not None:
+        audits = ctx.session.exec(
+            select(RequestAudit).where(RequestAudit.user_id == ctx.user.id)
+        ).all()
+        for audit in audits:
+            if audit.result in {"cancelled", "rejected"}:
+                continue
+            if lib_id_str and audit.external_id == lib_id_str:
+                return True
+            if resolved_title and _matches_title(audit.title, resolved_title):
+                return True
+
+    if token := ctx.plex_token():
+        try:
+            watchlist = await plex_discover.get_watchlist(token)
+            for w in watchlist or []:
+                if resolved_title and _matches_title(w.get("title") or "", resolved_title):
+                    return True
+        except Exception:  # noqa: BLE001
+            pass
+
+    return False
+
+
+async def prepare_download_media(
+    ctx: ToolContext,
+    title: str,
+    media_type: str | None = None,
+    year: int | None = None,
+    season: int | None = None,
+    episode: int | None = None,
+) -> dict:
+    """Resolve the exact Radarr or Sonarr library item a re-search would touch.
+
+    Read-only. Refuses titles that are not yet in the server library (those
+    must go through the user's Plex Watchlist via `request_media`), and for
+    non-admin callers verifies item ownership or missing-and-monitored state.
+    """
+    el = ctx.locale == "el"
+    owner = settings.owner_display_name
+    if ctx.user.role != Role.ADMIN and not getattr(ctx.user, "can_request", True):
+        return {
+            "ok": False,
+            "error": (
+                f"Τα αιτήματα είναι απενεργοποιημένα για τον λογαριασμό σου. Μίλα με τον {owner}."
+                if el
+                else f"Media requests are disabled on your account. Contact {owner}."
+            ),
+            "_options": [
+                _escalate_option(
+                    ctx.locale,
+                    prompt=(
+                        f"Ζήτησε από τον {owner} να ενεργοποιήσει τα αιτήματα για τον λογαριασμό μου."
+                        if el
+                        else f"Ask {owner} to enable media requests on my account."
+                    ),
+                )
+            ],
+        }
+    resolved_type = media_type
+    if not resolved_type:
+        if season is not None or episode is not None:
+            resolved_type = "show"
+        else:
+            rad_cand = await radarr.lookup(title) if radarr.configured else []
+            son_cand = await sonarr.lookup(title) if sonarr.configured else []
+            resolved_type = "show" if son_cand and not rad_cand else "movie"
+
+    if resolved_type == "movie":
+        service, client = "radarr", radarr
+    else:
+        service, client = "sonarr", sonarr
+
+    if not client.configured:
+        return _download_failure(service, title, f"{service.title()} is not configured on this server.")
+
+    try:
+        candidates = await client.lookup(title)
+    except IntegrationError as exc:
+        return _download_failure(service, title, str(exc))
+
+    if year:
+        exact = [c for c in candidates if c.get("year") == year]
+        if exact:
+            candidates = exact
+    if not candidates:
+        return _download_failure(service, title, f"Not found on {service.title()} lookup for {title}.")
+
+    best = candidates[0]
+    resolved_title = best.get("title") or title
+    if resolved_type == "movie":
+        ext_key = "tmdb_id"
+        ext_id = best.get("tmdbId")
+        library = await radarr.get_by_external_id(ext_id) if ext_id else None
+    else:
+        ext_key = "tvdb_id"
+        ext_id = best.get("tvdbId")
+        library = await sonarr.get_by_external_id(ext_id) if ext_id else None
+
+    if library is None:
+        limit_summary = await _fetch_limit_summary(ctx)
+        if is_limited_for(limit_summary, resolved_type):
+            raw_watchlist = list((limit_summary or {}).get("watchlist_items") or [])
+            if not raw_watchlist and (token := ctx.plex_token()):
+                try:
+                    raw_watchlist = await plex_discover.get_watchlist(token)
+                except IntegrationError:
+                    raw_watchlist = []
+            enriched_items = await _enrich_watchlist_items(raw_watchlist)
+            widget = _build_quota_watchlist_widget(
+                limit_summary,
+                enriched_items,
+                focus_media_type=resolved_type,
+            )
+            return {
+                "ok": False,
+                "blocked_by_limit": True,
+                "service": service,
+                "title": resolved_title,
+                "quota": limit_summary,
+                "_widgets": [widget],
+                "error_diagnosis": (
+                    "Έχεις φτάσει το όριο αιτημάτων σου."
+                    if el
+                    else "You have reached your current request limit."
+                ),
+                "created_new": False,
+                "already_present": False,
+                "search_fired": False,
+                "command_name": None,
+                "monitored": False,
+                "note": (
+                    "User hit their Pulsarr limit. Do NOT force download. Explain they "
+                    "should watch their existing watchlisted items or remove items from "
+                    "their watchlist using the interactive card below."
+                ),
+                "_options": [
+                    _opt(
+                        "Δες τα αιτήματά μου" if el else "View my requests",
+                        prompt=(
+                            "Δείξε μου τα αιτήματα και τη Watchlist μου."
+                            if el
+                            else "Show my requests and Watchlist."
+                        ),
+                    ),
+                    _escalate_option(
+                        ctx.locale,
+                        prompt=(
+                            f"Ειδοποίησε τον {owner} για το όριο αιτημάτων μου ({resolved_title})."
+                            if el
+                            else f"Notify {owner} about my request limit for {resolved_title}."
+                        ),
+                    ),
+                ],
+            }
+        return {
+            "ok": False,
+            "not_in_library": True,
+            "service": service,
+            "title": resolved_title,
+            "error_diagnosis": "Not in library yet — must be requested via Plex Watchlist.",
+            "created_new": False,
+            "already_present": False,
+            "search_fired": False,
+            "command_name": None,
+            "monitored": False,
+            "note": (
+                "Title is not in the server library yet. Requests must go through "
+                "Plex Watchlist — call request_media instead if the user wants to request it."
+            ),
+            "_options": [
+                _opt(
+                    "Ζήτησέ το μέσω Watchlist" if el else "Request via Watchlist",
+                    prompt=(
+                        f"Ζήτησε το «{resolved_title}»."
+                        if el
+                        else f"Request {resolved_title}."
+                    ),
+                ),
+                _escalate_option(ctx.locale),
+            ],
+        }
+
+    if ctx.user.role != Role.ADMIN and not await _caller_can_research_library_item(
+        ctx,
+        client=client,
+        resolved_type=resolved_type,
+        resolved_title=resolved_title,
+        library=library,
+        season=season,
+    ):
+        return {
+            "ok": False,
+            "not_allowed": True,
+            "service": service,
+            "title": resolved_title,
+            "error_diagnosis": (
+                "Αυτός ο τίτλος δεν ανήκει στα αιτήματά σου και δεν λείπει/παρακολουθείται."
+                if el
+                else "This title is not one of your requests and is not a missing monitored item."
+            ),
+            "created_new": False,
+            "already_present": True,
+            "search_fired": False,
+            "command_name": None,
+            "monitored": bool(library.get("monitored")),
+            "note": (
+                "Refused by policy: non-admin users can only re-search titles they own "
+                "(Plex Watchlist, Arr user tag, or RequestAudit) or items already missing "
+                "and monitored in Radarr/Sonarr. Suggest using `request_media` (Plex "
+                "Watchlist) or contacting the server owner."
+            ),
+            "_options": [
+                _opt(
+                    "Αίτημα μέσω Watchlist" if el else "Request via Watchlist",
+                    prompt=(
+                        f"Ζήτησε το «{resolved_title}» μέσω Plex Watchlist."
+                        if el
+                        else f"Please request {resolved_title} via Plex Watchlist."
+                    ),
+                ),
+                _escalate_option(
+                    ctx.locale,
+                    prompt=(
+                        f"Ειδοποίησε τον {owner} να ελέγξει/ψάξει ξανά το «{resolved_title}»."
+                        if el
+                        else f"Ask {owner} to check/re-search {resolved_title}."
+                    ),
+                ),
+            ],
+        }
+
+    confirm_label = "Ψάξε ξανά" if el else "Search again"
+    return {
+        "confirmation": {
+            "kind": "download_media",
+            "media_type": resolved_type,
+            "title": resolved_title,
+            "year": best.get("year") or year,
+            ext_key: ext_id,
+            "season": season,
+            "episode": episode,
+            "in_library": True,
+        },
+        "confirm_button_label": confirm_label,
+        "note": _confirm_note(
+            confirm_label,
+            "Do NOT say it has been added or searched yet.",
+        ),
+    }
+
+
+async def prepare_request_media(
+    ctx: ToolContext,
+    title: str,
+    media_type: str | None = None,
+    year: int | None = None,
+) -> dict:
+    """Resolve a title to concrete Plex Discover candidates.
+
+    Read-only. Nothing reaches the watchlist until the user clicks confirm.
+    """
+    if not getattr(ctx.user, "can_request", True):
+        el = ctx.locale == "el"
+        owner = settings.owner_display_name
+        return {
+            "error": (
+                f"Τα αιτήματα είναι απενεργοποιημένα για τον λογαριασμό σου. Μίλα με τον {owner} αν χρειάζεσαι πρόσβαση."
+                if el
+                else f"Media requests are disabled on your account. Contact {owner} if you need access."
+            ),
+            "_options": [
+                _escalate_option(
+                    ctx.locale,
+                    prompt=(
+                        f"Ζήτησε από τον {owner} να ενεργοποιήσει τα αιτήματα για τον λογαριασμό μου."
+                        if el
+                        else f"Ask {owner} to enable media requests on my account."
+                    ),
+                )
+            ],
+        }
+
+    token = ctx.plex_token()
+    if not token:
+        return {
+            "error": (
+                "This user's Plex account is no longer linked, so a request cannot "
+                "be submitted for them. Ask them to sign out and sign in again."
+            )
+        }
+
+    query = f"{title} {year}" if year else title
+    try:
+        candidates = await plex_discover.search(query, token, media_type=media_type)
+    except IntegrationError as exc:
+        log.warning("Discover search failed for %r: %s", title, exc)
+        return {"error": "Plex search is not responding right now."}
+
+    if not candidates:
+        return {
+            "error": (
+                f"Nothing on Plex matches '{title}'. Ask the user to check the "
+                "spelling or give the original title."
+            )
+        }
+
+    if year:
+        exact = [c for c in candidates if c.get("year") == year]
+        if exact:
+            candidates = exact
+
+    cand_slice = candidates[:5]
+    cand_media_type = media_type or (cand_slice[0].get("media_type") if cand_slice else None)
+    confirm_label = "Προσθήκη στη Watchlist" if ctx.locale == "el" else "Add to Watchlist"
+
+    confirmation: dict[str, Any] = {
+        "kind": "request_media",
+        "candidates": cand_slice,
+    }
+    out: dict[str, Any] = {
+        "confirmation": confirmation,
+        "candidates": cand_slice,
+        "confirm_button_label": confirm_label,
+    }
+
+    limit_summary = await _fetch_limit_summary(ctx)
+    if is_limited_for(limit_summary, cand_media_type):
+        meter = _pick_exceeded_meter(limit_summary, cand_media_type)
+        confirmation["quota_warning"] = {
+            "exceeded": bool(meter.get("exceeded")),
+            "used": int(meter.get("used") or 0),
+            "limit": meter.get("limit"),
+            "reset_date": meter.get("reset_date"),
+            "watchlist_cap_exceeded": bool(meter.get("watchlist_cap_exceeded")),
+        }
+        raw_watchlist = list((limit_summary or {}).get("watchlist_items") or [])
+        if not raw_watchlist:
+            try:
+                raw_watchlist = await plex_discover.get_watchlist(token)
+            except IntegrationError:
+                raw_watchlist = []
+        enriched_items = await _enrich_watchlist_items(raw_watchlist)
+        out["_widgets"] = [
+            _build_quota_watchlist_widget(
+                limit_summary,
+                enriched_items,
+                focus_media_type=cand_media_type,
+            )
+        ]
+        out["quota_warning"] = confirmation["quota_warning"]
+        out["note"] = _confirm_note(
+            confirm_label,
+            "The user has hit their current request limit (check quota_warning for "
+            "used/limit and reset_date). Tell them clearly they should watch their "
+            "existing watchlisted items or remove items they no longer want using the "
+            "watchlist card below — if they still add this one, it will wait on their "
+            "watchlist until a slot frees up. Do NOT say the request has been sent.",
+        )
+    else:
+        out["note"] = _confirm_note(
+            confirm_label,
+            "Do NOT say the request has been sent.",
+        )
+
+    return out
+
+
+async def prepare_remove_from_watchlist(
+    ctx: ToolContext,
+    title: str,
+    media_type: str | None = None,
+    year: int | None = None,
+) -> dict:
+    """Resolve an item on the caller's Plex watchlist for removal confirmation."""
+    token = ctx.plex_token()
+    if not token:
+        return {
+            "error": (
+                "This user's Plex account is no longer linked, so their watchlist "
+                "cannot be updated. Ask them to sign out and sign in again."
+            )
+        }
+
+    try:
+        watchlist = await plex_discover.get_watchlist(token)
+    except IntegrationError as exc:
+        log.warning("Watchlist fetch failed for %s: %s", ctx.user.username, exc)
+        return {"error": "Plex watchlist is not responding right now."}
+
+    if not watchlist:
+        return {"error": "Your Plex watchlist is currently empty."}
+
+    from app.routers.requests import _matches_title, _normalize_title, _type_matches
+
+    norm_query = _normalize_title(title)
+    scored: list[tuple[tuple[int, int, int], dict]] = []
+    for item in watchlist:
+        item_title = str(item.get("title") or "")
+        if not item_title:
+            continue
+        norm_item = _normalize_title(item_title)
+        exact = 1 if norm_item == norm_query else 0
+        matched = exact or (1 if _matches_title(title, item_title) else 0)
+        if not matched:
+            continue
+        type_ok = 1 if (not media_type or _type_matches(media_type, item.get("media_type"))) else 0
+        year_ok = 1 if (year and item.get("year") and abs(int(item["year"]) - int(year)) <= 1) else 0
+        scored.append(((exact, type_ok, year_ok), item))
+
+    if not scored:
+        return {
+            "error": f"'{title}' was not found on your Plex watchlist.",
+            "watchlist_titles": [str(w.get("title")) for w in watchlist[:10] if w.get("title")],
+        }
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    best = scored[0][1]
+
+    confirm_label = "Αφαίρεση από Watchlist" if ctx.locale == "el" else "Remove from Watchlist"
+    return {
+        "confirmation": {
+            "kind": "remove_from_watchlist",
+            "title": best.get("title") or title,
+            "year": best.get("year"),
+            "media_type": best.get("media_type") or media_type or "movie",
+            "rating_key": str(best.get("rating_key") or ""),
+            "thumb": best.get("thumb"),
+        },
+        "confirm_button_label": confirm_label,
+        "note": _confirm_note(
+            confirm_label,
+            "Do NOT say it has been removed yet.",
+        ),
+    }
+
+
+async def prepare_contact_owner(ctx: ToolContext, summary: str) -> dict:
+    """Assemble the escalation payload, including live diagnostics.
+
+    Attaching the diagnosis here is what turns "plex is broken" into a report
+    the owner can act on without a round of questions.
+    """
+    diagnostics: dict[str, Any] = {}
+
+    if tautulli.configured and ctx.user.tautulli_user_id:
+        try:
+            diagnostics["sessions"] = await tautulli.get_user_sessions(
+                ctx.user.tautulli_user_id
+            )
+        except IntegrationError:
+            diagnostics["sessions"] = []
+        try:
+            diagnostics["server_load"] = await tautulli.get_server_load()
+        except IntegrationError:
+            pass
+
+    severity = "ok"
+    for session in diagnostics.get("sessions", []):
+        level = (session.get("diagnosis") or {}).get("severity", "ok")
+        if level == "problem":
+            severity = "problem"
+            break
+        if level == "degraded":
+            severity = "degraded"
+
+    transcript = None
+    if ctx.conversation_id:
+        msgs = ctx.session.exec(
+            select(Message)
+            .where(Message.conversation_id == ctx.conversation_id)
+            .order_by(col(Message.id).desc())
+            .limit(6)
+        ).all()
+        if msgs:
+            transcript = "\n".join(
+                f"{m.role.value}: {m.content[:150]}" for m in reversed(msgs)
+            )
+
+    confirm_label = (
+        f"Αποστολή στον {settings.owner_display_name}"
+        if ctx.locale == "el"
+        else f"Send to {settings.owner_display_name}"
+    )
+    return {
+        "confirmation": {
+            "kind": "contact_owner",
+            "summary": summary,
+            "severity": severity,
+            "diagnostics": diagnostics,
+            "transcript": transcript,
+        },
+        "confirm_button_label": confirm_label,
+        "note": _confirm_note(
+            confirm_label,
+            "Do NOT say the owner has been contacted yet.",
+        ),
+    }
+
+
+async def prepare_request_subtitles(
+    ctx: ToolContext,
+    title: str,
+    media_type: str | None = None,
+    year: int | None = None,
+    season: int | None = None,
+    episodes: list[int] | None = None,
+    retranslate: bool = False,
+) -> dict:
+    """Work out exactly what a subtitle request would cover, for the card.
+
+    Read-only. The card lists only episodes that will actually be worked on, so
+    the click that follows never asks Omnisub for something already there — or,
+    for a retranslation, for something that cannot be redone.
+    """
+    if not omnisub.configured:
+        return _SUBTITLES_OFF
+
+    items = await subtitles.find_library_titles(title, media_type, year)
+    if not items:
+        return {
+            "error": (
+                f"'{title}' is not on the server with a downloaded file yet, so no subtitles "
+                "can be made for it. Do NOT call check_subtitles or request_subtitles again; "
+                "offer to request the title itself first."
+            )
+        }
+    item = items[0]
+    if item["media_type"] == "movie":
+        season = None
+        episodes = None
+    retranslate = bool(retranslate)
+    confirm_label = (
+        ("Νέα μετάφραση" if ctx.locale == "el" else "Translate again")
+        if retranslate
+        else ("Ναι, φτιάξε τους" if ctx.locale == "el" else "Make subtitles")
+    )
+    card_item = {k: item.get(k) for k in ("media_type", "title", "year", "tmdb_id", "tvdb_id", "poster")}
+    sent_note = _confirm_note(
+        confirm_label,
+        "Do NOT say the subtitles are being made yet, and do NOT call any further tools.",
+    )
+
+    if item["media_type"] == "show" and season is None:
+        downloaded = [s for s in item["seasons"] if s["episode_file_count"]]
+        if len(downloaded) == 1:
+            season = downloaded[0]["season"]
+        else:
+            return await _prepare_whole_show(
+                item, card_item, retranslate, sent_note, confirm_label
+            )
+
+    try:
+        result = await subtitles.lookup(item, season, episodes or None)
+    except OmnisubError as exc:
+        return _subtitle_error(exc)
+    rows = result.get("episodes") or []
+    base = {
+        "kind": "request_subtitles",
+        "item": card_item,
+        "season": season if item["media_type"] == "show" else None,
+        "language": result.get("language") or omnisub.language,
+    }
+
+    if retranslate:
+        redo = [e for e in rows if subtitles.retranslatable(e)]
+        gaps = [e for e in rows if e.get("state") == "requestable"]
+        if not redo:
+            return {
+                "nothing_to_redo": True,
+                "title": item["title"],
+                "episodes": _subtitle_rows(result),
+                "note": (
+                    "None of these can be translated again — explain why from each "
+                    "episode's status (no English subtitle to start from, or no Greek yet: "
+                    "then a normal request fits). Do not say a request was made."
+                ),
+            }
+        chosen = redo + gaps
+        numbers = sorted(e["episode"] for e in chosen if e.get("episode") is not None)
+        skipped = Counter(e.get("state") for e in rows if e not in chosen)
+        return {
+            "confirmation": {
+                **base,
+                "episodes": numbers or None,
+                "retranslate": True,
+                "skipped": dict(skipped),
+                "redo": len(redo),
+                "gaps": len(gaps),
+                "replaces_other": sum(1 for e in redo if e.get("origin") == "other"),
+                "beside_embedded": sum(1 for e in redo if e.get("origin") == "embedded"),
+            },
+            "confirm_button_label": confirm_label,
+            "will_retranslate": len(redo),
+            "will_also_fill": len(gaps),
+            "note": sent_note,
+        }
+
+    requestable = [e for e in rows if e.get("state") == "requestable"]
+    if not requestable:
+        out: dict[str, Any] = {
+            "nothing_to_request": True,
+            "title": item["title"],
+            "episodes": _subtitle_rows(result),
+            "note": (
+                "Nothing here can be requested — explain why from each episode's "
+                "status. Do not say a request was made."
+            ),
+        }
+        available = [e for e in rows if e.get("state") == "available"]
+        if available:
+            out["already_available"] = True
+            out["can_redo"] = any(subtitles.retranslatable(e) for e in available)
+            out["note"] = (
+                "They already have Greek subtitles: say so and where they came from. "
+                "Ask whether something is wrong with them. Only if they say the "
+                "translation is bad, and can_redo is true, offer a new translation "
+                "(request_subtitles with retranslate=true). If the problem is timing, "
+                "walk them through the subtitle offset instead. Do not say a request was made."
+            )
+        return out
+
+    skipped = Counter(e.get("state") for e in rows if e.get("state") != "requestable")
+    numbers = [e["episode"] for e in requestable if e.get("episode") is not None]
+    return {
+        "confirmation": {**base, "episodes": numbers or None, "skipped": dict(skipped)},
+        "confirm_button_label": confirm_label,
+        "will_request": len(requestable),
+        "note": sent_note,
+    }
+
+
+async def _prepare_whole_show(
+    item: dict,
+    card_item: dict,
+    retranslate: bool,
+    sent_note: str,
+    confirm_label: str = "Make subtitles",
+) -> dict:
+    """The card for every season of a show at once."""
+    try:
+        plan = await subtitles.show_plan(item, retranslate)
+    except OmnisubError as exc:
+        return _subtitle_error(exc)
+    if not plan:
+        return {
+            "nothing_to_request": True,
+            "title": item["title"],
+            "already_available": not retranslate,
+            "note": (
+                "Every downloaded episode already has Greek subtitles. Say so; if they "
+                "say those are bad, offer a new translation (retranslate=true)."
+                if not retranslate
+                else "Nothing of this show is downloaded, so nothing can be translated again."
+            ),
+        }
+    total = sum(p["episodes"] for p in plan)
+    return {
+        "confirmation": {
+            "kind": "request_subtitles",
+            "item": card_item,
+            "season": None,
+            "episodes": None,
+            "whole_show": True,
+            "retranslate": retranslate,
+            "seasons": [{"season": p["season"], "episodes": p["episodes"]} for p in plan],
+            "total": total,
+            "language": omnisub.language,
+            "skipped": {},
+        },
+        "confirm_button_label": confirm_label,
+        "seasons": len(plan),
+        "episodes": total,
+        "note": sent_note + (
+            " For a retranslation the exact list is settled when it starts; episodes with "
+            "nothing to translate from keep their current subtitles." if retranslate else ""
+        ),
+    }
+
+
+async def prepare_fix_subtitle_timing(
+    ctx: ToolContext,
+    title: str,
+    direction: str,
+    amount_ms: int,
+    media_type: str | None = None,
+    year: int | None = None,
+    season: int | None = None,
+    episode: int | None = None,
+) -> dict:
+    """Check there is a Greek subtitle file to move, and build the card."""
+    if not omnisub.configured:
+        return _SUBTITLES_OFF
+    if direction not in ("early", "late"):
+        return {"error": "direction must be 'early' or 'late' — ask which it was."}
+    try:
+        amount = abs(int(amount_ms))
+    except (TypeError, ValueError):
+        amount = 0
+    if not 50 <= amount <= 60_000:
+        return {"error": "Ask how far off they were — between 0.05 and 60 seconds."}
+
+    items = await subtitles.find_library_titles(title, media_type, year)
+    if not items:
+        return {"error": f"'{title}' is not on the server."}
+    item = items[0]
+    if item["media_type"] == "show" and (season is None or episode is None):
+        return {"error": "Ask which season and episode — a timing fix is for one episode at a time."}
+
+    try:
+        result = await subtitles.lookup(item, season, [episode] if item["media_type"] == "show" else None)
+    except OmnisubError as exc:
+        return _subtitle_error(exc)
+    entry = next(iter(result.get("episodes") or []), None)
+    if not entry or entry.get("state") != "available" or str(entry.get("detail") or "").startswith("embedded_"):
+        return {
+            "error": (
+                "There is no Greek subtitle file next to this video to move (subtitles inside "
+                "the video file can't be shifted). The player's offset still works for them."
+            )
+        }
+
+    confirm_label = "Διόρθωση για όλους" if ctx.locale == "el" else "Fix for everyone"
+    return {
+        "confirmation": {
+            "kind": "fix_subtitle_timing",
+            "item": {k: item.get(k) for k in ("media_type", "title", "year", "tmdb_id", "tvdb_id", "poster")},
+            "season": season if item["media_type"] == "show" else None,
+            "episode": episode if item["media_type"] == "show" else None,
+            "direction": direction,
+            "amount_ms": amount,
+        },
+        "confirm_button_label": confirm_label,
+        "note": _confirm_note(
+            confirm_label,
+            "After confirming, the subtitles move for everyone, so they should set the player's offset back to 0.",
+        ),
+    }
+
+
+# --------------------------------------------------------------------------
+# Write tools — phase 2: execute, only after an explicit user click
+# --------------------------------------------------------------------------
+
+async def execute_request_media(ctx: ToolContext, choice: dict) -> dict:
+    """Add the chosen title to the user's own Plex watchlist.
+
+    Pulsarr ingests the watchlist and applies the owner's routing rules, quotas
+    and approval workflow — none of which is duplicated here.
+    """
+    from app.models import RequestAudit  # local import avoids a cycle at import time
+
+    el = ctx.locale == "el"
+    if not getattr(ctx.user, "can_request", True):
+        owner = settings.owner_display_name
+        return {
+            "ok": False,
+            "message": (
+                f"Τα αιτήματα είναι απενεργοποιημένα για τον λογαριασμό σου. Μίλα με τον {owner}."
+                if el
+                else f"Media requests are disabled on your account. Contact {owner}."
+            ),
+        }
+
+    token = ctx.plex_token()
+    if not token:
+        return {
+            "ok": False,
+            "message": (
+                "Ο λογαριασμός σου στο Plex δεν είναι πια συνδεδεμένος. Κάνε ξανά σύνδεση."
+                if el
+                else "Your Plex account is no longer linked. Please sign in again."
+            ),
+        }
+
+    rating_key = str(choice.get("rating_key") or "")
+    title = str(choice.get("title") or "Unknown")
+    if not rating_key:
+        return {
+            "ok": False,
+            "message": (
+                "Αυτή η επιλογή δεν ήταν έγκυρη."
+                if el
+                else "That selection was not valid."
+            ),
+        }
+
+    try:
+        await plex_discover.add_to_watchlist(rating_key, token)
+        result, detail = "submitted", None
+    except IntegrationError as exc:
+        log.warning("Watchlist add failed for %s: %s", title, exc)
+        result, detail = "error", str(exc)
+
+
+    detail_obj = {}
+    if choice.get("year") is not None:
+        detail_obj["year"] = choice.get("year")
+    if choice.get("thumb"):
+        detail_obj["thumb"] = choice.get("thumb")
+    audit_detail = detail if result == "error" else (json.dumps(detail_obj) if detail_obj else None)
+
+    ctx.session.add(
+        RequestAudit(
+            user_id=ctx.user.id or 0,
+            media_type=str(choice.get("media_type") or "movie"),
+            title=title,
+            external_id=rating_key,
+            backend="pulsarr",
+            result=result,
+            detail=audit_detail,
+        )
+    )
+    ctx.session.commit()
+
+    if result == "error":
+        return {
+            "ok": False,
+            "message": (
+                f"Δεν μπόρεσα να προσθέσω το «{title}» στη watchlist σου. Δοκίμασε ξανά."
+                if el
+                else f"Could not add {title} to your watchlist. Please try again."
+            ),
+        }
+
+    if result == "completed":
+        return {
+            "ok": True,
+            "title": title,
+            "message": (
+                f"Καλά νέα! Το «{title}» υπάρχει ήδη στη βιβλιοθήκη του server και "
+                "μπορείς να το δεις τώρα στο Plex. Το πρόσθεσα και στη watchlist σου "
+                "για να το βρίσκεις εύκολα."
+                if el
+                else (
+                    f"Great news! {title} is already downloaded and available in the "
+                    "server library on Plex. It has also been added to your watchlist "
+                    "so you can easily find it."
+                )
+            ),
+        }
+
+    msg = (
+        f"Το «{title}» μπήκε στη watchlist σου στο Plex. Ο server παίρνει αυτόματα "
+        "ό,τι υπάρχει εκεί — θα το δεις να εμφανίζεται μόλις βρεθεί και κατέβει."
+        if el
+        else (
+            f"{title} has been added to your Plex watchlist. The server picks up "
+            "watchlist items automatically — you will see it appear once it has "
+            "been found and downloaded."
+        )
+    )
+
+    limit_summary = await _fetch_limit_summary(ctx)
+    if is_limited_for(limit_summary, choice.get("media_type")):
+        meter = _pick_exceeded_meter(limit_summary, choice.get("media_type"))
+        reset_date = meter.get("reset_date")
+        reset_hint_el = f" (ή όταν ανανεωθεί το όριο στις {reset_date})" if reset_date else ""
+        reset_hint_en = f" (or when your limit resets on {reset_date})" if reset_date else ""
+        msg += (
+            f" Σημείωση: έχεις φτάσει το όριο αιτημάτων σου, οπότε θα περιμένει στη watchlist "
+            f"μέχρι να δεις όσα έχεις ήδη ή να αφαιρέσεις κάποιο{reset_hint_el}."
+            if el
+            else (
+                f" Note: you have reached your request limit, so it will wait on your watchlist "
+                f"until you watch existing watchlisted items or remove one{reset_hint_en}."
+            )
+        )
+
+    return {
+        "ok": True,
+        "title": title,
+        "message": msg,
+    }
+
+
+async def execute_remove_from_watchlist(ctx: ToolContext, payload: dict) -> dict:
+    """Remove a confirmed title from the user's own Plex watchlist."""
+    el = ctx.locale == "el"
+    token = ctx.plex_token()
+    if not token:
+        return {
+            "ok": False,
+            "message": (
+                "Ο λογαριασμός σου στο Plex δεν είναι πια συνδεδεμένος. Κάνε ξανά σύνδεση."
+                if el
+                else "Your Plex account is no longer linked. Please sign in again."
+            ),
+        }
+
+    rating_key = str(payload.get("rating_key") or "")
+    title = str(payload.get("title") or "Unknown")
+    if not rating_key:
+        return {
+            "ok": False,
+            "message": (
+                "Αυτή η επιλογή δεν ήταν έγκυρη."
+                if el
+                else "That selection was not valid."
+            ),
+        }
+
+    try:
+        await plex_discover.remove_from_watchlist(rating_key, token)
+    except IntegrationError as exc:
+        log.warning("Watchlist remove failed for %s: %s", title, exc)
+        return {
+            "ok": False,
+            "message": (
+                f"Δεν μπόρεσα να αφαιρέσω το «{title}» από τη watchlist σου. Δοκίμασε ξανά."
+                if el
+                else f"Could not remove {title} from your watchlist. Please try again."
+            ),
+        }
+
+    audits = list(
+        ctx.session.exec(
+            select(RequestAudit)
+            .where(RequestAudit.user_id == ctx.user.id)
+            .where(RequestAudit.external_id == rating_key)
+        ).all()
+    )
+    if not audits:
+        from app.routers.requests import _matches_title
+
+        for audit in ctx.session.exec(
+            select(RequestAudit).where(RequestAudit.user_id == ctx.user.id)
+        ).all():
+            if audit.result not in {"cancelled", "rejected", "completed"} and _matches_title(
+                audit.title, title
+            ):
+                audits.append(audit)
+
+    for audit in audits:
+        audit.result = "cancelled"
+        ctx.session.add(audit)
+    ctx.session.commit()
+
+    for meth in ("get_user_watchlist", "get_quota_status"):
+        fn = getattr(pulsarr, meth, None)
+        if fn is not None and hasattr(fn, "cache_clear"):
+            fn.cache_clear()
+
+    return {
+        "ok": True,
+        "title": title,
+        "message": (
+            f"Το «{title}» αφαιρέθηκε από τη watchlist σου στο Plex."
+            if el
+            else f"{title} has been removed from your Plex watchlist."
+        ),
+    }
+
+
+async def execute_request_subtitles(ctx: ToolContext, payload: dict) -> dict:
+    """File the confirmed subtitle request (a season, episodes, a movie or a whole show)."""
+    item = payload.get("item") or {}
+    retranslate = bool(payload.get("retranslate"))
+    try:
+        if payload.get("whole_show"):
+            rows, responses = await subtitles.submit_show(ctx.session, ctx.user, item, retranslate)
+            message = subtitles.show_outcome_message(rows, responses, ctx.locale)
+        else:
+            row, response = await subtitles.submit(
+                ctx.session, ctx.user, item, payload.get("season"), payload.get("episodes"), retranslate,
+            )
+            message = subtitles.outcome_message(row, response, ctx.locale)
+    except subtitles.SubtitleError as exc:
+        return {"ok": False, "message": subtitles.error_message(exc.code, ctx.locale, exc.extra)}
+    except OmnisubError as exc:
+        log.warning("Subtitle request failed for %s: %s", ctx.user.username, exc)
+        return {"ok": False, "message": subtitles.error_message(exc.code, ctx.locale, exc.extra)}
+
+    from app import push
+
+    return {"ok": True, "message": message, "offer_push": not push.has_subscriptions(ctx.user.id or 0)}
+
+
+async def execute_fix_subtitle_timing(ctx: ToolContext, payload: dict) -> dict:
+    """Move the confirmed episode's Greek subtitles for everyone."""
+    el = ctx.locale == "el"
+    item = payload.get("item") or {}
+    amount = int(payload.get("amount_ms") or 0)
+    # Subtitles that came early are shown later, and the other way round.
+    offset = amount if payload.get("direction") == "early" else -amount
+    try:
+        await subtitles.shift_timing(item, payload.get("season"), payload.get("episode"), offset)
+    except OmnisubError as exc:
+        log.warning("Timing fix failed for %s: %s", ctx.user.username, exc)
+        return {"ok": False, "message": subtitles.error_message(exc.code, ctx.locale, exc.extra)}
+
+    when = "αργότερα" if offset > 0 else "νωρίτερα"
+    when_en = "later" if offset > 0 else "earlier"
+    span = subtitles.format_offset(offset, ctx.locale)
+    season = payload.get("season")
+    episode = payload.get("episode")
+    title = str(item.get("title") or "?")
+    media_type = str(item.get("media_type") or ("show" if season is not None else "movie"))
+    label = subtitles.episode_label({"season": season, "episode": episode})
+    scope = f" ({label})" if label else ""
+
+    if ctx.session is not None:
+        detail = {
+            "direction": payload.get("direction"),
+            "amount_ms": amount,
+            "offset_ms": offset,
+            "season": season,
+            "episode": episode,
+            "scope": label or None,
+            "username": ctx.user.username,
+        }
+        revert_data = {
+            "offset_ms": offset,
+            "item": {
+                "media_type": media_type,
+                "title": title,
+                "year": item.get("year"),
+                "tmdb_id": item.get("tmdb_id"),
+                "tvdb_id": item.get("tvdb_id"),
+            },
+            "season": season,
+            "episode": episode,
+        }
+        ctx.session.add(
+            SharedMutationAudit(
+                user_id=ctx.user.id or 0,
+                kind="subtitle_timing",
+                title=title,
+                media_type=media_type,
+                detail_json=json.dumps(detail, ensure_ascii=False, default=str),
+                revert_data_json=json.dumps(revert_data, ensure_ascii=False, default=str),
+            )
+        )
+        ctx.session.commit()
+
+    log.info("Timing fix %+d ms on %s%s by %s", offset, title, scope, ctx.user.username)
+    return {
+        "ok": True,
+        "message": (
+            f"Έγινε: οι υπότιτλοι του «{title}»{scope} εμφανίζονται πλέον {span} {when}, για όλους. "
+            "Βάλε ξανά τη μετατόπιση υποτίτλων του player στο 0 — αν το Plex δείχνει ακόμα την "
+            "παλιά εκδοχή, κλείσε και ξανάνοιξε το επεισόδιο."
+            if el
+            else (
+                f"Done: the subtitles of {title}{scope} now appear {span} {when_en}, for everyone. "
+                "Set the player's subtitle offset back to 0 — if Plex still shows the old timing, "
+                "close and reopen the episode."
+            )
+        ),
+    }
+
+
+async def execute_contact_owner(ctx: ToolContext, payload: dict) -> dict:
+    from app import push
+    from app.integrations.discord import discord
+
+    summary = str(payload.get("summary") or "").strip() or "No description given."
+    diagnostics = payload.get("diagnostics") or {}
+    severity = str(payload.get("severity") or "ok")
+
+    delivered = False
+    if discord.configured:
+        try:
+            await discord.send_escalation(
+                username=ctx.user.username,
+                summary=summary,
+                severity=severity,
+                diagnostics=diagnostics,
+                transcript=payload.get("transcript"),
+            )
+            delivered = True
+        except IntegrationError as exc:
+            log.error("Discord escalation failed: %s", exc)
+            # Still recorded below, so the report survives in the admin panel.
+
+    escalation = Escalation(
+        user_id=ctx.user.id or 0,
+        conversation_id=ctx.conversation_id,
+        summary=summary,
+        context_json=json.dumps(diagnostics, ensure_ascii=False, default=str),
+    )
+    ctx.session.add(escalation)
+    ctx.session.commit()
+    ctx.session.refresh(escalation)
+
+    try:
+        await push.notify_admins(
+            title=(
+                f"Νέα αναφορά από {ctx.user.username}"
+                if ctx.locale == "el"
+                else f"New issue report from {ctx.user.username}"
+            ),
+            body=summary[:180],
+            url="/admin",
+            tag=f"escalation-{escalation.id or 'new'}",
+        )
+    except Exception as exc:  # noqa: BLE001 - best-effort admin push
+        log.warning("Admin push notification failed for escalation: %s", exc)
+
+    owner = settings.owner_display_name
+    # Saying "notified on Discord" when the webhook just failed leaves someone
+    # waiting for a reply that was never requested. The report is safe either
+    # way — it is in the admin panel — so say which of the two happened.
+    if delivered:
+        message = (
+            f"✓ Ο {owner} ενημερώθηκε στο Discord και θα το κοιτάξει σύντομα!"
+            if ctx.locale == "el"
+            else f"✓ {owner} has been notified on Discord and will look into it shortly!"
+        )
+    else:
+        message = (
+            f"✓ Η αναφορά σου καταγράφηκε και θα την δει ο {owner}. Η αυτόματη ειδοποίηση στο Discord δεν έφυγε, οπότε μπορεί να αργήσει λίγο παραπάνω."
+            if ctx.locale == "el"
+            else (
+                f"✓ Your report has been saved and {owner} will see it. The automatic "
+                "Discord notification did not go through, so it may take a little longer "
+                "than usual."
+            )
+        )
+
+    return {"ok": True, "message": message}
+
+
+# --------------------------------------------------------------------------
+# Admin tools (strictly Role.ADMIN only)
+# --------------------------------------------------------------------------
+
+def _admin_denied_execute() -> dict[str, Any]:
+    return {
+        "ok": False,
+        "error": "Admin access required.",
+        "message": "Admin access required.",
+    }
+
+
+def _parse_json_dict(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except ValueError:
+        return {}
+
+
+async def _empty_list() -> list[Any]:
+    return []
+
+
+async def _empty_dict() -> dict[str, Any]:
+    return {}
+
+
+async def admin_get_live_sessions(ctx: ToolContext) -> dict:
+    """Return every live Plex stream via Tautulli with user identity."""
+    if ctx.user.role != Role.ADMIN:
+        return {"error": "Admin access required."}
+    if not tautulli.configured:
+        return {"available": False, "sessions": [], "server_load": None}
+    try:
+        activity, load = await asyncio.gather(
+            tautulli.get_activity(),
+            tautulli.get_server_load(),
+        )
+    except IntegrationError as exc:
+        return {"error": f"Stream monitoring failed: {exc}"}
+
+    sessions = [
+        normalise_session(s, include_identity=True)
+        for s in (activity or {}).get("sessions", [])
+    ]
+    transcoding_count = sum(
+        1 for s in sessions if (s.get("diagnosis") or {}).get("is_transcoding")
+    )
+    widget_title = "Ζωντανές προβολές" if ctx.locale == "el" else "Live streams"
+    return {
+        "available": True,
+        "active_count": len(sessions),
+        "transcoding_count": transcoding_count,
+        "server_load": load,
+        "sessions": sessions,
+        "_widgets": [
+            {
+                "kind": "admin_sessions",
+                "title": widget_title,
+                "sessions": sessions,
+                "server_load": load,
+            }
+        ],
+    }
+
+
+async def admin_get_server_health(ctx: ToolContext) -> dict:
+    """Unified server health snapshot: services, disks, Arr health, and admin counts."""
+    if ctx.user.role != Role.ADMIN:
+        return {"error": "Admin access required."}
+
+    from app.integrations.downloads import get_filtered_download_telemetry
+    from app.routers.status import (
+        _probe_integrations,
+        get_arr_health_summary,
+        get_disk_metrics,
+    )
+
+    open_escalations = len(
+        ctx.session.exec(
+            select(Escalation.id).where(Escalation.status == EscalationStatus.OPEN)
+        ).all()
+    )
+    unresolved_escalations = len(
+        ctx.session.exec(
+            select(Escalation.id).where(Escalation.status != EscalationStatus.RESOLVED)
+        ).all()
+    )
+
+    services_res, arr_health_res, approvals_res, downloads_res = await asyncio.gather(
+        _probe_integrations(),
+        get_arr_health_summary(),
+        pulsarr.get_all_pending_approvals() if pulsarr.configured else _empty_list(),
+        get_filtered_download_telemetry(ctx.user)
+        if (qbittorrent.configured or radarr.configured or sonarr.configured)
+        else _empty_dict(),
+        return_exceptions=True,
+    )
+    disks = get_disk_metrics()
+
+    services = services_res if isinstance(services_res, dict) else {}
+    arr_health = (
+        arr_health_res
+        if isinstance(arr_health_res, dict)
+        else {"radarr": [], "sonarr": []}
+    )
+    pending_approvals = len(approvals_res) if isinstance(approvals_res, list) else 0
+    stuck_downloads = (
+        int(downloads_res.get("stuck_count") or 0)
+        if isinstance(downloads_res, dict)
+        else 0
+    )
+    needs_owner_downloads = (
+        int(downloads_res.get("needs_owner_count") or 0)
+        if isinstance(downloads_res, dict)
+        else 0
+    )
+    counts = {
+        "open_escalations": open_escalations,
+        "unresolved_escalations": unresolved_escalations,
+        "pending_approvals": pending_approvals,
+        "stuck_downloads": stuck_downloads,
+        "needs_owner_downloads": needs_owner_downloads,
+    }
+    widget_title = "Υγεία διακομιστή" if ctx.locale == "el" else "Server health"
+    return {
+        "services": services,
+        "disks": disks,
+        "arr_health": arr_health,
+        "counts": counts,
+        "_widgets": [
+            {
+                "kind": "admin_health",
+                "title": widget_title,
+                "services": services,
+                "disks": disks,
+                "arr_health": arr_health,
+                "counts": counts,
+            }
+        ],
+    }
+
+
+async def admin_get_pulsarr_approvals(
+    ctx: ToolContext,
+    status: str | None = None,
+) -> dict:
+    """List Pulsarr approval requests (pending by default, or filtered by status)."""
+    if ctx.user.role != Role.ADMIN:
+        return {"error": "Admin access required."}
+    widget_title = "Αιτήματα έγκρισης" if ctx.locale == "el" else "Pulsarr approvals"
+    if not pulsarr.configured:
+        return {
+            "configured": False,
+            "count": 0,
+            "items": [],
+            "_widgets": [{"kind": "admin_approvals", "title": widget_title, "items": []}],
+        }
+
+    try:
+        raw_items = (
+            await pulsarr.get_approval_requests(status=status)
+            if status
+            else await pulsarr.get_all_pending_approvals()
+        )
+    except IntegrationError as exc:
+        return {"error": f"Could not load Pulsarr approvals: {exc}"}
+
+    items = [item for item in (raw_items or []) if isinstance(item, dict)]
+    compact_items = [
+        {
+            "id": it.get("id") or it.get("request_id"),
+            "title": it.get("title"),
+            "media_type": it.get("media_type"),
+            "username": it.get("username") or it.get("requester"),
+            "status": it.get("status") or (status or "pending"),
+            "reason": it.get("reason"),
+            "notes": it.get("notes"),
+            "created_at": it.get("created_at"),
+        }
+        for it in items[:25]
+    ]
+    return {
+        "configured": True,
+        "status": status or "pending",
+        "count": len(items),
+        "items": compact_items,
+        "_widgets": [
+            {
+                "kind": "admin_approvals",
+                "title": widget_title,
+                "items": items,
+            }
+        ],
+    }
+
+
+async def prepare_admin_review_pulsarr_approval(
+    ctx: ToolContext,
+    request_id: str,
+    decision: str,
+    notes: str | None = None,
+) -> dict:
+    """Prepare a confirmation card to approve or reject a Pulsarr approval request."""
+    if ctx.user.role != Role.ADMIN:
+        return {"error": "Admin access required."}
+    if not pulsarr.configured:
+        return {"error": "Pulsarr is not configured on this server."}
+
+    clean_id = str(request_id or "").strip()
+    if not clean_id:
+        return {"error": "request_id is required."}
+
+    norm_decision = (decision or "").strip().lower()
+    if norm_decision in {"approve", "approved"}:
+        norm_decision = "approve"
+    elif norm_decision in {"reject", "rejected", "deny", "denied"}:
+        norm_decision = "reject"
+    else:
+        return {"error": "decision must be 'approve' or 'reject'."}
+
+    matched: dict[str, Any] | None = None
+    try:
+        pending = await pulsarr.get_all_pending_approvals()
+        for it in pending or []:
+            if isinstance(it, dict) and str(it.get("id") or it.get("request_id") or "") == clean_id:
+                matched = it
+                break
+        if matched is None and hasattr(pulsarr, "get_approval_requests"):
+            all_reqs = await pulsarr.get_approval_requests()
+            for it in all_reqs or []:
+                if isinstance(it, dict) and str(it.get("id") or it.get("request_id") or "") == clean_id:
+                    matched = it
+                    break
+    except IntegrationError:
+        matched = None
+
+    el = ctx.locale == "el"
+    item_title = str((matched or {}).get("title") or f"Request #{clean_id}")
+    item_media_type = (matched or {}).get("media_type")
+    requester = (
+        (matched or {}).get("username")
+        or (matched or {}).get("requester")
+        or (
+            str((matched or {}).get("user_id"))
+            if (matched or {}).get("user_id") is not None
+            else None
+        )
+    )
+    clean_notes = (notes or "").strip() or None
+    if norm_decision == "approve":
+        confirm_label = "Έγκριση" if el else "Approve"
+    else:
+        confirm_label = "Απόρριψη" if el else "Reject"
+
+    return {
+        "confirmation": {
+            "kind": "admin_review_pulsarr_approval",
+            "request_id": clean_id,
+            "decision": norm_decision,
+            "title": item_title,
+            "media_type": item_media_type,
+            "requester": requester,
+            "notes": clean_notes,
+        },
+        "confirm_button_label": confirm_label,
+        "note": _confirm_note(
+            confirm_label,
+            "Do NOT claim the approval decision has been applied yet.",
+        ),
+    }
+
+
+async def execute_admin_review_pulsarr_approval(
+    ctx: ToolContext,
+    payload: dict,
+) -> dict:
+    """Apply a confirmed Pulsarr approval or rejection."""
+    if ctx.user.role != Role.ADMIN:
+        return _admin_denied_execute()
+    if not pulsarr.configured:
+        return {"ok": False, "message": "Pulsarr is not configured on this server."}
+
+    el = ctx.locale == "el"
+    request_id = str(payload.get("request_id") or "").strip()
+    decision = str(payload.get("decision") or "").strip().lower()
+    notes = (payload.get("notes") or "").strip() or None
+    title = str(payload.get("title") or request_id)
+    if not request_id or decision not in {"approve", "reject"}:
+        return {"ok": False, "message": "Invalid approval payload."}
+
+    try:
+        if decision == "approve":
+            res = await pulsarr.approve_request(request_id, notes=notes)
+        else:
+            res = await pulsarr.reject_request(request_id, notes=notes)
+    except IntegrationError as exc:
+        return {"ok": False, "message": str(exc)}
+
+    if decision == "approve":
+        msg = (
+            f"✓ Το αίτημα «{title}» εγκρίθηκε."
+            if el
+            else f"✓ Approved request for {title}."
+        )
+    else:
+        msg = (
+            f"✓ Το αίτημα «{title}» απορρίφθηκε."
+            if el
+            else f"✓ Rejected request for {title}."
+        )
+    return {
+        "ok": True,
+        "request_id": request_id,
+        "decision": decision,
+        "result": res,
+        "message": msg,
+    }
+
+
+async def admin_get_all_quotas(ctx: ToolContext) -> dict:
+    """Return per-user Pulsarr quota meters and pending-held counts across all Hub users."""
+    if ctx.user.role != Role.ADMIN:
+        return {"error": "Admin access required."}
+
+    from app.routers.admin import admin_quotas
+
+    res = await admin_quotas(ctx.user, ctx.session)
+    compact_users: list[dict[str, Any]] = []
+    for entry in res.get("users") or []:
+        compact_users.append(
+            {
+                **entry,
+                "quota": _compact_quota(entry.get("quota"))
+                if isinstance(entry.get("quota"), dict)
+                else entry.get("quota"),
+            }
+        )
+    return {
+        "configured": bool(res.get("configured")),
+        "count": len(compact_users),
+        "users": compact_users,
+    }
+
+
+async def _find_admin_download_target(
+    ctx: ToolContext,
+    title: str,
+    media_type: str | None,
+) -> dict[str, Any] | None:
+    from fastapi import HTTPException
+    from app.routers.admin import admin_downloads
+    from app.routers.requests import _matches_title
+
+    downloads_list: list[dict[str, Any]] = []
+    try:
+        telemetry = await admin_downloads(ctx.user)
+        downloads_list = list(telemetry.get("downloads") or [])
+    except (HTTPException, IntegrationError):
+        downloads_list = []
+
+    target_lower = title.strip().lower()
+    for dl in downloads_list:
+        dl_type = dl.get("media_type")
+        if media_type and dl_type and dl_type != media_type:
+            continue
+        candidate_title = str(dl.get("title") or dl.get("name") or "")
+        if candidate_title and (
+            _matches_title(title, candidate_title)
+            or target_lower in candidate_title.lower()
+        ):
+            return dl
+
+    # Fall back to scanning Arr queues directly if telemetry missed an Arr-only queue item.
+    queue_sources: list[tuple[Any, str]] = []
+    if radarr.configured and media_type in {None, "movie"}:
+        queue_sources.append((radarr, "movie"))
+    if sonarr.configured and media_type in {None, "show"}:
+        queue_sources.append((sonarr, "show"))
+
+    for client, mtype in queue_sources:
+        try:
+            records = await client.get_queue()
+        except IntegrationError:
+            continue
+        matched_recs: list[dict[str, Any]] = []
+        for rec in records or []:
+            if not isinstance(rec, dict):
+                continue
+            entity = rec.get("movie" if mtype == "movie" else "series") or {}
+            rec_title = str(entity.get("title") or rec.get("title") or "")
+            if rec_title and (
+                _matches_title(title, rec_title) or target_lower in rec_title.lower()
+            ):
+                matched_recs.append(rec)
+        if matched_recs:
+            first = matched_recs[0]
+            entity = first.get("movie" if mtype == "movie" else "series") or {}
+            qids = [int(r["id"]) for r in matched_recs if r.get("id") is not None]
+            ep_ids = [
+                int(r.get("episodeId") or (r.get("episode") or {}).get("id"))
+                for r in matched_recs
+                if (r.get("episodeId") or (r.get("episode") or {}).get("id")) is not None
+            ]
+            item_id = (
+                first.get("movieId")
+                or (first.get("movie") or {}).get("id")
+                or first.get("seriesId")
+                or (first.get("series") or {}).get("id")
+            )
+            status_msgs = first.get("statusMessages") or []
+            reason = first.get("errorMessage") or (
+                status_msgs[0].get("title")
+                if status_msgs and isinstance(status_msgs[0], dict)
+                else None
+            )
+            return {
+                "title": entity.get("title") or first.get("title") or title,
+                "media_type": mtype,
+                "stuck_reason": reason or first.get("trackedDownloadStatus"),
+                "queue_id": qids[0] if qids else None,
+                "queue_ids": qids,
+                "item_id": item_id,
+                "episode_ids": ep_ids or None,
+                "hash": str(first.get("downloadId") or "").strip().lower() or None,
+            }
+    return None
+
+
+async def prepare_admin_fix_stuck_download(
+    ctx: ToolContext,
+    title: str,
+    action: str,
+    media_type: str | None = None,
+) -> dict:
+    """Prepare a confirmation card to remediate a stuck download."""
+    if ctx.user.role != Role.ADMIN:
+        return {"error": "Admin access required."}
+
+    clean_title = (title or "").strip()
+    if not clean_title:
+        return {"error": "A download title is required."}
+
+    norm_action = (action or "").strip().lower()
+    if norm_action not in {"blocklist_and_research", "resume_torrent", "reannounce_torrent"}:
+        return {
+            "error": "action must be 'blocklist_and_research' or 'resume_torrent'."
+        }
+
+    if norm_action in {"resume_torrent", "reannounce_torrent"} and not qbittorrent.configured:
+        return {"error": "qBittorrent is not configured on this server."}
+    if norm_action == "blocklist_and_research" and not (radarr.configured or sonarr.configured):
+        return {"error": "Radarr and Sonarr are not configured on this server."}
+
+    target = await _find_admin_download_target(ctx, clean_title, media_type)
+    if target is None and norm_action in {"resume_torrent", "reannounce_torrent"}:
+        try:
+            qbit_hit = await qbittorrent.find_download(clean_title)
+        except IntegrationError:
+            qbit_hit = None
+        if qbit_hit:
+            target = {
+                "title": qbit_hit.get("name") or clean_title,
+                "media_type": media_type,
+                "stuck_reason": qbit_hit.get("stuck_reason") or qbit_hit.get("state"),
+                "hash": qbit_hit.get("hash"),
+            }
+
+    if target is None:
+        return {"error": f"No active or stuck download matching '{clean_title}' was found."}
+
+    resolved_type = target.get("media_type") or media_type
+    torrent_hash = str(target.get("hash") or "").strip().lower() or None
+    queue_id = target.get("queue_id")
+    if norm_action in {"resume_torrent", "reannounce_torrent"} and not torrent_hash:
+        return {"error": f"Found '{target.get('title') or clean_title}', but it has no qBittorrent hash."}
+    if norm_action == "blocklist_and_research":
+        if queue_id is None:
+            return {
+                "error": (
+                    f"Found '{target.get('title') or clean_title}', but no Radarr/Sonarr queue id "
+                    "was matched — try resume_torrent instead if it is in qBittorrent."
+                )
+            }
+        if resolved_type not in {"movie", "show"}:
+            return {"error": "Could not determine whether this download belongs to Radarr or Sonarr."}
+
+    el = ctx.locale == "el"
+    if norm_action == "blocklist_and_research":
+        confirm_label = "Μπλοκάρισμα & νέα αναζήτηση" if el else "Blocklist & re-search"
+    elif norm_action == "reannounce_torrent":
+        confirm_label = "Επανασύνδεση tracker" if el else "Reannounce torrent"
+    else:
+        confirm_label = "Συνέχιση torrent" if el else "Resume torrent"
+
+    dl_title = str(target.get("title") or target.get("name") or clean_title)
+    return {
+        "confirmation": {
+            "kind": "admin_fix_stuck_download",
+            "title": dl_title,
+            "action": norm_action,
+            "media_type": resolved_type,
+            "reason": target.get("stuck_reason") or target.get("diagnosis"),
+            "queue_id": queue_id,
+            "queue_ids": target.get("queue_ids"),
+            "item_id": target.get("item_id"),
+            "episode_ids": target.get("episode_ids"),
+            "torrent_hash": torrent_hash,
+        },
+        "confirm_button_label": confirm_label,
+        "note": _confirm_note(
+            confirm_label,
+            "Do NOT claim the download has been remediated yet.",
+        ),
+    }
+
+
+async def execute_admin_fix_stuck_download(
+    ctx: ToolContext,
+    payload: dict,
+) -> dict:
+    """Execute a confirmed stuck-download remediation."""
+    if ctx.user.role != Role.ADMIN:
+        return _admin_denied_execute()
+
+    el = ctx.locale == "el"
+    action = str(payload.get("action") or "").strip().lower()
+    title = str(payload.get("title") or "?")
+
+    if action in {"resume_torrent", "reannounce_torrent"}:
+        if not qbittorrent.configured:
+            return {"ok": False, "message": "qBittorrent is not configured."}
+        torrent_hash = str(payload.get("torrent_hash") or "").strip().lower()
+        if not torrent_hash:
+            return {"ok": False, "message": "Missing torrent hash."}
+        try:
+            ok = (
+                await qbittorrent.resume_torrent(torrent_hash)
+                if action == "resume_torrent"
+                else await qbittorrent.reannounce_torrent(torrent_hash)
+            )
+        except IntegrationError as exc:
+            return {"ok": False, "message": str(exc)}
+        if not ok:
+            return {"ok": False, "message": f"qBittorrent {action} failed for {title}."}
+        return {
+            "ok": True,
+            "action": action,
+            "hash": torrent_hash,
+            "message": (
+                f"✓ Στάλθηκε εντολή στο qBittorrent για το «{title}»."
+                if el
+                else f"✓ Sent {action} to qBittorrent for {title}."
+            ),
+        }
+
+    # blocklist_and_research
+    media_type = payload.get("media_type")
+    queue_id = payload.get("queue_id")
+    if queue_id is None or media_type not in {"movie", "show"}:
+        return {"ok": False, "message": "Missing Arr queue id or media type."}
+
+    client = radarr if media_type == "movie" else sonarr
+    if not client.configured:
+        return {"ok": False, "message": f"{client.name.capitalize()} is not configured."}
+
+    qids = [int(q) for q in (payload.get("queue_ids") or [queue_id]) if q is not None]
+    primary_qid = qids[0] if qids else int(queue_id)
+    try:
+        for extra_qid in qids[1:]:
+            await client.delete_queue_item(
+                extra_qid, remove_from_client=True, blocklist=True
+            )
+        res = await client.blocklist_and_research(
+            primary_qid,
+            item_id=payload.get("item_id"),
+            episode_ids=payload.get("episode_ids") or None,
+        )
+    except IntegrationError as exc:
+        return {"ok": False, "message": str(exc)}
+
+    if not res.get("ok"):
+        return {"ok": False, "message": f"Failed to blocklist & re-search {title}."}
+    return {
+        "ok": True,
+        "action": "blocklist_and_research",
+        "service": client.name,
+        "result": res,
+        "message": (
+            f"✓ Μπλοκαρίστηκε η προβληματική λήψη και ξεκίνησε νέα αναζήτηση για το «{title}»."
+            if el
+            else f"✓ Blocklisted the stuck release and triggered a fresh search for {title}."
+        ),
+    }
+
+
+async def admin_get_escalations(
+    ctx: ToolContext,
+    status: str | None = None,
+) -> dict:
+    """List user-submitted escalations joined with reporting users."""
+    if ctx.user.role != Role.ADMIN:
+        return {"error": "Admin access required."}
+
+    stmt = (
+        select(Escalation, User)
+        .outerjoin(User, col(Escalation.user_id) == col(User.id))
+        .order_by(desc(col(Escalation.created_at)))
+        .limit(50)
+    )
+    if status:
+        clean_status = status.strip().lower()
+        valid_statuses = {s.value for s in EscalationStatus}
+        if clean_status not in valid_statuses:
+            return {"error": f"Invalid escalation status '{status}'. Use open, acknowledged, or resolved."}
+        stmt = stmt.where(col(Escalation.status) == clean_status)
+
+    rows = ctx.session.exec(stmt).all()
+    items = [
+        {
+            "id": esc.id,
+            "user": user.username if user else f"user#{esc.user_id}",
+            "summary": esc.summary,
+            "status": str(getattr(esc.status, "value", esc.status)),
+            "admin_reply": esc.admin_reply,
+            "replied_at": ensure_utc(esc.replied_at).isoformat() if esc.replied_at else None,
+            "created_at": ensure_utc(esc.created_at).isoformat(),
+            "conversation_id": esc.conversation_id,
+        }
+        for esc, user in rows
+    ]
+    return {"count": len(items), "escalations": items}
+
+
+async def prepare_admin_reply_escalation(
+    ctx: ToolContext,
+    escalation_id: int,
+    status: str,
+    reply: str,
+) -> dict:
+    """Prepare a confirmation card to update status and reply on a user escalation."""
+    if ctx.user.role != Role.ADMIN:
+        return {"error": "Admin access required."}
+
+    escalation = ctx.session.get(Escalation, int(escalation_id))
+    if escalation is None:
+        return {"error": f"Escalation #{escalation_id} was not found."}
+
+    norm_status = str(status or "").strip().lower()
+    if norm_status not in {s.value for s in EscalationStatus}:
+        return {"error": "status must be 'open', 'acknowledged', or 'resolved'."}
+
+    clean_reply = (reply or "").strip()
+    if not clean_reply:
+        return {"error": "Reply text cannot be empty."}
+
+    reporter = ctx.session.get(User, escalation.user_id)
+    reporter_name = reporter.username if reporter else f"user#{escalation.user_id}"
+
+    el = ctx.locale == "el"
+    confirm_label = "Αποστολή απάντησης" if el else "Send reply"
+    return {
+        "confirmation": {
+            "kind": "admin_reply_escalation",
+            "escalation_id": escalation.id,
+            "user": reporter_name,
+            "summary": escalation.summary,
+            "status": norm_status,
+            "reply": clean_reply,
+        },
+        "confirm_button_label": confirm_label,
+        "note": _confirm_note(
+            confirm_label,
+            "Do NOT claim the escalation reply has been sent yet.",
+        ),
+    }
+
+
+async def execute_admin_reply_escalation(
+    ctx: ToolContext,
+    payload: dict,
+) -> dict:
+    """Save a confirmed escalation reply/status and push-notify the user."""
+    if ctx.user.role != Role.ADMIN:
+        return _admin_denied_execute()
+
+    from app import push
+
+    el = ctx.locale == "el"
+    esc_id = payload.get("escalation_id")
+    if esc_id is None:
+        return {"ok": False, "message": "Missing escalation_id."}
+
+    escalation = ctx.session.get(Escalation, int(esc_id))
+    if escalation is None:
+        return {"ok": False, "message": f"Escalation #{esc_id} was not found."}
+
+    try:
+        new_status = EscalationStatus(str(payload.get("status") or "").strip().lower())
+    except ValueError:
+        return {"ok": False, "message": "Invalid escalation status."}
+
+    clean_reply = str(payload.get("reply") or "").strip()
+    previous = escalation.status
+    new_reply = bool(clean_reply and clean_reply != (escalation.admin_reply or ""))
+
+    escalation.status = new_status
+    if clean_reply:
+        escalation.admin_reply = clean_reply
+        escalation.replied_at = utcnow()
+    ctx.session.add(escalation)
+    ctx.session.commit()
+
+    if new_reply:
+        await push.notify_escalation(
+            escalation.user_id,
+            new_status.value,
+            escalation.id,
+            reply=clean_reply,
+        )
+    elif previous != new_status:
+        await push.notify_escalation(
+            escalation.user_id,
+            new_status.value,
+            escalation.id,
+        )
+
+    return {
+        "ok": True,
+        "escalation_id": escalation.id,
+        "status": new_status.value,
+        "message": (
+            f"✓ Η αναφορά #{escalation.id} ενημερώθηκε ({new_status.value}) και ειδοποιήθηκε ο χρήστης."
+            if el
+            else f"✓ Escalation #{escalation.id} updated ({new_status.value}) and user notified."
+        ),
+    }
+
+
+async def prepare_admin_invite_plex_user(
+    ctx: ToolContext,
+    identifier: str,
+    email: str | None = None,
+    send_plex_invite: bool = True,
+    send_welcome_email: bool = True,
+) -> dict:
+    """Prepare a confirmation card to invite a Plex user and/or send welcome email."""
+    if ctx.user.role != Role.ADMIN:
+        return {"error": "Admin access required."}
+
+    from app.integrations import onboarding
+
+    ident = (identifier or "").strip()
+    explicit_email = (email or "").strip() or None
+    if send_plex_invite and not ident:
+        return {"error": "Plex username or email is required to send a Plex invite."}
+    if not send_plex_invite and not send_welcome_email:
+        return {"error": "Enable at least one action (send_plex_invite or send_welcome_email)."}
+
+    resolved_email = explicit_email or (ident if "@" in ident else None)
+    if not send_plex_invite and send_welcome_email and (not resolved_email or "@" not in resolved_email):
+        return {"error": "A valid email address is required to send the welcome email."}
+
+    library_names: list[str] = []
+    library_ids: list[int] | None = None
+    if send_plex_invite:
+        try:
+            libs = await onboarding.get_plex_libraries()
+            selected = [lib for lib in libs if lib.get("default_selected")] or libs
+            library_names = [str(lib["title"]) for lib in selected if lib.get("title")]
+            ids = [int(lib["id"]) for lib in selected if lib.get("id") is not None]
+            library_ids = ids or None
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Could not fetch Plex libraries for invite preview: %s", exc)
+
+    el = ctx.locale == "el"
+    confirm_label = "Αποστολή πρόσκλησης" if el else "Send invite"
+    return {
+        "confirmation": {
+            "kind": "admin_invite_plex_user",
+            "identifier": ident,
+            "email": resolved_email,
+            "send_plex_invite": bool(send_plex_invite),
+            "send_welcome_email": bool(send_welcome_email),
+            "libraries": library_names,
+            "library_section_ids": library_ids,
+        },
+        "confirm_button_label": confirm_label,
+        "note": _confirm_note(
+            confirm_label,
+            "Do NOT claim the Plex invite or welcome email has been sent yet.",
+        ),
+    }
+
+
+async def execute_admin_invite_plex_user(
+    ctx: ToolContext,
+    payload: dict,
+) -> dict:
+    """Execute a confirmed Plex user share invite and/or welcome email."""
+    if ctx.user.role != Role.ADMIN:
+        return _admin_denied_execute()
+
+    from app.integrations import onboarding
+
+    el = ctx.locale == "el"
+    identifier = str(payload.get("identifier") or "").strip()
+    explicit_email = str(payload.get("email") or "").strip() or None
+    do_plex = bool(payload.get("send_plex_invite", True))
+    do_email = bool(payload.get("send_welcome_email", True))
+
+    plex_invited = False
+    plex_status: str | None = None
+    resolved_email = explicit_email or (identifier if "@" in identifier else None)
+
+    if do_plex:
+        try:
+            inv = await onboarding.invite_plex_user(
+                identifier=identifier,
+                library_section_ids=payload.get("library_section_ids"),
+            )
+        except IntegrationError as exc:
+            return {"ok": False, "message": str(exc)}
+        plex_invited = True
+        plex_status = inv.get("status")
+        if not explicit_email and inv.get("email"):
+            resolved_email = inv["email"]
+
+    email_sent = False
+    email_note: str | None = None
+    if do_email:
+        if not resolved_email or "@" not in resolved_email:
+            email_note = "missing_email"
+            if not do_plex:
+                return {
+                    "ok": False,
+                    "message": "A valid email address is required to send the welcome email.",
+                }
+        else:
+            try:
+                await onboarding.send_welcome_email(resolved_email)
+                email_sent = True
+            except IntegrationError as exc:
+                email_note = str(exc)
+                if not do_plex:
+                    return {"ok": False, "message": str(exc)}
+
+    parts_en: list[str] = []
+    parts_el: list[str] = []
+    if plex_invited:
+        parts_en.append(f"Plex invite sent to {identifier}")
+        parts_el.append(f"στάλθηκε πρόσκληση Plex στον/στην {identifier}")
+    if email_sent:
+        parts_en.append(f"welcome email sent to {resolved_email}")
+        parts_el.append(f"στάλθηκε email καλωσορίσματος στο {resolved_email}")
+    elif do_email and email_note:
+        parts_en.append(f"welcome email skipped ({email_note})")
+        parts_el.append(f"το email καλωσορίσματος παραλείφθηκε ({email_note})")
+
+    return {
+        "ok": True,
+        "plex_invited": plex_invited,
+        "plex_status": plex_status,
+        "resolved_email": resolved_email,
+        "email_sent": email_sent,
+        "message": (
+            "✓ Έγινε: " + ", ".join(parts_el) + "."
+            if el
+            else "✓ Done: " + ", ".join(parts_en) + "."
+        ),
+    }
+
+
+async def prepare_admin_revert_subtitle_timing(
+    ctx: ToolContext,
+    audit_id: int,
+) -> dict:
+    """Prepare a confirmation card to negate an audited subtitle timing shift."""
+    if ctx.user.role != Role.ADMIN:
+        return {"error": "Admin access required."}
+    if not omnisub.configured:
+        return _SUBTITLES_OFF
+
+    audit = ctx.session.get(SharedMutationAudit, int(audit_id))
+    if audit is None:
+        return {"error": f"SharedMutationAudit #{audit_id} was not found."}
+    if audit.reverted_at is not None:
+        return {"error": f"Mutation #{audit_id} has already been reverted."}
+    if audit.kind != "subtitle_timing":
+        return {"error": f"Automatic revert is not supported for '{audit.kind}' mutations."}
+
+    data = {**_parse_json_dict(audit.detail_json), **_parse_json_dict(audit.revert_data_json)}
+    if data.get("offset_ms") is not None:
+        orig_offset = int(data["offset_ms"])
+    elif data.get("amount_ms") is not None:
+        amt = int(data["amount_ms"])
+        direction = data.get("direction")
+        if direction == "early":
+            orig_offset = abs(amt)
+        elif direction == "late":
+            orig_offset = -abs(amt)
+        else:
+            orig_offset = amt
+    else:
+        return {"error": "Audit record is missing offset_ms metadata."}
+
+    raw_item = data.get("item") if isinstance(data.get("item"), dict) else {}
+    item = {
+        "media_type": raw_item.get("media_type") or audit.media_type or data.get("media_type") or "movie",
+        "title": raw_item.get("title") or audit.title,
+        "year": raw_item.get("year") if raw_item.get("year") is not None else data.get("year"),
+        "tmdb_id": raw_item.get("tmdb_id") if raw_item.get("tmdb_id") is not None else data.get("tmdb_id"),
+        "tvdb_id": raw_item.get("tvdb_id") if raw_item.get("tvdb_id") is not None else data.get("tvdb_id"),
+    }
+    season = data.get("season")
+    episode = data.get("episode")
+    author = ctx.session.get(User, audit.user_id)
+    author_name = (
+        author.username if author else data.get("username") or f"user#{audit.user_id}"
+    )
+
+    el = ctx.locale == "el"
+    confirm_label = "Επαναφορά χρονισμού" if el else "Revert timing"
+    return {
+        "confirmation": {
+            "kind": "admin_revert_subtitle_timing",
+            "audit_id": audit.id,
+            "title": item["title"],
+            "media_type": item["media_type"],
+            "season": season,
+            "episode": episode,
+            "offset_ms": orig_offset,
+            "user": author_name,
+            "item": item,
+        },
+        "confirm_button_label": confirm_label,
+        "note": _confirm_note(
+            confirm_label,
+            "Do NOT claim the subtitle timing has been reverted yet.",
+        ),
+    }
+
+
+async def execute_admin_revert_subtitle_timing(
+    ctx: ToolContext,
+    payload: dict,
+) -> dict:
+    """Negate a recorded subtitle timing shift and mark the audit record reverted."""
+    if ctx.user.role != Role.ADMIN:
+        return _admin_denied_execute()
+    if not omnisub.configured:
+        return {"ok": False, "message": "Omnisub is not configured on this server."}
+
+    el = ctx.locale == "el"
+    audit_id = payload.get("audit_id")
+    if audit_id is None:
+        return {"ok": False, "message": "Missing audit_id."}
+
+    audit = ctx.session.get(SharedMutationAudit, int(audit_id))
+    if audit is None:
+        return {"ok": False, "message": f"Audit #{audit_id} was not found."}
+    if audit.reverted_at is not None:
+        return {"ok": False, "message": f"Audit #{audit_id} has already been reverted."}
+    if audit.kind != "subtitle_timing":
+        return {"ok": False, "message": f"Cannot revert '{audit.kind}' mutation."}
+
+    orig_offset = int(payload.get("offset_ms") or 0)
+    revert_offset = -orig_offset
+    raw_item = payload.get("item") if isinstance(payload.get("item"), dict) else {}
+    item = {
+        "media_type": raw_item.get("media_type") or payload.get("media_type") or audit.media_type or "movie",
+        "title": raw_item.get("title") or payload.get("title") or audit.title,
+        "year": raw_item.get("year"),
+        "tmdb_id": raw_item.get("tmdb_id"),
+        "tvdb_id": raw_item.get("tvdb_id"),
+    }
+    season = payload.get("season")
+    episode = payload.get("episode")
+
+    try:
+        result = await subtitles.shift_timing(item, season, episode, revert_offset)
+    except OmnisubError as exc:
+        return {"ok": False, "message": subtitles.error_message(exc.code, ctx.locale, exc.extra)}
+
+    audit.reverted_at = utcnow()
+    audit.reverted_by_user_id = ctx.user.id
+    ctx.session.add(audit)
+    ctx.session.commit()
+
+    span = subtitles.format_offset(revert_offset, ctx.locale)
+    return {
+        "ok": True,
+        "audit_id": audit.id,
+        "offset_ms": revert_offset,
+        "result": result,
+        "message": (
+            f"✓ Επαναφέρθηκε ο χρονισμός υποτίτλων του «{item['title']}» ({span})."
+            if el
+            else f"✓ Reverted subtitle timing for {item['title']} ({span})."
+        ),
+    }
+
+
+# --------------------------------------------------------------------------
+# Dispatch
+# --------------------------------------------------------------------------
+
+READ_HANDLERS = {
+    "get_my_playback": get_my_playback,
+    "get_my_playback_history": get_my_playback_history,
+    "get_server_load": get_server_load,
+    "check_media": check_media,
+    "get_media_tracks": get_media_tracks,
+    "get_whats_new_and_upcoming": get_whats_new_and_upcoming,
+    "get_download_status": get_download_status,
+    "get_my_requests": get_my_requests,
+    "get_playback_logs": get_playback_logs,
+    "search_guides": search_guides,
+    "check_subtitles": check_subtitles,
+    "admin_get_live_sessions": admin_get_live_sessions,
+    "admin_get_server_health": admin_get_server_health,
+    "admin_get_pulsarr_approvals": admin_get_pulsarr_approvals,
+    "admin_get_all_quotas": admin_get_all_quotas,
+    "admin_get_escalations": admin_get_escalations,
+}
+
+PREPARE_HANDLERS = {
+    "request_media": prepare_request_media,
+    "download_media": prepare_download_media,
+    "remove_from_watchlist": prepare_remove_from_watchlist,
+    "contact_owner": prepare_contact_owner,
+    "request_subtitles": prepare_request_subtitles,
+    "fix_subtitle_timing": prepare_fix_subtitle_timing,
+    "admin_review_pulsarr_approval": prepare_admin_review_pulsarr_approval,
+    "admin_fix_stuck_download": prepare_admin_fix_stuck_download,
+    "admin_reply_escalation": prepare_admin_reply_escalation,
+    "admin_invite_plex_user": prepare_admin_invite_plex_user,
+    "admin_revert_subtitle_timing": prepare_admin_revert_subtitle_timing,
+}
+
+EXECUTE_HANDLERS = {
+    "request_media": execute_request_media,
+    "download_media": execute_download_media,
+    "remove_from_watchlist": execute_remove_from_watchlist,
+    "contact_owner": execute_contact_owner,
+    "request_subtitles": execute_request_subtitles,
+    "fix_subtitle_timing": execute_fix_subtitle_timing,
+    "admin_review_pulsarr_approval": execute_admin_review_pulsarr_approval,
+    "admin_fix_stuck_download": execute_admin_fix_stuck_download,
+    "admin_reply_escalation": execute_admin_reply_escalation,
+    "admin_invite_plex_user": execute_admin_invite_plex_user,
+    "admin_revert_subtitle_timing": execute_admin_revert_subtitle_timing,
+}

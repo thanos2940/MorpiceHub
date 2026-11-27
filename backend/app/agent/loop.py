@@ -1,0 +1,964 @@
+"""Conversation orchestration: model turn -> tools -> model turn.
+
+This module is where the write-safety guarantee lives. `WRITE_TOOLS` are routed
+to their *prepare* handler, which has no side effects, and the actual effect is
+only reachable through `execute_confirmation` — called from an HTTP endpoint
+that a human clicks. No amount of model confidence, and no instruction smuggled
+into a film synopsis, can reach the execute path.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+import uuid
+from collections.abc import AsyncIterator
+from datetime import timedelta
+from typing import Any
+
+from sqlmodel import Session, col, func, select
+
+from app.agent.gemini import function_result_payload, gemini
+from app.agent.handlers import (
+    EXECUTE_HANDLERS,
+    PREPARE_HANDLERS,
+    READ_HANDLERS,
+    ToolContext,
+)
+from app.agent.prompt import build_system_instruction
+from app.agent.tools import WRITE_TOOLS, get_tools_for_user, tool_names
+from app.config import settings
+from app.models import (
+    Conversation,
+    Message,
+    MessageRole,
+    RateLimitEvent,
+    Role,
+    User,
+    ensure_utc,
+    utcnow,
+)
+
+log = logging.getLogger(__name__)
+
+# A well-behaved turn needs one to three tool rounds plus a final text round.
+# The cap stops a pathological loop from burning quota; hitting it is a bug
+# signal, not a normal outcome.
+MAX_TOOL_ROUNDS = 6
+
+CONFIRMATION_TTL = 600  # seconds
+
+# Tools that read or write SQLite via ctx.session (or call helpers like
+# ensure_pulsarr_user_id that touch ctx.session) must stay serialized so a single
+# SQLModel Session is never shared across concurrent coroutines.
+SESSION_TOUCHING_TOOLS = frozenset(
+    {
+        "check_media",
+        "get_my_requests",
+        "get_playback_logs",
+        "check_subtitles",
+        "admin_get_server_health",
+        "admin_get_all_quotas",
+        "admin_get_escalations",
+    }
+) | WRITE_TOOLS
+
+
+class PendingConfirmations:
+    """Short-lived store for actions awaiting a user's click.
+
+    Held in memory rather than the database: these are ephemeral by nature, a
+    restart losing them costs the user one re-ask, and keeping them out of
+    SQLite avoids write churn on every chat turn. Each entry is bound to the
+    user who created it, so one user cannot confirm another's action.
+    """
+
+    def __init__(self) -> None:
+        self._store: dict[str, dict[str, Any]] = {}
+
+    def add(self, user_id: int, conversation_id: int, payload: dict) -> str:
+        self._prune()
+        token = uuid.uuid4().hex
+        self._store[token] = {
+            "user_id": user_id,
+            "conversation_id": conversation_id,
+            "payload": payload,
+            "created": time.monotonic(),
+        }
+        return token
+
+    def claim(self, token: str, user_id: int) -> dict | None:
+        """Reserve an entry for execution without retiring it yet.
+
+        The token is only spent once the action actually happened — see
+        `consume` and `release`. Retiring it up front meant that any upstream
+        failure (a Plex watchlist timeout, say) left the user looking at a live
+        Confirm button whose every retry was guaranteed to answer "that
+        confirmation has expired".
+
+        `running` guards the other direction: a double-tap must not run the
+        side effect twice while the first click is still in flight.
+        """
+        self._prune()
+        entry = self._store.get(token)
+        if entry is None or entry["user_id"] != user_id or entry.get("running"):
+            return None
+        entry["running"] = True
+        return entry
+
+    def cancel(self, token: str, user_id: int) -> dict | None:
+        """Retire a pending confirmation when the user explicitly cancels it."""
+        self._prune()
+        entry = self._store.get(token)
+        if entry is None or entry["user_id"] != user_id or entry.get("running"):
+            return None
+        return self._store.pop(token, None)
+
+    def consume(self, token: str) -> None:
+        """Retire a token once its action has actually taken effect."""
+        self._store.pop(token, None)
+
+    def release(self, token: str) -> None:
+        """Hand a token back after a failed attempt so a retry can work."""
+        entry = self._store.get(token)
+        if entry is not None:
+            entry["running"] = False
+
+    def _prune(self) -> None:
+        now = time.monotonic()
+        expired = [
+            key for key, entry in self._store.items()
+            if now - entry["created"] > CONFIRMATION_TTL
+        ]
+        for key in expired:
+            self._store.pop(key, None)
+
+
+pending = PendingConfirmations()
+
+
+def check_rate_limit(session: Session, user: User) -> int | None:
+    """Returns seconds to wait if the user is over their hourly allowance."""
+    limit = settings.rate_limit_messages_per_hour
+    if limit <= 0:
+        return None
+
+    window_start = utcnow() - timedelta(hours=1)
+    used = session.exec(
+        select(func.count())
+        .select_from(RateLimitEvent)
+        .where(
+            RateLimitEvent.user_id == user.id,
+            RateLimitEvent.created_at >= window_start,
+        )
+    ).one()
+
+    if used >= limit:
+        oldest = session.exec(
+            select(RateLimitEvent)
+            .where(
+                RateLimitEvent.user_id == user.id,
+                RateLimitEvent.created_at >= window_start,
+            )
+            .order_by(col(RateLimitEvent.created_at).asc())
+            .limit(1)
+        ).first()
+        if oldest is not None:
+            elapsed = (utcnow() - ensure_utc(oldest.created_at)).total_seconds()
+            return max(1, int(3600 - elapsed))
+        return 3600
+    return None
+
+
+def record_usage(session: Session, user: User) -> None:
+    if settings.rate_limit_messages_per_hour <= 0:
+        return
+    session.add(RateLimitEvent(user_id=user.id or 0))
+    session.commit()
+
+
+async def _dispatch(ctx: ToolContext, name: str, arguments: dict) -> dict:
+    """Run one tool call. Write tools go to their side-effect-free prepare step."""
+    if name.startswith("admin_") and ctx.user.role != Role.ADMIN:
+        log.warning("Non-admin user %s attempted admin tool %r", ctx.user.username, name)
+        return {"error": "Admin privileges are required for this action."}
+
+    if name in WRITE_TOOLS:
+        handler = PREPARE_HANDLERS.get(name)
+    else:
+        handler = READ_HANDLERS.get(name)
+
+    if handler is None:
+        if name in tool_names(ctx.user):
+            log.warning("Declared tool %r has no registered handler yet", name)
+            return {"error": f"Tool {name} is not available yet."}
+        log.warning("Model requested unknown tool %r", name)
+        return {"error": f"No such tool: {name}"}
+
+    try:
+        return await handler(ctx, **arguments)
+    except TypeError as exc:
+        # The model produced arguments that don't fit the declaration.
+        log.warning("Bad arguments for %s: %s", name, exc)
+        return {"error": f"Invalid arguments for {name}: {exc}"}
+    except Exception:  # a tool must not kill the turn
+        log.exception("Tool %s failed", name)
+        return {"error": f"{name} failed unexpectedly."}
+
+
+def _normalize_call_args(value: Any) -> Any:
+    """Normalize tool arguments so whitespace/casing jitter hits the duplicate guard."""
+    if isinstance(value, str):
+        return value.strip().lower()
+    if isinstance(value, dict):
+        return {
+            str(k).strip().lower(): _normalize_call_args(v)
+            for k, v in sorted(value.items(), key=lambda item: str(item[0]))
+        }
+    if isinstance(value, list):
+        return [_normalize_call_args(v) for v in value]
+    return value
+
+
+def _build_stale_retry_input(
+    session: Session,
+    conversation_id: int | None,
+    current_input: str | list[dict],
+    *,
+    exclude_message_id: int | None = None,
+) -> list[dict]:
+    """Rebuild May 2026 ``steps`` (user_input / model_output) from up to 12 DB messages."""
+    steps: list[dict] = []
+    if conversation_id:
+        stmt = select(Message).where(Message.conversation_id == conversation_id)
+        if exclude_message_id is not None:
+            stmt = stmt.where(Message.id != exclude_message_id)
+        stmt = stmt.order_by(col(Message.id).desc()).limit(12)
+        rows = list(session.exec(stmt).all())
+
+        for msg in reversed(rows):
+            content = (msg.content or "").strip()
+            if not content:
+                continue
+            step_type = "user_input" if msg.role == MessageRole.USER else "model_output"
+            part = {"type": "text", "text": content[:2000]}
+            if steps and steps[-1]["type"] == step_type:
+                steps[-1]["content"].append(part)
+            else:
+                steps.append({"type": step_type, "content": [part]})
+
+    if isinstance(current_input, str):
+        tail_step = {
+            "type": "user_input",
+            "content": [{"type": "text", "text": current_input}],
+        }
+        if steps and steps[-1]["type"] == "user_input":
+            steps[-1]["content"].extend(tail_step["content"])
+        else:
+            steps.append(tail_step)
+    elif isinstance(current_input, list):
+        has_user_steps = any(
+            isinstance(item, dict) and item.get("type") == "user_input"
+            for item in current_input
+        )
+        if has_user_steps:
+            for item in current_input:
+                if not isinstance(item, dict):
+                    continue
+                if (
+                    item.get("type") == "user_input"
+                    and steps
+                    and steps[-1]["type"] == "user_input"
+                    and isinstance(item.get("content"), list)
+                ):
+                    steps[-1]["content"].extend(item["content"])
+                else:
+                    steps.append(item)
+        else:
+            summary = "[Tool results from this turn]\n" + json.dumps(
+                current_input, ensure_ascii=False
+            )
+            tail_step = {
+                "type": "user_input",
+                "content": [{"type": "text", "text": summary}],
+            }
+            if steps and steps[-1]["type"] == "user_input":
+                steps[-1]["content"].extend(tail_step["content"])
+            else:
+                steps.append(tail_step)
+
+    return steps
+
+
+def _has_synced_history(
+    session: Session,
+    conversation_id: int | None,
+    *,
+    exclude_message_id: int | None = None,
+) -> bool:
+    """Return True when DB history contains prior user turns or confirmation cards."""
+    if not conversation_id:
+        return False
+    stmt = select(Message).where(Message.conversation_id == conversation_id)
+    if exclude_message_id is not None:
+        stmt = stmt.where(Message.id != exclude_message_id)
+    rows = session.exec(stmt.order_by(col(Message.id).desc()).limit(12)).all()
+    return any(
+        msg.role == MessageRole.USER or msg.confirmations_json is not None
+        for msg in rows
+    )
+
+
+def _confirmation_fallback_text(locale: str, button_label: str | None) -> str:
+    if button_label:
+        return (
+            f"Ετοίμασα το αίτημα παρακάτω — πάτα «{button_label}» στην κάρτα για να προχωρήσει."
+            if locale == "el"
+            else f'I\'ve prepared this below — tap "{button_label}" on the card to proceed.'
+        )
+    return (
+        "Ετοίμασα την ενέργεια παρακάτω — πάτα το κουμπί στην κάρτα για να προχωρήσει."
+        if locale == "el"
+        else "I've prepared this below — tap the action button on the card to proceed."
+    )
+
+
+async def run_turn(
+    ctx: ToolContext,
+    conversation: Conversation,
+    user_input: str,
+    *,
+    persist_user_message: bool = True,
+    model_context: str | None = None,
+    context_label: str | None = None,
+    image: dict[str, str] | None = None,
+) -> AsyncIterator[dict]:
+    """Drive one user turn to completion, yielding SSE-shaped events."""
+    session = ctx.session
+    system_instruction = build_system_instruction(ctx.user)
+    tools = get_tools_for_user(ctx.user)
+
+    clean_user_text = (user_input or "").strip()
+    if not clean_user_text and image:
+        persisted_content = (
+            "[Επισυναπτόμενο στιγμιότυπο]"
+            if ctx.locale == "el"
+            else "[Attached screenshot]"
+        )
+    else:
+        persisted_content = user_input
+
+    persisted_user_msg_id: int | None = None
+    if persist_user_message:
+        user_msg = Message(
+            conversation_id=conversation.id or 0,
+            role=MessageRole.USER,
+            content=persisted_content,
+        )
+        session.add(user_msg)
+        if conversation.title == "New conversation":
+            conversation.title = persisted_content[:60]
+        session.commit()
+        persisted_user_msg_id = user_msg.id
+
+    prompt_text = clean_user_text or (
+        "Δες το επισυναπτόμενο στιγμιότυπο."
+        if ctx.locale == "el"
+        else "Please inspect the attached screenshot."
+    )
+    if model_context:
+        if context_label:
+            prompt_text = f"{prompt_text}\n\n[{context_label}]\n{model_context}"
+        elif model_context.lstrip().startswith("["):
+            prompt_text = f"{prompt_text}\n\n{model_context}"
+        else:
+            prompt_text = f"{prompt_text}\n\n[Additional Context]\n{model_context}"
+
+    current_input: str | list[dict]
+    if image:
+        current_input = [
+            {
+                "type": "user_input",
+                "content": [
+                    {"type": "text", "text": prompt_text},
+                    {
+                        "type": "image",
+                        "data": image["data"],
+                        "mime_type": image["mime_type"],
+                    },
+                ],
+            }
+        ]
+    else:
+        current_input = prompt_text
+
+    # When interaction state was reset (e.g. after confirmation/cancellation or
+    # mid-turn abort), replay recent DB history including confirmation outcomes.
+    if not conversation.gemini_interaction_id and _has_synced_history(
+        session, conversation.id, exclude_message_id=persisted_user_msg_id
+    ):
+        current_input = _build_stale_retry_input(
+            session,
+            conversation.id,
+            current_input,
+            exclude_message_id=persisted_user_msg_id,
+        )
+
+    collected_text: list[str] = []
+    collected_widgets: list[dict] = []
+    seen_widget_keys: set[tuple[str | None, str | None, str]] = set()
+    collected_options: list[str | dict[str, Any]] = []
+    seen_options: set[str] = set()
+    confirmations_summary: list[dict[str, Any]] = []
+    tool_trace: list[dict] = []
+    seen_calls: set[tuple[str, str]] = set()
+    confirmation_emitted = False
+    last_confirm_button_label: str | None = None
+    stale_retried = False
+    hit_round_cap = False
+    awaiting_function_results = False
+    turn_finished = False
+
+    try:
+        round_index = 0
+        while round_index < MAX_TOOL_ROUNDS:
+            result = None
+            retry_stale = False
+
+            async for event in gemini.stream(
+                user_input=current_input,
+                system_instruction=system_instruction,
+                tools=tools,
+                previous_interaction_id=conversation.gemini_interaction_id,
+            ):
+                if event.kind == "text":
+                    collected_text.append(event.text)
+                    yield {"type": "text", "text": event.text}
+                elif event.kind == "thinking":
+                    yield {"type": "thinking"}
+                elif event.kind == "error":
+                    if (
+                        event.text == "stale_interaction"
+                        and conversation.gemini_interaction_id
+                        and not stale_retried
+                    ):
+                        stale_retried = True
+                        retry_stale = True
+                        log.info(
+                            "Clearing stale interaction_id %s for conversation %s and retrying from DB transcript",
+                            conversation.gemini_interaction_id,
+                            conversation.id,
+                        )
+                        conversation.gemini_interaction_id = None
+                        current_input = _build_stale_retry_input(
+                            session,
+                            conversation.id,
+                            current_input,
+                            exclude_message_id=persisted_user_msg_id,
+                        )
+                        break
+                    err_code = (
+                        "assistant_error"
+                        if event.text == "stale_interaction"
+                        else event.text
+                    )
+                    turn_finished = True
+                    yield {"type": "error", "code": err_code}
+                    return
+                elif event.kind == "complete":
+                    result = event.result
+
+            if retry_stale:
+                continue
+
+            if result is None:
+                turn_finished = True
+                yield {"type": "error", "code": "assistant_error"}
+                return
+
+            if result.interaction_id:
+                conversation.gemini_interaction_id = result.interaction_id
+
+            if not result.needs_tools:
+                awaiting_function_results = False
+                break
+
+            awaiting_function_results = True
+            calls = result.function_calls
+            call_outputs: list[dict | None] = [None] * len(calls)
+            parallel_indices: list[int] = []
+            serial_indices: list[int] = []
+
+            for idx, call in enumerate(calls):
+                yield {"type": "tool", "name": call.name, "status": "running"}
+                normalized_args = _normalize_call_args(call.arguments or {})
+                call_key = (
+                    call.name,
+                    json.dumps(normalized_args, sort_keys=True, ensure_ascii=False),
+                )
+                if call_key in seen_calls:
+                    call_outputs[idx] = {
+                        "error": (
+                            "This exact tool call was already run in this turn. "
+                            "Use the previous result and reply directly to the user now."
+                        )
+                    }
+                else:
+                    seen_calls.add(call_key)
+                    if call.name in SESSION_TOUCHING_TOOLS or call.name in WRITE_TOOLS:
+                        serial_indices.append(idx)
+                    else:
+                        parallel_indices.append(idx)
+
+            # Pure read-only tools that do not touch ctx.session can run concurrently;
+            # any session-touching or write-prep tools run serially afterwards.
+            if len(parallel_indices) > 1:
+                gathered = await asyncio.gather(
+                    *(
+                        _dispatch(ctx, calls[idx].name, calls[idx].arguments)
+                        for idx in parallel_indices
+                    )
+                )
+                for idx, res in zip(parallel_indices, gathered, strict=True):
+                    call_outputs[idx] = res
+            elif len(parallel_indices) == 1:
+                idx = parallel_indices[0]
+                call_outputs[idx] = await _dispatch(
+                    ctx, calls[idx].name, calls[idx].arguments
+                )
+
+            for idx in serial_indices:
+                call_outputs[idx] = await _dispatch(
+                    ctx, calls[idx].name, calls[idx].arguments
+                )
+
+            outputs: list[dict] = []
+            for idx, call in enumerate(calls):
+                output = call_outputs[idx] or {"error": f"{call.name} failed unexpectedly."}
+                tool_trace.append({"name": call.name, "arguments": call.arguments})
+
+                if isinstance((raw_widgets := output.pop("_widgets", None)), list):
+                    for widget in raw_widgets:
+                        if not isinstance(widget, dict):
+                            continue
+                        w_key = (
+                            widget.get("kind"),
+                            widget.get("title"),
+                            json.dumps(widget, sort_keys=True, ensure_ascii=False),
+                        )
+                        if w_key in seen_widget_keys:
+                            continue
+                        seen_widget_keys.add(w_key)
+                        collected_widgets.append(widget)
+                        yield {"type": "widget", "widget": widget}
+
+                if isinstance((raw_options := output.pop("_options", None)), list):
+                    for opt in raw_options:
+                        if isinstance(opt, str):
+                            clean_label = opt.strip()
+                            dedup_key = clean_label.lower()
+                            if clean_label and dedup_key not in seen_options:
+                                seen_options.add(dedup_key)
+                                collected_options.append(clean_label)
+                        elif isinstance(opt, dict):
+                            raw_label = opt.get("label")
+                            if not isinstance(raw_label, str):
+                                continue
+                            clean_label = raw_label.strip()
+                            dedup_key = clean_label.lower()
+                            if clean_label and dedup_key not in seen_options:
+                                seen_options.add(dedup_key)
+                                normalized_opt = dict(opt)
+                                normalized_opt["label"] = clean_label
+                                if isinstance(normalized_opt.get("prompt"), str):
+                                    normalized_opt["prompt"] = normalized_opt["prompt"].strip()
+                                collected_options.append(normalized_opt)
+
+                # A prepared write becomes a card the user must click.
+                if confirmation := output.pop("confirmation", None):
+                    confirmation_emitted = True
+                    if isinstance(output.get("confirm_button_label"), str):
+                        last_confirm_button_label = output["confirm_button_label"]
+                    token = pending.add(
+                        ctx.user.id or 0, conversation.id or 0, confirmation
+                    )
+                    public_payload = _public_confirmation(confirmation)
+                    confirmations_summary.append(
+                        {
+                            "token": token,
+                            "kind": confirmation["kind"],
+                            "payload": public_payload,
+                            "state": "pending",
+                        }
+                    )
+                    yield {
+                        "type": "confirmation",
+                        "token": token,
+                        "kind": confirmation["kind"],
+                        "payload": public_payload,
+                    }
+
+                yield {"type": "tool", "name": call.name, "status": "done"}
+                outputs.append(function_result_payload(call, output))
+
+            current_input = outputs
+            round_index += 1
+        else:
+            hit_round_cap = True
+            # Give the model one final tool-less turn to synthesize an answer from
+            # the tool results already gathered instead of throwing them away.
+            wrap_result = None
+            async for event in gemini.stream(
+                user_input=current_input,
+                system_instruction=system_instruction,
+                tools=None,
+                previous_interaction_id=conversation.gemini_interaction_id,
+            ):
+                if event.kind == "text":
+                    collected_text.append(event.text)
+                    yield {"type": "text", "text": event.text}
+                elif event.kind == "thinking":
+                    yield {"type": "thinking"}
+                elif event.kind == "error":
+                    if event.text == "stale_interaction":
+                        conversation.gemini_interaction_id = None
+                    wrap_result = None
+                    break
+                elif event.kind == "complete":
+                    wrap_result = event.result
+
+            awaiting_function_results = False
+            if wrap_result is not None and wrap_result.interaction_id:
+                conversation.gemini_interaction_id = wrap_result.interaction_id
+
+            if (
+                wrap_result is None
+                or wrap_result.needs_tools
+                or not "".join(collected_text).strip()
+            ):
+                log.warning(
+                    "Tool loop hit its cap for user %s after %d rounds",
+                    ctx.user.username,
+                    MAX_TOOL_ROUNDS,
+                )
+                if confirmation_emitted:
+                    fallback = _confirmation_fallback_text(
+                        ctx.locale, last_confirm_button_label
+                    )
+                else:
+                    fallback = (
+                        "Κοίταξα μερικά πράγματα αλλά δεν κατέληξα σε καθαρή απάντηση. "
+                        "Θέλεις να το προωθήσω στον ιδιοκτήτη;"
+                        if ctx.locale == "el"
+                        else (
+                            "I checked a few things but couldn't get to a clear answer. "
+                            "Would you like me to pass this to the owner?"
+                        )
+                    )
+                collected_text.append(fallback)
+                yield {"type": "text", "text": fallback}
+
+        if not hit_round_cap and confirmation_emitted and not "".join(collected_text).strip():
+            fallback = _confirmation_fallback_text(ctx.locale, last_confirm_button_label)
+            collected_text.append(fallback)
+            yield {"type": "text", "text": fallback}
+
+        emitted_options = collected_options if (collected_options and not confirmation_emitted) else []
+        if emitted_options:
+            yield {"type": "options", "options": emitted_options}
+
+        text = "".join(collected_text).strip()
+        if text or collected_widgets or confirmations_summary or emitted_options:
+            session.add(
+                Message(
+                    conversation_id=conversation.id or 0,
+                    role=MessageRole.ASSISTANT,
+                    content=text,
+                    tool_calls_json=json.dumps(tool_trace, ensure_ascii=False)
+                    if tool_trace
+                    else None,
+                    widgets_json=json.dumps(collected_widgets, ensure_ascii=False)
+                    if collected_widgets
+                    else None,
+                    options_json=json.dumps(emitted_options, ensure_ascii=False)
+                    if emitted_options
+                    else None,
+                    confirmations_json=json.dumps(
+                        confirmations_summary, ensure_ascii=False
+                    )
+                    if confirmations_summary
+                    else None,
+                )
+            )
+
+        conversation.updated_at = utcnow()
+        session.add(conversation)
+        session.commit()
+        turn_finished = True
+
+        yield {"type": "done", "conversation_id": conversation.id}
+    finally:
+        if (
+            not turn_finished
+            and awaiting_function_results
+            and conversation.gemini_interaction_id
+        ):
+            log.info(
+                "Turn aborted while paused in requires_action; clearing interaction_id %s for conversation %s",
+                conversation.gemini_interaction_id,
+                conversation.id,
+            )
+            conversation.gemini_interaction_id = None
+            try:
+                session.add(conversation)
+                session.commit()
+            except Exception:
+                pass
+
+
+def _public_confirmation(confirmation: dict) -> dict:
+    """Trim a confirmation to what the browser needs to render the card."""
+    kind = confirmation["kind"]
+    if kind == "request_media":
+        return {
+            "candidates": confirmation.get("candidates", []),
+            "quota_warning": confirmation.get("quota_warning"),
+        }
+    if kind == "remove_from_watchlist":
+        return {
+            "remove": {
+                "title": confirmation.get("title"),
+                "year": confirmation.get("year"),
+                "media_type": confirmation.get("media_type"),
+                "rating_key": confirmation.get("rating_key"),
+                "thumb": confirmation.get("thumb"),
+            }
+        }
+    if kind == "request_subtitles":
+        item = confirmation.get("item") or {}
+        return {
+            "subtitle": {
+                "title": item.get("title"),
+                "year": item.get("year"),
+                "media_type": item.get("media_type"),
+                "poster": item.get("poster"),
+                "season": confirmation.get("season"),
+                "episodes": confirmation.get("episodes"),
+                "language": confirmation.get("language"),
+                "skipped": confirmation.get("skipped") or {},
+                "retranslate": bool(confirmation.get("retranslate")),
+                "whole_show": bool(confirmation.get("whole_show")),
+                "seasons": confirmation.get("seasons") or [],
+                "total": confirmation.get("total"),
+                "redo": confirmation.get("redo") or 0,
+                "gaps": confirmation.get("gaps") or 0,
+                "replaces_other": confirmation.get("replaces_other") or 0,
+                "beside_embedded": confirmation.get("beside_embedded") or 0,
+            }
+        }
+    if kind == "fix_subtitle_timing":
+        item = confirmation.get("item") or {}
+        return {
+            "timing": {
+                "title": item.get("title"),
+                "year": item.get("year"),
+                "media_type": item.get("media_type"),
+                "poster": item.get("poster"),
+                "season": confirmation.get("season"),
+                "episode": confirmation.get("episode"),
+                "direction": confirmation.get("direction"),
+                "amount_ms": confirmation.get("amount_ms"),
+            }
+        }
+    if kind == "download_media":
+        return {
+            "download": {
+                "title": confirmation.get("title"),
+                "year": confirmation.get("year"),
+                "media_type": confirmation.get("media_type"),
+                "season": confirmation.get("season"),
+                "episode": confirmation.get("episode"),
+                "in_library": bool(confirmation.get("in_library")),
+            }
+        }
+    if kind == "contact_owner":
+        diagnostics = confirmation.get("diagnostics") or {}
+        sessions = diagnostics.get("sessions") or []
+        first_session = sessions[0] if sessions else None
+        active_stream = None
+        if first_session:
+            active_stream = {
+                "title": first_session.get("title"),
+                "player": first_session.get("player") or first_session.get("product"),
+                "is_transcoding": bool((first_session.get("diagnosis") or {}).get("is_transcoding")),
+            }
+        return {
+            "summary": confirmation.get("summary"),
+            "severity": confirmation.get("severity"),
+            "session_count": len(sessions),
+            "active_stream": active_stream,
+        }
+    if kind == "admin_review_pulsarr_approval":
+        return {
+            "approval": {
+                "request_id": confirmation.get("request_id"),
+                "decision": confirmation.get("decision"),
+                "title": confirmation.get("title"),
+                "media_type": confirmation.get("media_type"),
+                "requester": confirmation.get("requester"),
+                "notes": confirmation.get("notes"),
+            }
+        }
+    if kind == "admin_fix_stuck_download":
+        return {
+            "remediation": {
+                "title": confirmation.get("title"),
+                "action": confirmation.get("action"),
+                "media_type": confirmation.get("media_type"),
+                "reason": confirmation.get("reason"),
+                "queue_id": confirmation.get("queue_id"),
+                "torrent_hash": confirmation.get("torrent_hash"),
+            }
+        }
+    if kind == "admin_reply_escalation":
+        return {
+            "escalation": {
+                "escalation_id": confirmation.get("escalation_id"),
+                "user": confirmation.get("user"),
+                "summary": confirmation.get("summary"),
+                "status": confirmation.get("status"),
+                "reply": confirmation.get("reply"),
+            }
+        }
+    if kind == "admin_invite_plex_user":
+        return {
+            "invite": {
+                "identifier": confirmation.get("identifier"),
+                "email": confirmation.get("email"),
+                "send_plex_invite": bool(confirmation.get("send_plex_invite", True)),
+                "send_welcome_email": bool(confirmation.get("send_welcome_email", True)),
+                "libraries": confirmation.get("libraries") or [],
+            }
+        }
+    if kind == "admin_revert_subtitle_timing":
+        return {
+            "revert": {
+                "audit_id": confirmation.get("audit_id"),
+                "title": confirmation.get("title"),
+                "media_type": confirmation.get("media_type"),
+                "season": confirmation.get("season"),
+                "episode": confirmation.get("episode"),
+                "offset_ms": confirmation.get("offset_ms"),
+                "user": confirmation.get("user"),
+            }
+        }
+    return {}
+
+
+async def execute_confirmation(
+    ctx: ToolContext,
+    token: str,
+    choice: dict | None,
+) -> dict:
+    """Carry out an action the user has just confirmed.
+
+    The only route to a side effect. Requires a token that was issued to this
+    same user, and the token is spent only once the action has succeeded, so a
+    failed attempt stays retryable.
+
+    Returns the issuing `conversation_id` alongside the result: the outcome
+    belongs in the conversation the card was raised in, not in whichever
+    conversation happens to be the most recently touched.
+    """
+    el = ctx.locale == "el"
+    entry = pending.claim(token, ctx.user.id or 0)
+    if entry is None:
+        return {
+            "ok": False,
+            "conversation_id": None,
+            "message": (
+                "Αυτή η επιβεβαίωση έληξε. Ζήτησέ το ξανά."
+                if el
+                else "That confirmation has expired. Please ask again."
+            ),
+        }
+
+    payload = entry["payload"]
+    conversation_id = entry.get("conversation_id")
+    kind = payload.get("kind")
+
+    if isinstance(kind, str) and kind.startswith("admin_") and ctx.user.role != Role.ADMIN:
+        pending.consume(token)
+        return {
+            "ok": False,
+            "conversation_id": conversation_id,
+            "message": (
+                "Απαιτούνται δικαιώματα διαχειριστή."
+                if el
+                else "Admin privileges are required for this action."
+            ),
+        }
+
+    handler = EXECUTE_HANDLERS.get(kind)
+    if handler is None:
+        pending.consume(token)
+        return {
+            "ok": False,
+            "conversation_id": conversation_id,
+            "message": (
+                "Αυτή η ενέργεια δεν είναι πλέον διαθέσιμη."
+                if el
+                else "That action is no longer available."
+            ),
+        }
+
+    argument: Any = payload
+    if kind == "request_media":
+        candidates = payload.get("candidates") or []
+        selected = None
+        if choice and choice.get("rating_key"):
+            wanted = str(choice["rating_key"])
+            selected = next(
+                (c for c in candidates if str(c.get("rating_key")) == wanted), None
+            )
+        elif len(candidates) == 1:
+            selected = candidates[0]
+
+        if selected is None:
+            # Nothing happened, so the card stays live for another try.
+            pending.release(token)
+            return {
+                "ok": False,
+                "conversation_id": conversation_id,
+                "message": (
+                    "Διάλεξε ποιον τίτλο εννοούσες."
+                    if el
+                    else "Please choose which title you meant."
+                ),
+            }
+        argument = selected
+
+    try:
+        result = await handler(ctx, argument)
+    except Exception:  # a failed action must stay retryable
+        log.exception("Confirmed %s failed for %s", kind, ctx.user.username)
+        pending.release(token)
+        return {
+            "ok": False,
+            "conversation_id": conversation_id,
+            "message": (
+                "Κάτι πήγε στραβά. Δοκίμασε ξανά."
+                if el
+                else "Something went wrong. Please try again."
+            ),
+        }
+
+    if result.get("ok"):
+        pending.consume(token)
+    else:
+        pending.release(token)
+
+    result["conversation_id"] = conversation_id
+    return result

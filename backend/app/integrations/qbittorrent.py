@@ -1,0 +1,582 @@
+"""qBittorrent Web API (v2) integration.
+
+Provides live download telemetry, active torrent monitoring, transfer speeds,
+and ETA calculation for MorpiceHub and its AI assistant.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from typing import Any
+
+from app.config import settings
+from app.integrations.base import (
+    TTL_LIVE,
+    IntegrationError,
+    ServiceClient,
+    async_ttl_cache,
+)
+
+log = logging.getLogger(__name__)
+
+ACTIVE_DOWNLOAD_STATES = {
+    "downloading",
+    "stalledDL",
+    "queuedDL",
+    "checkingDL",
+    "forcedDL",
+    "metaDL",
+    "forcedMetaDL",
+    "allocating",
+}
+
+NUM_EQUIV = {
+    "1": "one",
+    "one": "1",
+    "i": "1",
+    "2": "two",
+    "two": "2",
+    "ii": "2",
+    "3": "three",
+    "three": "3",
+    "iii": "3",
+    "4": "four",
+    "four": "4",
+    "iv": "4",
+    "5": "five",
+    "five": "5",
+    "v": "5",
+}
+
+COMMON_ARTICLES = {
+    "the",
+    "a",
+    "an",
+    "of",
+    "and",
+    "το",
+    "τον",
+    "την",
+    "τα",
+    "ο",
+    "η",
+    "οι",
+    "τους",
+    "τις",
+    "στο",
+    "στη",
+    "στον",
+    "στην",
+    "για",
+}
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        if val is None:
+            return default
+        f = float(val)
+        if f != f:  # NaN
+            return default
+        return int(f)
+    except (ValueError, TypeError):
+        return default
+
+
+def normalize_state(raw_state: str) -> str:
+    """Normalize qBittorrent states into consistent user-facing categories."""
+    raw = (raw_state or "").strip()
+    if raw in {"downloading", "forcedDL", "metaDL", "forcedMetaDL"}:
+        return "downloading"
+    if raw == "stalledDL":
+        return "stalled"
+    if raw in {"pausedDL"}:
+        return "paused"
+    if raw in {"queuedDL", "queuedUP"}:
+        return "queued"
+    if raw in {"checkingDL", "checkingUP", "checkingResumeData"}:
+        return "checking"
+    if raw in {"uploading", "stalledUP", "forcedUP"}:
+        return "seeding"
+    if raw == "pausedUP":
+        return "completed"
+    if raw in {"error", "missingFiles"}:
+        return "error"
+    if raw in {"allocating", "moving"}:
+        return raw
+    return raw.lower() if raw else "unknown"
+
+
+def format_speed(bytes_per_sec: int | float | None) -> str:
+    """Format bytes/second into human-readable speed string."""
+    try:
+        bps = max(0.0, float(bytes_per_sec or 0))
+        if bps != bps:
+            return "0 B/s"
+    except (ValueError, TypeError):
+        return "0 B/s"
+
+    if bps >= 1024 * 1024 * 1024:
+        return f"{bps / (1024**3):.2f} GB/s"
+    if bps >= 1024 * 1024:
+        return f"{bps / (1024**2):.1f} MB/s"
+    if bps >= 1024:
+        return f"{bps / 1024:.0f} KB/s"
+    return f"{int(bps)} B/s"
+
+
+def format_size(size_bytes: int | float | None) -> str:
+    """Format bytes into human-readable size string."""
+    try:
+        b = max(0.0, float(size_bytes or 0))
+        if b != b:
+            return "0 B"
+    except (ValueError, TypeError):
+        return "0 B"
+
+    if b >= 1024 * 1024 * 1024:
+        return f"{b / (1024**3):.2f} GB"
+    if b >= 1024 * 1024:
+        return f"{b / (1024**2):.1f} MB"
+    if b >= 1024:
+        return f"{b / 1024:.0f} KB"
+    return f"{int(b)} B"
+
+
+def format_eta(seconds: int | float | None) -> str:
+    """Format seconds into human-readable countdown string.
+
+    qBittorrent uses 8,640,000 (100 days) to signify infinite/unknown ETA.
+    """
+    if seconds is None:
+        return "unknown"
+    try:
+        sec = int(float(seconds))
+    except (ValueError, TypeError):
+        return "unknown"
+
+    if sec <= 0 or sec >= 8_640_000:
+        return "unknown"
+    if sec < 60:
+        return f"{sec}s"
+    minutes = sec // 60
+    rem_sec = sec % 60
+    if minutes < 60:
+        return f"{minutes}m {rem_sec}s" if rem_sec else f"{minutes}m"
+    hours = minutes // 60
+    rem_min = minutes % 60
+    if hours < 24:
+        return f"{hours}h {rem_min}m" if rem_min else f"{hours}h"
+    days = hours // 24
+    rem_hours = hours % 24
+    return f"{days}d {rem_hours}h" if rem_hours else f"{days}d"
+
+
+def normalize_progress(raw_progress: float | int | None) -> float:
+    """Normalize progress to percentage 0.0 - 100.0."""
+    if raw_progress is None:
+        return 0.0
+    try:
+        val = float(raw_progress)
+        if val != val:
+            return 0.0
+    except (ValueError, TypeError):
+        return 0.0
+
+    if val <= 1.0 and val > 0:
+        val = val * 100.0
+    return round(max(0.0, min(100.0, val)), 1)
+
+
+class QBittorrentClient(ServiceClient):
+    name = "qbittorrent"
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        username: str | None = None,
+        password: str | None = None,
+    ) -> None:
+        super().__init__(base_url or settings.qbittorrent_url)
+        self.username = username if username is not None else settings.qbittorrent_username
+        self.password = password if password is not None else settings.qbittorrent_password
+        self._sid: str | None = None
+        self._auth_lock: asyncio.Lock | None = None
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.base_url)
+
+    def _get_auth_lock(self) -> asyncio.Lock:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.Lock()
+        if self._auth_lock is None or getattr(self._auth_lock, "_loop", None) not in (None, loop):
+            self._auth_lock = asyncio.Lock()
+        return self._auth_lock
+
+    def _auth_headers(self) -> dict[str, str]:
+        headers = {"Accept": "application/json"}
+        if self._sid:
+            headers["Cookie"] = f"SID={self._sid}"
+        return headers
+
+    async def _login(self) -> bool:
+        """Authenticate with qBittorrent WebUI API v2 and store the SID cookie."""
+        base = self._require()
+        if not self.username:
+            # If no username configured, assume auth is bypassed (e.g. localhost/LAN whitelist)
+            return True
+
+        url = f"{base}/api/v2/auth/login"
+        data = {
+            "username": self.username,
+            "password": self.password or "",
+        }
+
+        try:
+            response = await self._send(
+                "POST",
+                url,
+                data=data,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+        except Exception as exc:
+            raise IntegrationError(self.name, f"login request failed: {exc}") from exc
+
+        if response.status_code == 403 or response.text.strip() == "Fails.":
+            raise IntegrationError(
+                self.name,
+                "Authentication failed: invalid username or password",
+                status_code=403,
+            )
+
+        if response.status_code >= 400:
+            raise IntegrationError(
+                self.name,
+                f"Authentication HTTP {response.status_code}: {response.text[:200]}",
+                status_code=response.status_code,
+            )
+
+        # Extract SID from cookies or Set-Cookie header
+        sid = response.cookies.get("SID")
+        if not sid:
+            set_cookie = response.headers.get("set-cookie", "")
+            match = re.search(r"SID=([^;]+)", set_cookie)
+            if match:
+                sid = match.group(1)
+
+        self._sid = sid
+        log.debug("qBittorrent authentication successful (SID acquired: %s)", bool(sid))
+        return True
+
+    async def _ensure_auth(self) -> None:
+        if self.username and not self._sid:
+            async with self._get_auth_lock():
+                if not self._sid:
+                    await self._login()
+
+    async def request_qb(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict | None = None,
+        data: Any = None,
+        json_body: Any = None,
+    ) -> Any:
+        """Make an authenticated request to qBittorrent with session cookie and re-login retry."""
+        base = self._require()
+        await self._ensure_auth()
+
+        url = f"{base}{path}"
+        headers = self._auth_headers()
+
+        try:
+            response = await self._send(
+                method,
+                url,
+                params=params,
+                data=data,
+                json=json_body,
+                headers=headers,
+            )
+        except (IntegrationError, Exception) as exc:
+            # Let transport/timeout exceptions propagate as IntegrationError
+            if not isinstance(exc, IntegrationError):
+                raise IntegrationError(self.name, f"unreachable: {exc}") from exc
+            raise
+
+        # If session expired or unauthorized, attempt re-login once
+        if response.status_code in {401, 403} and self.username:
+            log.info("qBittorrent session expired or unauthorized, re-authenticating...")
+            async with self._get_auth_lock():
+                self._sid = None
+                await self._login()
+            headers = self._auth_headers()
+            try:
+                response = await self._send(
+                    method,
+                    url,
+                    params=params,
+                    data=data,
+                    json=json_body,
+                    headers=headers,
+                )
+            except Exception as exc:
+                raise IntegrationError(self.name, f"unreachable on retry: {exc}") from exc
+
+        if response.status_code >= 400:
+            detail = response.text[:300]
+            raise IntegrationError(
+                self.name,
+                f"HTTP {response.status_code}: {detail}",
+                status_code=response.status_code,
+            )
+
+        if not response.content:
+            return None
+
+        # Some endpoints return plain text (e.g. version)
+        content_type = response.headers.get("content-type", "")
+        if "application/json" in content_type:
+            try:
+                return response.json()
+            except ValueError as exc:
+                raise IntegrationError(self.name, "response was not valid JSON") from exc
+
+        try:
+            return response.json()
+        except ValueError:
+            return response.text
+
+    async def healthcheck(self) -> Any:
+        """Check reachability by fetching global transfer info."""
+        return await self.get_transfer_info()
+
+    @async_ttl_cache(ttl=TTL_LIVE)
+    async def get_transfer_info(self) -> dict:
+        """Fetch global transfer speeds and statistics."""
+        data = await self.request_qb("GET", "/api/v2/transfer/info")
+        return data if isinstance(data, dict) else {}
+
+    @async_ttl_cache(ttl=TTL_LIVE)
+    async def get_torrents(self, filter_status: str | None = None) -> list[dict]:
+        """Fetch torrents list, optionally filtered (e.g. 'downloading', 'all')."""
+        params = {}
+        if filter_status:
+            params["filter"] = filter_status
+        data = await self.request_qb("GET", "/api/v2/torrents/info", params=params)
+        return data if isinstance(data, list) else []
+
+    def _parse_torrent(self, torrent: dict) -> dict[str, Any]:
+        """Convert a raw qBittorrent torrent object into a sanitized, standardized dict."""
+        raw_state = str(torrent.get("state") or "")
+        state = normalize_state(raw_state)
+        progress = normalize_progress(torrent.get("progress"))
+        dlspeed = _safe_int(torrent.get("dlspeed"))
+        upspeed = _safe_int(torrent.get("upspeed"))
+        eta_raw = _safe_int(torrent.get("eta"), default=-1)
+        valid_eta = eta_raw if 0 < eta_raw < 8_640_000 else None
+
+        size = _safe_int(torrent.get("total_size") or torrent.get("size"))
+        downloaded = _safe_int(torrent.get("downloaded") or torrent.get("completed"))
+        seeds = _safe_int(torrent.get("num_seeds") or torrent.get("num_complete"))
+        peers = _safe_int(torrent.get("num_leechs") or torrent.get("num_incomplete"))
+
+        return {
+            "hash": str(torrent.get("hash") or ""),
+            "name": str(torrent.get("name") or "Unknown"),
+            "progress": progress,
+            "download_speed": dlspeed,
+            "download_speed_human": format_speed(dlspeed),
+            "upload_speed": upspeed,
+            "upload_speed_human": format_speed(upspeed),
+            "eta": valid_eta,
+            "eta_human": format_eta(valid_eta),
+            "state": state,
+            "raw_state": raw_state,
+            "size": size,
+            "size_human": format_size(size),
+            "downloaded": downloaded,
+            "downloaded_human": format_size(downloaded),
+            "seeds": seeds,
+            "peers": peers,
+        }
+
+    async def get_download_telemetry(self) -> dict[str, Any]:
+        """Full telemetry payload including active downloads and global transfer metrics."""
+        await self._ensure_auth()
+        transfer, raw_torrents = await asyncio.gather(
+            self.get_transfer_info(),
+            self.get_torrents(),
+        )
+
+        dl_speed = _safe_int(transfer.get("dl_info_speed"))
+        up_speed = _safe_int(transfer.get("up_info_speed"))
+
+        parsed_torrents = [
+            self._parse_torrent(t) for t in raw_torrents if isinstance(t, dict)
+        ]
+
+        # Active downloads are torrents that are currently downloading, stalled, queued, checking, or pausedDL
+        # Torrents that are 100% complete and seeding/pausedUP are excluded.
+        active_downloads = [
+            t
+            for t in parsed_torrents
+            if t["raw_state"] in ACTIVE_DOWNLOAD_STATES
+            or (t["progress"] < 100.0 and t["state"] not in {"completed", "seeding"})
+        ]
+
+        # Sort by active downloading first, active non-paused next, then progress descending, then speed
+        active_downloads.sort(
+            key=lambda t: (
+                t["state"] == "downloading",
+                t["state"] != "paused",
+                t["progress"],
+                t["download_speed"],
+            ),
+            reverse=True,
+        )
+
+        return {
+            "available": True,
+            "active_count": len(active_downloads),
+            "total_download_speed": dl_speed,
+            "total_download_speed_human": format_speed(dl_speed),
+            "total_upload_speed": up_speed,
+            "total_upload_speed_human": format_speed(up_speed),
+            "connection_status": str(transfer.get("connection_status") or "unknown"),
+            "downloads": active_downloads,
+        }
+
+    async def get_all_torrents_summary(self) -> list[dict[str, Any]]:
+        """Return all torrents (active and completed) parsed."""
+        raw = await self.get_torrents()
+        return [self._parse_torrent(t) for t in raw if isinstance(t, dict)]
+
+    async def find_download(self, query: str) -> dict[str, Any] | None:
+        """Search torrent names for a given title or keyword.
+
+        Prefers actively downloading items, followed by paused, stalled, and completed items.
+        Handles Greek and English articles, digit-word equivalents ('2' <-> 'two'), and fuzzy matching.
+        """
+        if not query or not query.strip():
+            return None
+
+        clean_query = re.sub(r"[^\w\s]", " ", query.lower()).strip()
+        query_words = clean_query.split()
+        if not query_words:
+            return None
+
+        # Filter out common stop words / articles unless that leaves nothing
+        sig_words = [w for w in query_words if w not in COMMON_ARTICLES] or query_words
+
+        def word_matches(word: str, target_name_words: set[str], full_clean_name: str) -> bool:
+            if word in target_name_words or word in full_clean_name:
+                return True
+            equiv = NUM_EQUIV.get(word)
+            if equiv and (equiv in target_name_words or equiv in full_clean_name):
+                return True
+            return False
+
+        all_items = await self.get_all_torrents_summary()
+        scored_matches = []
+
+        for item in all_items:
+            clean_name = re.sub(r"[^\w\s]", " ", item["name"].lower())
+            name_words = set(clean_name.split())
+
+            matched_count = sum(
+                1 for w in sig_words if word_matches(w, name_words, clean_name)
+            )
+            ratio = matched_count / len(sig_words)
+
+            # Check for direct substring match if ratio was low
+            if ratio < 0.5 and (clean_query in clean_name or clean_name in clean_query):
+                ratio = 0.9
+
+            if ratio < 0.5:
+                continue
+
+            # Prioritize: downloading (4) > stalled/queued/checking (3) > paused (2) > seeding/completed (1)
+            is_dl = item["state"] == "downloading"
+            is_active = item["raw_state"] in ACTIVE_DOWNLOAD_STATES
+            is_paused = item["state"] == "paused"
+            state_priority = 4 if is_dl else (3 if is_active else (2 if is_paused else 1))
+
+            score = (ratio, state_priority, item["download_speed"], item["progress"])
+            scored_matches.append((score, item))
+
+        if not scored_matches:
+            return None
+
+        scored_matches.sort(key=lambda pair: pair[0], reverse=True)
+        return scored_matches[0][1]
+
+    async def delete_torrent(self, torrent_hash: str, delete_files: bool = True) -> bool:
+        """Delete a torrent from qBittorrent by hash, optionally deleting downloaded data."""
+        base = self._require()
+        await self._ensure_auth()
+        url = f"{base}/api/v2/torrents/delete"
+        data = {
+            "hashes": torrent_hash,
+            "deleteFiles": "true" if delete_files else "false",
+        }
+        try:
+            await self._send(
+                "POST",
+                url,
+                data=data,
+                headers={"Content-Type": "application/x-www-form-urlencoded", **self._auth_headers()},
+            )
+            return True
+        except Exception as exc:
+            log.warning("[%s] Failed to delete torrent %s: %s", self.name, torrent_hash, exc)
+            return False
+
+    def _clear_torrent_caches(self) -> None:
+        for attr in ("get_torrents", "get_transfer_info"):
+            fn = getattr(self, attr, None)
+            if fn is not None and hasattr(fn, "cache_clear"):
+                fn.cache_clear()
+
+    async def resume_torrent(self, torrent_hash: str) -> bool:
+        """Resume a paused torrent (handles qBittorrent v4 /resume and v5 /start)."""
+        clean_hash = (torrent_hash or "").strip()
+        if not clean_hash:
+            return False
+        data = {"hashes": clean_hash}
+        try:
+            try:
+                await self.request_qb("POST", "/api/v2/torrents/resume", data=data)
+            except IntegrationError as exc:
+                if exc.status_code == 404:
+                    await self.request_qb("POST", "/api/v2/torrents/start", data=data)
+                else:
+                    raise
+            self._clear_torrent_caches()
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[%s] Failed to resume torrent %s: %s", self.name, clean_hash, exc)
+            return False
+
+    async def reannounce_torrent(self, torrent_hash: str) -> bool:
+        """Force reannounce to trackers for a torrent."""
+        clean_hash = (torrent_hash or "").strip()
+        if not clean_hash:
+            return False
+        try:
+            await self.request_qb("POST", "/api/v2/torrents/reannounce", data={"hashes": clean_hash})
+            self._clear_torrent_caches()
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[%s] Failed to reannounce torrent %s: %s", self.name, clean_hash, exc)
+            return False
+
+
+qbittorrent = QBittorrentClient()
+

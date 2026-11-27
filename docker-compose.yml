@@ -1,0 +1,35 @@
+services:
+  morpicehub:
+    build: .
+    image: morpicehub:latest
+    container_name: morpicehub
+    restart: unless-stopped
+    env_file: .env
+    # These override whatever .env says, because .env is written for running
+    # the hub directly on the host and its paths do not exist in here. Values
+    # under `environment:` win over `env_file:`, which is what makes a .env
+    # holding host paths safe to reuse unchanged.
+    environment:
+      DATA_DIR: /data
+      CONTENT_DIR: /app/content
+      STATIC_DIR: /app/static
+    volumes:
+      - ./data:/data
+      # Mount guides read-only so you can edit tutorials without rebuilding.
+      - ./content:/app/content:ro
+    ports:
+      # Bound to loopback: your reverse proxy is the only thing that should
+      # reach this directly. Remove the 127.0.0.1 prefix only for local testing.
+      - "127.0.0.1:2940:2940"
+    # If Plex/Tautulli/Radarr/Sonarr/Pulsarr run on this host but outside
+    # compose, point the *_URL vars at http://host.docker.internal:<port>.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+# If your *arr stack already lives in another compose project, join its network
+# here and address the services by their container names instead:
+#
+# networks:
+#   default:
+#     external: true
+#     name: <existing-network-name>

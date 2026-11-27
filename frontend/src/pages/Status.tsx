@@ -1,0 +1,841 @@
+import { useCallback, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { Link, useNavigate } from "react-router-dom";
+
+import {
+  api,
+  ApiError,
+  type AdminOverview,
+  type DownloadItem,
+  type DownloadTelemetry,
+  type PlaybackSession,
+  type ServerLoad,
+} from "../api";
+import {
+  AlertIcon,
+  ChatIcon,
+  CheckIcon,
+  DownloadIcon,
+  FlameIcon,
+  PlayIcon,
+  Spinner,
+  TvIcon,
+} from "../components/Icons";
+import { BarButton, NavBar } from "../components/NavBar";
+import { PullToRefresh } from "../components/PullToRefresh";
+import { CardSkeleton } from "../components/Skeleton";
+import { StuckBadge, useStuckCopy } from "../components/StuckNotice";
+import { Toast, type ToastData } from "../components/Toast";
+import { usePolling } from "../hooks/usePolling";
+import { getCleanMediaTitle, humanTimeLeft } from "../utils/media";
+
+const POLL_INTERVAL = 10_000;
+const IDLE_POLL_INTERVAL = 45_000;
+
+function RefreshGlyph({ className = "h-5 w-5" }: { className?: string }) {
+  return (
+    <svg
+      className={className}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+      <path d="M21 3v6h-6" />
+    </svg>
+  );
+}
+
+export default function StatusPage() {
+  const { t, i18n } = useTranslation();
+  const navigate = useNavigate();
+
+  const [overview, setOverview] = useState<AdminOverview | null>(null);
+  const [load, setLoad] = useState<ServerLoad | null>(null);
+  const [sessions, setSessions] = useState<PlaybackSession[]>([]);
+  const [downloads, setDownloads] = useState<DownloadTelemetry | null>(null);
+  const [integrations, setIntegrations] = useState<
+    Record<string, { configured: boolean; reachable: boolean }>
+  >({});
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [unreachable, setUnreachable] = useState(false);
+  const [busyActions, setBusyActions] = useState<Record<string, boolean>>({});
+  const [toast, setToast] = useState<ToastData | null>(null);
+
+  const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
+
+  const poll = useCallback(async () => {
+    const [statusRes, overviewRes, sessionsRes, dlRes, integRes] = await Promise.allSettled([
+      api.serverStatus(),
+      api.adminOverview(),
+      api.adminSessions(),
+      api.adminDownloads(),
+      api.integrations(),
+    ]);
+
+    setUnreachable(
+      [statusRes, overviewRes, sessionsRes, dlRes].every((r) => r.status === "rejected"),
+    );
+
+    if (statusRes.status === "fulfilled") {
+      setLoad(statusRes.value);
+    }
+    if (overviewRes.status === "fulfilled") {
+      setOverview(overviewRes.value);
+      if (overviewRes.value.services && Object.keys(overviewRes.value.services).length > 0) {
+        setIntegrations(overviewRes.value.services);
+      }
+    }
+    if (sessionsRes.status === "fulfilled") {
+      setSessions(sessionsRes.value.sessions ?? []);
+      if (sessionsRes.value.server_load) {
+        setLoad((prev) => ({ ...(prev ?? {}), ...sessionsRes.value.server_load! }));
+      }
+    } else if (statusRes.status === "fulfilled" && statusRes.value.sessions) {
+      setSessions(statusRes.value.sessions);
+    }
+    if (dlRes.status === "fulfilled") {
+      setDownloads(dlRes.value);
+    }
+    if (integRes.status === "fulfilled") {
+      setIntegrations(integRes.value);
+    }
+    setLoading(false);
+  }, []);
+
+  usePolling(poll, {
+    activeMs: POLL_INTERVAL,
+    idleMs: IDLE_POLL_INTERVAL,
+    isActive:
+      sessions.length > 0 ||
+      (downloads?.downloads.length ?? 0) > 0 ||
+      (load?.stream_count ?? 0) > 0,
+  });
+
+  const handleManualRefresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await poll();
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const handleRemediate = async (
+    item: DownloadItem,
+    action: "blocklist_and_research" | "resume_torrent",
+  ) => {
+    const cleanTitle = getCleanMediaTitle(item);
+    const actionKey = `${item.hash || item.name}:${action}`;
+    setBusyActions((prev) => ({ ...prev, [actionKey]: true }));
+    setToast(null);
+    try {
+      await api.remediateDownload({
+        action,
+        queue_id: item.queue_id ?? null,
+        item_id: item.item_id ?? null,
+        episode_ids: item.episode_ids ?? null,
+        torrent_hash: item.hash || null,
+        media_type: item.media_type ?? null,
+        title: cleanTitle,
+      });
+      setToast({
+        id: `remediate-${Date.now()}`,
+        type: "success",
+        title:
+          action === "blocklist_and_research"
+            ? t("admin.ops.blocklistSuccessTitle")
+            : t("admin.ops.resumeSuccessTitle"),
+        message: cleanTitle,
+      });
+      await poll();
+    } catch (err) {
+      const detail =
+        err instanceof ApiError && typeof err.detail === "string" && err.detail
+          ? err.detail
+          : t("common.error");
+      setToast({
+        id: `remediate-err-${Date.now()}`,
+        type: "error",
+        title: t("admin.ops.remediateFailedTitle"),
+        message: cleanTitle,
+        diagnostic: detail,
+      });
+    } finally {
+      setBusyActions((prev) => ({ ...prev, [actionKey]: false }));
+    }
+  };
+
+  if (loading) {
+    return (
+      <div className="mx-auto w-full max-w-3xl space-y-4 px-5 pt-[calc(var(--safe-top)+72px)] sm:px-6 lg:px-8">
+        <div className="skeleton h-9 w-2/3" />
+        <div className="skeleton h-36 w-full rounded-card" />
+        <CardSkeleton count={2} />
+      </div>
+    );
+  }
+
+  const loadLabel =
+    load?.load === "heavy"
+      ? t("status.loadHeavy")
+      : load?.load === "moderate"
+        ? t("status.loadModerate")
+        : t("status.loadLight");
+
+  const loadTone =
+    load?.load === "heavy"
+      ? "text-danger"
+      : load?.load === "moderate"
+        ? "text-warning"
+        : "text-positive";
+
+  const isOnline = !unreachable && load?.available !== false && load?.is_online !== false;
+  const isDegraded = isOnline && load?.load === "heavy";
+
+  const stuckDownloads = (downloads?.downloads ?? []).filter((d) => d.stuck);
+  const disks = overview?.disks ?? load?.disks ?? [];
+  const arrHealth = overview?.arr_health ?? load?.arr_health ?? { radarr: [], sonarr: [] };
+  const arrWarnings = [
+    ...arrHealth.radarr.map((w) => ({ service: "Radarr", ...w })),
+    ...arrHealth.sonarr.map((w) => ({ service: "Sonarr", ...w })),
+  ];
+
+  const tone = !isOnline ? "red" : isDegraded ? "amber" : "green";
+  const toneTile = {
+    red: "tile-red",
+    amber: "tile-amber",
+    green: "tile-green",
+  }[tone];
+
+  return (
+    <div className="pb-tabbar">
+      <PullToRefresh onRefresh={poll} />
+      <NavBar
+        title={t("status.opsTitle")}
+        large
+        back={{ label: t("nav.account"), onClick: () => navigate("/account"), desktop: false }}
+        trailing={
+          <BarButton label={t("requests.refresh")} onClick={() => void handleManualRefresh()}>
+            <RefreshGlyph className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
+          </BarButton>
+        }
+      >
+        <p className="mt-1 text-subhead text-label-2">{t("status.opsSubtitle")}</p>
+      </NavBar>
+
+      <div className="stagger mx-auto w-full max-w-3xl space-y-8 px-5 sm:px-6 lg:px-8">
+        {/* 1. Owner Server Health Summary + Expanded Live Metrics */}
+        <section className="space-y-4">
+          <div className="rounded-card bg-surface p-4 sm:p-5">
+            <div className="flex items-center gap-4">
+              <span className={`icon-tile h-12 w-12 rounded-[14px] ${toneTile}`}>
+                {!isOnline || isDegraded ? (
+                  <AlertIcon className="h-6 w-6 [stroke-width:2]" />
+                ) : (
+                  <CheckIcon className="h-6 w-6 [stroke-width:2.6]" />
+                )}
+              </span>
+              <div className="min-w-0 flex-1">
+                <p
+                  className={`text-footnote font-semibold ${
+                    tone === "red"
+                      ? "text-danger"
+                      : tone === "amber"
+                        ? "text-warning"
+                        : "text-positive"
+                  }`}
+                >
+                  {unreachable
+                    ? t("status.pillUnreachable")
+                    : !isOnline
+                      ? t("status.pillOffline")
+                      : isDegraded
+                        ? t("status.pillBusy")
+                        : t("status.pillOnline")}
+                </p>
+                <h2 className="text-title3 font-semibold text-label">
+                  {unreachable
+                    ? t("status.hubUnreachable")
+                    : !isOnline
+                      ? t("status.serverUnavailable")
+                      : isDegraded
+                        ? t("status.serverDegraded")
+                        : t("status.serverOperational")}
+                </h2>
+              </div>
+            </div>
+
+            <p className="mt-3 text-subhead text-label-2">
+              {unreachable
+                ? t("status.hubUnreachableSub")
+                : !isOnline
+                  ? t("status.unavailable")
+                  : isDegraded
+                    ? `${loadLabel} · ${load?.transcode_count ?? 0} transcodes`
+                    : t("status.serverOperationalSub")}
+            </p>
+
+            {overview && (
+              <div className="mt-4 flex flex-wrap gap-2 border-t border-sep pt-3.5">
+                <Link
+                  to="/admin?tab=escalations"
+                  className={`tag h-7 px-3 ${
+                    overview.open_escalations > 0 ? "tag-amber" : "tag-gray"
+                  }`}
+                >
+                  {t("admin.ops.openEscalationsChip", { count: overview.open_escalations })}
+                </Link>
+                <Link
+                  to="/admin?tab=approvals"
+                  className={`tag h-7 px-3 ${
+                    overview.pending_approvals > 0 ? "tag-orange" : "tag-gray"
+                  }`}
+                >
+                  {t("admin.ops.pendingApprovalsChip", { count: overview.pending_approvals })}
+                </Link>
+                <span
+                  className={`tag h-7 px-3 ${
+                    overview.stuck_downloads > 0 ? "tag-red" : "tag-gray"
+                  }`}
+                >
+                  {t("admin.ops.stuckDownloadsChip", { count: overview.stuck_downloads })}
+                </span>
+              </div>
+            )}
+          </div>
+
+          {!load?.available ? (
+            <div className="flex gap-3 rounded-[16px] bg-warning/[0.1] p-4">
+              <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+              <p className="text-subhead text-label">{t("status.unavailable")}</p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+              <StatCard
+                label={t("status.streams")}
+                value={String(load.stream_count)}
+                subtext={
+                  load.direct_play_count > 0 ? `${load.direct_play_count} Direct Play` : undefined
+                }
+              />
+              <StatCard
+                label={t("status.transcodes")}
+                value={String(load.transcode_count)}
+                tone={load.transcode_count > 2 ? "text-warning" : undefined}
+                subtext={
+                  load.transcode_count > 0 ? t("status.activeTranscoding") : t("status.gpuIdle")
+                }
+              />
+              <StatCard
+                label={t("status.bandwidth")}
+                value={`${load.total_bandwidth_mbps}`}
+                unit="Mbps"
+                subtext={t("status.throughput")}
+              />
+              <StatCard
+                label={t("status.load")}
+                value={loadLabel}
+                tone={loadTone}
+                subtext={
+                  load.buffering_count > 0
+                    ? `${load.buffering_count} ${t("status.buffering")}`
+                    : t("status.normalOps")
+                }
+              />
+            </div>
+          )}
+
+          {/* Services, Storage, and Arr Health — always expanded for owner */}
+          {Object.keys(integrations).length > 0 && (
+            <div className="rounded-card bg-surface p-4 sm:p-5">
+              <h3 className="text-subhead font-semibold text-label">{t("status.servicesTitle")}</h3>
+              <div className="mt-3 flex flex-wrap gap-2">
+                {Object.entries(integrations).map(([name, state]) => (
+                  <span
+                    key={name}
+                    className={`tag h-8 gap-2 px-3 text-footnote capitalize ${
+                      !state.configured
+                        ? "tag-gray"
+                        : state.reachable
+                          ? "tag-green"
+                          : "tag-red"
+                    }`}
+                  >
+                    <span
+                      className={`h-2 w-2 rounded-full ${
+                        !state.configured
+                          ? "bg-label-3"
+                          : state.reachable
+                            ? "bg-positive"
+                            : "bg-danger"
+                      }`}
+                    />
+                    {name}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {disks.length > 0 && (
+            <div className="rounded-card bg-surface p-4 sm:p-5">
+              <h3 className="text-subhead font-semibold text-label">{t("status.disksTitle")}</h3>
+              <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {disks.map((disk) => {
+                  const pct =
+                    disk.total_gb > 0
+                      ? Math.min(100, Math.max(0, Math.round((disk.used_gb / disk.total_gb) * 100)))
+                      : 0;
+                  return (
+                    <div key={disk.path} className="space-y-1.5 rounded-[14px] bg-surface-2 p-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-subhead font-semibold text-label">
+                          {disk.path}
+                        </span>
+                        <span className={`tag ${disk.low ? "tag-red" : "tag-gray"} tabular-nums`}>
+                          {t("status.diskFree", { free: disk.free_gb, total: disk.total_gb })}
+                        </span>
+                      </div>
+                      <progress
+                        className={`hub-progress ${
+                          disk.low ? "hub-progress-danger" : pct >= 85 ? "hub-progress-warn" : "hub-progress-ok"
+                        }`}
+                        value={pct}
+                        max={100}
+                        aria-label={t("status.diskUsageAria", { path: disk.path, pct })}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div className="rounded-card bg-surface p-4 sm:p-5">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-subhead font-semibold text-label">{t("status.arrHealthTitle")}</h3>
+              {arrWarnings.length === 0 && (
+                <span className="tag tag-green">{t("status.arrHealthClean")}</span>
+              )}
+            </div>
+            {arrWarnings.length > 0 && (
+              <ul className="mt-3 space-y-2">
+                {arrWarnings.map((w, idx) => (
+                  <li
+                    key={`${w.service}-${idx}`}
+                    className="flex items-start gap-2.5 rounded-[12px] bg-warning/[0.1] px-3.5 py-2.5 text-footnote"
+                  >
+                    <AlertIcon className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
+                    <div className="min-w-0 flex-1">
+                      <span className="font-semibold text-label">{w.service}</span>
+                      {w.source && <span className="text-label-3"> · {w.source}</span>}
+                      <p className="mt-0.5 text-label-2">{w.message}</p>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </section>
+
+        {/* 2. All Active User Streams */}
+        <section>
+          <div className="flex items-center justify-between gap-3 pb-3">
+            <div className="flex items-center gap-2">
+              <h2 className="section-title pb-0">{t("status.allStreamsTitle")}</h2>
+              {sessions.length > 0 && <span className="tag tag-orange">{sessions.length}</span>}
+            </div>
+            <Link to="/guides/playback-quality" className="btn btn-plain -mr-2 shrink-0 text-subhead">
+              {t("status.qualityGuide")}
+            </Link>
+          </div>
+
+          {sessions.length === 0 ? (
+            <div className="rounded-card bg-surface px-5 py-8 text-center">
+              <p className="text-body text-label">{t("status.noActiveStreams")}</p>
+              <p className="mt-1 text-subhead text-label-2">{t("status.noActiveStreamsSub")}</p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {sessions.map((session) => (
+                <SessionCard
+                  key={session.session_key}
+                  session={session}
+                  onAsk={() =>
+                    navigate("/", {
+                      state: {
+                        attachedStream: session,
+                        prompt: session.diagnosis.is_transcoding
+                          ? t("status.askAboutAdminTranscodePrompt", {
+                              user: session.user || t("chat.widgets.unknownUser"),
+                              title: session.title || "Plex",
+                            })
+                          : t("status.askAboutAdminStreamPrompt", {
+                              user: session.user || t("chat.widgets.unknownUser"),
+                              title: session.title || "Plex",
+                            }),
+                      },
+                    })
+                  }
+                />
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* 3. Server Downloads + Owner Remediation Actions */}
+        <section>
+          <div className="flex items-center gap-2 pb-1">
+            <h2 className="section-title pb-0">{t("status.downloadsTitle")}</h2>
+            {downloads && downloads.active_count > 0 && (
+              <span className="tag tag-orange">{downloads.active_count}</span>
+            )}
+            {stuckDownloads.length > 0 && (
+              <span className="tag tag-amber">
+                {t("admin.ops.stuckCountTag", { count: stuckDownloads.length })}
+              </span>
+            )}
+          </div>
+          <p className="px-1 pb-3 text-subhead text-label-2">{t("status.opsDownloadsSubtitle")}</p>
+
+          {!downloads || !downloads.available || downloads.downloads.length === 0 ? (
+            <div className="rounded-card bg-surface px-5 py-8 text-center text-body text-label-2">
+              {t("status.noDownloads")}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+              {downloads.downloads.map((item) => {
+                const cleanName = getCleanMediaTitle(item);
+                const baseKey = item.hash || item.name;
+                return (
+                  <AdminDownloadCard
+                    key={baseKey}
+                    download={item}
+                    lang={lang}
+                    blocklisting={Boolean(busyActions[`${baseKey}:blocklist_and_research`])}
+                    resuming={Boolean(busyActions[`${baseKey}:resume_torrent`])}
+                    onBlocklist={() => void handleRemediate(item, "blocklist_and_research")}
+                    onResume={() => void handleRemediate(item, "resume_torrent")}
+                    onAsk={() =>
+                      navigate("/", {
+                        state: {
+                          prompt: item.stuck
+                            ? t("status.askDownloadStuckPrompt", { title: cleanName })
+                            : t("status.askDownloadStatusPrompt", { title: cleanName }),
+                        },
+                      })
+                    }
+                  />
+                );
+              })}
+            </div>
+          )}
+        </section>
+      </div>
+
+      <Toast toast={toast} onClose={() => setToast(null)} />
+    </div>
+  );
+}
+
+function StatCard({
+  label,
+  value,
+  unit,
+  tone,
+  subtext,
+}: {
+  label: string;
+  value: string;
+  unit?: string;
+  tone?: string;
+  subtext?: string;
+}) {
+  return (
+    <div className="rounded-card bg-surface p-4">
+      <p className="truncate text-footnote font-medium text-label-2">{label}</p>
+      <p className={`mt-1 truncate text-title1 font-bold tabular-nums ${tone ?? "text-label"}`}>
+        {value}
+        {unit && <span className="ml-1 text-subhead font-medium text-label-2">{unit}</span>}
+      </p>
+      {subtext && <p className="mt-0.5 truncate text-footnote text-label-3">{subtext}</p>}
+    </div>
+  );
+}
+
+function SessionCard({
+  session,
+  onAsk,
+}: {
+  session: PlaybackSession;
+  onAsk: () => void;
+}) {
+  const { t } = useTranslation();
+  const { diagnosis } = session;
+  const isDirect = !diagnosis.is_transcoding;
+  const mbps = session.bandwidth_kbps ? `${(session.bandwidth_kbps / 1000).toFixed(1)} Mbps` : null;
+
+  return (
+    <article
+      className={`rounded-card bg-surface p-4 sm:p-5 ${
+        isDirect ? "" : "ring-1 ring-inset ring-warning/25"
+      }`}
+    >
+      <div className="flex items-start gap-3.5">
+        <span
+          className={`icon-tile h-10 w-10 rounded-[11px] ${
+            isDirect ? "tile-green" : "tile-amber"
+          }`}
+        >
+          <PlayIcon className="h-5 w-5 fill-current [stroke-width:1.5]" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            {session.user && (
+              <span className="tag tag-gray font-semibold text-label">{session.user}</span>
+            )}
+            <p className="truncate text-body font-semibold text-label">
+              {session.title || "Plex"}
+            </p>
+          </div>
+          <p className="mt-0.5 truncate text-subhead text-label-2">
+            {[
+              session.player,
+              session.product,
+              session.location?.toUpperCase(),
+              mbps,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </p>
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            <span className={`tag ${isDirect ? "tag-green" : "tag-amber"}`}>
+              {isDirect ? (
+                <CheckIcon className="h-3.5 w-3.5 [stroke-width:2.6]" />
+              ) : (
+                <FlameIcon className="h-3.5 w-3.5" />
+              )}
+              {isDirect ? t("status.directPlay") : t("status.transcoding")}
+            </span>
+            {session.source_resolution && (
+              <span className="tag tag-gray font-mono">
+                {session.source_resolution}
+                {session.stream_resolution && session.stream_resolution !== session.source_resolution
+                  ? ` → ${session.stream_resolution}`
+                  : ""}
+              </span>
+            )}
+          </div>
+          {diagnosis.reasons.length > 0 && (
+            <ul className="mt-2 space-y-0.5 text-footnote text-label-2">
+              {diagnosis.reasons.map((reason) => (
+                <li key={reason}>• {reason}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </div>
+
+      <div className="mt-4">
+        <div className="flex items-center justify-between text-footnote text-label-2">
+          <span>{t("status.watchedPercent", { percent: session.progress_percent })}</span>
+          <span className="capitalize">{session.state}</span>
+        </div>
+        <progress
+          className={`hub-progress mt-1.5 ${isDirect ? "hub-progress-ok" : "hub-progress-warn"}`}
+          value={Math.max(0, Math.min(100, session.progress_percent))}
+          max={100}
+          aria-label={t("status.watchedPercent", { percent: session.progress_percent })}
+        />
+      </div>
+
+      <div className="mt-4 flex flex-wrap gap-2 border-t border-sep pt-3.5">
+        {!isDirect && (
+          <Link to="/guides/playback-quality" className="btn btn-sm btn-filled">
+            <TvIcon className="h-4 w-4" />
+            <span>{t("status.fixInTv")}</span>
+          </Link>
+        )}
+        <button type="button" onClick={onAsk} className="btn btn-sm btn-gray">
+          <ChatIcon className="h-4 w-4" />
+          <span>{t("status.askAboutIt")}</span>
+        </button>
+      </div>
+    </article>
+  );
+}
+
+function AdminDownloadCard({
+  download,
+  lang,
+  blocklisting,
+  resuming,
+  onBlocklist,
+  onResume,
+  onAsk,
+}: {
+  download: DownloadItem;
+  lang: "el" | "en";
+  blocklisting: boolean;
+  resuming: boolean;
+  onBlocklist: () => void;
+  onResume: () => void;
+  onAsk: () => void;
+}) {
+  const { t } = useTranslation();
+  const getStuckCopy = useStuckCopy();
+
+  const isStuck = Boolean(download.stuck);
+  const isDownloading = !isStuck && download.state === "downloading";
+  const isDone = download.state === "completed" || download.state === "seeding";
+  const isError = download.state === "error";
+
+  const stateTag = isDownloading
+    ? "tag-orange"
+    : isDone
+      ? "tag-green"
+      : isError
+        ? "tag-red"
+        : "tag-amber";
+
+  const stateLabel =
+    download.state === "downloading"
+      ? t("status.stateDownloading")
+      : download.state === "stalled"
+        ? t("status.stateStalled")
+        : download.state === "paused"
+          ? t("status.statePaused")
+          : download.state === "queued"
+            ? t("status.stateQueued")
+            : download.state === "checking"
+              ? t("status.stateChecking")
+              : download.state === "seeding"
+                ? t("status.stateSeeding")
+                : download.state === "completed"
+                  ? t("status.stateCompleted")
+                  : download.state === "error"
+                    ? t("status.stateError")
+                    : download.state;
+
+  const timeLeft = humanTimeLeft(download.eta, lang);
+  const cleanTitle = getCleanMediaTitle(download);
+  const stuckCopy = isStuck ? getStuckCopy(download.stuck_reason, download.stuck_message) : null;
+  const canBlocklist =
+    download.queue_id != null || download.media_type === "movie" || download.media_type === "show";
+  const canResume =
+    Boolean(download.hash) &&
+    (download.state === "paused" || download.state === "stalled" || isStuck);
+
+  return (
+    <article
+      className={`rounded-card bg-surface p-4 sm:p-5 ${
+        isStuck ? "ring-1 ring-inset ring-warning/25" : ""
+      }`}
+    >
+      <div className="flex items-start gap-3.5">
+        <span
+          className={`icon-tile h-10 w-10 rounded-[11px] ${
+            isStuck ? "tile-amber" : isDone ? "tile-green" : "tile-blue"
+          }`}
+        >
+          {isStuck ? (
+            <AlertIcon className="h-5 w-5 [stroke-width:2]" />
+          ) : (
+            <DownloadIcon className="h-5 w-5 [stroke-width:2]" />
+          )}
+        </span>
+
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-body font-semibold text-label" title={cleanTitle}>
+            {cleanTitle}
+          </p>
+          <p className="truncate text-subhead text-label-2">
+            {[
+              download.download_speed_human && download.download_speed > 0
+                ? download.download_speed_human
+                : null,
+              timeLeft ? t("now.timeLeft", { time: timeLeft }) : null,
+              download.size_human || null,
+            ]
+              .filter(Boolean)
+              .join(" · ") || t("status.progress")}
+          </p>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {isStuck ? <StuckBadge /> : <span className={`tag ${stateTag}`}>{stateLabel}</span>}
+            {download.media_type && (
+              <span className="tag tag-gray">
+                {download.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show")}
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="mt-4">
+        <div className="flex justify-end text-footnote font-semibold tabular-nums text-label">
+          {download.progress}%
+        </div>
+        <progress
+          className={`hub-progress mt-1 ${
+            isStuck ? "hub-progress-warn" : isDone ? "hub-progress-ok" : ""
+          }`}
+          value={Math.max(0, Math.min(100, download.progress))}
+          max={100}
+          aria-label={t("chat.widgets.progressLabel", { title: cleanTitle })}
+        />
+      </div>
+
+      {(stuckCopy || download.stuck_detail) && (
+        <div className="mt-3 space-y-1.5 rounded-[12px] bg-warning/[0.08] p-3 text-footnote">
+          {stuckCopy && (
+            <>
+              <p className="font-semibold text-label">{stuckCopy.title}</p>
+              <p className="text-label-2">{stuckCopy.blurb}</p>
+            </>
+          )}
+          {download.stuck_detail && (
+            <p className="break-all font-mono text-label-3">{download.stuck_detail}</p>
+          )}
+        </div>
+      )}
+
+      <div className="mt-4 flex flex-wrap gap-2 border-t border-sep pt-3">
+        {(isStuck || canBlocklist) && canBlocklist && (
+          <button
+            type="button"
+            disabled={blocklisting || resuming}
+            onClick={onBlocklist}
+            aria-label={`${t("admin.ops.blocklistAndResearch")} — ${cleanTitle}`}
+            className="btn btn-sm btn-filled gap-1.5"
+          >
+            {blocklisting && <Spinner className="h-3.5 w-3.5" />}
+            <span>{t("admin.ops.blocklistAndResearch")}</span>
+          </button>
+        )}
+        {canResume && (
+          <button
+            type="button"
+            disabled={resuming || blocklisting}
+            onClick={onResume}
+            aria-label={`${t("admin.ops.resumeTorrent")} — ${cleanTitle}`}
+            className="btn btn-sm btn-tinted gap-1.5"
+          >
+            {resuming && <Spinner className="h-3.5 w-3.5" />}
+            <span>{t("admin.ops.resumeTorrent")}</span>
+          </button>
+        )}
+        <button type="button" onClick={onAsk} className="btn btn-sm btn-gray gap-1.5">
+          <ChatIcon className="h-4 w-4" />
+          <span>{t("status.askAboutIt")}</span>
+        </button>
+      </div>
+    </article>
+  );
+}

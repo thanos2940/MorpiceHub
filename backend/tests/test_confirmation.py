@@ -1,0 +1,559 @@
+import asyncio
+import json
+import sys
+
+import pytest
+from sqlmodel import select
+
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+from app.agent import loop as loop_module
+from app.agent.handlers import (
+    ToolContext,
+    execute_download_media,
+    execute_request_media,
+    prepare_download_media,
+    prepare_request_media,
+)
+from app.agent.loop import execute_confirmation, pending
+from app.agent.tools import ALL_TOOL_DECLARATIONS, TOOL_DECLARATIONS, VIEWER_WRITE_TOOLS, WRITE_TOOLS
+from app.integrations.arr import radarr, sonarr
+from app.integrations.plex_discover import plex_discover
+from app.integrations.pulsarr import pulsarr
+from app.models import RequestAudit
+from app.security import COOKIE_NAME, issue_session
+
+
+@pytest.fixture(autouse=True)
+def hermetic_pulsarr(monkeypatch):
+    """Never contact live Pulsarr in confirmation tests."""
+    monkeypatch.setattr(pulsarr, "base_url", None)
+    monkeypatch.setattr(pulsarr, "api_key", None)
+    for meth in ("list_users", "get_quota_status", "get_pending_held_count", "get_user_watchlist", "get_approval_requests"):
+        fn = getattr(pulsarr, meth, None)
+        if fn is not None and hasattr(fn, "cache_clear"):
+            fn.cache_clear()
+
+
+def stub_arr_lookup(monkeypatch, client, *, in_library: bool = True):
+    """Make the Radarr or Sonarr lookup return one candidate."""
+    async def lookup(term):
+        return [{"title": term, "year": None, "tmdbId": 1, "tvdbId": 1}]
+
+    async def get_ext(_external_id):
+        if not in_library:
+            return None
+        return {
+            "id": 1,
+            "title": "Stubbed Title",
+            "tmdbId": 1,
+            "tvdbId": 1,
+            "monitored": True,
+            "hasFile": False,
+            "seasons": [
+                {"seasonNumber": 1, "monitored": True, "statistics": {"episodeFileCount": 0, "totalEpisodeCount": 8}},
+                {"seasonNumber": 2, "monitored": True, "statistics": {"episodeFileCount": 0, "totalEpisodeCount": 8}},
+            ],
+            "tags": [],
+        }
+
+    monkeypatch.setattr(client, "lookup", lookup)
+    monkeypatch.setattr(client, "get_by_external_id", get_ext)
+
+
+async def download_media(ctx, **kwargs):
+    """Prepare, then confirm, the way the chat card does. Returns the outcome."""
+    prepared = await prepare_download_media(ctx, **kwargs)
+    if "confirmation" not in prepared:
+        return prepared
+    return await execute_download_media(ctx, prepared["confirmation"])
+
+CANDIDATES = [
+    {
+        "title": "Dune: Part Two",
+        "year": 2024,
+        "media_type": "movie",
+        "rating_key": "rk-2024",
+        "guid": "plex://movie/abc",
+        "summary": "",
+        "thumb": None,
+    },
+    {
+        "title": "Dune",
+        "year": 1984,
+        "media_type": "movie",
+        "rating_key": "rk-1984",
+        "guid": "plex://movie/def",
+        "summary": "",
+        "thumb": None,
+    },
+]
+
+
+@pytest.fixture
+def stub_discover(monkeypatch):
+    calls: list[tuple] = []
+
+    async def fake_search(query, token, *, media_type=None, limit=6):
+        calls.append(("search", query, token))
+        return CANDIDATES
+
+    async def fake_add(rating_key, token):
+        calls.append(("add", rating_key, token))
+        return True
+
+    monkeypatch.setattr(plex_discover, "search", fake_search)
+    monkeypatch.setattr(plex_discover, "add_to_watchlist", fake_add)
+    return calls
+
+
+@pytest.fixture
+def linked_viewer(viewer, db):
+    from app.security import encrypt_token
+
+    viewer.plex_token_encrypted = encrypt_token("plex-token-123")
+    db.add(viewer)
+    db.commit()
+    db.refresh(viewer)
+    return viewer
+
+
+def test_write_tools_are_registered_as_write_tools():
+    """A new write tool added without updating WRITE_TOOLS would bypass the gate."""
+    declared = {tool["name"] for tool in ALL_TOOL_DECLARATIONS}
+    viewer_declared = {tool["name"] for tool in TOOL_DECLARATIONS}
+    assert WRITE_TOOLS <= declared
+    assert VIEWER_WRITE_TOOLS <= viewer_declared
+    assert VIEWER_WRITE_TOOLS == {
+        "request_media",
+        "download_media",
+        "remove_from_watchlist",
+        "contact_owner",
+        "request_subtitles",
+        "fix_subtitle_timing",
+    }
+    assert WRITE_TOOLS == VIEWER_WRITE_TOOLS | {
+        "admin_review_pulsarr_approval",
+        "admin_fix_stuck_download",
+        "admin_reply_escalation",
+        "admin_invite_plex_user",
+        "admin_revert_subtitle_timing",
+    }
+
+
+async def test_preparing_a_request_has_no_side_effect(linked_viewer, db, stub_discover):
+    ctx = ToolContext(user=linked_viewer, session=db)
+    result = await prepare_request_media(ctx, title="Dune")
+
+    assert "confirmation" in result
+    assert len(result["confirmation"]["candidates"]) == 2
+    # Searched, but nothing was written.
+    assert [c[0] for c in stub_discover] == ["search"]
+
+
+async def test_execution_requires_a_valid_token(linked_viewer, db, stub_discover):
+    ctx = ToolContext(user=linked_viewer, session=db)
+    result = await execute_confirmation(ctx, "not-a-real-token", None)
+    assert result["ok"] is False
+    assert [c[0] for c in stub_discover] == []
+
+
+async def test_confirmation_executes_the_chosen_candidate(
+    linked_viewer, db, stub_discover
+):
+    ctx = ToolContext(user=linked_viewer, session=db)
+    await prepare_request_media(ctx, title="Dune")
+
+    token = loop_module.pending.add(
+        linked_viewer.id, 1, {"kind": "request_media", "candidates": CANDIDATES}
+    )
+    result = await execute_confirmation(ctx, token, {"rating_key": "rk-1984"})
+
+    assert result["ok"] is True
+    adds = [c for c in stub_discover if c[0] == "add"]
+    assert len(adds) == 1
+    # The 1984 film, not the 2024 one that happened to be listed first.
+    assert adds[0][1] == "rk-1984"
+
+
+async def test_a_token_works_only_once(linked_viewer, db, stub_discover):
+    ctx = ToolContext(user=linked_viewer, session=db)
+    token = pending.add(
+        linked_viewer.id, 1, {"kind": "request_media", "candidates": CANDIDATES}
+    )
+
+    first = await execute_confirmation(ctx, token, {"rating_key": "rk-2024"})
+    second = await execute_confirmation(ctx, token, {"rating_key": "rk-2024"})
+
+    assert first["ok"] is True
+    assert second["ok"] is False
+    assert len([c for c in stub_discover if c[0] == "add"]) == 1
+
+
+async def test_a_token_cannot_be_used_by_another_user(
+    linked_viewer, owner, db, stub_discover
+):
+    """A leaked token must not let a different account act on it."""
+    token = pending.add(
+        linked_viewer.id, 1, {"kind": "request_media", "candidates": CANDIDATES}
+    )
+
+    attacker_ctx = ToolContext(user=owner, session=db)
+    result = await execute_confirmation(attacker_ctx, token, {"rating_key": "rk-2024"})
+
+    assert result["ok"] is False
+    assert [c for c in stub_discover if c[0] == "add"] == []
+
+
+async def test_ambiguous_request_refuses_without_a_choice(
+    linked_viewer, db, stub_discover
+):
+    ctx = ToolContext(user=linked_viewer, session=db)
+    token = pending.add(
+        linked_viewer.id, 1, {"kind": "request_media", "candidates": CANDIDATES}
+    )
+    result = await execute_confirmation(ctx, token, None)
+
+    assert result["ok"] is False
+    assert [c for c in stub_discover if c[0] == "add"] == []
+
+
+async def test_request_uses_the_callers_own_token(linked_viewer, db, stub_discover):
+    """Watchlist writes must be made as the caller, never as anyone else."""
+    ctx = ToolContext(user=linked_viewer, session=db)
+    token = pending.add(
+        linked_viewer.id, 1, {"kind": "request_media", "candidates": [CANDIDATES[0]]}
+    )
+    await execute_confirmation(ctx, token, {"rating_key": "rk-2024"})
+
+    add_call = next(c for c in stub_discover if c[0] == "add")
+    assert add_call[2] == "plex-token-123"
+
+
+async def test_unlinked_user_cannot_request(viewer, db, stub_discover):
+    """No stored Plex token means no watchlist write is even attempted."""
+    ctx = ToolContext(user=viewer, session=db)
+    result = await prepare_request_media(ctx, title="Dune")
+
+    assert "error" in result
+    assert "confirmation" not in result
+    assert stub_discover == []
+
+
+def test_confirm_endpoint_requires_authentication(client):
+    response = client.post("/api/chat/confirm", json={"token": "x"})
+    assert response.status_code == 401
+
+
+def test_confirm_endpoint_rejects_a_foreign_token(client, linked_viewer, owner):
+    token = pending.add(
+        linked_viewer.id, 1, {"kind": "request_media", "candidates": CANDIDATES}
+    )
+    client.cookies.set(COOKIE_NAME, issue_session(owner.id))
+
+    response = client.post(
+        "/api/chat/confirm", json={"token": token, "rating_key": "rk-2024"}
+    )
+    assert response.status_code == 200
+    assert response.json()["ok"] is False
+
+
+def test_confirm_contact_owner_execution(client, linked_viewer):
+    token = pending.add(
+        linked_viewer.id, 1, {"kind": "contact_owner", "summary": "Subtitles missing"}
+    )
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+
+    response = client.post("/api/chat/confirm", json={"token": token})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["ok"] is True
+    assert "Discord" in data["message"]
+    assert "Thanos" in data["message"]
+
+
+# ---------------------------------------------------------------------------
+# Failure handling: the token must survive an action that did not happen
+# ---------------------------------------------------------------------------
+
+
+async def test_a_failed_action_leaves_the_token_usable(
+    linked_viewer, db, stub_discover, monkeypatch
+):
+    """A failed confirmation has to stay retryable.
+
+    The token used to be retired before the handler ran, so any upstream
+    failure left the user looking at a live Confirm button whose every retry
+    answered "that confirmation has expired" — a guaranteed dead end.
+    """
+    from app.integrations.base import IntegrationError
+
+    attempts: list[str] = []
+
+    async def failing_add(rating_key, token):
+        attempts.append(rating_key)
+        raise IntegrationError("plex", "watchlist unreachable")
+
+    monkeypatch.setattr(plex_discover, "add_to_watchlist", failing_add)
+
+    ctx = ToolContext(user=linked_viewer, session=db)
+    token = loop_module.pending.add(
+        linked_viewer.id, 7, {"kind": "request_media", "candidates": CANDIDATES}
+    )
+
+    first = await execute_confirmation(ctx, token, {"rating_key": "rk-1984"})
+    assert first["ok"] is False
+    assert attempts == ["rk-1984"]
+
+    # The retry actually reaches the handler again rather than being rejected.
+    second = await execute_confirmation(ctx, token, {"rating_key": "rk-1984"})
+    assert attempts == ["rk-1984", "rk-1984"]
+    assert "expired" not in (second.get("message") or "").lower()
+
+
+async def test_a_successful_action_still_retires_the_token(
+    linked_viewer, db, stub_discover
+):
+    ctx = ToolContext(user=linked_viewer, session=db)
+    token = loop_module.pending.add(
+        linked_viewer.id, 7, {"kind": "request_media", "candidates": CANDIDATES}
+    )
+
+    assert (await execute_confirmation(ctx, token, {"rating_key": "rk-1984"}))["ok"]
+    replay = await execute_confirmation(ctx, token, {"rating_key": "rk-1984"})
+    assert replay["ok"] is False
+    # Exactly one watchlist write, despite two confirmations.
+    assert len([c for c in stub_discover if c[0] == "add"]) == 1
+
+
+async def test_a_missing_choice_does_not_burn_the_token(linked_viewer, db, stub_discover):
+    """Being asked to pick a title is not a spent confirmation."""
+    ctx = ToolContext(user=linked_viewer, session=db)
+    token = loop_module.pending.add(
+        linked_viewer.id, 7, {"kind": "request_media", "candidates": CANDIDATES}
+    )
+
+    nudge = await execute_confirmation(ctx, token, None)
+    assert nudge["ok"] is False
+    assert [c[0] for c in stub_discover] == []
+
+    # Picking one afterwards works.
+    done = await execute_confirmation(ctx, token, {"rating_key": "rk-2024"})
+    assert done["ok"] is True
+
+
+async def test_outcome_is_routed_to_the_issuing_conversation(
+    linked_viewer, db, stub_discover
+):
+    """The outcome belongs in the conversation the card was raised in.
+
+    It used to be written to whichever conversation was most recently updated,
+    so starting a new chat before confirming dropped the result into an
+    unrelated thread.
+    """
+    ctx = ToolContext(user=linked_viewer, session=db)
+    token = loop_module.pending.add(
+        linked_viewer.id, 42, {"kind": "request_media", "candidates": CANDIDATES}
+    )
+    result = await execute_confirmation(ctx, token, {"rating_key": "rk-1984"})
+    assert result["conversation_id"] == 42
+
+
+async def test_execute_request_media_does_not_call_arr(
+    linked_viewer, db, stub_discover, monkeypatch
+):
+    called_arr = []
+
+    async def fake_radarr(*args, **kwargs):
+        called_arr.append(("radarr", args, kwargs))
+        return {"status": "success"}
+
+    async def fake_sonarr(*args, **kwargs):
+        called_arr.append(("sonarr", args, kwargs))
+        return {"status": "success"}
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "add_or_search_movie", fake_radarr)
+    monkeypatch.setattr(sonarr, "add_or_search_series", fake_sonarr)
+
+    ctx = ToolContext(user=linked_viewer, session=db, conversation_id=1)
+    choice = {
+        "title": "Dune",
+        "rating_key": "rk-1984",
+        "media_type": "movie",
+        "year": 1984,
+        "thumb": "https://image.tmdb.org/dune1984.jpg",
+    }
+    result = await execute_request_media(ctx, choice)
+    assert result.get("ok") is True
+    assert len(called_arr) == 0, "execute_request_media must not call radarr or sonarr"
+
+    audit = db.exec(
+        select(RequestAudit).where(
+            RequestAudit.user_id == linked_viewer.id,
+            RequestAudit.external_id == "rk-1984",
+        )
+    ).first()
+    assert audit is not None
+    assert audit.backend == "pulsarr"
+    assert audit.result == "submitted"
+    assert audit.title == "Dune"
+    detail = json.loads(audit.detail)
+    assert detail["year"] == 1984
+    assert detail["thumb"] == "https://image.tmdb.org/dune1984.jpg"
+
+
+def test_download_media_is_a_gated_write_tool():
+    """download_media must pause for a click: a write, prepared then executed on confirm."""
+    from app.agent.handlers import EXECUTE_HANDLERS, PREPARE_HANDLERS, READ_HANDLERS
+
+    assert "download_media" in WRITE_TOOLS
+    assert "download_media" not in READ_HANDLERS
+    assert PREPARE_HANDLERS["download_media"] is prepare_download_media
+    assert EXECUTE_HANDLERS["download_media"] is execute_download_media
+    declared = {tool["name"] for tool in TOOL_DECLARATIONS}
+    assert "download_media" in declared
+
+
+async def test_download_media_handler_returns_f6_diagnostic_fields_movie(
+    linked_viewer, db, monkeypatch
+):
+    # Case 1: Not in library -> refused with not_in_library=True and NO confirmation card
+    stub_arr_lookup(monkeypatch, radarr, in_library=False)
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    ctx = ToolContext(user=linked_viewer, session=db)
+
+    refused = await download_media(ctx, title="Inception", media_type="movie", year=2010)
+    assert refused["ok"] is False
+    assert refused["not_in_library"] is True
+    assert refused["created_new"] is False
+    assert refused["already_present"] is False
+    assert refused["search_fired"] is False
+    assert refused["command_name"] is None
+    assert refused["monitored"] is False
+
+    # Case 2: Existing library movie (nudge / re-search)
+    stub_arr_lookup(monkeypatch, radarr, in_library=True)
+
+    async def fake_add_or_search_existing(*args, **kwargs):
+        return {
+            "ok": True,
+            "action": "searched_existing",
+            "already_existed": True,
+            "movie_id": 101,
+            "title": "Inception",
+            "year": 2010,
+            "has_file": False,
+            "search_initiated": True,
+            "command": {"name": "MoviesSearch"},
+            "message": "Movie 'Inception' already exists in Radarr. Initiated search.",
+        }
+
+    monkeypatch.setattr(radarr, "add_or_search_movie", fake_add_or_search_existing)
+    res_exist = await download_media(ctx, title="Inception", media_type="movie", year=2010)
+
+    assert res_exist["ok"] is True
+    assert res_exist["service"] == "radarr"
+    assert res_exist["created_new"] is False
+    assert res_exist["already_present"] is True
+    assert res_exist["search_fired"] is True
+    assert res_exist["command_name"] == "MoviesSearch"
+    assert res_exist["monitored"] is True
+    assert res_exist["error_diagnosis"] is None
+    assert res_exist["already_existed"] is True
+    assert res_exist["search_initiated"] is True
+    assert res_exist["has_file"] is False
+
+
+async def test_download_media_handler_returns_f6_diagnostic_fields_series(
+    linked_viewer, db, monkeypatch
+):
+    stub_arr_lookup(monkeypatch, sonarr)
+
+    # Case: Series Season Search
+    async def fake_add_or_search_series(*args, **kwargs):
+        return {
+            "ok": True,
+            "action": "searched_existing_season",
+            "already_existed": True,
+            "series_id": 202,
+            "title": "Severance",
+            "year": 2022,
+            "season": 2,
+            "episode": None,
+            "has_file": False,
+            "search_initiated": True,
+            "command": {"name": "SeasonSearch"},
+            "message": "Initiated search for season 2 of 'Severance' on Sonarr.",
+        }
+
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(sonarr, "add_or_search_series", fake_add_or_search_series)
+
+    ctx = ToolContext(user=linked_viewer, session=db)
+    res = await download_media(ctx, title="Severance", media_type="show", season=2)
+
+    assert res["ok"] is True
+    assert res["service"] == "sonarr"
+    assert res["created_new"] is False
+    assert res["already_present"] is True
+    assert res["search_fired"] is True
+    assert res["command_name"] == "SeasonSearch"
+    assert res["monitored"] is True
+    assert res["season"] == 2
+    assert res["error_diagnosis"] is None
+
+
+async def test_download_media_handler_unconfigured_error(
+    linked_viewer, db, monkeypatch
+):
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: False))
+    ctx = ToolContext(user=linked_viewer, session=db)
+    res = await download_media(ctx, title="Gladiator", media_type="movie")
+
+    assert res["ok"] is False
+    assert res["service"] == "radarr"
+    assert res["error_diagnosis"] == "Radarr is not configured on this server."
+    assert res["created_new"] is False
+    assert res["already_present"] is False
+    assert res["search_fired"] is False
+
+
+
+
+async def test_download_media_runs_once_and_only_on_confirm(linked_viewer, db, monkeypatch):
+    """Preparing dispatches nothing. Confirming dispatches once, by the resolved TMDB id."""
+    from app.agent.loop import pending
+    from app.agent.loop import execute_confirmation
+
+    dispatched = []
+
+    async def fake_add_movie(*args, **kwargs):
+        dispatched.append(kwargs)
+        return {"ok": True, "action": "searched_existing", "already_existed": True,
+                "movie_id": 9, "title": "Inception", "year": 2010, "has_file": False,
+                "search_initiated": True, "command": {"name": "MoviesSearch"}}
+
+    stub_arr_lookup(monkeypatch, radarr, in_library=True)
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "add_or_search_movie", fake_add_movie)
+
+    ctx = ToolContext(user=linked_viewer, session=db)
+    prepared = await prepare_download_media(ctx, title="Inception", media_type="movie", year=2010)
+    assert prepared["confirmation"]["kind"] == "download_media"
+    assert prepared["confirmation"]["tmdb_id"] == 1
+    assert dispatched == []
+
+    token = pending.add(linked_viewer.id or 0, 0, prepared["confirmation"])
+    result = await execute_confirmation(ctx, token, None)
+    assert result["ok"] is True
+    assert len(dispatched) == 1
+    assert dispatched[0]["tmdb_id"] == 1
+
+    # The token is spent: a second click must not search again.
+    again = await execute_confirmation(ctx, token, None)
+    assert again["ok"] is False
+    assert len(dispatched) == 1

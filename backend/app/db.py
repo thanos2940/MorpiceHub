@@ -1,0 +1,99 @@
+"""SQLite engine and session management."""
+
+import logging
+from collections.abc import Iterator
+
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
+from sqlmodel import Session, SQLModel, create_engine
+
+from app.config import settings
+
+log = logging.getLogger(__name__)
+
+# check_same_thread=False is required because FastAPI runs handlers across a
+# threadpool; SQLModel sessions are still created per-request so this is safe.
+# timeout=30.0 instructs SQLite to wait up to 30s when another thread is writing.
+engine = create_engine(
+    settings.database_url,
+    echo=False,
+    connect_args={
+        "check_same_thread": False,
+        "timeout": 30.0,
+    },
+    pool_pre_ping=True,
+)
+
+
+@event.listens_for(Engine, "connect")
+def _configure_sqlite(dbapi_connection, _connection_record) -> None:
+    """Optimize SQLite for high concurrent performance and zero lock contention.
+
+    - WAL (Write-Ahead Logging) allows concurrent readers and writers without blocking.
+    - busy_timeout=30000 ensures threads wait up to 30s rather than throwing 'database locked'.
+    - synchronous=NORMAL provides high durability in WAL mode while avoiding slow fsync calls.
+    - cache_size=-64000 reserves 64MB memory cache for fast table/index lookups.
+    - temp_store=MEMORY ensures sorting and temp tables are kept in RAM.
+    - mmap_size=268435456 enables memory-mapped I/O up to 256MB.
+    - foreign_keys=ON enforces relational integrity.
+    """
+    cursor = dbapi_connection.cursor()
+    cursor.execute("PRAGMA journal_mode=WAL")
+    cursor.execute("PRAGMA synchronous=NORMAL")
+    cursor.execute("PRAGMA busy_timeout=30000")
+    cursor.execute("PRAGMA cache_size=-64000")
+    cursor.execute("PRAGMA temp_store=MEMORY")
+    cursor.execute("PRAGMA mmap_size=268435456")
+    cursor.execute("PRAGMA foreign_keys=ON")
+    cursor.close()
+
+
+def init_db() -> None:
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    # Import for side effects: registers every table on SQLModel.metadata.
+    from app import models  # noqa: F401
+
+    SQLModel.metadata.create_all(engine)
+    _add_missing_columns()
+    log.info("Database ready at %s", settings.database_url)
+
+
+def _add_missing_columns() -> None:
+    """Add columns a model gained since its table was created.
+
+    `create_all` only creates missing tables, so a new field on an existing
+    table would otherwise fail every query against it. Only additive changes
+    are handled — a new column must be nullable or have a plain default —
+    which is all this app has needed. Idempotent; runs on every start.
+    """
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(engine)
+    with engine.begin() as conn:
+        for table in SQLModel.metadata.sorted_tables:
+            if not inspector.has_table(table.name):
+                continue
+            present = {c["name"] for c in inspector.get_columns(table.name)}
+            for column in table.columns:
+                if column.name in present:
+                    continue
+                ddl = f'ALTER TABLE "{table.name}" ADD COLUMN "{column.name}" {column.type.compile(engine.dialect)}'
+                default = getattr(column.default, "arg", None)
+                if isinstance(default, bool):
+                    ddl += f" NOT NULL DEFAULT {int(default)}"
+                elif isinstance(default, (int, float)):
+                    ddl += f" NOT NULL DEFAULT {default}"
+                elif isinstance(default, str):
+                    ddl += " NOT NULL DEFAULT '" + default.replace("'", "''") + "'"
+                conn.execute(text(ddl))
+                if column.index:
+                    conn.execute(text(
+                        f'CREATE INDEX IF NOT EXISTS "ix_{table.name}_{column.name}" '
+                        f'ON "{table.name}" ("{column.name}")'
+                    ))
+                log.info("Added column %s.%s", table.name, column.name)
+
+
+def get_session() -> Iterator[Session]:
+    with Session(engine, expire_on_commit=False) as session:
+        yield session

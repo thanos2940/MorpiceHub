@@ -1,0 +1,834 @@
+"""Gemini Interactions API client backed by the official `google-genai` SDK.
+
+The Interactions API stores conversation state server-side via
+``previous_interaction_id`` and supports ``requires_action`` pauses for tool
+execution. Using the official SDK on ``v1`` gives typed streaming, multimodal
+inputs, built-in ``google_search`` tool combination, and ``APIStatusError``
+diagnostics while isolating Gemini's HTTP pool from LAN integrations.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import time
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+import httpx
+from google import genai
+from google.genai import _interactions_errors as interactions_errors
+
+from app.config import settings
+
+log = logging.getLogger(__name__)
+
+_THOUGHT_KINDS = frozenset(
+    {"thought", "thinking", "thought_summary", "thought_signature"}
+)
+_NON_TEXT_DELTA_TYPES = _THOUGHT_KINDS | frozenset(
+    {
+        "text_annotation_delta",
+        "google_search_call",
+        "google_search_result",
+        "url_context_call",
+        "url_context_result",
+        "code_execution_call",
+        "code_execution_result",
+        "file_search_call",
+        "file_search_result",
+        "function_result",
+    }
+)
+_NON_TEXT_STEP_TYPES = _THOUGHT_KINDS | frozenset(
+    {
+        "function_call",
+        "function_result",
+        "google_search_call",
+        "google_search_result",
+        "url_context_call",
+        "url_context_result",
+        "code_execution_call",
+        "code_execution_result",
+        "file_search_call",
+        "file_search_result",
+    }
+)
+
+
+class StreamingThoughtFilter:
+    """Filters out <thought>...</thought> tags and content across streaming chunks."""
+
+    def __init__(self) -> None:
+        self._in_thought: bool = False
+        self._buffer: str = ""
+
+    def process(self, chunk: str) -> str:
+        """Process an incoming text chunk and return only non-thought text."""
+        if not chunk:
+            return ""
+
+        self._buffer += chunk
+        out: list[str] = []
+
+        while self._buffer:
+            if not self._in_thought:
+                open_idx = self._buffer.find("<thought>")
+                if open_idx != -1:
+                    out.append(self._buffer[:open_idx])
+                    self._buffer = self._buffer[open_idx + len("<thought>"):]
+                    self._in_thought = True
+                else:
+                    tag = "<thought>"
+                    matched_prefix = False
+                    for i in range(len(tag) - 1, 0, -1):
+                        if self._buffer.endswith(tag[:i]):
+                            out.append(self._buffer[:-i])
+                            self._buffer = self._buffer[-i:]
+                            matched_prefix = True
+                            break
+                    if not matched_prefix:
+                        out.append(self._buffer)
+                        self._buffer = ""
+                    break
+            else:
+                close_idx = self._buffer.find("</thought>")
+                if close_idx != -1:
+                    self._buffer = self._buffer[close_idx + len("</thought>"):]
+                    self._in_thought = False
+                else:
+                    tag = "</thought>"
+                    matched_prefix = False
+                    for i in range(len(tag) - 1, 0, -1):
+                        if self._buffer.endswith(tag[:i]):
+                            self._buffer = self._buffer[-i:]
+                            matched_prefix = True
+                            break
+                    if not matched_prefix:
+                        self._buffer = ""
+                    break
+
+        return "".join(out)
+
+    def finalize(self) -> str:
+        """Flush any remaining buffer at end of stream if not inside a thought."""
+        if not self._in_thought and self._buffer:
+            res = self._buffer
+            self._buffer = ""
+            return res
+        self._buffer = ""
+        return ""
+
+
+@dataclass
+class FunctionCall:
+    id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass
+class InteractionResult:
+    interaction_id: str | None = None
+    status: str = "unknown"
+    text: str = ""
+    function_calls: list[FunctionCall] = field(default_factory=list)
+    usage: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def needs_tools(self) -> bool:
+        return self.status == "requires_action" and bool(self.function_calls)
+
+
+@dataclass
+class Event:
+    kind: Literal["text", "thinking", "complete", "error"]
+    text: str = ""
+    result: InteractionResult | None = None
+
+
+class GeminiUnavailable(RuntimeError):
+    """The model layer is down or rate-limited. Callers degrade to guides."""
+
+
+class CircuitBreaker:
+    """Stops hammering Gemini once it is clearly failing.
+
+    Free-tier quota exhaustion is the expected trigger: without this, every
+    user message would spend a retry budget on a call that cannot succeed, and
+    the hub would feel broken rather than degraded.
+    """
+
+    def __init__(self, threshold: int, cooldown: int):
+        self.threshold = threshold
+        self.cooldown = cooldown
+        self.failures = 0
+        self.opened_at: float | None = None
+
+    @property
+    def is_open(self) -> bool:
+        if self.opened_at is None:
+            return False
+        if time.monotonic() - self.opened_at >= self.cooldown:
+            # Cooldown elapsed: allow one probe through.
+            self.opened_at = None
+            self.failures = 0
+            return False
+        return True
+
+    def record_success(self) -> None:
+        self.failures = 0
+        self.opened_at = None
+
+    def record_failure(self) -> None:
+        self.failures += 1
+        if self.failures >= self.threshold and self.opened_at is None:
+            self.opened_at = time.monotonic()
+            log.error("Gemini circuit breaker opened after %d failures", self.failures)
+
+    def retry_after(self) -> int:
+        if self.opened_at is None:
+            return 0
+        return max(0, int(self.cooldown - (time.monotonic() - self.opened_at)))
+
+
+breaker = CircuitBreaker(
+    settings.circuit_breaker_threshold, settings.circuit_breaker_cooldown
+)
+
+
+def function_result_payload(call: FunctionCall, output: Any) -> dict:
+    """Build one ``function_result`` input item matching May 2026 ``FunctionResultStepParam``."""
+    text = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
+    return {
+        "type": "function_result",
+        "call_id": call.id,
+        "name": call.name,
+        "result": [{"type": "text", "text": text}],
+    }
+
+
+def _split_base_url(base_url: str) -> tuple[str, str]:
+    cleaned = (base_url or "").strip().rstrip("/")
+    match = re.match(r"^(.*?)/(v\d+[a-z0-9_-]*)$", cleaned, re.IGNORECASE)
+    if match and match.group(1):
+        return match.group(1), match.group(2)
+    return cleaned or "https://generativelanguage.googleapis.com", "v1"
+
+
+def _attr(obj: Any, key: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    raw = getattr(obj, "raw", None)
+    if isinstance(raw, dict) and key in raw:
+        return raw.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _to_dict(obj: Any) -> dict[str, Any]:
+    if obj is None:
+        return {}
+    if isinstance(obj, dict):
+        return obj
+    dump = getattr(obj, "model_dump", None)
+    if callable(dump):
+        try:
+            dumped = dump(exclude_none=True)
+            if isinstance(dumped, dict):
+                return dumped
+        except Exception:
+            pass
+    return {}
+
+
+def _extract_error_detail(exc: interactions_errors.APIStatusError) -> str:
+    parts: list[str] = []
+    if getattr(exc, "message", None):
+        parts.append(str(exc.message))
+    body = getattr(exc, "body", None)
+    if body is not None:
+        parts.append(
+            body
+            if isinstance(body, str)
+            else json.dumps(body, ensure_ascii=False, default=str)
+        )
+    resp = getattr(exc, "response", None)
+    if not parts and resp is not None:
+        try:
+            parts.append(resp.text[:400])
+        except Exception:
+            pass
+    return " | ".join(parts)[:600]
+
+
+def _is_model_not_found_error(status_code: int, detail: str) -> bool:
+    if status_code != 404:
+        return False
+    msg = detail.lower()
+    return "model" in msg and any(
+        kw in msg for kw in ("not found", "not supported", "does not exist", "unknown")
+    )
+
+
+def _is_stale_interaction_error(
+    status_code: int, detail: str, previous_interaction_id: str | None
+) -> bool:
+    if not previous_interaction_id or status_code not in (400, 404):
+        return False
+    if _is_model_not_found_error(status_code, detail):
+        return False
+    msg = detail.lower()
+    return any(
+        kw in msg
+        for kw in (
+            "interaction",
+            "previous_interaction_id",
+            "not found",
+            "expired",
+            "requires_action",
+        )
+    )
+
+
+class GeminiClient:
+    def __init__(self) -> None:
+        self.base_url = settings.gemini_base_url.rstrip("/")
+        self.api_key = settings.gemini_api_key
+        self.model = settings.gemini_model
+        # Tried in order: quota exhaustion, transient overload, or a missing
+        # model falls over to the secondary model before tokens stream.
+        self.models = [
+            m for m in (settings.gemini_model, settings.gemini_fallback_model) if m
+        ]
+        self._httpx_client: httpx.AsyncClient | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._sdk_client: genai.Client | None = None
+        self._sdk_key: tuple[str, str, str] | None = None
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.api_key)
+
+    async def _get_sdk_client(self) -> genai.Client:
+        """Build or reuse a dedicated Gemini `genai.Client` for the current loop."""
+        loop = asyncio.get_running_loop()
+        if (
+            self._httpx_client is None
+            or self._httpx_client.is_closed
+            or self._loop is not loop
+        ):
+            if (
+                self._httpx_client is not None
+                and not self._httpx_client.is_closed
+                and self._loop is loop
+            ):
+                try:
+                    await self._httpx_client.aclose()
+                except Exception:
+                    pass
+            self._httpx_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(120.0, connect=10.0),
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+                follow_redirects=True,
+            )
+            self._loop = loop
+            self._sdk_client = None
+
+        root_base, api_version = _split_base_url(self.base_url)
+        key = (self.api_key or "", root_base, api_version)
+        if self._sdk_client is None or self._sdk_key != key:
+            self._sdk_client = genai.Client(
+                api_key=self.api_key,
+                http_options={
+                    "api_version": api_version,
+                    "base_url": root_base,
+                    "httpx_async_client": self._httpx_client,
+                    # Fallback across models is handled explicitly in stream().
+                    "retry_options": {"attempts": 1},
+                },
+            )
+            self._sdk_key = key
+        return self._sdk_client
+
+    async def close(self) -> None:
+        if self._httpx_client is not None and not self._httpx_client.is_closed:
+            try:
+                await self._httpx_client.aclose()
+            except Exception:
+                pass
+        self._httpx_client = None
+        self._sdk_client = None
+        self._sdk_key = None
+        self._loop = None
+
+    async def stream(
+        self,
+        *,
+        user_input: str | list[dict],
+        system_instruction: str | None = None,
+        tools: list[dict] | None = None,
+        previous_interaction_id: str | None = None,
+        thinking_level: str | None = None,
+    ) -> AsyncIterator[Event]:
+        """Run one interaction, yielding text/thinking events as they arrive.
+
+        Tries each configured model in turn on HTTP 429, 500, 503, or
+        model-not-found 404 before any ``text`` token is emitted. Drops
+        ``previous_interaction_id`` when switching to a fallback model so
+        cross-model state cannot reject the retry.
+
+        Always finishes with exactly one ``complete`` or ``error`` event.
+        """
+        if not self.configured:
+            yield Event(kind="error", text="The assistant is not configured.")
+            return
+
+        if breaker.is_open:
+            yield Event(
+                kind="error",
+                text=f"assistant_unavailable:{breaker.retry_after()}",
+            )
+            return
+
+        effective_thinking = thinking_level or settings.gemini_thinking_level
+        last_error: Event | None = None
+        last_fallback_reason: str | None = None
+
+        for position, model in enumerate(self.models):
+            emitted = False
+            should_fallback = False
+            active_prev_id = previous_interaction_id if position == 0 else None
+
+            async for event in self._stream_once(
+                model=model,
+                user_input=user_input,
+                system_instruction=system_instruction,
+                tools=tools,
+                previous_interaction_id=active_prev_id,
+                thinking_level=effective_thinking,
+            ):
+                if event.kind == "error":
+                    fallback_reasons = {
+                        "assistant_rate_limited",
+                        "assistant_retryable_model_error",
+                    }
+                    if event.text in fallback_reasons:
+                        last_fallback_reason = event.text
+                        last_error = Event(
+                            kind="error",
+                            text=(
+                                "assistant_rate_limited"
+                                if event.text == "assistant_rate_limited"
+                                else "assistant_error"
+                            ),
+                        )
+                        if not emitted and position + 1 < len(self.models):
+                            should_fallback = True
+                            log.warning(
+                                "Gemini model %s failed (%s); falling back to %s",
+                                model,
+                                event.text,
+                                self.models[position + 1],
+                            )
+                            break
+                        if event.text != "assistant_rate_limited":
+                            breaker.record_failure()
+                        yield last_error
+                        return
+
+                    yield event
+                    return
+
+                emitted = emitted or event.kind == "text"
+                yield event
+                if event.kind == "complete":
+                    return
+
+            if not should_fallback:
+                break
+
+        if last_fallback_reason == "assistant_retryable_model_error":
+            breaker.record_failure()
+        yield last_error or Event(kind="error", text="assistant_error")
+
+    async def _stream_once(
+        self,
+        *,
+        model: str,
+        user_input: str | list[dict],
+        system_instruction: str | None = None,
+        tools: list[dict] | None = None,
+        previous_interaction_id: str | None = None,
+        thinking_level: str = "low",
+    ) -> AsyncIterator[Event]:
+        """One interaction against one specific model."""
+        has_custom_functions = bool(
+            tools and any(isinstance(t, dict) and t.get("type") == "function" for t in tools)
+        )
+        should_combine_search = bool(
+            has_custom_functions and settings.gemini_enable_google_search
+        )
+        search_attempts = (True, False) if should_combine_search else (False,)
+
+        for attempt_with_search in search_attempts:
+            effective_tools = list(tools) if tools else None
+            generation_config: dict[str, Any] = {"thinking_level": thinking_level}
+            google_search_added = False
+
+            if effective_tools and attempt_with_search:
+                if not any(
+                    isinstance(t, dict) and t.get("type") == "google_search"
+                    for t in effective_tools
+                ):
+                    effective_tools.append({"type": "google_search"})
+                generation_config["tool_choice"] = {
+                    "allowed_tools": {"mode": "validated"}
+                }
+                google_search_added = True
+
+            kwargs: dict[str, Any] = {
+                "model": model,
+                "input": user_input,
+                "stream": True,
+                "store": True,
+                "generation_config": generation_config,
+            }
+            if system_instruction:
+                kwargs["system_instruction"] = system_instruction
+            if effective_tools:
+                kwargs["tools"] = effective_tools
+            if previous_interaction_id:
+                kwargs["previous_interaction_id"] = previous_interaction_id
+
+            result = InteractionResult()
+            pending_args: dict[int, str] = {}
+            pending_meta: dict[int, dict[str, str]] = {}
+            step_types: dict[int, str] = {}
+            thought_filter = StreamingThoughtFilter()
+            streamed_any_text = False
+            thinking_emitted = False
+
+            try:
+                sdk = await self._get_sdk_client()
+                stream = await sdk.aio.interactions.create(**kwargs)
+
+                async for ev in stream:
+                    kind = _attr(ev, "event_type") or _attr(ev, "type") or ""
+
+                    if kind == "interaction.created":
+                        interaction_obj = _attr(ev, "interaction")
+                        result.interaction_id = (
+                            _attr(ev, "id")
+                            or _attr(interaction_obj, "id")
+                            or result.interaction_id
+                        )
+
+                    elif kind == "step.start":
+                        index = int(_attr(ev, "index", 0) or 0)
+                        step = _attr(ev, "step") or ev
+                        step_type = _attr(step, "type") or ""
+                        step_types[index] = step_type
+
+                        if step_type in {"thought", "thinking"}:
+                            if not thinking_emitted:
+                                thinking_emitted = True
+                                yield Event(kind="thinking")
+                        elif step_type == "function_call":
+                            pending_meta[index] = {
+                                "id": _attr(step, "id") or "",
+                                "name": _attr(step, "name") or "",
+                            }
+                            step_args = _attr(step, "arguments")
+                            if isinstance(step_args, dict) and step_args:
+                                pending_args[index] = json.dumps(step_args)
+                            elif isinstance(step_args, str) and step_args:
+                                pending_args[index] = step_args
+                            else:
+                                pending_args.setdefault(index, "")
+                        elif step_type == "model_output":
+                            initial_text = self._extract_model_output_text(step)
+                            if initial_text:
+                                cleaned = thought_filter.process(initial_text)
+                                if cleaned:
+                                    streamed_any_text = True
+                                    result.text += cleaned
+                                    yield Event(kind="text", text=cleaned)
+
+                    elif kind == "step.delta":
+                        index = int(_attr(ev, "index", 0) or 0)
+                        delta = _attr(ev, "delta")
+                        if delta is None:
+                            continue
+
+                        delta_type = _attr(delta, "type") or ""
+                        step_type = step_types.get(index, "")
+
+                        is_thought = (
+                            step_type in _THOUGHT_KINDS
+                            or delta_type in _THOUGHT_KINDS
+                            or _attr(delta, "thought") is True
+                            or _attr(delta, "is_thought") is True
+                        )
+                        if is_thought:
+                            if (
+                                delta_type in {"thought", "thinking"}
+                                or _attr(delta, "thought") is True
+                            ) and not thinking_emitted:
+                                thinking_emitted = True
+                                yield Event(kind="thinking")
+                            continue
+
+                        if (
+                            step_type not in _NON_TEXT_STEP_TYPES
+                            and delta_type not in _NON_TEXT_DELTA_TYPES
+                            and isinstance((text := _attr(delta, "text")), str)
+                            and text
+                        ):
+                            cleaned = thought_filter.process(text)
+                            if cleaned:
+                                streamed_any_text = True
+                                result.text += cleaned
+                                yield Event(kind="text", text=cleaned)
+
+                        fragment = (
+                            _attr(delta, "arguments_delta")
+                            or _attr(delta, "arguments")
+                            or _attr(delta, "partial_json")
+                        )
+                        if fragment:
+                            if isinstance(fragment, dict):
+                                pending_args[index] = json.dumps(fragment)
+                            elif isinstance(fragment, str):
+                                pending_args[index] = (
+                                    pending_args.get(index, "") + fragment
+                                )
+                        if delta_name := _attr(delta, "name"):
+                            pending_meta.setdefault(index, {})["name"] = str(delta_name)
+                        if delta_id := _attr(delta, "id"):
+                            pending_meta.setdefault(index, {})["id"] = str(delta_id)
+
+                    elif kind == "step.stop":
+                        index = int(_attr(ev, "index", 0) or 0)
+                        step = _attr(ev, "step")
+                        if step is not None and _attr(step, "type") == "function_call":
+                            pending_meta.setdefault(index, {})
+                            pending_meta[index]["id"] = (
+                                _attr(step, "id")
+                                or pending_meta[index].get("id")
+                                or ""
+                            )
+                            pending_meta[index]["name"] = (
+                                _attr(step, "name")
+                                or pending_meta[index].get("name")
+                                or ""
+                            )
+                            step_args = _attr(step, "arguments")
+                            if isinstance(step_args, dict):
+                                pending_args[index] = json.dumps(step_args)
+                            elif isinstance(step_args, str):
+                                pending_args[index] = step_args
+
+                    elif kind in {"interaction.completed", "interaction.failed"}:
+                        interaction = _attr(ev, "interaction") or ev
+                        status_val = _attr(interaction, "status") or (
+                            "completed" if kind.endswith("completed") else "failed"
+                        )
+                        if status_val == "requires_continuation":
+                            continue
+                        result.interaction_id = (
+                            _attr(interaction, "id") or result.interaction_id
+                        )
+                        result.status = status_val
+                        result.usage = _to_dict(_attr(interaction, "usage"))
+                        if result.usage:
+                            log.info(
+                                "Gemini usage (%s): input=%s cached=%s output=%s thought=%s total=%s",
+                                model,
+                                result.usage.get("total_input_tokens"),
+                                result.usage.get("total_cached_tokens"),
+                                result.usage.get("total_output_tokens"),
+                                result.usage.get("total_thought_tokens"),
+                                result.usage.get("total_tokens"),
+                            )
+                        self._harvest_steps(
+                            interaction, result, pending_args, pending_meta
+                        )
+
+                    elif kind == "error":
+                        breaker.record_failure()
+                        log.error("Gemini stream error: %s", ev)
+                        yield Event(kind="error", text="assistant_error")
+                        return
+
+            except interactions_errors.APIStatusError as exc:
+                status_code = exc.status_code
+                detail = _extract_error_detail(exc)
+                log.error("Gemini HTTP %s (%s): %s", status_code, model, detail)
+
+                if status_code == 429:
+                    yield Event(kind="error", text="assistant_rate_limited")
+                    return
+
+                if _is_stale_interaction_error(
+                    status_code, detail, previous_interaction_id
+                ):
+                    yield Event(kind="error", text="stale_interaction")
+                    return
+
+                if status_code == 400 and google_search_added:
+                    log.warning(
+                        "Gemini HTTP 400 rejected combined tools/google_search on %s; retrying without google_search",
+                        model,
+                    )
+                    continue
+
+                if status_code in (500, 503) or (
+                    status_code == 404
+                    and (_is_model_not_found_error(status_code, detail) or not previous_interaction_id)
+                ):
+                    yield Event(kind="error", text="assistant_retryable_model_error")
+                    return
+
+                breaker.record_failure()
+                yield Event(kind="error", text="assistant_error")
+                return
+
+            except (
+                interactions_errors.APIConnectionError,
+                interactions_errors.APITimeoutError,
+                httpx.TransportError,
+                httpx.TimeoutException,
+            ) as exc:
+                breaker.record_failure()
+                log.error("Gemini unreachable: %s", exc)
+                yield Event(kind="error", text="assistant_unreachable")
+                return
+
+            except Exception:  # a chat must never 500
+                breaker.record_failure()
+                log.exception("Unexpected Gemini failure")
+                yield Event(kind="error", text="assistant_error")
+                return
+
+            if remaining := thought_filter.finalize():
+                streamed_any_text = True
+                result.text += remaining
+                yield Event(kind="text", text=remaining)
+
+            if not streamed_any_text and result.text:
+                yield Event(kind="text", text=result.text)
+
+            if not result.function_calls:
+                self._finalise_pending(result, pending_args, pending_meta)
+            if result.status == "unknown":
+                result.status = (
+                    "requires_action" if result.function_calls else "completed"
+                )
+
+            breaker.record_success()
+            yield Event(kind="complete", result=result)
+            return
+
+    @classmethod
+    def _extract_model_output_text(cls, step: Any) -> str:
+        content = _attr(step, "content")
+        if not isinstance(content, list):
+            return ""
+        parts: list[str] = []
+        for part in content:
+            if (
+                _attr(part, "type") == "text"
+                and _attr(part, "text")
+                and not _attr(part, "thought")
+            ):
+                parts.append(str(_attr(part, "text")))
+        raw_text = "".join(parts)
+        return re.sub(r"<thought>.*?</thought>", "", raw_text, flags=re.DOTALL)
+
+    def _harvest_steps(
+        self,
+        interaction: Any,
+        result: InteractionResult,
+        pending_args: dict[int, str],
+        pending_meta: dict[int, dict[str, str]],
+    ) -> None:
+        """Prefer complete step objects from the terminal event when present."""
+        steps = _attr(interaction, "steps")
+        if not isinstance(steps, list):
+            self._finalise_pending(result, pending_args, pending_meta)
+            return
+
+        harvested_texts: list[str] = []
+
+        for step in steps:
+            step_type = _attr(step, "type")
+            if step_type in _THOUGHT_KINDS or _attr(step, "thought") is True:
+                continue
+            if step_type == "function_call":
+                arguments = _attr(step, "arguments")
+                if isinstance(arguments, str):
+                    arguments = _safe_json(arguments)
+                result.function_calls.append(
+                    FunctionCall(
+                        id=_attr(step, "id") or "",
+                        name=_attr(step, "name") or "",
+                        arguments=arguments if isinstance(arguments, dict) else {},
+                    )
+                )
+            elif step_type == "text" and not result.text:
+                raw_text = _attr(step, "text") or ""
+                clean_text = re.sub(
+                    r"<thought>.*?</thought>", "", raw_text, flags=re.DOTALL
+                ).strip()
+                if clean_text:
+                    harvested_texts.append(clean_text)
+            elif step_type == "model_output" and not result.text:
+                clean_text = self._extract_model_output_text(step).strip()
+                if clean_text:
+                    harvested_texts.append(clean_text)
+
+        if not result.text and harvested_texts:
+            result.text = "".join(harvested_texts).strip()
+
+        if not result.function_calls:
+            self._finalise_pending(result, pending_args, pending_meta)
+
+    @staticmethod
+    def _finalise_pending(
+        result: InteractionResult,
+        pending_args: dict[int, str],
+        pending_meta: dict[int, dict[str, str]],
+    ) -> None:
+        for index, meta in sorted(pending_meta.items()):
+            name = meta.get("name")
+            if not name:
+                continue
+            result.function_calls.append(
+                FunctionCall(
+                    id=meta.get("id") or f"call_{index}",
+                    name=name,
+                    arguments=_safe_json(pending_args.get(index, "")) or {},
+                )
+            )
+
+
+def _safe_json(raw: str) -> dict | None:
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+gemini = GeminiClient()
+
+
+async def close_gemini_client() -> None:
+    await gemini.close()

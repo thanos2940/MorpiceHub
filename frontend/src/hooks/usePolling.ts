@@ -1,0 +1,119 @@
+import { useEffect, useRef } from "react";
+
+interface PollingOptions {
+  /** Interval to use while something is actually moving. */
+  activeMs: number;
+  /** Interval to use when nothing is in flight. Defaults to `activeMs`. */
+  idleMs?: number;
+  /** Whether anything is currently worth watching closely. */
+  isActive?: boolean;
+  /** Set false to stop polling entirely. */
+  enabled?: boolean;
+}
+
+/**
+ * Poll while the tab is in front, and only while it is.
+ *
+ * Four things this fixes over a bare `setInterval`:
+ *
+ * - A backgrounded tab stops asking. Every open phone used to keep a hub
+ *   conversation running against Plex, Radarr, Sonarr and qBittorrent whether
+ *   or not anyone was looking at it.
+ * - The next tick is scheduled only once the previous one has finished, so a
+ *   slow response delays the next request instead of stacking another on top.
+ * - Exactly one chain is ever alive. Returning to the tab while a request was
+ *   still in flight used to start a second chain while the first one carried
+ *   on scheduling itself — so the poll rate doubled on every toggle and the
+ *   orphaned chain could never be cleared, because only the newest timer id
+ *   was being tracked.
+ * - The interval can widen when nothing is happening, and narrows again
+ *   immediately when something starts, rather than waiting out the long idle
+ *   delay that was already scheduled.
+ *
+ * Coming back to the tab polls immediately, so the first thing you see is
+ * current rather than however stale it was when you left.
+ */
+export function usePolling(
+  poll: () => Promise<unknown>,
+  { activeMs, idleMs, isActive = false, enabled = true }: PollingOptions,
+): void {
+  // Held in refs so a re-render with a new callback or a changed cadence does
+  // not tear down and restart the timer.
+  const pollRef = useRef(poll);
+  pollRef.current = poll;
+
+  const delay = isActive || idleMs === undefined ? activeMs : idleMs;
+  const delayRef = useRef(delay);
+  delayRef.current = delay;
+
+  // Shared with the cadence effect below so it can pull a scheduled tick
+  // forward without starting a competing chain.
+  const timerRef = useRef<number | undefined>(undefined);
+  const runRef = useRef<() => void>(() => {});
+  const scheduledDelayRef = useRef(delay);
+
+  useEffect(() => {
+    if (!enabled) return;
+
+    let cancelled = false;
+    // Guards against a second chain being started while a request is still
+    // in flight — the in-flight one will reschedule itself when it lands.
+    let running = false;
+    // The very first poll runs even in a hidden tab. Pages gate their loading
+    // spinner on it, and a tab restored in the background would otherwise sit
+    // on that spinner until someone looked at it.
+    let isFirstRun = true;
+
+    const schedule = () => {
+      window.clearTimeout(timerRef.current);
+      scheduledDelayRef.current = delayRef.current;
+      timerRef.current = window.setTimeout(() => void run(), delayRef.current);
+    };
+
+    const run = async () => {
+      if (cancelled || running) return;
+      running = true;
+      try {
+        if (isFirstRun || !document.hidden) {
+          isFirstRun = false;
+          try {
+            await pollRef.current();
+          } catch {
+            /* One failed poll is not worth surfacing; the next one will try. */
+          }
+        }
+      } finally {
+        running = false;
+      }
+      if (cancelled) return;
+      schedule();
+    };
+
+    runRef.current = () => void run();
+    void run();
+
+    const onVisibilityChange = () => {
+      if (cancelled || document.hidden) return;
+      window.clearTimeout(timerRef.current);
+      void run();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerRef.current);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [enabled]);
+
+  // A stream starting should not wait out the idle delay that was already on
+  // the clock. When the cadence tightens, pull the pending tick forward to
+  // whatever time is left under the new, shorter delay.
+  useEffect(() => {
+    if (!enabled) return;
+    if (delay >= scheduledDelayRef.current) return;
+    window.clearTimeout(timerRef.current);
+    scheduledDelayRef.current = delay;
+    timerRef.current = window.setTimeout(() => runRef.current(), delay);
+  }, [delay, enabled]);
+}
