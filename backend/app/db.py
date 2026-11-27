@@ -2,10 +2,11 @@
 
 import logging
 from collections.abc import Iterator
+from datetime import timedelta
 
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session, SQLModel, create_engine, delete
 
 from app.config import settings
 
@@ -32,18 +33,18 @@ def _configure_sqlite(dbapi_connection, _connection_record) -> None:
     - WAL (Write-Ahead Logging) allows concurrent readers and writers without blocking.
     - busy_timeout=30000 ensures threads wait up to 30s rather than throwing 'database locked'.
     - synchronous=NORMAL provides high durability in WAL mode while avoiding slow fsync calls.
-    - cache_size=-64000 reserves 64MB memory cache for fast table/index lookups.
+    - cache_size=-16000 reserves 16MB memory cache per connection (sized for a 12GB host).
     - temp_store=MEMORY ensures sorting and temp tables are kept in RAM.
-    - mmap_size=268435456 enables memory-mapped I/O up to 256MB.
+    - mmap_size=67108864 enables memory-mapped I/O up to 64MB.
     - foreign_keys=ON enforces relational integrity.
     """
     cursor = dbapi_connection.cursor()
     cursor.execute("PRAGMA journal_mode=WAL")
     cursor.execute("PRAGMA synchronous=NORMAL")
     cursor.execute("PRAGMA busy_timeout=30000")
-    cursor.execute("PRAGMA cache_size=-64000")
+    cursor.execute("PRAGMA cache_size=-16000")
     cursor.execute("PRAGMA temp_store=MEMORY")
-    cursor.execute("PRAGMA mmap_size=268435456")
+    cursor.execute("PRAGMA mmap_size=67108864")
     cursor.execute("PRAGMA foreign_keys=ON")
     cursor.close()
 
@@ -92,6 +93,22 @@ def _add_missing_columns() -> None:
                         f'ON "{table.name}" ("{column.name}")'
                     ))
                 log.info("Added column %s.%s", table.name, column.name)
+
+
+def prune_old_rate_limit_events(days: int = 7) -> int:
+    """Delete RateLimitEvent rows older than `days` days to prevent unbounded table growth."""
+    from app.models import RateLimitEvent, utcnow
+
+    cutoff = utcnow() - timedelta(days=max(1, int(days)))
+    with Session(engine) as session:
+        result = session.exec(
+            delete(RateLimitEvent).where(RateLimitEvent.created_at < cutoff)
+        )
+        session.commit()
+        deleted = int(result.rowcount or 0)
+    if deleted > 0:
+        log.info("Pruned %d RateLimitEvent row(s) older than %d days", deleted, days)
+    return deleted
 
 
 def get_session() -> Iterator[Session]:

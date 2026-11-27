@@ -19,6 +19,7 @@ VIEWER_WRITE_TOOLS = {
     "request_media",
     "download_media",
     "remove_from_watchlist",
+    "rescue_leaving_soon",
     "contact_owner",
     "request_subtitles",
     "fix_subtitle_timing",
@@ -484,6 +485,31 @@ TOOL_DECLARATIONS: list[dict] = [
                 },
             },
             "required": ["title", "direction", "amount_ms"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "rescue_leaving_soon",
+        "description": (
+            "Save a movie or TV show that is currently scheduled for automatic "
+            "deletion ('Leaving Soon') so it stays on Plex. Use this when the user "
+            "asks to save, keep, or rescue a title from being deleted. Shows a "
+            "confirmation card on screen and executes only when the user taps confirm."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "The title of the movie or TV show to rescue from deletion.",
+                },
+                "media_type": {
+                    "type": "string",
+                    "enum": ["movie", "show"],
+                    "description": "Whether this is a movie or a TV show, if known.",
+                },
+            },
+            "required": ["title"],
         },
     },
     {

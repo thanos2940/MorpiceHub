@@ -266,3 +266,13 @@ class SharedMutationAudit(SQLModel, table=True):
     reverted_at: datetime | None = None
     reverted_by_user_id: int | None = None
     created_at: datetime = Field(default_factory=utcnow, index=True)
+
+
+class WatchdogStateEntry(SQLModel, table=True):
+    """Lightweight key-value persistence for watchdog alert cooldowns and coach state."""
+
+    __tablename__ = "watchdog_state"
+
+    key: str = Field(primary_key=True)
+    value: str = Field(default="")
+    updated_at: datetime = Field(default_factory=utcnow)

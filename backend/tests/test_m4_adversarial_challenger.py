@@ -643,6 +643,7 @@ class TestPulsarrFirstIsolation:
             "request_media",
             "download_media",
             "remove_from_watchlist",
+            "rescue_leaving_soon",
             "contact_owner",
             "request_subtitles",
             "fix_subtitle_timing",

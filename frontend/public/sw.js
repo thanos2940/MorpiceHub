@@ -7,7 +7,7 @@
 // that is not this one, so a bump is what actually evicts a stale offline
 // shell — with a constant name the cleanup loop below could never match
 // anything and old entries lived forever.
-const CACHE_NAME = "morpicehub-pwa-v7";
+const CACHE_NAME = "morpicehub-pwa-v8";
 const SCOPE_PATH = new URL(self.registration.scope).pathname.replace(/\/$/, "");
 const STATIC_ASSETS = [
   `${SCOPE_PATH}/`,

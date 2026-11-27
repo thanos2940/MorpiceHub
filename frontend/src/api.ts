@@ -1167,6 +1167,16 @@ export interface AdminRevertTimingConfirmation {
   user?: string | null;
 }
 
+export interface RescueLeavingSoonConfirmation {
+  title: string;
+  year?: number | null;
+  media_type?: "movie" | "show" | string;
+  days_left?: number | null;
+  poster?: string | null;
+  media_server_id?: string | null;
+  collection_id?: number | null;
+}
+
 export type ConfirmationKind =
   | "request_media"
   | "download_media"
@@ -1174,6 +1184,7 @@ export type ConfirmationKind =
   | "request_subtitles"
   | "fix_subtitle_timing"
   | "remove_from_watchlist"
+  | "rescue_leaving_soon"
   | "admin_review_pulsarr_approval"
   | "admin_fix_stuck_download"
   | "admin_reply_escalation"
@@ -1186,6 +1197,7 @@ export interface ConfirmationPayload {
   subtitle?: SubtitleConfirmation;
   timing?: TimingConfirmation;
   remove?: RemoveWatchlistConfirmation;
+  rescue?: RescueLeavingSoonConfirmation;
   quota_warning?: QuotaWarning | null;
   summary?: string;
   severity?: string;

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import shutil
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -15,7 +17,7 @@ from sqlmodel import Session, select
 
 from app import push
 from app.config import settings
-from app.db import engine
+from app.db import engine, prune_old_rate_limit_events
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import get_http_client
 from app.integrations.discord import discord
@@ -29,12 +31,18 @@ from app.integrations.plex import plex
 from app.integrations.pulsarr import pulsarr
 from app.integrations.qbittorrent import qbittorrent
 from app.integrations.tautulli import tautulli
-from app.models import RequestAudit, Role, User
+from app.models import RequestAudit, Role, User, WatchdogStateEntry, utcnow
 
 log = logging.getLogger(__name__)
 
 WATCHDOG_INTERVAL_SECONDS = 300
+THROTTLE_POLL_SECONDS = 60
 ARR_TAG_SYNC_INTERVAL_SECONDS = 3600
+QUALITY_COACH_INTERVAL_SECONDS = 24 * 3600
+QUALITY_COACH_COOLDOWN_DAYS = 30
+QUALITY_COACH_MIN_PLAYS = 3
+BACKUP_STATUS_PATH = Path(r"C:\ServerTools\Scripts\last_backup_status.json")
+BACKUP_MAX_AGE_HOURS = 26.0
 STRIKES_BEFORE_ALERT = 2
 DISK_REALERT_SECONDS = 24 * 3600
 LEAVING_SOON_ALERT_DAYS = 7
@@ -47,6 +55,10 @@ _DISK_THRESHOLDS_GB: tuple[tuple[str, float, float], ...] = (
 _LOCAL_HTTP_SERVICES: tuple[tuple[str, str], ...] = (
     ("bazarr", "http://127.0.0.1:6767/bazarr/"),
     ("agregarr", "http://127.0.0.1:7171/api/v1/status"),
+    ("prowlarr", "http://127.0.0.1:9696/ping"),
+    ("flaresolverr", "http://127.0.0.1:8191/health"),
+    ("caddy", "http://127.0.0.1:80/"),
+    ("mealie", "http://127.0.0.1:9925/api/app/about"),
 )
 
 
@@ -84,10 +96,70 @@ class WatchdogState:
     failures: dict[str, int] = field(default_factory=dict)
     alerted_down: set[str] = field(default_factory=set)
     disk_alerted_at: dict[str, float] = field(default_factory=dict)
+    backup_alerted_at: float | None = None
+    qbit_alt_speed_active: bool | None = None
     notified_admin_stuck: set[str] = field(default_factory=set)
     notified_admin_approvals: set[str] = field(default_factory=set)
     notified_user_stuck: set[str] = field(default_factory=set)
     notified_user_leaving: set[str] = field(default_factory=set)
+
+
+def _get_kv(key: str) -> str | None:
+    try:
+        with Session(engine) as session:
+            row = session.get(WatchdogStateEntry, key)
+            return row.value if row is not None else None
+    except Exception:  # noqa: BLE001 - best-effort persistence
+        return None
+
+
+def _set_kv(key: str, value: str) -> None:
+    try:
+        with Session(engine) as session:
+            row = session.get(WatchdogStateEntry, key)
+            if row is None:
+                row = WatchdogStateEntry(key=key, value=value, updated_at=utcnow())
+            else:
+                row.value = value
+                row.updated_at = utcnow()
+            session.add(row)
+            session.commit()
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Watchdog state persist skipped for %s: %s", key, exc)
+
+
+def load_persisted_state(state: WatchdogState) -> None:
+    """Restore alert cooldowns from SQLite so service restarts never re-spam Discord."""
+    raw = _get_kv("alerts_v1")
+    if not raw:
+        return
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return
+        down = data.get("alerted_down")
+        if isinstance(down, list):
+            state.alerted_down = {str(s) for s in down if s}
+            for s in state.alerted_down:
+                state.failures[s] = STRIKES_BEFORE_ALERT
+        disks = data.get("disk_alerted_at")
+        if isinstance(disks, dict):
+            state.disk_alerted_at = {str(k): float(v) for k, v in disks.items()}
+        bak = data.get("backup_alerted_at")
+        if bak is not None:
+            state.backup_alerted_at = float(bak)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Could not load persisted watchdog state: %s", exc)
+
+
+def save_persisted_state(state: WatchdogState) -> None:
+    """Persist alert cooldown state to SQLite."""
+    payload = {
+        "alerted_down": sorted(state.alerted_down),
+        "disk_alerted_at": state.disk_alerted_at,
+        "backup_alerted_at": state.backup_alerted_at,
+    }
+    _set_kv("alerts_v1", json.dumps(payload, ensure_ascii=False))
 
 
 async def _ping_http(url: str) -> bool:
@@ -356,7 +428,7 @@ async def watchdog_check_once(
     now: float | None = None,
 ) -> dict[str, Any]:
     """Run one health + disk + proactive alert check pass."""
-    ts = time.monotonic() if now is None else now
+    ts = time.time() if now is None else now
     statuses: dict[str, bool] = await service_prober()
 
     newly_down: list[str] = []
@@ -470,6 +542,213 @@ async def watchdog_check_once(
     }
 
 
+async def sync_plex_qbit_throttle(state: WatchdogState) -> dict[str, Any]:
+    """Dynamically toggle qBittorrent Alt Speed Limits based on active remote Plex streams."""
+    if not qbittorrent.configured or not (plex.configured or tautulli.configured):
+        return {"skipped": True, "remote_streams": 0, "changed": False}
+
+    remote_streams: int | None = None
+    if plex.configured:
+        try:
+            remote_streams = await plex.get_remote_session_count()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Plex remote session check failed, falling back to Tautulli: %s", exc)
+
+    if remote_streams is None and tautulli.configured:
+        try:
+            activity = await tautulli.get_activity()
+            sessions = (activity or {}).get("sessions") or []
+            remote_streams = sum(
+                1
+                for s in sessions
+                if isinstance(s, dict)
+                and str(s.get("location") or "").strip().lower() == "wan"
+                and str(s.get("state") or "").strip().lower() != "stopped"
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Tautulli remote session check failed: %s", exc)
+
+    if remote_streams is None:
+        return {"skipped": True, "remote_streams": None, "changed": False}
+
+    want_alt = remote_streams >= 1
+    if state.qbit_alt_speed_active is want_alt:
+        return {"skipped": False, "remote_streams": remote_streams, "alt_speed": want_alt, "changed": False}
+
+    try:
+        ok = await qbittorrent.set_speed_limits_mode(1 if want_alt else 0)
+        if ok:
+            state.qbit_alt_speed_active = want_alt
+            log.info(
+                "Plex-aware qBittorrent throttle: remote_streams=%d -> alt_speed=%s",
+                remote_streams,
+                "ON" if want_alt else "OFF",
+            )
+            return {"skipped": False, "remote_streams": remote_streams, "alt_speed": want_alt, "changed": True}
+    except Exception as exc:  # noqa: BLE001 - safe if qBit is temporarily unreachable
+        log.warning("Plex-aware qBittorrent throttle update failed: %s", exc)
+    return {"skipped": False, "remote_streams": remote_streams, "alt_speed": state.qbit_alt_speed_active, "changed": False}
+
+
+async def check_backup_freshness(
+    state: WatchdogState,
+    *,
+    status_path: Path | None = None,
+    now_epoch: float | None = None,
+) -> dict[str, Any]:
+    """Alert to Discord if the nightly backup status file is missing, failed, or stale (>26h)."""
+    path = status_path or BACKUP_STATUS_PATH
+    now_ts = time.time() if now_epoch is None else now_epoch
+    problem: str | None = None
+    age_hours: float | None = None
+
+    if not path.is_file():
+        problem = f"Backup status file missing: {path}"
+    else:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                problem = "Backup status JSON is malformed"
+            elif data.get("ok") is not True:
+                errs = data.get("errors") or []
+                detail = "; ".join(str(e) for e in errs[:3]) if isinstance(errs, list) and errs else "ok != true"
+                problem = f"Last backup reported failure ({detail})"
+            else:
+                raw_ts = str(data.get("timestamp") or "").strip()
+                if not raw_ts:
+                    problem = "Backup status missing timestamp"
+                else:
+                    dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    age_hours = max(0.0, (now_ts - dt.timestamp()) / 3600.0)
+                    if age_hours > BACKUP_MAX_AGE_HOURS:
+                        problem = f"Last successful backup is {age_hours:.1f}h old (limit {BACKUP_MAX_AGE_HOURS:.0f}h)"
+        except Exception as exc:  # noqa: BLE001
+            problem = f"Could not read backup status: {exc}"
+
+    alerted = False
+    recovered = False
+    if problem:
+        last = state.backup_alerted_at
+        if last is None or (now_ts - last) >= DISK_REALERT_SECONDS:
+            state.backup_alerted_at = now_ts
+            alerted = True
+            if discord.configured:
+                try:
+                    await discord.send_watchdog_alert(
+                        title="Nightly backup health alert",
+                        description=problem,
+                        fields=[
+                            {"name": "Status File", "value": str(path), "inline": False},
+                        ],
+                        severity="problem",
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("Watchdog backup alert failed: %s", exc)
+    elif state.backup_alerted_at is not None:
+        state.backup_alerted_at = None
+        recovered = True
+        if discord.configured:
+            try:
+                await discord.send_watchdog_alert(
+                    title="Nightly backup recovered",
+                    description=f"Latest backup succeeded ({age_hours:.1f}h ago)." if age_hours is not None else "Latest backup succeeded.",
+                    fields=[],
+                    severity="ok",
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Watchdog backup recovery alert failed: %s", exc)
+
+    return {"ok": problem is None, "problem": problem, "age_hours": age_hours, "alerted": alerted, "recovered": recovered}
+
+
+def _classify_history_issue(row: dict[str, Any]) -> str | None:
+    """Return 'cap' if stream was bandwidth/resolution capped, 'subtitle_burn' if burning SRT, else None."""
+    if not isinstance(row, dict):
+        return None
+    qp = str(row.get("quality_profile") or "").strip().lower()
+    v_dec = str(row.get("video_decision") or "").strip().lower()
+    s_dec = str(row.get("subtitle_decision") or "").strip().lower()
+    s_codec = str(row.get("subtitle_codec") or row.get("stream_subtitle_codec") or "").strip().lower()
+    t_dec = str(row.get("transcode_decision") or "").strip().lower()
+
+    if qp and qp != "original" and (
+        any(tok in qp for tok in ("2 mbps", "4 mbps", "720p", "480p", "320p", "sd"))
+        or v_dec == "transcode"
+        or t_dec == "transcode"
+    ):
+        return "cap"
+    if s_dec == "burn" and s_codec in {"srt", "subrip", "vtt", "webvtt", ""}:
+        return "subtitle_burn"
+    return None
+
+
+async def check_quality_coach_once(
+    state: WatchdogState | None = None,
+    *,
+    now_utc: datetime | None = None,
+) -> int:
+    """Daily check: send a one-time Greek Web Push (30d cooldown) to users repeatedly hitting 720p caps or SRT burn-in."""
+    if not tautulli.configured:
+        return 0
+    now = now_utc or utcnow()
+    cooldown_cutoff = now - timedelta(days=QUALITY_COACH_COOLDOWN_DAYS)
+    history_cutoff_ts = (now - timedelta(days=30)).timestamp()
+    sent = 0
+
+    with Session(engine) as session:
+        users = session.exec(select(User).where(User.tautulli_user_id != None)).all()  # noqa: E711
+
+    for u in users:
+        if u.id is None or not u.tautulli_user_id:
+            continue
+        if not push.has_subscriptions(u.id):
+            continue
+        kv_key = f"quality_coach:{u.id}"
+        last_raw = _get_kv(kv_key)
+        if last_raw:
+            try:
+                last_dt = datetime.fromisoformat(last_raw.replace("Z", "+00:00"))
+                if last_dt.tzinfo is None:
+                    last_dt = last_dt.replace(tzinfo=timezone.utc)
+                if last_dt >= cooldown_cutoff:
+                    continue
+            except ValueError:
+                pass
+
+        try:
+            history = await tautulli.get_user_history(str(u.tautulli_user_id), length=20)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Quality coach history fetch failed for %s: %s", u.username, exc)
+            continue
+
+        cap_count = 0
+        sub_count = 0
+        for row in history or []:
+            if not isinstance(row, dict):
+                continue
+            started = row.get("started") or row.get("date")
+            try:
+                if started and float(started) < history_cutoff_ts:
+                    continue
+            except (TypeError, ValueError):
+                pass
+            issue = _classify_history_issue(row)
+            if issue == "cap":
+                cap_count += 1
+            elif issue == "subtitle_burn":
+                sub_count += 1
+
+        if cap_count >= QUALITY_COACH_MIN_PLAYS or sub_count >= QUALITY_COACH_MIN_PLAYS:
+            reason = "cap" if cap_count >= sub_count else "subtitle_burn"
+            delivered = await push.notify_user_quality_coach(u.id, reason=reason)
+            if delivered > 0:
+                _set_kv(kv_key, now.isoformat())
+                sent += 1
+    return sent
+
+
 async def ensure_arr_searchable_tags_once() -> dict[str, int]:
     """Ensure monitored or missing-file Arr items carry an anime/non-anime tag."""
     counts = {"radarr": 0, "sonarr": 0}
@@ -484,21 +763,41 @@ async def ensure_arr_searchable_tags_once() -> dict[str, int]:
 
 
 async def watchdog_loop() -> None:
-    """Poll service health, disk space, and proactive alerts every 5 minutes."""
+    """Background loop: 60s Plex-aware qBit throttler, 5m health/disk/backup alerts, 1h housekeeping, 24h quality coach."""
     state = WatchdogState()
+    load_persisted_state(state)
+    last_health_at: float | None = None
     last_tag_sync_at: float | None = None
+    last_coach_at: float | None = None
     await asyncio.sleep(45)
     while True:
         try:
-            await watchdog_check_once(state)
+            await sync_plex_qbit_throttle(state)
+
             now = time.monotonic()
-            if (radarr.configured or sonarr.configured) and (
-                last_tag_sync_at is None or (now - last_tag_sync_at) >= ARR_TAG_SYNC_INTERVAL_SECONDS
-            ):
-                await ensure_arr_searchable_tags_once()
+            if last_health_at is None or (now - last_health_at) >= WATCHDOG_INTERVAL_SECONDS:
+                await watchdog_check_once(state)
+                await check_backup_freshness(state)
+                save_persisted_state(state)
+                last_health_at = now
+
+            if last_tag_sync_at is None or (now - last_tag_sync_at) >= ARR_TAG_SYNC_INTERVAL_SECONDS:
+                if radarr.configured or sonarr.configured:
+                    await ensure_arr_searchable_tags_once()
+                try:
+                    prune_old_rate_limit_events(days=7)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("RateLimitEvent pruning failed: %s", exc)
                 last_tag_sync_at = now
+
+            if last_coach_at is None or (now - last_coach_at) >= QUALITY_COACH_INTERVAL_SECONDS:
+                try:
+                    await check_quality_coach_once(state)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("Quality coach pass failed: %s", exc)
+                last_coach_at = now
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
             log.warning("Watchdog check iteration failed: %s", exc)
-        await asyncio.sleep(WATCHDOG_INTERVAL_SECONDS)
+        await asyncio.sleep(THROTTLE_POLL_SECONDS)

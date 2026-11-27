@@ -317,6 +317,9 @@ _COPY = {
         "leaving_soon_body_today": "Το «{title}» διαγράφεται σήμερα από τον server — σώσε το αν θέλεις να μείνει.",
         "leaving_soon_body_one": "Το «{title}» διαγράφεται σε 1 ημέρα από τον server — σώσε το αν θέλεις να μείνει.",
         "leaving_soon_body": "Το «{title}» διαγράφεται σε {days} ημέρες από τον server — σώσε το αν θέλεις να μείνει.",
+        "quality_coach_title": "Βελτίωσε την ποιότητα στο Plex",
+        "quality_coach_body_cap": "Είδαμε ότι το Plex ρίχνει την ανάλυση σε 720p/χαμηλό bitrate. Πάτα εδώ για τον σύντομο οδηγό ώστε να παίζεις σε Original ποιότητα.",
+        "quality_coach_body_sub": "Είδαμε ότι το Plex «καίει» τους υπότιτλους στην εικόνα. Πάτα εδώ για τη ρύθμιση (Only Image Formats) που κόβει το buffering.",
     },
     "en": {
         "ready_title": "Ready to watch",
@@ -346,6 +349,9 @@ _COPY = {
         "leaving_soon_body_today": "“{title}” is leaving Plex today — rescue it if you still want to keep it.",
         "leaving_soon_body_one": "“{title}” is leaving Plex in 1 day — rescue it if you still want to keep it.",
         "leaving_soon_body": "“{title}” is leaving Plex in {days} days — rescue it if you still want to keep it.",
+        "quality_coach_title": "Get better Plex playback quality",
+        "quality_coach_body_cap": "We noticed Plex has been downscaling your streams to 720p. Tap for a 30-second guide to switch to Original / Maximum quality.",
+        "quality_coach_body_sub": "We noticed Plex has been burning text subtitles into your video. Tap for the quick setting (Only Image Formats) for smoother playback.",
     },
 }
 
@@ -553,6 +559,27 @@ async def notify_user_leaving_soon(
         )
     except Exception:  # noqa: BLE001
         log.exception("Could not send leaving-soon push to user %s", user_id)
+        return 0
+
+
+async def notify_user_quality_coach(
+    user_id: int,
+    reason: str = "cap",
+) -> int:
+    """Send a friendly, one-time playback quality optimization tip linking to /guides/playback-quality."""
+    try:
+        with Session(engine) as session:
+            copy = _copy(session, user_id)
+        body_key = "quality_coach_body_sub" if reason == "subtitle_burn" else "quality_coach_body_cap"
+        return await notify_user(
+            user_id,
+            copy["quality_coach_title"],
+            copy[body_key],
+            "/guides/playback-quality",
+            "quality-coach",
+        )
+    except Exception:  # noqa: BLE001
+        log.exception("Could not send quality coach push to user %s", user_id)
         return 0
 
 

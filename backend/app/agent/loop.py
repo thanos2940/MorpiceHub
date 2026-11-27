@@ -736,6 +736,18 @@ def _public_confirmation(confirmation: dict) -> dict:
                 "thumb": confirmation.get("thumb"),
             }
         }
+    if kind == "rescue_leaving_soon":
+        return {
+            "rescue": {
+                "title": confirmation.get("title"),
+                "year": confirmation.get("year"),
+                "media_type": confirmation.get("media_type"),
+                "days_left": confirmation.get("days_left"),
+                "poster": confirmation.get("poster"),
+                "media_server_id": confirmation.get("media_server_id"),
+                "collection_id": confirmation.get("collection_id"),
+            }
+        }
     if kind == "request_subtitles":
         item = confirmation.get("item") or {}
         return {

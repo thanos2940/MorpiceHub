@@ -390,5 +390,26 @@ class PlexClient(ServiceClient):
                 break
         return results
 
+    async def get_remote_session_count(self) -> int:
+        """Count active remote (WAN / non-local) Plex sessions via /status/sessions."""
+        if not self.configured:
+            return 0
+        payload = await self.get("/status/sessions")
+        items = ((payload or {}).get("MediaContainer") or {}).get("Metadata") or []
+        remote = 0
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            player = item.get("Player") or {}
+            state = str(player.get("state") or "").strip().lower()
+            if state == "stopped":
+                continue
+            session_info = item.get("Session") or {}
+            loc = str(session_info.get("location") or "").strip().lower()
+            is_local = player.get("local")
+            if loc == "wan" or (is_local is False or str(is_local).lower() == "false"):
+                remote += 1
+        return remote
+
 
 plex = PlexClient()

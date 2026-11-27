@@ -23,7 +23,17 @@ log = logging.getLogger(__name__)
 
 TAUTULLI_DB = Path(r"C:\Users\thano\AppData\Local\Tautulli\tautulli.db")
 WELCOME_HTML = Path(r"C:\ServerTools\Tautulli\welcome.html")
-DEFAULT_WELCOME_SUBJECT = "Καλώς ήρθες στον Morpice Plex Server — 3 γρήγορα βήματα"
+DEFAULT_WELCOME_SUBJECT = "Καλώς ήρθες στο MorpicePlex!"
+DEFAULT_WELCOME_PLAIN = (
+    "Καλώς ήρθες στο MorpicePlex!\n\n"
+    "Μερικά γρήγορα βήματα για την καλύτερη εμπειρία:\n"
+    "1. Καρφίτσωσε τις βιβλιοθήκες (Ταινίες & Σειρές) στην αρχική οθόνη του Plex: "
+    "https://morpice.ddns.net/hub/guides/pin-libraries\n"
+    "2. Βάλε την ποιότητα Remote Streaming σε Original / Maximum και Burn Subtitles σε Only Image Formats: "
+    "https://morpice.ddns.net/hub/guides/playback-quality\n"
+    "3. Μπες στο MorpiceHub (https://morpice.ddns.net/hub) για αιτήματα ταινιών/σειρών, ελληνικούς υπότιτλους "
+    "και εγκατάσταση στην Αρχική Οθόνη (PWA) με ειδοποιήσεις Push.\n"
+)
 DEFAULT_LIBRARY_KEYS = {2, 7}
 DEFAULT_LIBRARY_TITLES = {"ταινίες", "σειρές", "movies", "tv shows"}
 
@@ -307,6 +317,7 @@ def _send_welcome_email_sync(recipient: str, subject: str) -> None:
     msg["Subject"] = subject
     msg["From"] = f"{from_name} <{sender}>"
     msg["To"] = recipient
+    msg.attach(MIMEText(DEFAULT_WELCOME_PLAIN, "plain", "utf-8"))
     msg.attach(MIMEText(html_body, "html", "utf-8"))
 
     server_host = cfg["smtp_server"]

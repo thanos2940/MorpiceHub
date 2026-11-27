@@ -38,6 +38,7 @@ import {
   type PlaybackSession,
   type QuotaWarning,
   type RemoveWatchlistConfirmation,
+  type RescueLeavingSoonConfirmation,
   type StreamChatOptions,
   type SubtitleConfirmation,
   type TimingConfirmation,
@@ -96,6 +97,7 @@ interface Confirmation {
   subtitle?: SubtitleConfirmation;
   timing?: TimingConfirmation;
   remove?: RemoveWatchlistConfirmation;
+  rescue?: RescueLeavingSoonConfirmation;
   quotaWarning?: QuotaWarning | null;
   /** After a subtitle request: this account has no device set up for notifications. */
   offerPush?: boolean;
@@ -254,6 +256,7 @@ function toConfirmation(
     subtitle: payload.subtitle,
     timing: payload.timing,
     remove: payload.remove,
+    rescue: payload.rescue,
     quotaWarning: payload.quota_warning ?? null,
     summary: payload.summary,
     sessionCount: payload.session_count,
@@ -2721,6 +2724,45 @@ function ConfirmationCard({
           sending={sending}
           confirmClass="btn-destructive"
           confirmIcon={<TrashIcon className="h-[18px] w-[18px]" />}
+          onConfirm={() => onConfirm()}
+          onCancel={onCancel}
+        />
+      </ActionCard>
+    );
+  }
+
+  if (confirmation.kind === "rescue_leaving_soon" && confirmation.rescue) {
+    const r = confirmation.rescue;
+    return (
+      <ActionCard
+        tile="tile-green"
+        icon={<ShieldIcon className="h-5 w-5 [stroke-width:2]" />}
+        title={t("chat.confirm.rescueTitle", { defaultValue: "Να σωθεί από διαγραφή;" })}
+        blurb={t("chat.confirm.rescueBlurb", {
+          defaultValue: "Θα εξαιρεθεί από την αυτόματη διαγραφή και θα παραμείνει στο Plex.",
+        })}
+      >
+        <TitleStrip poster={r.poster ?? null} title={r.title} year={r.year ?? null}>
+          <p className="text-subhead text-label-2">
+            {[
+              r.media_type === "show" ? t("subtitles.show") : t("subtitles.movie"),
+              r.days_left != null
+                ? r.days_left <= 0
+                  ? t("requests.leavingToday", { defaultValue: "Διαγράφεται σήμερα" })
+                  : `${r.days_left}d`
+                : null,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </p>
+        </TitleStrip>
+
+        <ActionButtons
+          confirmLabel={t("chat.confirm.rescueConfirm", { defaultValue: "Ναι, σώσε το" })}
+          sendingLabel={t("chat.confirm.sending")}
+          sending={sending}
+          confirmClass="btn-filled"
+          confirmIcon={<CheckIcon className="h-[18px] w-[18px] [stroke-width:2.5]" />}
           onConfirm={() => onConfirm()}
           onCancel={onCancel}
         />

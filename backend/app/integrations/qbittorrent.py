@@ -577,6 +577,32 @@ class QBittorrentClient(ServiceClient):
             log.warning("[%s] Failed to reannounce torrent %s: %s", self.name, clean_hash, exc)
             return False
 
+    async def get_speed_limits_mode(self) -> int | None:
+        """Return 1 if Alternative Speed Limits are enabled, 0 if disabled, or None on failure."""
+        if not self.configured:
+            return None
+        raw = await self.request_qb("GET", "/api/v2/transfer/speedLimitsMode")
+        try:
+            return int(str(raw).strip())
+        except (TypeError, ValueError):
+            return None
+
+    async def set_speed_limits_mode(self, mode: int) -> bool:
+        """Enable (mode=1) or disable (mode=0) Alternative Speed Limits in qBittorrent."""
+        if not self.configured:
+            return False
+        target = 1 if int(mode) else 0
+        try:
+            await self.request_qb("POST", "/api/v2/transfer/setSpeedLimitsMode", data={"mode": target})
+            return True
+        except IntegrationError as exc:
+            if exc.status_code == 404:
+                current = await self.get_speed_limits_mode()
+                if current is not None and current != target:
+                    await self.request_qb("POST", "/api/v2/transfer/toggleSpeedLimitsMode")
+                return True
+            raise
+
 
 qbittorrent = QBittorrentClient()
 

@@ -28,6 +28,7 @@ from app.config import settings
 from app.guides import search_guides as search_guide_docs
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import IntegrationError
+from app.integrations.maintainerr import maintainerr
 from app.integrations.omnisub import OmnisubError, omnisub
 from app.integrations.plex import plex
 from app.integrations.plex_discover import plex_discover
@@ -2848,6 +2849,68 @@ async def prepare_remove_from_watchlist(
     }
 
 
+async def prepare_rescue_leaving_soon(
+    ctx: ToolContext,
+    title: str,
+    media_type: str | None = None,
+) -> dict:
+    """Resolve an item in Maintainerr's Leaving Soon list for rescue confirmation."""
+    if not maintainerr.configured:
+        return {"error": "Automatic cleanup / Leaving Soon tracking is not configured on this server."}
+
+    try:
+        leaving = await maintainerr.get_leaving_soon()
+    except IntegrationError as exc:
+        log.warning("Maintainerr leaving-soon fetch failed: %s", exc)
+        return {"error": "Could not check the Leaving Soon list right now."}
+
+    if not leaving:
+        return {"error": "There are currently no movies or shows scheduled for deletion."}
+
+    from app.routers.requests import _matches_title, _normalize_title, _type_matches
+
+    norm_query = _normalize_title(title)
+    scored: list[tuple[tuple[int, int, int], dict]] = []
+    for item in leaving:
+        item_title = str(item.get("title") or "")
+        norm_item = _normalize_title(item_title)
+        exact = 1 if norm_item == norm_query else 0
+        matched = exact or (1 if _matches_title(title, item_title) else 0)
+        if not matched:
+            continue
+        type_ok = 1 if (not media_type or _type_matches(media_type, item.get("media_type"))) else 0
+        days_prio = -int(item.get("days_left") or 999)
+        scored.append(((exact, type_ok, days_prio), item))
+
+    if not scored:
+        return {
+            "error": f"'{title}' is not currently scheduled for deletion.",
+            "leaving_soon_titles": [str(it.get("title")) for it in leaving[:10] if it.get("title")],
+        }
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    best = scored[0][1]
+
+    confirm_label = "Ναι, σώσε το" if ctx.locale == "el" else "Save from deletion"
+    return {
+        "confirmation": {
+            "kind": "rescue_leaving_soon",
+            "title": best.get("title") or title,
+            "year": best.get("year"),
+            "media_type": best.get("media_type") or media_type or "movie",
+            "days_left": best.get("days_left"),
+            "poster": best.get("poster"),
+            "media_server_id": str(best.get("media_server_id") or ""),
+            "collection_id": int(best.get("collection_id") or 0),
+        },
+        "confirm_button_label": confirm_label,
+        "note": _confirm_note(
+            confirm_label,
+            "Do NOT say it has been saved or rescued yet.",
+        ),
+    }
+
+
 async def prepare_contact_owner(ctx: ToolContext, summary: str) -> dict:
     """Assemble the escalation payload, including live diagnostics.
 
@@ -3361,6 +3424,64 @@ async def execute_remove_from_watchlist(ctx: ToolContext, payload: dict) -> dict
             f"Το «{title}» αφαιρέθηκε από τη watchlist σου στο Plex."
             if el
             else f"{title} has been removed from your Plex watchlist."
+        ),
+    }
+
+
+async def execute_rescue_leaving_soon(ctx: ToolContext, payload: dict) -> dict:
+    """Exclude a confirmed Leaving Soon title from Maintainerr deletion and log audit."""
+    el = ctx.locale == "el"
+    ms_id = str(payload.get("media_server_id") or "").strip()
+    coll_id = payload.get("collection_id")
+    title = str(payload.get("title") or "Unknown")
+    media_type = payload.get("media_type")
+
+    if not ms_id or not coll_id:
+        return {
+            "ok": False,
+            "message": (
+                "Αυτή η επιλογή δεν ήταν έγκυρη."
+                if el
+                else "That selection was not valid."
+            ),
+        }
+
+    try:
+        await maintainerr.rescue_item(ms_id, int(coll_id))
+    except IntegrationError as exc:
+        log.warning("Maintainerr rescue failed for %s: %s", title, exc)
+        return {
+            "ok": False,
+            "message": (
+                f"Δεν μπόρεσα να σώσω το «{title}» αυτή τη στιγμή. Δοκίμασε ξανά."
+                if el
+                else f"Could not rescue {title} right now. Please try again."
+            ),
+        }
+
+    if ctx.session is not None:
+        meta_json = json.dumps(
+            {"media_server_id": ms_id, "collection_id": int(coll_id)},
+            ensure_ascii=False,
+        )
+        ctx.session.add(
+            SharedMutationAudit(
+                user_id=ctx.user.id or 0,
+                kind="maintainerr_rescue",
+                title=title,
+                media_type=str(media_type) if media_type else None,
+                detail_json=meta_json,
+                revert_data_json=meta_json,
+            )
+        )
+        ctx.session.commit()
+
+    return {
+        "ok": True,
+        "message": (
+            f"Το «{title}» σώθηκε και δεν θα διαγραφεί από το Plex."
+            if el
+            else f"“{title}” has been rescued and will stay on Plex."
         ),
     }
 
@@ -4567,6 +4688,7 @@ PREPARE_HANDLERS = {
     "request_media": prepare_request_media,
     "download_media": prepare_download_media,
     "remove_from_watchlist": prepare_remove_from_watchlist,
+    "rescue_leaving_soon": prepare_rescue_leaving_soon,
     "contact_owner": prepare_contact_owner,
     "request_subtitles": prepare_request_subtitles,
     "fix_subtitle_timing": prepare_fix_subtitle_timing,
@@ -4581,6 +4703,7 @@ EXECUTE_HANDLERS = {
     "request_media": execute_request_media,
     "download_media": execute_download_media,
     "remove_from_watchlist": execute_remove_from_watchlist,
+    "rescue_leaving_soon": execute_rescue_leaving_soon,
     "contact_owner": execute_contact_owner,
     "request_subtitles": execute_request_subtitles,
     "fix_subtitle_timing": execute_fix_subtitle_timing,
