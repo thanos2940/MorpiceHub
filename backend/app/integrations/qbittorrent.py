@@ -603,6 +603,32 @@ class QBittorrentClient(ServiceClient):
                 return True
             raise
 
+    async def get_network_interfaces(self) -> list[dict[str, Any]]:
+        """Return active network interfaces reported by qBittorrent."""
+        if not self.configured:
+            return []
+        res = await self.request_qb("GET", "/api/v2/app/networkInterfaceList")
+        return res if isinstance(res, list) else []
+
+    async def get_preferences(self) -> dict[str, Any]:
+        """Return qBittorrent application preferences."""
+        if not self.configured:
+            return {}
+        res = await self.request_qb("GET", "/api/v2/app/preferences")
+        return res if isinstance(res, dict) else {}
+
+    async def set_preferences(self, prefs: dict[str, Any]) -> None:
+        """Update qBittorrent application preferences via /api/v2/app/setPreferences."""
+        if not self.configured or not prefs:
+            return
+        import json as _json
+
+        await self.request_qb(
+            "POST",
+            "/api/v2/app/setPreferences",
+            data={"json": _json.dumps(prefs)},
+        )
+
 
 qbittorrent = QBittorrentClient()
 

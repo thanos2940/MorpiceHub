@@ -289,3 +289,53 @@ def test_prune_old_rate_limit_events_and_onboarding_subject(viewer: User, db: Se
     remaining = db.exec(select(RateLimitEvent)).all()
     assert len(remaining) == 1
     assert DEFAULT_WELCOME_SUBJECT == "Καλώς ήρθες στο MorpicePlex!"
+
+
+@pytest.mark.asyncio
+async def test_qbit_vpn_interface_auto_healer(monkeypatch):
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qbit.test:8080")
+    set_calls: list[dict] = []
+
+    async def fake_set_prefs(prefs: dict):
+        set_calls.append(prefs)
+
+    monkeypatch.setattr(qbittorrent, "set_preferences", fake_set_prefs)
+
+    # 1. Stale LUID (iftype53_32769) auto-rebinds to live ProtonVPN (iftype53_32768)
+    async def prefs_stale():
+        return {"current_network_interface": "iftype53_32769", "current_interface_name": "ProtonVPN"}
+
+    async def ifaces_up():
+        return [
+            {"name": "Ethernet", "value": "ethernet_32769"},
+            {"name": "ProtonVPN", "value": "iftype53_32768"},
+        ]
+
+    monkeypatch.setattr(qbittorrent, "get_preferences", prefs_stale)
+    monkeypatch.setattr(qbittorrent, "get_network_interfaces", ifaces_up)
+
+    res1 = await watchdog.sync_qbit_vpn_interface()
+    assert res1["rebound"] is True
+    assert res1["old_interface"] == "iftype53_32769"
+    assert res1["new_interface"] == "iftype53_32768"
+    assert set_calls == [{"current_network_interface": "iftype53_32768", "current_interface_name": "ProtonVPN"}]
+
+    # 2. Already matching LUID -> no-op
+    async def prefs_ok():
+        return {"current_network_interface": "iftype53_32768", "current_interface_name": "ProtonVPN"}
+
+    monkeypatch.setattr(qbittorrent, "get_preferences", prefs_ok)
+    res2 = await watchdog.sync_qbit_vpn_interface()
+    assert res2["rebound"] is False
+    assert len(set_calls) == 1
+
+    # 3. ProtonVPN missing/down -> zero IP-leak fallback (no write call!)
+    async def ifaces_down():
+        return [{"name": "Ethernet", "value": "ethernet_32769"}]
+
+    monkeypatch.setattr(qbittorrent, "get_preferences", prefs_stale)
+    monkeypatch.setattr(qbittorrent, "get_network_interfaces", ifaces_down)
+    res3 = await watchdog.sync_qbit_vpn_interface()
+    assert res3["rebound"] is False
+    assert res3["vpn_present"] is False
+    assert len(set_calls) == 1

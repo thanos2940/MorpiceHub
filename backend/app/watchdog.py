@@ -590,6 +590,67 @@ async def sync_plex_qbit_throttle(state: WatchdogState) -> dict[str, Any]:
     return {"skipped": False, "remote_streams": remote_streams, "alt_speed": state.qbit_alt_speed_active, "changed": False}
 
 
+async def sync_qbit_vpn_interface() -> dict[str, Any]:
+    """Auto-rebind qBittorrent to the live ProtonVPN adapter LUID if Windows rotated it.
+
+    Zero IP-leak guarantee: only rebinds when ProtonVPN is configured and actively
+    present in qBittorrent's live networkInterfaceList; never falls back to Any/Ethernet.
+    """
+    if not qbittorrent.configured:
+        return {"skipped": True, "rebound": False}
+
+    try:
+        prefs = await qbittorrent.get_preferences()
+        cur_id = str(prefs.get("current_network_interface") or "").strip()
+        cur_name = str(prefs.get("current_interface_name") or "").strip()
+
+        if "protonvpn" not in cur_name.lower() and not cur_id.lower().startswith("iftype53_"):
+            return {"skipped": True, "rebound": False}
+
+        ifaces = await qbittorrent.get_network_interfaces()
+        target = next(
+            (
+                item
+                for item in ifaces
+                if isinstance(item, dict)
+                and str(item.get("name") or "").strip().lower() == "protonvpn"
+                and str(item.get("value") or "").strip()
+            ),
+            None,
+        )
+        if not target:
+            # ProtonVPN is currently down/disconnected — never fall back to Any/Ethernet.
+            return {"skipped": False, "rebound": False, "vpn_present": False}
+
+        live_id = str(target["value"]).strip()
+        live_name = str(target["name"]).strip()
+        if live_id == cur_id:
+            return {"skipped": False, "rebound": False, "vpn_present": True, "interface": live_id}
+
+        await qbittorrent.set_preferences(
+            {
+                "current_network_interface": live_id,
+                "current_interface_name": live_name,
+            }
+        )
+        log.info(
+            "Auto-rebound qBittorrent VPN interface: %s -> %s (%s)",
+            cur_id or "<unset>",
+            live_id,
+            live_name,
+        )
+        return {
+            "skipped": False,
+            "rebound": True,
+            "vpn_present": True,
+            "old_interface": cur_id,
+            "new_interface": live_id,
+        }
+    except Exception as exc:  # noqa: BLE001 - safe if qBit is temporarily unreachable
+        log.warning("qBittorrent VPN interface check failed: %s", exc)
+        return {"skipped": True, "rebound": False}
+
+
 async def check_backup_freshness(
     state: WatchdogState,
     *,
@@ -773,6 +834,7 @@ async def watchdog_loop() -> None:
     while True:
         try:
             await sync_plex_qbit_throttle(state)
+            await sync_qbit_vpn_interface()
 
             now = time.monotonic()
             if last_health_at is None or (now - last_health_at) >= WATCHDOG_INTERVAL_SECONDS:
