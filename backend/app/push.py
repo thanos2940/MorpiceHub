@@ -33,6 +33,7 @@ from functools import lru_cache
 from typing import Any
 from urllib.parse import urlparse
 
+import httpx
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
@@ -192,15 +193,20 @@ def encrypt(
 _ALLOWED_PUSH_HOSTS: frozenset[str] = frozenset(
     {
         "fcm.googleapis.com",
+        "android.googleapis.com",
         "updates.push.services.mozilla.com",
         "web.push.apple.com",
     }
 )
 _ALLOWED_PUSH_SUFFIXES: tuple[str, ...] = (
+    ".fcm.googleapis.com",
     ".push.services.mozilla.com",
     ".push.apple.com",
     ".notify.windows.com",
 )
+_TRANSIENT_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+_DELIVERY_RETRY_DELAY = 1.0
+_READY_RETRY_WINDOW = timedelta(hours=24)
 
 
 def is_allowed_push_endpoint(endpoint: str) -> bool:
@@ -216,7 +222,18 @@ def is_allowed_push_endpoint(endpoint: str) -> bool:
     return any(host.endswith(suffix) and len(host) > len(suffix) for suffix in _ALLOWED_PUSH_SUFFIXES)
 
 
-async def _deliver(subscription: PushSubscription, message: dict) -> int:
+def _retry_delay(response: httpx.Response | None) -> float:
+    if response is not None:
+        raw = response.headers.get("Retry-After")
+        if raw:
+            try:
+                return min(5.0, max(0.0, float(raw)))
+            except ValueError:
+                pass
+    return _DELIVERY_RETRY_DELAY
+
+
+async def _deliver(subscription: PushSubscription, message: dict) -> tuple[int, str]:
     if not is_allowed_push_endpoint(subscription.endpoint):
         raise ValueError("push endpoint host is not in the allowed Web Push provider list")
     body = encrypt(
@@ -225,20 +242,35 @@ async def _deliver(subscription: PushSubscription, message: dict) -> int:
         subscription.auth,
     )
     client = await get_http_client()
-    response = await client.post(
-        subscription.endpoint,
-        content=body,
-        headers={
-            "Authorization": vapid_authorization(subscription.endpoint),
-            "Content-Encoding": "aes128gcm",
-            "Content-Type": "application/octet-stream",
-            "TTL": str(TTL_SECONDS),
-            "Urgency": "normal",
-        },
-        timeout=15.0,
-        follow_redirects=False,
-    )
-    return response.status_code
+    headers = {
+        "Authorization": vapid_authorization(subscription.endpoint),
+        "Content-Encoding": "aes128gcm",
+        "Content-Type": "application/octet-stream",
+        "TTL": str(TTL_SECONDS),
+        # High urgency wakes Android devices out of Doze mode and delivers
+        # promptly via Apple APNs on iOS.
+        "Urgency": "high",
+    }
+    for attempt in range(2):
+        try:
+            response = await client.post(
+                subscription.endpoint,
+                content=body,
+                headers=headers,
+                timeout=15.0,
+                follow_redirects=False,
+            )
+        except (httpx.TransportError, httpx.TimeoutException):
+            if attempt == 0:
+                await asyncio.sleep(_DELIVERY_RETRY_DELAY)
+                continue
+            raise
+        if response.status_code in _TRANSIENT_STATUS_CODES and attempt == 0:
+            await asyncio.sleep(_retry_delay(response))
+            continue
+        detail = (response.text or "").strip()[:200] if response.status_code >= 400 else ""
+        return response.status_code, detail
+    raise RuntimeError("unreachable")
 
 
 async def notify_user(
@@ -259,7 +291,7 @@ async def notify_user(
             ).all()
             for subscription in subscriptions:
                 try:
-                    status_code = await _deliver(subscription, message)
+                    status_code, detail = await _deliver(subscription, message)
                 except Exception as exc:  # noqa: BLE001 - one bad device must not stop the rest
                     log.warning("Push to subscription %s failed: %s", subscription.id, exc)
                     continue
@@ -269,8 +301,10 @@ async def notify_user(
                     session.commit()
                 elif status_code >= 400:
                     log.warning(
-                        "Push service refused subscription %s with HTTP %s",
-                        subscription.id, status_code,
+                        "Push service refused subscription %s with HTTP %s%s",
+                        subscription.id,
+                        status_code,
+                        f" ({detail})" if detail else "",
                     )
                 else:
                     subscription.last_success_at = utcnow()
@@ -721,22 +755,18 @@ async def check_ready_once() -> int:
                 session.commit()
                 continue
 
+            if watch.available_since is None:
+                watch.available_since = now
+
             from app.integrations.omnisub import omnisub
 
             has_subs = False
             if omnisub.configured:
-                if watch.available_since is None:
-                    watch.available_since = now
                 has_subs = await _has_greek_subtitles(audit, index)
                 if not has_subs and (now - ensure_utc(watch.available_since)) < _SUBTITLE_WAIT_GRACE:
                     session.add(watch)
                     session.commit()
                     continue
-
-            watch.state = "sent"
-            watch.notified_at = now
-            session.add(watch)
-            session.commit()
 
             copy = _copy(session, audit.user_id)
             title_key = "ready_subs_title" if has_subs else "ready_title"
@@ -748,6 +778,15 @@ async def check_ready_once() -> int:
                 "/requests",
                 f"ready-{audit.id}",
             )
+            if (
+                delivered > 0
+                or not has_subscriptions(audit.user_id)
+                or (now - ensure_utc(watch.available_since)) >= _READY_RETRY_WINDOW
+            ):
+                watch.state = "sent"
+                watch.notified_at = now
+            session.add(watch)
+            session.commit()
             sent += 1 if delivered else 0
     return sent
 

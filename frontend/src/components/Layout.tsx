@@ -68,9 +68,29 @@ export default function Layout({ children }: { children: ReactNode }) {
   };
 
   // Keep this device's notification subscription filed under whoever is
-  // signed in on it now.
+  // signed in on it now, and self-heal after SW updates or app resumes.
   useEffect(() => {
-    if (user?.id) void syncPush();
+    if (!user?.id) return;
+    let lastSync = Date.now();
+    void syncPush();
+
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      if (Date.now() - lastSync < 15 * 60 * 1000) return;
+      lastSync = Date.now();
+      void syncPush();
+    };
+    const onControllerChange = () => {
+      lastSync = Date.now();
+      void syncPush();
+    };
+
+    document.addEventListener("visibilitychange", onVisible);
+    navigator.serviceWorker?.addEventListener("controllerchange", onControllerChange);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      navigator.serviceWorker?.removeEventListener("controllerchange", onControllerChange);
+    };
   }, [user?.id]);
 
   // A tapped notification opens its screen inside the running app (see the

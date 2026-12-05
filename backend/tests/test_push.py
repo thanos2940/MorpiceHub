@@ -275,3 +275,75 @@ def test_escalation_update_notifies_the_reporter(
     )
     assert response.status_code == 200
     assert calls == [(viewer.id, "acknowledged", escalation.id)]
+
+
+@respx.mock
+async def test_notify_user_retries_transient_503_and_sets_high_urgency(
+    viewer: User, db: Session, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(push, "_DELIVERY_RETRY_DELAY", 0.0)
+    body = _subscription_body("https://fcm.googleapis.com/fcm/send/flaky")
+    db.add(
+        PushSubscription(
+            user_id=viewer.id,
+            endpoint=body["endpoint"],
+            p256dh=body["keys"]["p256dh"],
+            auth=body["keys"]["auth"],
+        )
+    )
+    db.commit()
+
+    route = respx.post("https://fcm.googleapis.com/fcm/send/flaky").mock(
+        side_effect=[httpx.Response(503), httpx.Response(201)]
+    )
+    delivered = await push.notify_user(viewer.id, "Test", "Body")
+    assert delivered == 1
+    assert route.call_count == 2
+    assert route.calls.last.request.headers["Urgency"] == "high"
+
+
+async def test_ready_watcher_retries_after_transient_push_failure(
+    viewer: User, db: Session, monkeypatch: pytest.MonkeyPatch
+):
+    body = _subscription_body()
+    db.add(
+        PushSubscription(
+            user_id=viewer.id, endpoint=ENDPOINT, p256dh=body["keys"]["p256dh"], auth=body["keys"]["auth"]
+        )
+    )
+    audit = RequestAudit(user_id=viewer.id, media_type="movie", title="Arrival", result="submitted")
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    on_server: set[str] = set()
+    attempts = 0
+
+    async def fake_index():
+        return None
+
+    async def fake_available(title, year=None, media_type=None, index=None):
+        return title in on_server
+
+    async def flaky_notify(user_id, title, body, url="/", tag=None):
+        nonlocal attempts
+        attempts += 1
+        return 0 if attempts == 1 else 1
+
+    import app.routers.requests as requests_router
+
+    monkeypatch.setattr(requests_router, "build_availability_index", fake_index)
+    monkeypatch.setattr(requests_router, "is_media_available_on_server", fake_available)
+    monkeypatch.setattr(push, "notify_user", flaky_notify)
+
+    assert await push.check_ready_once() == 0
+    on_server.add("Arrival")
+    # First delivery fails transiently -> watch stays waiting so next poll retries.
+    assert await push.check_ready_once() == 0
+    db.expire_all()
+    assert db.exec(select(ReadyWatch).where(ReadyWatch.audit_id == audit.id)).first().state == "waiting"
+
+    # Next poll succeeds -> watch transitions to sent.
+    assert await push.check_ready_once() == 1
+    db.expire_all()
+    assert db.exec(select(ReadyWatch).where(ReadyWatch.audit_id == audit.id)).first().state == "sent"

@@ -7,7 +7,7 @@
 // that is not this one, so a bump is what actually evicts a stale offline
 // shell — with a constant name the cleanup loop below could never match
 // anything and old entries lived forever.
-const CACHE_NAME = "morpicehub-pwa-v9";
+const CACHE_NAME = "morpicehub-pwa-v10";
 const SCOPE_PATH = new URL(self.registration.scope).pathname.replace(/\/$/, "");
 const STATIC_ASSETS = [
   `${SCOPE_PATH}/`,
@@ -208,6 +208,16 @@ self.addEventListener("fetch", (event) => {
 // The hub sends {title, body, url, tag}, encrypted to this device. `url` is an
 // in-app path ("/requests"). iOS requires every push to show a notification.
 
+function urlBase64ToUint8Array(base64url) {
+  const padded =
+    base64url.replace(/-/g, "+").replace(/_/g, "/") +
+    "=".repeat((4 - (base64url.length % 4)) % 4);
+  const raw = atob(padded);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+
 self.addEventListener("push", (event) => {
   let data = {};
   try {
@@ -216,16 +226,24 @@ self.addEventListener("push", (event) => {
     data = { body: event.data ? event.data.text() : "" };
   }
   const path = typeof data.url === "string" && data.url.startsWith("/") ? data.url : "/";
+  const tag = typeof data.tag === "string" && data.tag ? data.tag : undefined;
 
+  // iOS Safari requires every push event to display a visible notification;
+  // failing to call showNotification() causes iOS to revoke push permission.
   event.waitUntil(
     (async () => {
-      await self.registration.showNotification(data.title || "MorpiceHub", {
+      const options = {
         body: data.body || "",
         icon: `${SCOPE_PATH}/icons/icon-192.png`,
         badge: `${SCOPE_PATH}/icons/icon-192.png`,
-        tag: data.tag || undefined,
         data: { path },
-      });
+      };
+      if (tag) {
+        options.tag = tag;
+        // Re-alert on Android when a newer notification shares a tag (e.g. test, subs, escalations).
+        options.renotify = true;
+      }
+      await self.registration.showNotification(data.title || "MorpiceHub", options);
       // The red number on the Home Screen icon: how many are waiting. The
       // app clears it when opened.
       if (self.navigator.setAppBadge) {
@@ -240,6 +258,50 @@ self.addEventListener("push", (event) => {
   );
 });
 
+// Android Chrome / FCM and iOS Safari can rotate or expire a push subscription
+// in the background. Re-subscribe immediately and push the new endpoint to the hub.
+self.addEventListener("pushsubscriptionchange", (event) => {
+  event.waitUntil(
+    (async () => {
+      try {
+        let applicationServerKey =
+          event.oldSubscription && event.oldSubscription.options
+            ? event.oldSubscription.options.applicationServerKey
+            : null;
+        if (!applicationServerKey) {
+          const keyRes = await fetch(`${SCOPE_PATH}/api/push/key`, {
+            credentials: "include",
+            cache: "no-store",
+          });
+          if (!keyRes.ok) return;
+          const { public_key } = await keyRes.json();
+          if (!public_key) return;
+          applicationServerKey = urlBase64ToUint8Array(public_key);
+        }
+        const subscription =
+          event.newSubscription ||
+          (await self.registration.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey,
+          }));
+        const json = subscription.toJSON();
+        if (!json.endpoint || !json.keys || !json.keys.p256dh || !json.keys.auth) return;
+        await fetch(`${SCOPE_PATH}/api/push/subscribe`, {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            endpoint: json.endpoint,
+            keys: { p256dh: json.keys.p256dh, auth: json.keys.auth },
+          }),
+        });
+      } catch (err) {
+        console.warn("[SW] pushsubscriptionchange resubscribe failed:", err);
+      }
+    })()
+  );
+});
+
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const path = (event.notification.data && event.notification.data.path) || "/";
@@ -249,10 +311,14 @@ self.addEventListener("notificationclick", (event) => {
       const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
       const open = windows.find((client) => client.url.startsWith(self.registration.scope));
       if (open) {
-        // Route inside the running app instead of reloading it.
-        await open.focus();
-        open.postMessage({ type: "open-path", path });
-        return;
+        try {
+          // Route inside the running app instead of reloading it.
+          await open.focus();
+          open.postMessage({ type: "open-path", path });
+          return;
+        } catch {
+          /* fall through to openWindow if focusing a suspended iOS/Android window fails */
+        }
       }
       await self.clients.openWindow(`${SCOPE_PATH}${path}`);
     })()

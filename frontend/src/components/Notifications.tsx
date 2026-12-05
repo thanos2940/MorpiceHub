@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 
 import { api } from "../api";
 import { useAppConfig } from "../appConfig";
-import { disablePush, enablePush, getPushState, type PushState } from "../utils/push";
+import { disablePush, enablePush, getPushState, syncPush, type PushState } from "../utils/push";
 import { BellIcon, SendIcon, Spinner } from "./Icons";
 import { Switch } from "./Switch";
 
@@ -18,7 +18,13 @@ export function NotificationSettings() {
   const [note, setNote] = useState<string | null>(null);
 
   useEffect(() => {
-    void getPushState().then(setState);
+    const refresh = () => void getPushState({ heal: true }).then(setState);
+    refresh();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") refresh();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
   }, []);
 
   const toggle = async (next: boolean) => {
@@ -38,8 +44,12 @@ export function NotificationSettings() {
     setBusy(true);
     setNote(null);
     try {
-      await api.pushTest();
-      setNote(t("push.testSent"));
+      let res = await api.pushTest();
+      if (!res.delivered) {
+        await syncPush();
+        res = await api.pushTest();
+      }
+      setNote(res.delivered > 0 ? t("push.testSent") : t("push.failed"));
     } catch {
       setNote(t("push.failed"));
     } finally {
