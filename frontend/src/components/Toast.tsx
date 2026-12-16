@@ -26,6 +26,7 @@ export interface ToastData {
   title: string;
   message: string;
   badge?: string;
+  actionLabel?: string;
   commandName?: string;
   createdNew?: boolean;
   monitored?: boolean;
@@ -59,10 +60,27 @@ export function Toast({ toast, onClose }: ToastProps) {
   }
 
   // Safely fall back in SSR / isolated test environments where i18next is uninitialized.
-  const tr = (key: string, fallback: string) => {
+  const tr = (key: string, fallback: string, vars?: Record<string, unknown>) => {
     if (!i18n?.isInitialized) return fallback;
-    const value = t(key, { defaultValue: fallback });
+    const value = t(key, { ...vars, defaultValue: fallback });
     return !value || value === key ? fallback : value;
+  };
+
+  const resolveActionLabel = (item: ToastData): string | undefined => {
+    if (item.actionLabel) return item.actionLabel;
+    if (!item.commandName) return undefined;
+    switch (item.commandName) {
+      case "MoviesSearch":
+        return tr("requests.actions.movieSearch", "Movie search");
+      case "SeriesSearch":
+        return tr("requests.actions.seriesSearch", "Series search");
+      case "SeasonSearch":
+        return tr("requests.actions.seasonSearch", "Season search");
+      case "EpisodeSearch":
+        return tr("requests.actions.episodeSearch", "Episode search");
+      default:
+        return undefined;
+    }
   };
 
   useEffect(() => {
@@ -113,7 +131,12 @@ export function Toast({ toast, onClose }: ToastProps) {
     toast &&
     (typeof toast.diagnostic === "string"
       ? toast.diagnostic
-      : toast.diagnostic?.detail || (toast.diagnostic?.code ? `Error ${toast.diagnostic.code}` : undefined));
+      : toast.diagnostic?.detail ||
+        (toast.diagnostic?.code
+          ? tr("requests.diagnosticCodeFallback", `Error ${toast.diagnostic.code}`, {
+              code: toast.diagnostic.code,
+            })
+          : undefined));
 
   const tone =
     toast?.type === "success"
@@ -181,8 +204,8 @@ export function Toast({ toast, onClose }: ToastProps) {
                 {item.badge}
               </span>
             )}
-            {item.commandName && (
-              <span className="tag tag-gray h-5 px-2 font-mono">{item.commandName}</span>
+            {resolveActionLabel(item) && (
+              <span className="tag tag-gray h-5 px-2">{resolveActionLabel(item)}</span>
             )}
           </div>
 

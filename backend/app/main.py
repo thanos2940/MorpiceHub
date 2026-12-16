@@ -20,6 +20,7 @@ from starlette.types import Scope
 from app import __version__
 from app.config import REPO_ROOT, settings
 from app.db import init_db
+from app.errors import StructuredHTTPException
 from app.integrations.base import close_http_client
 from app.push import ready_poll_loop
 from app.routers import admin, auth, chat, guides, health, push, requests, status, subtitles
@@ -203,6 +204,17 @@ app.include_router(guides.router, prefix="/api/guides")
 app.include_router(chat.router, prefix="/api/chat")
 app.include_router(admin.router, prefix="/api/admin")
 app.include_router(push.router, prefix="/api")
+
+
+@app.exception_handler(StructuredHTTPException)
+async def structured_http_exception_handler(
+    _request: Request, exc: StructuredHTTPException
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail, "error_code": exc.error_code},
+        headers=exc.headers,
+    )
 
 
 @app.exception_handler(404)

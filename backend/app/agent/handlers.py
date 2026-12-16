@@ -821,7 +821,7 @@ async def check_media(
                         "status": qb_match["state"],
                         "progress_percent": qb_match["progress"],
                         "download_speed": qb_match["download_speed_human"],
-                        "eta": qb_match["eta_human"],
+                        "eta": _clean_eta(qb_match["eta_human"]),
                         "name": clean_name or qb_match.get("title") or qb_match["name"],
                         **_stuck_fields(qb_match),
                     }
@@ -885,8 +885,9 @@ async def check_media(
             "status": str(raw_dl.get("status") or "downloading"),
             "progress_percent": float(raw_dl.get("progress_percent") or 0),
             "speed": raw_dl.get("speed") or raw_dl.get("download_speed"),
-            "eta": raw_dl.get("eta"),
+            "eta": _clean_eta(raw_dl.get("eta")),
             "stuck": bool(raw_dl.get("stuck")),
+            "stuck_reason": raw_dl.get("stuck_reason"),
             "stuck_explanation": raw_dl.get("stuck_explanation"),
             "needs_owner": bool(raw_dl.get("needs_owner")),
         }
@@ -896,8 +897,9 @@ async def check_media(
             "status": str(first_dl.get("status") or "downloading"),
             "progress_percent": float(first_dl.get("progress_percent") or 0),
             "speed": first_dl.get("speed") or first_dl.get("download_speed"),
-            "eta": first_dl.get("eta"),
+            "eta": _clean_eta(first_dl.get("eta")),
             "stuck": bool(first_dl.get("stuck")),
+            "stuck_reason": first_dl.get("stuck_reason"),
             "stuck_explanation": first_dl.get("stuck_explanation"),
             "needs_owner": bool(first_dl.get("needs_owner")),
         }
@@ -1373,6 +1375,16 @@ def _stuck_note(stuck: list[dict]) -> str:
     return note
 
 
+def _clean_eta(value: Any) -> str | None:
+    """Return None instead of literal 'unknown' or empty countdowns for widgets."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.lower() == "unknown":
+        return None
+    return text
+
+
 def _download_widget_item(item: dict) -> dict[str, Any]:
     stuck_info = _stuck_fields(item)
     return {
@@ -1381,7 +1393,7 @@ def _download_widget_item(item: dict) -> dict[str, Any]:
             item.get("progress") if "progress" in item else item.get("progress_percent") or 0
         ),
         "speed": item.get("download_speed_human") or item.get("download_speed") or item.get("speed"),
-        "eta": item.get("eta_human") or item.get("eta"),
+        "eta": _clean_eta(item.get("eta_human") or item.get("eta")),
         "state": str(item.get("state") or "downloading"),
         "stuck": bool(stuck_info.get("stuck")),
         "stuck_reason": stuck_info.get("stuck_reason"),

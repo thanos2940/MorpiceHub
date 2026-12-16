@@ -248,7 +248,9 @@ class TestRadarrPreSyncCreationAndFailureModes:
             json={"title": "NonExistentMovie12345", "tmdb_id": 999999, "media_type": "movie"},
         )
         assert resp.status_code == 502
-        assert "Movie not found on Radarr lookup" in resp.json()["detail"]
+        body = resp.json()
+        assert body["error_code"] == "title_not_found"
+        assert "Radarr" not in body["detail"]
         audits = db.exec(select(RequestAudit)).all()
         assert len(audits) == 0
 
@@ -272,7 +274,7 @@ class TestRadarrPreSyncCreationAndFailureModes:
         assert resp.status_code == 200
         assert resp.json()["status"] == "watchlist_only"
 
-        with pytest.raises(IntegrationError, match="No quality profile configured in Radarr."):
+        with pytest.raises(IntegrationError, match="No quality profile configured."):
             await radarr.add_or_search_movie(
                 term="Dune", tmdb_id=438631, year=2021, allow_add=True
             )
@@ -300,7 +302,7 @@ class TestRadarrPreSyncCreationAndFailureModes:
         assert resp.status_code == 200
         assert resp.json()["status"] == "watchlist_only"
 
-        with pytest.raises(IntegrationError, match="No root folder configured in Radarr."):
+        with pytest.raises(IntegrationError, match="No root folder configured."):
             await radarr.add_or_search_movie(
                 term="Dune", tmdb_id=438631, year=2021, allow_add=True
             )
@@ -2150,7 +2152,9 @@ class TestSonarrPreSyncCreationAndFailureModes:
             json={"title": "CompletelyUnknownShow", "media_type": "show"},
         )
         assert resp.status_code == 502
-        assert "Series not found on Sonarr lookup" in resp.json()["detail"]
+        body = resp.json()
+        assert body["error_code"] == "title_not_found"
+        assert "Sonarr" not in body["detail"]
 
     @respx.mock
     def test_sonarr_allow_add_no_quality_profiles_raises_integration_error(
@@ -2167,7 +2171,7 @@ class TestSonarrPreSyncCreationAndFailureModes:
         )
         respx.get("http://sonarr.test:8989/api/v3/qualityprofile").respond(json=[])
 
-        with pytest.raises(IntegrationError, match="No quality profile configured in Sonarr."):
+        with pytest.raises(IntegrationError, match="No quality profile configured."):
             asyncio.run(
                 sonarr.add_or_search_series(
                     term="Loki",
@@ -2194,7 +2198,7 @@ class TestSonarrPreSyncCreationAndFailureModes:
         )
         respx.get("http://sonarr.test:8989/api/v3/rootfolder").respond(json=[])
 
-        with pytest.raises(IntegrationError, match="No root folder configured in Sonarr."):
+        with pytest.raises(IntegrationError, match="No root folder configured."):
             asyncio.run(
                 sonarr.add_or_search_series(
                     term="Loki",

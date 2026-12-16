@@ -481,7 +481,10 @@ def test_endpoint_auto_search_service_not_configured(client: TestClient, viewer:
         json={"title": "Inception", "media_type": "movie"},
     )
     assert resp.status_code == 503
-    assert "Radarr is not configured" in resp.json()["detail"]
+    body = resp.json()
+    assert body["error_code"] == "search_service_not_configured"
+    assert "not configured" in body["detail"].lower()
+    assert "Radarr" not in body["detail"]
 
 
 @pytest.mark.asyncio
@@ -664,7 +667,10 @@ def test_endpoint_auto_search_sonarr_not_configured(client: TestClient, viewer: 
         json={"title": "Severance", "media_type": "show"},
     )
     assert resp.status_code == 503
-    assert "Sonarr is not configured" in resp.json()["detail"]
+    body = resp.json()
+    assert body["error_code"] == "search_service_not_configured"
+    assert "not configured" in body["detail"].lower()
+    assert "Sonarr" not in body["detail"]
 
 
 def test_endpoint_auto_search_radarr_unreachable_returns_502(client: TestClient, viewer: User, monkeypatch):
@@ -683,7 +689,9 @@ def test_endpoint_auto_search_radarr_unreachable_returns_502(client: TestClient,
         json={"title": "Inception", "media_type": "movie"},
     )
     assert resp.status_code == 502
-    assert "connection refused" in resp.json()["detail"].lower()
+    body = resp.json()
+    assert body["error_code"] == "auto_search_failed"
+    assert "connection refused" not in body["detail"].lower()
 
 
 def test_endpoint_auto_search_sonarr_timeout_returns_502(client: TestClient, viewer: User, monkeypatch):
@@ -702,7 +710,9 @@ def test_endpoint_auto_search_sonarr_timeout_returns_502(client: TestClient, vie
         json={"title": "The Bear", "media_type": "show"},
     )
     assert resp.status_code == 502
-    assert "timed out" in resp.json()["detail"].lower()
+    body = resp.json()
+    assert body["error_code"] == "auto_search_failed"
+    assert "timed out" not in body["detail"].lower()
 
 
 def test_endpoint_auto_search_structured_contract_fields(client: TestClient, viewer: User, monkeypatch):
