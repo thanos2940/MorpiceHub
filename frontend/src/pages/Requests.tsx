@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
+import { useAuth } from "../auth";
 import { usePolling } from "../hooks/usePolling";
 import { useAppConfig } from "../appConfig";
 import { humanEtaLabel } from "../utils/media";
@@ -168,6 +169,8 @@ function RefreshGlyph({ className = "h-5 w-5" }: { className?: string }) {
 
 export default function RequestsPage() {
   const { t, i18n } = useTranslation();
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin";
   const navigate = useNavigate();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
   const [searchParams, setSearchParams] = useSearchParams();
@@ -899,6 +902,16 @@ export default function RequestsPage() {
       : []),
   ];
 
+  const searchActive = query.trim().length > 0;
+
+  // An empty account has nothing to filter; the pills would only be noise.
+  const showFilters =
+    !loading &&
+    (requests.length > 0 ||
+      watchlistHeldItems.length > 0 ||
+      (leavingConfigured && leavingItems.length > 0) ||
+      activeTab !== "all");
+
   const tabsScrollRef = useRef<HTMLDivElement | null>(null);
   const [tabsScrollCue, setTabsScrollCue] = useState({ left: false, right: false });
 
@@ -923,7 +936,8 @@ export default function RequestsPage() {
     const ro = new ResizeObserver(() => updateTabsScrollCue());
     ro.observe(el);
     return () => ro.disconnect();
-  }, [updateTabsScrollCue, tabs.length, lang]);
+  // The strip unmounts while searching or when hidden, so re-attach on return.
+  }, [updateTabsScrollCue, tabs.length, lang, showFilters, searchActive]);
 
   const hasQuotaLimits = Boolean(
     quota &&
@@ -933,8 +947,6 @@ export default function RequestsPage() {
         (quota.movie && quota.movie.watchlist_cap != null && quota.movie.watchlist_cap > 0) ||
         (quota.show && quota.show.watchlist_cap != null && quota.show.watchlist_cap > 0)),
   );
-
-  const searchActive = query.trim().length > 0;
 
   const askAssistantForRequest = (item: UserRequestItem) => {
     const prompt = item.held_reason
@@ -1123,44 +1135,46 @@ export default function RequestsPage() {
         ) : (
           <>
             {/* Filters */}
-            <div className="relative -mx-5 sm:-mx-6 lg:-mx-8">
-              <div
-                ref={tabsScrollRef}
-                onScroll={updateTabsScrollCue}
-                className="flex gap-2 overflow-x-auto px-5 pb-1 scrollbar-none sm:px-6 lg:px-8"
-              >
-                {tabs.map((tab) => (
-                  <button
-                    key={tab.key}
-                    type="button"
-                    aria-pressed={activeTab === tab.key}
-                    onClick={() => selectTab(tab.key)}
-                    className="pill"
-                  >
-                    {tab.live && (
-                      <span className="relative flex h-2 w-2">
-                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-accent opacity-70" />
-                        <span className="relative inline-flex h-2 w-2 rounded-full bg-accent" />
-                      </span>
-                    )}
-                    <span>{tab.label}</span>
-                    <span className="tabular-nums opacity-60">{tab.count}</span>
-                  </button>
-                ))}
+            {showFilters && (
+              <div className="relative -mx-5 sm:-mx-6 lg:-mx-8">
+                <div
+                  ref={tabsScrollRef}
+                  onScroll={updateTabsScrollCue}
+                  className="flex gap-2 overflow-x-auto px-5 pb-1 scrollbar-none sm:px-6 lg:px-8"
+                >
+                  {tabs.map((tab) => (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      aria-pressed={activeTab === tab.key}
+                      onClick={() => selectTab(tab.key)}
+                      className="pill"
+                    >
+                      {tab.live && (
+                        <span className="relative flex h-2 w-2">
+                          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-accent opacity-70" />
+                          <span className="relative inline-flex h-2 w-2 rounded-full bg-accent" />
+                        </span>
+                      )}
+                      <span>{tab.label}</span>
+                      <span className="tabular-nums opacity-60">{tab.count}</span>
+                    </button>
+                  ))}
+                </div>
+                <div
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute inset-y-0 left-0 w-10 bg-gradient-to-r from-canvas via-canvas/80 to-transparent transition-opacity duration-200 ${
+                    tabsScrollCue.left ? "opacity-100" : "opacity-0"
+                  }`}
+                />
+                <div
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute inset-y-0 right-0 w-10 bg-gradient-to-l from-canvas via-canvas/80 to-transparent transition-opacity duration-200 ${
+                    tabsScrollCue.right ? "opacity-100" : "opacity-0"
+                  }`}
+                />
               </div>
-              <div
-                aria-hidden="true"
-                className={`pointer-events-none absolute inset-y-0 left-0 w-10 bg-gradient-to-r from-canvas via-canvas/80 to-transparent transition-opacity duration-200 ${
-                  tabsScrollCue.left ? "opacity-100" : "opacity-0"
-                }`}
-              />
-              <div
-                aria-hidden="true"
-                className={`pointer-events-none absolute inset-y-0 right-0 w-10 bg-gradient-to-l from-canvas via-canvas/80 to-transparent transition-opacity duration-200 ${
-                  tabsScrollCue.right ? "opacity-100" : "opacity-0"
-                }`}
-              />
-            </div>
+            )}
 
             <div className="mt-5">
               {activeTab !== "leaving" && hasQuotaLimits && quota && (
@@ -1356,7 +1370,7 @@ export default function RequestsPage() {
       />
 
       {/* Floating Viewport-Sticky Toast Notification */}
-      <Toast toast={toast} onClose={() => setToast(null)} />
+      <Toast toast={toast} showDiagnostics={isAdmin} onClose={() => setToast(null)} />
     </div>
   );
 }
