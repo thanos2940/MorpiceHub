@@ -69,6 +69,13 @@ const warmChatWidgets = () => void import("../components/ChatWidgets");
 const ConfirmationCard = lazy(() => import("../components/ChatConfirmationCards"));
 const warmConfirmationCards = () => void import("../components/ChatConfirmationCards");
 import type { Confirmation } from "../components/ChatConfirmationCards";
+import {
+  ComposerAuraShell,
+  ComposerTopRibbon,
+  SwirlDots,
+  ThinkingPill,
+  type ChatComposerState,
+} from "../components/ChatEffects";
 import { BarButton, NavBar } from "../components/NavBar";
 import { PWAInstallBanner } from "../components/PWAInstallPrompt";
 import { Sheet } from "../components/Sheet";
@@ -466,6 +473,12 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   activeRef.current = active;
   const savedScrollRef = useRef(0);
   const nearBottomRef = useRef(true);
+  // Tracks whether streaming output should keep pinning the viewport to the
+  // newest token. Disengaged the instant the reader scrolls upward so tokens
+  // never fight their finger, and re-engaged at the bottom or on send.
+  const autoFollowRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const programmaticScrollUntilRef = useRef(0);
   // Set when the user themselves adds to the thread (sending, tapping an
   // option, escalating): the view follows them down even from far up.
   const followRef = useRef(false);
@@ -647,7 +660,6 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       },
     );
   }, [active]);
-
   const patchMessageById = useCallback(
     (messageId: string, update: (m: ChatMessage) => ChatMessage) => {
       setMessages((current) =>
@@ -780,12 +792,29 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         : savedScrollRef.current;
   }, [messages]);
 
-  // Keep the newest message in view as tokens stream in if already near the
-  // bottom. Skip layout reads and writes completely when the user has scrolled
-  // away from the bottom.
+  // Keep the thread pinned to the bottom when the scroll pane resizes (soft
+  // keyboard opening/closing, multi-line draft growing, attachment preview)
+  // if the reader was already following the bottom.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (!activeRef.current || messagesRef.current.length === 0) return;
+      if (autoFollowRef.current) {
+        programmaticScrollUntilRef.current = performance.now() + 140;
+        el.scrollTop = el.scrollHeight;
+        lastScrollTopRef.current = el.scrollTop;
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Keep the newest message in view as tokens stream in without fighting the
+  // reader if they intentionally scroll up mid-reply.
   useEffect(() => {
     if (!activeRef.current || messages.length === 0) return;
-    if (!followRef.current && !nearBottomRef.current) {
+    if (!followRef.current && !autoFollowRef.current) {
       if (!showJumpToLatestRef.current) {
         setShowJumpToLatest(true);
       }
@@ -798,32 +827,32 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       autoScrollRafRef.current = null;
       const el = scrollRef.current;
       if (!el || !activeRef.current || messagesRef.current.length === 0) return;
-      if (!followRef.current && !nearBottomRef.current) {
+      if (!followRef.current && !autoFollowRef.current) {
         if (!showJumpToLatestRef.current) {
           setShowJumpToLatest(true);
         }
         return;
       }
-      const { scrollHeight, scrollTop, clientHeight } = el;
-      const isNearBottom = scrollHeight - scrollTop - clientHeight < 220;
+      const { scrollHeight } = el;
       if (followRef.current) {
         followRef.current = false;
+        autoFollowRef.current = true;
         nearBottomRef.current = true;
+        programmaticScrollUntilRef.current = performance.now() + 480;
         el.scrollTo({ top: scrollHeight, behavior: "smooth" });
         setShowJumpToLatest((prev) => (prev ? false : prev));
-      } else if (isNearBottom) {
+      } else if (autoFollowRef.current) {
         nearBottomRef.current = true;
+        programmaticScrollUntilRef.current = performance.now() + (isBusy() ? 120 : 380);
         if (isBusy()) {
           el.scrollTop = scrollHeight;
+          lastScrollTopRef.current = el.scrollTop;
         } else {
           el.scrollTo({
             top: scrollHeight,
             behavior: "smooth",
           });
         }
-      } else {
-        nearBottomRef.current = false;
-        setShowJumpToLatest((prev) => (prev ? prev : true));
       }
     });
     return () => {
@@ -834,7 +863,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     };
   }, [messages, busy]);
 
-  // Scrolling back up during a long answer shouldn't strand the reader.
+  // Scrolling back up during a long answer shouldn't strand the reader or yank
+  // them back down on the next streamed token.
   // Coalesced per animation frame and only triggers state updates on boolean flips.
   const handleScroll = useCallback(() => {
     if (!activeRef.current || scrollRafRef.current !== null) return;
@@ -844,10 +874,19 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       if (!el || !activeRef.current) return;
       const scrollTop = el.scrollTop;
       const distance = el.scrollHeight - scrollTop - el.clientHeight;
+      const scrolledUp = scrollTop < lastScrollTopRef.current - 3;
+      lastScrollTopRef.current = scrollTop;
       savedScrollRef.current = scrollTop;
-      nearBottomRef.current = distance < 220;
+
+      if (scrolledUp && performance.now() > programmaticScrollUntilRef.current) {
+        autoFollowRef.current = false;
+      } else if (distance <= 48) {
+        autoFollowRef.current = true;
+      }
+
+      nearBottomRef.current = autoFollowRef.current || distance < 120;
       const nextAtTop = scrollTop < 4;
-      const nextShowJump = distance > 220 && messagesRef.current.length > 0;
+      const nextShowJump = distance > 160 && messagesRef.current.length > 0;
       setAtTop((prev) => (prev === nextAtTop ? prev : nextAtTop));
       setShowJumpToLatest((prev) => (prev === nextShowJump ? prev : nextShowJump));
     });
@@ -1736,8 +1775,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     name: user?.username || "",
   });
 
+
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col">
+    <div className="relative flex h-full min-h-0 flex-1 flex-col overflow-hidden">
       <NavBar
         title={t("chat.title")}
         scrolled={!atTop}
@@ -1819,7 +1859,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain"
+        className="min-h-0 flex-1 touch-pan-y overflow-y-auto overflow-x-hidden overscroll-contain [-webkit-overflow-scrolling:touch]"
         style={
           !loadingConversation && messages.length === 0
             ? { paddingBottom: "var(--tabbar-space)" }
@@ -1971,6 +2011,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   onBlur={handleLandingBlur}
                   lang={lang}
                 />
+
                 <div className="flex flex-wrap gap-2.5">
                   {quickAsks.map(({ key, label, prompt, stream }) => (
                     <button
@@ -2038,13 +2079,19 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
       {/* Composer. Leaves room below for the floating tab bar, or sits right on
           the keyboard while typing (see --tabbar-space in index.css). On the
-          home screen the question field above takes its place. */}
+          home screen the question field above takes its place. `touch-none`
+          stops drags on the bar from chaining into viewport or shell scroll. */}
       <div
-        className={`relative z-10 shrink-0 bg-gradient-to-t from-canvas via-canvas/90 to-transparent px-5 pt-3 sm:px-6 lg:px-8 ${
-          !loadingConversation && messages.length === 0 ? "hidden" : "animate-rise"
+        className={`relative z-10 shrink-0 touch-none select-none overscroll-none bg-canvas/95 px-5 pt-2 sm:px-6 lg:px-8 ${
+          !loadingConversation && messages.length === 0 ? "hidden" : ""
         }`}
         style={{ paddingBottom: "max(var(--tabbar-space), 16px)" }}
       >
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 -top-7 h-7 bg-gradient-to-t from-canvas/95 to-transparent"
+        />
+
         {showJumpToLatest && (
           <button
             type="button"
@@ -2137,12 +2184,21 @@ export const ChatComposer = memo(
   ) {
     const { t } = useTranslation();
     const [input, setInput] = useState("");
+    const [focused, setFocused] = useState(false);
+    const [textareaOverflow, setTextareaOverflow] = useState(false);
     const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+    const syncAutosize = useCallback((el: HTMLTextAreaElement | null) => {
+      if (!el) return;
+      autosizeTextarea(el);
+      setTextareaOverflow(el.scrollHeight > 162);
+    }, []);
 
     const clear = useCallback(() => {
       setInput("");
-      requestAnimationFrame(() => autosizeTextarea(textareaRef.current));
-    }, []);
+      setTextareaOverflow(false);
+      requestAnimationFrame(() => syncAutosize(textareaRef.current));
+    }, [syncAutosize]);
 
     useImperativeHandle(
       ref,
@@ -2166,16 +2222,31 @@ export const ChatComposer = memo(
       defaultValue: lang === "el" ? "Επισύναψη εικόνας" : "Attach screenshot",
     });
 
+    const composerState: ChatComposerState = busy
+      ? "replying"
+      : focused && (input.trim().length > 0 || hasPendingImage)
+        ? "typing"
+        : focused
+          ? "focused"
+          : "idle";
+
     if (variant === "landing") {
       return (
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            submitCurrent();
-          }}
-          className="glow-field"
-        >
-          <div className="flex min-h-[60px] items-end gap-1.5 rounded-[29px] bg-[rgb(26_22_20/0.78)] py-2 pl-2 pr-2 backdrop-blur-xl transition-shadow duration-300 focus-within:ring-2 focus-within:ring-focus-ring">
+        <ComposerAuraShell state={composerState}>
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              submitCurrent();
+            }}
+            onFocus={() => setFocused(true)}
+            onBlur={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                setFocused(false);
+              }
+            }}
+            className="relative z-[1] flex min-h-[60px] items-end gap-1.5 rounded-[28px] bg-[rgb(26_22_20/0.88)] py-2 pl-2 pr-2 backdrop-blur-xl"
+          >
+            <ComposerTopRibbon />
             <button
               type="button"
               onClick={onAttachImageClick}
@@ -2193,7 +2264,7 @@ export const ChatComposer = memo(
               rows={1}
               onChange={(event) => {
                 setInput(event.target.value);
-                autosizeTextarea(event.target);
+                syncAutosize(event.target);
               }}
               onPaste={onPaste}
               onKeyDown={(event) => {
@@ -2206,7 +2277,11 @@ export const ChatComposer = memo(
               placeholder={t("home.placeholder")}
               enterKeyHint="send"
               aria-label={t("home.question")}
-              className="max-h-[160px] min-h-[44px] min-w-0 flex-1 resize-none bg-transparent py-2.5 text-body text-label outline-none placeholder:text-label-3"
+              className={`max-h-[160px] min-h-[44px] min-w-0 flex-1 resize-none select-text bg-transparent py-2.5 text-body text-label outline-none placeholder:text-label-3 ${
+                textareaOverflow
+                  ? "touch-pan-y overflow-y-auto overscroll-contain"
+                  : "overflow-y-hidden overscroll-none"
+              }`}
             />
             <button
               type="submit"
@@ -2216,96 +2291,109 @@ export const ChatComposer = memo(
             >
               <ArrowUpIcon className="h-5 w-5 [stroke-width:2.4]" />
             </button>
-          </div>
-        </form>
+          </form>
+        </ComposerAuraShell>
       );
     }
 
     return (
-      <form
-        onSubmit={(event) => {
-          event.preventDefault();
-          submitCurrent();
-        }}
-        className="mx-auto flex w-full max-w-3xl items-end gap-1.5 rounded-[28px] bg-surface-solid/90 py-1.5 pl-1.5 pr-1.5 shadow-[inset_0_0.5px_0_rgb(255_255_255/0.1),inset_0_0_0_1px_rgb(255_255_255/0.07),0_12px_32px_-12px_rgb(0_0_0/0.6)] backdrop-blur-xl transition-shadow duration-300 focus-within:ring-2 focus-within:ring-focus-ring"
-      >
-        {(attachedStream || activeSession) && (
+      <ComposerAuraShell state={composerState}>
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            submitCurrent();
+          }}
+          onFocus={() => setFocused(true)}
+          onBlur={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+              setFocused(false);
+            }
+          }}
+          className="relative z-[1] flex w-full items-end gap-1.5 rounded-[28px] bg-[#1b1816]/[0.94] py-1.5 pl-1.5 pr-1.5 backdrop-blur-xl"
+        >
+          <ComposerTopRibbon />
+          {(attachedStream || activeSession) && (
+            <button
+              type="button"
+              onClick={onToggleStream}
+              aria-pressed={Boolean(attachedStream)}
+              aria-label={
+                attachedStream
+                  ? `${t("chat.attachedStream.detach")}: ${attachedStream.title || "Plex"}`
+                  : t("chat.attachedStream.attachActive")
+              }
+              title={
+                attachedStream
+                  ? `${t("now.askingAbout")} ${attachedStream.title || "Plex"}`
+                  : t("chat.attachedStream.attachActive")
+              }
+              className={`relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-colors duration-300 active:scale-90 ${
+                attachedStream ? "bg-warning/[0.14] text-warning" : "text-label-3 active:bg-fill-2"
+              }`}
+            >
+              <FilmIcon className="h-[19px] w-[19px]" />
+              {attachedStream && (
+                <span className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-warning ring-2 ring-surface-solid" />
+              )}
+            </button>
+          )}
           <button
             type="button"
-            onClick={onToggleStream}
-            aria-pressed={Boolean(attachedStream)}
-            aria-label={
-              attachedStream
-                ? `${t("chat.attachedStream.detach")}: ${attachedStream.title || "Plex"}`
-                : t("chat.attachedStream.attachActive")
-            }
-            title={
-              attachedStream
-                ? `${t("now.askingAbout")} ${attachedStream.title || "Plex"}`
-                : t("chat.attachedStream.attachActive")
-            }
-            className={`relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-colors duration-300 active:scale-90 ${
-              attachedStream ? "bg-warning/[0.14] text-warning" : "text-label-3 active:bg-fill-2"
+            onClick={onAttachImageClick}
+            aria-label={attachLabel}
+            title={attachLabel}
+            className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-colors duration-200 active:scale-90 ${
+              hasPendingImage ? "bg-accent/[0.16] text-accent-text" : "text-label-3 hover:text-label"
             }`}
           >
-            <FilmIcon className="h-[19px] w-[19px]" />
-            {attachedStream && (
-              <span className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-warning ring-2 ring-surface-solid" />
-            )}
+            <ImageAttachIcon className="h-[19px] w-[19px]" />
           </button>
-        )}
-        <button
-          type="button"
-          onClick={onAttachImageClick}
-          aria-label={attachLabel}
-          title={attachLabel}
-          className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-colors duration-200 active:scale-90 ${
-            hasPendingImage ? "bg-accent/[0.16] text-accent-text" : "text-label-3 hover:text-label"
-          }`}
-        >
-          <ImageAttachIcon className="h-[19px] w-[19px]" />
-        </button>
-        <textarea
-          ref={textareaRef}
-          value={input}
-          rows={1}
-          onChange={(event) => {
-            setInput(event.target.value);
-            autosizeTextarea(event.target);
-          }}
-          onPaste={onPaste}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-              event.preventDefault();
-              submitCurrent();
-            }
-          }}
-          placeholder={t("chat.placeholder")}
-          enterKeyHint="send"
-          aria-label={t("chat.placeholder")}
-          className="max-h-[160px] min-h-[44px] min-w-0 flex-1 resize-none bg-transparent py-2.5 text-body text-label outline-none placeholder:text-label-3"
-        />
-        {busy ? (
-          <button
-            type="button"
-            onClick={onStop}
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-label text-canvas transition-transform duration-300 active:scale-90"
-            aria-label={t("chat.stop")}
-            title={t("chat.stop")}
-          >
-            <StopIcon className="h-4 w-4" />
-          </button>
-        ) : (
-          <button
-            type="submit"
-            disabled={input.trim().length === 0 && !hasPendingImage}
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-accent text-accent-on transition-[transform,background-color,color] duration-300 active:scale-90 disabled:bg-fill-2 disabled:text-label-3"
-            aria-label={t("chat.send")}
-          >
-            <ArrowUpIcon className="h-5 w-5 [stroke-width:2.4]" />
-          </button>
-        )}
-      </form>
+          <textarea
+            ref={textareaRef}
+            value={input}
+            rows={1}
+            onChange={(event) => {
+              setInput(event.target.value);
+              syncAutosize(event.target);
+            }}
+            onPaste={onPaste}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                submitCurrent();
+              }
+            }}
+            placeholder={t("chat.placeholder")}
+            enterKeyHint="send"
+            aria-label={t("chat.placeholder")}
+            className={`max-h-[160px] min-h-[44px] min-w-0 flex-1 resize-none select-text bg-transparent py-2.5 text-body text-label outline-none placeholder:text-label-3 ${
+              textareaOverflow
+                ? "touch-pan-y overflow-y-auto overscroll-contain"
+                : "touch-none overflow-y-hidden overscroll-none"
+            }`}
+          />
+          {busy ? (
+            <button
+              type="button"
+              onClick={onStop}
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-label text-canvas shadow-[0_6px_18px_-6px_rgb(235_229_222/0.45)] transition-transform duration-300 active:scale-90"
+              aria-label={t("chat.stop")}
+              title={t("chat.stop")}
+            >
+              <StopIcon className="h-4 w-4" />
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={input.trim().length === 0 && !hasPendingImage}
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#f0b58a] to-[#c9763f] text-accent-on shadow-[0_6px_18px_-6px_rgb(216_140_90/0.75)] transition-[transform,background-color,color,opacity,box-shadow] duration-300 active:scale-90 disabled:bg-fill-2 disabled:bg-none disabled:text-label-3 disabled:shadow-none"
+              aria-label={t("chat.send")}
+            >
+              <ArrowUpIcon className="h-5 w-5 [stroke-width:2.4]" />
+            </button>
+          )}
+        </form>
+      </ComposerAuraShell>
     );
   }),
 );
@@ -2859,31 +2947,14 @@ export const MessageBubble = memo(function MessageBubble({
 
       {/* Typing / thinking indicator */}
       {thinking && running.length === 0 && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="inline-flex items-center gap-2 rounded-full bg-surface px-4 py-3"
-          aria-label={
+        <ThinkingPill
+          label={
             message.isThinking
               ? t("chat.thinking", { defaultValue: "Thinking…" })
               : t("common.loading")
           }
-        >
-          <span className="inline-flex items-center gap-1.5">
-            {[0, 1, 2].map((i) => (
-              <span
-                key={i}
-                className="h-2 w-2 animate-pulse-soft rounded-full bg-label-2"
-                style={{ animationDelay: `${i * 0.2}s` }}
-              />
-            ))}
-          </span>
-          {message.isThinking && (
-            <span className="text-footnote font-medium text-label-2">
-              {t("chat.thinking", { defaultValue: "Thinking…" })}
-            </span>
-          )}
-        </div>
+          showLabel={Boolean(message.isThinking)}
+        />
       )}
 
       {cleanContent && (
@@ -2899,6 +2970,16 @@ export const MessageBubble = memo(function MessageBubble({
               {cleanContent}
             </Markdown>
           </Suspense>
+          {isLatestAssistant && isBusy && running.length === 0 && (
+            <div
+              role="status"
+              aria-live="polite"
+              aria-label={t("chat.replying", { defaultValue: "Replying…" })}
+              className="flex items-center gap-2 pt-0.5 animate-fade-in"
+            >
+              <SwirlDots size="sm" />
+            </div>
+          )}
           {showCopy && <CopyMessageButton text={cleanContent} />}
         </div>
       )}
