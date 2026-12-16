@@ -13,7 +13,7 @@ tokens:
     surfaceSolid2: "#2a2623"
     label: "#ebe5de"
     label2: "rgb(235 229 222 / 0.70)"
-    label3: "rgb(235 229 222 / 0.56)"
+    label3: "rgb(235 229 222 / 0.60)"
     separator: "rgb(255 248 240 / 0.08)"
     fill: "rgb(255 246 236 / 0.06)"
     fill2: "rgb(255 246 236 / 0.10)"
