@@ -167,3 +167,157 @@ async def test_find_user_download_reuses_supplied_telemetry(db: Session, viewer:
 
     assert match is not None
     assert match["hash"] == "abc"
+
+
+def test_single_word_title_does_not_collide_with_sequels():
+    """Single-word titles must not match sequels like 'Dune: Part Two' or 'The Matrix Reloaded'."""
+    assert _matches_title("Dune", "Dune: Part Two") is False
+    assert _matches_title("Dune", "Dune 2") is False
+    assert _matches_title("The Matrix", "The Matrix Reloaded") is False
+    assert _matches_title("Avatar", "Avatar: The Way of Water") is False
+
+    # Years, episode/season markers, and release tags remain valid matches.
+    assert _matches_title("Dune", "Dune (2021)") is True
+    assert _matches_title("Dune", "Dune 2021") is True
+    assert _matches_title("Dune", "Dune.2021.1080p.BluRay.x264-GROUP") is True
+    assert _matches_title("Severance", "Severance - S02E01") is True
+    assert _matches_title("You", "You - S04E01") is True
+    assert _matches_title("You", "You - S04 (8 episodes)") is True
+    assert _matches_title("You", "You - Season 2") is True
+
+    index = _build()
+    assert index.has("Dune", year=2021, media_type="movie") is False
+    assert index.has("Dune", media_type="movie") is False
+    assert index.has("Dune: Part Two", year=2024, media_type="movie") is True
+
+
+def test_short_title_episode_suffix_lookup():
+    """Short titles (< 4 chars) with episode/season suffixes must resolve in _AvailabilityIndex."""
+    from app.routers.requests import _strip_episode_suffix
+
+    assert _strip_episode_suffix("You - S04E01") == "You"
+    assert _strip_episode_suffix("You - S04 (8 episodes)") == "You"
+    assert _strip_episode_suffix("You (8 episodes)") == "You"
+    assert _strip_episode_suffix("You - Season 2") == "You"
+
+    index = _AvailabilityIndex()
+    index.add(
+        "You",
+        2018,
+        "show",
+        has_file=True,
+        monitored=True,
+        tvdb_id=342764,
+        poster="https://img/you.jpg",
+    )
+
+    assert index.has("You - S04E01", media_type="show") is True
+    assert index.in_library("You - S04E01", media_type="show") is True
+    assert index.get_monitored("You - S04E01", media_type="show") is True
+    assert index.get_metadata("You - S04E01", media_type="show")["tvdb_id"] == 342764
+    assert index.has("You - S04 (8 episodes)", media_type="show") is True
+    assert index.has("You - Season 2", media_type="show") is True
+
+
+@pytest.mark.asyncio
+async def test_canonical_tmdb_and_tvdb_id_lookups_and_fallback():
+    """Canonical IDs resolve before title matching and fall back cleanly when absent."""
+    index = _AvailabilityIndex()
+    index.add(
+        "Dune",
+        2021,
+        "movie",
+        has_file=False,
+        monitored=True,
+        tmdb_id=438631,
+        poster="https://img/dune1.jpg",
+    )
+    index.add(
+        "Dune: Part Two",
+        2024,
+        "movie",
+        has_file=True,
+        monitored=True,
+        tmdb_id=693134,
+        poster="https://img/dune2.jpg",
+    )
+    index.add(
+        "You",
+        2018,
+        "show",
+        has_file=True,
+        monitored=True,
+        tvdb_id=342764,
+        poster="https://img/you.jpg",
+    )
+
+    # Canonical TMDB ID resolves exact entry even if title differs or is empty.
+    assert index.in_library("Dune", media_type="movie", tmdb_id=438631) is True
+    assert index.has("Dune", media_type="movie", tmdb_id=438631) is False
+    assert index.has("", media_type="movie", tmdb_id=693134) is True
+    assert index.get_metadata("", media_type="movie", tmdb_id=693134)["poster"] == "https://img/dune2.jpg"
+    assert index.get_monitored("", media_type="movie", tmdb_id=438631) is True
+
+    # Canonical TVDB ID resolves show.
+    assert index.has("Completely Different Alias", media_type="show", tvdb_id=342764) is True
+    assert index.get_metadata("Alias", media_type="show", tvdb_id=342764)["tvdb_id"] == 342764
+
+    # Unknown ID falls back to title + year without error.
+    assert index.has("Dune: Part Two", year=2024, media_type="movie", tmdb_id=999999) is True
+    assert index.has("Unknown Film", year=2024, media_type="movie", tmdb_id=999999) is False
+
+    # is_media_available_on_server forwards canonical IDs.
+    assert (
+        await is_media_available_on_server(
+            title="",
+            media_type="movie",
+            index=index,
+            tmdb_id=693134,
+        )
+        is True
+    )
+    assert (
+        await is_media_available_on_server(
+            title="",
+            media_type="show",
+            index=index,
+            tvdb_id=342764,
+        )
+        is True
+    )
+
+
+def test_per_season_get_monitored_and_fallback():
+    """get_monitored honors Sonarr season flags and falls back to series-level monitored."""
+    index = _AvailabilityIndex()
+    index.add(
+        "Severance",
+        2022,
+        "show",
+        has_file=True,
+        monitored=True,
+        tvdb_id=371980,
+        seasons=[
+            {"seasonNumber": 1, "monitored": True},
+            {"seasonNumber": 2, "monitored": False},
+        ],
+    )
+    index.add(
+        "Sherlock",
+        2010,
+        "show",
+        has_file=True,
+        monitored=False,
+        tvdb_id=176941,
+    )
+
+    assert index.get_monitored("Severance", year=2022, media_type="show", season=1) is True
+    assert index.get_monitored("Severance", year=2022, media_type="show", season=2) is False
+    # Unlisted season falls back to series-level monitored (True).
+    assert index.get_monitored("Severance", year=2022, media_type="show", season=3) is True
+    # No season requested uses series-level monitored.
+    assert index.get_monitored("Severance", year=2022, media_type="show") is True
+    # Canonical ID lookup also checks season flag.
+    assert index.get_monitored("", media_type="show", season=2, tvdb_id=371980) is False
+    # Series without seasons payload falls back to series-level monitored (False).
+    assert index.get_monitored("Sherlock", year=2010, media_type="show", season=1) is False

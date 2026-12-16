@@ -129,6 +129,81 @@ def _title_tokens(t: str) -> tuple[str, ...]:
     return words if words else tuple(norm.split())
 
 
+_YEAR_TOKEN_RE = re.compile(r"^(?:19|20)\d{2}$")
+_SEASON_EP_TOKEN_RE = re.compile(r"^s\d{1,2}(?:e\d{1,3})*$", re.IGNORECASE)
+_EP_TOKEN_RE = re.compile(r"^(?:ep?|episode)\d{1,3}$", re.IGNORECASE)
+_RELEASE_NOISE_TOKENS = frozenset(
+    """
+    1080p 720p 2160p 480p 4k uhd hdr hdr10 dv web webrip webdl dl bluray
+    bdrip brrip hdtv dvdrip x264 x265 hevc avc h264 h265 ddp5 ddp aac ac3
+    dts atmos truehd remux repack proper internal extended unrated directors
+    cut multi dual complete amzn nf dsnp atvp hmax
+    imax hybrid 10bit 8bit sdr dovi hdr10plus remastered theatrical criterion
+    uncut xvid divx eac3 dd dd5 ddp2 flac opus 1080i 576p itunes pcok
+    """.split()
+)
+_EPISODE_SUFFIX_RE = re.compile(
+    r"(?:"
+    r"\s*[\(\[]\s*\d+\s+episodes?\s*[\)\]]"
+    r"|\s+-\s+s\d{1,2}(?:e\d{1,3}(?:-?e?\d{1,3})?)?(?:\s*[\(\[]\s*\d+\s+episodes?\s*[\)\]])?"
+    r"|\s+-\s+season\s+\d{1,2}(?:\s*[\(\[]\s*\d+\s+episodes?\s*[\)\]])?"
+    r")\s*$",
+    re.IGNORECASE,
+)
+
+
+def _strip_episode_suffix(title: str) -> str:
+    """Strip trailing episode, season, and episode-count suffixes from display titles."""
+    cleaned = (title or "").strip()
+    if not cleaned:
+        return ""
+    while True:
+        updated = _EPISODE_SUFFIX_RE.sub("", cleaned).strip()
+        if not updated or updated == cleaned:
+            break
+        cleaned = updated
+    return cleaned
+
+
+def _coerce_positive_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        parsed = int(val)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _is_allowed_single_word_trailing(trailing: tuple[str, ...]) -> bool:
+    """Allow only years, episode/season markers, or release tags after a 1-word title."""
+    i = 0
+    n = len(trailing)
+    while i < n:
+        tok = trailing[i]
+        if tok in _RELEASE_NOISE_TOKENS:
+            # Everything from the first release tag onward is codec/audio/group metadata.
+            return True
+        if _YEAR_TOKEN_RE.match(tok) or _SEASON_EP_TOKEN_RE.match(tok) or _EP_TOKEN_RE.match(tok):
+            i += 1
+            continue
+        if tok == "season" and i + 1 < n and trailing[i + 1].isdigit() and len(trailing[i + 1]) <= 2:
+            i += 2
+            continue
+        if tok in {"episode", "episodes"}:
+            if i + 1 < n and trailing[i + 1].isdigit():
+                i += 2
+                continue
+            if i > 0 and trailing[i - 1].isdigit():
+                i += 1
+                continue
+        if tok.isdigit() and i + 1 < n and trailing[i + 1] in {"episode", "episodes"}:
+            i += 2
+            continue
+        return False
+    return True
+
+
 @lru_cache(maxsize=16384)
 def _matches_title(title_a: str, title_b: str) -> bool:
     na = _normalize_title(title_a)
@@ -148,12 +223,13 @@ def _matches_title(title_a: str, title_b: str) -> bool:
     # Order matters: check if the shorter token list is a contiguous sub-sequence of the longer
     short_toks, long_toks = (toks_a, toks_b) if len(toks_a) <= len(toks_b) else (toks_b, toks_a)
 
-    # If the shorter title is just 1 word, require at least 4 characters or exact match
+    # Single-word titles must appear at the start and only be followed by years,
+    # episode/season markers, or release noise tags — never sequel words like "part two".
     if len(short_toks) == 1:
         w = short_toks[0]
-        if len(w) < 4:
-            return long_toks[0] == w and (len(long_toks) == 1 or all(x.isdigit() for x in long_toks[1:]))
-        return w in long_toks
+        if long_toks[0] != w:
+            return False
+        return len(long_toks) == 1 or _is_allowed_single_word_trailing(long_toks[1:])
 
     # For multi-word titles, check if short_toks appears in long_toks
     short_len = len(short_toks)
@@ -283,12 +359,15 @@ class _AvailabilityIndex:
     which rows it is asked about.
     """
 
-    __slots__ = ("_by_word", "_rows", "_meta")
+    __slots__ = ("_by_word", "_by_tmdb", "_by_tvdb", "_rows", "_meta", "_seasons")
 
     def __init__(self) -> None:
         self._rows: list[tuple[str, int | None, str, bool, bool | None]] = []
         self._meta: list[dict[str, Any]] = []
+        self._seasons: list[dict[int, bool]] = []
         self._by_word: dict[str, list[int]] = {}
+        self._by_tmdb: dict[int, list[int]] = {}
+        self._by_tvdb: dict[int, list[int]] = {}
 
     def add(
         self,
@@ -301,6 +380,7 @@ class _AvailabilityIndex:
         tmdb_id: int | None = None,
         tvdb_id: int | None = None,
         poster: str | None = None,
+        seasons: list[dict[str, Any]] | dict[int, bool] | None = None,
     ) -> None:
         tokens = _title_tokens(title)
         if not tokens:
@@ -314,8 +394,68 @@ class _AvailabilityIndex:
                 "poster": poster,
             }
         )
+        season_map: dict[int, bool] = {}
+        if isinstance(seasons, dict):
+            for k, v in seasons.items():
+                if k is not None and v is not None:
+                    try:
+                        season_map[int(k)] = bool(v)
+                    except (TypeError, ValueError):
+                        pass
+        elif isinstance(seasons, list):
+            for s in seasons:
+                if not isinstance(s, dict):
+                    continue
+                s_num = s.get("seasonNumber")
+                s_mon = s.get("monitored")
+                if s_num is not None and s_mon is not None:
+                    try:
+                        season_map[int(s_num)] = bool(s_mon)
+                    except (TypeError, ValueError):
+                        pass
+        self._seasons.append(season_map)
+
         for word in set(tokens):
             self._by_word.setdefault(word, []).append(position)
+        if parsed_tmdb := _coerce_positive_int(tmdb_id):
+            self._by_tmdb.setdefault(parsed_tmdb, []).append(position)
+        if parsed_tvdb := _coerce_positive_int(tvdb_id):
+            self._by_tvdb.setdefault(parsed_tvdb, []).append(position)
+
+    def _positions_by_id(
+        self,
+        *,
+        tmdb_id: int | None = None,
+        tvdb_id: int | None = None,
+        media_type: str | None = None,
+    ) -> list[int]:
+        positions: list[int] = []
+        seen: set[int] = set()
+        for id_val, table in (
+            (_coerce_positive_int(tmdb_id), self._by_tmdb),
+            (_coerce_positive_int(tvdb_id), self._by_tvdb),
+        ):
+            if id_val is None:
+                continue
+            for pos in table.get(id_val, ()):
+                if pos in seen:
+                    continue
+                if not _type_matches(media_type, self._rows[pos][2]):
+                    continue
+                seen.add(pos)
+                positions.append(pos)
+        return positions
+
+    def _monitored_for_position(self, position: int, season: int | None) -> bool | None:
+        if season is not None:
+            try:
+                season_num = int(season)
+            except (TypeError, ValueError):
+                season_num = None
+            if season_num is not None and season_num in self._seasons[position]:
+                return self._seasons[position][season_num]
+        cand_mon = self._rows[position][4]
+        return bool(cand_mon) if cand_mon is not None else None
 
     def _match(
         self,
@@ -324,7 +464,17 @@ class _AvailabilityIndex:
         media_type: str | None = None,
         *,
         require_file: bool = True,
+        tmdb_id: int | None = None,
+        tvdb_id: int | None = None,
     ) -> bool:
+        id_positions = self._positions_by_id(
+            tmdb_id=tmdb_id, tvdb_id=tvdb_id, media_type=media_type
+        )
+        if id_positions:
+            if require_file:
+                return any(self._rows[pos][3] for pos in id_positions)
+            return True
+
         if not title:
             return False
         checked: set[int] = set()
@@ -344,18 +494,58 @@ class _AvailabilityIndex:
                     return True
         return False
 
-    def has(self, title: str, year: int | None = None, media_type: str | None = None) -> bool:
-        return self._match(title, year, media_type, require_file=True)
+    def has(
+        self,
+        title: str,
+        year: int | None = None,
+        media_type: str | None = None,
+        *,
+        tmdb_id: int | None = None,
+        tvdb_id: int | None = None,
+    ) -> bool:
+        return self._match(
+            title,
+            year,
+            media_type,
+            require_file=True,
+            tmdb_id=tmdb_id,
+            tvdb_id=tvdb_id,
+        )
 
-    def in_library(self, title: str, year: int | None = None, media_type: str | None = None) -> bool:
-        return self._match(title, year, media_type, require_file=False)
+    def in_library(
+        self,
+        title: str,
+        year: int | None = None,
+        media_type: str | None = None,
+        *,
+        tmdb_id: int | None = None,
+        tvdb_id: int | None = None,
+    ) -> bool:
+        return self._match(
+            title,
+            year,
+            media_type,
+            require_file=False,
+            tmdb_id=tmdb_id,
+            tvdb_id=tvdb_id,
+        )
 
     def get_monitored(
         self,
         title: str,
         year: int | None = None,
         media_type: str | None = None,
+        *,
+        season: int | None = None,
+        tmdb_id: int | None = None,
+        tvdb_id: int | None = None,
     ) -> bool | None:
+        id_positions = self._positions_by_id(
+            tmdb_id=tmdb_id, tvdb_id=tvdb_id, media_type=media_type
+        )
+        if id_positions:
+            return self._monitored_for_position(id_positions[0], season)
+
         if not title:
             return None
         checked: set[int] = set()
@@ -366,15 +556,15 @@ class _AvailabilityIndex:
                 if position in checked:
                     continue
                 checked.add(position)
-                cand_title, cand_year, cand_type, _, cand_mon = self._rows[position]
+                cand_title, cand_year, cand_type, _, _ = self._rows[position]
                 if not _type_matches(media_type, cand_type):
                     continue
                 if year and cand_year and abs(cand_year - year) > 1:
                     continue
                 if _normalize_title(title) == _normalize_title(cand_title):
-                    return bool(cand_mon) if cand_mon is not None else None
+                    return self._monitored_for_position(position, season)
                 if _matches_title(title, cand_title) and not found_match:
-                    first_match_monitored = bool(cand_mon) if cand_mon is not None else None
+                    first_match_monitored = self._monitored_for_position(position, season)
                     found_match = True
         return first_match_monitored if found_match else None
 
@@ -383,9 +573,18 @@ class _AvailabilityIndex:
         title: str,
         year: int | None = None,
         media_type: str | None = None,
+        *,
+        tmdb_id: int | None = None,
+        tvdb_id: int | None = None,
     ) -> dict[str, Any]:
         """Return external IDs and poster for the matching library entry."""
         empty = {"tmdb_id": None, "tvdb_id": None, "poster": None}
+        id_positions = self._positions_by_id(
+            tmdb_id=tmdb_id, tvdb_id=tvdb_id, media_type=media_type
+        )
+        if id_positions:
+            return dict(self._meta[id_positions[0]])
+
         if not title:
             return empty
         checked: set[int] = set()
@@ -487,6 +686,7 @@ async def build_availability_index() -> _AvailabilityIndex:
             monitored=show.get("monitored"),
             tvdb_id=show.get("tvdbId"),
             poster=_arr_poster(show),
+            seasons=show.get("seasons"),
         )
 
     if not degraded:
@@ -550,13 +750,16 @@ async def is_media_available_on_server(
     year: int | None = None,
     media_type: str | None = None,
     index: _AvailabilityIndex | None = None,
+    *,
+    tmdb_id: int | None = None,
+    tvdb_id: int | None = None,
 ) -> bool:
     """Whether the server already has a playable file for this title.
 
     Pass `index` when checking many titles at once; without it the index is
     fetched (and cached) per call.
     """
-    if not title:
+    if not title and tmdb_id is None and tvdb_id is None:
         return False
 
     if index is None:
@@ -566,8 +769,13 @@ async def is_media_available_on_server(
             log.warning("Availability index unavailable, falling back to Plex: %s", exc)
             index = None
 
-    if index is not None and index.has(title, year, media_type):
+    if index is not None and index.has(
+        title, year, media_type, tmdb_id=tmdb_id, tvdb_id=tvdb_id
+    ):
         return True
+
+    if not title:
+        return False
 
     return await _plex_has_title(title, year, media_type)
 
@@ -845,6 +1053,7 @@ def _resolve_held_reason(
     media_type: str,
     rating_key: str | None,
     limit_summary: dict[str, Any] | None,
+    explicitly_held: bool = False,
 ) -> str | None:
     """Return the hold reason ('quota_exceeded' | 'watchlist_cap' | 'pending_approval') if held."""
     if not limit_summary or in_library or has_file or status_val not in {"queued", "submitted"}:
@@ -870,7 +1079,7 @@ def _resolve_held_reason(
             fallback = "quota_exceeded" if p_status == "quota_exceeded" else "pending_approval"
             return _meter_reason(fallback)
 
-    if is_limited_for(limit_summary, mt):
+    if explicitly_held:
         return _meter_reason("quota_exceeded")
 
     return None
@@ -1017,6 +1226,8 @@ async def get_my_requests(
         parsed_thumb: str | None = None
         parsed_season: int | None = None
         parsed_episode: int | None = None
+        parsed_tmdb_id: int | None = None
+        parsed_tvdb_id: int | None = None
         if audit.detail:
             try:
                 data = json.loads(audit.detail)
@@ -1025,6 +1236,8 @@ async def get_my_requests(
                     parsed_thumb = data.get("thumb")
                     parsed_season = data.get("season")
                     parsed_episode = data.get("episode")
+                    parsed_tmdb_id = data.get("tmdb_id")
+                    parsed_tvdb_id = data.get("tvdb_id")
             except Exception:
                 if "year:" in audit.detail:
                     try:
@@ -1063,6 +1276,8 @@ async def get_my_requests(
                 year=parsed_year,
                 media_type=audit.media_type,
                 index=availability,
+                tmdb_id=parsed_tmdb_id,
+                tvdb_id=parsed_tvdb_id,
             )
             if not is_show and (is_available or audit.result == "completed"):
                 status_val = "completed"
@@ -1074,8 +1289,9 @@ async def get_my_requests(
             else:
                 # Check active downloads first (especially for partial TV shows)
                 for dl in unmatched_dls:
-                    dl_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or ""
-                    if _matches_title(audit.title, dl_name):
+                    dl_raw_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or ""
+                    dl_match_name = dl.get("base_title") or _strip_episode_suffix(dl_raw_name) or dl_raw_name
+                    if _matches_title(audit.title, dl_match_name):
                         matched_dl = dl
                         break
 
@@ -1125,17 +1341,24 @@ async def get_my_requests(
             title=audit.title,
             year=parsed_year,
             media_type=req_media_type,
+            season=parsed_season,
+            tmdb_id=parsed_tmdb_id,
+            tvdb_id=parsed_tvdb_id,
         )
         meta = availability.get_metadata(
             title=audit.title,
             year=parsed_year,
             media_type=req_media_type,
+            tmdb_id=parsed_tmdb_id,
+            tvdb_id=parsed_tvdb_id,
         )
         effective_thumb = parsed_thumb or meta.get("poster")
         item_in_library = availability.in_library(
             title=audit.title,
             year=parsed_year,
             media_type=req_media_type,
+            tmdb_id=parsed_tmdb_id,
+            tvdb_id=parsed_tvdb_id,
         )
         item_rk = (
             wl_match.get("rating_key")
@@ -1161,8 +1384,8 @@ async def get_my_requests(
                 "media_type": req_media_type,
                 "season": parsed_season,
                 "episode": parsed_episode,
-                "tmdb_id": meta.get("tmdb_id"),
-                "tvdb_id": meta.get("tvdb_id"),
+                "tmdb_id": meta.get("tmdb_id") or parsed_tmdb_id,
+                "tvdb_id": meta.get("tvdb_id") or parsed_tvdb_id,
                 "poster": meta.get("poster") or parsed_thumb,
                 "thumb": effective_thumb,
                 "has_file": bool(is_available),
@@ -1187,27 +1410,42 @@ async def get_my_requests(
         processed_titles.add(norm)
 
         dl_media_type = dl.get("media_type") or ("movie" if " - S" not in dl_name else "show")
+        dl_lookup_title = dl.get("base_title") or _strip_episode_suffix(dl_name) or dl_name
+        dl_year = dl.get("year")
+        dl_tmdb_id = dl.get("tmdb_id")
+        dl_tvdb_id = dl.get("tvdb_id")
+        dl_season = dl.get("season")
+
         monitored_val = availability.get_monitored(
-            title=dl_name,
-            year=None,
+            title=dl_lookup_title,
+            year=dl_year,
             media_type=dl_media_type,
+            season=dl_season,
+            tmdb_id=dl_tmdb_id,
+            tvdb_id=dl_tvdb_id,
         )
         meta = availability.get_metadata(
-            title=dl_name,
-            year=None,
+            title=dl_lookup_title,
+            year=dl_year,
             media_type=dl_media_type,
+            tmdb_id=dl_tmdb_id,
+            tvdb_id=dl_tvdb_id,
         )
 
         dl_has_file = await is_media_available_on_server(
-            title=dl_name,
-            year=None,
+            title=dl_lookup_title,
+            year=dl_year,
             media_type=dl_media_type,
             index=availability,
+            tmdb_id=dl_tmdb_id,
+            tvdb_id=dl_tvdb_id,
         )
         dl_in_library = availability.in_library(
-            title=dl_name,
-            year=None,
+            title=dl_lookup_title,
+            year=dl_year,
             media_type=dl_media_type,
+            tmdb_id=dl_tmdb_id,
+            tvdb_id=dl_tvdb_id,
         )
 
         items.append(
@@ -1215,12 +1453,12 @@ async def get_my_requests(
                 "id": f"dl-{dl.get('hash', 'unknown')}",
                 "audit_id": None,
                 "title": dl_name,
-                "year": None,
+                "year": dl_year,
                 "media_type": dl_media_type,
-                "season": None,
+                "season": dl_season,
                 "episode": None,
-                "tmdb_id": meta.get("tmdb_id"),
-                "tvdb_id": meta.get("tvdb_id"),
+                "tmdb_id": meta.get("tmdb_id") or dl_tmdb_id,
+                "tvdb_id": meta.get("tvdb_id") or dl_tvdb_id,
                 "poster": meta.get("poster"),
                 "thumb": meta.get("poster"),
                 "has_file": bool(dl_has_file),
