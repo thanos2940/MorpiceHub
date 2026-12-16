@@ -1500,7 +1500,7 @@ export default function AdminPage() {
                         {offsetMs != null && (
                           <p className="mt-2 font-mono text-footnote text-label-2">
                             {t("admin.ops.timingOffset", {
-                              offset: offsetMs > 0 ? `+${offsetMs}ms` : `${offsetMs}ms`,
+                              offset: offsetMs > 0 ? `+${offsetMs}` : `${offsetMs}`,
                             })}
                           </p>
                         )}

@@ -19,7 +19,7 @@ export function setOwnerNameVariable(owner?: string): void {
   }
 }
 
-const en = {
+export const en = {
   nav: {
     chat: "Assistant",
     requests: "Requests",
@@ -105,6 +105,27 @@ const en = {
     handoffTitle: "Approved in Plex",
     handoffBody: "Go back to the MorpiceHub app on your Home Screen — it finishes signing in on its own. You can close this window.",
     signInHere: "Sign in in this browser instead",
+    openPlexAgain: "Open Plex Sign-In",
+    freeAccountNote: "Sign in with the free Plex account that was invited to Morpice.",
+  },
+  pwa: {
+    modalTitle: "Install MorpiceHub",
+    installNow: "Install now",
+    iosSubtitle: "On iPhone and iPad it's done from Safari, in two steps:",
+    defaultSubtitle: "Open it like a regular app — full screen, without the browser bars.",
+    iosStep1Before: "Tap",
+    iosStep1Action: "Share",
+    iosStep1After: "in Safari's toolbar.",
+    iosStep2Before: "Choose",
+    iosStep2Action: "Add to Home Screen",
+    chromeStep1Before: "Open Chrome's",
+    chromeStep1After: "menu (top right).",
+    chromeStep2Before: "Choose",
+    chromeStep2Action: "Install app",
+    bannerTitle: "Add it to your Home Screen",
+    bannerSub: "Opens like an app",
+    bannerHow: "How",
+    bannerDismiss: "Dismiss",
   },
   chat: {
     title: "Assistant",
@@ -122,6 +143,7 @@ const en = {
       transcoding: "Transcoding",
       directPlay: "Direct Play",
       analyzedForStream: "Analyzing active stream: {{title}}",
+      defaultTitle: "Plex stream",
     },
     tools: {
       get_my_playback: "Checking your stream",
@@ -160,6 +182,9 @@ const en = {
       removeWatchlistTitle: "Remove from Watchlist?",
       removeWatchlistBlurb: "This removes the title from your Plex Watchlist to free up space.",
       removeWatchlistConfirm: "Remove from Watchlist",
+      rescueTitle: "Keep this title on the server?",
+      rescueBlurb: "It will be excluded from automatic cleanup and stay on Plex.",
+      rescueConfirm: "Yes, keep it",
       quotaWarningTitle: "Request limit reached",
       quotaWarningBlurb: "Watch your existing watchlisted items or remove items you no longer want so new requests can start.",
       quotaWarningUsage: "Used {{used}} of {{limit}}.",
@@ -414,7 +439,17 @@ const en = {
     buffering: "buffering",
     unavailable: "Live status isn't available right now.",
     directPlay: "Direct play",
+    directPlayCount: "{{count}} Direct Play",
     transcoding: "Transcoding",
+    transcodesCount: "{{count}} transcode",
+    transcodesCount_other: "{{count}} transcodes",
+    sessionState: {
+      playing: "Playing",
+      paused: "Paused",
+      buffering: "Buffering",
+      stopped: "Stopped",
+      unknown: "Active",
+    },
     askAboutIt: "Ask about this",
     activeTranscoding: "Active transcoding",
     gpuIdle: "0% GPU load",
@@ -434,6 +469,7 @@ const en = {
     stateSeeding: "Seeding",
     stateCompleted: "Completed",
     stateError: "Error",
+    stateUnknown: "In progress",
     serverOperational: "All systems operational on Morpice Server",
     serverOperationalSub: "Server is online, healthy, and ready for streaming and downloads.",
     serverDegraded: "The server is busy right now",
@@ -540,8 +576,12 @@ const en = {
     defaultPlatformSub: "Step-by-step Plex settings for this device.",
     stepsCount: "{{count}} step",
     stepsCount_other: "{{count}} steps",
-    fallbackTitle: "Pick your device",
-    fallbackSub: "Couldn't open that specific guide — select one below instead.",
+    assistantCtaTitle: "Still need help?",
+    assistantCtaSub: "Ask the AI Assistant about playback, subtitles, or requests.",
+    switchLanguageAria: "Αλλαγή σε Ελληνικά",
+    switchLanguageShort: "ΕΛ",
+    signIn: "Sign in",
+    share: "Share",
     celebrationTitle: "All set!",
     celebrationBody: "Your settings for {{device}} are ready. Enjoy watching in full quality.",
     reviewSteps: "Review steps",
@@ -1022,7 +1062,7 @@ const en = {
   },
 };
 
-const el: typeof en = {
+export const el: typeof en = {
   nav: {
     chat: "Βοηθός",
     requests: "Αιτήματα",
@@ -1108,6 +1148,27 @@ const el: typeof en = {
     handoffTitle: "Η έγκριση στο Plex έγινε",
     handoffBody: "Γύρνα στην εφαρμογή MorpiceHub στην αρχική οθόνη — θα ολοκληρώσει μόνη της τη σύνδεση. Αυτό το παράθυρο μπορείς να το κλείσεις.",
     signInHere: "Σύνδεση σε αυτόν τον browser",
+    openPlexAgain: "Άνοιξε το Plex ξανά",
+    freeAccountNote: "Συνδέσου με τον δωρεάν λογαριασμό Plex που έλαβε την πρόσκληση.",
+  },
+  pwa: {
+    modalTitle: "Εγκατάσταση MorpiceHub",
+    installNow: "Εγκατάσταση τώρα",
+    iosSubtitle: "Στο iPhone και το iPad γίνεται από το Safari, σε δύο βήματα:",
+    defaultSubtitle: "Άνοιξέ το σαν κανονική εφαρμογή, σε πλήρη οθόνη και χωρίς τις μπάρες του browser.",
+    iosStep1Before: "Πάτησε",
+    iosStep1Action: "Κοινοποίηση",
+    iosStep1After: "στη μπάρα του Safari.",
+    iosStep2Before: "Επίλεξε",
+    iosStep2Action: "Προσθήκη στην οθόνη αφετηρίας",
+    chromeStep1Before: "Άνοιξε το μενού",
+    chromeStep1After: "του Chrome (πάνω δεξιά).",
+    chromeStep2Before: "Επίλεξε",
+    chromeStep2Action: "Εγκατάσταση εφαρμογής",
+    bannerTitle: "Βάλ' το στην αρχική οθόνη",
+    bannerSub: "Ανοίγει σαν εφαρμογή",
+    bannerHow: "Πώς;",
+    bannerDismiss: "Απόρριψη",
   },
   chat: {
     title: "Βοηθός",
@@ -1125,6 +1186,7 @@ const el: typeof en = {
       transcoding: "Transcoding",
       directPlay: "Direct Play",
       analyzedForStream: "Ανάλυση ενεργής ροής: {{title}}",
+      defaultTitle: "Ροή Plex",
     },
     tools: {
       get_my_playback: "Βλέπω τι παίζεις",
@@ -1163,6 +1225,9 @@ const el: typeof en = {
       removeWatchlistTitle: "Αφαίρεση από το Watchlist;",
       removeWatchlistBlurb: "Αφαιρεί τον τίτλο από το Plex Watchlist σου για να ελευθερωθεί χώρος.",
       removeWatchlistConfirm: "Αφαίρεση από Watchlist",
+      rescueTitle: "Να σωθεί από διαγραφή;",
+      rescueBlurb: "Θα εξαιρεθεί από την αυτόματη διαγραφή και θα παραμείνει στο Plex.",
+      rescueConfirm: "Ναι, σώσε το",
       quotaWarningTitle: "Έφτασες το όριο αιτημάτων",
       quotaWarningBlurb: "Δες όσα έχεις ήδη στο Watchlist ή αφαίρεσε όσα δεν θες, ώστε να ξεκινήσουν νέα αιτήματα.",
       quotaWarningUsage: "Χρησιμοποίησες {{used}} από {{limit}}.",
@@ -1417,7 +1482,17 @@ const el: typeof en = {
     buffering: "κολλάνε",
     unavailable: "Η ζωντανή κατάσταση δεν είναι διαθέσιμη τώρα.",
     directPlay: "Direct play",
+    directPlayCount: "{{count}} σε Direct Play",
     transcoding: "Transcoding",
+    transcodesCount: "{{count}} μετατροπή",
+    transcodesCount_other: "{{count}} μετατροπές",
+    sessionState: {
+      playing: "Αναπαραγωγή",
+      paused: "Σε παύση",
+      buffering: "Φόρτωση",
+      stopped: "Σταματημένο",
+      unknown: "Ενεργή",
+    },
     askAboutIt: "Ρώτα γι' αυτό",
     activeTranscoding: "Ενεργή μετατροπή",
     gpuIdle: "0% φόρτος GPU",
@@ -1437,6 +1512,7 @@ const el: typeof en = {
     stateSeeding: "Διαμοιρασμός",
     stateCompleted: "Ολοκληρώθηκε",
     stateError: "Σφάλμα",
+    stateUnknown: "Σε εξέλιξη",
     serverOperational: "Όλα λειτουργούν ομαλά στον Morpice Server",
     serverOperationalSub: "Ο server είναι online, έτοιμος για αναπαραγωγή και νέες λήψεις.",
     serverDegraded: "Ο server έχει πολλή κίνηση αυτή τη στιγμή",
@@ -1543,8 +1619,12 @@ const el: typeof en = {
     defaultPlatformSub: "Οδηγίες ρύθμισης Plex βήμα-βήμα για αυτή τη συσκευή.",
     stepsCount: "{{count}} βήμα",
     stepsCount_other: "{{count}} βήματα",
-    fallbackTitle: "Διάλεξε τη συσκευή σου",
-    fallbackSub: "Δεν βρέθηκε αυτός ο οδηγός — διάλεξε έναν από παρακάτω.",
+    assistantCtaTitle: "Χρειάζεσαι ακόμη βοήθεια;",
+    assistantCtaSub: "Ρώτα τον AI Βοηθό για αναπαραγωγή, υπότιτλους ή αιτήματα.",
+    switchLanguageAria: "Switch to English",
+    switchLanguageShort: "EN",
+    signIn: "Σύνδεση",
+    share: "Κοινοποίηση",
     celebrationTitle: "Έτοιμος!",
     celebrationBody: "Οι ρυθμίσεις για το {{device}} ολοκληρώθηκαν. Καλή προβολή σε πλήρη ποιότητα!",
     reviewSteps: "Επανεξέταση βημάτων",
@@ -2024,6 +2104,15 @@ const el: typeof en = {
     reload: "Επαναφόρτωση",
   },
 };
+
+declare module "i18next" {
+  interface CustomTypeOptions {
+    defaultNS: "translation";
+    resources: {
+      translation: typeof en;
+    };
+  }
+}
 
 i18n.on("languageChanged", syncDocumentLang);
 

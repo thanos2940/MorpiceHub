@@ -238,10 +238,10 @@ export default function GuidesPage() {
               </span>
               <span className="min-w-0 flex-1">
                 <span className="block text-body font-medium text-label">
-                  {t("guides.fallbackTitle")}
+                  {t("guides.assistantCtaTitle")}
                 </span>
                 <span className="mt-0.5 block text-subhead text-label-2">
-                  {t("guides.fallbackSub")}
+                  {t("guides.assistantCtaSub")}
                 </span>
               </span>
               <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
@@ -273,18 +273,19 @@ function GuestActions({
   lang: "el" | "en";
   setLocale: (l: string) => Promise<void> | void;
 }) {
+  const { t } = useTranslation();
   return (
     <>
       <button
         type="button"
         onClick={() => void setLocale(lang === "el" ? "en" : "el")}
         className="bar-btn bar-btn-icon text-subhead font-semibold"
-        aria-label={lang === "el" ? "Switch to English" : "Αλλαγή σε Ελληνικά"}
+        aria-label={t("guides.switchLanguageAria")}
       >
-        {lang === "el" ? "EN" : "ΕΛ"}
+        {t("guides.switchLanguageShort")}
       </button>
       <Link to="/" className="bar-btn bg-accent px-4 text-subhead text-accent-on hover:bg-accent-hover">
-        {lang === "el" ? "Σύνδεση" : "Sign in"}
+        {t("guides.signIn")}
       </Link>
     </>
   );
@@ -374,7 +375,7 @@ function InteractiveGuideViewer({
         trailing={
           <>
             {canShare && (
-              <BarButton label={lang === "el" ? "Κοινοποίηση" : "Share"} onClick={() => void share()}>
+              <BarButton label={t("guides.share")} onClick={() => void share()}>
                 <ShareIcon className="h-5 w-5" />
               </BarButton>
             )}

@@ -32,6 +32,7 @@ import {
   XIcon,
   ZapIcon,
 } from "./Icons";
+import { formatDaysLeft } from "../utils/statusMappers";
 import { NotifyPrompt } from "./Notifications";
 import { FadeImage } from "./Skeleton";
 
@@ -309,20 +310,14 @@ export function ConfirmationCard({
       <ActionCard
         tile="tile-green"
         icon={<ShieldIcon className="h-5 w-5 [stroke-width:2]" />}
-        title={t("chat.confirm.rescueTitle", { defaultValue: "Να σωθεί από διαγραφή;" })}
-        blurb={t("chat.confirm.rescueBlurb", {
-          defaultValue: "Θα εξαιρεθεί από την αυτόματη διαγραφή και θα παραμείνει στο Plex.",
-        })}
+        title={t("chat.confirm.rescueTitle")}
+        blurb={t("chat.confirm.rescueBlurb")}
       >
         <TitleStrip poster={r.poster ?? null} title={r.title} year={r.year ?? null}>
           <p className="text-subhead text-label-2">
             {[
               r.media_type === "show" ? t("subtitles.show") : t("subtitles.movie"),
-              r.days_left != null
-                ? r.days_left <= 0
-                  ? t("requests.leavingToday", { defaultValue: "Διαγράφεται σήμερα" })
-                  : `${r.days_left}d`
-                : null,
+              r.days_left != null ? formatDaysLeft(r.days_left, t) : null,
             ]
               .filter(Boolean)
               .join(" · ")}
@@ -330,7 +325,7 @@ export function ConfirmationCard({
         </TitleStrip>
 
         <ActionButtons
-          confirmLabel={t("chat.confirm.rescueConfirm", { defaultValue: "Ναι, σώσε το" })}
+          confirmLabel={t("chat.confirm.rescueConfirm")}
           sendingLabel={t("chat.confirm.sending")}
           sending={sending}
           confirmClass="btn-filled"
