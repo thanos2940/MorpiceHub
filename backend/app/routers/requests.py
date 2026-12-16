@@ -2056,7 +2056,8 @@ async def trigger_auto_search(
 
         is_ok = bool(res.get("ok", True))
         has_file = bool(res.get("has_file"))
-        audit_result = "completed" if (is_ok and has_file) else ("submitted" if is_ok else "error")
+        is_complete = has_file if media_kind == "movie" else bool(res.get("is_complete"))
+        audit_result = "completed" if (is_ok and is_complete) else ("submitted" if is_ok else "error")
 
         detail_obj: dict[str, Any] = {"action": res.get("action")}
         if payload.year or res.get("year"):
@@ -2075,10 +2076,22 @@ async def trigger_auto_search(
                 audit = None
 
         if audit:
+            merged_detail: dict[str, Any] = {}
+            if audit.detail:
+                try:
+                    existing_detail = json.loads(audit.detail)
+                    if isinstance(existing_detail, dict):
+                        merged_detail.update(existing_detail)
+                except (ValueError, TypeError):
+                    pass
+            merged_detail.update(detail_obj)
             audit.result = audit_result
-            audit.backend = resolved_type
-            audit.external_id = audit_ext_id
-            audit.detail = json.dumps(detail_obj)
+            if audit.backend != "pulsarr":
+                audit.backend = resolved_type
+                audit.external_id = audit_ext_id
+            elif not audit.external_id and payload.rating_key:
+                audit.external_id = str(payload.rating_key)
+            audit.detail = json.dumps(merged_detail)
             session.add(audit)
         else:
             audit = RequestAudit(
@@ -2123,11 +2136,16 @@ async def trigger_auto_search(
             if is_ok
             else "auto_search_failed"
         )
+        monitored_val = bool(res["monitored"]) if "monitored" in res else is_ok
 
         if hasattr(build_availability_index, "cache_clear"):
             build_availability_index.cache_clear()
+        if hasattr(radarr.get_queue, "cache_clear"):
+            radarr.get_queue.cache_clear()
+        if hasattr(sonarr.get_queue, "cache_clear"):
+            sonarr.get_queue.cache_clear()
 
-        return {
+        response_payload: dict[str, Any] = {
             # PROJECT.md contract fields
             "status": "success" if is_ok else "error",
             "reason_code": reason_code,
@@ -2135,7 +2153,7 @@ async def trigger_auto_search(
             "created_new": created_new,
             "command_sent": command_sent,
             "command_name": cmd_name if is_ok else None,
-            "monitored": is_ok,
+            "monitored": monitored_val,
             # Legacy & frontend compatibility fields
             "ok": is_ok,
             "action": res.get("action") or ("searched_existing" if already_existed else "added_and_searched"),
@@ -2155,6 +2173,11 @@ async def trigger_auto_search(
                 "episode": payload.episode,
             },
         }
+        if res.get("warning"):
+            response_payload["warning"] = res["warning"]
+        if res.get("diagnostic"):
+            response_payload["diagnostic"] = res["diagnostic"]
+        return response_payload
     except HTTPException:
         raise
     except NotConfigured as exc:

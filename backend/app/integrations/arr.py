@@ -135,6 +135,8 @@ class ArrClient(ServiceClient):
     def _clear_library_caches(self) -> None:
         if hasattr(self.get_by_external_id, "cache_clear"):
             self.get_by_external_id.cache_clear()
+        if hasattr(self.get_queue, "cache_clear"):
+            self.get_queue.cache_clear()
         for attr in ("get_library_movies", "get_library_series"):
             fn = getattr(self, attr, None)
             if fn is not None and hasattr(fn, "cache_clear"):
@@ -493,8 +495,9 @@ class RadarrClient(ArrClient):
 
         if library_movie:
             movie_id = library_movie["id"]
+            was_monitored = bool(library_movie.get("monitored"))
             needs_update = False
-            if monitored and not library_movie.get("monitored"):
+            if monitored and not was_monitored:
                 library_movie["monitored"] = True
                 needs_update = True
             try:
@@ -503,19 +506,35 @@ class RadarrClient(ArrClient):
             except Exception as exc:  # noqa: BLE001 - best-effort category tag
                 log.debug("[radarr] Searchable tag check skipped for %s: %s", movie_id, exc)
 
+            update_error: str | None = None
             if needs_update:
                 try:
                     await self.put(f"/api/v3/movie/{movie_id}", json=library_movie)
                     self._clear_library_caches()
                 except Exception as exc:
+                    update_error = str(exc)
+                    library_movie["monitored"] = was_monitored
                     log.warning("[radarr] Failed to update movie %s: %s", movie_id, exc)
 
             cmd = None
             if search_now:
                 cmd = await self.search_movies([movie_id])
+                if hasattr(self.get_queue, "cache_clear"):
+                    self.get_queue.cache_clear()
 
             has_file = bool(library_movie.get("hasFile"))
-            return {
+            actual_monitored = bool(library_movie.get("monitored"))
+            warning_msg = (
+                f"Failed to update monitored state: {update_error}"
+                if update_error
+                else None
+            )
+            base_msg = (
+                f"Movie '{library_movie.get('title')}' is already in the library. Initiated search."
+                if search_now
+                else f"Movie '{library_movie.get('title')}' is already in the library."
+            )
+            result: dict[str, Any] = {
                 "ok": True,
                 "status": "searched_existing",
                 "reason_code": "search_dispatched" if search_now else "already_in_library",
@@ -526,14 +545,15 @@ class RadarrClient(ArrClient):
                 "year": library_movie.get("year"),
                 "tmdb_id": tmdb_id or library_movie.get("tmdbId"),
                 "has_file": has_file,
+                "monitored": actual_monitored,
                 "search_initiated": search_now,
                 "command": cmd,
-                "message": (
-                    f"Movie '{library_movie.get('title')}' is already in the library. Initiated search."
-                    if search_now
-                    else f"Movie '{library_movie.get('title')}' is already in the library."
-                ),
+                "message": f"{base_msg} Warning: {warning_msg}" if warning_msg else base_msg,
             }
+            if warning_msg:
+                result["warning"] = warning_msg
+                result["diagnostic"] = update_error
+            return result
 
         if not candidate:
             msg = f"Movie not found on lookup for {term or tmdb_id}"
@@ -598,6 +618,7 @@ class RadarrClient(ArrClient):
             "year": year_val,
             "tmdb_id": candidate.get("tmdbId"),
             "has_file": False,
+            "monitored": bool(monitored),
             "search_initiated": search_now,
             "command": cmd,
             "message": (
@@ -806,8 +827,9 @@ class SonarrClient(ArrClient):
 
         if library_series:
             series_id = library_series["id"]
+            was_series_monitored = bool(library_series.get("monitored"))
             needs_update = False
-            if monitored and not library_series.get("monitored"):
+            if monitored and not was_series_monitored:
                 library_series["monitored"] = True
                 needs_update = True
             try:
@@ -816,23 +838,32 @@ class SonarrClient(ArrClient):
             except Exception as exc:  # noqa: BLE001 - best-effort category tag
                 log.debug("[sonarr] Searchable tag check skipped for %s: %s", series_id, exc)
 
+            mutated_seasons: list[tuple[dict[str, Any], bool]] = []
             if season is not None:
                 seasons = library_series.get("seasons") or []
                 for s in seasons:
                     if s.get("seasonNumber") == season and not s.get("monitored"):
+                        mutated_seasons.append((s, bool(s.get("monitored"))))
                         s["monitored"] = True
                         needs_update = True
 
+            update_errors: list[str] = []
             if needs_update:
                 try:
                     await self.put(f"/api/v3/series/{series_id}", json=library_series)
                     self._clear_library_caches()
                 except Exception as exc:
+                    update_errors.append(str(exc))
+                    library_series["monitored"] = was_series_monitored
+                    for s, prev_monitored in mutated_seasons:
+                        s["monitored"] = prev_monitored
                     log.warning("[sonarr] Failed to update series %s: %s", series_id, exc)
 
             cmd = None
             action = "searched_existing"
             msg = f"Series '{library_series.get('title')}' is already in the library."
+            target_ep: dict[str, Any] | None = None
+            episode_monitor_ok = True
             if search_now:
                 if episode is not None:
                     episodes = await self.get_episodes(series_id, season_number=season)
@@ -843,8 +874,15 @@ class SonarrClient(ArrClient):
                             target_ep["monitored"] = True
                             try:
                                 await self.put(f"/api/v3/episode/{target_ep['id']}", json=target_ep)
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                target_ep["monitored"] = False
+                                episode_monitor_ok = False
+                                update_errors.append(str(exc))
+                                log.warning(
+                                    "[sonarr] Failed to update episode %s: %s",
+                                    target_ep.get("id"),
+                                    exc,
+                                )
                         cmd = await self.search_episodes([target_ep["id"]])
                         action = "searched_existing_episode"
                         msg = f"Initiated search for S{ep_season:02d}E{episode:02d} of '{library_series.get('title')}'."
@@ -864,9 +902,47 @@ class SonarrClient(ArrClient):
                     cmd = await self.search_series(series_id)
                     action = "searched_existing_series"
                     msg = f"Initiated search for series '{library_series.get('title')}'."
+                if hasattr(self.get_queue, "cache_clear"):
+                    self.get_queue.cache_clear()
 
-            has_file = bool((library_series.get("statistics") or {}).get("episodeFileCount", 0) > 0)
-            return {
+            # Compute honest monitored status across series, requested season, and requested episode
+            series_monitored = bool(library_series.get("monitored"))
+            season_monitored = True
+            if season is not None:
+                matched_season = next(
+                    (s for s in (library_series.get("seasons") or []) if s.get("seasonNumber") == season),
+                    None,
+                )
+                if matched_season is not None:
+                    season_monitored = bool(matched_season.get("monitored"))
+            actual_monitored = series_monitored and season_monitored and episode_monitor_ok
+
+            # Determine whether the requested scope is truly complete (never mark partial shows complete)
+            stats = library_series.get("statistics") or {}
+            has_file = bool(int(stats.get("episodeFileCount") or 0) > 0)
+            if episode is not None:
+                is_complete = bool(target_ep and target_ep.get("hasFile"))
+            elif season is not None:
+                matched_season = next(
+                    (s for s in (library_series.get("seasons") or []) if s.get("seasonNumber") == season),
+                    None,
+                )
+                s_stats = (matched_season or {}).get("statistics") or {}
+                s_files = int(s_stats.get("episodeFileCount") or 0)
+                s_total = int(s_stats.get("episodeCount") or s_stats.get("totalEpisodeCount") or 0)
+                is_complete = s_total > 0 and s_files >= s_total
+            else:
+                ep_files = int(stats.get("episodeFileCount") or 0)
+                ep_total = int(stats.get("episodeCount") or stats.get("totalEpisodeCount") or 0)
+                is_complete = ep_total > 0 and ep_files >= ep_total
+
+            combined_error = "; ".join(update_errors) if update_errors else None
+            warning_msg = (
+                f"Failed to update monitored state: {combined_error}"
+                if combined_error
+                else None
+            )
+            result: dict[str, Any] = {
                 "ok": True,
                 "status": "searched_existing",
                 "reason_code": "search_dispatched" if search_now else "already_in_library",
@@ -879,10 +955,16 @@ class SonarrClient(ArrClient):
                 "season": season,
                 "episode": episode,
                 "has_file": has_file,
+                "is_complete": is_complete,
+                "monitored": actual_monitored,
                 "search_initiated": search_now,
                 "command": cmd,
-                "message": msg,
+                "message": f"{msg} Warning: {warning_msg}" if warning_msg else msg,
             }
+            if warning_msg:
+                result["warning"] = warning_msg
+                result["diagnostic"] = combined_error
+            return result
 
         if not candidate:
             msg = f"Series not found on lookup for {term or tvdb_id}"
@@ -982,6 +1064,8 @@ class SonarrClient(ArrClient):
             "season": season,
             "episode": episode,
             "has_file": False,
+            "is_complete": False,
+            "monitored": bool(monitored),
             "search_initiated": search_now,
             "command": cmd,
             "message": msg,

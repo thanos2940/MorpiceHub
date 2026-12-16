@@ -43,6 +43,8 @@ import { Toast, type ToastData } from "../components/Toast";
 
 const POLL_INTERVAL = 10_000;
 const IDLE_POLL_INTERVAL = 45_000;
+const KICKSTART_COOLDOWN_MS = 20_000;
+const POST_KICKSTART_FAST_POLL_MS = 30_000;
 
 type TabKey = "all" | "downloading" | "queued" | "watchlist" | "completed" | "stuck" | "leaving";
 type MediaTypeFilter = "all" | "movie" | "show";
@@ -99,8 +101,20 @@ function matchSubtitleStatusForCard(
   return null;
 }
 
+function isIdleDownloadSpeed(speed: string | number | null | undefined): boolean {
+  if (speed == null) return true;
+  if (typeof speed === "number") return !Number.isFinite(speed) || speed <= 0;
+  const trimmed = speed.trim();
+  if (!trimmed) return true;
+  const match = trimmed.match(/^([+-]?\d+(?:\.\d+)?)/);
+  if (match) {
+    return Number(match[1]) <= 0;
+  }
+  return false;
+}
+
 export function canKickstart(item: UserRequestItem): boolean {
-  if (!item.in_library || Boolean(item.held_reason)) {
+  if (!item.in_library || Boolean(item.held_reason) || Boolean(item.needs_owner)) {
     return false;
   }
   if (item.status === "completed" || item.status === "cancelled") {
@@ -113,9 +127,7 @@ export function canKickstart(item: UserRequestItem): boolean {
     return true;
   }
   if (item.status === "downloading") {
-    const isIdleSpeed = !item.download_speed || item.download_speed === "0 B/s" || item.download_speed.startsWith("0 ");
-    const isZeroProgress = Number(item.progress || 0) === 0;
-    return isZeroProgress && isIdleSpeed;
+    return isIdleDownloadSpeed(item.download_speed as string | number | null | undefined);
   }
   return false;
 }
@@ -184,9 +196,46 @@ export default function RequestsPage() {
   const [requestingKeys, setRequestingKeys] = useState<Record<string, boolean>>({});
   const [requestedKeys, setRequestedKeys] = useState<Record<string, boolean>>({});
   const [autoSearchingKeys, setAutoSearchingKeys] = useState<Record<string, boolean>>({});
+  const [kickstartCooldownKeys, setKickstartCooldownKeys] = useState<Record<string, boolean>>({});
+  const [postKickstartFastPoll, setPostKickstartFastPoll] = useState(false);
   const [removingWatchlistKeys, setRemovingWatchlistKeys] = useState<Record<string, boolean>>({});
   const [removedWatchlistKeys, setRemovedWatchlistKeys] = useState<Record<string, boolean>>({});
   const [toast, setToast] = useState<ToastData | null>(null);
+  const cooldownTimersRef = useRef<Record<string, number>>({});
+  const fastPollTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      for (const timerId of Object.values(cooldownTimersRef.current)) {
+        window.clearTimeout(timerId);
+      }
+      if (fastPollTimerRef.current != null) {
+        window.clearTimeout(fastPollTimerRef.current);
+      }
+    };
+  }, []);
+
+  const startKickstartCooldown = useCallback((id: string) => {
+    if (cooldownTimersRef.current[id] != null) {
+      window.clearTimeout(cooldownTimersRef.current[id]);
+    }
+    setKickstartCooldownKeys((prev) => ({ ...prev, [id]: true }));
+    cooldownTimersRef.current[id] = window.setTimeout(() => {
+      delete cooldownTimersRef.current[id];
+      setKickstartCooldownKeys((prev) => ({ ...prev, [id]: false }));
+    }, KICKSTART_COOLDOWN_MS);
+  }, []);
+
+  const activatePostKickstartFastPoll = useCallback(() => {
+    if (fastPollTimerRef.current != null) {
+      window.clearTimeout(fastPollTimerRef.current);
+    }
+    setPostKickstartFastPoll(true);
+    fastPollTimerRef.current = window.setTimeout(() => {
+      fastPollTimerRef.current = null;
+      setPostKickstartFastPoll(false);
+    }, POST_KICKSTART_FAST_POLL_MS);
+  }, []);
 
   // Cancel dialog state
   const [itemToCancel, setItemToCancel] = useState<UserRequestItem | null>(null);
@@ -309,7 +358,7 @@ export default function RequestsPage() {
   usePolling(fetchRequests, {
     activeMs: POLL_INTERVAL,
     idleMs: IDLE_POLL_INTERVAL,
-    isActive: hasMovingRequest,
+    isActive: hasMovingRequest || postKickstartFastPoll,
   });
 
   // Debounced search on Discover
@@ -359,6 +408,7 @@ export default function RequestsPage() {
     requestId?: number,
   ) => {
     const id = keyId || ratingKey || title;
+    if (autoSearchingKeys[id] || kickstartCooldownKeys[id]) return;
     setAutoSearchingKeys((prev) => ({ ...prev, [id]: true }));
     setToast(null);
     try {
@@ -389,21 +439,37 @@ export default function RequestsPage() {
         const fallbackMsg = isCreatedNew
           ? t("requests.kickstartCreated")
           : t("requests.kickstartDispatched");
+        const localizedMsg = reasonKey ? t(reasonKey, { defaultValue: fallbackMsg }) : fallbackMsg;
+        const isMonitored = res.monitored !== false;
 
-        setToast({
-          id: `${Date.now()}-${id}`,
-          type: "success",
-          title: isCreatedNew
-            ? t("requests.kickstartCreatedTitle")
-            : t("requests.kickstartExistingTitle"),
-          message: reasonKey ? t(reasonKey, { defaultValue: fallbackMsg }) : fallbackMsg,
-          badge: isCreatedNew
-            ? t("requests.createdNewBadge")
-            : t("requests.existingBadge"),
-          actionLabel,
-          createdNew: isCreatedNew,
-          monitored: true,
-        });
+        if (!isMonitored || res.warning) {
+          setToast({
+            id: `${Date.now()}-${id}`,
+            type: "error",
+            title: t("requests.kickstartMonitorWarningTitle"),
+            message: localizedMsg,
+            actionLabel,
+            monitored: isMonitored,
+            diagnostic: res.diagnostic || res.warning || undefined,
+          });
+        } else {
+          setToast({
+            id: `${Date.now()}-${id}`,
+            type: "success",
+            title: isCreatedNew
+              ? t("requests.kickstartCreatedTitle")
+              : t("requests.kickstartExistingTitle"),
+            message: localizedMsg,
+            badge: isCreatedNew
+              ? t("requests.createdNewBadge")
+              : t("requests.existingBadge"),
+            actionLabel,
+            createdNew: isCreatedNew,
+            monitored: true,
+          });
+        }
+        startKickstartCooldown(id);
+        activatePostKickstartFastPoll();
         void fetchRequests();
       } else if (
         res.blocked_by_limit ||
@@ -1007,6 +1073,7 @@ export default function RequestsPage() {
                           item={{ ...item, rating_key: rk }}
                           lang={lang}
                           searchingNow={Boolean(autoSearchingKeys[item.id])}
+                          kickstartCooldown={Boolean(kickstartCooldownKeys[item.id])}
                           removingWatchlist={Boolean(rk && removingWatchlistKeys[rk])}
                           subtitlesConfigured={subtitlesConfigured}
                           subBadge={subBadge}
@@ -1015,7 +1082,7 @@ export default function RequestsPage() {
                               item.title,
                               item.media_type,
                               item.year,
-                              undefined,
+                              rk,
                               item.season,
                               item.episode,
                               item.id,
@@ -1150,6 +1217,7 @@ function RequestCard({
   item,
   lang,
   searchingNow,
+  kickstartCooldown,
   removingWatchlist,
   subtitlesConfigured,
   subBadge,
@@ -1161,6 +1229,7 @@ function RequestCard({
   item: RequestItemWithKey;
   lang: "el" | "en";
   searchingNow: boolean;
+  kickstartCooldown: boolean;
   removingWatchlist: boolean;
   subtitlesConfigured: boolean;
   subBadge: CardSubtitleState | null;
@@ -1177,6 +1246,7 @@ function RequestCard({
   const isQueued = item.status === "queued";
   const eta = humanEtaLabel(item.eta, lang);
   const progress = Math.max(0, Math.min(100, Number(item.progress || 0)));
+  const showSyncingHint = !item.in_library && !isCompleted && !isCancelled && !item.held_reason;
   const showSubtitlesAction =
     subtitlesConfigured && (isCompleted || item.has_file === true) && !isCancelled;
   const showPlexLink = Boolean(
@@ -1192,6 +1262,7 @@ function RequestCard({
 
   const hasActions =
     canKickstart(item) ||
+    showSyncingHint ||
     showCancel ||
     showRemoveWatchlist ||
     showSubtitlesAction ||
@@ -1331,14 +1402,28 @@ function RequestCard({
             {canKickstart(item) && (
               <button
                 type="button"
-                disabled={searchingNow}
+                disabled={searchingNow || kickstartCooldown}
                 onClick={onSearchNow}
                 aria-label={`${t("requests.searchNow")} — ${item.title}`}
                 className="btn btn-sm btn-gray"
               >
-                {searchingNow ? <Spinner className="h-4 w-4" /> : <SearchIcon className="h-4 w-4" />}
-                <span>{t("requests.searchNow")}</span>
+                {searchingNow ? (
+                  <Spinner className="h-4 w-4" />
+                ) : kickstartCooldown ? (
+                  <CheckIcon className="h-4 w-4 text-positive" />
+                ) : (
+                  <SearchIcon className="h-4 w-4" />
+                )}
+                <span>
+                  {kickstartCooldown ? t("requests.searchDispatched") : t("requests.searchNow")}
+                </span>
               </button>
+            )}
+            {showSyncingHint && (
+              <span className="inline-flex items-center gap-1.5 px-1 text-footnote text-label-2">
+                <ClockIcon className="h-3.5 w-3.5 shrink-0 text-label-3" />
+                <span>{t("requests.syncingFromWatchlist")}</span>
+              </span>
             )}
             {showSubtitlesAction && (
               <Link
