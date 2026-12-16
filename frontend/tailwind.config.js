@@ -269,52 +269,38 @@ export default {
           "0%, 100%": { opacity: "0.35" },
           "50%": { opacity: "1" },
         },
-        "pulse-glow": {
-          "0%, 100%": {
-            boxShadow: "0 0 15px -3px rgba(242, 114, 18, 0.25), 0 0 6px -2px rgba(242, 114, 18, 0.15)",
-          },
-          "50%": {
-            boxShadow: "0 0 25px 2px rgba(242, 114, 18, 0.45), 0 0 10px 0 rgba(242, 114, 18, 0.25)",
-          },
-        },
         shimmer: {
-          "0%": { backgroundPosition: "-200% 0" },
-          "100%": { backgroundPosition: "200% 0" },
+          "0%": { transform: "translateX(-100%)" },
+          "100%": { transform: "translateX(100%)" },
         },
         // Ends on `transform: none`, not translateY(0): a retained transform
         // makes the page a containing block, which silently re-anchors any
         // `position: fixed` descendant to the page instead of the screen.
         "page-in": {
-          from: { opacity: "0", transform: "translateY(10px) scale(0.985)", filter: "blur(4px)" },
-          to: { opacity: "1", transform: "none", filter: "none" },
+          from: { opacity: "0", transform: "translateY(10px) scale(0.985)" },
+          to: { opacity: "1", transform: "none" },
         },
         rise: {
-          from: { opacity: "0", transform: "translateY(14px)", filter: "blur(6px)" },
-          to: { opacity: "1", transform: "none", filter: "none" },
+          from: { opacity: "0", transform: "translateY(14px)" },
+          to: { opacity: "1", transform: "none" },
         },
         "bubble-user": {
           from: { opacity: "0", transform: "translateY(12px) scale(0.92)" },
           to: { opacity: "1", transform: "none" },
         },
         "bubble-assistant": {
-          from: { opacity: "0", transform: "translateY(8px)", filter: "blur(6px)" },
-          to: { opacity: "1", transform: "none", filter: "none" },
-        },
-        "orb-a": {
-          "0%, 100%": { transform: "translate3d(0, 0, 0) scale(1)" },
-          "50%": { transform: "translate3d(48px, 36px, 0) scale(1.14)" },
-        },
-        "orb-b": {
-          "0%, 100%": { transform: "translate3d(0, 0, 0) scale(1)" },
-          "50%": { transform: "translate3d(-40px, -52px, 0) scale(1.1)" },
+          from: { opacity: "0", transform: "translateY(8px)" },
+          to: { opacity: "1", transform: "none" },
         },
         "dot-pulse": {
-          "0%": { boxShadow: "0 0 0 0 currentColor" },
-          "70%, 100%": { boxShadow: "0 0 0 7px transparent" },
+          "0%": { transform: "scale(1)", opacity: "0.75" },
+          "70%, 100%": { transform: "scale(2.8)", opacity: "0" },
         },
         sheen: {
-          "0%, 55%": { backgroundPosition: "-160% 0" },
-          "100%": { backgroundPosition: "260% 0" },
+          "0%, 55%": { transform: "translateX(-120%)", opacity: "0" },
+          "60%": { opacity: "1" },
+          "95%": { opacity: "1" },
+          "100%": { transform: "translateX(120%)", opacity: "0" },
         },
         "push-in": {
           from: { opacity: "0", transform: "translateX(28px)" },
@@ -353,7 +339,6 @@ export default {
         "scale-in": "scale-in 0.4s cubic-bezier(0.16, 1, 0.3, 1) both",
         "bubble-in": "bubble-in 0.42s cubic-bezier(0.16, 1, 0.3, 1) both",
         "pulse-soft": "pulse-soft 2.2s cubic-bezier(0.4, 0, 0.6, 1) infinite",
-        "pulse-glow": "pulse-glow 2.8s cubic-bezier(0.16, 1, 0.3, 1) infinite",
         shimmer: "shimmer 2.5s ease-in-out infinite",
         // Entrances fill `backwards` only: once finished they leave no
         // transform behind, so gestures (swipe back) can move the page freely.
@@ -361,8 +346,6 @@ export default {
         rise: "rise 0.8s cubic-bezier(0.22, 1, 0.36, 1) backwards",
         "bubble-user": "bubble-user 0.55s cubic-bezier(0.34, 1.3, 0.64, 1) backwards",
         "bubble-assistant": "bubble-assistant 0.7s cubic-bezier(0.22, 1, 0.36, 1) backwards",
-        "orb-a": "orb-a 22s ease-in-out infinite",
-        "orb-b": "orb-b 28s ease-in-out infinite",
         "dot-pulse": "dot-pulse 2.4s cubic-bezier(0.22, 1, 0.36, 1) infinite",
         sheen: "sheen 6s ease-in-out infinite",
         "push-in": "push-in 0.42s cubic-bezier(0.32, 0.72, 0, 1) backwards",

@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { AnimatePresence, motion } from "framer-motion";
+import { motion } from "framer-motion";
 
 export const SPRING_SNAPPY = {
   type: "spring" as const,
@@ -22,7 +22,7 @@ export function staggerDelay(index: number, step = 0.035, max = 0.22): number {
   return Math.min(index * step, max);
 }
 
-/** Smooth height + opacity accordion using AnimatePresence. */
+/** Smooth collapse/expand transition using CSS grid rows + opacity. */
 export function AnimatedCollapse({
   open,
   children,
@@ -33,19 +33,14 @@ export function AnimatedCollapse({
   className?: string;
 }) {
   return (
-    <AnimatePresence initial={false}>
-      {open && (
-        <motion.div
-          initial={{ height: 0, opacity: 0 }}
-          animate={{ height: "auto", opacity: 1 }}
-          exit={{ height: 0, opacity: 0 }}
-          transition={{ duration: 0.28, ease: EASE_OUT }}
-          className={`overflow-hidden ${className}`}
-        >
-          {children}
-        </motion.div>
-      )}
-    </AnimatePresence>
+    <div
+      aria-hidden={!open}
+      className={`grid transition-[grid-template-rows,opacity,visibility] duration-300 ease-smooth ${
+        open ? "visible grid-rows-[1fr] opacity-100" : "pointer-events-none invisible grid-rows-[0fr] opacity-0"
+      } ${className}`}
+    >
+      <div className="overflow-hidden">{children}</div>
+    </div>
   );
 }
 
@@ -87,15 +82,15 @@ export function AnimatedProgress({
   return (
     <div className={`progress relative ${className}`}>
       <motion.div
-        initial={{ width: 0 }}
-        animate={{ width: `${clamped}%` }}
+        initial={{ scaleX: 0 }}
+        animate={{ scaleX: clamped / 100 }}
         transition={SPRING_GENTLE}
-        className={`relative h-full overflow-hidden rounded-full ${toneClass}`}
+        className={`relative h-full w-full origin-left overflow-hidden rounded-full ${toneClass}`}
       >
         {active && clamped > 0 && clamped < 100 && (
           <span
             aria-hidden="true"
-            className="absolute inset-0 animate-shimmer bg-gradient-to-r from-transparent via-white/25 to-transparent bg-[length:200%_100%]"
+            className="pointer-events-none absolute inset-0 animate-shimmer bg-gradient-to-r from-transparent via-white/25 to-transparent"
           />
         )}
       </motion.div>

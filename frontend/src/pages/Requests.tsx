@@ -1184,7 +1184,7 @@ function RequestCard({
               {isDownloading && (
                 <span
                   aria-hidden="true"
-                  className="h-1.5 w-1.5 rounded-full bg-current animate-dot-pulse"
+                  className="dot-live h-1.5 w-1.5 rounded-full bg-current"
                 />
               )}
               {t(`requests.status.${item.status}`)}
@@ -1193,7 +1193,7 @@ function RequestCard({
               <span className="tag tag-orange">
                 <span
                   aria-hidden="true"
-                  className="h-1.5 w-1.5 rounded-full bg-current animate-dot-pulse"
+                  className="dot-live h-1.5 w-1.5 rounded-full bg-current"
                 />
                 {t("requests.subtitlesInProgressBadge")}
               </span>
