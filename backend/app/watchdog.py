@@ -761,7 +761,7 @@ async def check_quality_coach_once(
     sent = 0
 
     with Session(engine) as session:
-        users = session.exec(select(User).where(User.tautulli_user_id != None)).all()  # noqa: E711
+        users = session.exec(select(User).where(User.tautulli_user_id != None)).all()
 
     for u in users:
         if u.id is None or not u.tautulli_user_id:

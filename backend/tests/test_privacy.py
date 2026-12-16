@@ -130,7 +130,6 @@ def test_admin_routes_allow_the_owner(as_owner):
 async def test_downloads_privacy_and_clean_titles(as_viewer, owner, monkeypatch):
     """Users must only see their own downloads (tagged pulsarr-<username>); admins see all; titles must be clean."""
     import respx
-    from app.config import settings
     from app.integrations.arr import radarr, sonarr
     from app.integrations.qbittorrent import qbittorrent
     from app.security import COOKIE_NAME, issue_session
@@ -276,7 +275,6 @@ async def test_downloads_privacy_and_clean_titles(as_viewer, owner, monkeypatch)
 async def test_check_media_privacy_and_clean_title(viewer, owner, db, monkeypatch):
     """check_media must not leak download status of movies requested by another user."""
     from app.agent.handlers import ToolContext, check_media
-    from app.config import settings
     from app.integrations.arr import radarr, sonarr
     from app.integrations.plex import plex
     from app.integrations.qbittorrent import qbittorrent

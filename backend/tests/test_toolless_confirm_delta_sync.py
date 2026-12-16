@@ -8,7 +8,7 @@ import httpx
 import pytest
 import respx
 from sqlalchemy import inspect, text
-from sqlmodel import Session, create_engine, select
+from sqlmodel import Session, create_engine
 
 from app import db as db_module
 from app.agent import loop as loop_module

@@ -151,10 +151,6 @@ class Event:
     result: InteractionResult | None = None
 
 
-class GeminiUnavailable(RuntimeError):
-    """The model layer is down or rate-limited. Callers degrade to guides."""
-
-
 from app.integrations.base import CircuitBreaker
 
 
@@ -358,17 +354,6 @@ class GeminiClient:
             )
             self._sdk_key = key
         return self._sdk_client
-
-    async def close(self) -> None:
-        if self._httpx_client is not None and not self._httpx_client.is_closed:
-            try:
-                await self._httpx_client.aclose()
-            except Exception:
-                pass
-        self._httpx_client = None
-        self._sdk_client = None
-        self._sdk_key = None
-        self._loop = None
 
     async def stream(
         self,
@@ -854,7 +839,3 @@ def _safe_json(raw: str) -> dict | None:
 
 
 gemini = GeminiClient()
-
-
-async def close_gemini_client() -> None:
-    await gemini.close()

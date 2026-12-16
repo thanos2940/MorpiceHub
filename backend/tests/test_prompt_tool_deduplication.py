@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlmodel import Session
 
-from app.agent import handlers
 from app.agent.handlers import ToolContext, _confirm_note, check_subtitles, get_server_load
 from app.agent.prompt import _BASE, build_system_instruction
 from app.agent.tools import (

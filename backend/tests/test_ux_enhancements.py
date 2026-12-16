@@ -6,8 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 import respx
-import httpx
-from sqlmodel import Session, select
+from sqlmodel import Session
 
 from app import push, subtitles
 from app.config import settings

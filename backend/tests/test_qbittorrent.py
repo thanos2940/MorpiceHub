@@ -678,7 +678,6 @@ async def test_agent_tool_generic_queries(db: Session, viewer: User):
 
 def test_formatters_edge_cases():
     """Formatters must safely handle negative values, NaN, strings, and nulls."""
-    import math
 
     # format_speed
     assert format_speed(None) == "0 B/s"

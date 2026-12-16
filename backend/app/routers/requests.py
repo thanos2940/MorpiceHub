@@ -32,7 +32,6 @@ from app.integrations.base import (
     TTL_QUERY,
     IntegrationError,
     NotConfigured,
-    async_ttl_cache,
 )
 from app.integrations.downloads import (
     get_filtered_download_telemetry,

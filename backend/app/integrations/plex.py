@@ -247,7 +247,7 @@ class PlexClient(ServiceClient):
                 f"{base}/diagnostics/logs",
                 headers=self._headers(),
             )
-        except Exception as exc:  # noqa: BLE001 - transport errors vary by client
+        except Exception as exc:  # transport errors vary by client
             raise IntegrationError(
                 self.name,
                 format_transport_error(exc, prefix="log download failed"),

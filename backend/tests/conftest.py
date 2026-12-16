@@ -81,14 +81,14 @@ def _ensure_static_dir() -> None:
 
 _ensure_static_dir()
 
-import pytest  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
-from sqlmodel import Session, SQLModel  # noqa: E402
+import pytest
+from fastapi.testclient import TestClient
+from sqlmodel import Session, SQLModel
 
-from app.db import engine  # noqa: E402
-from app.main import app  # noqa: E402
-from app.models import Role, User  # noqa: E402
-from app.security import COOKIE_NAME, issue_session  # noqa: E402
+from app.db import engine
+from app.main import app
+from app.models import Role, User
+from app.security import COOKIE_NAME, issue_session
 
 
 @pytest.fixture(autouse=True)

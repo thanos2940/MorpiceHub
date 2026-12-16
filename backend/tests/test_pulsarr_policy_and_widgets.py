@@ -10,14 +10,13 @@ import httpx
 import pytest
 import respx
 from fastapi.testclient import TestClient
-from sqlmodel import Session, select
+from sqlmodel import Session
 
 from app import subtitles, watchdog
 from app.agent import handlers, loop
 from app.agent.gemini import Event, GeminiClient, InteractionResult, breaker
 from app.agent.handlers import ToolContext
 from app.integrations.arr import classify_anime_tag, radarr, sonarr
-from app.integrations.base import IntegrationError
 from app.integrations.discord import discord
 from app.integrations.downloads import get_filtered_download_telemetry, user_can_see_media_download
 from app.integrations.omnisub import omnisub
