@@ -998,14 +998,19 @@ def test_attached_stream_context_and_confirm_cancel_sync(as_viewer, viewer: User
     assert conv is not None
     assert conv.gemini_interaction_id == "int_ctx_2"
 
-    # Cancel confirmation -> syncs confirmations_json AND resets gemini_interaction_id
+    # Cancel confirmation -> syncs confirmations_json, preserves gemini_interaction_id, and queues delta
     cancel_res = as_viewer.post("/api/chat/confirm/cancel", json={"token": token})
     assert cancel_res.status_code == 200
     assert cancel_res.json()["ok"] is True
 
     db.expire_all()
     conv = db.get(Conversation, conv_id)
-    assert conv.gemini_interaction_id is None
+    assert conv is not None
+    assert conv.gemini_interaction_id == "int_ctx_2"
+    deltas = json.loads(conv.pending_deltas_json or "[]")
+    assert len(deltas) == 1
+    assert deltas[0]["status"] == "cancelled"
+    assert deltas[0]["kind"] == "contact_owner"
     assistant_msg = db.exec(
         select(Message).where(Message.conversation_id == conv_id, Message.role == MessageRole.ASSISTANT)
     ).first()

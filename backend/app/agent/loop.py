@@ -50,6 +50,11 @@ MAX_TOOL_ROUNDS = 6
 
 CONFIRMATION_TTL = 600  # seconds
 
+# Cap queued confirmation outcomes per conversation so repeated clicks without
+# sending a chat message cannot grow the column or next-turn prompt unboundedly.
+MAX_PENDING_CONFIRMATION_DELTAS = 10
+MAX_DELTA_OUTCOME_CHARS = 240
+
 # Tools that read or write SQLite via ctx.session (or call helpers like
 # ensure_pulsarr_user_id that touch ctx.session) must stay serialized so a single
 # SQLModel Session is never shared across concurrent coroutines.
@@ -339,6 +344,79 @@ def _confirmation_fallback_text(locale: str, button_label: str | None) -> str:
     )
 
 
+def load_pending_confirmation_deltas(conversation: Conversation) -> list[dict[str, str]]:
+    """Return queued confirmation/cancellation outcome records for a conversation."""
+    raw = conversation.pending_deltas_json
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    deltas: list[dict[str, str]] = []
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        status_val = str(item.get("status") or "").strip()
+        outcome_val = str(item.get("outcome") or "").strip()
+        kind_val = str(item.get("kind") or "").strip()
+        if not status_val and not outcome_val:
+            continue
+        entry: dict[str, str] = {"status": status_val or "resolved"}
+        if kind_val:
+            entry["kind"] = kind_val
+        if outcome_val:
+            entry["outcome"] = outcome_val[:MAX_DELTA_OUTCOME_CHARS]
+        deltas.append(entry)
+    return deltas[-MAX_PENDING_CONFIRMATION_DELTAS:]
+
+
+def append_confirmation_delta(
+    conversation: Conversation,
+    *,
+    status: str,
+    outcome: str | None,
+    kind: str | None = None,
+) -> None:
+    """Append a compact, bounded confirmation outcome delta to the conversation."""
+    deltas = load_pending_confirmation_deltas(conversation)
+    entry: dict[str, str] = {"status": status.strip() or "resolved"}
+    if kind and kind.strip():
+        entry["kind"] = kind.strip()
+    clean_outcome = (outcome or "").strip()
+    if clean_outcome:
+        entry["outcome"] = clean_outcome[:MAX_DELTA_OUTCOME_CHARS]
+    deltas.append(entry)
+    deltas = deltas[-MAX_PENDING_CONFIRMATION_DELTAS:]
+    conversation.pending_deltas_json = json.dumps(
+        deltas, ensure_ascii=False, separators=(",", ":")
+    )
+
+
+def clear_pending_confirmation_deltas(conversation: Conversation) -> None:
+    """Clear any queued confirmation deltas on the conversation."""
+    conversation.pending_deltas_json = None
+
+
+def format_confirmation_deltas(deltas: list[dict[str, str]]) -> str:
+    """Format queued confirmation outcomes as a concise context block."""
+    if not deltas:
+        return ""
+    lines = ["[Recent Confirmation Outcomes]"]
+    for item in deltas:
+        status_val = item.get("status") or "resolved"
+        kind_val = item.get("kind")
+        outcome_val = item.get("outcome")
+        header = f"{status_val} ({kind_val})" if kind_val else status_val
+        if outcome_val:
+            lines.append(f"- {header}: {outcome_val}")
+        else:
+            lines.append(f"- {header}")
+    return "\n".join(lines)
+
+
 async def run_turn(
     ctx: ToolContext,
     conversation: Conversation | None,
@@ -422,33 +500,44 @@ async def run_turn(
         else:
             prompt_text = f"{prompt_text}\n\n[Additional Context]\n{model_context}"
 
-    current_input: str | list[dict]
-    if image:
-        current_input = [
-            {
-                "type": "user_input",
-                "content": [
-                    {"type": "text", "text": prompt_text},
-                    {
-                        "type": "image",
-                        "data": image["data"],
-                        "mime_type": image["mime_type"],
-                    },
-                ],
-            }
-        ]
-    else:
-        current_input = prompt_text
+    def _build_user_input(text: str) -> str | list[dict]:
+        if image:
+            return [
+                {
+                    "type": "user_input",
+                    "content": [
+                        {"type": "text", "text": text},
+                        {
+                            "type": "image",
+                            "data": image["data"],
+                            "mime_type": image["mime_type"],
+                        },
+                    ],
+                }
+            ]
+        return text
 
-    # When interaction state was reset (e.g. after confirmation/cancellation or
-    # mid-turn abort), replay recent DB history including confirmation outcomes.
+    base_input = _build_user_input(prompt_text)
+
+    pending_deltas = load_pending_confirmation_deltas(conversation)
+    if conversation.gemini_interaction_id and pending_deltas:
+        delta_block = format_confirmation_deltas(pending_deltas)
+        current_input: str | list[dict] = _build_user_input(
+            f"{delta_block}\n\n{prompt_text}"
+        )
+    else:
+        current_input = base_input
+
+    # When interaction state was reset (e.g. after a mid-turn abort or stale
+    # interaction), replay recent DB history including confirmation outcomes.
     if not conversation.gemini_interaction_id and _has_synced_history(
         session, conversation.id, exclude_message_id=persisted_user_msg_id
     ):
+        clear_pending_confirmation_deltas(conversation)
         current_input = _build_stale_retry_input(
             session,
             conversation.id,
-            current_input,
+            base_input,
             exclude_message_id=persisted_user_msg_id,
         )
 
@@ -472,10 +561,12 @@ async def run_turn(
 
     def _build_fallback_input() -> list[dict]:
         if round_index == 0:
+            # Seed with the bare prompt: queued confirmation deltas are already
+            # in the DB transcript this rebuilds from.
             return _build_stale_retry_input(
                 session,
                 conversation.id,
-                current_input,
+                base_input,
                 exclude_message_id=persisted_user_msg_id,
             )
         return _build_stale_retry_input(
@@ -495,11 +586,12 @@ async def run_turn(
         while round_index < MAX_TOOL_ROUNDS:
             result = None
             retry_stale = False
+            round_tools = None if confirmation_emitted else tools
 
             async for event in gemini.stream(
                 user_input=current_input,
                 system_instruction=system_instruction,
-                tools=tools,
+                tools=round_tools,
                 previous_interaction_id=conversation.gemini_interaction_id,
                 fallback_input_builder=_build_fallback_input,
             ):
@@ -522,6 +614,7 @@ async def run_turn(
                             conversation.id,
                         )
                         conversation.gemini_interaction_id = None
+                        clear_pending_confirmation_deltas(conversation)
                         current_input = _build_fallback_input()
                         break
                     err_code = (
@@ -546,6 +639,17 @@ async def run_turn(
                 turn_finished = True
                 yield {"type": "error", "code": "assistant_error"}
                 return
+
+            if confirmation_emitted:
+                awaiting_function_results = False
+                if result.needs_tools:
+                    log.warning(
+                        "Model requested tools during post-confirmation synthesis; ending turn cleanly"
+                    )
+                    conversation.gemini_interaction_id = None
+                elif result.interaction_id:
+                    conversation.gemini_interaction_id = result.interaction_id
+                break
 
             if result.interaction_id:
                 conversation.gemini_interaction_id = result.interaction_id
@@ -793,6 +897,7 @@ async def run_turn(
                 )
             )
 
+        clear_pending_confirmation_deltas(conversation)
         conversation.updated_at = utcnow()
         session.add(conversation)
         session.commit()
@@ -1081,4 +1186,6 @@ async def execute_confirmation(
         pending.release(token)
 
     result["conversation_id"] = conversation_id
+    if isinstance(kind, str) and kind:
+        result["_confirmation_kind"] = kind
     return result
