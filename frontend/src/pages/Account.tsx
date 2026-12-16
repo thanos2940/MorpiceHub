@@ -43,9 +43,9 @@ export default function AccountPage() {
         <section className="group-list">
           <div className="flex items-center gap-4 px-4 py-4">
             <Avatar user={user} size={60} />
-            <div className="min-w-0">
-              <p className="truncate text-title3 font-semibold text-label">{user?.username}</p>
-              <p className="mt-0.5 truncate text-subhead text-label-2">
+            <div className="min-w-0 flex-1">
+              <p className="break-words text-title3 font-semibold text-label">{user?.username}</p>
+              <p className="mt-0.5 break-words text-subhead text-label-2">
                 {isAdmin ? t("account.owner") : t("account.member")}
                 {user?.email ? ` · ${user.email}` : ""}
               </p>
@@ -144,8 +144,8 @@ export default function AccountPage() {
 function RowText({ title, subtitle }: { title: string; subtitle?: string }) {
   return (
     <span className="min-w-0 flex-1 py-0.5">
-      <span className="block truncate text-body text-label">{title}</span>
-      {subtitle && <span className="block truncate text-subhead text-label-2">{subtitle}</span>}
+      <span className="block break-words text-body text-label">{title}</span>
+      {subtitle && <span className="block break-words text-subhead text-label-2">{subtitle}</span>}
     </span>
   );
 }

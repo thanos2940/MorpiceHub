@@ -2562,10 +2562,10 @@ function StatusCard({
             <span
               className={`flex items-center gap-1.5 text-footnote ${struggling ? "text-warning" : "text-positive"}`}
             >
-              <span className="dot-live h-[7px] w-[7px] rounded-full bg-current" />
+              <span className="dot-live h-[7px] w-[7px] shrink-0 rounded-full bg-current" />
               {struggling ? t("home.lowQuality") : t("now.playingFine")}
             </span>
-            <span className="block truncate text-callout font-semibold text-label">
+            <span className="line-clamp-2 break-words text-callout font-semibold text-label">
               {session.title || "Plex"}
             </span>
           </span>

@@ -314,25 +314,33 @@ export default function StatusPage() {
             </p>
 
             {overview && (
-              <div className="mt-4 flex flex-wrap gap-2 gap-y-2.5 border-t border-sep pt-3.5">
+              <div className="mt-4 flex flex-wrap items-center gap-x-2 gap-y-0 border-t border-sep pt-1.5">
                 <Link
                   to="/admin?tab=escalations"
-                  className={`tag hit-44 h-7 px-3 ${
-                    overview.open_escalations > 0 ? "tag-amber" : "tag-gray"
-                  }`}
+                  className="inline-flex min-h-[44px] min-w-[44px] items-center rounded-full"
                 >
-                  {t("admin.ops.openEscalationsChip", { count: overview.open_escalations })}
+                  <span
+                    className={`tag h-7 px-3 ${
+                      overview.open_escalations > 0 ? "tag-amber" : "tag-gray"
+                    }`}
+                  >
+                    {t("admin.ops.openEscalationsChip", { count: overview.open_escalations })}
+                  </span>
                 </Link>
                 <Link
                   to="/admin?tab=approvals"
-                  className={`tag hit-44 h-7 px-3 ${
-                    overview.pending_approvals > 0 ? "tag-orange" : "tag-gray"
-                  }`}
+                  className="inline-flex min-h-[44px] min-w-[44px] items-center rounded-full"
                 >
-                  {t("admin.ops.pendingApprovalsChip", { count: overview.pending_approvals })}
+                  <span
+                    className={`tag h-7 px-3 ${
+                      overview.pending_approvals > 0 ? "tag-orange" : "tag-gray"
+                    }`}
+                  >
+                    {t("admin.ops.pendingApprovalsChip", { count: overview.pending_approvals })}
+                  </span>
                 </Link>
                 <span
-                  className={`tag h-7 px-3 ${
+                  className={`tag my-2 h-7 px-3 ${
                     overview.stuck_downloads > 0 ? "tag-red" : "tag-gray"
                   }`}
                 >
@@ -430,7 +438,7 @@ export default function StatusPage() {
                         <span className="min-w-0 break-all font-mono text-subhead font-semibold text-label">
                           {disk.path}
                         </span>
-                        <span className={`tag ${disk.low ? "tag-red" : "tag-gray"} tabular-nums`}>
+                        <span className={`tag tag-wrap ${disk.low ? "tag-red" : "tag-gray"} tabular-nums`}>
                           {t("status.diskFree", { free: disk.free_gb, total: disk.total_gb })}
                         </span>
                       </div>
@@ -591,13 +599,15 @@ function StatCard({
   subtext?: string;
 }) {
   return (
-    <div className="rounded-card bg-surface p-4">
-      <p className="truncate text-footnote font-medium text-label-2">{label}</p>
-      <p className={`mt-1 truncate text-title1 font-bold tabular-nums ${tone ?? "text-label"}`}>
+    <div className="min-w-0 rounded-card bg-surface p-4">
+      <p className="break-words text-footnote font-medium text-label-2">{label}</p>
+      <p className={`mt-1 break-words text-title1 font-bold tabular-nums ${tone ?? "text-label"}`}>
         {value}
         {unit && <span className="ml-1 text-subhead font-medium text-label-2">{unit}</span>}
       </p>
-      {subtext && <p className="mt-0.5 truncate text-footnote text-label-3">{subtext}</p>}
+      {subtext && (
+        <p className="mt-0.5 line-clamp-2 break-words text-footnote text-label-3">{subtext}</p>
+      )}
     </div>
   );
 }

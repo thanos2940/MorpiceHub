@@ -629,7 +629,7 @@
   /* Filter pill. The selected one takes a soft accent wash rather than a
      bright solid block. */
   .pill {
-    @apply inline-flex min-h-[44px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-fill-2 px-4 py-2 text-subhead font-semibold text-label-2
+    @apply inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full bg-fill-2 px-4 py-2 text-subhead font-semibold text-label-2
            shadow-[inset_0_0_0_1px_rgb(255_255_255/0.07)] transition-[background-color,color,box-shadow,transform] duration-300 ease-spring active:scale-95;
   }
   .pill[aria-pressed="true"],
