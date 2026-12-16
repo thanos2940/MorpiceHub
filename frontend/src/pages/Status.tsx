@@ -4,7 +4,6 @@ import { Link, useNavigate } from "react-router-dom";
 
 import {
   api,
-  ApiError,
   isAbortError,
   peekApiCache,
   subscribeApiCache,
@@ -29,6 +28,12 @@ import { PullToRefresh } from "../components/PullToRefresh";
 import { StatusGridSkeleton } from "../components/Skeleton";
 import { StuckBadge, useStuckCopy } from "../components/StuckNotice";
 import { Toast, type ToastData } from "../components/Toast";
+import {
+  canBlocklistDownload,
+  canResumeDownload,
+  getDownloadItemKey,
+  useDownloadRemediation,
+} from "../hooks/useDownloadRemediation";
 import { usePolling } from "../hooks/usePolling";
 import { getCleanMediaTitle, humanTimeLeft } from "../utils/media";
 import { localizeDownloadState, localizeSessionState } from "../utils/statusMappers";
@@ -78,7 +83,6 @@ export default function StatusPage() {
   );
   const [refreshing, setRefreshing] = useState(false);
   const [unreachable, setUnreachable] = useState(false);
-  const [busyActions, setBusyActions] = useState<Record<string, boolean>>({});
   const [toast, setToast] = useState<ToastData | null>(null);
 
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
@@ -164,50 +168,10 @@ export default function StatusPage() {
     }
   };
 
-  const handleRemediate = async (
-    item: DownloadItem,
-    action: "blocklist_and_research" | "resume_torrent",
-  ) => {
-    const cleanTitle = getCleanMediaTitle(item);
-    const actionKey = `${item.hash || item.name}:${action}`;
-    setBusyActions((prev) => ({ ...prev, [actionKey]: true }));
-    setToast(null);
-    try {
-      await api.remediateDownload({
-        action,
-        queue_id: item.queue_id ?? null,
-        item_id: item.item_id ?? null,
-        episode_ids: item.episode_ids ?? null,
-        torrent_hash: item.hash || null,
-        media_type: item.media_type ?? null,
-        title: cleanTitle,
-      });
-      setToast({
-        id: `remediate-${Date.now()}`,
-        type: "success",
-        title:
-          action === "blocklist_and_research"
-            ? t("admin.ops.blocklistSuccessTitle")
-            : t("admin.ops.resumeSuccessTitle"),
-        message: cleanTitle,
-      });
-      await poll();
-    } catch (err) {
-      const detail =
-        err instanceof ApiError && typeof err.detail === "string" && err.detail
-          ? err.detail
-          : t("common.error");
-      setToast({
-        id: `remediate-err-${Date.now()}`,
-        type: "error",
-        title: t("admin.ops.remediateFailedTitle"),
-        message: cleanTitle,
-        diagnostic: detail,
-      });
-    } finally {
-      setBusyActions((prev) => ({ ...prev, [actionKey]: false }));
-    }
-  };
+  const { remediate: handleRemediate, isActionBusy } = useDownloadRemediation({
+    onToast: setToast,
+    onRefresh: () => poll(),
+  });
 
   const loadLabel =
     load?.load === "heavy"
@@ -569,14 +533,14 @@ export default function StatusPage() {
             <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
               {downloads.downloads.map((item) => {
                 const cleanName = getCleanMediaTitle(item);
-                const baseKey = item.hash || item.name;
+                const baseKey = getDownloadItemKey(item);
                 return (
                   <AdminDownloadCard
                     key={baseKey}
                     download={item}
                     lang={lang}
-                    blocklisting={Boolean(busyActions[`${baseKey}:blocklist_and_research`])}
-                    resuming={Boolean(busyActions[`${baseKey}:resume_torrent`])}
+                    blocklisting={isActionBusy(item, "blocklist_and_research")}
+                    resuming={isActionBusy(item, "resume_torrent")}
                     onBlocklist={() => void handleRemediate(item, "blocklist_and_research")}
                     onResume={() => void handleRemediate(item, "resume_torrent")}
                     onAsk={() =>
@@ -769,11 +733,8 @@ function AdminDownloadCard({
   const timeLeft = humanTimeLeft(download.eta, lang);
   const cleanTitle = getCleanMediaTitle(download);
   const stuckCopy = isStuck ? getStuckCopy(download.stuck_reason, download.stuck_message) : null;
-  const canBlocklist =
-    download.queue_id != null || download.media_type === "movie" || download.media_type === "show";
-  const canResume =
-    Boolean(download.hash) &&
-    (download.state === "paused" || download.state === "stalled" || isStuck);
+  const blocklistEligible = canBlocklistDownload(download);
+  const resumeEligible = canResumeDownload(download);
 
   return (
     <article
@@ -849,7 +810,7 @@ function AdminDownloadCard({
       )}
 
       <div className="mt-4 flex flex-wrap gap-2 border-t border-sep pt-3">
-        {(isStuck || canBlocklist) && canBlocklist && (
+        {(isStuck || blocklistEligible) && blocklistEligible && (
           <button
             type="button"
             disabled={blocklisting || resuming}
@@ -861,7 +822,7 @@ function AdminDownloadCard({
             <span>{t("admin.ops.blocklistAndResearch")}</span>
           </button>
         )}
-        {canResume && (
+        {resumeEligible && (
           <button
             type="button"
             disabled={resuming || blocklisting}

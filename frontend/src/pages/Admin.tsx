@@ -16,7 +16,6 @@ import {
   type AdminRequest,
   type AdminSessionsResponse,
   type AdminUser,
-  type DownloadItem,
   type DownloadTelemetry,
   type IntegrationDiagnostic,
   type PlaybackSession,
@@ -46,6 +45,12 @@ import { PullToRefresh } from "../components/PullToRefresh";
 import { AdminCardSkeleton, RowsSkeleton } from "../components/Skeleton";
 import { Switch } from "../components/Switch";
 import { Toast, type ToastData } from "../components/Toast";
+import {
+  canBlocklistDownload,
+  canResumeDownload,
+  getDownloadItemKey,
+  useDownloadRemediation,
+} from "../hooks/useDownloadRemediation";
 import { getCleanMediaTitle } from "../utils/media";
 
 type Tab =
@@ -205,7 +210,6 @@ export default function AdminPage() {
   const [downloads, setDownloads] = useState<DownloadTelemetry | null>(
     () => cachedDownloads ?? null,
   );
-  const [busyDownloadAction, setBusyDownloadAction] = useState<string | null>(null);
   const [sessionsData, setSessionsData] = useState<{
     available: boolean;
     sessions: PlaybackSession[];
@@ -591,45 +595,14 @@ export default function AdminPage() {
     }
   };
 
-  const handleDownloadAction = async (
-    item: DownloadItem,
-    action: "blocklist_and_research" | "resume_torrent",
-  ) => {
-    const cleanTitle = getCleanMediaTitle(item);
-    const key = `${item.hash || item.name}:${action}`;
-    setBusyDownloadAction(key);
-    setToast(null);
-    try {
-      await api.remediateDownload({
-        action,
-        queue_id: item.queue_id ?? null,
-        item_id: item.item_id ?? null,
-        episode_ids: item.episode_ids ?? null,
-        torrent_hash: item.hash || null,
-        media_type: item.media_type ?? null,
-        title: cleanTitle,
-      });
-      setToast({
-        id: `dl-${Date.now()}`,
-        type: "success",
-        title:
-          action === "blocklist_and_research"
-            ? t("admin.ops.blocklistSuccessTitle")
-            : t("admin.ops.resumeSuccessTitle"),
-        message: cleanTitle,
-      });
-      await Promise.all([loadTab("downloads", true), loadOverview()]);
-    } catch (err) {
-      setToast({
-        id: `dl-err-${Date.now()}`,
-        type: "error",
-        title: t("admin.ops.remediateFailedTitle"),
-        message: errorMessage(err, cleanTitle),
-      });
-    } finally {
-      setBusyDownloadAction(null);
-    }
-  };
+  const {
+    remediate: handleDownloadAction,
+    isActionBusy: isDownloadActionBusy,
+    isItemBusy: isDownloadItemBusy,
+  } = useDownloadRemediation({
+    onToast: setToast,
+    onRefresh: () => Promise.all([loadTab("downloads", true), loadOverview()]),
+  });
 
   const handleRevertMutation = async (item: SharedMutationItem) => {
     setRevertingId(item.id);
@@ -1171,16 +1144,10 @@ export default function AdminPage() {
                 ) : (
                   downloads.downloads.map((item) => {
                     const cleanTitle = getCleanMediaTitle(item);
-                    const baseKey = item.hash || item.name;
-                    const blockKey = `${baseKey}:blocklist_and_research`;
-                    const resumeKey = `${baseKey}:resume_torrent`;
-                    const canBlocklist =
-                      item.queue_id != null ||
-                      item.media_type === "movie" ||
-                      item.media_type === "show";
-                    const canResume =
-                      Boolean(item.hash) &&
-                      (item.state === "paused" || item.state === "stalled" || Boolean(item.stuck));
+                    const baseKey = getDownloadItemKey(item);
+                    const blocklisting = isDownloadActionBusy(item, "blocklist_and_research");
+                    const resuming = isDownloadActionBusy(item, "resume_torrent");
+                    const itemBusy = isDownloadItemBusy(item);
                     return (
                       <article
                         key={baseKey}
@@ -1224,27 +1191,27 @@ export default function AdminPage() {
                         )}
 
                         <div className="mt-3 flex flex-wrap gap-2 border-t border-sep pt-3">
-                          {canBlocklist && (
+                          {canBlocklistDownload(item) && (
                             <button
                               type="button"
-                              disabled={busyDownloadAction !== null}
+                              disabled={itemBusy}
                               onClick={() => void handleDownloadAction(item, "blocklist_and_research")}
                               aria-label={`${t("admin.ops.blocklistAndResearch")} — ${cleanTitle}`}
                               className="btn btn-sm btn-filled gap-1.5"
                             >
-                              {busyDownloadAction === blockKey && <Spinner className="h-3.5 w-3.5" />}
+                              {blocklisting && <Spinner className="h-3.5 w-3.5" />}
                               <span>{t("admin.ops.blocklistAndResearch")}</span>
                             </button>
                           )}
-                          {canResume && (
+                          {canResumeDownload(item) && (
                             <button
                               type="button"
-                              disabled={busyDownloadAction !== null}
+                              disabled={itemBusy}
                               onClick={() => void handleDownloadAction(item, "resume_torrent")}
                               aria-label={`${t("admin.ops.resumeTorrent")} — ${cleanTitle}`}
                               className="btn btn-sm btn-tinted gap-1.5"
                             >
-                              {busyDownloadAction === resumeKey && <Spinner className="h-3.5 w-3.5" />}
+                              {resuming && <Spinner className="h-3.5 w-3.5" />}
                               <span>{t("admin.ops.resumeTorrent")}</span>
                             </button>
                           )}
