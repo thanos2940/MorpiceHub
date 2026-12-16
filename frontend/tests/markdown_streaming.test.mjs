@@ -1,0 +1,385 @@
+import assert from "node:assert/strict";
+import { performance } from "node:perf_hooks";
+import test from "node:test";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { StaticRouter } from "react-router-dom/server.js";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { createServer } from "vite";
+
+const server = await createServer({
+  server: { middlewareMode: true },
+  appType: "custom",
+  logLevel: "silent",
+});
+const { splitStreamingMarkdownBlocks } = await server.ssrLoadModule(
+  "./src/utils/markdownBlocks.ts",
+);
+const { default: Markdown } = await server.ssrLoadModule("./src/components/Markdown.tsx");
+test.after(() => server.close());
+
+function renderMarkdownHtml(content, { compact = true, streaming = false } = {}) {
+  return renderToStaticMarkup(
+    React.createElement(
+      StaticRouter,
+      { location: "/" },
+      React.createElement(Markdown, { compact, streaming }, content),
+    ),
+  );
+}
+
+function buildRealisticMarkdown(targetLength) {
+  const sections = [
+    [
+      "## Stream Diagnostics",
+      "",
+      "Your **Apple TV 4K** is currently transcoding *Dune: Part Two* from `HEVC 10-bit` to `H.264` because burned-in PGS subtitles are active. Switching to an external SRT track restores [Direct Play](/guides/direct-play) immediately.",
+    ].join("\n"),
+    [
+      "- Open the playback overlay and choose **Subtitles**",
+      "  - Prefer external `SRT` tracks over image-based `PGS` or `VOBSUB`",
+      "  - Confirm **Burn Subtitles** is set to *Only Image Formats*",
+      "- Verify local quality is set to **Original**",
+    ].join("\n"),
+    [
+      "```json",
+      "{",
+      '  "player": "Apple TV 4K",',
+      '  "videoDecision": "directplay",',
+      "",
+      '  "audioDecision": "copy"',
+      "}",
+      "```",
+    ].join("\n"),
+    [
+      "| Stream | Video | Audio | Subtitles |",
+      "| --- | --- | --- | --- |",
+      "| Main | 4K HEVC | EAC3 5.1 | Greek SRT |",
+      "| Backup | 1080p H264 | AAC 2.0 | English SRT |",
+    ].join("\n"),
+    [
+      "> Note: Direct Play avoids CPU transcoding overhead and keeps buffering low even on shared home connections.",
+      "> You can also check [Plex Docs](https://support.plex.tv) for client-specific audio passthrough limits.",
+    ].join("\n"),
+    "---",
+  ];
+
+  let out = "";
+  let idx = 0;
+  while (out.length < targetLength) {
+    const piece = sections[idx % sections.length];
+    out += (out ? "\n\n" : "") + piece;
+    idx += 1;
+  }
+  return out.slice(0, targetLength);
+}
+
+test("splitStreamingMarkdownBlocks splits headings, paragraphs, blockquotes, HRs, and tables cleanly", () => {
+  const doc = [
+    "# Heading One",
+    "",
+    "First paragraph with **bold** text.",
+    "",
+    "> Quoted line 1",
+    "> Quoted line 2",
+    "",
+    "---",
+    "",
+    "| Col A | Col B |",
+    "| --- | --- |",
+    "| 1 | 2 |",
+    "",
+    "Active tail paragraph",
+  ].join("\n");
+
+  const { completed, tail } = splitStreamingMarkdownBlocks(doc);
+  assert.deepEqual(completed, [
+    "# Heading One",
+    "First paragraph with **bold** text.",
+    "> Quoted line 1\n> Quoted line 2",
+    "---",
+    "| Col A | Col B |\n| --- | --- |\n| 1 | 2 |",
+  ]);
+  assert.equal(tail, "Active tail paragraph");
+});
+
+test("splitStreamingMarkdownBlocks keeps open fenced code blocks intact across blank lines", () => {
+  const openBacktickFence = [
+    "Intro paragraph.",
+    "",
+    "```ts",
+    "const a = 1;",
+    "",
+    "const b = 2;",
+  ].join("\n");
+
+  const openRes = splitStreamingMarkdownBlocks(openBacktickFence);
+  assert.deepEqual(openRes.completed, ["Intro paragraph."]);
+  assert.equal(openRes.tail, "```ts\nconst a = 1;\n\nconst b = 2;");
+
+  const closedBacktickFence = `${openBacktickFence}\n\`\`\`\n\nFollowing paragraph.`;
+  const closedRes = splitStreamingMarkdownBlocks(closedBacktickFence);
+  assert.deepEqual(closedRes.completed, [
+    "Intro paragraph.",
+    "```ts\nconst a = 1;\n\nconst b = 2;\n```",
+  ]);
+  assert.equal(closedRes.tail, "Following paragraph.");
+
+  // Tilde fence with longer closing marker
+  const tildeFence = "~~~bash\necho hi\n\necho bye\n~~~~\n\nDone";
+  const tildeRes = splitStreamingMarkdownBlocks(tildeFence);
+  assert.deepEqual(tildeRes.completed, ["~~~bash\necho hi\n\necho bye\n~~~~"]);
+  assert.equal(tildeRes.tail, "Done");
+
+  // Inline triple backticks must not open a fenced code block
+  const inlineCode = "Use ```code``` inline.\n\nNext paragraph.";
+  const inlineRes = splitStreamingMarkdownBlocks(inlineCode);
+  assert.deepEqual(inlineRes.completed, ["Use ```code``` inline."]);
+  assert.equal(inlineRes.tail, "Next paragraph.");
+});
+
+test("splitStreamingMarkdownBlocks keeps nested lists, loose lists, and indented continuations intact", () => {
+  const looseList = [
+    "- Item 1",
+    "  - Nested 1a",
+    "",
+    "  Indented continuation paragraph.",
+    "",
+    "- Item 2",
+    "",
+    "After the list.",
+  ].join("\n");
+
+  const res = splitStreamingMarkdownBlocks(looseList);
+  assert.deepEqual(res.completed, [
+    "- Item 1\n  - Nested 1a\n\n  Indented continuation paragraph.\n\n- Item 2",
+  ]);
+  assert.equal(res.tail, "After the list.");
+
+  // Horizontal rule after a list closes the list rather than continuing it
+  const listThenHr = "- Item 1\n- Item 2\n\n---\n\nNext";
+  const hrRes = splitStreamingMarkdownBlocks(listThenHr);
+  assert.deepEqual(hrRes.completed, ["- Item 1\n- Item 2", "---"]);
+  assert.equal(hrRes.tail, "Next");
+
+  // Partial streaming list marker at the very end holds the list open
+  const partialListMarker = "- Item 1\n\n-";
+  const partialRes = splitStreamingMarkdownBlocks(partialListMarker);
+  assert.deepEqual(partialRes.completed, []);
+  assert.equal(partialRes.tail, "- Item 1\n\n-");
+
+  // Ordered list stays together across blank lines
+  const orderedList = "1. First\n\n2. Second\n\nDone.";
+  const orderedRes = splitStreamingMarkdownBlocks(orderedList);
+  assert.deepEqual(orderedRes.completed, ["1. First\n\n2. Second"]);
+  assert.equal(orderedRes.tail, "Done.");
+});
+
+test("splitStreamingMarkdownBlocks keeps partial GFM tables and blockquotes in the tail until closed", () => {
+  const openTable = "Intro.\n\n| Name | Status |\n| --- | --- |\n| Plex | Online |";
+  const openTableRes = splitStreamingMarkdownBlocks(openTable);
+  assert.deepEqual(openTableRes.completed, ["Intro."]);
+  assert.equal(openTableRes.tail, "| Name | Status |\n| --- | --- |\n| Plex | Online |");
+
+  const openQuote = "Intro.\n\n> Line one\n> Line two";
+  const openQuoteRes = splitStreamingMarkdownBlocks(openQuote);
+  assert.deepEqual(openQuoteRes.completed, ["Intro."]);
+  assert.equal(openQuoteRes.tail, "> Line one\n> Line two");
+
+  // CRLF normalization
+  const crlf = "Para 1\r\n\r\nPara 2";
+  assert.deepEqual(splitStreamingMarkdownBlocks(crlf), {
+    completed: ["Para 1"],
+    tail: "Para 2",
+  });
+});
+
+test("splitStreamingMarkdownBlocks keeps completed blocks strictly immutable during streaming", () => {
+  const doc = buildRealisticMarkdown(2400);
+  const chunkSize = 24;
+  let prevCompleted = [];
+
+  for (let end = chunkSize; end <= doc.length; end += chunkSize) {
+    const { completed } = splitStreamingMarkdownBlocks(doc.slice(0, end));
+    assert.ok(
+      completed.length >= prevCompleted.length,
+      `Expected completed count to be monotonic (${completed.length} < ${prevCompleted.length})`,
+    );
+    for (let i = 0; i < prevCompleted.length; i += 1) {
+      assert.equal(
+        completed[i],
+        prevCompleted[i],
+        `Completed block #${i} mutated at offset ${end}`,
+      );
+    }
+    prevCompleted = completed;
+  }
+  assert.ok(prevCompleted.length >= 8, `Expected multiple completed blocks, got ${prevCompleted.length}`);
+});
+
+test("Markdown preserves direct-child .prose-hub.prose-chat DOM, cross-block reference links, and safe link attributes", () => {
+  const complexDoc = [
+    "## Summary",
+    "",
+    "See [Direct Play Guide](/guides/direct-play), jump to [details](#details), or visit [Plex Support](https://support.plex.tv).",
+    "",
+    "- First item",
+    "- Second item",
+    "",
+    "| Key | Value |",
+    "| --- | --- |",
+    "| Mode | Direct |",
+    "",
+    "> Helpful tip",
+    "",
+    "---",
+    "",
+    "Final paragraph.",
+  ].join("\n");
+
+  const streamingHtml = renderMarkdownHtml(complexDoc, { compact: true, streaming: true });
+  const completedHtml = renderMarkdownHtml(complexDoc, { compact: true, streaming: false });
+  const normalizeInterTagNewlines = (html) => html.replace(/>\n+</g, "><");
+
+  // Streaming and completed renders must emit identical direct-child HTML elements with no extra wrapper divs.
+  assert.equal(
+    normalizeInterTagNewlines(streamingHtml),
+    normalizeInterTagNewlines(completedHtml),
+  );
+  assert.ok(streamingHtml.startsWith('<div class="prose-hub prose-chat"><h2>Summary</h2>'));
+  assert.equal((streamingHtml.match(/<div\b/g) ?? []).length, 1, "Must not add wrapper divs around blocks");
+
+  // Internal links stay client-routed without target="_blank"; external links get target + rel.
+  assert.ok(streamingHtml.includes('<a href="/guides/direct-play">Direct Play Guide</a>'));
+  assert.ok(streamingHtml.includes('<a href="#details">details</a>'));
+  assert.ok(
+    streamingHtml.includes(
+      '<a href="https://support.plex.tv" target="_blank" rel="noopener noreferrer">Plex Support</a>',
+    ),
+  );
+
+  // Completed messages preserve full-document context for cross-block reference links.
+  const refLinkDoc = "Read the [reference link][plex-ref] for details.\n\n[plex-ref]: https://support.plex.tv";
+  const refCompletedHtml = renderMarkdownHtml(refLinkDoc, { compact: true, streaming: false });
+  assert.ok(
+    refCompletedHtml.includes(
+      '<a href="https://support.plex.tv" target="_blank" rel="noopener noreferrer">reference link</a>',
+    ),
+  );
+});
+
+test("streaming benchmark: block-memoized parsing achieves O(N) scaling and <250ms for 4,000 chars over 200 chunks", () => {
+  const plugins = [remarkGfm];
+
+  function parseChunkWithReactMarkdown(markdown) {
+    return renderToStaticMarkup(
+      React.createElement(ReactMarkdown, { remarkPlugins: plugins }, markdown),
+    );
+  }
+
+  function runFullDocumentBenchmark(doc, chunks) {
+    const step = doc.length / chunks;
+    const perFrame = [];
+    const t0 = performance.now();
+    for (let i = 1; i <= chunks; i += 1) {
+      const slice = doc.slice(0, Math.round(i * step));
+      const f0 = performance.now();
+      parseChunkWithReactMarkdown(slice);
+      perFrame.push(performance.now() - f0);
+    }
+    return { totalMs: performance.now() - t0, perFrame };
+  }
+
+  function runBlockMemoizedBenchmark(doc, chunks) {
+    const step = doc.length / chunks;
+    const memoCache = new Map();
+    const perFrame = [];
+    const t0 = performance.now();
+    for (let i = 1; i <= chunks; i += 1) {
+      const slice = doc.slice(0, Math.round(i * step));
+      const f0 = performance.now();
+      const { completed, tail } = splitStreamingMarkdownBlocks(slice);
+      for (let b = 0; b < completed.length; b += 1) {
+        const block = completed[b];
+        if (memoCache.get(b) !== block) {
+          parseChunkWithReactMarkdown(block);
+          memoCache.set(b, block);
+        }
+      }
+      if (tail) {
+        parseChunkWithReactMarkdown(tail);
+      }
+      perFrame.push(performance.now() - f0);
+    }
+    return { totalMs: performance.now() - t0, perFrame };
+  }
+
+  // Warm up V8 / unified pipeline before timing
+  parseChunkWithReactMarkdown(buildRealisticMarkdown(400));
+
+  const sizes = [
+    { chars: 500, chunks: 25 },
+    { chars: 1000, chunks: 50 },
+    { chars: 2000, chunks: 100 },
+    { chars: 4000, chunks: 200 },
+  ];
+
+  const results = {};
+  for (const { chars, chunks } of sizes) {
+    const doc = buildRealisticMarkdown(chars);
+    const full = runFullDocumentBenchmark(doc, chunks);
+    const memoized = runBlockMemoizedBenchmark(doc, chunks);
+    const last10Full = full.perFrame.slice(-10).reduce((a, b) => a + b, 0) / 10;
+    const last10Memo = memoized.perFrame.slice(-10).reduce((a, b) => a + b, 0) / 10;
+    results[chars] = {
+      fullTotalMs: full.totalMs,
+      memoTotalMs: memoized.totalMs,
+      last10FullMs: last10Full,
+      last10MemoMs: last10Memo,
+    };
+  }
+
+  console.log(
+    "Streaming Markdown benchmark:",
+    JSON.stringify(
+      Object.fromEntries(
+        Object.entries(results).map(([k, v]) => [
+          `${k}ch`,
+          {
+            fullMs: Number(v.fullTotalMs.toFixed(1)),
+            memoMs: Number(v.memoTotalMs.toFixed(1)),
+            speedup: `${(v.fullTotalMs / Math.max(v.memoTotalMs, 0.01)).toFixed(1)}x`,
+            last10FullMs: Number(v.last10FullMs.toFixed(2)),
+            last10MemoMs: Number(v.last10MemoMs.toFixed(2)),
+          },
+        ]),
+      ),
+    ),
+  );
+
+  // Success metric 1: 4,000-character reply over 200 chunks drops under 250 ms
+  assert.ok(
+    results[4000].memoTotalMs < 250,
+    `Expected block-memoized 4,000-char cumulative parse time < 250 ms, got ${results[4000].memoTotalMs.toFixed(1)} ms`,
+  );
+
+  // Success metric 2: Substantial speedup over full-document parsing at 4,000 chars
+  assert.ok(
+    results[4000].memoTotalMs < results[4000].fullTotalMs / 3,
+    `Expected >3x speedup at 4,000 chars (memo=${results[4000].memoTotalMs.toFixed(1)}ms, full=${results[4000].fullTotalMs.toFixed(1)}ms)`,
+  );
+
+  // Success metric 3: Linear O(N) scaling when doubling from 2,000 to 4,000 chars (ratio ~2x, well below O(N^2) ~3.5-4x)
+  const memoGrowth2kTo4k = results[4000].memoTotalMs / Math.max(results[2000].memoTotalMs, 0.1);
+  assert.ok(
+    memoGrowth2kTo4k < 2.6,
+    `Expected linear O(N) growth from 2,000 to 4,000 chars (<2.6x), got ${memoGrowth2kTo4k.toFixed(2)}x`,
+  );
+
+  // Success metric 4: Per-frame parse time during the final 10 chunks stays flat (<= 2.5 ms)
+  assert.ok(
+    results[4000].last10MemoMs < 2.5,
+    `Expected flat per-frame parse time (<2.5 ms) during final 10 chunks at 4,000 chars, got ${results[4000].last10MemoMs.toFixed(2)} ms`,
+  );
+});

@@ -395,6 +395,8 @@ function autosizeTextarea(el: HTMLTextAreaElement | null): void {
   el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
 }
 
+const STREAM_FLUSH_INTERVAL_MS = 64;
+
 const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean }) {
   const { t, i18n } = useTranslation();
   const { user, refresh } = useAuth();
@@ -477,12 +479,16 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const locationRef = useRef(location);
   locationRef.current = location;
 
-  // rAF-batched SSE text buffer and scroll/auto-scroll frame handles.
+  // Throttled SSE text buffer and scroll/auto-scroll frame handles.
   const pendingTextRef = useRef<{ messageId: string; text: string } | null>(null);
   const textFlushRafRef = useRef<number | null>(null);
+  const textFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTextFlushAtRef = useRef(0);
   const scrollRafRef = useRef<number | null>(null);
   const autoScrollRafRef = useRef<number | null>(null);
   const pendingScrollRestoreRef = useRef(false);
+  const showJumpToLatestRef = useRef(showJumpToLatest);
+  showJumpToLatestRef.current = showJumpToLatest;
 
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
 
@@ -642,6 +648,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   }, []);
 
   const cancelScheduledTextFlush = useCallback(() => {
+    if (textFlushTimerRef.current !== null) {
+      clearTimeout(textFlushTimerRef.current);
+      textFlushTimerRef.current = null;
+    }
     if (textFlushRafRef.current !== null) {
       cancelAnimationFrame(textFlushRafRef.current);
       textFlushRafRef.current = null;
@@ -663,6 +673,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       }
       const { messageId, text } = pending;
       pendingTextRef.current = null;
+      lastTextFlushAtRef.current = performance.now();
       patchMessageById(messageId, (m) => ({
         ...m,
         isThinking: false,
@@ -674,12 +685,28 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   );
 
   const scheduleTextFlush = useCallback(() => {
-    if (!activeRef.current || textFlushRafRef.current !== null) return;
-    textFlushRafRef.current = requestAnimationFrame(() => {
-      textFlushRafRef.current = null;
-      if (!activeRef.current) return;
-      flushPendingText();
-    });
+    if (
+      !activeRef.current ||
+      textFlushTimerRef.current !== null ||
+      textFlushRafRef.current !== null
+    ) {
+      return;
+    }
+    const elapsed = performance.now() - lastTextFlushAtRef.current;
+    const remaining = STREAM_FLUSH_INTERVAL_MS - elapsed;
+    if (remaining <= 0) {
+      textFlushRafRef.current = requestAnimationFrame(() => {
+        textFlushRafRef.current = null;
+        if (!activeRef.current) return;
+        flushPendingText();
+      });
+    } else {
+      textFlushTimerRef.current = setTimeout(() => {
+        textFlushTimerRef.current = null;
+        if (!activeRef.current) return;
+        flushPendingText();
+      }, remaining);
+    }
   }, [flushPendingText]);
 
   // Cancel any pending rAF handles on unmount.
@@ -735,9 +762,16 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   }, [messages]);
 
   // Keep the newest message in view as tokens stream in if already near the
-  // bottom. Layout reads and writes are batched into one rAF per commit.
+  // bottom. Skip layout reads and writes completely when the user has scrolled
+  // away from the bottom.
   useEffect(() => {
     if (!activeRef.current || messages.length === 0) return;
+    if (!followRef.current && !nearBottomRef.current) {
+      if (!showJumpToLatestRef.current) {
+        setShowJumpToLatest(true);
+      }
+      return;
+    }
     if (autoScrollRafRef.current !== null) {
       cancelAnimationFrame(autoScrollRafRef.current);
     }
@@ -745,13 +779,21 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       autoScrollRafRef.current = null;
       const el = scrollRef.current;
       if (!el || !activeRef.current || messagesRef.current.length === 0) return;
+      if (!followRef.current && !nearBottomRef.current) {
+        if (!showJumpToLatestRef.current) {
+          setShowJumpToLatest(true);
+        }
+        return;
+      }
       const { scrollHeight, scrollTop, clientHeight } = el;
       const isNearBottom = scrollHeight - scrollTop - clientHeight < 220;
       if (followRef.current) {
         followRef.current = false;
+        nearBottomRef.current = true;
         el.scrollTo({ top: scrollHeight, behavior: "smooth" });
         setShowJumpToLatest((prev) => (prev ? false : prev));
       } else if (isNearBottom) {
+        nearBottomRef.current = true;
         if (isBusy()) {
           el.scrollTop = scrollHeight;
         } else {
@@ -761,6 +803,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           });
         }
       } else {
+        nearBottomRef.current = false;
         setShowJumpToLatest((prev) => (prev ? prev : true));
       }
     });
@@ -803,6 +846,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     setImageError(null);
     setShowHistory(false);
     setShowJumpToLatest(false);
+    nearBottomRef.current = true;
+    savedScrollRef.current = 0;
     scrollRef.current?.scrollTo({ top: 0 });
   }, [abortRequest, cancelScheduledTextFlush]);
 
@@ -853,6 +898,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const jumpToLatest = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
+    nearBottomRef.current = true;
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     setShowJumpToLatest(false);
   }, []);
@@ -2675,7 +2721,8 @@ export const MessageBubble = memo(function MessageBubble({
         message.retryOpenConversationId != null ||
         message.retryEscalation != null),
   );
-  const showCopy = Boolean(cleanContent) && !(isLatestAssistant && isBusy);
+  const isStreaming = Boolean(isLatestAssistant && isBusy);
+  const showCopy = Boolean(cleanContent) && !isStreaming;
 
   return (
     <motion.div
@@ -2750,7 +2797,9 @@ export const MessageBubble = memo(function MessageBubble({
               <div className="prose-hub prose-chat whitespace-pre-wrap">{cleanContent}</div>
             }
           >
-            <Markdown compact>{cleanContent}</Markdown>
+            <Markdown compact streaming={isStreaming}>
+              {cleanContent}
+            </Markdown>
           </Suspense>
           {showCopy && <CopyMessageButton text={cleanContent} />}
         </div>
