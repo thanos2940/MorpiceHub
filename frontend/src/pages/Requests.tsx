@@ -227,7 +227,7 @@ export default function RequestsPage() {
     }
   }, []);
 
-  const fetchRequests = useCallback(async () => {
+  const fetchMyRequests = useCallback(async () => {
     try {
       const res = await api.myRequests();
       setRequests(res.requests);
@@ -241,15 +241,21 @@ export default function RequestsPage() {
     } finally {
       setLoading(false);
     }
-    void fetchMySubtitles();
-    void fetchLeavingSoon();
-  }, [fetchMySubtitles, fetchLeavingSoon]);
+  }, []);
+
+  const refreshAll = useCallback(async () => {
+    await Promise.allSettled([
+      fetchMyRequests(),
+      fetchMySubtitles(),
+      fetchLeavingSoon(),
+    ]);
+  }, [fetchMyRequests, fetchMySubtitles, fetchLeavingSoon]);
 
   const handleManualRefresh = async () => {
     if (refreshing) return;
     setRefreshing(true);
     try {
-      await fetchRequests();
+      await refreshAll();
     } finally {
       setRefreshing(false);
     }
@@ -294,11 +300,18 @@ export default function RequestsPage() {
   const hasMovingRequest = requests.some(
     (r) => r.status === "downloading" || r.status === "stuck",
   );
-  usePolling(fetchRequests, {
+  usePolling(fetchMyRequests, {
     activeMs: POLL_INTERVAL,
     idleMs: IDLE_POLL_INTERVAL,
     isActive: hasMovingRequest,
   });
+
+  // Load supplementary subtitle badges and Leaving Soon items once on mount
+  // in parallel with usePolling's initial fetchMyRequests() run.
+  useEffect(() => {
+    void fetchMySubtitles();
+    void fetchLeavingSoon();
+  }, [fetchMySubtitles, fetchLeavingSoon]);
 
   // Debounced search on Discover
   useEffect(() => {
@@ -385,7 +398,7 @@ export default function RequestsPage() {
           createdNew: isCreatedNew,
           monitored: true,
         });
-        void fetchRequests();
+        void fetchMyRequests();
       } else if (res.blocked_by_limit || res.status === "quota_exceeded") {
         setToast({
           id: `${Date.now()}-${id}`,
@@ -470,7 +483,7 @@ export default function RequestsPage() {
           badge: t("requests.watchlistBadge"),
         });
       }
-      void fetchRequests();
+      void fetchMyRequests();
     } catch (err: unknown) {
       console.error("Create request failed:", err);
       let diagnosticDetail = "";
@@ -507,7 +520,7 @@ export default function RequestsPage() {
         title: t("requests.cancelSuccess"),
         message: cancelledTitle,
       });
-      void fetchRequests();
+      void fetchMyRequests();
     } catch (err) {
       console.error("Cancel request failed:", err);
       setCancelError(t("requests.failedToCancel"));
@@ -533,7 +546,7 @@ export default function RequestsPage() {
         title: t("requests.watchlistRemovedTitle"),
         message: t("requests.watchlistRemovedToast", { title: item.title }),
       });
-      void fetchRequests();
+      void fetchMyRequests();
     } catch (err) {
       setToast({
         id: `wl-rm-err-${Date.now()}-${ratingKey}`,
@@ -713,7 +726,7 @@ export default function RequestsPage() {
 
   return (
     <div className="pb-tabbar">
-      <PullToRefresh onRefresh={fetchRequests} />
+      <PullToRefresh onRefresh={refreshAll} />
       <NavBar
         title={t("requests.title")}
         large
@@ -992,7 +1005,7 @@ export default function RequestsPage() {
                   action={
                     <button
                       type="button"
-                      onClick={() => void fetchRequests()}
+                      onClick={() => void fetchMyRequests()}
                       className="btn btn-gray"
                     >
                       {t("common.retry")}
