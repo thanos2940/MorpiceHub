@@ -1,0 +1,594 @@
+"""Tests for LLM tool payload compaction across agent handlers and Gemini serialization."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+
+import pytest
+import respx
+from sqlmodel import Session
+
+from app.agent import handlers
+from app.agent.gemini import FunctionCall, function_result_payload
+from app.agent.handlers import ToolContext
+from app.agent.tools import get_tools_for_user
+from app import subtitles
+from app.integrations.arr import radarr
+from app.integrations.plex_discover import plex_discover
+from app.integrations.pulsarr import pulsarr
+from app.integrations.qbittorrent import qbittorrent
+from app.integrations.tautulli import normalise_session, tautulli
+from app.models import Conversation, Escalation, EscalationStatus, User
+from app.security import encrypt_token
+
+
+def _llm_json(result: dict) -> str:
+    """Simulate loop.py popping UI-only keys and serializing via function_result_payload."""
+    copy = dict(result)
+    copy.pop("_widgets", None)
+    copy.pop("_options", None)
+    copy.pop("confirmation", None)
+    call = FunctionCall(id="call_test", name="test_tool", arguments={})
+    return function_result_payload(call, copy)["result"][0]["text"]
+
+
+def test_function_result_payload_uses_compact_json():
+    call = FunctionCall(id="call_compact", name="check_media", arguments={})
+    payload = function_result_payload(
+        call,
+        {"found": True, "items": [{"title": "Dune", "year": 2021}], "count": 1},
+    )
+    text = payload["result"][0]["text"]
+    assert text == '{"found":true,"items":[{"title":"Dune","year":2021}],"count":1}'
+    assert ": " not in text
+    assert ", " not in text
+    assert json.loads(text)["found"] is True
+
+
+def test_search_guides_tool_schema_supports_optional_guide_id(viewer: User):
+    schema = next(t for t in get_tools_for_user(viewer) if t["name"] == "search_guides")
+    props = schema["parameters"]["properties"]
+    assert "guide_id" in props
+    assert "query" in props
+    assert "required" not in schema["parameters"] or "query" not in schema["parameters"]["required"]
+
+
+async def test_search_guides_direct_guide_id_and_query_compaction(db: Session, viewer: User):
+    ctx = ToolContext(user=viewer, session=db)
+
+    # 1. Direct guide_id lookup returns a single guide with full content.
+    direct = await handlers.search_guides(ctx, guide_id="subtitles")
+    assert len(direct["guides"]) == 1
+    assert direct["guides"][0]["id"] == "subtitles"
+    assert direct["guides"][0]["content"]
+    assert len(_llm_json(direct)) < 6000  # single guide instead of ~8,912 chars across 3 guides
+
+    # 2. Backward-compatible query-only lookup returns full body ONLY for the top match;
+    # secondary matches include id, title, and summary only (no full content).
+    by_query = await handlers.search_guides(ctx, query="plex subtitles library")
+    assert len(by_query["guides"]) >= 1
+    assert "content" in by_query["guides"][0]
+    for secondary in by_query["guides"][1:]:
+        assert set(secondary.keys()) == {"id", "title", "summary"}
+        assert "content" not in secondary
+
+    # 3. Unknown guide_id falls back to query if provided, or returns empty guides otherwise.
+    fallback = await handlers.search_guides(ctx, guide_id="does-not-exist", query="subtitles")
+    assert len(fallback["guides"]) >= 1
+    assert "content" in fallback["guides"][0]
+
+    empty = await handlers.search_guides(ctx, guide_id="does-not-exist")
+    assert empty["guides"] == []
+    assert "_options" in empty
+
+
+@respx.mock
+async def test_prepare_download_media_blocked_by_limit_compacts_quota_and_preserves_widget(
+    monkeypatch, db: Session
+):
+    user = User(
+        plex_uuid="uuid-limit-compact",
+        plex_user_id="501",
+        username="maria",
+        tautulli_user_id="501",
+        pulsarr_user_id="pul-501",
+        plex_token_encrypted=encrypt_token("tok-501"),
+        locale="en",
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    ctx = ToolContext(user=user, session=db)
+
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "rk")
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test:3003")
+    monkeypatch.setattr(pulsarr, "api_key", "pk")
+
+    watchlist_items = [
+        {
+            "title": f"Watchlisted Movie {i}",
+            "contentType": "movie",
+            "ratingKey": f"rk-{i}",
+            "status": "quota_exceeded",
+            "year": 2020 + (i % 5),
+        }
+        for i in range(15)
+    ]
+
+    respx.get("http://radarr.test:7878/api/v3/movie/lookup").respond(
+        json=[{"title": "Future Film", "year": 2026, "tmdbId": 9991}]
+    )
+    respx.get("http://radarr.test:7878/api/v3/movie").respond(json=[])
+    respx.get("http://pulsarr.test:3003/v1/quota/users/pul-501/status", params={"contentType": "movie"}).respond(
+        json={"quotaStatus": {"currentUsage": 3, "quotaLimit": 3, "exceeded": True}}
+    )
+    respx.get("http://pulsarr.test:3003/v1/quota/users/pul-501/status", params={"contentType": "show"}).respond(
+        json={"quotaStatus": None}
+    )
+    respx.get("http://pulsarr.test:3003/v1/quota/users/pul-501/pending-held-count").respond(
+        json={"movieCount": 2, "showCount": 0}
+    )
+    respx.get("http://pulsarr.test:3003/v1/users/pul-501/watchlist").respond(
+        json={"data": {"items": watchlist_items}}
+    )
+
+    result = await handlers.prepare_download_media(ctx, title="Future Film", media_type="movie")
+    assert result["ok"] is False
+    assert result["blocked_by_limit"] is True
+
+    # Full enriched watchlist stays inside _widgets.
+    assert len(result["_widgets"]) == 1
+    widget = result["_widgets"][0]
+    assert widget["kind"] == "quota_watchlist"
+    assert len(widget["items"]) == 15
+
+    # LLM payload uses compact quota without watchlist_items/pending_items or null noise.
+    assert "watchlist_items" not in result["quota"]
+    assert "pending_items" not in result["quota"]
+    assert "command_name" not in result
+    assert "show" not in result["quota"]  # null meter omitted
+
+    llm_text = _llm_json(result)
+    assert len(llm_text) < 500, f"Expected <500 chars, got {len(llm_text)}: {llm_text}"
+
+
+async def test_prepare_request_media_compacts_top_level_candidates_and_preserves_confirmation(
+    monkeypatch, db: Session
+):
+    user = User(
+        plex_uuid="uuid-req-compact",
+        plex_user_id="502",
+        username="kostas",
+        tautulli_user_id="502",
+        plex_token_encrypted=encrypt_token("tok-502"),
+        locale="en",
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    ctx = ToolContext(user=user, session=db)
+
+    full_candidates = [
+        {
+            "title": f"Dune Candidate {i}",
+            "year": 2020 + i,
+            "media_type": "movie",
+            "rating_key": f"rk-dune-{i}",
+            "guid": f"plex://movie/5d776825880197001ec90{i}",
+            "thumb": f"https://metadata-static.plex.tv/posters/dune-{i}.jpg",
+            "summary": "A long synopsis of the desert planet Arrakis. " * 7,
+        }
+        for i in range(5)
+    ]
+
+    async def fake_search(*_args, **_kwargs):
+        return full_candidates
+
+    monkeypatch.setattr(plex_discover, "search", fake_search)
+
+    result = await handlers.prepare_request_media(ctx, title="Dune", media_type="movie")
+
+    # Confirmation card keeps all 5 full Plex Discover objects intact.
+    assert result["confirmation"]["kind"] == "request_media"
+    assert result["confirmation"]["candidates"] == full_candidates
+    assert result["confirm_button_label"] == "Add to Watchlist"
+
+    # Top-level candidates for Gemini are compact references only.
+    assert len(result["candidates"]) == 5
+    for c in result["candidates"]:
+        assert set(c.keys()) == {"title", "year", "media_type"}
+        assert "summary" not in c
+        assert "guid" not in c
+        assert "rating_key" not in c
+        assert "thumb" not in c
+
+    llm_text = _llm_json(result)
+    assert len(llm_text) < 700  # vs >2,800 chars with full Discover candidate objects
+
+
+async def test_check_subtitles_bounds_24_episode_season_and_preserves_widget(
+    monkeypatch, db: Session, viewer: User
+):
+    ctx = ToolContext(user=viewer, session=db)
+
+    async def fake_find(*_args, **_kwargs):
+        return [
+            {
+                "media_type": "show",
+                "title": "Severance",
+                "year": 2022,
+                "tmdb_id": None,
+                "tvdb_id": 371980,
+                "poster": "https://img.test/sev.jpg",
+            }
+        ]
+
+    episodes = []
+    for ep in range(1, 25):
+        if ep <= 14:
+            episodes.append(
+                {
+                    "season": 1,
+                    "episode": ep,
+                    "state": "available",
+                    "origin": "other" if ep == 1 else "omnisub",
+                    "source": "external",
+                    "detail": "",
+                }
+            )
+        elif ep <= 20:
+            episodes.append(
+                {
+                    "season": 1,
+                    "episode": ep,
+                    "state": "requestable",
+                    "source": "english",
+                    "detail": "",
+                }
+            )
+        elif ep <= 22:
+            episodes.append(
+                {
+                    "season": 1,
+                    "episode": ep,
+                    "state": "in_progress",
+                    "detail": "translating",
+                    "queue_position": ep - 20,
+                }
+            )
+        else:
+            episodes.append(
+                {
+                    "season": 1,
+                    "episode": ep,
+                    "state": "unavailable",
+                    "source": "image_only",
+                    "detail": "image_only",
+                }
+            )
+
+    async def fake_lookup(*_args, **_kwargs):
+        return {"language": "el", "episodes": episodes, "summary": {"total": 24}}
+
+    monkeypatch.setattr(subtitles, "find_library_titles", fake_find)
+    monkeypatch.setattr(subtitles, "lookup", fake_lookup)
+    monkeypatch.setattr("app.integrations.omnisub.omnisub.base_url", "http://omnisub.test:9000")
+    monkeypatch.setattr("app.integrations.omnisub.omnisub.api_key", "key")
+
+    result = await handlers.check_subtitles(ctx, title="Severance", season=1)
+
+    # Widget counts remain complete across all 24 episodes.
+    widget = result["_widgets"][0]
+    assert widget["kind"] == "subtitles_status"
+    assert widget["available_count"] == 14
+    assert widget["requestable_count"] == 6
+    assert widget["in_progress_count"] == 2
+    assert widget["unavailable_count"] == 2
+    assert widget["summary_note"]
+
+    # LLM payload is bounded and includes counts, can_redo, and distinct reasons.
+    assert result["total_episodes"] == 24
+    assert result["status_counts"] == {
+        "available": 14,
+        "requestable": 6,
+        "in_progress": 2,
+        "unavailable": 2,
+    }
+    assert result["can_redo"] is True
+    assert result["can_redo_count"] >= 1
+    assert result["reasons"]
+    assert len(result["episodes"]) == 6
+    assert result["episodes_truncated"] is True
+    # Actionable episodes (in_progress, unavailable) are prioritized in the sample.
+    sampled_statuses = {e["status"] for e in result["episodes"]}
+    assert "in_progress" in sampled_statuses
+    assert "unavailable" in sampled_statuses
+
+    llm_text = _llm_json(result)
+    assert len(llm_text) < 2000
+
+
+async def test_get_download_status_caps_non_stuck_but_keeps_all_stuck_and_widget(
+    monkeypatch, db: Session, viewer: User
+):
+    ctx = ToolContext(user=viewer, session=db)
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb.test:8080")
+    monkeypatch.setattr(qbittorrent, "username", "admin")
+    monkeypatch.setattr(qbittorrent, "password", "pass")
+
+    downloads = [
+        {
+            "name": f"Active.Movie.{i}.2025.2160p.mkv",
+            "title": f"Active Movie {i}",
+            "progress": 10.0 + i,
+            "download_speed_human": "2.5 MB/s",
+            "upload_speed_human": "100 KB/s",
+            "eta_human": "15m",
+            "state": "downloading",
+            "stuck": False,
+        }
+        for i in range(18)
+    ] + [
+        {
+            "name": "Stuck.Movie.One.mkv",
+            "title": "Stuck Movie One",
+            "progress": 99.0,
+            "download_speed_human": "0 B/s",
+            "upload_speed_human": "0 B/s",
+            "eta_human": "∞",
+            "state": "stalledDL",
+            "stuck": True,
+            "stuck_reason": "no_seeds",
+            "stuck_message": "Nobody is sharing this release right now.",
+            "needs_owner": True,
+            "stuck_for_seconds": 7200,
+        },
+        {
+            "name": "Stuck.Movie.Two.mkv",
+            "title": "Stuck Movie Two",
+            "progress": 42.0,
+            "download_speed_human": "0 B/s",
+            "upload_speed_human": "0 B/s",
+            "eta_human": "∞",
+            "state": "pausedDL",
+            "stuck": True,
+            "stuck_reason": "import_failed",
+            "stuck_message": "The finished file could not be imported automatically.",
+            "needs_owner": True,
+            "stuck_for_seconds": 3600,
+        },
+    ]
+
+    async def fake_tel(_user):
+        return {
+            "available": True,
+            "total_download_speed_human": "45.0 MB/s",
+            "downloads": downloads,
+        }
+
+    monkeypatch.setattr("app.integrations.downloads.get_filtered_download_telemetry", fake_tel)
+
+    result = await handlers.get_download_status(ctx)
+
+    # _widgets keeps ALL 20 items.
+    assert result["_widgets"][0]["kind"] == "downloads"
+    assert len(result["_widgets"][0]["items"]) == 20
+
+    # LLM payload caps non-stuck to 5 but includes BOTH stuck items with stuck_explanation.
+    assert result["count"] == 20
+    assert result["stuck_count"] == 2
+    assert result["total_download_speed"] == "45.0 MB/s"
+    assert result["omitted_active_count"] == 13
+    assert len(result["active_downloads"]) == 7
+
+    stuck_names = {d["name"] for d in result["active_downloads"] if d.get("stuck")}
+    assert stuck_names == {"Stuck Movie One", "Stuck Movie Two"}
+    for d in result["active_downloads"]:
+        if d.get("stuck"):
+            assert d["stuck_explanation"]
+            assert d["needs_owner"] is True
+    assert result["note"]
+
+
+async def test_playback_and_admin_live_sessions_compact_llm_and_preserve_widgets(
+    monkeypatch, db: Session, viewer: User, owner: User
+):
+    raw_tautulli_session = {
+        "session_key": "sess-999",
+        "state": "playing",
+        "progress_percent": "42",
+        "player": "Apple TV 4K",
+        "product": "Plex for Apple TV",
+        "platform": "tvOS",
+        "location": "wan",
+        "bandwidth": "18500",
+        "stream_bitrate": "12400",
+        "quality_profile": "Original",
+        "video_full_resolution": "4k",
+        "stream_video_full_resolution": "1080p",
+        "video_codec": "hevc",
+        "stream_video_codec": "h264",
+        "audio_codec": "truehd",
+        "audio_channels": "8",
+        "video_decision": "transcode",
+        "audio_decision": "transcode",
+        "subtitle_decision": "burn",
+        "transcode_decision": "transcode",
+        "transcode_hw_encoding": "1",
+        "transcode_throttled": "0",
+        "transcode_speed": "0.85",
+        "media_type": "movie",
+        "full_title": "Dune: Part Two",
+        "friendly_name": "nikos",
+        "user_id": "1001",
+    }
+    normalised = normalise_session(raw_tautulli_session, include_identity=True)
+
+    # 1. Viewer get_my_playback
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli.test:8181")
+    monkeypatch.setattr(tautulli, "api_key", "tk")
+
+    async def fake_user_sessions(_tuid):
+        return [normalised]
+
+    monkeypatch.setattr(tautulli, "get_user_sessions", fake_user_sessions)
+
+    viewer_ctx = ToolContext(user=viewer, session=db)
+    pb = await handlers.get_my_playback(viewer_ctx)
+
+    assert pb["_widgets"][0]["kind"] == "playback"
+    assert pb["_widgets"][0]["title"] == "Dune: Part Two"
+    assert pb["_widgets"][0]["guide_id"] == "subtitles"
+
+    compact_pb = pb["sessions"][0]
+    assert compact_pb["title"] == "Dune: Part Two"
+    assert compact_pb["is_transcoding"] is True
+    assert compact_pb["severity"] == "problem"
+    assert compact_pb["transcode_speed"] == 0.85
+    assert compact_pb["reasons"]
+    assert "session_key" not in compact_pb
+    assert "user_id" not in compact_pb
+    assert "quality_profile" not in compact_pb
+
+    # 2. Admin admin_get_live_sessions
+    async def fake_activity():
+        return {"sessions": [raw_tautulli_session]}
+
+    async def fake_load():
+        return {"stream_count": 1, "transcode_count": 1, "total_bandwidth_kbps": 18500}
+
+    monkeypatch.setattr(tautulli, "get_activity", fake_activity)
+    monkeypatch.setattr(tautulli, "get_server_load", fake_load)
+
+    admin_ctx = ToolContext(user=owner, session=db)
+    live = await handlers.admin_get_live_sessions(admin_ctx)
+
+    # Widget retains full normalise_session() dict.
+    assert live["_widgets"][0]["kind"] == "admin_sessions"
+    assert live["_widgets"][0]["sessions"][0] == normalised
+
+    # LLM session is compact but keeps technical fields for admin.
+    admin_s = live["sessions"][0]
+    assert admin_s["user"] == "nikos"
+    assert admin_s["bandwidth_kbps"] == 18500
+    assert admin_s["stream_bitrate_kbps"] == 12400
+    assert admin_s["source_resolution"] == "4k"
+    assert admin_s["stream_resolution"] == "1080p"
+    assert admin_s["video_decision"] == "transcode"
+    assert admin_s["audio_decision"] == "transcode"
+    assert admin_s["subtitle_decision"] == "burn"
+    assert admin_s["transcode_speed"] == 0.85
+    assert admin_s["reasons"]
+    assert "session_key" not in admin_s
+    assert "user_id" not in admin_s
+    assert "quality_profile" not in admin_s
+
+
+async def test_admin_get_escalations_caps_rows_omits_nulls_and_truncates_text(
+    db: Session, viewer: User, owner: User
+):
+    conv = Conversation(user_id=viewer.id or 1, title="Playback issue")
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+
+    now = datetime.now(timezone.utc)
+    for i in range(50):
+        is_resolved = i % 2 == 0
+        esc = Escalation(
+            user_id=viewer.id or 1,
+            conversation_id=conv.id,
+            summary=f"Ticket {i}: " + ("Playback stutters badly on 4K HDR content. " * 8),
+            status=EscalationStatus.RESOLVED if is_resolved else EscalationStatus.OPEN,
+            admin_reply=("Checked Tautulli and adjusted transcoder buffer settings. " * 6)
+            if is_resolved
+            else None,
+            replied_at=(now - timedelta(hours=i)) if is_resolved else None,
+            created_at=now - timedelta(minutes=i),
+        )
+        db.add(esc)
+    db.commit()
+
+    ctx = ToolContext(user=owner, session=db)
+    result = await handlers.admin_get_escalations(ctx)
+
+    assert result["count"] == 15
+    assert len(result["escalations"]) == 15
+    assert result["truncated"] is True
+
+    for item in result["escalations"]:
+        assert "conversation_id" not in item
+        assert len(item["summary"]) <= 90
+        assert item["summary"].endswith("…")
+        if item["status"] == "open":
+            assert "replied_at" not in item
+            assert "admin_reply" not in item
+        else:
+            assert "replied_at" in item
+            assert len(item["admin_reply"]) <= 60
+            assert item["admin_reply"].endswith("…")
+
+    llm_text = _llm_json(result)
+    assert len(llm_text) < 4000, f"Expected <4000 chars, got {len(llm_text)}"
+
+
+async def test_admin_get_all_quotas_filters_unmetered_and_caps_users(
+    monkeypatch, db: Session, owner: User
+):
+    fake_users = []
+    # 30 metered users (3 exceeded) + 20 unmetered users
+    for i in range(30):
+        exceeded = i < 3
+        fake_users.append(
+            {
+                "user_id": i + 1,
+                "username": f"metered_{i:02d}",
+                "pulsarr_user_id": f"pul-{i}",
+                "can_request": True,
+                "quota": {
+                    "movie": {"used": 3 if exceeded else 1, "limit": 3, "exceeded": exceeded, "reset_date": None},
+                    "show": None,
+                    "any_exceeded": exceeded,
+                    "movie_exceeded": exceeded,
+                    "show_exceeded": False,
+                    "watchlist_items": [{"title": "Should be stripped"}],
+                    "pending_items": [{"title": "Should be stripped"}],
+                },
+            }
+        )
+    for i in range(20):
+        fake_users.append(
+            {
+                "user_id": 100 + i,
+                "username": f"unmetered_{i:02d}",
+                "pulsarr_user_id": None,
+                "can_request": True,
+                "quota": None,
+            }
+        )
+
+    async def fake_admin_quotas(_user, _session):
+        return {"configured": True, "users": fake_users}
+
+    monkeypatch.setattr("app.routers.admin.admin_quotas", fake_admin_quotas)
+
+    ctx = ToolContext(user=owner, session=db)
+    result = await handlers.admin_get_all_quotas(ctx)
+
+    assert result["configured"] is True
+    assert result["total_users"] == 50
+    assert result["unmetered_users_count"] == 20
+    assert result["count"] == 30
+    assert result["truncated"] is True
+    assert len(result["users"]) == 25
+
+    # Exceeded users are prioritized first; null fields and watchlist_items are stripped.
+    assert result["users"][0]["quota"]["any_exceeded"] is True
+    for entry in result["users"]:
+        assert "pulsarr_user_id" not in entry
+        assert "user_id" not in entry
+        assert "show" not in entry["quota"]
+        assert "watchlist_items" not in entry["quota"]
+        assert "reset_date" not in entry["quota"]["movie"]

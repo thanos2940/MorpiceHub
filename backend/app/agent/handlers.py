@@ -202,26 +202,105 @@ def _build_quota_watchlist_widget(
     }
 
 
+def _strip_none(mapping: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in mapping.items() if v is not None}
+
+
+def _truncate_text(text: str | None, max_len: int) -> str | None:
+    if text is None:
+        return None
+    cleaned = str(text).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max(1, max_len - 1)].rstrip() + "…"
+
+
 def _compact_quota(limit_summary: dict[str, Any] | None) -> dict[str, Any]:
     if not limit_summary:
         return {"note": "No request limit is set for this user."}
-    out = {
-        k: v
-        for k, v in limit_summary.items()
-        if k not in {"watchlist_items", "pending_items"}
+    out: dict[str, Any] = {
+        "any_exceeded": bool(limit_summary.get("any_exceeded")),
+        "movie_exceeded": bool(limit_summary.get("movie_exceeded")),
+        "show_exceeded": bool(limit_summary.get("show_exceeded")),
     }
-    return {
-        "movie": out.get("movie"),
-        "show": out.get("show"),
-        "any_exceeded": bool(out.get("any_exceeded")),
-        "movie_exceeded": bool(out.get("movie_exceeded")),
-        "show_exceeded": bool(out.get("show_exceeded")),
-        **{
-            k: v
-            for k, v in out.items()
-            if k not in {"movie", "show", "any_exceeded", "movie_exceeded", "show_exceeded"}
-        },
+    for key in ("movie", "show"):
+        meter = limit_summary.get(key)
+        if isinstance(meter, dict):
+            compact_meter = _strip_none(meter)
+            if compact_meter:
+                out[key] = compact_meter
+    for k, v in limit_summary.items():
+        if k in {
+            "watchlist_items",
+            "pending_items",
+            "movie",
+            "show",
+            "any_exceeded",
+            "movie_exceeded",
+            "show_exceeded",
+        }:
+            continue
+        if v is not None:
+            out[k] = v
+    return out
+
+
+def _compact_playback_session(
+    session: dict[str, Any],
+    *,
+    is_admin: bool = False,
+) -> dict[str, Any]:
+    """Project a normalised Tautulli session to a compact diagnostic summary for the LLM."""
+    diag = session.get("diagnosis") or {}
+    reasons = [str(r) for r in (diag.get("reasons") or []) if r]
+    player = session.get("player") or session.get("product")
+    is_transcoding = bool(diag.get("is_transcoding"))
+
+    if is_admin:
+        compact: dict[str, Any] = {
+            "user": session.get("user"),
+            "title": session.get("title"),
+            "player": player,
+            "state": session.get("state"),
+            "location": session.get("location"),
+            "bandwidth_kbps": session.get("bandwidth_kbps"),
+            "stream_bitrate_kbps": session.get("stream_bitrate_kbps"),
+            "source_resolution": session.get("source_resolution"),
+            "stream_resolution": session.get("stream_resolution"),
+            "video_codec": session.get("video_codec"),
+            "audio_codec": session.get("audio_codec"),
+            "decision": diag.get("decision"),
+            "video_decision": diag.get("video_decision"),
+            "audio_decision": diag.get("audio_decision"),
+            "subtitle_decision": diag.get("subtitle_decision"),
+            "is_transcoding": is_transcoding,
+            "hardware_accelerated": diag.get("hardware_accelerated") if is_transcoding else None,
+            "throttled": True if diag.get("throttled") else None,
+            "transcode_speed": diag.get("transcode_speed"),
+            "severity": diag.get("severity"),
+        }
+        if reasons:
+            compact["reasons"] = reasons
+        return _strip_none(compact)
+
+    compact_viewer: dict[str, Any] = {
+        "title": session.get("title"),
+        "player": player,
+        "state": session.get("state"),
+        "progress_percent": session.get("progress_percent"),
+        "source_resolution": session.get("source_resolution"),
+        "stream_resolution": session.get("stream_resolution"),
+        "decision": diag.get("decision"),
+        "is_transcoding": is_transcoding,
+        "severity": diag.get("severity"),
+        "transcode_speed": diag.get("transcode_speed"),
+        "guide_id": _playback_guide_id(session),
     }
+    if reasons:
+        compact_viewer["reasons"] = reasons
+    return _strip_none(compact_viewer)
 
 
 def _pick_exceeded_meter(
@@ -437,7 +516,8 @@ async def get_my_playback(ctx: ToolContext) -> dict:
                 "guide_id": _playback_guide_id(s),
             }
         )
-    out: dict[str, Any] = {"sessions": sessions, "_widgets": widgets}
+    compact_sessions = [_compact_playback_session(s, is_admin=False) for s in sessions]
+    out: dict[str, Any] = {"sessions": compact_sessions, "_widgets": widgets}
     if needs_troubleshoot:
         first_title = sessions[0].get("title") or "Plex"
         out["_options"] = _troubleshoot_options(
@@ -1528,6 +1608,15 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         }
 
     stuck = [d for d in downloads if d.get("stuck")]
+    _max_non_stuck = 5
+    llm_downloads: list[dict[str, Any]] = []
+    non_stuck_included = 0
+    for d in downloads:
+        if d.get("stuck"):
+            llm_downloads.append(d)
+        elif non_stuck_included < _max_non_stuck:
+            llm_downloads.append(d)
+            non_stuck_included += 1
 
     payload: dict[str, Any] = {
         "active_downloads": [
@@ -1539,7 +1628,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
                 "state": d["state"],
                 **_stuck_fields(d),
             }
-            for d in downloads
+            for d in llm_downloads
         ],
         "count": len(downloads),
         "stuck_count": len(stuck),
@@ -1552,6 +1641,8 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
             }
         ],
     }
+    if len(downloads) > len(llm_downloads):
+        payload["omitted_active_count"] = len(downloads) - len(llm_downloads)
     if stuck:
         payload["note"] = _stuck_note(stuck)
         payload["_options"] = _stuck_download_options(ctx.locale, stuck)
@@ -1853,17 +1944,50 @@ async def get_my_requests(ctx: ToolContext) -> dict:
     return out_req
 
 
-async def search_guides(ctx: ToolContext, query: str) -> dict:
+async def search_guides(
+    ctx: ToolContext,
+    query: str | None = None,
+    guide_id: str | None = None,
+) -> dict:
     from app.guides import get_guide, load_guides
 
     primary_locale = (ctx.locale or settings.default_locale or "el").strip().lower()
+    note_follow = "Follow these steps as written. Do not invent extra steps or menu names."
+
+    clean_guide_id = (guide_id or "").strip()
+    if clean_guide_id:
+        direct = get_guide(clean_guide_id, primary_locale)
+        if direct is not None:
+            return {
+                "guides": [
+                    {
+                        "id": direct.id,
+                        "title": direct.title,
+                        "locale": direct.locale,
+                        "content": direct.body,
+                    }
+                ],
+                "note": note_follow,
+            }
+
+    clean_query = (query or "").strip()
+    if not clean_query:
+        return {
+            "guides": [],
+            "note": (
+                "No tutorial covers this. Answer from the other tools if you can, "
+                "or offer to contact the owner."
+            ),
+            "_options": [_escalate_option(ctx.locale)],
+        }
+
     all_locales = sorted({g.locale for g in load_guides().values()} | {"el", "en"})
     ordered_locales = [primary_locale] + [loc for loc in all_locales if loc != primary_locale]
 
     matches: list[Any] = []
     seen_ids: set[str] = set()
     for loc in ordered_locales:
-        for g in search_guide_docs(query, loc, limit=3):
+        for g in search_guide_docs(clean_query, loc, limit=3):
             if g.id in seen_ids:
                 continue
             seen_ids.add(g.id)
@@ -1882,14 +2006,18 @@ async def search_guides(ctx: ToolContext, query: str) -> dict:
             ),
             "_options": [_escalate_option(ctx.locale)],
         }
+
+    top = matches[0]
+    guide_entries: list[dict[str, Any]] = [
+        {"id": top.id, "title": top.title, "locale": top.locale, "content": top.body}
+    ]
+    for secondary in matches[1:]:
+        guide_entries.append(
+            {"id": secondary.id, "title": secondary.title, "summary": secondary.summary}
+        )
     return {
-        "guides": [
-            {"id": g.id, "title": g.title, "locale": g.locale, "content": g.body}
-            for g in matches
-        ],
-        "note": (
-            "Follow these steps as written. Do not invent extra steps or menu names."
-        ),
+        "guides": guide_entries,
+        "note": note_follow,
     }
 
 
@@ -1963,7 +2091,7 @@ def _my_recent_requests(ctx: ToolContext, item: dict) -> list[dict]:
         .limit(12)
     ).all()
     out = []
-    for group in subtitles.group_rows(list(rows))[:4]:
+    for group in subtitles.group_rows(list(rows))[:2]:
         view = subtitles.public_group(group)
         entry: dict[str, Any] = {
             "request_id": view["id"],
@@ -1978,14 +2106,14 @@ def _my_recent_requests(ctx: ToolContext, item: dict) -> list[dict]:
             entry["still_working"] = [
                 {"episode": subtitles.episode_label(e), "stage": e["state"],
                  **({"place_in_line": e["queue_position"]} if e.get("queue_position") else {})}
-                for e in waiting[:10]
+                for e in waiting[:5]
             ]
         failed = [e for e in view["episodes"] if e["state"] in (*subtitles.ERROR_STATES, "unavailable")]
         if failed:
             entry["failed_episodes"] = [
                 {"episode": subtitles.episode_label(e), "state": e["state"],
                  **({"error": e["error"]} if e.get("error") else {})}
-                for e in failed[:10]
+                for e in failed[:5]
             ]
         if view.get("error"):
             entry["error"] = view["error"]
@@ -2096,14 +2224,55 @@ async def check_subtitles(
         )
     else:
         rows = _subtitle_rows(result)
-        payload["episodes"] = rows
-        payload["summary"] = result.get("summary") or {}
         available_count = sum(1 for r in rows if r.get("status") == "available")
         requestable_count = sum(1 for r in rows if r.get("status") == "requestable")
         in_progress_count = sum(
             1 for r in rows if r.get("status") in subtitles.ACTIVE_REQUEST_STATUSES
         )
         unavailable_count = sum(1 for r in rows if r.get("status") == "unavailable")
+        can_redo_count = sum(1 for r in rows if r.get("can_redo"))
+        distinct_reasons = list(
+            dict.fromkeys(str(r["why"]) for r in rows if r.get("why"))
+        )
+
+        status_counts = {
+            k: v
+            for k, v in (
+                ("available", available_count),
+                ("requestable", requestable_count),
+                ("in_progress", in_progress_count),
+                ("unavailable", unavailable_count),
+            )
+            if v > 0
+        }
+        payload["total_episodes"] = len(rows)
+        payload["status_counts"] = status_counts
+        payload["can_redo"] = can_redo_count > 0
+        if can_redo_count > 0:
+            payload["can_redo_count"] = can_redo_count
+        if distinct_reasons:
+            payload["reasons"] = distinct_reasons
+
+        _max_ep_sample = 6
+        if len(rows) <= _max_ep_sample:
+            payload["episodes"] = rows
+        else:
+            def _ep_priority(r: dict[str, Any]) -> int:
+                st = r.get("status")
+                if st in subtitles.ACTIVE_REQUEST_STATUSES:
+                    return 0
+                if st == "unavailable":
+                    return 1
+                if st == "requestable":
+                    return 2
+                if st == "available" and r.get("can_redo"):
+                    return 3
+                return 4
+
+            sampled = sorted(rows, key=_ep_priority)[:_max_ep_sample]
+            payload["episodes"] = sampled
+            payload["episodes_truncated"] = True
+
         if unavailable_count > 0:
             first_why = next((r.get("why") for r in rows if r.get("status") == "unavailable" and r.get("why")), None)
             if first_why:
@@ -2531,22 +2700,16 @@ async def prepare_download_media(
                 "blocked_by_limit": True,
                 "service": service,
                 "title": resolved_title,
-                "quota": limit_summary,
+                "quota": _compact_quota(limit_summary),
                 "_widgets": [widget],
                 "error_diagnosis": (
                     "Έχεις φτάσει το όριο αιτημάτων σου."
                     if el
                     else "You have reached your current request limit."
                 ),
-                "created_new": False,
-                "already_present": False,
-                "search_fired": False,
-                "command_name": None,
-                "monitored": False,
                 "note": (
-                    "User hit their Pulsarr limit. Do NOT force download. Explain they "
-                    "should watch their existing watchlisted items or remove items from "
-                    "their watchlist using the interactive card below."
+                    "User hit their Pulsarr limit. Do NOT force download. Tell them "
+                    "to watch or remove items from their watchlist using the card below."
                 ),
                 "_options": [
                     _opt(
@@ -2732,9 +2895,19 @@ async def prepare_request_media(
         "kind": "request_media",
         "candidates": cand_slice,
     }
+    compact_candidates = [
+        _strip_none(
+            {
+                "title": c.get("title"),
+                "year": c.get("year"),
+                "media_type": c.get("media_type"),
+            }
+        )
+        for c in cand_slice
+    ]
     out: dict[str, Any] = {
         "confirmation": confirmation,
-        "candidates": cand_slice,
+        "candidates": compact_candidates,
         "confirm_button_label": confirm_label,
     }
 
@@ -3707,12 +3880,24 @@ async def admin_get_live_sessions(ctx: ToolContext) -> dict:
         1 for s in sessions if (s.get("diagnosis") or {}).get("is_transcoding")
     )
     widget_title = "Ζωντανές προβολές" if ctx.locale == "el" else "Live streams"
-    return {
+    _max_admin_sessions = 20
+    ordered_for_llm = sorted(
+        sessions,
+        key=lambda s: (
+            0 if (s.get("diagnosis") or {}).get("severity") == "problem" else
+            1 if (s.get("diagnosis") or {}).get("is_transcoding") else 2
+        ),
+    )
+    compact_sessions = [
+        _compact_playback_session(s, is_admin=True)
+        for s in ordered_for_llm[:_max_admin_sessions]
+    ]
+    out: dict[str, Any] = {
         "available": True,
         "active_count": len(sessions),
         "transcoding_count": transcoding_count,
         "server_load": load,
-        "sessions": sessions,
+        "sessions": compact_sessions,
         "_widgets": [
             {
                 "kind": "admin_sessions",
@@ -3722,6 +3907,9 @@ async def admin_get_live_sessions(ctx: ToolContext) -> dict:
             }
         ],
     }
+    if len(sessions) > _max_admin_sessions:
+        out["omitted_sessions_count"] = len(sessions) - _max_admin_sessions
+    return out
 
 
 async def admin_get_server_health(ctx: ToolContext) -> dict:
@@ -3986,21 +4174,48 @@ async def admin_get_all_quotas(ctx: ToolContext) -> dict:
     from app.routers.admin import admin_quotas
 
     res = await admin_quotas(ctx.user, ctx.session)
+    configured = bool(res.get("configured"))
+    raw_users = list(res.get("users") or [])
+    _max_quota_users = 25
+
     compact_users: list[dict[str, Any]] = []
-    for entry in res.get("users") or []:
-        compact_users.append(
-            {
-                **entry,
-                "quota": _compact_quota(entry.get("quota"))
-                if isinstance(entry.get("quota"), dict)
-                else entry.get("quota"),
-            }
+    unmetered_count = 0
+    for entry in raw_users:
+        raw_quota = entry.get("quota")
+        can_request = bool(entry.get("can_request", True))
+        compact_q = _compact_quota(raw_quota) if isinstance(raw_quota, dict) else None
+        has_meter = bool(
+            compact_q and (compact_q.get("movie") is not None or compact_q.get("show") is not None)
         )
-    return {
-        "configured": bool(res.get("configured")),
+        if configured and not has_meter and can_request:
+            unmetered_count += 1
+            continue
+        user_item: dict[str, Any] = {"username": entry.get("username")}
+        if not can_request:
+            user_item["can_request"] = False
+        if compact_q is not None:
+            user_item["quota"] = compact_q
+        compact_users.append(_strip_none(user_item))
+
+    compact_users.sort(
+        key=lambda u: (
+            0 if (u.get("quota") or {}).get("any_exceeded") else 1,
+            0 if u.get("can_request") is False else 1,
+            str(u.get("username") or "").lower(),
+        )
+    )
+    truncated = len(compact_users) > _max_quota_users
+    out_quotas: dict[str, Any] = {
+        "configured": configured,
+        "total_users": len(raw_users),
         "count": len(compact_users),
-        "users": compact_users,
+        "users": compact_users[:_max_quota_users],
     }
+    if unmetered_count > 0:
+        out_quotas["unmetered_users_count"] = unmetered_count
+    if truncated:
+        out_quotas["truncated"] = True
+    return out_quotas
 
 
 async def _find_admin_download_target(
@@ -4262,11 +4477,12 @@ async def admin_get_escalations(
     if ctx.user.role != Role.ADMIN:
         return {"error": "Admin access required."}
 
+    _max_escalations = 15
     stmt = (
         select(Escalation, User)
         .outerjoin(User, col(Escalation.user_id) == col(User.id))
         .order_by(desc(col(Escalation.created_at)))
-        .limit(50)
+        .limit(_max_escalations + 1)
     )
     if status:
         clean_status = status.strip().lower()
@@ -4275,21 +4491,27 @@ async def admin_get_escalations(
             return {"error": f"Invalid escalation status '{status}'. Use open, acknowledged, or resolved."}
         stmt = stmt.where(col(Escalation.status) == clean_status)
 
-    rows = ctx.session.exec(stmt).all()
-    items = [
-        {
+    rows = list(ctx.session.exec(stmt).all())
+    truncated = len(rows) > _max_escalations
+    rows = rows[:_max_escalations]
+    items: list[dict[str, Any]] = []
+    for esc, user in rows:
+        item: dict[str, Any] = {
             "id": esc.id,
             "user": user.username if user else f"user#{esc.user_id}",
-            "summary": esc.summary,
+            "summary": _truncate_text(esc.summary, 90) or "",
             "status": str(getattr(esc.status, "value", esc.status)),
-            "admin_reply": esc.admin_reply,
-            "replied_at": ensure_utc(esc.replied_at).isoformat() if esc.replied_at else None,
-            "created_at": ensure_utc(esc.created_at).isoformat(),
-            "conversation_id": esc.conversation_id,
+            "created_at": ensure_utc(esc.created_at).isoformat(timespec="seconds"),
         }
-        for esc, user in rows
-    ]
-    return {"count": len(items), "escalations": items}
+        if reply := _truncate_text(esc.admin_reply, 60):
+            item["admin_reply"] = reply
+        if esc.replied_at:
+            item["replied_at"] = ensure_utc(esc.replied_at).isoformat(timespec="seconds")
+        items.append(item)
+    out_esc: dict[str, Any] = {"count": len(items), "escalations": items}
+    if truncated:
+        out_esc["truncated"] = True
+    return out_esc
 
 
 async def prepare_admin_reply_escalation(
