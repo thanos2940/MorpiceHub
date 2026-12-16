@@ -174,7 +174,13 @@ export default function App() {
   return (
       <Layout>
       {shouldMountChat && (
-        <div className={onChat ? "flex min-h-0 flex-1 flex-col animate-page-in" : "hidden"}>
+        <div
+          className={
+            onChat
+              ? "flex h-full min-h-0 flex-1 flex-col overflow-hidden animate-page-in"
+              : "hidden"
+          }
+        >
           <ErrorBoundary resetKey={location.pathname}>
             <Suspense fallback={<RouteFallback />}>
               <ChatPage active={onChat} />

@@ -79,12 +79,16 @@
     -webkit-text-size-adjust: 100%;
     text-size-adjust: 100%;
     background-color: var(--color-canvas);
+    overflow: hidden;
+    overscroll-behavior: none;
   }
 
   html,
   body,
   #root {
     height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
   }
 
   body {
@@ -513,6 +517,450 @@
   .glow-field:focus-within {
     background: linear-gradient(120deg, rgb(240 181 138 / 0.9), rgb(255 255 255 / 0.18) 40%, rgb(200 160 200 / 0.7));
     box-shadow: 0 0 0 6px rgb(216 140 90 / 0.08), 0 12px 40px -12px rgb(216 140 90 / 0.45);
+  }
+
+  /* --- Gemini-Live-inspired Chat Composer Aura & Swirling Dots ------------- */
+  /* Strictly compositor-only (transform + opacity) and gated behind
+     prefers-reduced-motion: no-preference so reduced-motion users get a calm
+     static luminous focus/replying cue without spatial movement. */
+  .chat-composer-stage {
+    position: relative;
+  }
+
+  .chat-aura-bloom {
+    position: absolute;
+    inset: -16px -8px -12px;
+    z-index: 0;
+    pointer-events: none;
+    border-radius: 38px;
+    overflow: hidden;
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.95);
+    transition:
+      opacity 480ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 520ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .chat-composer-stage[data-chat-state="focused"] .chat-aura-bloom {
+    opacity: 0.72;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  .chat-composer-stage[data-chat-state="typing"] .chat-aura-bloom {
+    opacity: 0.92;
+    transform: translate3d(0, -1px, 0) scale(1.015);
+  }
+  .chat-composer-stage[data-chat-state="replying"] .chat-aura-bloom {
+    opacity: 1;
+    transform: translate3d(0, -2px, 0) scale(1.025);
+  }
+
+  .chat-aura-orb {
+    position: absolute;
+    top: 50%;
+    height: 155%;
+    width: 56%;
+    border-radius: 9999px;
+    pointer-events: none;
+  }
+  .chat-aura-orb-warm {
+    left: 2%;
+    margin-top: -22%;
+    background: radial-gradient(
+      closest-side,
+      rgb(235 166 118 / 0.42) 0%,
+      rgb(242 114 18 / 0.16) 46%,
+      transparent 78%
+    );
+  }
+  .chat-aura-orb-violet {
+    left: 22%;
+    margin-top: -22%;
+    background: radial-gradient(
+      closest-side,
+      rgb(177 167 227 / 0.36) 0%,
+      rgb(150 110 170 / 0.14) 48%,
+      transparent 78%
+    );
+  }
+  .chat-aura-orb-sky {
+    right: 2%;
+    margin-top: -22%;
+    background: radial-gradient(
+      closest-side,
+      rgb(150 182 221 / 0.34) 0%,
+      rgb(146 199 164 / 0.12) 48%,
+      transparent 78%
+    );
+  }
+
+  .chat-composer-shell {
+    position: relative;
+    z-index: 1;
+    padding: 1.5px;
+    border-radius: 29.5px;
+    overflow: hidden;
+    background-color: rgb(255 248 240 / 0.085);
+    box-shadow:
+      0 12px 32px -12px rgb(0 0 0 / 0.65),
+      inset 0 0.5px 0 rgb(255 255 255 / 0.12);
+    transition:
+      transform 420ms cubic-bezier(0.16, 1, 0.3, 1),
+      background-color 350ms ease,
+      box-shadow 450ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .chat-composer-stage[data-chat-state="focused"] .chat-composer-shell {
+    background-color: rgb(235 166 118 / 0.24);
+    box-shadow:
+      0 14px 36px -12px rgb(216 140 90 / 0.32),
+      0 6px 24px -10px rgb(177 167 227 / 0.22);
+  }
+  .chat-composer-stage[data-chat-state="typing"] .chat-composer-shell {
+    background-color: rgb(235 166 118 / 0.34);
+    box-shadow:
+      0 16px 40px -12px rgb(216 140 90 / 0.42),
+      0 8px 26px -10px rgb(150 182 221 / 0.25);
+  }
+  .chat-composer-stage[data-chat-state="replying"] .chat-composer-shell {
+    background-color: rgb(177 167 227 / 0.28);
+    box-shadow:
+      0 16px 42px -10px rgb(216 140 90 / 0.36),
+      0 8px 30px -10px rgb(150 182 221 / 0.32);
+  }
+
+  .chat-rim-spinner {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 130%;
+    aspect-ratio: 1;
+    translate: -50% -50%;
+    pointer-events: none;
+    opacity: 0;
+    background: conic-gradient(
+      from 0deg,
+      rgb(235 166 118 / 0.92) 0deg,
+      rgb(242 114 18 / 0.58) 46deg,
+      rgb(255 248 240 / 0.1) 108deg,
+      rgb(177 167 227 / 0.85) 178deg,
+      rgb(150 182 221 / 0.82) 238deg,
+      rgb(255 248 240 / 0.1) 298deg,
+      rgb(235 166 118 / 0.92) 360deg
+    );
+    transition: opacity 450ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .chat-composer-stage[data-chat-state="focused"] .chat-rim-spinner {
+    opacity: 0.72;
+  }
+  .chat-composer-stage[data-chat-state="typing"] .chat-rim-spinner {
+    opacity: 0.92;
+  }
+  .chat-composer-stage[data-chat-state="replying"] .chat-rim-spinner {
+    opacity: 1;
+  }
+
+  .chat-top-ribbon {
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    overflow: hidden;
+    opacity: 0;
+    transition: opacity 420ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .chat-composer-stage[data-chat-state="focused"] .chat-top-ribbon {
+    opacity: 0.65;
+  }
+  .chat-composer-stage[data-chat-state="typing"] .chat-top-ribbon {
+    opacity: 0.88;
+  }
+  .chat-composer-stage[data-chat-state="replying"] .chat-top-ribbon {
+    opacity: 1;
+  }
+  .chat-top-ribbon-beam {
+    position: absolute;
+    top: 0;
+    left: 0;
+    height: 1.5px;
+    width: 44%;
+    border-radius: 9999px;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      rgb(235 166 118 / 0.85) 28%,
+      rgb(177 167 227 / 0.9) 55%,
+      rgb(150 182 221 / 0.8) 78%,
+      transparent 100%
+    );
+  }
+
+  /* Swirling luminous dots (Gemini Live inspired orbital figure-8 ribbon). */
+  .swirl-dots {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 44px;
+    height: 18px;
+    flex-shrink: 0;
+  }
+  .swirl-dots-sm {
+    width: 34px;
+    height: 14px;
+  }
+  .swirl-dot {
+    position: absolute;
+    width: 6.5px;
+    height: 6.5px;
+    border-radius: 9999px;
+  }
+  .swirl-dots-sm .swirl-dot {
+    width: 5px;
+    height: 5px;
+  }
+  .swirl-dot-1 {
+    background: radial-gradient(circle at 35% 35%, #fff5ec, #eba676 58%, #d88c5a);
+    box-shadow: 0 0 10px 1px rgb(235 166 118 / 0.65);
+    transform: translate3d(-13px, 0, 0);
+  }
+  .swirl-dot-2 {
+    background: radial-gradient(circle at 35% 35%, #ffeedb, #f27212 62%, #c95a10);
+    box-shadow: 0 0 10px 1px rgb(242 114 18 / 0.55);
+    transform: translate3d(-4.5px, 0, 0);
+  }
+  .swirl-dot-3 {
+    background: radial-gradient(circle at 35% 35%, #f4f1ff, #b1a7e3 60%, #8e82cc);
+    box-shadow: 0 0 10px 1px rgb(177 167 227 / 0.65);
+    transform: translate3d(4.5px, 0, 0);
+  }
+  .swirl-dot-4 {
+    background: radial-gradient(circle at 35% 35%, #eef6ff, #96b6dd 60%, #6d95c7);
+    box-shadow: 0 0 10px 1px rgb(150 182 221 / 0.6);
+    transform: translate3d(13px, 0, 0);
+  }
+  .swirl-dots-sm .swirl-dot-1 { transform: translate3d(-10px, 0, 0); }
+  .swirl-dots-sm .swirl-dot-2 { transform: translate3d(-3.3px, 0, 0); }
+  .swirl-dots-sm .swirl-dot-3 { transform: translate3d(3.3px, 0, 0); }
+  .swirl-dots-sm .swirl-dot-4 { transform: translate3d(10px, 0, 0); }
+
+  .chat-thinking-pill {
+    position: relative;
+    overflow: hidden;
+    background: rgb(255 246 236 / 0.06);
+    box-shadow:
+      inset 0 0 0 1px rgb(255 248 240 / 0.09),
+      inset 0 1px 0 rgb(255 255 255 / 0.09),
+      0 10px 28px -12px rgb(216 140 90 / 0.25);
+  }
+  .chat-thinking-glow {
+    position: absolute;
+    inset: -20% -10%;
+    pointer-events: none;
+    opacity: 0.7;
+    background: radial-gradient(
+      closest-side,
+      rgb(235 166 118 / 0.2) 0%,
+      rgb(177 167 227 / 0.14) 55%,
+      transparent 100%
+    );
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .chat-composer-stage[data-chat-state="focused"] .chat-composer-shell {
+      transform: translate3d(0, -2px, 0);
+    }
+    .chat-composer-stage[data-chat-state="typing"] .chat-composer-shell {
+      transform: translate3d(0, -2.5px, 0);
+    }
+    .chat-composer-stage[data-chat-state="replying"] .chat-composer-shell {
+      transform: translate3d(0, -1.5px, 0);
+    }
+
+    .chat-composer-stage[data-chat-state="focused"] .chat-aura-orb-warm {
+      animation: chat-orb-sway-a 8.4s ease-in-out infinite;
+    }
+    .chat-composer-stage[data-chat-state="focused"] .chat-aura-orb-violet {
+      animation: chat-orb-sway-b 9.6s ease-in-out infinite;
+    }
+    .chat-composer-stage[data-chat-state="focused"] .chat-aura-orb-sky {
+      animation: chat-orb-sway-c 8.8s ease-in-out infinite;
+    }
+
+    .chat-composer-stage[data-chat-state="typing"] .chat-aura-orb-warm {
+      animation: chat-orb-sway-a 6.2s ease-in-out infinite;
+    }
+    .chat-composer-stage[data-chat-state="typing"] .chat-aura-orb-violet {
+      animation: chat-orb-sway-b 7.2s ease-in-out infinite;
+    }
+    .chat-composer-stage[data-chat-state="typing"] .chat-aura-orb-sky {
+      animation: chat-orb-sway-c 6.6s ease-in-out infinite;
+    }
+
+    .chat-composer-stage[data-chat-state="replying"] .chat-aura-orb-warm {
+      animation: chat-orb-sway-a 4.6s ease-in-out infinite;
+    }
+    .chat-composer-stage[data-chat-state="replying"] .chat-aura-orb-violet {
+      animation: chat-orb-sway-b 5.4s ease-in-out infinite;
+    }
+    .chat-composer-stage[data-chat-state="replying"] .chat-aura-orb-sky {
+      animation: chat-orb-sway-c 5s ease-in-out infinite;
+    }
+
+    .chat-composer-stage[data-chat-state="focused"] .chat-rim-spinner {
+      animation: chat-rim-orbit 11s linear infinite;
+    }
+    .chat-composer-stage[data-chat-state="typing"] .chat-rim-spinner {
+      animation: chat-rim-orbit 7.5s linear infinite;
+    }
+    .chat-composer-stage[data-chat-state="replying"] .chat-rim-spinner {
+      animation: chat-rim-orbit 4.8s linear infinite;
+    }
+
+    .chat-composer-stage[data-chat-state="focused"] .chat-top-ribbon-beam {
+      animation: chat-ribbon-glide 6.5s ease-in-out infinite;
+    }
+    .chat-composer-stage[data-chat-state="typing"] .chat-top-ribbon-beam {
+      animation: chat-ribbon-glide 4.8s ease-in-out infinite;
+    }
+    .chat-composer-stage[data-chat-state="replying"] .chat-top-ribbon-beam {
+      animation: chat-ribbon-glide 3.4s ease-in-out infinite;
+    }
+
+    .swirl-dot {
+      animation: chat-dot-swirl 3.6s linear infinite;
+    }
+    .swirl-dots-sm .swirl-dot {
+      animation: chat-dot-swirl-sm 3.2s linear infinite;
+    }
+    .swirl-dot-1 { animation-delay: 0s; }
+    .swirl-dot-2 { animation-delay: -0.9s; }
+    .swirl-dot-3 { animation-delay: -1.8s; }
+    .swirl-dot-4 { animation-delay: -2.7s; }
+    .swirl-dots-sm .swirl-dot-1 { animation-delay: 0s; }
+    .swirl-dots-sm .swirl-dot-2 { animation-delay: -0.8s; }
+    .swirl-dots-sm .swirl-dot-3 { animation-delay: -1.6s; }
+    .swirl-dots-sm .swirl-dot-4 { animation-delay: -2.4s; }
+
+    .chat-thinking-glow {
+      animation: chat-orb-sway-c 4.2s ease-in-out infinite;
+    }
+  }
+
+  @keyframes chat-orb-sway-a {
+    0%, 100% {
+      transform: translate3d(-12%, 2px, 0) scale(0.96);
+    }
+    50% {
+      transform: translate3d(52%, -4px, 0) scale(1.1);
+    }
+  }
+  @keyframes chat-orb-sway-b {
+    0%, 100% {
+      transform: translate3d(26%, -3px, 0) scale(1.06);
+    }
+    50% {
+      transform: translate3d(-34%, 3px, 0) scale(0.92);
+    }
+  }
+  @keyframes chat-orb-sway-c {
+    0%, 100% {
+      transform: translate3d(14%, 3px, 0) scale(0.95);
+    }
+    50% {
+      transform: translate3d(-48%, -3px, 0) scale(1.08);
+    }
+  }
+  @keyframes chat-rim-orbit {
+    from {
+      transform: rotate(0deg);
+    }
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  @keyframes chat-ribbon-glide {
+    0%, 100% {
+      transform: translate3d(-15%, 0, 0);
+      opacity: 0.45;
+    }
+    50% {
+      transform: translate3d(145%, 0, 0);
+      opacity: 1;
+    }
+  }
+  @keyframes chat-dot-swirl {
+    0% {
+      transform: translate3d(-15px, 0, 0) scale(0.76);
+      opacity: 0.65;
+    }
+    12.5% {
+      transform: translate3d(-10px, -3.5px, 0) scale(0.96);
+      opacity: 0.92;
+    }
+    25% {
+      transform: translate3d(0, 0, 0) scale(1.16);
+      opacity: 1;
+    }
+    37.5% {
+      transform: translate3d(10px, 3.5px, 0) scale(0.96);
+      opacity: 0.9;
+    }
+    50% {
+      transform: translate3d(15px, 0, 0) scale(0.74);
+      opacity: 0.62;
+    }
+    62.5% {
+      transform: translate3d(10px, -3.5px, 0) scale(0.92);
+      opacity: 0.86;
+    }
+    75% {
+      transform: translate3d(0, 0, 0) scale(1.04);
+      opacity: 0.96;
+    }
+    87.5% {
+      transform: translate3d(-10px, 3.5px, 0) scale(0.9);
+      opacity: 0.84;
+    }
+    100% {
+      transform: translate3d(-15px, 0, 0) scale(0.76);
+      opacity: 0.65;
+    }
+  }
+  @keyframes chat-dot-swirl-sm {
+    0% {
+      transform: translate3d(-11px, 0, 0) scale(0.76);
+      opacity: 0.65;
+    }
+    12.5% {
+      transform: translate3d(-7px, -2.5px, 0) scale(0.96);
+      opacity: 0.92;
+    }
+    25% {
+      transform: translate3d(0, 0, 0) scale(1.15);
+      opacity: 1;
+    }
+    37.5% {
+      transform: translate3d(7px, 2.5px, 0) scale(0.96);
+      opacity: 0.9;
+    }
+    50% {
+      transform: translate3d(11px, 0, 0) scale(0.74);
+      opacity: 0.62;
+    }
+    62.5% {
+      transform: translate3d(7px, -2.5px, 0) scale(0.92);
+      opacity: 0.86;
+    }
+    75% {
+      transform: translate3d(0, 0, 0) scale(1.04);
+      opacity: 0.96;
+    }
+    87.5% {
+      transform: translate3d(-7px, 2.5px, 0) scale(0.9);
+      opacity: 0.84;
+    }
+    100% {
+      transform: translate3d(-11px, 0, 0) scale(0.76);
+      opacity: 0.65;
+    }
   }
 
   /* Inset grouped list (iOS Settings). Rows separate with a hairline that
