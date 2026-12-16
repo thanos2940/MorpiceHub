@@ -9,7 +9,8 @@
     "account": "Profile",
     "signOut": "Sign out",
     "primaryAria": "Primary",
-    "tabBarAria": "Tabs"
+    "tabBarAria": "Tabs",
+    "skipToContent": "Skip to main content"
   },
   "home": {
     "morning": "Good morning, {{name}}",
@@ -67,7 +68,9 @@
     "guestGuides": "Browse the help guides without signing in",
     "handoffTitle": "Approved in Plex",
     "handoffBody": "Go back to the MorpiceHub app on your Home Screen — it finishes signing in on its own. You can close this window.",
-    "signInHere": "Sign in in this browser instead"
+    "signInHere": "Sign in in this browser instead",
+    "openPlexAgain": "Open Plex Sign-In",
+    "freeAccountNote": "Sign in with the free Plex account that was invited to Morpice."
   },
   "chat": {
     "title": "Assistant",
@@ -84,7 +87,8 @@
       "attachActive": "Attach active stream",
       "transcoding": "Transcoding",
       "directPlay": "Direct Play",
-      "analyzedForStream": "Analyzing active stream: {{title}}"
+      "analyzedForStream": "Analyzing active stream: {{title}}",
+      "defaultTitle": "Plex stream"
     },
     "tools": {
       "get_my_playback": "Checking your stream",
@@ -114,7 +118,8 @@
       "admin_get_escalations": "Loading user reports",
       "admin_reply_escalation": "Preparing reply to report",
       "admin_invite_plex_user": "Preparing Plex invitation",
-      "admin_revert_subtitle_timing": "Preparing subtitle timing revert"
+      "admin_revert_subtitle_timing": "Preparing subtitle timing revert",
+      "rescue_leaving_soon": "Saving title from cleanup"
     },
     "confirm": {
       "requestTitle": "Add this to the server?",
@@ -191,7 +196,11 @@
       "adminRevertTimingTitle": "Revert subtitle timing shift?",
       "adminRevertTimingBlurb": "Shifts the subtitle file back by the opposite offset for everyone.",
       "adminRevertTimingConfirm": "Revert timing",
-      "adminRevertOffset": "Original shift: {{offset}} ms (adjusted by {{user}})"
+      "adminRevertOffset": "Original shift: {{offset}} ms (adjusted by {{user}})",
+      "rescueTitle": "Keep this title on the server?",
+      "rescueBlurb": "It will be excluded from automatic cleanup and stay on Plex.",
+      "rescueConfirm": "Yes, keep it",
+      "closed": "Action closed."
     },
     "widgets": {
       "movie": "Movie",
@@ -326,7 +335,48 @@
       "quotasNotConfigured": "Pulsarr is not configured on this server.",
       "noQuotaLimit": "No request limit configured.",
       "requestsDisabled": "Requests off",
-      "heldRequestsCount": "{{count}} held"
+      "heldRequestsCount": "{{count}} held",
+      "showMoreItems": "Show {{count}} more",
+      "showLessItems": "Show less",
+      "whatsNewPartial": "Could not load {{sources}}.",
+      "whatsNewSources": {
+        "plex": "Plex",
+        "radarr_calendar": "movies calendar",
+        "sonarr_calendar": "series calendar"
+      },
+      "unknownTitle": "Unknown",
+      "playbackState": {
+        "playing": "Playing",
+        "paused": "Paused",
+        "buffering": "Buffering",
+        "stopped": "Stopped"
+      },
+      "playbackReasons": {
+        "buffering": "The stream is currently buffering",
+        "slow_transcode": "The server is transcoding at {{speed}}x, slower than real time, so playback will stall",
+        "subtitles_burned": "Subtitles are being burned into the picture, which forces a full video re-encode",
+        "video_downscaled": "The video is being downscaled from {{source}} to {{target}}, usually because of the quality setting in the Plex app or a bandwidth limit",
+        "video_codec_unsupported": "The {{source}} video track is not supported by this player, so it is being converted to {{target}}",
+        "video_transcoding": "The video track is being converted for this player",
+        "video_remuxed": "The video is being remuxed (repackaged) without re-encoding, which is lightweight and should not cause issues",
+        "audio_transcoding": "The audio track is being converted for this device",
+        "audio_transcoding_codec": "The {{codec}} audio track is being converted for this device",
+        "audio_transcoding_channels": "The audio track ({{channels}} channels) is being converted for this device",
+        "audio_transcoding_codec_channels": "The {{codec}} audio track ({{channels}} channels) is being converted for this device"
+      },
+      "subtitleNotes": {
+        "unavailable_image_subtitles_only": "The file only has picture-based subtitles, which cannot be translated automatically.",
+        "unavailable_no_subtitles": "The file has no subtitles at all to translate from.",
+        "unavailable_no_source_language": "The file has subtitles, but none in English to translate from.",
+        "unavailable_media_unreachable": "The video file could not be read right now.",
+        "unavailable_ffmpeg_unavailable": "The server could not inspect this file.",
+        "unavailable_probe_failed": "The server could not inspect this file.",
+        "unavailable_generic": "There is no subtitle in this file to translate from.",
+        "throughput_quota": "The translator has used up today's limit, so queued episodes are waiting. It continues automatically when the limit resets.",
+        "throughput_quota_until": "The translator has used up today's limit, so queued episodes are waiting. It continues automatically around {{until}} Greek time.",
+        "throughput_paused": "Translations are paused for now; queued episodes will wait until they are resumed.",
+        "throughput_stopped": "The translator is not running right now, so queued episodes are waiting for it to be started."
+      }
     },
     "errors": {
       "assistant_error": "Something went wrong. Please try again.",
@@ -339,7 +389,11 @@
       "escalation_failed": "Couldn't prepare the report for the server owner right now. Try again in a moment.",
       "unauthorized": "Your session expired. Sign in again to continue.",
       "openHelp": "Open Help",
-      "retryEscalation": "Retry escalation"
+      "retryEscalation": "Retry escalation",
+      "rate_limited_countdown": "You've sent a lot of messages. Try again in {{time}}.",
+      "cooldown_ready": "You can try again now.",
+      "generation_stopped": "Response stopped before anything arrived.",
+      "retryIn": "Retry in {{time}}"
     },
     "thinking": "Thinking…",
     "attachImage": "Attach screenshot",
@@ -353,10 +407,13 @@
     "copyFailed": "Copy failed",
     "historyEmpty": "Your conversations will show up here.",
     "historyEmptySheet": "No previous conversations",
-    "historySwipeHint": "Swipe a conversation left to delete it.",
+    "historySwipeHint": "Tap the delete button or swipe left to delete a conversation.",
     "delete": "Delete",
     "downloadsStuckPrompt": "Why are my downloads stuck?",
-    "downloadsEtaPrompt": "When will the things being downloaded be ready?"
+    "downloadsEtaPrompt": "When will the things being downloaded be ready?",
+    "transcriptAria": "Chat messages",
+    "assistantReplied": "Assistant replied: {{reply}}",
+    "assistantReplyReady": "Assistant reply ready."
   },
   "now": {
     "playingFine": "Playing normally",
@@ -409,7 +466,8 @@
   "account": {
     "member": "Plex member",
     "owner": "Server owner",
-    "serverStatus": "Server status"
+    "serverStatus": "Server status",
+    "language": "Language"
   },
   "admin": {
     "tabBadge": "{{count}} item needs attention",
@@ -448,7 +506,11 @@
       "audit_save_failed": "Could not record your request right now. Please try again.",
       "auto_search_failed": "Automatic search could not be started right now. Please try again.",
       "unknown": "Something went wrong. Please try again."
-    }
+    },
+    "leavingToday": "Leaves today",
+    "daysLeftToday": "Leaves today",
+    "daysLeftOne": "1 day left",
+    "daysLeft": "{{days}} days left"
   },
   "status": {
     "stateDownloading": "Downloading",
@@ -516,6 +578,26 @@
         }
       },
       "bannerTitle": "{{count}} download stopped"
-    }
+    },
+    "stateUnknown": "In progress"
+  },
+  "pwa": {
+    "modalTitle": "Install MorpiceHub",
+    "installNow": "Install now",
+    "iosSubtitle": "On iPhone and iPad it's done from Safari, in two steps:",
+    "defaultSubtitle": "Open it like a regular app — full screen, without the browser bars.",
+    "iosStep1Before": "Tap",
+    "iosStep1Action": "Share",
+    "iosStep1After": "in Safari's toolbar.",
+    "iosStep2Before": "Choose",
+    "iosStep2Action": "Add to Home Screen",
+    "chromeStep1Before": "Open Chrome's",
+    "chromeStep1After": "menu (top right).",
+    "chromeStep2Before": "Choose",
+    "chromeStep2Action": "Install app",
+    "bannerTitle": "Add it to your Home Screen",
+    "bannerSub": "Opens like an app",
+    "bannerHow": "How",
+    "bannerDismiss": "Dismiss"
   }
 }

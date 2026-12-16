@@ -13,8 +13,9 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -264,7 +265,7 @@ def _is_stale_interaction_error(
 
 
 class GeminiClient:
-    def __init__(self) -> None:
+    def __init__(self, *, google_search_incompat_ttl: float | None = None) -> None:
         self.base_url = settings.gemini_base_url.rstrip("/")
         self.api_key = settings.gemini_api_key
         self.model = settings.gemini_model
@@ -277,6 +278,41 @@ class GeminiClient:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._sdk_client: genai.Client | None = None
         self._sdk_key: tuple[str, str, str] | None = None
+        self._search_incompat_lock = threading.Lock()
+        self._search_incompat_until: dict[str, float] = {}
+        self._google_search_incompat_ttl: float | None = google_search_incompat_ttl
+
+    def _effective_search_incompat_ttl(self) -> float:
+        if self._google_search_incompat_ttl is not None:
+            return float(self._google_search_incompat_ttl)
+        return float(settings.gemini_google_search_incompat_ttl)
+
+    def _is_google_search_incompatible(self, model: str) -> bool:
+        if not model:
+            return False
+        now = time.monotonic()
+        with self._search_incompat_lock:
+            expires_at = self._search_incompat_until.get(model)
+            if expires_at is None:
+                return False
+            if now < expires_at:
+                return True
+            self._search_incompat_until.pop(model, None)
+            return False
+
+    def _mark_google_search_incompatible(self, model: str) -> None:
+        if not model:
+            return
+        ttl = self._effective_search_incompat_ttl()
+        if ttl <= 0:
+            return
+        expires_at = time.monotonic() + ttl
+        with self._search_incompat_lock:
+            self._search_incompat_until[model] = expires_at
+
+    def clear_google_search_capability_cache(self) -> None:
+        with self._search_incompat_lock:
+            self._search_incompat_until.clear()
 
     @property
     def configured(self) -> bool:
@@ -342,13 +378,15 @@ class GeminiClient:
         tools: list[dict] | None = None,
         previous_interaction_id: str | None = None,
         thinking_level: str | None = None,
+        fallback_input_builder: Callable[[], str | list[dict]] | None = None,
     ) -> AsyncIterator[Event]:
         """Run one interaction, yielding text/thinking events as they arrive.
 
         Tries each configured model in turn on HTTP 429, 500, 503, or
         model-not-found 404 before any ``text`` token is emitted. Drops
         ``previous_interaction_id`` when switching to a fallback model so
-        cross-model state cannot reject the retry.
+        cross-model state cannot reject the retry; if ``fallback_input_builder``
+        is supplied, invokes it lazily on that failover to rebuild context.
 
         Always finishes with exactly one ``complete`` or ``error`` event.
         """
@@ -368,15 +406,25 @@ class GeminiClient:
             effective_thinking = thinking_level or settings.gemini_thinking_level
             last_error: Event | None = None
             last_fallback_reason: str | None = None
+            fallback_input: str | list[dict] | None = None
 
             for position, model in enumerate(self.models):
                 emitted = False
                 should_fallback = False
                 active_prev_id = previous_interaction_id if position == 0 else None
+                active_input = user_input
+                if (
+                    position > 0
+                    and previous_interaction_id
+                    and fallback_input_builder is not None
+                ):
+                    if fallback_input is None:
+                        fallback_input = fallback_input_builder()
+                    active_input = fallback_input
 
                 async for event in self._stream_once(
                     model=model,
-                    user_input=user_input,
+                    user_input=active_input,
                     system_instruction=system_instruction,
                     tools=tools,
                     previous_interaction_id=active_prev_id,
@@ -406,8 +454,7 @@ class GeminiClient:
                                     self.models[position + 1],
                                 )
                                 break
-                            if event.text != "assistant_rate_limited":
-                                breaker.record_failure()
+                            breaker.record_failure()
                             yield last_error
                             return
 
@@ -422,7 +469,10 @@ class GeminiClient:
                 if not should_fallback:
                     break
 
-            if last_fallback_reason == "assistant_retryable_model_error":
+            if last_fallback_reason in {
+                "assistant_rate_limited",
+                "assistant_retryable_model_error",
+            }:
                 breaker.record_failure()
             yield last_error or Event(kind="error", text="assistant_error")
         finally:
@@ -444,7 +494,9 @@ class GeminiClient:
             tools and any(isinstance(t, dict) and t.get("type") == "function" for t in tools)
         )
         should_combine_search = bool(
-            has_custom_functions and settings.gemini_enable_google_search
+            has_custom_functions
+            and settings.gemini_enable_google_search
+            and not self._is_google_search_incompatible(model)
         )
         search_attempts = (True, False) if should_combine_search else (False,)
 
@@ -654,8 +706,9 @@ class GeminiClient:
                     return
 
                 if status_code == 400 and google_search_added:
+                    self._mark_google_search_incompatible(model)
                     log.warning(
-                        "Gemini HTTP 400 rejected combined tools/google_search on %s; retrying without google_search",
+                        "Gemini HTTP 400 rejected combined tools/google_search on %s; caching incompatibility and retrying without google_search",
                         model,
                     )
                     continue

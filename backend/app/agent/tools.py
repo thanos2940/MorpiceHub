@@ -165,7 +165,8 @@ TOOL_DECLARATIONS: list[dict] = [
         "name": "search_guides",
         "description": (
             "Fetch or search server tutorials for 'how do I…' questions. Pass `guide_id` "
-            "when a listed tutorial clearly matches; otherwise pass `query`."
+            "when a listed tutorial clearly matches; pass `query` or `section` to fetch "
+            "only the matching section verbatim (omit both to get the full guide)."
         ),
         "parameters": {
             "type": "object",
@@ -174,7 +175,14 @@ TOOL_DECLARATIONS: list[dict] = [
                     "type": "string",
                     "description": "Exact id from 'Tutorials available' (e.g. 'subtitles').",
                 },
-                "query": {"type": "string", "description": "User goal (when no guide_id)."},
+                "query": {
+                    "type": "string",
+                    "description": "User goal or keywords to match a guide or specific section.",
+                },
+                "section": {
+                    "type": "string",
+                    "description": "Optional section heading or slug (e.g. from `available_sections`) to fetch verbatim.",
+                },
             },
         },
     },
@@ -470,6 +478,11 @@ ADMIN_TOOL_DECLARATIONS: list[dict] = [
                 "email": {"type": "string", "description": "Optional welcome email."},
                 "send_plex_invite": {"type": "boolean", "description": "Send invite (default true)."},
                 "send_welcome_email": {"type": "boolean", "description": "Send email (default true)."},
+                "locale": {
+                    "type": "string",
+                    "enum": ["el", "en"],
+                    "description": "Optional welcome email language ('el' or 'en').",
+                },
             },
             "required": ["identifier"],
         },

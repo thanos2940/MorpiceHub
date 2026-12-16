@@ -134,6 +134,8 @@
     "filterEmptyTitle": "Nothing under this filter",
     "filterEmpty": "No subtitle requests match this filter.",
     "showAllEpisodes": "Show all {{count}} episodes",
-    "showLessEpisodes": "Show fewer episodes"
+    "showLessEpisodes": "Show fewer episodes",
+    "discordMessageLabel": "Message to admin",
+    "progressAria": "Subtitle progress for {{title}}"
   }
 }

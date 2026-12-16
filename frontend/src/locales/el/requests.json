@@ -25,9 +25,6 @@
     "leavingSoonBlurb": "Τίτλοι που προγραμματίστηκαν για εκκαθάριση. Πάτα «Κράτησέ το» αν θέλεις να μείνει στον server.",
     "leavingEmpty": "Τίποτα δεν φεύγει σύντομα",
     "leavingEmptyBlurb": "Δεν υπάρχει κάποιος τίτλος προγραμματισμένος για αυτόματη αφαίρεση αυτή τη στιγμή.",
-    "daysLeftToday": "Φεύγει σήμερα",
-    "daysLeftOne": "Μένει 1 μέρα",
-    "daysLeft": "Μένουν {{days}} μέρες",
     "rescue": "Κράτησέ το",
     "rescuing": "Αποθήκευση…",
     "rescuedTitle": "Διατηρήθηκε",
@@ -85,7 +82,8 @@
       "watchlist_only": "Ο τίτλος δεν υπάρχει ακόμα στη βιβλιοθήκη του server. Τα νέα αιτήματα γίνονται μόνο μέσω της Plex Watchlist σου.",
       "added_and_searched": "Προστέθηκε στη βιβλιοθήκη και στάλθηκε εντολή αναζήτησης.",
       "search_dispatched": "Στάλθηκε εντολή αναζήτησης.",
-      "already_in_library": "Αυτός ο τίτλος υπάρχει ήδη στη βιβλιοθήκη."
+      "already_in_library": "Αυτός ο τίτλος υπάρχει ήδη στη βιβλιοθήκη.",
+      "added_to_library": "Προστέθηκε στη βιβλιοθήκη."
     },
     "requestSubtitles": "Ζήτησε υπότιτλους",
     "openSubtitles": "Προβολή στους Υπότιτλους",
@@ -125,6 +123,7 @@
     "removeFromWatchlist": "Αφαίρεση από Watchlist",
     "watchlistRemovedTitle": "Αφαιρέθηκε από το Watchlist",
     "watchlistRemovedToast": "Το «{{title}}» αφαιρέθηκε από το Plex Watchlist σου.",
-    "watchlistRemoveFailed": "Δεν μπόρεσε να αφαιρεθεί από το Watchlist. Δοκίμασε ξανά."
+    "watchlistRemoveFailed": "Δεν μπόρεσε να αφαιρεθεί από το Watchlist. Δοκίμασε ξανά.",
+    "alreadyCancelled": "Έχει ήδη ακυρωθεί."
   }
 }

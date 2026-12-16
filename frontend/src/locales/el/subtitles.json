@@ -134,6 +134,8 @@
     "filterEmptyTitle": "Τίποτα σε αυτό το φίλτρο",
     "filterEmpty": "Κανένα αίτημα υποτίτλων δεν ταιριάζει με αυτό το φίλτρο.",
     "showAllEpisodes": "Εμφάνιση όλων ({{count}} επεισόδια)",
-    "showLessEpisodes": "Εμφάνιση λιγότερων"
+    "showLessEpisodes": "Εμφάνιση λιγότερων",
+    "discordMessageLabel": "Μήνυμα προς τον διαχειριστή",
+    "progressAria": "Πρόοδος υποτίτλων για {{title}}"
   }
 }

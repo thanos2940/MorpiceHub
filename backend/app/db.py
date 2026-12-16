@@ -56,6 +56,7 @@ def init_db() -> None:
 
     SQLModel.metadata.create_all(engine)
     _add_missing_columns()
+    _ensure_missing_indexes()
     log.info("Database ready at %s", settings.database_url)
 
 
@@ -93,6 +94,35 @@ def _add_missing_columns() -> None:
                         f'ON "{table.name}" ("{column.name}")'
                     ))
                 log.info("Added column %s.%s", table.name, column.name)
+
+
+def _ensure_missing_indexes() -> None:
+    """Create indexes that models gained on already-existing tables.
+
+    `create_all` only creates indexes for newly created tables, and
+    `_add_missing_columns` only creates indexes for newly added columns.
+    Idempotent; runs on every start.
+    """
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(engine)
+    with engine.begin() as conn:
+        for table in SQLModel.metadata.sorted_tables:
+            if not inspector.has_table(table.name):
+                continue
+            existing_names = {idx["name"] for idx in inspector.get_indexes(table.name)}
+            for index in table.indexes:
+                if not index.name or index.name in existing_names:
+                    continue
+                col_names = ", ".join(f'"{col.name}"' for col in index.columns)
+                unique_kw = "UNIQUE " if index.unique else ""
+                conn.execute(
+                    text(
+                        f'CREATE {unique_kw}INDEX IF NOT EXISTS "{index.name}" '
+                        f'ON "{table.name}" ({col_names})'
+                    )
+                )
+                log.info("Created index %s on %s (%s)", index.name, table.name, col_names)
 
 
 def prune_old_rate_limit_events(days: int = 7) -> int:

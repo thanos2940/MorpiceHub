@@ -214,6 +214,8 @@ class QBittorrentClient(ServiceClient):
         self.password = password if password is not None else settings.qbittorrent_password
         self._sid: str | None = None
         self._auth_lock: asyncio.Lock | None = None
+        self._parsed_torrents_source: list[dict] | None = None
+        self._parsed_torrents_cache: list[dict[str, Any]] | None = None
 
     @property
     def configured(self) -> bool:
@@ -483,9 +485,20 @@ class QBittorrentClient(ServiceClient):
         }
 
     async def get_all_torrents_summary(self) -> list[dict[str, Any]]:
-        """Return all torrents (active and completed) parsed."""
+        """Return all torrents (active and completed) parsed.
+
+        Memoizes parsed dicts keyed by the exact raw list object returned by
+        `get_torrents()`, so repeated calls within `TTL_LIVE` avoid re-parsing
+        and `get_torrents.cache_clear()` automatically invalidates the cache.
+        Callers must not mutate the returned dicts in place.
+        """
         raw = await self.get_torrents()
-        return [self._parse_torrent(t) for t in raw if isinstance(t, dict)]
+        if raw is self._parsed_torrents_source and self._parsed_torrents_cache is not None:
+            return self._parsed_torrents_cache
+        parsed = [self._parse_torrent(t) for t in raw if isinstance(t, dict)]
+        self._parsed_torrents_source = raw
+        self._parsed_torrents_cache = parsed
+        return parsed
 
     async def find_download(self, query: str) -> dict[str, Any] | None:
         """Search torrent names for a given title or keyword.
@@ -569,6 +582,8 @@ class QBittorrentClient(ServiceClient):
             return False
 
     def _clear_torrent_caches(self) -> None:
+        self._parsed_torrents_source = None
+        self._parsed_torrents_cache = None
         for attr in ("get_torrents", "get_transfer_info"):
             fn = getattr(self, attr, None)
             if fn is not None and hasattr(fn, "cache_clear"):

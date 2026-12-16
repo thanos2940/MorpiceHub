@@ -47,6 +47,21 @@
     "askAboutAdminTranscodePrompt": "Ο/Η {{user}} κάνει transcoding στο «{{title}}». Γιατί μετατρέπεται και πώς παίζει Direct Play;",
     "askAboutAdminStreamPrompt": "Έλεγξε την ενεργή προβολή του/της {{user}} στο «{{title}}».",
     "askDownloadStuckPrompt": "Η λήψη για το «{{title}}» έχει κολλήσει. Τι φταίει και πώς το διορθώνουμε;",
-    "askDownloadStatusPrompt": "Έλεγξε την πρόοδο και κατάσταση λήψης για το «{{title}}»."
+    "askDownloadStatusPrompt": "Έλεγξε την πρόοδο και κατάσταση λήψης για το «{{title}}».",
+    "directPlayCount": "{{count}} σε Direct Play",
+    "transcodesCount": "{{count}} μετατροπή",
+    "transcodesCount_other": "{{count}} μετατροπές",
+    "sessionState": {
+      "playing": "Αναπαραγωγή",
+      "paused": "Σε παύση",
+      "buffering": "Φόρτωση",
+      "stopped": "Σταματημένο",
+      "unknown": "Ενεργή"
+    },
+    "integrationState": {
+      "reachable": "Προσβάσιμο",
+      "unreachable": "Μη προσβάσιμο",
+      "unconfigured": "Μη ρυθμισμένο"
+    }
   }
 }

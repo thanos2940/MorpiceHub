@@ -8,6 +8,7 @@ import binascii
 import json
 import logging
 import re
+import unicodedata
 from collections.abc import AsyncIterator
 
 import httpx
@@ -17,19 +18,22 @@ from pydantic import BaseModel, Field
 from sqlmodel import Session, col, desc, select
 
 from app import subtitles
+from app.agent.gemini import breaker, gemini
 from app.agent.handlers import ToolContext, prepare_contact_owner
 from app.agent.loop import (
     _public_confirmation,
+    append_confirmation_delta,
     check_rate_limit,
     execute_confirmation,
     pending,
-    record_usage,
     run_turn,
 )
 from app.auth.deps import get_current_user
+from app.config import settings
 from app.db import engine, get_session
 from app.models import (
     Conversation,
+    Escalation,
     Message,
     MessageRole,
     SubtitleRequest,
@@ -263,21 +267,49 @@ async def stream_chat(
         )
 
     model_context = _format_request_context(session, user, payload)
-    conversation = _resolve_conversation(session, user, payload.conversation_id)
-    conversation_id = conversation.id
+    existing_conversation_id: int | None = None
+    if payload.conversation_id is not None:
+        conversation = session.get(Conversation, payload.conversation_id)
+        if conversation is None or conversation.user_id != user.id:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+        existing_conversation_id = conversation.id
     user_id = user.id
 
-    record_usage(session, user)
+    if gemini.configured and breaker.is_open:
+        retry_after = breaker.retry_after()
+
+        async def unavailable_generator() -> AsyncIterator[str]:
+            yield _sse({"type": "error", "code": f"assistant_unavailable:{retry_after}"})
+
+        return StreamingResponse(
+            unavailable_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                # Stops nginx buffering the stream into one lump.
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     async def generator() -> AsyncIterator[str]:
         # A dedicated session: FastAPI closes dependency-scoped ones before a
         # streaming body finishes, which would detach these ORM objects.
         with Session(engine, expire_on_commit=False) as own_session:
             own_user = own_session.get(User, user_id)
-            own_conversation = own_session.get(Conversation, conversation_id)
-            if own_user is None or own_conversation is None:
+            if own_user is None:
                 yield _sse({"type": "error", "code": "assistant_error"})
                 return
+
+            if existing_conversation_id is not None:
+                own_conversation = own_session.get(
+                    Conversation, existing_conversation_id
+                )
+                if own_conversation is None:
+                    yield _sse({"type": "error", "code": "assistant_error"})
+                    return
+            else:
+                own_conversation = Conversation(user_id=own_user.id or 0)
 
             ctx = ToolContext(
                 user=own_user,
@@ -289,6 +321,7 @@ async def stream_chat(
                 ctx,
                 own_conversation,
                 payload.message,
+                record_rate_limit=True,
                 model_context=model_context,
                 image=image,
             ).__aiter__()
@@ -361,9 +394,10 @@ async def confirm(
     choice = {"rating_key": payload.rating_key} if payload.rating_key else None
     result = await execute_confirmation(ctx, payload.token, choice)
 
-    # Record the outcome so it survives a page reload and so Gemini sees it
-    # from DB transcript history on the following turn.
+    # Record the outcome so it survives a page reload and queue a compact delta
+    # so the next model turn knows what happened without dropping interaction cache.
     conversation_id = result.pop("conversation_id", None)
+    confirmation_kind = result.pop("_confirmation_kind", None)
     if conversation_id is not None:
         conversation = session.get(Conversation, conversation_id)
         if conversation is not None and conversation.user_id == user.id:
@@ -375,9 +409,20 @@ async def confirm(
                     state="resolved",
                     outcome=result.get("message"),
                 )
-                # Reset interaction chain so next turn replays DB history
-                # including the confirmation outcome.
-                conversation.gemini_interaction_id = None
+                append_confirmation_delta(
+                    conversation,
+                    status="confirmed",
+                    kind=confirmation_kind,
+                    outcome=result.get("message"),
+                )
+            elif result.get("retryable") is False:
+                _sync_confirmation_state(
+                    session,
+                    conversation.id or 0,
+                    payload.token,
+                    state="cancelled",
+                    outcome=result.get("message"),
+                )
             if result.get("message"):
                 session.add(
                     Message(
@@ -435,12 +480,99 @@ async def cancel_confirm(
                     content=cancel_msg,
                 )
             )
-            conversation.gemini_interaction_id = None
+            confirmation_kind = (entry.get("payload") or {}).get("kind")
+            append_confirmation_delta(
+                conversation,
+                status="cancelled",
+                kind=confirmation_kind if isinstance(confirmation_kind, str) else None,
+                outcome=cancel_msg,
+            )
             conversation.updated_at = utcnow()
             session.add(conversation)
             session.commit()
 
     return {"ok": True, "cancelled": True, "message": cancel_msg}
+
+
+def _normalize_escalation_text(text: str) -> str:
+    decomposed = unicodedata.normalize("NFD", text)
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    collapsed = re.sub(r"\s+", " ", stripped.casefold()).strip()
+    return collapsed.strip(".,!?;:…—–-\"'«»()[]")
+
+
+def _is_generic_escalation_summary(summary: str | None, owner_name: str) -> bool:
+    if not summary:
+        return True
+    normalized = _normalize_escalation_text(summary)
+    if not normalized:
+        return True
+
+    norm_owner = _normalize_escalation_text(owner_name)
+    owner_variants: list[str] = []
+    if norm_owner:
+        owner_variants.append(re.escape(norm_owner))
+        if len(norm_owner) >= 4 and norm_owner[-1] in ("s", "σ"):
+            owner_variants.append(re.escape(norm_owner[:-1]))
+
+    target_terms = [
+        *owner_variants,
+        r"owner",
+        r"admin",
+        r"ιδιοκτητη[σs]?",
+        r"διαχειριστη[σs]?",
+        r"discord",
+    ]
+    target_re = "(?:" + "|".join(target_terms) + ")"
+
+    en_generic = (
+        rf"^(?:(?:notify|contact|message|ping|tell|ask|report\s+to|escalate\s+to|reach\s+out\s+to)\s+"
+        rf"(?:the\s+)?{target_re}"
+        rf"(?:\s+(?:on|via)\s+discord)?"
+        rf"(?:\s+(?:about\s+(?:this|the)\s+(?:issue|problem)|about\s+this|for\s+help))?"
+        rf"|(?:notify|report|escalate)(?:\s+(?:on|via)\s+discord)?"
+        rf"(?:\s+(?:about\s+(?:this|the)\s+(?:issue|problem)|about\s+this|for\s+help))?"
+        rf"|discord)$"
+    )
+    el_generic = (
+        rf"^(?:(?:ειδοποιησε|ενημερωσε|αναφερε|επικοινωνησε(?:\s+με)?|στειλε(?:\s+μηνυμα)?|ζητησε(?:\s+απο)?)\s+"
+        rf"(?:(?:τον|την|το|στον|στην|στο)\s+)?{target_re}"
+        rf"(?:\s+στο\s+discord)?"
+        rf"(?:\s+(?:για\s+αυτο(?:\s+το\s+(?:προβλημα|θεμα))?|για\s+το\s+(?:προβλημα|θεμα)|για\s+βοηθεια))?"
+        rf"|(?:ειδοποιηση|αναφορα)(?:\s+στο\s+discord)?"
+        rf"(?:\s+(?:για\s+αυτο(?:\s+το\s+(?:προβλημα|θεμα))?|για\s+το\s+(?:προβλημα|θεμα)|για\s+βοηθεια))?)$"
+    )
+    return bool(re.match(en_generic, normalized) or re.match(el_generic, normalized))
+
+
+def _resolve_escalation_summary(
+    session: Session,
+    conversation_id: int | None,
+    raw_summary: str | None,
+    locale: str,
+) -> str:
+    cleaned = (raw_summary or "").strip()
+    if cleaned and not _is_generic_escalation_summary(cleaned, settings.owner_display_name):
+        return cleaned
+
+    if conversation_id is not None:
+        last_user_msg = session.exec(
+            select(Message)
+            .where(
+                Message.conversation_id == conversation_id,
+                Message.role == MessageRole.USER,
+            )
+            .order_by(col(Message.id).desc())
+            .limit(1)
+        ).first()
+        if last_user_msg and len(last_user_msg.content.strip()) > 3:
+            return last_user_msg.content.strip()
+
+    return (
+        "Αίτημα υποστήριξης από τον χρήστη"
+        if locale == "el"
+        else "User requested assistance"
+    )
 
 
 @router.post("/prepare-escalation")
@@ -452,28 +584,40 @@ async def prepare_escalation(
     """Prepares an immediate 1-tap Discord escalation card for the user."""
     conversation = _resolve_conversation(session, user, payload.conversation_id)
     ctx = ToolContext(user=user, session=session, conversation_id=conversation.id)
-    summary = payload.summary
-    if not summary or any(w in summary.lower() for w in ("ειδοποίησε", "notify", "discord", "thanos", "θάνο")):
-        last_user_msg = session.exec(
-            select(Message)
-            .where(Message.conversation_id == conversation.id, Message.role == MessageRole.USER)
-            .order_by(col(Message.id).desc())
-            .limit(1)
-        ).first()
-        if last_user_msg and len(last_user_msg.content.strip()) > 3:
-            summary = last_user_msg.content.strip()
-        else:
-            summary = (
-                "Αίτημα υποστήριξης από τον χρήστη" if user.locale == "el" else "User requested assistance"
-            )
+    summary = _resolve_escalation_summary(
+        session, conversation.id, payload.summary, user.locale
+    )
 
     result = await prepare_contact_owner(ctx, summary)
     confirmation = result["confirmation"]
     token = pending.add(user.id or 0, conversation.id or 0, confirmation)
+    public_payload = _public_confirmation(confirmation)
+    confirmations_summary = [
+        {
+            "token": token,
+            "kind": confirmation["kind"],
+            "payload": public_payload,
+            "state": "pending",
+        }
+    ]
+    session.add(
+        Message(
+            conversation_id=conversation.id or 0,
+            role=MessageRole.ASSISTANT,
+            content="",
+            confirmations_json=json.dumps(confirmations_summary, ensure_ascii=False),
+        )
+    )
+    if conversation.title == "New conversation":
+        conversation.title = summary[:60]
+    conversation.updated_at = utcnow()
+    session.add(conversation)
+    session.commit()
+
     return {
         "token": token,
-        "kind": "contact_owner",
-        "payload": _public_confirmation(confirmation),
+        "kind": confirmation["kind"],
+        "payload": public_payload,
         "conversation_id": conversation.id,
     }
 
@@ -547,10 +691,17 @@ async def delete_conversation(
     if conversation is None or conversation.user_id != user.id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
 
+    for escalation in session.exec(
+        select(Escalation).where(Escalation.conversation_id == conversation_id)
+    ).all():
+        escalation.conversation_id = None
+        session.add(escalation)
+
     for message in session.exec(
         select(Message).where(Message.conversation_id == conversation_id)
     ).all():
         session.delete(message)
+    session.flush()
     session.delete(conversation)
     session.commit()
     return {"status": "deleted"}

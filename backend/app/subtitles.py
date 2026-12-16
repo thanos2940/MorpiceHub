@@ -1022,6 +1022,30 @@ _REASONS = {
 }
 
 
+_UNAVAILABLE_DETAIL_CODES = frozenset({
+    "image_subtitles_only",
+    "no_subtitles",
+    "no_source_language",
+    "media_unreachable",
+    "ffmpeg_unavailable",
+    "probe_failed",
+})
+
+
+def reason_code(
+    state: str | None,
+    source: str | None = None,
+    detail: str | None = None,
+    origin: str | None = None,
+) -> str | None:
+    """Structured diagnostic code for widget localization (mirrors `reason`)."""
+    if state == "unavailable":
+        if detail in _UNAVAILABLE_DETAIL_CODES:
+            return f"unavailable_{detail}"
+        return "unavailable_generic"
+    return None
+
+
 def reason(state: str | None, source: str | None, detail: str | None, origin: str | None = None) -> str | None:
     if state == "available":
         if detail in ("embedded_text", "embedded_image"):
@@ -1065,6 +1089,23 @@ def athens(moment: datetime) -> datetime:
 
     summer = last_sunday(3) <= utc < last_sunday(10)
     return (utc + timedelta(hours=3 if summer else 2)).replace(tzinfo=None)
+
+
+def throughput_note_code(throughput: dict | None) -> tuple[str, dict[str, Any]] | None:
+    """Structured diagnostic code and params for subtitle queue throughput notes."""
+    if not throughput or not throughput.get("reason"):
+        return None
+    reason_key = throughput["reason"]
+    if reason_key == "quota":
+        paused_until = throughput.get("paused_until")
+        if paused_until and local_time(paused_until):
+            return ("throughput_quota_until", {"paused_until": str(paused_until)})
+        return ("throughput_quota", {})
+    if reason_key == "paused":
+        return ("throughput_paused", {})
+    if reason_key == "stopped":
+        return ("throughput_stopped", {})
+    return None
 
 
 def throughput_note(throughput: dict | None) -> str | None:

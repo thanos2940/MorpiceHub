@@ -1,6 +1,5 @@
 {
   "account": {
-    "language": "Language",
     "ownerTools": "Owner tools",
     "serverStatusSub": "Streams, load and downloads",
     "adminPanel": "Admin",

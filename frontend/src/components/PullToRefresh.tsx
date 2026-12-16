@@ -140,9 +140,9 @@ export function PullToRefresh({ onRefresh }: { onRefresh: () => Promise<unknown>
   const refreshing = phase === "refreshing";
   const statusText =
     phase === "refreshing"
-      ? t("common.pullRefreshing")
+      ? t("common.pullRefreshing", { defaultValue: "Refreshing…" })
       : phase === "armed"
-        ? t("common.pullReleaseToRefresh")
+        ? t("common.pullReleaseToRefresh", { defaultValue: "Release to refresh" })
         : "";
 
   return (
@@ -153,6 +153,7 @@ export function PullToRefresh({ onRefresh }: { onRefresh: () => Promise<unknown>
           <div
             role="status"
             aria-live="polite"
+            aria-atomic="true"
             className="pointer-events-none fixed inset-x-0 z-50 flex justify-center"
             style={{ top: "calc(var(--safe-top) + 58px)" }}
           >

@@ -201,9 +201,9 @@ export function StuckBanner({ count, summary }: { count: number; summary: string
             <AlertIcon className="h-[18px] w-[18px] [stroke-width:2]" />
           </span>
           <div className="min-w-0">
-            <h3 className="text-body font-semibold text-label">
+            <h2 className="text-body font-semibold text-label">
               {t("status.stuck.bannerTitle", { count })}
-            </h3>
+            </h2>
             <p className="mt-0.5 text-subhead text-label-2">
               {t("status.stuck.bannerBlurb", { owner })}
             </p>

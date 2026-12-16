@@ -133,6 +133,11 @@
       "canRequestEnabled": "Requests enabled",
       "canRequestDisabled": "Requests disabled",
       "userUpdateFailed": "Could not update user permission."
+    },
+    "tabsAria": "Admin sections",
+    "linkedState": {
+      "linked": "Linked",
+      "unlinked": "Not linked"
     }
   }
 }

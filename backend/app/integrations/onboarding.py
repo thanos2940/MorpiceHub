@@ -1,4 +1,4 @@
-"""Plex user invitations and Greek onboarding welcome emails."""
+"""Plex user invitations and bilingual onboarding welcome emails."""
 
 from __future__ import annotations
 
@@ -23,17 +23,34 @@ log = logging.getLogger(__name__)
 
 TAUTULLI_DB = Path(r"C:\Users\thano\AppData\Local\Tautulli\tautulli.db")
 WELCOME_HTML = Path(r"C:\ServerTools\Tautulli\welcome.html")
-DEFAULT_WELCOME_SUBJECT = "Καλώς ήρθες στο MorpicePlex!"
-DEFAULT_WELCOME_PLAIN = (
-    "Καλώς ήρθες στο MorpicePlex!\n\n"
-    "Μερικά γρήγορα βήματα για την καλύτερη εμπειρία:\n"
-    "1. Καρφίτσωσε τις βιβλιοθήκες (Ταινίες & Σειρές) στην αρχική οθόνη του Plex: "
-    "https://morpice.ddns.net/hub/guides/pin-libraries\n"
-    "2. Βάλε την ποιότητα Remote Streaming σε Original / Maximum και Burn Subtitles σε Only Image Formats: "
-    "https://morpice.ddns.net/hub/guides/playback-quality\n"
-    "3. Μπες στο MorpiceHub (https://morpice.ddns.net/hub) για αιτήματα ταινιών/σειρών, ελληνικούς υπότιτλους "
-    "και εγκατάσταση στην Αρχική Οθόνη (PWA) με ειδοποιήσεις Push.\n"
-)
+WELCOME_SUBJECTS: dict[str, str] = {
+    "el": "Καλώς ήρθες στο MorpicePlex!",
+    "en": "Welcome to MorpicePlex!",
+}
+WELCOME_PLAIN: dict[str, str] = {
+    "el": (
+        "Καλώς ήρθες στο MorpicePlex!\n\n"
+        "Μερικά γρήγορα βήματα για την καλύτερη εμπειρία:\n"
+        "1. Καρφίτσωσε τις βιβλιοθήκες (Ταινίες & Σειρές) στην αρχική οθόνη του Plex: "
+        "https://morpice.ddns.net/hub/guides/pin-libraries\n"
+        "2. Βάλε την ποιότητα Remote Streaming σε Original / Maximum και Burn Subtitles σε Only Image Formats: "
+        "https://morpice.ddns.net/hub/guides/playback-quality\n"
+        "3. Μπες στο MorpiceHub (https://morpice.ddns.net/hub) για αιτήματα ταινιών/σειρών, ελληνικούς υπότιτλους "
+        "και εγκατάσταση στην Αρχική Οθόνη (PWA) με ειδοποιήσεις Push.\n"
+    ),
+    "en": (
+        "Welcome to MorpicePlex!\n\n"
+        "A few quick steps for the best viewing experience:\n"
+        "1. Pin the Movies & TV Shows libraries to your Plex home screen: "
+        "https://morpice.ddns.net/hub/guides/pin-libraries\n"
+        "2. Set Remote Streaming quality to Original / Maximum and Burn Subtitles to Only Image Formats: "
+        "https://morpice.ddns.net/hub/guides/playback-quality\n"
+        "3. Open MorpiceHub (https://morpice.ddns.net/hub) to request movies/shows, generate Greek subtitles, "
+        "and install the app to your Home Screen (PWA) for Push notifications.\n"
+    ),
+}
+DEFAULT_WELCOME_SUBJECT = WELCOME_SUBJECTS["el"]
+DEFAULT_WELCOME_PLAIN = WELCOME_PLAIN["el"]
 DEFAULT_LIBRARY_KEYS = {2, 7}
 DEFAULT_LIBRARY_TITLES = {"ταινίες", "σειρές", "movies", "tv shows"}
 
@@ -249,7 +266,39 @@ def _extract_plex_error(resp: httpx.Response) -> str:
     return text[:200]
 
 
-def _resolve_welcome_html_path() -> Path | None:
+def _normalize_locale(locale: str | None) -> str:
+    raw = (locale or settings.default_locale or "el").strip().lower()
+    if raw.startswith("en"):
+        return "en"
+    if raw.startswith("el"):
+        return "el"
+    fallback = (settings.default_locale or "el").strip().lower()
+    return "en" if fallback.startswith("en") else "el"
+
+
+def _localized_template_path(path: Path, loc: str) -> Path:
+    stem = path.stem
+    for known in ("el", "en"):
+        if stem.endswith(f".{known}"):
+            stem = stem[: -(len(known) + 1)]
+            break
+    return path.with_name(f"{stem}.{loc}{path.suffix}")
+
+
+def _resolve_welcome_html_path(locale: str | None = None) -> Path | None:
+    loc = _normalize_locale(locale)
+
+    # 1. Prefer locale-specific HTML templates (e.g. welcome.en.html / welcome.el.html).
+    localized_candidates: list[Path] = []
+    if settings.welcome_template_path:
+        localized_candidates.append(_localized_template_path(Path(settings.welcome_template_path), loc))
+    localized_candidates.append(settings.content_dir / f"welcome.{loc}.html")
+    localized_candidates.append(_localized_template_path(WELCOME_HTML, loc))
+    for candidate in localized_candidates:
+        if candidate.is_file():
+            return candidate
+
+    # 2. Fall back to the generic welcome.html template if available.
     if settings.welcome_template_path:
         custom = Path(settings.welcome_template_path)
         if custom.is_file():
@@ -310,21 +359,33 @@ def _resolve_smtp_config() -> dict[str, Any]:
     return {**_load_tautulli_smtp(), "use_tls": True, "from_env": False}
 
 
-def _send_welcome_email_sync(recipient: str, subject: str) -> None:
-    html_path = _resolve_welcome_html_path()
-    if html_path is None:
-        raise IntegrationError("email", "Welcome HTML template not found")
-    html_body = html_path.read_text(encoding="utf-8")
+def _send_welcome_email_sync(
+    recipient: str,
+    subject: str | None = None,
+    *,
+    locale: str | None = None,
+) -> None:
+    loc = _normalize_locale(locale)
+    resolved_subject = subject or WELCOME_SUBJECTS[loc]
+    plain_body = WELCOME_PLAIN[loc]
+    html_path = _resolve_welcome_html_path(loc)
+    html_body = html_path.read_text(encoding="utf-8") if html_path is not None else None
     cfg = _resolve_smtp_config()
 
     sender = cfg["from"]
     from_name = cfg.get("from_name") or "Morpice Plex"
-    msg = MIMEMultipart("alternative")
-    msg["Subject"] = subject
-    msg["From"] = f"{from_name} <{sender}>"
-    msg["To"] = recipient
-    msg.attach(MIMEText(DEFAULT_WELCOME_PLAIN, "plain", "utf-8"))
-    msg.attach(MIMEText(html_body, "html", "utf-8"))
+    if html_body is not None:
+        msg: MIMEMultipart | MIMEText = MIMEMultipart("alternative")
+        msg["Subject"] = resolved_subject
+        msg["From"] = f"{from_name} <{sender}>"
+        msg["To"] = recipient
+        msg.attach(MIMEText(plain_body, "plain", "utf-8"))
+        msg.attach(MIMEText(html_body, "html", "utf-8"))
+    else:
+        msg = MIMEText(plain_body, "plain", "utf-8")
+        msg["Subject"] = resolved_subject
+        msg["From"] = f"{from_name} <{sender}>"
+        msg["To"] = recipient
 
     server_host = cfg["smtp_server"]
     port = int(cfg.get("smtp_port") or 465)
@@ -350,10 +411,11 @@ def _send_welcome_email_sync(recipient: str, subject: str) -> None:
 
 async def send_welcome_email(
     recipient: str,
-    subject: str = DEFAULT_WELCOME_SUBJECT,
+    subject: str | None = None,
+    locale: str | None = None,
 ) -> None:
-    """Send the Greek welcome onboarding guide via configured SMTP (or Tautulli fallback)."""
+    """Send the localized welcome onboarding guide via configured SMTP (or Tautulli fallback)."""
     clean = recipient.strip()
     if "@" not in clean:
         raise IntegrationError("email", "Valid email address is required")
-    await asyncio.to_thread(_send_welcome_email_sync, clean, subject)
+    await asyncio.to_thread(_send_welcome_email_sync, clean, subject, locale=locale)

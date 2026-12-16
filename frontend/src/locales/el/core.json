@@ -9,7 +9,8 @@
     "account": "Προφίλ",
     "signOut": "Αποσύνδεση",
     "primaryAria": "Κύρια πλοήγηση",
-    "tabBarAria": "Καρτέλες"
+    "tabBarAria": "Καρτέλες",
+    "skipToContent": "Μετάβαση στο κύριο περιεχόμενο"
   },
   "home": {
     "morning": "Καλημέρα, {{name}}",
@@ -67,7 +68,9 @@
     "guestGuides": "Δες τους οδηγούς χωρίς σύνδεση",
     "handoffTitle": "Η έγκριση στο Plex έγινε",
     "handoffBody": "Γύρνα στην εφαρμογή MorpiceHub στην αρχική οθόνη — θα ολοκληρώσει μόνη της τη σύνδεση. Αυτό το παράθυρο μπορείς να το κλείσεις.",
-    "signInHere": "Σύνδεση σε αυτόν τον browser"
+    "signInHere": "Σύνδεση σε αυτόν τον browser",
+    "openPlexAgain": "Άνοιξε το Plex ξανά",
+    "freeAccountNote": "Συνδέσου με τον δωρεάν λογαριασμό Plex που έλαβε την πρόσκληση."
   },
   "chat": {
     "title": "Βοηθός",
@@ -84,7 +87,8 @@
       "attachActive": "Σύνδεση ζωντανής ροής",
       "transcoding": "Transcoding",
       "directPlay": "Direct Play",
-      "analyzedForStream": "Ανάλυση ενεργής ροής: {{title}}"
+      "analyzedForStream": "Ανάλυση ενεργής ροής: {{title}}",
+      "defaultTitle": "Ροή Plex"
     },
     "tools": {
       "get_my_playback": "Βλέπω τι παίζεις",
@@ -114,7 +118,8 @@
       "admin_get_escalations": "Φόρτωση αναφορών χρηστών",
       "admin_reply_escalation": "Προετοιμασία απάντησης σε αναφορά",
       "admin_invite_plex_user": "Προετοιμασία πρόσκλησης Plex",
-      "admin_revert_subtitle_timing": "Προετοιμασία επαναφοράς συγχρονισμού υποτίτλων"
+      "admin_revert_subtitle_timing": "Προετοιμασία επαναφοράς συγχρονισμού υποτίτλων",
+      "rescue_leaving_soon": "Διατήρηση τίτλου από εκκαθάριση"
     },
     "confirm": {
       "requestTitle": "Να προστεθεί στον server;",
@@ -191,7 +196,11 @@
       "adminRevertTimingTitle": "Επαναφορά αλλαγής συγχρονισμού;",
       "adminRevertTimingBlurb": "Μετακινεί το αρχείο υποτίτλων πίσω κατά την αντίθετη απόκλιση για όλους.",
       "adminRevertTimingConfirm": "Επαναφορά συγχρονισμού",
-      "adminRevertOffset": "Αρχική μετατόπιση: {{offset}} ms (από {{user}})"
+      "adminRevertOffset": "Αρχική μετατόπιση: {{offset}} ms (από {{user}})",
+      "rescueTitle": "Να σωθεί από διαγραφή;",
+      "rescueBlurb": "Θα εξαιρεθεί από την αυτόματη διαγραφή και θα παραμείνει στο Plex.",
+      "rescueConfirm": "Ναι, σώσε το",
+      "closed": "Η ενέργεια έκλεισε."
     },
     "widgets": {
       "movie": "Ταινία",
@@ -326,7 +335,48 @@
       "quotasNotConfigured": "Το Pulsarr δεν είναι ρυθμισμένο σε αυτόν τον διακομιστή.",
       "noQuotaLimit": "Δεν έχει οριστεί όριο αιτημάτων.",
       "requestsDisabled": "Αιτήματα ανενεργά",
-      "heldRequestsCount": "{{count}} σε αναμονή"
+      "heldRequestsCount": "{{count}} σε αναμονή",
+      "showMoreItems": "Εμφάνιση {{count}} ακόμα",
+      "showLessItems": "Εμφάνιση λιγότερων",
+      "whatsNewPartial": "Δεν ήταν δυνατή η φόρτωση: {{sources}}.",
+      "whatsNewSources": {
+        "plex": "Plex",
+        "radarr_calendar": "ημερολόγιο ταινιών",
+        "sonarr_calendar": "ημερολόγιο σειρών"
+      },
+      "unknownTitle": "Άγνωστος τίτλος",
+      "playbackState": {
+        "playing": "Αναπαραγωγή",
+        "paused": "Παύση",
+        "buffering": "Φόρτωση",
+        "stopped": "Διακόπηκε"
+      },
+      "playbackReasons": {
+        "buffering": "Το stream κάνει φόρτωση (buffering) αυτή τη στιγμή",
+        "slow_transcode": "Ο server κάνει μετατροπή με ταχύτητα {{speed}}x, πιο αργά από πραγματικό χρόνο, οπότε η αναπαραγωγή θα κολλάει",
+        "subtitles_burned": "Οι υπότιτλοι ενσωματώνονται στην εικόνα (burn-in), κάτι που αναγκάζει πλήρη επανακωδικοποίηση του βίντεο",
+        "video_downscaled": "Η ανάλυση του βίντεο μειώνεται από {{source}} σε {{target}}, συνήθως λόγω της ρύθμισης ποιότητας στην εφαρμογή Plex ή ορίου σύνδεσης",
+        "video_codec_unsupported": "Το βίντεο {{source}} δεν υποστηρίζεται από αυτή τη συσκευή, οπότε μετατρέπεται σε {{target}}",
+        "video_transcoding": "Το βίντεο μετατρέπεται για αυτή τη συσκευή",
+        "video_remuxed": "Το βίντεο απλώς ανασυσκευάζεται (remux) χωρίς επανακωδικοποίηση, κάτι που δεν επιβαρύνει τον server",
+        "audio_transcoding": "Ο ήχος μετατρέπεται για αυτή τη συσκευή",
+        "audio_transcoding_codec": "Ο ήχος {{codec}} μετατρέπεται για αυτή τη συσκευή",
+        "audio_transcoding_channels": "Ο ήχος ({{channels}} κανάλια) μετατρέπεται για αυτή τη συσκευή",
+        "audio_transcoding_codec_channels": "Ο ήχος {{codec}} ({{channels}} κανάλια) μετατρέπεται για αυτή τη συσκευή"
+      },
+      "subtitleNotes": {
+        "unavailable_image_subtitles_only": "Το αρχείο έχει μόνο υπότιτλους σε μορφή εικόνας, που δεν μπορούν να μεταφραστούν αυτόματα.",
+        "unavailable_no_subtitles": "Το αρχείο δεν περιέχει καθόλου υπότιτλους για να γίνει μετάφραση.",
+        "unavailable_no_source_language": "Το αρχείο έχει υπότιτλους, αλλά κανέναν στα Αγγλικά για να γίνει μετάφραση.",
+        "unavailable_media_unreachable": "Δεν ήταν δυνατή η ανάγνωση του αρχείου βίντεο αυτή τη στιγμή.",
+        "unavailable_ffmpeg_unavailable": "Ο server δεν μπόρεσε να ελέγξει το εσωτερικό αυτού του αρχείου.",
+        "unavailable_probe_failed": "Ο server δεν μπόρεσε να ελέγξει το εσωτερικό αυτού του αρχείου.",
+        "unavailable_generic": "Δεν υπάρχει κατάλληλος υπότιτλος σε αυτό το αρχείο για μετάφραση.",
+        "throughput_quota": "Ο μεταφραστής έφτασε το ημερήσιο όριο, οπότε τα επεισόδια στην ουρά περιμένουν. Θα συνεχίσει αυτόματα μόλις ανανεωθεί το όριο.",
+        "throughput_quota_until": "Ο μεταφραστής έφτασε το ημερήσιο όριο, οπότε τα επεισόδια στην ουρά περιμένουν. Θα συνεχίσει αυτόματα γύρω στις {{until}} ώρα Ελλάδας.",
+        "throughput_paused": "Οι μεταφράσεις έχουν τεθεί προσωρινά σε παύση· τα επεισόδια στην ουρά περιμένουν να συνεχιστούν.",
+        "throughput_stopped": "Ο μεταφραστής δεν λειτουργεί αυτή τη στιγμή, οπότε τα επεισόδια στην ουρά περιμένουν να ξεκινήσει."
+      }
     },
     "errors": {
       "assistant_error": "Κάτι πήγε στραβά. Δοκίμασε ξανά.",
@@ -339,7 +389,11 @@
       "escalation_failed": "Δεν μπόρεσα να ετοιμάσω την αναφορά προς τον διαχειριστή αυτή τη στιγμή. Δοκίμασε ξανά σε λίγο.",
       "unauthorized": "Η συνεδρία σου έληξε. Συνδέσου ξανά για να συνεχίσεις.",
       "openHelp": "Άνοιγμα Βοήθειας",
-      "retryEscalation": "Επανάληψη αναφοράς"
+      "retryEscalation": "Επανάληψη αναφοράς",
+      "rate_limited_countdown": "Έστειλες πολλά μηνύματα. Δοκίμασε ξανά σε {{time}}.",
+      "cooldown_ready": "Μπορείς να δοκιμάσεις ξανά τώρα.",
+      "generation_stopped": "Η απάντηση σταμάτησε πριν φτάσει κάποιο κείμενο.",
+      "retryIn": "Δοκιμή σε {{time}}"
     },
     "thinking": "Σκέφτομαι…",
     "attachImage": "Επισύναψη εικόνας",
@@ -353,10 +407,13 @@
     "copyFailed": "Αποτυχία αντιγραφής",
     "historyEmpty": "Οι συζητήσεις σου θα εμφανίζονται εδώ.",
     "historyEmptySheet": "Δεν υπάρχουν προηγούμενες συνομιλίες",
-    "historySwipeHint": "Σύρε μια συζήτηση αριστερά για να τη διαγράψεις.",
+    "historySwipeHint": "Πάτησε το κουμπί διαγραφής ή σύρε αριστερά για να διαγράψεις μια συζήτηση.",
     "delete": "Διαγραφή",
     "downloadsStuckPrompt": "Γιατί έχουν κολλήσει οι λήψεις μου;",
-    "downloadsEtaPrompt": "Πότε θα είναι έτοιμα αυτά που κατεβαίνουν;"
+    "downloadsEtaPrompt": "Πότε θα είναι έτοιμα αυτά που κατεβαίνουν;",
+    "transcriptAria": "Μηνύματα συνομιλίας",
+    "assistantReplied": "Απάντηση βοηθού: {{reply}}",
+    "assistantReplyReady": "Η απάντηση του βοηθού είναι έτοιμη."
   },
   "now": {
     "playingFine": "Παίζει κανονικά",
@@ -409,7 +466,8 @@
   "account": {
     "member": "Μέλος Plex",
     "owner": "Ιδιοκτήτης server",
-    "serverStatus": "Κατάσταση server"
+    "serverStatus": "Κατάσταση server",
+    "language": "Γλώσσα"
   },
   "admin": {
     "tabBadge": "{{count}} εκκρεμότητα",
@@ -448,7 +506,11 @@
       "audit_save_failed": "Δεν μπόρεσε να καταχωρηθεί το αίτημα αυτή τη στιγμή. Δοκίμασε ξανά.",
       "auto_search_failed": "Δεν μπόρεσε να ξεκινήσει η αυτόματη αναζήτηση. Δοκίμασε ξανά.",
       "unknown": "Κάτι πήγε στραβά. Δοκίμασε ξανά."
-    }
+    },
+    "leavingToday": "Διαγράφεται σήμερα",
+    "daysLeftToday": "Φεύγει σήμερα",
+    "daysLeftOne": "Μένει 1 μέρα",
+    "daysLeft": "Μένουν {{days}} μέρες"
   },
   "status": {
     "stateDownloading": "Λήψη",
@@ -516,6 +578,26 @@
         }
       },
       "bannerTitle": "{{count}} λήψη σταμάτησε"
-    }
+    },
+    "stateUnknown": "Σε εξέλιξη"
+  },
+  "pwa": {
+    "modalTitle": "Εγκατάσταση MorpiceHub",
+    "installNow": "Εγκατάσταση τώρα",
+    "iosSubtitle": "Στο iPhone και το iPad γίνεται από το Safari, σε δύο βήματα:",
+    "defaultSubtitle": "Άνοιξέ το σαν κανονική εφαρμογή, σε πλήρη οθόνη και χωρίς τις μπάρες του browser.",
+    "iosStep1Before": "Πάτησε",
+    "iosStep1Action": "Κοινοποίηση",
+    "iosStep1After": "στη μπάρα του Safari.",
+    "iosStep2Before": "Επίλεξε",
+    "iosStep2Action": "Προσθήκη στην οθόνη αφετηρίας",
+    "chromeStep1Before": "Άνοιξε το μενού",
+    "chromeStep1After": "του Chrome (πάνω δεξιά).",
+    "chromeStep2Before": "Επίλεξε",
+    "chromeStep2Action": "Εγκατάσταση εφαρμογής",
+    "bannerTitle": "Βάλ' το στην αρχική οθόνη",
+    "bannerSub": "Ανοίγει σαν εφαρμογή",
+    "bannerHow": "Πώς;",
+    "bannerDismiss": "Απόρριψη"
   }
 }

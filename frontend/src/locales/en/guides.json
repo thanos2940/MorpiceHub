@@ -20,12 +20,18 @@
     "defaultPlatformSub": "Step-by-step Plex settings for this device.",
     "stepsCount": "{{count}} step",
     "stepsCount_other": "{{count}} steps",
-    "fallbackTitle": "Pick your device",
-    "fallbackSub": "Couldn't open that specific guide — select one below instead.",
     "celebrationTitle": "All set!",
     "celebrationBody": "Your settings for {{device}} are ready. Enjoy watching in full quality.",
     "reviewSteps": "Review steps",
     "finishGuide": "Done",
-    "escalateSummary": "I followed the «{{guide}}» guide on {{device}} and still need help."
+    "escalateSummary": "I followed the «{{guide}}» guide on {{device}} and still need help.",
+    "assistantCtaTitle": "Still need help?",
+    "assistantCtaSub": "Ask the AI Assistant about playback, subtitles, or requests.",
+    "switchLanguageAria": "Αλλαγή σε Ελληνικά",
+    "switchLanguageShort": "ΕΛ",
+    "signIn": "Sign in",
+    "share": "Share",
+    "loadFailed": "Couldn't load this guide. Check your connection and try again.",
+    "mockupLoadFailed": "Couldn't load the visual preview."
   }
 }

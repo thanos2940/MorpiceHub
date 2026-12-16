@@ -47,6 +47,21 @@
     "askAboutAdminTranscodePrompt": "{{user}} is transcoding “{{title}}”. Why is it transcoding and can it Direct Play?",
     "askAboutAdminStreamPrompt": "Inspect {{user}}'s active stream of “{{title}}”.",
     "askDownloadStuckPrompt": "The download for “{{title}}” is stuck. What's wrong and how should we fix it?",
-    "askDownloadStatusPrompt": "Check the download progress and health for “{{title}}”."
+    "askDownloadStatusPrompt": "Check the download progress and health for “{{title}}”.",
+    "directPlayCount": "{{count}} Direct Play",
+    "transcodesCount": "{{count}} transcode",
+    "transcodesCount_other": "{{count}} transcodes",
+    "sessionState": {
+      "playing": "Playing",
+      "paused": "Paused",
+      "buffering": "Buffering",
+      "stopped": "Stopped",
+      "unknown": "Active"
+    },
+    "integrationState": {
+      "reachable": "Reachable",
+      "unreachable": "Unreachable",
+      "unconfigured": "Not configured"
+    }
   }
 }

@@ -13,7 +13,7 @@ tokens:
     surfaceSolid2: "#2a2623"
     label: "#ebe5de"
     label2: "rgb(235 229 222 / 0.70)"
-    label3: "rgb(235 229 222 / 0.56)"
+    label3: "rgb(235 229 222 / 0.60)"
     separator: "rgb(255 248 240 / 0.08)"
     fill: "rgb(255 246 236 / 0.06)"
     fill2: "rgb(255 246 236 / 0.10)"
@@ -32,6 +32,8 @@ tokens:
     violet: "#b1a7e3"
     controlThumb: "#5a4c41"
     controlKnob: "#f4efe9"
+    controlBorder: "rgb(235 229 222 / 0.45)"
+    focusRing: "#eba676"
   typography:
     fontSans: "-apple-system, BlinkMacSystemFont, Inter, 'Segoe UI Variable Text', 'Segoe UI', Roboto, sans-serif"
     fontMono: "ui-monospace, SFMono-Regular, Menlo, monospace"
@@ -81,7 +83,7 @@ Core views (`frontend/src/pages/`):
 - **Translucent Glass Surfaces (`surface`, `surface-2`, `surface-3`)**: Warm-tinted translucent layers over the ambient background (`Ambient.tsx`). Use `surface-solid` / `surface-solid-2` when hiding content underneath (bottom sheets, swipe-to-reveal rows).
 - **Restrained Accent (`accent: #d88c5a`, `accent-hover: #e39a69`, `accent-active: #c97f50`, `accent-text: #eba676`, `accent-on: #24170f`)**: Softened tangerine reserved for the primary action on a screen and active states.
 - **Desaturated Status Hues**: `positive`, `warning`, `danger` (with `danger-on: #2a1614` for destructive-on-fill text), `info`, `violet` — readable without visual fatigue when many badges appear on one screen.
-- **Control Surfaces & CSS Custom Properties**: `control-thumb` (`#5a4c41`) and `control-knob` (`#f4efe9`) back segmented pills and toggle switches; all semantic palette tokens are mirrored as `--color-*` custom properties in `:root` (`frontend/src/index.css`) for native elements such as `progress.hub-progress`.
+- **Control Surfaces & CSS Custom Properties**: `control-thumb` (`#5a4c41`), `control-knob` (`#f4efe9`), `control-border` (`rgb(235 229 222 / 0.45)`), and `focus-ring` (`#eba676`) back segmented pills, toggle switches, resting input boundaries, and keyboard/pointer focus rings at >= 3.0:1 WCAG AA non-text contrast; all semantic palette tokens are mirrored as `--color-*` custom properties in `:root` (`frontend/src/index.css`) for native elements such as `progress.hub-progress`.
 - **Documented Exemptions**: Intentional SVG brand artwork stops in `BrandMark` (`frontend/src/components/Layout.tsx`) and decorative media card glow gradients in `frontend/src/pages/Chat.tsx` (as well as third-party Plex device mockup illustrations in `PlexMockups.tsx` / `DeviceFrame.tsx`) are exempt from semantic token replacement.
 
 ### Typography & Dynamic Type

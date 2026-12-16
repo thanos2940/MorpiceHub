@@ -5,9 +5,21 @@ another user's activity into the prompt, and that identifying detail is scrubbed
 from whatever does survive.
 """
 
+import asyncio
+import io
+import threading
+import zipfile
 from datetime import datetime, timedelta
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
+import pytest
+
+from app.agent.handlers import ToolContext, get_playback_logs
 from app.agent.log_analysis import extract_relevant_lines, redact
+from app.integrations.base import IntegrationError
+from app.integrations.plex import PlexClient, _extract_server_log_tail
+from app.models import Role, User
 
 NOW = datetime(2026, 9, 9, 21, 0, 0)
 
@@ -147,3 +159,197 @@ def test_chronological_order_is_preserved():
 def test_empty_and_unparseable_input_is_safe():
     assert extract_relevant_lines("", now=NOW)["lines"] == []
     assert extract_relevant_lines("not a log at all\n\n???", now=NOW)["lines"] == []
+
+
+# ---------------------------------------------------------------------------
+# Async offloading: PlexClient.get_server_log & get_playback_logs
+# ---------------------------------------------------------------------------
+
+
+def _make_plex_client(content: bytes, status_code: int = 200) -> PlexClient:
+    client = PlexClient()
+    client.base_url = "http://plex.local:32400"
+    client.token = "TEST_PLEX_TOKEN"
+    client.get_server_log.cache_clear()
+    client._send = AsyncMock(return_value=httpx.Response(status_code, content=content))
+    return client
+
+
+def _make_zip(files: dict[str, bytes | str]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data in files.items():
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_get_server_log_zip_tail_seek_and_cache():
+    prefix = "A" * 500
+    tail = "Jun 09, 2025 13:45:01.000 [0x1] INFO - TailLine\n"
+    blob = _make_zip({"Logs/Plex Media Server.log": prefix + tail})
+    client = _make_plex_client(blob)
+
+    result = await client.get_server_log(max_bytes=len(tail))
+    assert result == tail
+    assert client._send.await_count == 1
+
+    # Second call with same args hits @async_ttl_cache(ttl=90).
+    cached = await client.get_server_log(max_bytes=len(tail))
+    assert cached == tail
+    assert client._send.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_get_server_log_plain_text_fallback_and_errors():
+    # Plain-text fallback on BadZipFile
+    plain = "Jun 09, 2025 13:45:01.000 [0x1] INFO - PlainTextLog\n"
+    client_plain = _make_plex_client(plain.encode("utf-8"))
+    assert await client_plain.get_server_log(max_bytes=20) == plain[-20:]
+
+    # Unreadable non-zip, non-log payload
+    client_bad = _make_plex_client(b"\x00\x01\x02not a zip or log")
+    with pytest.raises(IntegrationError, match="log archive was not readable"):
+        await client_bad.get_server_log()
+
+    # Empty response body
+    client_empty = _make_plex_client(b"")
+    with pytest.raises(IntegrationError, match="log archive was empty"):
+        await client_empty.get_server_log()
+
+    # ZIP missing Plex Media Server.log
+    client_missing = _make_plex_client(_make_zip({"other.log": "hello"}))
+    with pytest.raises(IntegrationError, match="main log file not present in archive"):
+        await client_missing.get_server_log()
+
+
+@pytest.mark.asyncio
+async def test_get_playback_logs_matches_sync_output_for_user_and_admin():
+    now = datetime.now()
+    ts = (now - timedelta(minutes=2)).strftime("%b %d, %Y %H:%M:%S.%f")[:-3]
+    raw_log = "\n".join(
+        [
+            f"{ts} [0x1] DEBUG - Transcoding Dune for nikos from 192.168.1.44 /mnt/media/movies/Dune.mkv",
+            f"{ts} [0x1] ERROR - Playback failed for maria watching SecretShow",
+            f"{ts} [0x1] ERROR - Server transcoder exited unexpectedly X-Plex-Token=TOPSECRET123",
+        ]
+    )
+    zip_bytes = _make_zip({"Plex Media Server.log": raw_log})
+
+    # Standard user
+    client_user = _make_plex_client(zip_bytes)
+    user = User(id=1, username="nikos", role=Role.USER, tautulli_user_id=None)
+    session = MagicMock()
+    session.exec.return_value.all.return_value = [("nikos",), ("maria",)]
+    ctx_user = ToolContext(user=user, session=session)
+
+    with (
+        patch("app.agent.handlers.plex", client_user),
+        patch("app.agent.handlers.tautulli") as mock_tautulli,
+    ):
+        mock_tautulli.configured = False
+        user_out = await get_playback_logs(ctx_user)
+
+    expected_user = extract_relevant_lines(
+        raw_log,
+        own_markers=["nikos"],
+        foreign_markers=["maria"],
+        admin_unfiltered=False,
+        now=now,
+    )
+    assert user_out["lines"] == expected_user["lines"]
+    assert user_out["truncated"] == expected_user["truncated"]
+    assert "privacy_note" in user_out
+    assert all("maria" not in ln and "192.168.1.44" not in ln and "TOPSECRET123" not in ln for ln in user_out["lines"])
+
+    # Admin user
+    client_admin = _make_plex_client(zip_bytes)
+    admin = User(id=2, username="admin", role=Role.ADMIN, tautulli_user_id=None)
+    ctx_admin = ToolContext(user=admin, session=MagicMock())
+
+    with (
+        patch("app.agent.handlers.plex", client_admin),
+        patch("app.agent.handlers.tautulli") as mock_tautulli,
+    ):
+        mock_tautulli.configured = False
+        admin_out = await get_playback_logs(ctx_admin)
+
+    expected_admin = extract_relevant_lines(
+        raw_log,
+        own_markers=["admin"],
+        foreign_markers=[],
+        admin_unfiltered=True,
+        now=now,
+    )
+    assert admin_out["lines"] == expected_admin["lines"]
+    assert admin_out["truncated"] == expected_admin["truncated"]
+    assert "privacy_note" not in admin_out
+    assert any("maria" in ln for ln in admin_out["lines"])
+    assert all("TOPSECRET123" not in ln for ln in admin_out["lines"])
+
+
+@pytest.mark.asyncio
+async def test_get_playback_logs_offloads_to_worker_thread_and_keeps_event_loop_responsive():
+    """Regression test: concurrent coroutines must keep progressing while processing a large log.
+
+    Verifies both that ZIP extraction and log scanning run off the event-loop thread
+    and that a concurrent heartbeat coroutine makes progress during execution.
+    Fails if `asyncio.to_thread` offloading is reverted.
+    """
+    now = datetime.now()
+    recent_lines = []
+    for i in range(12_000):
+        ts = (now - timedelta(minutes=i % 25)).strftime("%b %d, %Y %H:%M:%S.%f")[:-3]
+        if i == 10:
+            recent_lines.append(f"{ts} [0x1] DEBUG - Transcoding Dune for nikos")
+        else:
+            recent_lines.append(
+                f"{ts} [0x1] DEBUG - Completed: GET /library/metadata/{i}/thumb padding_{i:06d}"
+            )
+    zip_bytes = _make_zip({"Plex Media Server.log": "\n".join(recent_lines)})
+    client = _make_plex_client(zip_bytes)
+
+    user = User(id=1, username="nikos", role=Role.USER, tautulli_user_id=None)
+    session = MagicMock()
+    session.exec.return_value.all.return_value = [(f"other_user_{i}",) for i in range(30)]
+    ctx = ToolContext(user=user, session=session)
+
+    loop_thread_id = threading.get_ident()
+    observed_threads: dict[str, int] = {}
+
+    def tracked_extract_tail(blob: bytes, max_bytes: int, service_name: str = "plex") -> str:
+        observed_threads["zip"] = threading.get_ident()
+        return _extract_server_log_tail(blob, max_bytes, service_name)
+
+    def tracked_extract_lines(*args, **kwargs) -> dict:
+        observed_threads["scan"] = threading.get_ident()
+        return extract_relevant_lines(*args, **kwargs)
+
+    done = asyncio.Event()
+    ticks_during = 0
+
+    async def heartbeat() -> None:
+        nonlocal ticks_during
+        while not done.is_set():
+            await asyncio.sleep(0.005)
+            ticks_during += 1
+
+    hb_task = asyncio.create_task(heartbeat())
+    try:
+        with (
+            patch("app.agent.handlers.plex", client),
+            patch("app.agent.handlers.tautulli") as mock_tautulli,
+            patch("app.integrations.plex._extract_server_log_tail", side_effect=tracked_extract_tail),
+            patch("app.agent.handlers.extract_relevant_lines", side_effect=tracked_extract_lines),
+        ):
+            mock_tautulli.configured = False
+            result = await get_playback_logs(ctx)
+    finally:
+        done.set()
+        await hb_task
+
+    assert result["lines"], "expected at least one matching log line"
+    assert observed_threads.get("zip") != loop_thread_id, "ZIP extraction must run off the event loop"
+    assert observed_threads.get("scan") != loop_thread_id, "log scanning must run off the event loop"
+    assert ticks_during >= 3, f"event loop stalled during get_playback_logs (only {ticks_during} ticks)"
+

@@ -93,26 +93,42 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
 // in Vite dev, clear any leftover localhost registration so cached SW never hijacks HMR/API.
 if ("serviceWorker" in navigator) {
   if (import.meta.env.PROD) {
-    const base = import.meta.env.BASE_URL || "/";
-    const swUrl = `${base.replace(/\/$/, "")}/sw.js`;
-    const swScope = base.endsWith("/") ? base : `${base}/`;
-    navigator.serviceWorker
-      .register(swUrl, { scope: swScope })
-      .then((reg) => {
-        const checkForUpdate = () => {
-          reg.update().catch(() => {});
-        };
-        // Check for updates on window focus and on visibility resume (crucial for iOS/Android)
-        window.addEventListener("focus", checkForUpdate);
-        document.addEventListener("visibilitychange", () => {
-          if (document.visibilityState === "visible") {
-            checkForUpdate();
-          }
+    const registerServiceWorker = () => {
+      const base = import.meta.env.BASE_URL || "/";
+      const swUrl = `${base.replace(/\/$/, "")}/sw.js`;
+      const swScope = base.endsWith("/") ? base : `${base}/`;
+      navigator.serviceWorker
+        .register(swUrl, { scope: swScope })
+        .then((reg) => {
+          const checkForUpdate = () => {
+            reg.update().catch(() => {});
+          };
+          // Check for updates on window focus and on visibility resume (crucial for iOS/Android)
+          window.addEventListener("focus", checkForUpdate);
+          document.addEventListener("visibilitychange", () => {
+            if (document.visibilityState === "visible") {
+              checkForUpdate();
+            }
+          });
+        })
+        .catch((err) => {
+          console.debug("ServiceWorker registration error:", err);
         });
-      })
-      .catch((err) => {
-        console.debug("ServiceWorker registration error:", err);
-      });
+    };
+
+    const scheduleServiceWorker = () => {
+      if (typeof window.requestIdleCallback === "function") {
+        window.requestIdleCallback(registerServiceWorker, { timeout: 1500 });
+      } else {
+        registerServiceWorker();
+      }
+    };
+
+    if (document.readyState === "complete") {
+      scheduleServiceWorker();
+    } else {
+      window.addEventListener("load", scheduleServiceWorker, { once: true });
+    }
   } else {
     navigator.serviceWorker.getRegistrations().then((regs) => {
       for (const reg of regs) {

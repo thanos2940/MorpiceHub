@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "../i18n";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 
 import {
   api,
   ApiError,
+  isAbortError,
   peekApiCache,
   subscribeApiCache,
   type SubtitleCandidate,
@@ -103,16 +104,25 @@ function refusalMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
+const clockTimeFormatters = new Map<string, Intl.DateTimeFormat>();
+
 /** "14:00", or "Tue 14:00" when it is not today, in the device's own time. */
-function clockTime(iso: string, language: string): string {
+export function clockTime(iso: string, language: string): string {
   const when = new Date(iso);
   const today = new Date().toDateString() === when.toDateString();
-  return new Intl.DateTimeFormat(language.startsWith("el") ? "el-GR" : "en-GB", {
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-    ...(today ? {} : { weekday: "short" }),
-  }).format(when);
+  const locale = language.startsWith("el") ? "el-GR" : "en-GB";
+  const key = `${locale}:${today ? "today" : "weekday"}`;
+  let fmt = clockTimeFormatters.get(key);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(locale, {
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+      ...(today ? {} : { weekday: "short" }),
+    });
+    clockTimeFormatters.set(key, fmt);
+  }
+  return fmt.format(when);
 }
 
 function StateBadge({ state, group = "state" }: { state: string; group?: "state" | "status" }) {
@@ -233,11 +243,14 @@ export default function SubtitlesPage() {
 
   const [discordTarget, setDiscordTarget] = useState<SubtitleRequestItem | null>(null);
   const [discordMessage, setDiscordMessage] = useState("");
+  const discordMessageId = useId();
   const [discordSending, setDiscordSending] = useState(false);
   const [discordError, setDiscordError] = useState<string | null>(null);
 
   const searchSeqRef = useRef(0);
   const lookupSeqRef = useRef(0);
+  const searchAbortRef = useRef<AbortController | null>(null);
+  const lookupAbortRef = useRef<AbortController | null>(null);
   const handledParamRef = useRef<string | null>(null);
   const skipNextDebounceRef = useRef<string | null>(null);
   const selectionRef = useRef<HTMLElement>(null);
@@ -262,12 +275,16 @@ export default function SubtitlesPage() {
     };
   }, []);
 
-  const fetchMine = useCallback(async (force = false) => {
+  const fetchMine = useCallback(async (forceOrSignal?: boolean | AbortSignal) => {
+    const force = forceOrSignal === true;
+    const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
     try {
-      const res = await api.mySubtitles(force ? { force: true } : undefined);
+      const res = await api.mySubtitles(force || signal ? { force, signal } : undefined);
+      if (signal?.aborted) return;
       setMine(res);
       setMineError(false);
-    } catch {
+    } catch (err) {
+      if (isAbortError(err)) return;
       setMineError(true);
     }
   }, []);
@@ -314,12 +331,15 @@ export default function SubtitlesPage() {
     setSelected(null);
     setSearchError(false);
     setSearching(true);
+    searchAbortRef.current?.abort();
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
     const seq = ++searchSeqRef.current;
 
     void api
-      .searchSubtitleTitles(titleParam)
+      .searchSubtitleTitles(titleParam, controller.signal)
       .then((res) => {
-        if (seq !== searchSeqRef.current) return;
+        if (seq !== searchSeqRef.current || controller.signal.aborted) return;
         setCandidates(res.candidates);
         setHasSearched(true);
         const match = pickBestSubtitleCandidate(
@@ -332,31 +352,40 @@ export default function SubtitlesPage() {
           choose(match);
         }
       })
-      .catch(() => {
-        if (seq !== searchSeqRef.current) return;
+      .catch((err) => {
+        if (isAbortError(err) || seq !== searchSeqRef.current) return;
         setCandidates([]);
         setSearchError(true);
         setHasSearched(true);
       })
       .finally(() => {
-        if (seq === searchSeqRef.current) setSearching(false);
+        if (searchAbortRef.current === controller) {
+          searchAbortRef.current = null;
+        }
+        if (seq === searchSeqRef.current && !controller.signal.aborted) setSearching(false);
         setSearchParams({}, { replace: true });
       });
+    return () => {
+      controller.abort();
+      if (searchAbortRef.current === controller) {
+        searchAbortRef.current = null;
+      }
+    };
   }, [searchParams, location.key, choose, setSearchParams]);
 
   useEffect(() => {
     if (!configured) return;
-    let active = true;
+    const controller = new AbortController();
     void api
-      .recentSubtitles()
+      .recentSubtitles({ signal: controller.signal })
       .then((res) => {
-        if (active) setRecentItems(res.items ?? []);
+        if (!controller.signal.aborted) setRecentItems(res.items ?? []);
       })
       .catch(() => {
         /* Recent watched quick-pick is supplementary. */
       });
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [configured]);
 
@@ -365,35 +394,51 @@ export default function SubtitlesPage() {
     const trimmed = query.trim();
     if (!trimmed || !configured) {
       skipNextDebounceRef.current = null;
+      searchAbortRef.current?.abort();
+      searchAbortRef.current = null;
+      searchSeqRef.current++;
       setCandidates([]);
       setHasSearched(false);
       setSearchError(false);
+      setSearching(false);
       return;
     }
     if (skipNextDebounceRef.current === trimmed) {
       skipNextDebounceRef.current = null;
       return;
     }
+    const controller = new AbortController();
     const timer = window.setTimeout(async () => {
+      searchAbortRef.current?.abort();
+      searchAbortRef.current = controller;
       const seq = ++searchSeqRef.current;
       setSearching(true);
       setSearchError(false);
       try {
-        const res = await api.searchSubtitleTitles(trimmed);
-        if (seq !== searchSeqRef.current) return;
+        const res = await api.searchSubtitleTitles(trimmed, controller.signal);
+        if (seq !== searchSeqRef.current || controller.signal.aborted) return;
         setCandidates(res.candidates);
-      } catch {
-        if (seq !== searchSeqRef.current) return;
+      } catch (err) {
+        if (isAbortError(err) || seq !== searchSeqRef.current) return;
         setCandidates([]);
         setSearchError(true);
       } finally {
-        if (seq === searchSeqRef.current) {
+        if (searchAbortRef.current === controller) {
+          searchAbortRef.current = null;
+        }
+        if (seq === searchSeqRef.current && !controller.signal.aborted) {
           setHasSearched(true);
           setSearching(false);
         }
       }
     }, 400);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+      if (searchAbortRef.current === controller) {
+        searchAbortRef.current = null;
+      }
+    };
   }, [query, configured, searchNonce]);
 
   const isShow = selected?.media_type === "show";
@@ -403,29 +448,44 @@ export default function SubtitlesPage() {
   // or the per-season overview for "Whole series".
   useEffect(() => {
     if (!selected || (selected.media_type === "show" && scope == null)) return;
+    lookupAbortRef.current?.abort();
+    const controller = new AbortController();
+    lookupAbortRef.current = controller;
     const seq = ++lookupSeqRef.current;
     setLookupLoading(true);
     setLookupError(null);
     setLookup(null);
     api
-      .lookupSubtitles({
-        media_type: selected.media_type,
-        title: selected.title,
-        year: selected.year,
-        tmdb_id: selected.tmdb_id,
-        tvdb_id: selected.tvdb_id,
-        season: selected.media_type === "show" && scope !== "all" ? scope : null,
-      })
+      .lookupSubtitles(
+        {
+          media_type: selected.media_type,
+          title: selected.title,
+          year: selected.year,
+          tmdb_id: selected.tmdb_id,
+          tvdb_id: selected.tvdb_id,
+          season: selected.media_type === "show" && scope !== "all" ? scope : null,
+        },
+        controller.signal,
+      )
       .then((res) => {
-        if (seq === lookupSeqRef.current) setLookup(res);
+        if (seq === lookupSeqRef.current && !controller.signal.aborted) setLookup(res);
       })
       .catch((err) => {
-        if (seq !== lookupSeqRef.current) return;
+        if (isAbortError(err) || seq !== lookupSeqRef.current) return;
         setLookupError(refusalMessage(err, t("subtitles.lookupFailed")));
       })
       .finally(() => {
-        if (seq === lookupSeqRef.current) setLookupLoading(false);
+        if (lookupAbortRef.current === controller) {
+          lookupAbortRef.current = null;
+        }
+        if (seq === lookupSeqRef.current && !controller.signal.aborted) setLookupLoading(false);
       });
+    return () => {
+      controller.abort();
+      if (lookupAbortRef.current === controller) {
+        lookupAbortRef.current = null;
+      }
+    };
   }, [selected, scope, lookupNonce, t]);
 
   const episodes = useMemo(() => lookup?.episodes ?? [], [lookup]);
@@ -479,6 +539,8 @@ export default function SubtitlesPage() {
   );
 
   const closeSelection = () => {
+    lookupAbortRef.current?.abort();
+    lookupAbortRef.current = null;
     lookupSeqRef.current++;
     setSelected(null);
     setLookup(null);
@@ -498,13 +560,14 @@ export default function SubtitlesPage() {
   // Tapping the Subtitles tab again returns to the list.
   useTabReselect("/subtitles", closeSelection);
 
-  const togglePick = (episode: number) =>
+  const togglePick = useCallback((episode: number) => {
     setPicked((current) => {
       const next = new Set(current);
       if (next.has(episode)) next.delete(episode);
       else next.add(episode);
       return next;
     });
+  }, []);
 
   const toggleSeason = (season: number) =>
     setPickedSeasons((current) => {
@@ -577,11 +640,11 @@ export default function SubtitlesPage() {
     }
   };
 
-  const openDiscordModal = (req: SubtitleRequestItem) => {
+  const openDiscordModal = useCallback((req: SubtitleRequestItem) => {
     setDiscordTarget(req);
     setDiscordMessage("");
     setDiscordError(null);
-  };
+  }, []);
 
   const sendDiscordMessage = async () => {
     if (!discordTarget) return;
@@ -609,99 +672,128 @@ export default function SubtitlesPage() {
     }
   };
 
-  const askAi = (req: SubtitleRequestItem) => {
-    navigate("/", {
-      state: {
-        prompt: t("subtitles.askAiPrompt", { title: req.title }),
-        subtitleRequestId: req.id,
-        subtitleContext: {
-          request_id: req.id,
-          title: req.title,
-          media_type: req.media_type,
-          status: req.status,
-          stage: req.stage ?? null,
-          error: req.error ?? null,
-          logs: (req.logs ?? []).slice(-15),
+  const askAi = useCallback(
+    (req: SubtitleRequestItem) => {
+      navigate("/", {
+        state: {
+          prompt: t("subtitles.askAiPrompt", { title: req.title }),
+          subtitleRequestId: req.id,
+          subtitleContext: {
+            request_id: req.id,
+            title: req.title,
+            media_type: req.media_type,
+            status: req.status,
+            stage: req.stage ?? null,
+            error: req.error ?? null,
+            logs: (req.logs ?? []).slice(-15),
+          },
         },
-      },
-    });
-  };
+      });
+    },
+    [navigate, t],
+  );
 
-  const retryFailedRequest = async (req: SubtitleRequestItem) => {
-    if (retryingId !== null) return;
-    setRetryingId(req.id);
-    setToast(null);
-    try {
-      const searchRes = await api.searchSubtitleTitles(req.title);
-      const match = pickBestSubtitleCandidate(
-        searchRes.candidates,
-        req.title,
-        req.media_type,
-        req.year,
-      );
-      if (!match) {
-        throw new Error(t("subtitles.lookupFailed"));
+  const retryingIdRef = useRef(retryingId);
+  retryingIdRef.current = retryingId;
+
+  const retryFailedRequest = useCallback(
+    async (req: SubtitleRequestItem) => {
+      if (retryingIdRef.current !== null) return;
+      setRetryingId(req.id);
+      setToast(null);
+      try {
+        const searchRes = await api.searchSubtitleTitles(req.title);
+        const match = pickBestSubtitleCandidate(
+          searchRes.candidates,
+          req.title,
+          req.media_type,
+          req.year,
+        );
+        if (!match) {
+          throw new Error(t("subtitles.lookupFailed"));
+        }
+        const retryEps =
+          !req.whole_show && req.season != null
+            ? req.episodes
+                .filter(
+                  (e) =>
+                    e.episode != null &&
+                    ["failed", "errored", "unavailable", "requestable"].includes(e.state),
+                )
+                .map((e) => e.episode as number)
+            : null;
+        const res = await api.requestSubtitles({
+          media_type: match.media_type,
+          title: match.title,
+          year: match.year,
+          tmdb_id: match.tmdb_id,
+          tvdb_id: match.tvdb_id,
+          poster: match.poster ?? req.poster,
+          season: req.whole_show ? null : req.season,
+          seasons: req.whole_show && req.seasons.length > 0 ? req.seasons : null,
+          episodes: retryEps && retryEps.length > 0 ? retryEps : null,
+          retranslate: req.retranslate,
+        });
+        setToast({
+          id: `sub-retry-${Date.now()}-${req.id}`,
+          type: "success",
+          title: t("subtitles.requestedToast"),
+          message: res.message,
+        });
+        setLookupNonce((n) => n + 1);
+        void fetchMine();
+      } catch (err) {
+        setToast({
+          id: `sub-retry-err-${Date.now()}-${req.id}`,
+          type: "error",
+          title: t("subtitles.failedToast"),
+          message: refusalMessage(err, t("subtitles.lookupFailed")),
+        });
+      } finally {
+        setRetryingId(null);
       }
-      const retryEps =
-        !req.whole_show && req.season != null
-          ? req.episodes
-              .filter(
-                (e) =>
-                  e.episode != null &&
-                  ["failed", "errored", "unavailable", "requestable"].includes(e.state),
-              )
-              .map((e) => e.episode as number)
-          : null;
-      const res = await api.requestSubtitles({
-        media_type: match.media_type,
-        title: match.title,
-        year: match.year,
-        tmdb_id: match.tmdb_id,
-        tvdb_id: match.tvdb_id,
-        poster: match.poster ?? req.poster,
-        season: req.whole_show ? null : req.season,
-        seasons: req.whole_show && req.seasons.length > 0 ? req.seasons : null,
-        episodes: retryEps && retryEps.length > 0 ? retryEps : null,
-        retranslate: req.retranslate,
-      });
-      setToast({
-        id: `sub-retry-${Date.now()}-${req.id}`,
-        type: "success",
-        title: t("subtitles.requestedToast"),
-        message: res.message,
-      });
-      setLookupNonce((n) => n + 1);
-      void fetchMine();
-    } catch (err) {
-      setToast({
-        id: `sub-retry-err-${Date.now()}-${req.id}`,
-        type: "error",
-        title: t("subtitles.failedToast"),
-        message: refusalMessage(err, t("subtitles.lookupFailed")),
-      });
-    } finally {
-      setRetryingId(null);
-    }
-  };
+    },
+    [t, fetchMine],
+  );
 
-  const allRequests = mine?.requests ?? [];
-  const countInProgress = allRequests.filter((r) => ACTIVE_STATUSES.has(r.status)).length;
-  const countCompleted = allRequests.filter(
-    (r) => r.status === "completed" || r.status === "complete" || r.status === "partial",
-  ).length;
-  const countFailed = allRequests.filter(
-    (r) => r.status === "failed" || r.status === "errored" || r.status === "unavailable",
-  ).length;
-  const filteredRequests = allRequests.filter((r) => {
-    if (requestFilter === "in_progress") return ACTIVE_STATUSES.has(r.status);
-    if (requestFilter === "completed") {
-      return r.status === "completed" || r.status === "complete" || r.status === "partial";
+  const handleRetryRequest = useCallback(
+    (req: SubtitleRequestItem) => {
+      void retryFailedRequest(req);
+    },
+    [retryFailedRequest],
+  );
+
+  const handleCancelRequest = useCallback((req: SubtitleRequestItem) => {
+    setCancelError(null);
+    setCancelTarget(req);
+  }, []);
+
+  const allRequests = useMemo(() => mine?.requests ?? [], [mine]);
+  const { countInProgress, countCompleted, countFailed } = useMemo(() => {
+    let inProgress = 0;
+    let completed = 0;
+    let failed = 0;
+    for (const r of allRequests) {
+      if (ACTIVE_STATUSES.has(r.status)) inProgress++;
+      else if (r.status === "completed" || r.status === "complete" || r.status === "partial") completed++;
+      else if (r.status === "failed" || r.status === "errored" || r.status === "unavailable") failed++;
     }
-    if (requestFilter === "failed") {
-      return r.status === "failed" || r.status === "errored" || r.status === "unavailable";
-    }
-    return true;
-  });
+    return { countInProgress: inProgress, countCompleted: completed, countFailed: failed };
+  }, [allRequests]);
+
+  const filteredRequests = useMemo(() => {
+    if (requestFilter === "all") return allRequests;
+    return allRequests.filter((r) => {
+      if (requestFilter === "in_progress") return ACTIVE_STATUSES.has(r.status);
+      if (requestFilter === "completed") {
+        return r.status === "completed" || r.status === "complete" || r.status === "partial";
+      }
+      if (requestFilter === "failed") {
+        return r.status === "failed" || r.status === "errored" || r.status === "unavailable";
+      }
+      return true;
+    });
+  }, [allRequests, requestFilter]);
 
   const downloadedSeasons = selected?.seasons.filter((s) => s.episode_file_count > 0) ?? [];
   const submitLabel = isWhole
@@ -743,7 +835,7 @@ export default function SubtitlesPage() {
         <p className="mt-1.5 text-subhead text-label-2">{t("subtitles.blurb")}</p>
 
         {!configured ? (
-          <div className="mt-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4">
+          <div role="alert" className="mt-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4">
             <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
             <p className="text-subhead text-label">{t("subtitles.notConfigured")}</p>
           </div>
@@ -815,7 +907,7 @@ export default function SubtitlesPage() {
                 ))}
               </ul>
             ) : hasSearched && !searching && searchError ? (
-              <div className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
+              <div role="alert" className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
                 <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
                   <AlertIcon className="h-6 w-6" />
                 </span>
@@ -1014,7 +1106,7 @@ export default function SubtitlesPage() {
                               isShow && e.episode != null && (redo ? redoable(e) : e.state === "requestable")
                             }
                             checked={e.episode != null && picked.has(e.episode)}
-                            onToggle={() => e.episode != null && togglePick(e.episode)}
+                            onToggle={togglePick}
                           />
                         ))}
                       </ul>
@@ -1056,7 +1148,7 @@ export default function SubtitlesPage() {
                         ) : (
                           <>
                             <SubtitlesIcon className="h-5 w-5 shrink-0" />
-                            <span className="truncate">{submitLabel}</span>
+                            <span>{submitLabel}</span>
                           </>
                         )}
                       </button>
@@ -1150,7 +1242,13 @@ export default function SubtitlesPage() {
                   className="pill"
                 >
                   <span>{tab.label}</span>
-                  <span className="tabular-nums opacity-60">{tab.count}</span>
+                  <span
+                    className={`tabular-nums font-normal ${
+                      requestFilter === tab.key ? "" : "text-label-3"
+                    }`}
+                  >
+                    {tab.count}
+                  </span>
                 </button>
               ))}
             </div>
@@ -1222,11 +1320,8 @@ export default function SubtitlesPage() {
                   <RequestCard
                     request={r}
                     retrying={retryingId === r.id}
-                    onRetry={(req) => void retryFailedRequest(req)}
-                    onCancel={(req) => {
-                      setCancelError(null);
-                      setCancelTarget(req);
-                    }}
+                    onRetry={handleRetryRequest}
+                    onCancel={handleCancelRequest}
                     onAskAi={askAi}
                     onDiscord={openDiscordModal}
                   />
@@ -1311,16 +1406,25 @@ export default function SubtitlesPage() {
                 <p className="mt-1.5 text-danger">{discordTarget.error}</p>
               )}
             </div>
-            <textarea
-              value={discordMessage}
-              onChange={(e) => setDiscordMessage(e.target.value)}
-              placeholder={t("subtitles.discordPlaceholder")}
-              maxLength={2000}
-              rows={4}
-              className="w-full resize-none rounded-[14px] bg-fill px-3.5 py-3 text-body text-label placeholder:text-label-3 focus:ring-2 focus:ring-accent"
-            />
+            <div className="space-y-1.5">
+              <label
+                htmlFor={discordMessageId}
+                className="block text-footnote font-medium text-label-2"
+              >
+                {t("subtitles.discordMessageLabel")}
+              </label>
+              <textarea
+                id={discordMessageId}
+                value={discordMessage}
+                onChange={(e) => setDiscordMessage(e.target.value)}
+                placeholder={t("subtitles.discordPlaceholder")}
+                maxLength={2000}
+                rows={4}
+                className="w-full resize-none rounded-[14px] bg-fill px-3.5 py-3 text-body text-label placeholder:text-label-3 ring-1 ring-inset ring-control-border focus:outline-none focus:ring-2 focus:ring-focus-ring"
+              />
+            </div>
             {discordError && (
-              <div className="flex items-start gap-2.5 rounded-[14px] bg-danger/[0.1] px-3.5 py-3 text-subhead text-label">
+              <div role="alert" className="flex items-start gap-2.5 rounded-[14px] bg-danger/[0.1] px-3.5 py-3 text-subhead text-label">
                 <AlertIcon className="mt-0.5 h-[18px] w-[18px] shrink-0 text-danger" />
                 <span>{discordError}</span>
               </div>
@@ -1392,7 +1496,7 @@ function SeasonRow({
   );
 }
 
-function EpisodeRow({
+const EpisodeRow = memo(function EpisodeRow({
   episode,
   redoMode,
   selectable,
@@ -1403,7 +1507,7 @@ function EpisodeRow({
   redoMode: boolean;
   selectable: boolean;
   checked: boolean;
-  onToggle: () => void;
+  onToggle: (episodeNumber: number) => void;
 }) {
   const { t } = useTranslation();
   const label = episodeLabel(episode);
@@ -1455,7 +1559,9 @@ function EpisodeRow({
           type="button"
           role="checkbox"
           aria-checked={checked}
-          onClick={onToggle}
+          onClick={() => {
+            if (episode.episode != null) onToggle(episode.episode);
+          }}
           className="row row-press"
         >
           {body}
@@ -1465,7 +1571,7 @@ function EpisodeRow({
       )}
     </li>
   );
-}
+});
 
 /** Why the queued episodes of a request are not moving, if they are not. */
 function WaitNote({ throughput }: { throughput: SubtitleThroughput }) {
@@ -1488,7 +1594,7 @@ function WaitNote({ throughput }: { throughput: SubtitleThroughput }) {
   );
 }
 
-function RequestCard({
+const RequestCard = memo(function RequestCard({
   request,
   retrying = false,
   onRetry,
@@ -1596,6 +1702,7 @@ function RequestCard({
             value={Math.max(2, percent)}
             active={working}
             className="mt-1.5"
+            ariaLabel={t("subtitles.progressAria", { title: request.title })}
             toneClass={
               isFailure
                 ? "bg-danger"
@@ -1657,19 +1764,46 @@ function RequestCard({
                     e.progress != null && e.progress > 0 && e.progress < 100
                       ? ` ${Math.round(e.progress)}%`
                       : "";
+                  const stateSummary = [
+                    t(`subtitles.state.${e.state}`, { defaultValue: e.state }),
+                    e.queue_position ? t("subtitles.queuePosition", { n: e.queue_position }) : "",
+                    e.error ?? (e.detail ? t(`subtitles.reason.${e.detail}`, { defaultValue: e.detail }) : ""),
+                  ]
+                    .filter(Boolean)
+                    .join(" · ");
+                  const state = e.state as string;
+                  const isDoneState =
+                    state === "available" || state === "completed" || state === "complete";
+                  const isWorkingState =
+                    state === "in_progress" ||
+                    state === "extracting" ||
+                    state === "translating";
+                  const isWaitingState =
+                    state === "queued" ||
+                    state === "requestable" ||
+                    state === "paused" ||
+                    state === "partial";
+                  const isFailedState =
+                    state === "unavailable" || state === "failed" || state === "errored";
                   return (
                     <span
                       key={`${e.season}-${e.episode}-${i}`}
-                      title={[
-                        t(`subtitles.state.${e.state}`, { defaultValue: e.state }),
-                        e.queue_position ? t("subtitles.queuePosition", { n: e.queue_position }) : "",
-                        e.error ?? (e.detail ? t(`subtitles.reason.${e.detail}`, { defaultValue: e.detail }) : ""),
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
+                      title={stateSummary}
                       className={`tag font-mono ${TONE[e.state] ?? QUIET_TONE}`}
                     >
-                      {(episodeLabel(e) ?? "—") + epProgress}
+                      {isDoneState ? (
+                        <CheckIcon className="h-3 w-3 shrink-0 [stroke-width:2.6]" />
+                      ) : isWorkingState ? (
+                        <Spinner className="h-3 w-3 shrink-0" />
+                      ) : isWaitingState ? (
+                        <ClockIcon className="h-3 w-3 shrink-0 [stroke-width:2.2]" />
+                      ) : isFailedState ? (
+                        <AlertIcon className="h-3 w-3 shrink-0 [stroke-width:2.2]" />
+                      ) : (
+                        <XIcon className="h-3 w-3 shrink-0 opacity-75 [stroke-width:2.2]" />
+                      )}
+                      <span>{(episodeLabel(e) ?? "—") + epProgress}</span>
+                      <span className="sr-only"> — {stateSummary}</span>
                     </span>
                   );
                 })}
@@ -1701,7 +1835,7 @@ function RequestCard({
                   disabled={retrying}
                   onClick={() => onRetry(request)}
                   aria-label={`${t("common.retry")} — ${request.title}`}
-                  className="btn btn-filled btn-wrap flex-1 gap-1.5 px-4"
+                  className="btn btn-filled btn-wrap min-w-0 flex-1 gap-1.5 px-4"
                 >
                   {retrying ? (
                     <Spinner className="h-4 w-4 shrink-0" />
@@ -1714,7 +1848,7 @@ function RequestCard({
                 <button
                   type="button"
                   onClick={() => onAskAi(request)}
-                  className="btn btn-tinted btn-wrap flex-1 gap-1.5 px-4"
+                  className="btn btn-tinted btn-wrap min-w-0 flex-1 gap-1.5 px-4"
                 >
                   <ChatIcon className="h-4 w-4 shrink-0" />
                   <span>{t("subtitles.askAi")}</span>
@@ -1726,7 +1860,7 @@ function RequestCard({
                 aria-haspopup="dialog"
                 aria-expanded={actionsOpen}
                 aria-label={`${t("common.moreActions")} — ${request.title}`}
-                className="btn btn-gray btn-wrap shrink-0 gap-1.5 px-4"
+                className="btn btn-gray btn-wrap min-w-0 max-w-full gap-1.5 px-4"
               >
                 <MoreHorizontalIcon className="h-4 w-4 shrink-0" />
                 <span>{t("common.moreActions")}</span>
@@ -1791,4 +1925,4 @@ function RequestCard({
       )}
     </article>
   );
-}
+});

@@ -15,6 +15,7 @@ export type TranslateParams = Record<string, unknown> & {
   count?: number;
   defaultValue?: string;
 };
+export type TFunction = (key: string, params?: TranslateParams) => string;
 export type LocaleLoaderMap = Record<
   Locale,
   Record<LocaleNamespace, () => Promise<{ default: TranslationDict } | TranslationDict>>
@@ -22,6 +23,11 @@ export type LocaleLoaderMap = Record<
 
 export const LOCALE_STORAGE_KEY = "morpicehub:locale";
 const DEFAULT_OWNER = "Thanos";
+
+export const META_DESCRIPTION = {
+  el: "Ο κόμβος του Plex server σου — κάνε ερωτήσεις, ζήτησε ταινίες και σειρές, βρες βοήθεια.",
+  en: "Your Plex server's hub — ask questions, request content, find help.",
+} as const;
 const LAZY_NAMESPACES = new Set<LocaleNamespace>([
   "subtitles",
   "requests",
@@ -78,9 +84,19 @@ function writeStoredLocale(locale: Locale): void {
   }
 }
 
-function syncDocumentLang(locale: Locale): void {
+export function syncDocumentLang(lng?: string): void {
   if (typeof document === "undefined") return;
-  document.documentElement.lang = locale;
+  const normalized = normalizeLocale(lng);
+  if (document.documentElement) {
+    document.documentElement.lang = normalized;
+  }
+  const meta =
+    typeof document.querySelector === "function"
+      ? document.querySelector('meta[name="description"]')
+      : null;
+  if (meta) {
+    meta.setAttribute("content", META_DESCRIPTION[normalized]);
+  }
 }
 
 function deepMerge(target: TranslationDict, source: TranslationDict): TranslationDict {
@@ -137,7 +153,9 @@ function interpolate(
 export interface I18nInstance {
   readonly language: Locale;
   readonly isInitialized: boolean;
-  t: (key: string, params?: TranslateParams) => string;
+  t: TFunction;
+  exists: (key: string) => boolean;
+  getFixedT: (locale: string) => TFunction;
   changeLanguage: (locale: string) => Promise<void>;
   init: () => Promise<void>;
   loadNamespaces: (namespaces: LocaleNamespace[]) => Promise<void>;
@@ -250,11 +268,15 @@ export function createI18nInstance(
     }
   }
 
-  function translate(key: string, params?: TranslateParams): string {
+  function translateForLocale(
+    locale: Locale,
+    key: string,
+    params?: TranslateParams,
+  ): string {
     const count = typeof params?.count === "number" ? params.count : undefined;
-    let template = resolveInDict(dictionaries[currentLanguage], key, count);
+    let template = resolveInDict(dictionaries[locale], key, count);
 
-    if (template === undefined && currentLanguage !== "en") {
+    if (template === undefined && locale !== "en") {
       template = resolveInDict(dictionaries.en, key, count);
       if (template === undefined && initialized && typeof params?.defaultValue !== "string") {
         const prefix = key.split(".")[0] as LocaleNamespace;
@@ -278,6 +300,23 @@ export function createI18nInstance(
     return interpolate(template, params, defaultOwner);
   }
 
+  function translate(key: string, params?: TranslateParams): string {
+    return translateForLocale(currentLanguage, key, params);
+  }
+
+  function exists(key: string): boolean {
+    return (
+      lookupPath(dictionaries[currentLanguage], key) !== undefined ||
+      (currentLanguage !== "en" && lookupPath(dictionaries.en, key) !== undefined)
+    );
+  }
+
+  function getFixedT(locale: string): TFunction {
+    const fixedLocale = normalizeLocale(locale);
+    return (key: string, params?: TranslateParams) =>
+      translateForLocale(fixedLocale, key, params);
+  }
+
   function subscribe(listener: () => void): () => void {
     listeners.add(listener);
     return () => {
@@ -293,6 +332,8 @@ export function createI18nInstance(
       return initialized;
     },
     t: translate,
+    exists,
+    getFixedT,
     changeLanguage,
     init,
     loadNamespaces,

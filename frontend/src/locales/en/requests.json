@@ -25,9 +25,6 @@
     "leavingSoonBlurb": "Unwatched titles scheduled for cleanup. Tap “Keep it” on anything you still plan to watch.",
     "leavingEmpty": "Nothing is leaving soon",
     "leavingEmptyBlurb": "Nothing is currently scheduled for automatic cleanup on the server.",
-    "daysLeftToday": "Leaves today",
-    "daysLeftOne": "1 day left",
-    "daysLeft": "{{days}} days left",
     "rescue": "Keep it",
     "rescuing": "Saving…",
     "rescuedTitle": "Saved",
@@ -85,7 +82,8 @@
       "watchlist_only": "This item is not in the server library yet. New requests must be added via your Plex Watchlist.",
       "added_and_searched": "Added to library and search dispatched.",
       "search_dispatched": "Search command dispatched.",
-      "already_in_library": "This title is already in the library."
+      "already_in_library": "This title is already in the library.",
+      "added_to_library": "Added to library."
     },
     "requestSubtitles": "Request Subtitles",
     "openSubtitles": "View in Subtitles",
@@ -125,6 +123,7 @@
     "removeFromWatchlist": "Remove from Watchlist",
     "watchlistRemovedTitle": "Removed from Watchlist",
     "watchlistRemovedToast": "Removed «{{title}}» from your Plex Watchlist.",
-    "watchlistRemoveFailed": "Couldn't remove it from Watchlist. Try again."
+    "watchlistRemoveFailed": "Couldn't remove it from Watchlist. Try again.",
+    "alreadyCancelled": "Already cancelled."
   }
 }

@@ -402,6 +402,187 @@ def test_prepare_escalation_endpoint(as_viewer):
     assert "session_count" in data["payload"]
 
 
+def test_prepare_escalation_persists_message_and_sets_title(as_viewer, db):
+    from sqlmodel import select
+    from app.models import Conversation, Message, MessageRole
+
+    response = as_viewer.post(
+        "/api/chat/prepare-escalation",
+        json={"summary": "Buffering on Apple TV during 4K playback"},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    conv_id = data["conversation_id"]
+    token = data["token"]
+
+    # Persisted Message row in SQLite has confirmations_json with pending state.
+    msgs = db.exec(select(Message).where(Message.conversation_id == conv_id)).all()
+    assert len(msgs) == 1
+    assert msgs[0].role == MessageRole.ASSISTANT
+    assert msgs[0].confirmations_json is not None
+    stored_confirmations = json.loads(msgs[0].confirmations_json)
+    assert len(stored_confirmations) == 1
+    assert stored_confirmations[0]["token"] == token
+    assert stored_confirmations[0]["kind"] == "contact_owner"
+    assert stored_confirmations[0]["state"] == "pending"
+    assert stored_confirmations[0]["payload"]["summary"] == "Buffering on Apple TV during 4K playback"
+
+    conv = db.get(Conversation, conv_id)
+    assert conv is not None
+    assert conv.title != "New conversation"
+    assert conv.title == "Buffering on Apple TV during 4K playback"
+
+    # Reloading conversation via GET returns the confirmation card and title.
+    detail = as_viewer.get(f"/api/chat/conversations/{conv_id}")
+    assert detail.status_code == 200
+    detail_data = detail.json()
+    assert detail_data["title"] == "Buffering on Apple TV during 4K playback"
+    assert len(detail_data["messages"]) == 1
+    card = detail_data["messages"][0]["confirmations"][0]
+    assert card["token"] == token
+    assert card["kind"] == "contact_owner"
+    assert card["state"] == "pending"
+    assert card["payload"]["summary"] == "Buffering on Apple TV during 4K playback"
+
+
+def test_prepare_escalation_confirm_and_cancel_sync_persisted_state(as_viewer):
+    # Confirm flow -> persisted state becomes "resolved".
+    prep_confirm = as_viewer.post(
+        "/api/chat/prepare-escalation",
+        json={"summary": "Audio out of sync on Dune"},
+    )
+    assert prep_confirm.status_code == 200
+    confirm_data = prep_confirm.json()
+
+    confirmed = as_viewer.post(
+        "/api/chat/confirm",
+        json={"token": confirm_data["token"]},
+    )
+    assert confirmed.status_code == 200
+    assert confirmed.json()["ok"] is True
+
+    reloaded_confirmed = as_viewer.get(
+        f"/api/chat/conversations/{confirm_data['conversation_id']}"
+    ).json()
+    card_confirmed = reloaded_confirmed["messages"][0]["confirmations"][0]
+    assert card_confirmed["token"] == confirm_data["token"]
+    assert card_confirmed["state"] == "resolved"
+    assert card_confirmed.get("outcome")
+
+    # Cancel flow -> persisted state becomes "cancelled".
+    prep_cancel = as_viewer.post(
+        "/api/chat/prepare-escalation",
+        json={"summary": "Subtitles missing on Heat"},
+    )
+    assert prep_cancel.status_code == 200
+    cancel_data = prep_cancel.json()
+
+    cancelled = as_viewer.post(
+        "/api/chat/confirm/cancel",
+        json={"token": cancel_data["token"]},
+    )
+    assert cancelled.status_code == 200
+    assert cancelled.json()["ok"] is True
+
+    reloaded_cancelled = as_viewer.get(
+        f"/api/chat/conversations/{cancel_data['conversation_id']}"
+    ).json()
+    card_cancelled = reloaded_cancelled["messages"][0]["confirmations"][0]
+    assert card_cancelled["token"] == cancel_data["token"]
+    assert card_cancelled["state"] == "cancelled"
+    assert card_cancelled.get("outcome")
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "Notify Thanos about a playback issue with Dune: Part Two.",
+        "Ειδοποίησε τον Thanos για πρόβλημα αναπαραγωγής στο «Dune: Part Two».",
+        "Notify Thanos about a playback quality issue.",
+        "Ειδοποίησε τον Thanos για πρόβλημα ποιότητας/αναπαραγωγής.",
+    ],
+)
+def test_prepare_escalation_preserves_structured_playback_prompts(as_viewer, prompt):
+    response = as_viewer.post(
+        "/api/chat/prepare-escalation",
+        json={"summary": prompt},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["payload"]["summary"] == prompt
+
+    detail = as_viewer.get(f"/api/chat/conversations/{data['conversation_id']}").json()
+    assert detail["title"] == prompt[:60]
+    assert detail["messages"][0]["confirmations"][0]["payload"]["summary"] == prompt
+
+
+def test_prepare_escalation_generic_phrases_use_owner_display_name(
+    as_viewer, viewer, db, monkeypatch
+):
+    from app.config import settings
+    from app.models import Conversation, Message, MessageRole
+
+    monkeypatch.setattr(settings, "owner_display_name", "Κώστας")
+
+    # Empty thread + generic Greek prompt (with accusative inflection and without diacritics) -> localized EL fallback.
+    for generic_el in (
+        "Ειδοποίησε τον Κώστα για αυτό το πρόβλημα.",
+        "ειδοποιησε τον κωστα",
+        "Ειδοποίησε τον Κώστας",
+    ):
+        resp = as_viewer.post("/api/chat/prepare-escalation", json={"summary": generic_el})
+        assert resp.status_code == 200
+        assert resp.json()["payload"]["summary"] == "Αίτημα υποστήριξης από τον χρήστη"
+
+    # Switch viewer to EN and test custom ASCII owner name.
+    viewer.locale = "en"
+    db.add(viewer)
+    db.commit()
+    monkeypatch.setattr(settings, "owner_display_name", "Alice")
+
+    resp_en = as_viewer.post(
+        "/api/chat/prepare-escalation",
+        json={"summary": "Notify Alice about this issue."},
+    )
+    assert resp_en.status_code == 200
+    assert resp_en.json()["payload"]["summary"] == "User requested assistance"
+
+    # Structured prompt with custom owner name is preserved.
+    structured = "Notify Alice about a playback issue with Interstellar."
+    resp_structured = as_viewer.post(
+        "/api/chat/prepare-escalation",
+        json={"summary": structured},
+    )
+    assert resp_structured.status_code == 200
+    assert resp_structured.json()["payload"]["summary"] == structured
+
+    # Generic prompt inside an existing thread uses the latest user message and keeps existing title.
+    conv = Conversation(user_id=viewer.id or 0, title="Existing thread title")
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+    db.add(
+        Message(
+            conversation_id=conv.id or 0,
+            role=MessageRole.USER,
+            content="My 4K stream keeps pausing every 10 seconds",
+        )
+    )
+    db.commit()
+
+    resp_thread = as_viewer.post(
+        "/api/chat/prepare-escalation",
+        json={"summary": "Notify Alice", "conversation_id": conv.id},
+    )
+    assert resp_thread.status_code == 200
+    assert resp_thread.json()["payload"]["summary"] == "My 4K stream keeps pausing every 10 seconds"
+
+    detail = as_viewer.get(f"/api/chat/conversations/{conv.id}").json()
+    assert detail["title"] == "Existing thread title"
+    assert len(detail["messages"]) == 2
+    assert detail["messages"][1]["confirmations"][0]["state"] == "pending"
+
+
 def _stub_arr_for_download(monkeypatch, *, in_library: bool = True):
     """Radarr and Sonarr configured, returning one title (in library by default)."""
     from app.integrations.arr import radarr, sonarr
@@ -1015,6 +1196,302 @@ def test_stream_classifies_unexpected_exception_as_assistant_error(as_viewer, mo
     assert response.status_code == 200
     events = parse_sse(response.text)
     assert events[-1] == {"type": "error", "code": "assistant_error"}
+
+
+@respx.mock
+def test_failed_stream_writes_no_conversation_message_or_rate_limit_event(
+    as_viewer, viewer, db, monkeypatch
+):
+    """A failed /chat/stream (429 exhaustion or open breaker) must leave zero DB rows."""
+    from sqlmodel import select
+
+    from app.agent.gemini import breaker, gemini
+    from app.config import settings
+    from app.models import Conversation, Message, RateLimitEvent
+
+    monkeypatch.setattr(settings, "rate_limit_messages_per_hour", 10)
+    monkeypatch.setattr(gemini, "models", ["gemini-primary", "gemini-fallback"])
+    monkeypatch.setattr(breaker, "threshold", 1)
+    monkeypatch.setattr(breaker, "cooldown", 120)
+    breaker.reset()
+
+    route = respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(429, json={"error": "quota"})
+    )
+
+    # First call exhausts all models with 429 and trips the breaker.
+    r1 = as_viewer.post("/api/chat/stream", json={"message": "hello during outage"})
+    assert r1.status_code == 200
+    ev1 = parse_sse(r1.text)
+    assert ev1[-1] == {"type": "error", "code": "assistant_rate_limited"}
+    assert route.call_count == 2
+    assert breaker.is_open is True
+
+    # Second call fails fast at stream_chat() because the breaker is open.
+    r2 = as_viewer.post("/api/chat/stream", json={"message": "retry while open"})
+    assert r2.status_code == 200
+    ev2 = parse_sse(r2.text)
+    assert ev2[-1]["type"] == "error"
+    assert ev2[-1]["code"].startswith("assistant_unavailable:")
+    assert route.call_count == 2  # did not hit Gemini again
+
+    db.expire_all()
+    assert db.exec(select(Conversation)).all() == []
+    assert db.exec(select(Message)).all() == []
+    assert db.exec(select(RateLimitEvent)).all() == []
+
+
+@respx.mock
+def test_retry_failed_first_turn_and_followup_turn_produce_single_rows(
+    as_viewer, viewer, db, monkeypatch
+):
+    """Retrying a failed first turn and a failed follow-up turn produces no orphans or duplicates."""
+    from sqlmodel import col, select
+
+    from app.agent.gemini import breaker, gemini
+    from app.config import settings
+    from app.models import Conversation, Message, MessageRole, RateLimitEvent
+
+    monkeypatch.setattr(settings, "rate_limit_messages_per_hour", 10)
+    monkeypatch.setattr(gemini, "models", ["gemini-primary"])
+    monkeypatch.setattr(breaker, "threshold", 5)
+    breaker.reset()
+
+    respx.post(ENDPOINT).mock(
+        side_effect=[
+            # 1) First turn fails with 429
+            httpx.Response(429, json={"error": "quota"}),
+            # 2) Retry of first turn succeeds
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_1"}',
+                    '{"event_type":"step.delta","index":0,"delta":{"text":"First answer"}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_1","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            # 3) Follow-up turn fails with 429
+            httpx.Response(429, json={"error": "quota"}),
+            # 4) Retry of follow-up turn succeeds
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_2"}',
+                    '{"event_type":"step.delta","index":0,"delta":{"text":"Second answer"}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_2","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    # Failed first turn -> zero DB writes
+    r_fail1 = as_viewer.post("/api/chat/stream", json={"message": "First question"})
+    assert parse_sse(r_fail1.text)[-1] == {"type": "error", "code": "assistant_rate_limited"}
+
+    db.expire_all()
+    assert db.exec(select(Conversation)).all() == []
+    assert db.exec(select(Message)).all() == []
+    assert db.exec(select(RateLimitEvent)).all() == []
+
+    # Retry first turn -> 1 conversation, 1 user msg, 1 assistant msg, 1 rate limit event
+    r_ok1 = as_viewer.post("/api/chat/stream", json={"message": "First question"})
+    ev_ok1 = parse_sse(r_ok1.text)
+    assert ev_ok1[-1]["type"] == "done"
+    conv_id = ev_ok1[-1]["conversation_id"]
+    assert isinstance(conv_id, int)
+
+    db.expire_all()
+    convs = db.exec(select(Conversation)).all()
+    msgs = db.exec(select(Message).order_by(col(Message.id).asc())).all()
+    events_rl = db.exec(select(RateLimitEvent)).all()
+    assert len(convs) == 1
+    assert [(m.role, m.content) for m in msgs] == [
+        (MessageRole.USER, "First question"),
+        (MessageRole.ASSISTANT, "First answer"),
+    ]
+    assert len(events_rl) == 1
+
+    # Failed follow-up turn -> still only the original 2 messages and 1 rate limit event
+    r_fail2 = as_viewer.post(
+        "/api/chat/stream",
+        json={"message": "Second question", "conversation_id": conv_id},
+    )
+    assert parse_sse(r_fail2.text)[-1] == {"type": "error", "code": "assistant_rate_limited"}
+
+    db.expire_all()
+    assert len(db.exec(select(Conversation)).all()) == 1
+    assert len(db.exec(select(Message)).all()) == 2
+    assert len(db.exec(select(RateLimitEvent)).all()) == 1
+
+    # Retry follow-up turn -> 1 conversation, 2 user msgs, 2 assistant msgs, 2 rate limit events
+    r_ok2 = as_viewer.post(
+        "/api/chat/stream",
+        json={"message": "Second question", "conversation_id": conv_id},
+    )
+    ev_ok2 = parse_sse(r_ok2.text)
+    assert ev_ok2[-1] == {"type": "done", "conversation_id": conv_id}
+
+    db.expire_all()
+    msgs2 = db.exec(select(Message).order_by(col(Message.id).asc())).all()
+    assert [(m.role, m.content) for m in msgs2] == [
+        (MessageRole.USER, "First question"),
+        (MessageRole.ASSISTANT, "First answer"),
+        (MessageRole.USER, "Second question"),
+        (MessageRole.ASSISTANT, "Second answer"),
+    ]
+    assert len(db.exec(select(RateLimitEvent)).all()) == 2
+
+
+@respx.mock
+def test_tool_confirmation_in_new_conversation_persists_valid_conversation_id(
+    as_viewer, viewer, db, monkeypatch
+):
+    """A tool confirmation in a brand-new conversation materializes and persists a valid conversation_id."""
+    from sqlmodel import col, select
+
+    from app.config import settings
+    from app.integrations.plex_discover import plex_discover
+    from app.models import Conversation, Message, MessageRole, RateLimitEvent
+    from app.security import encrypt_token
+
+    monkeypatch.setattr(settings, "rate_limit_messages_per_hour", 10)
+    viewer.plex_token_encrypted = encrypt_token("token-confirm-test")
+    db.add(viewer)
+    db.commit()
+
+    async def fake_search(query, token, *, media_type=None, limit=6):
+        return [
+            {
+                "title": "Arrival",
+                "year": 2016,
+                "media_type": "movie",
+                "rating_key": "rk-arrival",
+                "guid": "plex://movie/arrival",
+                "summary": "",
+                "thumb": None,
+            }
+        ]
+
+    async def fake_add(rating_key, token):
+        return True
+
+    plex_discover.search = fake_search  # type: ignore[method-assign]
+    plex_discover.add_to_watchlist = fake_add  # type: ignore[method-assign]
+
+    respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_c1"}',
+                    '{"event_type":"interaction.completed","interaction":{"id":"int_c1",'
+                    '"status":"requires_action","steps":[{"type":"function_call",'
+                    '"id":"call_c1","name":"request_media","arguments":{"title":"Arrival"}}]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"step.delta","index":0,"delta":{"text":"Confirm Arrival below."}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_c2","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    response = as_viewer.post("/api/chat/stream", json={"message": "Request Arrival"})
+    assert response.status_code == 200
+    events = parse_sse(response.text)
+
+    confirm_event = next(e for e in events if e["type"] == "confirmation")
+    done_event = events[-1]
+    assert done_event["type"] == "done"
+    conv_id = done_event["conversation_id"]
+    assert isinstance(conv_id, int) and conv_id > 0
+
+    db.expire_all()
+    convs = db.exec(select(Conversation)).all()
+    assert len(convs) == 1
+    assert convs[0].id == conv_id
+    assert len(db.exec(select(RateLimitEvent)).all()) == 1
+
+    # Confirming the token must find the persisted conversation and append the outcome message.
+    confirm_resp = as_viewer.post(
+        "/api/chat/confirm",
+        json={"token": confirm_event["token"], "rating_key": "rk-arrival"},
+    )
+    assert confirm_resp.status_code == 200
+    assert confirm_resp.json()["ok"] is True
+
+    db.expire_all()
+    msgs = db.exec(
+        select(Message)
+        .where(Message.conversation_id == conv_id)
+        .order_by(col(Message.id).asc())
+    ).all()
+    assert msgs[0].role == MessageRole.USER
+    assert msgs[0].content == "Request Arrival"
+    assert msgs[1].role == MessageRole.ASSISTANT
+    assert "Confirm Arrival below." in msgs[1].content
+    # Confirmation card state in assistant message was synced to "resolved"
+    stored_confirmations = json.loads(msgs[1].confirmations_json or "[]")
+    assert stored_confirmations[0]["state"] == "resolved"
+    assert len(msgs) == 3
+    assert msgs[2].role == MessageRole.ASSISTANT
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("locale", "expected_fragment"),
+    [
+        ("en", "couldn't produce a reply"),
+        ("el", "Δεν κατάφερα να ετοιμάσω απάντηση"),
+    ],
+)
+def test_empty_model_turn_emits_localized_fallback_before_done(
+    as_viewer, viewer, db, locale, expected_fragment
+):
+    """When Gemini completes with no text, widgets, confirmations, or options,
+    run_turn emits and persists a localized fallback message before done."""
+    viewer.locale = locale
+    db.add(viewer)
+    db.commit()
+
+    respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(
+            200,
+            content=sse(
+                '{"event_type":"interaction.created","id":"int_empty"}',
+                '{"event_type":"interaction.completed","interaction":'
+                '{"id":"int_empty","status":"completed","steps":[]}}',
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+
+    response = as_viewer.post("/api/chat/stream", json={"message": "hello"})
+    assert response.status_code == 200
+    events = parse_sse(response.text)
+
+    text_events = [e for e in events if e.get("type") == "text"]
+    assert len(text_events) == 1
+    assert expected_fragment in text_events[0]["text"]
+    assert events[-1]["type"] == "done"
+
+    conv_id = events[-1]["conversation_id"]
+    detail = as_viewer.get(f"/api/chat/conversations/{conv_id}")
+    assert detail.status_code == 200
+    assistant_msgs = [m for m in detail.json()["messages"] if m["role"] == "assistant"]
+    assert len(assistant_msgs) == 1
+    assert expected_fragment in assistant_msgs[0]["content"]
+
 
 
 
