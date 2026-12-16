@@ -115,6 +115,14 @@ class Settings(BaseSettings):
     circuit_breaker_threshold: int = 5
     circuit_breaker_cooldown: int = 300
 
+    # --- Auto-Update (GitHub Releases) --------------------------------------
+    auto_update_enabled: bool = True
+    auto_update_repo: str = "thanos2940/MorpiceHub"
+    auto_update_token: str | None = None
+    auto_update_check_interval: int = 300
+    auto_update_include_prereleases: bool = False
+    auto_update_task_name: str = "MorpiceHub"
+
     def model_post_init(self, __context: object) -> None:
         """Anchor relative paths to the repo, not to the current directory.
 

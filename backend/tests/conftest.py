@@ -20,6 +20,7 @@ os.environ["RADARR_API_KEY"] = ""
 os.environ["SONARR_URL"] = ""
 os.environ["SONARR_API_KEY"] = ""
 os.environ["MAINTAINERR_URL"] = ""
+os.environ["AUTO_UPDATE_ENABLED"] = "false"
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402

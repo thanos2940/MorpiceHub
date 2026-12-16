@@ -24,6 +24,7 @@ from app.integrations.base import close_http_client
 from app.push import ready_poll_loop
 from app.routers import admin, auth, chat, guides, health, push, requests, status, subtitles
 from app.subtitles import poll_loop as subtitle_poll_loop
+from app.updater import auto_update_loop
 from app.watchdog import watchdog_loop
 
 _LOG_FORMAT = "%(asctime)s %(levelname)-8s %(name)s: %(message)s"
@@ -82,11 +83,13 @@ async def lifespan(_app: FastAPI):
     # someone has turned notifications on.
     ready_poller = asyncio.create_task(ready_poll_loop())
     watchdog_task = asyncio.create_task(watchdog_loop())
+    updater_task = asyncio.create_task(auto_update_loop())
 
     yield
     subtitle_poller.cancel()
     ready_poller.cancel()
     watchdog_task.cancel()
+    updater_task.cancel()
     await close_http_client()
 
 

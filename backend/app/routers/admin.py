@@ -11,7 +11,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlmodel import Session, col, desc, select
 
-from app import push, subtitles
+from app import push, subtitles, updater
 from app.auth.deps import require_admin
 from app.db import get_session
 from app.integrations import onboarding
@@ -934,3 +934,30 @@ async def admin_revert_shared_mutation(
         "reverted_by_user_id": audit.reverted_by_user_id,
         "result": result,
     }
+
+
+class ApplyUpdateRequest(BaseModel):
+    tag: str | None = Field(default=None, max_length=100)
+    force: bool = False
+
+
+@router.get("/update/status")
+async def admin_update_status(_: User = Depends(require_admin)) -> dict[str, Any]:
+    """Current version, latest GitHub release, and auto-updater status."""
+    return updater.get_status()
+
+
+@router.post("/update/check")
+async def admin_update_check(_: User = Depends(require_admin)) -> dict[str, Any]:
+    """Force an immediate check against GitHub Releases (bypassing ETag cache)."""
+    return await updater.check_for_update(bypass_etag=True)
+
+
+@router.post("/update/apply")
+async def admin_update_apply(
+    payload: ApplyUpdateRequest | None = Body(default=None),
+    _: User = Depends(require_admin),
+) -> dict[str, Any]:
+    """Trigger the detached update & restart worker for the latest (or specified) release."""
+    req = payload or ApplyUpdateRequest()
+    return await updater.trigger_update(tag=req.tag, force=req.force)
