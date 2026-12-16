@@ -113,7 +113,11 @@ class Escalation(SQLModel, table=True):
 
     id: int | None = Field(default=None, primary_key=True)
     user_id: int = Field(foreign_key="users.id", index=True)
-    conversation_id: int | None = Field(default=None, foreign_key="conversations.id")
+    conversation_id: int | None = Field(
+        default=None,
+        foreign_key="conversations.id",
+        ondelete="SET NULL",
+    )
 
     summary: str
     # Snapshot of the user's session diagnostics at escalation time.

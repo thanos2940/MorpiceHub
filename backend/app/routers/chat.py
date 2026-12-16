@@ -30,6 +30,7 @@ from app.auth.deps import get_current_user
 from app.db import engine, get_session
 from app.models import (
     Conversation,
+    Escalation,
     Message,
     MessageRole,
     SubtitleRequest,
@@ -547,10 +548,17 @@ async def delete_conversation(
     if conversation is None or conversation.user_id != user.id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
 
+    for escalation in session.exec(
+        select(Escalation).where(Escalation.conversation_id == conversation_id)
+    ).all():
+        escalation.conversation_id = None
+        session.add(escalation)
+
     for message in session.exec(
         select(Message).where(Message.conversation_id == conversation_id)
     ).all():
         session.delete(message)
+    session.flush()
     session.delete(conversation)
     session.commit()
     return {"status": "deleted"}
