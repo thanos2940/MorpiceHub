@@ -1,11 +1,14 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate } from "react-router-dom";
 
 import {
   api,
   ApiError,
+  peekApiCache,
+  subscribeApiCache,
   type AdminOverview,
+  type AdminSessionsResponse,
   type DownloadItem,
   type DownloadTelemetry,
   type PlaybackSession,
@@ -54,14 +57,39 @@ export default function StatusPage() {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
 
-  const [overview, setOverview] = useState<AdminOverview | null>(null);
-  const [load, setLoad] = useState<ServerLoad | null>(null);
-  const [sessions, setSessions] = useState<PlaybackSession[]>([]);
-  const [downloads, setDownloads] = useState<DownloadTelemetry | null>(null);
+  const cachedStatus = peekApiCache<ServerLoad>("/status");
+  const cachedOverview = peekApiCache<AdminOverview>("/admin/overview");
+  const cachedSessions = peekApiCache<AdminSessionsResponse>("/admin/sessions");
+  const cachedDownloads = peekApiCache<DownloadTelemetry>("/admin/downloads");
+  const cachedIntegrations = peekApiCache<
+    Record<string, { configured: boolean; reachable: boolean }>
+  >("/status/integrations");
+
+  const [overview, setOverview] = useState<AdminOverview | null>(() => cachedOverview ?? null);
+  const [load, setLoad] = useState<ServerLoad | null>(() => {
+    if (cachedStatus && cachedSessions?.server_load) {
+      return { ...cachedStatus, ...cachedSessions.server_load };
+    }
+    return cachedStatus ?? cachedSessions?.server_load ?? null;
+  });
+  const [sessions, setSessions] = useState<PlaybackSession[]>(
+    () => cachedSessions?.sessions ?? cachedStatus?.sessions ?? [],
+  );
+  const [downloads, setDownloads] = useState<DownloadTelemetry | null>(
+    () => cachedDownloads ?? null,
+  );
   const [integrations, setIntegrations] = useState<
     Record<string, { configured: boolean; reachable: boolean }>
-  >({});
-  const [loading, setLoading] = useState(true);
+  >(() => {
+    if (cachedIntegrations) return cachedIntegrations;
+    if (cachedOverview?.services && Object.keys(cachedOverview.services).length > 0) {
+      return cachedOverview.services;
+    }
+    return {};
+  });
+  const [loading, setLoading] = useState(
+    () => !(cachedStatus || cachedOverview || cachedSessions || cachedDownloads),
+  );
   const [refreshing, setRefreshing] = useState(false);
   const [unreachable, setUnreachable] = useState(false);
   const [busyActions, setBusyActions] = useState<Record<string, boolean>>({});
@@ -69,13 +97,55 @@ export default function StatusPage() {
 
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
 
-  const poll = useCallback(async () => {
+  useEffect(() => {
+    const unsubs = [
+      subscribeApiCache<ServerLoad>("/status", (data) => {
+        if (!data) return;
+        setLoad((prev) => ({ ...(prev ?? {}), ...data }));
+        setLoading(false);
+      }),
+      subscribeApiCache<AdminOverview>("/admin/overview", (data) => {
+        if (!data) return;
+        setOverview(data);
+        if (data.services && Object.keys(data.services).length > 0) {
+          setIntegrations(data.services);
+        }
+        setLoading(false);
+      }),
+      subscribeApiCache<AdminSessionsResponse>("/admin/sessions", (data) => {
+        if (!data) return;
+        setSessions(data.sessions ?? []);
+        if (data.server_load) {
+          setLoad((prev) => ({ ...(prev ?? {}), ...data.server_load! }));
+        }
+        setLoading(false);
+      }),
+      subscribeApiCache<DownloadTelemetry>("/admin/downloads", (data) => {
+        if (!data) return;
+        setDownloads(data);
+        setLoading(false);
+      }),
+      subscribeApiCache<Record<string, { configured: boolean; reachable: boolean }>>(
+        "/status/integrations",
+        (data) => {
+          if (!data) return;
+          setIntegrations(data);
+        },
+      ),
+    ];
+    return () => {
+      for (const unsub of unsubs) unsub();
+    };
+  }, []);
+
+  const poll = useCallback(async (force = false) => {
+    const opts = force ? { force: true } : undefined;
     const [statusRes, overviewRes, sessionsRes, dlRes, integRes] = await Promise.allSettled([
-      api.serverStatus(),
-      api.adminOverview(),
-      api.adminSessions(),
-      api.adminDownloads(),
-      api.integrations(),
+      api.serverStatus(opts),
+      api.adminOverview(opts),
+      api.adminSessions(opts),
+      api.adminDownloads(opts),
+      api.integrations(opts),
     ]);
 
     setUnreachable(
@@ -121,7 +191,7 @@ export default function StatusPage() {
     if (refreshing) return;
     setRefreshing(true);
     try {
-      await poll();
+      await poll(true);
     } finally {
       setRefreshing(false);
     }
@@ -216,7 +286,7 @@ export default function StatusPage() {
 
   return (
     <div className="pb-tabbar">
-      <PullToRefresh onRefresh={poll} />
+      <PullToRefresh onRefresh={() => poll(true)} />
       <NavBar
         title={t("status.opsTitle")}
         large

@@ -5,6 +5,8 @@ import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import {
   api,
   ApiError,
+  peekApiCache,
+  subscribeApiCache,
   type SubtitleCandidate,
   type SubtitleEpisode,
   type SubtitleLookup,
@@ -185,7 +187,9 @@ export default function SubtitlesPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const { owner_name: owner } = useAppConfig();
 
-  const [mine, setMine] = useState<MySubtitles | null>(null);
+  const [mine, setMine] = useState<MySubtitles | null>(
+    () => peekApiCache<MySubtitles>("/subtitles/me") ?? null,
+  );
   const [mineError, setMineError] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [requestFilter, setRequestFilter] = useState<RequestFilter>("all");
@@ -211,7 +215,9 @@ export default function SubtitlesPage() {
   const [redo, setRedo] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [toast, setToast] = useState<ToastData | null>(null);
-  const [recentItems, setRecentItems] = useState<SubtitleCandidate[]>([]);
+  const [recentItems, setRecentItems] = useState<SubtitleCandidate[]>(
+    () => peekApiCache<{ items: SubtitleCandidate[] }>("/subtitles/recent")?.items ?? [],
+  );
 
   const [cancelTarget, setCancelTarget] = useState<SubtitleRequestItem | null>(null);
   const [cancelling, setCancelling] = useState(false);
@@ -228,9 +234,28 @@ export default function SubtitlesPage() {
   const skipNextDebounceRef = useRef<string | null>(null);
   const selectionRef = useRef<HTMLElement>(null);
 
-  const fetchMine = useCallback(async () => {
+  useEffect(() => {
+    const unsubMine = subscribeApiCache<MySubtitles>("/subtitles/me", (data) => {
+      if (!data) return;
+      setMine(data);
+      setMineError(false);
+    });
+    const unsubRecent = subscribeApiCache<{ items: SubtitleCandidate[] }>(
+      "/subtitles/recent",
+      (data) => {
+        if (!data) return;
+        setRecentItems(data.items ?? []);
+      },
+    );
+    return () => {
+      unsubMine();
+      unsubRecent();
+    };
+  }, []);
+
+  const fetchMine = useCallback(async (force = false) => {
     try {
-      const res = await api.mySubtitles();
+      const res = await api.mySubtitles(force ? { force: true } : undefined);
       setMine(res);
       setMineError(false);
     } catch {
@@ -244,7 +269,7 @@ export default function SubtitlesPage() {
     if (refreshing) return;
     setRefreshing(true);
     try {
-      await fetchMine();
+      await fetchMine(true);
     } finally {
       setRefreshing(false);
     }
@@ -696,7 +721,7 @@ export default function SubtitlesPage() {
 
   return (
     <div className="pb-tabbar">
-      <PullToRefresh onRefresh={fetchMine} />
+      <PullToRefresh onRefresh={() => fetchMine(true)} />
       <NavBar
         title={t("subtitles.title")}
         large

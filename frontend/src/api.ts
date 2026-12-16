@@ -478,16 +478,286 @@ export class NetworkError extends Error {
 /** No API call should hang a spinner forever; the hub is on the LAN. */
 const DEFAULT_TIMEOUT_MS = 15_000;
 
-const BASE_PATH = (import.meta.env.BASE_URL || "/").replace(/\/$/, "");
+const BASE_PATH = (import.meta.env?.BASE_URL || "/").replace(/\/$/, "");
 const API_PREFIX = `${BASE_PATH}/api`;
 
-async function request<T>(
+export interface GetRequestOptions {
+  /** Bypass the in-memory response cache and fetch fresh data from the server. */
+  force?: boolean;
+}
+
+interface CachePolicy {
+  /** Fresh window (ms): return cached response with zero network request. */
+  ttlMs: number;
+  /** Stale-while-revalidate window (ms): return cached response and revalidate in background. */
+  staleMs: number;
+}
+
+interface CacheEntry {
+  data: unknown;
+  fetchedAt: number;
+  ttlMs: number;
+  staleMs: number;
+}
+
+type CacheListener = (data: unknown) => void;
+
+export const MAX_CACHE_ENTRIES = 100;
+
+const DEFAULT_CACHE_POLICY: CachePolicy = { ttlMs: 15_000, staleMs: 120_000 };
+
+/** Per-endpoint fresh (ttlMs) and stale-while-revalidate (staleMs) windows. */
+const EXACT_CACHE_POLICIES: Record<string, CachePolicy> = {
+  "/admin/overview": { ttlMs: 15_000, staleMs: 120_000 },
+  "/status": { ttlMs: 15_000, staleMs: 120_000 },
+  "/status/me": { ttlMs: 15_000, staleMs: 120_000 },
+  "/status/downloads": { ttlMs: 15_000, staleMs: 120_000 },
+  "/status/integrations": { ttlMs: 30_000, staleMs: 180_000 },
+  "/status/escalations/mine": { ttlMs: 30_000, staleMs: 180_000 },
+  "/status/playback-checkup": { ttlMs: 60_000, staleMs: 300_000 },
+  "/admin/sessions": { ttlMs: 15_000, staleMs: 120_000 },
+  "/admin/downloads": { ttlMs: 15_000, staleMs: 120_000 },
+  "/admin/escalations": { ttlMs: 15_000, staleMs: 120_000 },
+  "/admin/approvals": { ttlMs: 15_000, staleMs: 120_000 },
+  "/admin/quotas": { ttlMs: 30_000, staleMs: 180_000 },
+  "/admin/shared-mutations": { ttlMs: 30_000, staleMs: 180_000 },
+  "/admin/requests": { ttlMs: 30_000, staleMs: 180_000 },
+  "/admin/users": { ttlMs: 30_000, staleMs: 180_000 },
+  "/admin/plex/libraries": { ttlMs: 300_000, staleMs: 600_000 },
+  "/requests/me": { ttlMs: 15_000, staleMs: 120_000 },
+  "/requests/leaving-soon": { ttlMs: 60_000, staleMs: 300_000 },
+  "/requests/upcoming": { ttlMs: 60_000, staleMs: 300_000 },
+  "/subtitles/me": { ttlMs: 15_000, staleMs: 120_000 },
+  "/subtitles/recent": { ttlMs: 60_000, staleMs: 300_000 },
+  "/subtitles/unseen": { ttlMs: 30_000, staleMs: 120_000 },
+  "/chat/conversations": { ttlMs: 15_000, staleMs: 120_000 },
+  "/config": { ttlMs: 300_000, staleMs: 600_000 },
+  "/push/key": { ttlMs: 300_000, staleMs: 600_000 },
+};
+
+const responseCache = new Map<string, CacheEntry>();
+const inFlight = new Map<string, Promise<unknown>>();
+const cacheListeners = new Map<string, Set<CacheListener>>();
+let cacheEpoch = 0;
+
+function getCachePolicy(path: string): CachePolicy | null {
+  // Never cache authentication endpoints.
+  if (path.startsWith("/auth/")) return null;
+  if (path in EXACT_CACHE_POLICIES) return EXACT_CACHE_POLICIES[path];
+  if (path.startsWith("/guides")) return { ttlMs: 300_000, staleMs: 600_000 };
+  return DEFAULT_CACHE_POLICY;
+}
+
+function notifyCacheListeners(path: string, data: unknown): void {
+  const listeners = cacheListeners.get(path);
+  if (!listeners || listeners.size === 0) return;
+  for (const listener of listeners) {
+    try {
+      listener(data);
+    } catch {
+      /* Never let a subscriber error break cache writes or API resolution. */
+    }
+  }
+}
+
+function writeCacheEntry(path: string, data: unknown, policy: CachePolicy): void {
+  // Refresh LRU order by deleting before setting.
+  if (responseCache.has(path)) {
+    responseCache.delete(path);
+  }
+  responseCache.set(path, {
+    data,
+    fetchedAt: Date.now(),
+    ttlMs: policy.ttlMs,
+    staleMs: policy.staleMs,
+  });
+  while (responseCache.size > MAX_CACHE_ENTRIES) {
+    const oldestKey = responseCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    responseCache.delete(oldestKey);
+  }
+  notifyCacheListeners(path, data);
+}
+
+/**
+ * Synchronously inspect the in-memory cache for a GET path.
+ * Returns fresh or stale (within `staleMs`) data so pages can render
+ * immediately on remount instead of flashing loading skeletons.
+ */
+export function peekApiCache<T>(path: string): T | undefined {
+  const entry = responseCache.get(path);
+  if (!entry) return undefined;
+  const age = Date.now() - entry.fetchedAt;
+  if (age >= entry.staleMs) {
+    responseCache.delete(path);
+    return undefined;
+  }
+  return entry.data as T;
+}
+
+/**
+ * Directly update a cached GET entry and notify subscribers.
+ * Used e.g. to clear `/subtitles/unseen` to `{ unseen: 0 }` when visiting `/subtitles`.
+ */
+export function setApiCache<T>(path: string, data: T): void {
+  const policy = getCachePolicy(path);
+  if (!policy) return;
+  writeCacheEntry(path, data, policy);
+}
+
+/**
+ * Subscribe to updates for a cached GET path.
+ * Fires whenever the entry is written via network fetch, background SWR
+ * revalidation, `setApiCache`, or cleared via `clearApiCache`.
+ */
+export function subscribeApiCache<T>(
+  path: string,
+  listener: (data: T | undefined) => void,
+): () => void {
+  let set = cacheListeners.get(path);
+  if (!set) {
+    set = new Set();
+    cacheListeners.set(path, set);
+  }
+  const wrapped: CacheListener = (data) => listener(data as T | undefined);
+  set.add(wrapped);
+  return () => {
+    const current = cacheListeners.get(path);
+    if (!current) return;
+    current.delete(wrapped);
+    if (current.size === 0) cacheListeners.delete(path);
+  };
+}
+
+/**
+ * Remove matching GET cache entries (exact path or prefix ending with `/`)
+ * and detach matching in-flight requests so pre-mutation fetches cannot
+ * repopulate stale data.
+ */
+export function invalidateApiCache(targets: string[]): void {
+  if (targets.length === 0) return;
+  const matches = (key: string) =>
+    targets.some((target) =>
+      target.endsWith("/") ? key.startsWith(target) : key === target || key.startsWith(`${target}?`),
+    );
+
+  for (const key of Array.from(responseCache.keys())) {
+    if (matches(key)) {
+      responseCache.delete(key);
+    }
+  }
+  for (const key of Array.from(inFlight.keys())) {
+    if (matches(key)) {
+      inFlight.delete(key);
+    }
+  }
+}
+
+/** Empty all cached GET responses and detach in-flight GET promises. */
+export function clearApiCache(): void {
+  cacheEpoch += 1;
+  const previouslyCached = Array.from(responseCache.keys());
+  responseCache.clear();
+  inFlight.clear();
+  for (const key of previouslyCached) {
+    notifyCacheListeners(key, undefined);
+  }
+}
+
+/** Determine which GET cache keys/prefixes to invalidate after a successful mutation. */
+function invalidationTargetsForMutation(path: string, method: string): string[] | "clear_all" {
+  if (path === "/auth/logout") return "clear_all";
+  if (path === "/auth/me" && method === "PATCH") return ["/guides"];
+
+  // Read-only POST search/lookup endpoints do not mutate server state.
+  if (
+    path === "/requests/search" ||
+    path === "/subtitles/search" ||
+    path === "/subtitles/lookup" ||
+    path.startsWith("/auth/") ||
+    path.startsWith("/push/")
+  ) {
+    return [];
+  }
+
+  if (path.startsWith("/chat/conversations/")) {
+    return ["/chat/conversations", path];
+  }
+  if (path === "/chat/confirm") {
+    return ["/requests/", "/subtitles/", "/status", "/admin/", "/chat/conversations"];
+  }
+  if (path === "/chat/confirm/cancel") {
+    return ["/chat/conversations"];
+  }
+  if (path === "/chat/prepare-escalation") {
+    return ["/status/escalations/mine", "/admin/escalations", "/admin/overview", "/chat/conversations"];
+  }
+
+  if (path === "/requests/watchlist/remove") {
+    return ["/requests/me", "/admin/quotas", "/admin/overview"];
+  }
+  if (path === "/requests/leaving-soon/rescue") {
+    return ["/requests/leaving-soon", "/requests/me"];
+  }
+  if (path === "/requests/create") {
+    return [
+      "/requests/me",
+      "/requests/upcoming",
+      "/admin/requests",
+      "/admin/approvals",
+      "/admin/quotas",
+      "/admin/overview",
+    ];
+  }
+  if (path === "/requests/auto-search") {
+    return ["/requests/me", "/status/downloads", "/admin/downloads", "/admin/overview"];
+  }
+  if (path.startsWith("/requests/") && path.endsWith("/cancel")) {
+    return [
+      "/requests/me",
+      "/status/downloads",
+      "/admin/downloads",
+      "/admin/requests",
+      "/admin/overview",
+    ];
+  }
+
+  if (path === "/subtitles/request") {
+    return ["/subtitles/me", "/subtitles/unseen", "/subtitles/recent"];
+  }
+  if (path.startsWith("/subtitles/") && path.endsWith("/cancel")) {
+    return ["/subtitles/me", "/subtitles/unseen"];
+  }
+  if (path.startsWith("/subtitles/") && path.endsWith("/escalate")) {
+    return ["/subtitles/me", "/status/escalations/mine", "/admin/escalations", "/admin/overview"];
+  }
+
+  if (path.startsWith("/admin/approvals/")) {
+    return ["/admin/approvals", "/admin/overview", "/admin/quotas", "/requests/me"];
+  }
+  if (path === "/admin/downloads/remediate") {
+    return ["/admin/downloads", "/status/downloads", "/admin/overview", "/requests/me"];
+  }
+  if (path.startsWith("/admin/shared-mutations/")) {
+    return ["/admin/shared-mutations", "/admin/overview"];
+  }
+  if (path.startsWith("/admin/escalations/")) {
+    return ["/admin/escalations", "/admin/overview", "/status/escalations/mine"];
+  }
+  if (path.startsWith("/admin/users")) {
+    return ["/admin/users", "/admin/quotas"];
+  }
+
+  return [];
+}
+
+async function rawRequest<T>(
   path: string,
   init?: RequestInit,
   timeoutMs: number = DEFAULT_TIMEOUT_MS,
 ): Promise<T> {
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
 
   let response: Response;
   try {
@@ -501,10 +771,13 @@ async function request<T>(
   } catch {
     throw new NetworkError();
   } finally {
-    window.clearTimeout(timer);
+    globalThis.clearTimeout(timer);
   }
 
   if (!response.ok) {
+    if (response.status === 401) {
+      clearApiCache();
+    }
     let detail: unknown = response.statusText;
     try {
       const body = await response.json();
@@ -525,6 +798,86 @@ async function request<T>(
   return (await response.json()) as T;
 }
 
+function fetchAndCacheGet<T>(
+  path: string,
+  init: RequestInit | undefined,
+  timeoutMs: number,
+  policy: CachePolicy | null,
+): Promise<T> {
+  const startedEpoch = cacheEpoch;
+  let promise!: Promise<T>;
+  promise = rawRequest<T>(path, init, timeoutMs)
+    .then((data) => {
+      if (policy && startedEpoch === cacheEpoch && inFlight.get(path) === promise) {
+        writeCacheEntry(path, data, policy);
+      }
+      return data;
+    })
+    .finally(() => {
+      if (inFlight.get(path) === promise) {
+        inFlight.delete(path);
+      }
+    });
+
+  inFlight.set(path, promise);
+  return promise;
+}
+
+async function request<T>(
+  path: string,
+  init?: RequestInit,
+  timeoutMs: number = DEFAULT_TIMEOUT_MS,
+  options?: GetRequestOptions,
+): Promise<T> {
+  const method = (init?.method ?? "GET").toUpperCase();
+
+  if (method === "GET") {
+    const force = Boolean(options?.force);
+    const policy = getCachePolicy(path);
+
+    if (!force && policy) {
+      const entry = responseCache.get(path);
+      if (entry) {
+        const age = Date.now() - entry.fetchedAt;
+        if (age < entry.ttlMs) {
+          // Fresh hit: refresh LRU recency and return immediately with zero network call.
+          responseCache.delete(path);
+          responseCache.set(path, entry);
+          return entry.data as T;
+        }
+        if (age < entry.staleMs) {
+          // Stale hit: return cached data immediately and revalidate in background.
+          responseCache.delete(path);
+          responseCache.set(path, entry);
+          if (!inFlight.has(path)) {
+            void fetchAndCacheGet<T>(path, init, timeoutMs, policy).catch(() => undefined);
+          }
+          return entry.data as T;
+        }
+        responseCache.delete(path);
+      }
+    }
+
+    if (!force) {
+      const existing = inFlight.get(path);
+      if (existing) {
+        return existing as Promise<T>;
+      }
+    }
+
+    return fetchAndCacheGet<T>(path, init, timeoutMs, policy);
+  }
+
+  const result = await rawRequest<T>(path, init, timeoutMs);
+  const targets = invalidationTargetsForMutation(path, method);
+  if (targets === "clear_all") {
+    clearApiCache();
+  } else if (targets.length > 0) {
+    invalidateApiCache(targets);
+  }
+  return result;
+}
+
 /**
  * `/auth/claim` answers 202 while the user has not approved the PIN in Plex
  * yet. 202 is a success status, so `request()` would hand that body back as if
@@ -536,7 +889,7 @@ export const PIN_PENDING = "pin_pending" as const;
 
 async function claimLogin(): Promise<User | typeof PIN_PENDING> {
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS);
+  const timer = globalThis.setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS);
 
   let response: Response;
   try {
@@ -549,7 +902,7 @@ async function claimLogin(): Promise<User | typeof PIN_PENDING> {
   } catch {
     throw new NetworkError();
   } finally {
-    window.clearTimeout(timer);
+    globalThis.clearTimeout(timer);
   }
 
   if (response.status === 202) return PIN_PENDING;
@@ -574,7 +927,8 @@ async function claimLogin(): Promise<User | typeof PIN_PENDING> {
 
 export const api = {
   // --- app ----------------------------------------------------------------
-  config: () => request<AppConfig>("/config"),
+  config: (options?: GetRequestOptions) =>
+    request<AppConfig>("/config", undefined, DEFAULT_TIMEOUT_MS, options),
 
   // --- auth ---------------------------------------------------------------
   startLogin: () => request<{ auth_url: string }>("/auth/pin", { method: "POST" }),
@@ -585,31 +939,59 @@ export const api = {
   logout: () => request<{ status: string }>("/auth/logout", { method: "POST" }),
 
   // --- status -------------------------------------------------------------
-  serverStatus: () => request<ServerLoad>("/status"),
-  myStatus: () =>
-    request<{ available: boolean; sessions: PlaybackSession[] }>("/status/me"),
-  playbackCheckup: () =>
-    request<{ issue: PlaybackCheckupIssue | null }>("/status/playback-checkup"),
-  myEscalations: () =>
-    request<{ escalations: UserEscalation[] }>("/status/escalations/mine"),
-  downloads: () => request<DownloadTelemetry>("/status/downloads"),
-  integrations: () =>
+  serverStatus: (options?: GetRequestOptions) =>
+    request<ServerLoad>("/status", undefined, DEFAULT_TIMEOUT_MS, options),
+  myStatus: (options?: GetRequestOptions) =>
+    request<{ available: boolean; sessions: PlaybackSession[] }>(
+      "/status/me",
+      undefined,
+      DEFAULT_TIMEOUT_MS,
+      options,
+    ),
+  playbackCheckup: (options?: GetRequestOptions) =>
+    request<{ issue: PlaybackCheckupIssue | null }>(
+      "/status/playback-checkup",
+      undefined,
+      DEFAULT_TIMEOUT_MS,
+      options,
+    ),
+  myEscalations: (options?: GetRequestOptions) =>
+    request<{ escalations: UserEscalation[] }>(
+      "/status/escalations/mine",
+      undefined,
+      DEFAULT_TIMEOUT_MS,
+      options,
+    ),
+  downloads: (options?: GetRequestOptions) =>
+    request<DownloadTelemetry>("/status/downloads", undefined, DEFAULT_TIMEOUT_MS, options),
+  integrations: (options?: GetRequestOptions) =>
     request<Record<string, { configured: boolean; reachable: boolean }>>(
       "/status/integrations",
+      undefined,
+      DEFAULT_TIMEOUT_MS,
+      options,
     ),
 
   // --- guides -------------------------------------------------------------
-  guides: (locale: string) =>
-    request<{ guides: GuideSummary[] }>(`/guides?locale=${locale}`),
-  guide: (id: string, locale: string) =>
-    request<Guide>(`/guides/${id}?locale=${locale}`),
+  guides: (locale: string, options?: GetRequestOptions) =>
+    request<{ guides: GuideSummary[] }>(
+      `/guides?locale=${locale}`,
+      undefined,
+      DEFAULT_TIMEOUT_MS,
+      options,
+    ),
+  guide: (id: string, locale: string, options?: GetRequestOptions) =>
+    request<Guide>(`/guides/${id}?locale=${locale}`, undefined, DEFAULT_TIMEOUT_MS, options),
 
   // --- chat ---------------------------------------------------------------
-  conversations: () =>
+  conversations: (options?: GetRequestOptions) =>
     request<{ conversations: { id: number; title: string; updated_at: string }[] }>(
       "/chat/conversations",
+      undefined,
+      DEFAULT_TIMEOUT_MS,
+      options,
     ),
-  conversation: (id: number) =>
+  conversation: (id: number, options?: GetRequestOptions) =>
     request<{
       id: number;
       title: string;
@@ -622,7 +1004,7 @@ export const api = {
         confirmations?: PersistedConfirmation[];
         created_at: string;
       }[];
-    }>(`/chat/conversations/${id}`),
+    }>(`/chat/conversations/${id}`, undefined, DEFAULT_TIMEOUT_MS, options),
   deleteConversation: (id: number) =>
     request<{ status: string }>(`/chat/conversations/${id}`, { method: "DELETE" }),
   confirm: (token: string, ratingKey?: string) =>
@@ -658,9 +1040,15 @@ export const api = {
     }),
 
   // --- requests -----------------------------------------------------------
-  myRequests: () =>
-    request<{ requests: UserRequestItem[]; quota?: UserQuotaSummary | null }>("/requests/me"),
-  upcomingMedia: () => request<UpcomingMediaResponse>("/requests/upcoming"),
+  myRequests: (options?: GetRequestOptions) =>
+    request<{ requests: UserRequestItem[]; quota?: UserQuotaSummary | null }>(
+      "/requests/me",
+      undefined,
+      DEFAULT_TIMEOUT_MS,
+      options,
+    ),
+  upcomingMedia: (options?: GetRequestOptions) =>
+    request<UpcomingMediaResponse>("/requests/upcoming", undefined, DEFAULT_TIMEOUT_MS, options),
   removeWatchlistItem: (ratingKey: string, title?: string) =>
     request<{ ok: boolean; rating_key: string; quota?: UserQuotaSummary | null }>(
       "/requests/watchlist/remove",
@@ -669,8 +1057,13 @@ export const api = {
         body: JSON.stringify({ rating_key: ratingKey, title: title ?? null }),
       },
     ),
-  leavingSoon: () =>
-    request<{ configured: boolean; items: LeavingSoonItem[] }>("/requests/leaving-soon"),
+  leavingSoon: (options?: GetRequestOptions) =>
+    request<{ configured: boolean; items: LeavingSoonItem[] }>(
+      "/requests/leaving-soon",
+      undefined,
+      DEFAULT_TIMEOUT_MS,
+      options,
+    ),
   rescueLeavingSoon: (payload: {
     media_server_id: string;
     collection_id: number;
@@ -717,15 +1110,22 @@ export const api = {
     }),
 
   // --- subtitles ----------------------------------------------------------
-  mySubtitles: () =>
+  mySubtitles: (options?: GetRequestOptions) =>
     request<{
       configured: boolean;
       language: string;
       requests: SubtitleRequestItem[];
-    }>("/subtitles/me"),
-  recentSubtitles: () => request<{ items: SubtitleCandidate[] }>("/subtitles/recent"),
+    }>("/subtitles/me", undefined, DEFAULT_TIMEOUT_MS, options),
+  recentSubtitles: (options?: GetRequestOptions) =>
+    request<{ items: SubtitleCandidate[] }>(
+      "/subtitles/recent",
+      undefined,
+      DEFAULT_TIMEOUT_MS,
+      options,
+    ),
   /** Finished requests not yet looked at — the Subtitles tab badge. */
-  unseenSubtitles: () => request<{ unseen: number }>("/subtitles/unseen"),
+  unseenSubtitles: (options?: GetRequestOptions) =>
+    request<{ unseen: number }>("/subtitles/unseen", undefined, DEFAULT_TIMEOUT_MS, options),
   searchSubtitleTitles: (query: string) =>
     request<{ candidates: SubtitleCandidate[] }>("/subtitles/search", {
       method: "POST",
@@ -763,9 +1163,12 @@ export const api = {
     }),
 
   // --- admin --------------------------------------------------------------
-  adminOverview: () => request<AdminOverview>("/admin/overview"),
-  adminSessions: () => request<AdminSessionsResponse>("/admin/sessions"),
-  adminApprovals: () => request<AdminApprovalsResponse>("/admin/approvals"),
+  adminOverview: (options?: GetRequestOptions) =>
+    request<AdminOverview>("/admin/overview", undefined, DEFAULT_TIMEOUT_MS, options),
+  adminSessions: (options?: GetRequestOptions) =>
+    request<AdminSessionsResponse>("/admin/sessions", undefined, DEFAULT_TIMEOUT_MS, options),
+  adminApprovals: (options?: GetRequestOptions) =>
+    request<AdminApprovalsResponse>("/admin/approvals", undefined, DEFAULT_TIMEOUT_MS, options),
   approvePulsarrRequest: (requestId: string, notes?: string) =>
     request<AdminApprovalDecisionResponse>(`/admin/approvals/${requestId}/approve`, {
       method: "POST",
@@ -776,20 +1179,33 @@ export const api = {
       method: "POST",
       body: JSON.stringify(notes?.trim() ? { notes: notes.trim() } : {}),
     }),
-  adminQuotas: () => request<AdminQuotasResponse>("/admin/quotas"),
-  adminDownloads: () => request<DownloadTelemetry>("/admin/downloads"),
+  adminQuotas: (options?: GetRequestOptions) =>
+    request<AdminQuotasResponse>("/admin/quotas", undefined, DEFAULT_TIMEOUT_MS, options),
+  adminDownloads: (options?: GetRequestOptions) =>
+    request<DownloadTelemetry>("/admin/downloads", undefined, DEFAULT_TIMEOUT_MS, options),
   remediateDownload: (payload: DownloadRemediatePayload) =>
     request<DownloadRemediateResponse>("/admin/downloads/remediate", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  adminSharedMutations: () =>
-    request<{ mutations: SharedMutationItem[] }>("/admin/shared-mutations"),
+  adminSharedMutations: (options?: GetRequestOptions) =>
+    request<{ mutations: SharedMutationItem[] }>(
+      "/admin/shared-mutations",
+      undefined,
+      DEFAULT_TIMEOUT_MS,
+      options,
+    ),
   revertSharedMutation: (auditId: number) =>
     request<RevertSharedMutationResponse>(`/admin/shared-mutations/${auditId}/revert`, {
       method: "POST",
     }),
-  escalations: () => request<{ escalations: AdminEscalation[] }>("/admin/escalations"),
+  escalations: (options?: GetRequestOptions) =>
+    request<{ escalations: AdminEscalation[] }>(
+      "/admin/escalations",
+      undefined,
+      DEFAULT_TIMEOUT_MS,
+      options,
+    ),
   updateEscalation: (id: number, status: string, reply?: string | null) =>
     request<{ status: string; admin_reply?: string | null; replied_at?: string | null }>(
       `/admin/escalations/${id}`,
@@ -798,16 +1214,21 @@ export const api = {
         body: JSON.stringify(reply?.trim() ? { status, reply: reply.trim() } : { status }),
       },
     ),
-  requestAudit: () => request<{ requests: AdminRequest[] }>("/admin/requests"),
-  adminUsers: () => request<{ users: AdminUser[] }>("/admin/users"),
+  requestAudit: (options?: GetRequestOptions) =>
+    request<{ requests: AdminRequest[] }>("/admin/requests", undefined, DEFAULT_TIMEOUT_MS, options),
+  adminUsers: (options?: GetRequestOptions) =>
+    request<{ users: AdminUser[] }>("/admin/users", undefined, DEFAULT_TIMEOUT_MS, options),
   updateAdminUser: (userId: number, payload: { can_request: boolean }) =>
     request<{ ok: boolean; user: AdminUser }>(`/admin/users/${userId}`, {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
-  plexLibraries: () =>
+  plexLibraries: (options?: GetRequestOptions) =>
     request<{ libraries: PlexLibrarySection[]; email_configured: boolean }>(
       "/admin/plex/libraries",
+      undefined,
+      DEFAULT_TIMEOUT_MS,
+      options,
     ),
   inviteUser: (payload: InviteUserPayload) =>
     request<InviteUserResponse>("/admin/users/invite", {
@@ -816,7 +1237,8 @@ export const api = {
     }),
 
   // --- push notifications -------------------------------------------------
-  pushKey: () => request<{ public_key: string }>("/push/key"),
+  pushKey: (options?: GetRequestOptions) =>
+    request<{ public_key: string }>("/push/key", undefined, DEFAULT_TIMEOUT_MS, options),
   pushSubscribe: (subscription: { endpoint: string; keys: { p256dh: string; auth: string } }) =>
     request<{ status: string }>("/push/subscribe", {
       method: "POST",
@@ -1443,6 +1865,7 @@ export async function streamChat(
 
   if (!response.ok) {
     if (response.status === 401) {
+      clearApiCache();
       onEvent({ type: "error", code: "unauthorized" });
       return;
     }
