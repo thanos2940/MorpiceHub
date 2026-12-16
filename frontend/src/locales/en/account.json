@@ -1,0 +1,15 @@
+{
+  "account": {
+    "language": "Language",
+    "ownerTools": "Owner tools",
+    "serverStatusSub": "Streams, load and downloads",
+    "adminPanel": "Admin",
+    "adminPanelSub": "Reports, requests and users",
+    "app": "App",
+    "installApp": "Add to Home Screen",
+    "installAppSub": "Opens full screen, like an app",
+    "signOutTitle": "Sign out of MorpiceHub?",
+    "signOutBody": "You can sign back in with Plex at any time.",
+    "cancel": "Cancel"
+  }
+}

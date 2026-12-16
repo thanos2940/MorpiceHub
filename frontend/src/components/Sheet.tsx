@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type PointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { useTranslation } from "react-i18next";
+import { useTranslation } from "../i18n";
 
 import { haptic } from "../utils/haptics";
 import { AlertIcon, Spinner, XIcon } from "./Icons";

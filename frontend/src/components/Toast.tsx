@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { useTranslation } from "react-i18next";
+import { useTranslation } from "../i18n";
 import { AnimatePresence, motion, type PanInfo } from "framer-motion";
 
 import { haptic } from "../utils/haptics";

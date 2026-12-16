@@ -9,7 +9,6 @@ import {
   type RefObject,
 } from "react";
 import { motion } from "framer-motion";
-import { useTranslation } from "react-i18next";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 
 import { SPRING_SNAPPY } from "./Motion";
@@ -25,7 +24,7 @@ import { useAppConfig } from "../appConfig";
 import { useAuth } from "../auth";
 import { usePolling } from "../hooks/usePolling";
 import { announceTabReselect } from "../hooks/useTabReselect";
-import { setOwnerNameVariable } from "../i18n";
+import { setOwnerNameVariable, useTranslation } from "../i18n";
 import { syncPush } from "../utils/push";
 import { Ambient } from "./Ambient";
 import { Avatar } from "./Avatar";

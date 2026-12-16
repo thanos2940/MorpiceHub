@@ -25,23 +25,28 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       output: {
-        manualChunks: {
-          // `react/jsx-runtime` must be named explicitly. Listing only "react"
-          // left it unassigned, so it was swept into whichever chunk reached
-          // it first — the markdown chunk — which made 48kB of gzipped
-          // markdown parser a hard dependency of the entry chunk and undid
-          // its lazy loading.
-          vendor: [
-            "react",
-            "react-dom",
-            "react/jsx-runtime",
-            "react-router-dom",
-            "i18next",
-            "react-i18next",
-          ],
-          // react-markdown/remark-gfm are deliberately NOT named here: they
-          // are reached only through the dynamic import in Chat and Guides,
-          // and letting Rollup split them keeps them off the critical path.
+        manualChunks(id) {
+          // Emit predictable hashed chunks per locale and route namespace.
+          const localeMatch = id.match(/[/\\]src[/\\]locales[/\\](el|en)[/\\]([^/\\]+)\.json$/);
+          if (localeMatch) {
+            return `locale-${localeMatch[1]}-${localeMatch[2]}`;
+          }
+          // `react/jsx-runtime` lives inside node_modules/react/, so matching
+          // package paths keeps it in `vendor` instead of being swept into the
+          // lazy markdown chunk.
+          // react-markdown/remark-gfm are deliberately NOT matched here so they
+          // stay off the critical path.
+          if (
+            id.includes("/node_modules/react/") ||
+            id.includes("/node_modules/react-dom/") ||
+            id.includes("/node_modules/react-router/") ||
+            id.includes("/node_modules/react-router-dom/") ||
+            id.includes("/node_modules/@remix-run/router/") ||
+            id.includes("/node_modules/scheduler/")
+          ) {
+            return "vendor";
+          }
+          return undefined;
         },
       },
     },

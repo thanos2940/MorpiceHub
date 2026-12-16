@@ -1,0 +1,31 @@
+{
+  "guides": {
+    "title": "Help & Guides",
+    "back": "All guides",
+    "allGuides": "All Guides",
+    "whyThisHappens": "Why this happens:",
+    "stepOf": "Step {{current}} of {{total}}",
+    "previous": "Previous",
+    "nextStep": "Next Step",
+    "proTip": "Pro Tip:",
+    "watchOut": "Watch Out:",
+    "stillTrouble": "Still having trouble?",
+    "askAboutStep": "Ask Assistant About This Step",
+    "notifyOwner": "Message {{owner}}",
+    "notFoundTitle": "Guide Not Found",
+    "notFoundBlurb": "The requested guide could not be found. Please choose from our available guides below.",
+    "wizardStep1Title": "What issue are you experiencing?",
+    "wizardStep1Sub": "Choose what's troubling you and we'll guide you step-by-step for your specific device.",
+    "wizardStep2Title": "Which device are you watching on?",
+    "defaultPlatformSub": "Step-by-step Plex settings for this device.",
+    "stepsCount": "{{count}} step",
+    "stepsCount_other": "{{count}} steps",
+    "fallbackTitle": "Pick your device",
+    "fallbackSub": "Couldn't open that specific guide — select one below instead.",
+    "celebrationTitle": "All set!",
+    "celebrationBody": "Your settings for {{device}} are ready. Enjoy watching in full quality.",
+    "reviewSteps": "Review steps",
+    "finishGuide": "Done",
+    "escalateSummary": "I followed the «{{guide}}» guide on {{device}} and still need help."
+  }
+}

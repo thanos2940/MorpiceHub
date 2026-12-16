@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { useTranslation } from "react-i18next";
+import { useTranslation } from "../i18n";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { useAppConfig } from "../appConfig";

@@ -7,9 +7,8 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { useTranslation } from "react-i18next";
-
 import { api, ApiError, clearApiCache, NetworkError, type User } from "./api";
+import { initI18n, useTranslation } from "./i18n";
 
 interface AuthState {
   user: User | null;
@@ -30,15 +29,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const { i18n } = useTranslation();
 
   const refresh = useCallback(async () => {
+    const i18nReady = initI18n().catch(() => undefined);
     try {
       const me = await api.me();
       setUser(me);
       setOffline(false);
-      // The account's saved language wins over the browser default.
+      // The account's saved language wins over the local hint / default.
       if (me.locale && me.locale !== i18n.language) {
         await i18n.changeLanguage(me.locale);
+      } else {
+        await i18nReady;
       }
     } catch (error) {
+      await i18nReady;
       // Only the server actually rejecting us ends the session. A dropped
       // connection says nothing about whether the cookie is still good, and
       // clearing the user over it stranded people on the sign-in screen

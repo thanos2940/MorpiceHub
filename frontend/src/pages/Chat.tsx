@@ -13,7 +13,7 @@ import {
   type ClipboardEvent,
 } from "react";
 import { motion } from "framer-motion";
-import { useTranslation } from "react-i18next";
+import { useTranslation } from "../i18n";
 import { Link, useLocation, useNavigate, useNavigationType } from "react-router-dom";
 
 import { SPRING_SNAPPY } from "../components/Motion";

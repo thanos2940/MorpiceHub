@@ -4,8 +4,10 @@ import { BrowserRouter } from "react-router-dom";
 
 import App from "./App";
 import { AuthProvider } from "./auth";
-import "./i18n";
+import { initI18n } from "./i18n";
 import "./index.css";
+
+void initI18n();
 
 /**
  * Follow the reader's text-size preference, as native apps do.

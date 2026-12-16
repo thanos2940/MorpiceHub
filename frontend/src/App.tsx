@@ -7,17 +7,30 @@ import { Ambient } from "./components/Ambient";
 import ErrorBoundary from "./components/ErrorBoundary";
 import Layout, { BrandMark } from "./components/Layout";
 import { Spinner } from "./components/Icons";
+import { loadNamespaces } from "./i18n";
 // Split off route pages so signed-out visitors on /login or /guides never
 // download ChatPage, and signed-in users never download LoginPage, Guides,
 // or owner-only dashboards on initial load.
 const ChatPage = lazy(() => import("./pages/Chat"));
 const LoginPage = lazy(() => import("./pages/Login"));
-const RequestsPage = lazy(() => import("./pages/Requests"));
-const SubtitlesPage = lazy(() => import("./pages/Subtitles"));
-const GuidesPage = lazy(() => import("./pages/Guides"));
-const StatusPage = lazy(() => import("./pages/Status"));
-const AdminPage = lazy(() => import("./pages/Admin"));
-const AccountPage = lazy(() => import("./pages/Account"));
+const RequestsPage = lazy(() =>
+  Promise.all([import("./pages/Requests"), loadNamespaces(["requests"])]).then(([mod]) => mod),
+);
+const SubtitlesPage = lazy(() =>
+  Promise.all([import("./pages/Subtitles"), loadNamespaces(["subtitles"])]).then(([mod]) => mod),
+);
+const GuidesPage = lazy(() =>
+  Promise.all([import("./pages/Guides"), loadNamespaces(["guides"])]).then(([mod]) => mod),
+);
+const StatusPage = lazy(() =>
+  Promise.all([import("./pages/Status"), loadNamespaces(["status", "admin"])]).then(([mod]) => mod),
+);
+const AdminPage = lazy(() =>
+  Promise.all([import("./pages/Admin"), loadNamespaces(["admin", "status"])]).then(([mod]) => mod),
+);
+const AccountPage = lazy(() =>
+  Promise.all([import("./pages/Account"), loadNamespaces(["account"])]).then(([mod]) => mod),
+);
 
 function RouteFallback() {
   return (
