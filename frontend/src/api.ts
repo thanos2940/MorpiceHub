@@ -803,6 +803,15 @@ async function rawRequest<T>(
   timeoutMs: number = DEFAULT_TIMEOUT_MS,
 ): Promise<T> {
   const controller = new AbortController();
+  const externalSignal = init?.signal;
+  const onExternalAbort = () => controller.abort(externalSignal?.reason);
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
   const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
 
   let response: Response;
@@ -814,10 +823,14 @@ async function rawRequest<T>(
       // Last so a caller's spread can never drop the timeout.
       signal: controller.signal,
     });
-  } catch {
+  } catch (err) {
+    if (externalSignal?.aborted) {
+      throw err;
+    }
     throw new NetworkError();
   } finally {
     globalThis.clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
   }
 
   if (!response.ok) {
@@ -1077,7 +1090,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ token }),
     }),
-  prepareEscalation: (summary?: string, conversationId?: number | null) =>
+  prepareEscalation: (
+    summary?: string,
+    conversationId?: number | null,
+    signal?: AbortSignal,
+  ) =>
     request<{
       token: string;
       kind: "contact_owner";
@@ -1095,6 +1112,7 @@ export const api = {
     }>("/chat/prepare-escalation", {
       method: "POST",
       body: JSON.stringify({ summary: summary ?? null, conversation_id: conversationId ?? null }),
+      signal,
     }),
 
   // --- requests -----------------------------------------------------------
@@ -2013,6 +2031,8 @@ export async function streamChat(
     payload.image_base64 = imageBase64;
     payload.image_mime_type = imageMimeType;
   }
+  if (signal?.aborted) return;
+
   const response = await fetch(`${API_PREFIX}/chat/stream`, {
     method: "POST",
     credentials: "same-origin",
@@ -2021,10 +2041,12 @@ export async function streamChat(
     signal,
   });
 
+  if (signal?.aborted) return;
+
   if (!response.ok) {
     if (response.status === 401) {
       clearApiCache();
-      onEvent({ type: "error", code: "unauthorized" });
+      if (!signal?.aborted) onEvent({ type: "error", code: "unauthorized" });
       return;
     }
     let detail: unknown = null;
@@ -2033,6 +2055,7 @@ export async function streamChat(
     } catch {
       /* ignore */
     }
+    if (signal?.aborted) return;
     if (response.status === 429) {
       const retry =
         detail && typeof detail === "object" && "retry_after" in detail
@@ -2051,7 +2074,7 @@ export async function streamChat(
 
   const reader = response.body?.getReader();
   if (!reader) {
-    onEvent({ type: "error", code: "assistant_unreachable" });
+    if (!signal?.aborted) onEvent({ type: "error", code: "assistant_unreachable" });
     return;
   }
 
@@ -2069,6 +2092,7 @@ export async function streamChat(
     if (data) {
       try {
         const parsed = JSON.parse(data) as ChatEvent;
+        if (signal?.aborted) return;
         if (parsed.type === "done" || parsed.type === "error") {
           sawTerminalEvent = true;
         }
@@ -2079,22 +2103,56 @@ export async function streamChat(
     }
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) {
-      buffer += decoder.decode().replace(/\r\n/g, "\n");
-      break;
+  const cancelReader = () => {
+    void reader.cancel().catch(() => undefined);
+  };
+  const onAbort = () => {
+    cancelReader();
+  };
+
+  if (signal) {
+    if (signal.aborted) {
+      cancelReader();
+      return;
     }
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
 
-    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        cancelReader();
+        return;
+      }
+      const { done, value } = await reader.read();
+      if (signal?.aborted) {
+        cancelReader();
+        return;
+      }
+      if (done) {
+        buffer += decoder.decode().replace(/\r\n/g, "\n");
+        break;
+      }
 
-    // SSE frames are separated by a blank line.
-    let boundary = buffer.indexOf("\n\n");
-    while (boundary !== -1) {
-      const frame = buffer.slice(0, boundary);
-      buffer = buffer.slice(boundary + 2);
-      processFrame(frame);
-      boundary = buffer.indexOf("\n\n");
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+
+      // SSE frames are separated by a blank line.
+      let boundary = buffer.indexOf("\n\n");
+      while (boundary !== -1) {
+        if (signal?.aborted) {
+          cancelReader();
+          return;
+        }
+        const frame = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        processFrame(frame);
+        boundary = buffer.indexOf("\n\n");
+      }
+    }
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    if (signal?.aborted) {
+      cancelReader();
     }
   }
 
