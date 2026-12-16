@@ -8,11 +8,8 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { motion } from "framer-motion";
 import { useTranslation } from "react-i18next";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
-
-import { SPRING_SNAPPY } from "./Motion";
 
 import {
   api,
@@ -135,6 +132,16 @@ export default function Layout({ children }: { children: ReactNode }) {
     location.pathname.startsWith(p),
   );
   const activeIndex = accountActive ? tabs.length : tabs.findIndex(matches);
+  const sidebarActiveIndex = sidebarLinks.findIndex(matches);
+  const lastSidebarIndexRef = useRef(0);
+  if (sidebarActiveIndex >= 0) {
+    lastSidebarIndexRef.current = sidebarActiveIndex;
+  }
+  const lastMobileIndexRef = useRef(0);
+  if (activeIndex >= 0) {
+    lastMobileIndexRef.current = activeIndex;
+  }
+  const mobileTabCount = tabs.length + 1;
 
   // Tapping the tab you are already on goes back to the top of it, as on
   // iOS. From a screen deeper in the section (a guide, Server under Profile)
@@ -172,52 +179,56 @@ export default function Layout({ children }: { children: ReactNode }) {
         </NavLink>
 
         <nav aria-label={t("nav.primaryAria", { defaultValue: "Primary" })} className="px-3">
-          <ul className="space-y-0.5">
-            {sidebarLinks.map(({ to, icon: Icon, label, end }) => (
-              <li key={to}>
-                <NavLink
-                  to={to}
-                  end={end}
-                  onClick={onTabClick(to)}
-                  className={({ isActive }) =>
-                    [
-                      "relative flex h-11 items-center gap-3 rounded-xl px-3 text-callout font-medium transition-colors duration-200",
-                      isActive ? "text-label" : "text-label-2 hover:bg-fill hover:text-label",
-                    ].join(" ")
-                  }
-                >
-                  {({ isActive }) => (
-                    <>
-                      {isActive && (
-                        <motion.span
-                          layoutId="sidebar-active-pill"
-                          transition={SPRING_SNAPPY}
-                          aria-hidden="true"
-                          className="absolute inset-0 -z-10 rounded-xl bg-fill-2 shadow-[inset_0_0.5px_0_rgb(255_255_255/0.09)]"
+          <div className="relative">
+            <span
+              aria-hidden="true"
+              data-sidebar-active-pill=""
+              className={`pointer-events-none absolute inset-x-0 top-0 h-11 rounded-xl bg-fill-2 shadow-[inset_0_0.5px_0_rgb(255_255_255/0.09)] transition-[transform,opacity] duration-300 ease-spring ${
+                sidebarActiveIndex >= 0 ? "opacity-100" : "opacity-0"
+              }`}
+              style={{
+                transform: `translate3d(0, calc(${lastSidebarIndexRef.current} * 2.875rem), 0)`,
+              }}
+            />
+            <ul className="relative z-10 space-y-0.5">
+              {sidebarLinks.map(({ to, icon: Icon, label, end }) => (
+                <li key={to}>
+                  <NavLink
+                    to={to}
+                    end={end}
+                    onClick={onTabClick(to)}
+                    className={({ isActive }) =>
+                      [
+                        "relative flex h-11 items-center gap-3 rounded-xl px-3 text-callout font-medium transition-colors duration-200",
+                        isActive ? "text-label" : "text-label-2 hover:bg-fill hover:text-label",
+                      ].join(" ")
+                    }
+                  >
+                    {({ isActive }) => (
+                      <>
+                        <Icon
+                          className={`h-5 w-5 transition-transform duration-200 ${
+                            isActive ? "scale-105 text-accent-text [stroke-width:2.1]" : ""
+                          }`}
                         />
-                      )}
-                      <Icon
-                        className={`h-5 w-5 transition-transform duration-200 ${
-                          isActive ? "scale-105 text-accent-text [stroke-width:2.1]" : ""
-                        }`}
-                      />
-                      <span className="flex-1">{label}</span>
-                      {(badges[to] ?? 0) > 0 && (
-                        <CountBadge
-                          count={badges[to]}
-                          label={
-                            to === "/admin"
-                              ? t("admin.tabBadge", { count: badges[to] })
-                              : t("subtitles.tabBadge", { count: badges[to] })
-                          }
-                        />
-                      )}
-                    </>
-                  )}
-                </NavLink>
-              </li>
-            ))}
-          </ul>
+                        <span className="flex-1">{label}</span>
+                        {(badges[to] ?? 0) > 0 && (
+                          <CountBadge
+                            count={badges[to]}
+                            label={
+                              to === "/admin"
+                                ? t("admin.tabBadge", { count: badges[to] })
+                                : t("subtitles.tabBadge", { count: badges[to] })
+                            }
+                          />
+                        )}
+                      </>
+                    )}
+                  </NavLink>
+                </li>
+              ))}
+            </ul>
+          </div>
         </nav>
 
         {/* Pages contribute here — the chat puts its conversation list in it. */}
@@ -282,6 +293,18 @@ export default function Layout({ children }: { children: ReactNode }) {
             className="glass pointer-events-auto relative flex w-full max-w-[460px] rounded-full p-1 md:max-w-2xl"
             style={{ height: "var(--tabbar-h)" }}
           >
+            <span aria-hidden="true" className="pointer-events-none absolute inset-1">
+              <span
+                data-mobile-tab-pill=""
+                className={`block h-full rounded-full bg-gradient-to-b from-[rgb(255_246_236/0.2)] to-[rgb(255_246_236/0.09)] shadow-[inset_0_1px_0_rgb(255_255_255/0.14)] transition-[transform,opacity] duration-300 ease-spring ${
+                  activeIndex >= 0 ? "opacity-100" : "opacity-0"
+                }`}
+                style={{
+                  width: `${100 / mobileTabCount}%`,
+                  transform: `translate3d(${lastMobileIndexRef.current * 100}%, 0, 0)`,
+                }}
+              />
+            </span>
             {tabs.map(({ to, icon: Icon, label, end }, index) => {
               const active = index === activeIndex;
               return (
@@ -294,14 +317,6 @@ export default function Layout({ children }: { children: ReactNode }) {
                   className="tab-item relative"
                   data-active={active}
                 >
-                  {active && (
-                    <motion.span
-                      layoutId="mobile-tab-pill"
-                      transition={SPRING_SNAPPY}
-                      aria-hidden="true"
-                      className="absolute inset-0 -z-10 rounded-full bg-gradient-to-b from-[rgb(255_246_236/0.2)] to-[rgb(255_246_236/0.09)] shadow-[inset_0_1px_0_rgb(255_255_255/0.14)]"
-                    />
-                  )}
                   <span className="relative">
                     <Icon className={`tab-icon transition-transform duration-200 ${active ? "scale-105" : ""}`} />
                     {(badges[to] ?? 0) > 0 && (
@@ -323,14 +338,6 @@ export default function Layout({ children }: { children: ReactNode }) {
               className="tab-item relative"
               data-active={accountActive}
             >
-              {accountActive && (
-                <motion.span
-                  layoutId="mobile-tab-pill"
-                  transition={SPRING_SNAPPY}
-                  aria-hidden="true"
-                  className="absolute inset-0 -z-10 rounded-full bg-gradient-to-b from-[rgb(255_246_236/0.2)] to-[rgb(255_246_236/0.09)] shadow-[inset_0_1px_0_rgb(255_255_255/0.14)]"
-                />
-              )}
               <span className="relative tab-icon flex items-center justify-center">
                 <Avatar
                   user={user}

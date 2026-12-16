@@ -12,11 +12,9 @@ import {
   useState,
   type ClipboardEvent,
 } from "react";
-import { motion } from "framer-motion";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useNavigationType } from "react-router-dom";
 
-import { SPRING_SNAPPY } from "../components/Motion";
 import { Toast, type ToastData } from "../components/Toast";
 
 import {
@@ -2582,12 +2580,7 @@ export const MessageBubble = memo(function MessageBubble({
 
   if (message.role === "user") {
     return (
-      <motion.div
-        initial={{ opacity: 0, y: 10, scale: 0.96 }}
-        animate={{ opacity: 1, y: 0, scale: 1 }}
-        transition={SPRING_SNAPPY}
-        className="flex origin-bottom-right flex-col items-end gap-1.5"
-      >
+      <div className="flex origin-bottom-right flex-col items-end gap-1.5 animate-bubble-user">
         {message.attachedStream && (
           <div className="flex max-w-[85%] items-center gap-1.5 text-footnote text-label-2">
             <FilmIcon className="h-3.5 w-3.5 shrink-0 text-warning" />
@@ -2612,7 +2605,7 @@ export const MessageBubble = memo(function MessageBubble({
             {message.content}
           </div>
         )}
-      </motion.div>
+      </div>
     );
   }
 
@@ -2637,12 +2630,7 @@ export const MessageBubble = memo(function MessageBubble({
   const showCopy = Boolean(cleanContent) && !(isLatestAssistant && isBusy);
 
   return (
-    <motion.div
-      initial={{ opacity: 0, y: 8 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={SPRING_SNAPPY}
-      className="min-w-0 space-y-3"
-    >
+    <div className="min-w-0 space-y-3 animate-bubble-assistant">
       {attachedStreamContext && (
         <div className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-warning/[0.1] px-3 py-1 text-footnote font-medium text-warning">
           <FilmIcon className="h-3.5 w-3.5 shrink-0 text-warning" />
@@ -2792,7 +2780,7 @@ export const MessageBubble = memo(function MessageBubble({
           />
         </Suspense>
       ))}
-    </motion.div>
+    </div>
   );
 });
 

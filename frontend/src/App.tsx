@@ -1,5 +1,4 @@
 import { Suspense, lazy } from "react";
-import { MotionConfig } from "framer-motion";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 
 import { useAuth } from "./auth";
@@ -36,23 +35,20 @@ export default function App() {
     // index.html, so starting the app reads as one continuous picture. The
     // spinner hangs below it without moving it off centre.
     return (
-      <MotionConfig reducedMotion="user">
-        <div className="relative flex h-full items-center justify-center bg-canvas">
-          <BrandMark size={72} />
-          <Spinner className="absolute left-1/2 top-[calc(50%+68px)] h-5 w-5 -translate-x-1/2 text-label-3" />
-        </div>
-      </MotionConfig>
+      <div className="relative flex h-full items-center justify-center bg-canvas">
+        <BrandMark size={72} />
+        <Spinner className="absolute left-1/2 top-[calc(50%+68px)] h-5 w-5 -translate-x-1/2 text-label-3" />
+      </div>
     );
   }
 
   if (!user) {
     return (
-      <MotionConfig reducedMotion="user">
-        {/* Signed-out screens have no shell, so they bring their own scroller
-            (the document itself never scrolls — see index.css). */}
-        <div className="relative h-full overflow-hidden bg-canvas">
-          <Ambient />
-          <div className="relative z-[1] h-full overflow-y-auto overflow-x-hidden overscroll-contain">
+      /* Signed-out screens have no shell, so they bring their own scroller
+         (the document itself never scrolls — see index.css). */
+      <div className="relative h-full overflow-hidden bg-canvas">
+        <Ambient />
+        <div className="relative z-[1] h-full overflow-y-auto overflow-x-hidden overscroll-contain">
           <ErrorBoundary resetKey={location.pathname}>
             <Suspense fallback={<RouteFallback />}>
               <Routes>
@@ -64,9 +60,8 @@ export default function App() {
               </Routes>
             </Suspense>
           </ErrorBoundary>
-          </div>
         </div>
-      </MotionConfig>
+      </div>
     );
   }
 
@@ -77,8 +72,7 @@ export default function App() {
   const section = location.pathname.split("/")[1] ?? "";
 
   return (
-    <MotionConfig reducedMotion="user">
-      <Layout>
+    <Layout>
       <div className={onChat ? "flex min-h-0 flex-1 flex-col animate-page-in" : "hidden"}>
         <ErrorBoundary resetKey={location.pathname}>
           <Suspense fallback={<RouteFallback />}>
@@ -119,7 +113,6 @@ export default function App() {
           </Suspense>
         </ErrorBoundary>
       )}
-      </Layout>
-    </MotionConfig>
+    </Layout>
   );
 }
