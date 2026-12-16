@@ -99,6 +99,7 @@ def fresh_upstream_caches():
     share one upstream call. That also means one test's mocked library would
     otherwise still be answering in the next.
     """
+    from app.agent.gemini import gemini as gemini_client
     from app.auth.plex_oauth import plex_tv
     from app.integrations.arr import radarr, sonarr
     from app.integrations.discord import discord
@@ -162,6 +163,7 @@ def fresh_upstream_caches():
             entry.cache_clear()
         for svc in clients:
             svc.breaker.reset()
+        gemini_client.clear_google_search_capability_cache()
         _tracker.reset()
 
     clear()

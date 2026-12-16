@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -264,7 +265,7 @@ def _is_stale_interaction_error(
 
 
 class GeminiClient:
-    def __init__(self) -> None:
+    def __init__(self, *, google_search_incompat_ttl: float | None = None) -> None:
         self.base_url = settings.gemini_base_url.rstrip("/")
         self.api_key = settings.gemini_api_key
         self.model = settings.gemini_model
@@ -277,6 +278,41 @@ class GeminiClient:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._sdk_client: genai.Client | None = None
         self._sdk_key: tuple[str, str, str] | None = None
+        self._search_incompat_lock = threading.Lock()
+        self._search_incompat_until: dict[str, float] = {}
+        self._google_search_incompat_ttl: float | None = google_search_incompat_ttl
+
+    def _effective_search_incompat_ttl(self) -> float:
+        if self._google_search_incompat_ttl is not None:
+            return float(self._google_search_incompat_ttl)
+        return float(settings.gemini_google_search_incompat_ttl)
+
+    def _is_google_search_incompatible(self, model: str) -> bool:
+        if not model:
+            return False
+        now = time.monotonic()
+        with self._search_incompat_lock:
+            expires_at = self._search_incompat_until.get(model)
+            if expires_at is None:
+                return False
+            if now < expires_at:
+                return True
+            self._search_incompat_until.pop(model, None)
+            return False
+
+    def _mark_google_search_incompatible(self, model: str) -> None:
+        if not model:
+            return
+        ttl = self._effective_search_incompat_ttl()
+        if ttl <= 0:
+            return
+        expires_at = time.monotonic() + ttl
+        with self._search_incompat_lock:
+            self._search_incompat_until[model] = expires_at
+
+    def clear_google_search_capability_cache(self) -> None:
+        with self._search_incompat_lock:
+            self._search_incompat_until.clear()
 
     @property
     def configured(self) -> bool:
@@ -444,7 +480,9 @@ class GeminiClient:
             tools and any(isinstance(t, dict) and t.get("type") == "function" for t in tools)
         )
         should_combine_search = bool(
-            has_custom_functions and settings.gemini_enable_google_search
+            has_custom_functions
+            and settings.gemini_enable_google_search
+            and not self._is_google_search_incompatible(model)
         )
         search_attempts = (True, False) if should_combine_search else (False,)
 
@@ -654,8 +692,9 @@ class GeminiClient:
                     return
 
                 if status_code == 400 and google_search_added:
+                    self._mark_google_search_incompatible(model)
                     log.warning(
-                        "Gemini HTTP 400 rejected combined tools/google_search on %s; retrying without google_search",
+                        "Gemini HTTP 400 rejected combined tools/google_search on %s; caching incompatibility and retrying without google_search",
                         model,
                     )
                     continue

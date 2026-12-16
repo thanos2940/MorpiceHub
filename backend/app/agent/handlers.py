@@ -2007,33 +2007,111 @@ async def get_my_requests(ctx: ToolContext) -> dict:
     return out_req
 
 
+def _build_guide_payload(
+    guide: Any,
+    *,
+    query: str | None = None,
+    section: str | None = None,
+) -> dict[str, Any]:
+    from app.guides import match_guide_sections
+
+    base: dict[str, Any] = {
+        "id": guide.id,
+        "title": guide.title,
+        "locale": guide.locale,
+    }
+
+    clean_section = (section or "").strip()
+    if clean_section:
+        matched_sec = guide.find_section(clean_section)
+        if matched_sec is not None:
+            other_headings = [
+                s.heading for s in guide.sections if s.slug != matched_sec.slug
+            ]
+            return {
+                **base,
+                "content": matched_sec.content,
+                "available_sections": other_headings,
+            }
+
+    clean_query = (query or "").strip()
+    if clean_query:
+        matched_sections = match_guide_sections(guide, clean_query)
+        if matched_sections:
+            matched_slugs = {s.slug for s in matched_sections}
+            other_headings = [
+                s.heading for s in guide.sections if s.slug not in matched_slugs
+            ]
+            return {
+                **base,
+                "content": "\n\n".join(s.content for s in matched_sections),
+                "available_sections": other_headings,
+            }
+
+    return {
+        **base,
+        "content": guide.body,
+    }
+
+
 async def search_guides(
     ctx: ToolContext,
     query: str | None = None,
     guide_id: str | None = None,
+    section: str | None = None,
 ) -> dict:
-    from app.guides import get_guide, load_guides
+    from app.guides import get_guide, list_guides, load_guides
 
     primary_locale = (ctx.locale or settings.default_locale or "el").strip().lower()
     note_follow = "Follow these steps as written. Do not invent extra steps or menu names."
 
     clean_guide_id = (guide_id or "").strip()
+    clean_query = (query or "").strip()
+    clean_section = (section or "").strip()
+
     if clean_guide_id:
         direct = get_guide(clean_guide_id, primary_locale)
         if direct is not None:
             return {
                 "guides": [
-                    {
-                        "id": direct.id,
-                        "title": direct.title,
-                        "locale": direct.locale,
-                        "content": direct.body,
-                    }
+                    _build_guide_payload(
+                        direct,
+                        query=clean_query or None,
+                        section=clean_section or None,
+                    )
                 ],
                 "note": note_follow,
             }
 
-    clean_query = (query or "").strip()
+    if not clean_query and clean_section:
+        all_locales = sorted({g.locale for g in load_guides().values()} | {"el", "en"})
+        ordered_locales = [primary_locale] + [
+            loc for loc in all_locales if loc != primary_locale
+        ]
+        for loc in ordered_locales:
+            for g in list_guides(loc):
+                matched_sec = g.find_section(clean_section)
+                if matched_sec is not None:
+                    target = get_guide(g.id, primary_locale) or g
+                    # If the section matched in the alternate locale, map by index
+                    # when the section layout is 1-to-1; otherwise use the matched doc.
+                    if target.locale != g.locale:
+                        sec_idx = next(
+                            (i for i, s in enumerate(g.sections) if s.slug == matched_sec.slug),
+                            None,
+                        )
+                        if sec_idx is not None and len(target.sections) == len(g.sections):
+                            target_sec = target.sections[sec_idx]
+                            entry = _build_guide_payload(target, section=target_sec.heading)
+                        else:
+                            entry = _build_guide_payload(g, section=matched_sec.heading)
+                    else:
+                        entry = _build_guide_payload(target, section=matched_sec.heading)
+                    return {
+                        "guides": [entry],
+                        "note": note_follow,
+                    }
+
     if not clean_query:
         return {
             "guides": [],
@@ -2072,7 +2150,11 @@ async def search_guides(
 
     top = matches[0]
     guide_entries: list[dict[str, Any]] = [
-        {"id": top.id, "title": top.title, "locale": top.locale, "content": top.body}
+        _build_guide_payload(
+            top,
+            query=clean_query or None,
+            section=clean_section or None,
+        )
     ]
     for secondary in matches[1:]:
         guide_entries.append(
