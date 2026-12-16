@@ -5,9 +5,14 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const appSrc = fs.readFileSync(path.join(root, "src/App.tsx"), "utf8");
 const chatSrc = fs.readFileSync(path.join(root, "src/pages/Chat.tsx"), "utf8");
+const guidesSrc = fs.readFileSync(path.join(root, "src/pages/Guides.tsx"), "utf8");
 const assetsDir = path.join(root, "dist/assets");
 
 const failures = [];
+
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 function checkNoStaticImport(source, fileLabel, specifierPattern, symbolDesc) {
   // Match value imports (excluding `import type ...`) referencing the specifier.
@@ -24,6 +29,17 @@ function checkHasLazyImport(source, fileLabel, specifierPattern, symbolDesc) {
   const re = new RegExp(`lazy\\(\\s*\\(\\)\\s*=>[\\s\\S]*?import\\(\\s*["']${specifierPattern}["']\\s*\\)`);
   if (!re.test(source)) {
     failures.push(`${fileLabel} must lazy-load ${symbolDesc} with React.lazy`);
+  }
+}
+
+function checkNoStaticChunkEdge(parentLabel, parentCode, targetName, targetFile) {
+  if (!targetFile) return;
+  const escaped = escapeRegex(targetFile);
+  // Match static ES module imports (`import ... from "./chunk.js"` or side-effect `import"./chunk.js"`),
+  // while allowing dynamic `import("./chunk.js")` calls used by React.lazy and dynamic loaders.
+  const staticEdgeRe = new RegExp(`(?:from\\s*|\\bimport\\s*)["']\\./${escaped}["']`);
+  if (staticEdgeRe.test(parentCode)) {
+    failures.push(`${parentLabel} statically imports async chunk ${targetFile} (${targetName})`);
   }
 }
 
@@ -58,7 +74,47 @@ checkHasLazyImport(
   "ChatConfirmationCards (../components/ChatConfirmationCards)",
 );
 
+checkNoStaticImport(
+  guidesSrc,
+  "src/pages/Guides.tsx",
+  "\\.\\./components/DeviceFrame",
+  "DeviceFrame (../components/DeviceFrame)",
+);
+checkNoStaticImport(
+  guidesSrc,
+  "src/pages/Guides.tsx",
+  "\\.\\./data/guidesData",
+  "guidesData (../data/guidesData)",
+);
+checkHasLazyImport(
+  guidesSrc,
+  "src/pages/Guides.tsx",
+  "\\.\\./components/DeviceFrame",
+  "DeviceFrame (../components/DeviceFrame)",
+);
+
 // 2. Verify emitted Vite build chunks.
+const guideSceneChunks = [
+  "playbackQualityScenes",
+  "subtitlesScenes",
+  "pinLibrariesScenes",
+  "gettingStartedScenes",
+  "requestContentScenes",
+];
+
+const guideLocaleChunks = [
+  "playback-quality.el",
+  "playback-quality.en",
+  "subtitles.el",
+  "subtitles.en",
+  "pin-libraries.el",
+  "pin-libraries.en",
+  "getting-started.el",
+  "getting-started.en",
+  "request-content.el",
+  "request-content.en",
+];
+
 if (!fs.existsSync(assetsDir)) {
   failures.push("dist/assets directory not found — run `vite build` first");
 } else {
@@ -68,10 +124,20 @@ if (!fs.existsSync(assetsDir)) {
     failures.push("Missing main entry chunk (index-*.js) in dist/assets");
   }
 
-  const requiredAsyncChunks = ["Chat", "Login", "ChatWidgets", "ChatConfirmationCards"];
+  const requiredAsyncChunks = [
+    "Chat",
+    "Login",
+    "ChatWidgets",
+    "ChatConfirmationCards",
+    "Guides",
+    "DeviceFrame",
+    ...guideSceneChunks,
+    ...guideLocaleChunks,
+  ];
   const foundChunks = {};
   for (const name of requiredAsyncChunks) {
-    const match = files.find((f) => new RegExp(`^${name}-[^.]+\\.js$`).test(f));
+    const escapedName = escapeRegex(name);
+    const match = files.find((f) => new RegExp(`^${escapedName}-[^.]+\\.js$`).test(f));
     if (!match) {
       failures.push(`Missing separate async chunk for ${name} (${name}-*.js) in dist/assets`);
     } else {
@@ -82,26 +148,33 @@ if (!fs.existsSync(assetsDir)) {
   if (entryChunk) {
     const entryCode = fs.readFileSync(path.join(assetsDir, entryChunk), "utf8");
     for (const [name, chunkFile] of Object.entries(foundChunks)) {
-      const escaped = chunkFile.replace(/\./g, "\\.");
-      // Match static ES module imports (`import ... from "./chunk.js"` or side-effect `import"./chunk.js"`),
-      // while allowing dynamic `import("./chunk.js")` calls used by React.lazy.
-      const staticEdgeRe = new RegExp(`(?:from\\s*|\\bimport\\s*)["']\\./${escaped}["']`);
-      if (staticEdgeRe.test(entryCode)) {
-        failures.push(`Entry chunk ${entryChunk} statically imports async chunk ${chunkFile} (${name})`);
-      }
+      checkNoStaticChunkEdge(`Entry chunk ${entryChunk}`, entryCode, name, chunkFile);
     }
   }
 
   if (foundChunks.Chat) {
     const chatCode = fs.readFileSync(path.join(assetsDir, foundChunks.Chat), "utf8");
     for (const name of ["ChatWidgets", "ChatConfirmationCards"]) {
-      const chunkFile = foundChunks[name];
-      if (!chunkFile) continue;
-      const escaped = chunkFile.replace(/\./g, "\\.");
-      const staticEdgeRe = new RegExp(`(?:from\\s*|\\bimport\\s*)["']\\./${escaped}["']`);
-      if (staticEdgeRe.test(chatCode)) {
-        failures.push(`Chat chunk ${foundChunks.Chat} statically imports async chunk ${chunkFile} (${name})`);
-      }
+      checkNoStaticChunkEdge(`Chat chunk ${foundChunks.Chat}`, chatCode, name, foundChunks[name]);
+    }
+  }
+
+  if (foundChunks.Guides) {
+    const guidesCode = fs.readFileSync(path.join(assetsDir, foundChunks.Guides), "utf8");
+    for (const name of ["DeviceFrame", ...guideSceneChunks, ...guideLocaleChunks]) {
+      checkNoStaticChunkEdge(`Guides chunk ${foundChunks.Guides}`, guidesCode, name, foundChunks[name]);
+    }
+  }
+
+  if (foundChunks.DeviceFrame) {
+    const deviceFrameCode = fs.readFileSync(path.join(assetsDir, foundChunks.DeviceFrame), "utf8");
+    for (const name of guideSceneChunks) {
+      checkNoStaticChunkEdge(
+        `DeviceFrame chunk ${foundChunks.DeviceFrame}`,
+        deviceFrameCode,
+        name,
+        foundChunks[name],
+      );
     }
   }
 }
@@ -114,4 +187,6 @@ if (failures.length > 0) {
   process.exit(1);
 }
 
-console.log("Chunk split verification passed: Chat, Login, ChatWidgets, and ChatConfirmationCards are isolated async chunks.");
+console.log(
+  "Chunk split verification passed: Chat, Login, ChatWidgets, ChatConfirmationCards, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks.",
+);
