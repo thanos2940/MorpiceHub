@@ -10,8 +10,10 @@ import logging
 import re
 from collections.abc import AsyncIterator
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
+from google.genai import _interactions_errors as interactions_errors
 from pydantic import BaseModel, Field
 from sqlmodel import Session, col, desc, select
 
@@ -291,6 +293,18 @@ async def stream_chat(
                     next_task = asyncio.create_task(turn_iter.__anext__())
             except asyncio.CancelledError:
                 raise
+            except (
+                TimeoutError,
+                ConnectionError,
+                httpx.TimeoutException,
+                httpx.TransportError,
+                interactions_errors.APIConnectionError,
+                interactions_errors.APITimeoutError,
+            ):
+                log.warning(
+                    "Chat turn unreachable for %s", own_user.username, exc_info=True
+                )
+                yield _sse({"type": "error", "code": "assistant_unreachable"})
             except Exception:  # never break the stream contract
                 log.exception("Chat turn failed for %s", own_user.username)
                 yield _sse({"type": "error", "code": "assistant_error"})

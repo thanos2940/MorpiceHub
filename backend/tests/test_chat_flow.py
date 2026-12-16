@@ -843,4 +843,60 @@ def test_chat_flow_duplicate_tool_call_short_circuits(as_viewer, monkeypatch):
     assert "already run in this turn" in dup_payload["error"]
 
 
+def test_unconfigured_gemini_emits_assistant_not_configured(as_viewer, monkeypatch):
+    """When Gemini is not configured, the SSE stream emits the structured code."""
+    from app.agent.gemini import gemini
+
+    monkeypatch.setattr(gemini, "api_key", None)
+
+    response = as_viewer.post("/api/chat/stream", json={"message": "hello"})
+    assert response.status_code == 200
+    events = parse_sse(response.text)
+    assert events[-1] == {"type": "error", "code": "assistant_not_configured"}
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        TimeoutError("upstream timed out"),
+        httpx.ReadTimeout("timed out"),
+        httpx.ConnectError("connection refused"),
+        ConnectionResetError("peer reset"),
+    ],
+)
+def test_stream_classifies_timeout_and_transport_exceptions_as_unreachable(
+    as_viewer, monkeypatch, exc
+):
+    """Timeout and upstream transport errors escaping run_turn map to assistant_unreachable."""
+    from app.routers import chat as chat_router
+
+    async def failing_turn(*args, **kwargs):
+        raise exc
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(chat_router, "run_turn", failing_turn)
+
+    response = as_viewer.post("/api/chat/stream", json={"message": "hello"})
+    assert response.status_code == 200
+    events = parse_sse(response.text)
+    assert events[-1] == {"type": "error", "code": "assistant_unreachable"}
+
+
+def test_stream_classifies_unexpected_exception_as_assistant_error(as_viewer, monkeypatch):
+    """Non-transport unexpected exceptions escaping run_turn fall back to assistant_error."""
+    from app.routers import chat as chat_router
+
+    async def failing_turn(*args, **kwargs):
+        raise RuntimeError("boom")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(chat_router, "run_turn", failing_turn)
+
+    response = as_viewer.post("/api/chat/stream", json={"message": "hello"})
+    assert response.status_code == 200
+    events = parse_sse(response.text)
+    assert events[-1] == {"type": "error", "code": "assistant_error"}
+
+
+
 

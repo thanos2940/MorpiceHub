@@ -85,6 +85,7 @@ import { Sheet } from "../components/Sheet";
 import { FadeImage } from "../components/Skeleton";
 import { SwipeRow } from "../components/SwipeRow";
 import { SidebarSlot } from "../components/SidebarSlot";
+import { Toast, type ToastData } from "../components/Toast";
 import { usePolling } from "../hooks/usePolling";
 import { useTabReselect } from "../hooks/useTabReselect";
 import { getCleanMediaTitle, humanTimeLeft, parseOptions } from "../utils/media";
@@ -131,6 +132,11 @@ interface RetryPayload {
   imagePreviewUrl?: string;
 }
 
+interface RetryEscalationPayload {
+  summary?: string;
+  forceNew?: boolean;
+}
+
 interface ChatMessage {
   id: string;
   role: "user" | "assistant";
@@ -145,6 +151,29 @@ interface ChatMessage {
   imagePreviewUrl?: string;
   retryPayload?: RetryPayload;
   retryOpenConversationId?: number;
+  retryEscalation?: RetryEscalationPayload;
+}
+
+function isStreamConnectivityError(err: unknown): boolean {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return true;
+  }
+  if (err instanceof TypeError) {
+    return true;
+  }
+  if (
+    typeof DOMException !== "undefined" &&
+    err instanceof DOMException &&
+    (err.name === "NetworkError" || err.name === "TimeoutError")
+  ) {
+    return true;
+  }
+  if (err instanceof Error) {
+    return /network|fetch|offline|connection|timeout|stream|socket|reset|closed|eof|load failed/i.test(
+      err.message,
+    );
+  }
+  return false;
 }
 
 let messageCounter = 0;
@@ -432,6 +461,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
   const [showHistory, setShowHistory] = useState(false);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const [atTop, setAtTop] = useState(true);
+  const [toast, setToast] = useState<ToastData | null>(null);
 
   // Live Stream Telemetry & Active Downloads State
   const [activeSession, setActiveSession] = useState<PlaybackSession | null>(null);
@@ -947,12 +977,12 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
           signal: controller.signal,
           ...effectiveOptions,
         });
-      } catch {
+      } catch (err) {
         if (!controller.signal.aborted) {
           patchMessageById(assistantId, (m) => ({
             ...m,
             isThinking: false,
-            error: "assistant_error",
+            error: isStreamConnectivityError(err) ? "assistant_unreachable" : "assistant_error",
           }));
         }
       } finally {
@@ -1040,10 +1070,15 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
         if (id === conversationId) startNewChat();
         await loadHistory();
       } catch {
-        /* ignore */
+        setToast({
+          id: `delete-conv-err-${id}-${Date.now()}`,
+          type: "error",
+          title: t("chat.errors.conversation_delete_failed_title"),
+          message: t("chat.errors.conversation_delete_failed"),
+        });
       }
     },
-    [conversationId, loadHistory, startNewChat],
+    [conversationId, loadHistory, startNewChat, t],
   );
 
   const resolveConfirmation = useCallback(
@@ -1158,7 +1193,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
   }, []);
 
   const triggerDiscordEscalation = useCallback(
-    async (summary?: string, forceNew = false) => {
+    async (summary?: string, forceNew = false, retryMessageId?: string) => {
       if (busy && !forceNew) return;
       if (forceNew) {
         abortRef.current?.abort();
@@ -1167,39 +1202,67 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
       setBusy(true);
       setShowHistory(false);
       ensureChatHistoryEntry();
-      let delegated = false;
+      if (retryMessageId) {
+        patchMessageById(retryMessageId, (m) => ({
+          ...m,
+          error: undefined,
+          confirmations: undefined,
+        }));
+      }
       try {
         const resp = await api.prepareEscalation(summary, forceNew ? null : conversationId);
         setConversationId(resp.conversation_id);
         followRef.current = true;
-        const escalationMsg: ChatMessage = {
-          id: nextId(),
-          role: "assistant",
-          content: "",
-          tools: [],
-          confirmations: [
-            {
-              token: resp.token,
-              kind: "contact_owner",
-              summary: resp.payload.summary,
-              sessionCount: resp.payload.session_count,
-              activeStream: resp.payload.active_stream,
-              state: "pending",
-            },
-          ],
+        const confirmation: Confirmation = {
+          token: resp.token,
+          kind: "contact_owner",
+          summary: resp.payload.summary,
+          sessionCount: resp.payload.session_count,
+          activeStream: resp.payload.active_stream,
+          state: "pending",
         };
-        setMessages((current) => (forceNew ? [escalationMsg] : [...current, escalationMsg]));
+        if (retryMessageId) {
+          patchMessageById(retryMessageId, (m) => ({
+            ...m,
+            error: undefined,
+            retryEscalation: undefined,
+            confirmations: [confirmation],
+          }));
+        } else {
+          const escalationMsg: ChatMessage = {
+            id: nextId(),
+            role: "assistant",
+            content: "",
+            tools: [],
+            confirmations: [confirmation],
+          };
+          setMessages((current) => (forceNew ? [escalationMsg] : [...current, escalationMsg]));
+        }
       } catch {
-        delegated = true;
-        setBusy(false);
-        void send(t("triage.discordEscalatePrompt"), undefined, undefined, {
-          forceNewConversation: forceNew,
-        });
+        followRef.current = true;
+        const retryEscalation: RetryEscalationPayload = { summary, forceNew };
+        if (retryMessageId) {
+          patchMessageById(retryMessageId, (m) => ({
+            ...m,
+            error: "escalation_failed",
+            retryEscalation,
+          }));
+        } else {
+          const errorMsg: ChatMessage = {
+            id: nextId(),
+            role: "assistant",
+            content: "",
+            tools: [],
+            error: "escalation_failed",
+            retryEscalation,
+          };
+          setMessages((current) => (forceNew ? [errorMsg] : [...current, errorMsg]));
+        }
       } finally {
-        if (!delegated) setBusy(false);
+        setBusy(false);
       }
     },
-    [busy, conversationId, send, t, ensureChatHistoryEntry],
+    [busy, conversationId, ensureChatHistoryEntry, patchMessageById],
   );
 
   // Handle incoming contextual navigation state (prompt, escalate, subtitleContext, attachedStream).
@@ -1302,6 +1365,14 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
         void openConversation(message.retryOpenConversationId);
         return;
       }
+      if (message.retryEscalation != null) {
+        void triggerDiscordEscalation(
+          message.retryEscalation.summary,
+          Boolean(message.retryEscalation.forceNew),
+          message.id,
+        );
+        return;
+      }
       if (message.retryPayload) {
         const rp = message.retryPayload;
         void send(rp.text, rp.stream, rp.options, {
@@ -1310,7 +1381,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
         });
       }
     },
-    [busy, openConversation, send],
+    [busy, openConversation, send, triggerDiscordEscalation],
   );
 
   let lastAssistantIdx = -1;
@@ -1920,6 +1991,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
           )}
         </form>
       </div>
+      <Toast toast={toast} onClose={() => setToast(null)} />
     </div>
   );
 }
@@ -2193,7 +2265,10 @@ const MessageBubble = memo(function MessageBubble({
     confirmations.length === 0 &&
     (!message.widgets || message.widgets.length === 0);
   const canRetry = Boolean(
-    message.error && (message.retryPayload || message.retryOpenConversationId != null),
+    message.error &&
+      (message.retryPayload ||
+        message.retryOpenConversationId != null ||
+        message.retryEscalation != null),
   );
   const showCopy = Boolean(cleanContent) && !(isLatestAssistant && isBusy);
 
@@ -2467,25 +2542,50 @@ function ErrorNotice({
     text = t(`chat.errors.${base}`, { defaultValue: t("chat.errors.assistant_error") });
   }
 
+  const showHelp =
+    base === "assistant_unreachable" ||
+    base === "assistant_not_configured" ||
+    base === "assistant_rate_limited" ||
+    base === "assistant_unavailable" ||
+    base === "assistant_error" ||
+    base === "escalation_failed" ||
+    base === "rate_limited";
+  const showRetry =
+    Boolean(onRetry) && base !== "assistant_not_configured" && base !== "unauthorized";
+  const retryLabel =
+    base === "escalation_failed" ? t("chat.errors.retryEscalation") : t("common.retry");
+
   return (
     <div
       role="alert"
-      className="flex flex-wrap items-center justify-between gap-3 rounded-[18px] bg-warning/[0.1] p-4"
+      className="flex flex-col gap-3.5 rounded-[18px] border border-warning/25 bg-warning/[0.1] p-4"
     >
-      <div className="flex min-w-0 flex-1 items-start gap-3">
+      <div className="flex min-w-0 items-start gap-3">
         <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
         <p className="text-subhead text-label">{text}</p>
       </div>
-      {onRetry && (
-        <button
-          type="button"
-          onClick={onRetry}
-          disabled={disabled}
-          className="btn btn-sm btn-tinted shrink-0 gap-1.5"
-        >
-          <RefreshIcon className="h-3.5 w-3.5" />
-          <span>{t("common.retry")}</span>
-        </button>
+      {(showHelp || showRetry) && (
+        <div className="flex flex-wrap items-center justify-end gap-2.5">
+          {showHelp && (
+            <Link
+              to="/guides"
+              className={`btn btn-sm shrink-0 ${showRetry ? "btn-gray" : "btn-tinted"}`}
+            >
+              {t("chat.errors.openHelp")}
+            </Link>
+          )}
+          {showRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              disabled={disabled}
+              className="btn btn-sm btn-tinted shrink-0 gap-1.5"
+            >
+              <RefreshIcon className="h-3.5 w-3.5" />
+              <span>{retryLabel}</span>
+            </button>
+          )}
+        </div>
       )}
     </div>
   );

@@ -140,6 +140,7 @@ async def test_missing_api_key_short_circuits():
     client.api_key = None
     events = await collect(client, user_input="hi")
     assert events[-1].kind == "error"
+    assert events[-1].text == "assistant_not_configured"
 
 
 def test_function_result_matches_documented_wire_format():
