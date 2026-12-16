@@ -469,6 +469,7 @@ export const el: TranslationDict = {
       retryIn: "Δοκιμή σε {{time}}",
     },
     thinking: "Σκέφτομαι…",
+    replying: "Απαντάω…",
     attachImage: "Επισύναψη εικόνας",
     removeImage: "Αφαίρεση εικόνας",
     attachedImageAlt: "Συνημμένη εικόνα",

@@ -431,6 +431,7 @@ export const en = {
       retryIn: "Retry in {{time}}",
     },
     thinking: "Thinking…",
+    replying: "Replying…",
     attachImage: "Attach screenshot",
     removeImage: "Remove image",
     attachedImageAlt: "Attached screenshot",

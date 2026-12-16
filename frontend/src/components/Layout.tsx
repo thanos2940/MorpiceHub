@@ -56,12 +56,28 @@ export default function Layout({ children }: { children: ReactNode }) {
   const [slotNode, setSlotNode] = useState<HTMLElement | null>(null);
   const slotRef = useCallback((node: HTMLDivElement | null) => setSlotNode(node), []);
 
-  // Every screen shares one scroller, so a new section must start at its top
-  // rather than wherever the previous one was left.
+  // Every screen shares one scroller except Chat, which owns its own pinned
+  // header, scrolling thread, and pinned composer. Locking `<main>` to
+  // `overflow-hidden` on Chat stops drags on the composer or header from ever
+  // scrolling the outer shell and trapping the thread.
   const section = location.pathname.split("/")[1] ?? "";
+  const isChatPane = location.pathname === "/";
   useEffect(() => {
     mainRef.current?.scrollTo({ top: 0 });
-  }, [section]);
+  }, [section, isChatPane]);
+
+  // Mobile browsers can still nudge window scroll when focusing an input even
+  // with overflow hidden on html/body; snap it straight back so the shell stays
+  // anchored to the screen.
+  useEffect(() => {
+    const resetRootScroll = () => {
+      if (window.scrollX !== 0 || window.scrollY !== 0) {
+        window.scrollTo(0, 0);
+      }
+    };
+    window.addEventListener("scroll", resetRootScroll, { passive: true });
+    return () => window.removeEventListener("scroll", resetRootScroll);
+  }, []);
 
   const isAdmin = user?.role === "admin";
   const unseenSubtitles = useUnseenSubtitles(Boolean(user?.id), section);
@@ -157,7 +173,7 @@ export default function Layout({ children }: { children: ReactNode }) {
     <div
       ref={shellRef}
       data-keyboard={keyboardOpen ? "open" : "closed"}
-      className="relative flex h-screen w-full overflow-hidden bg-canvas text-label supports-[height:100dvh]:h-[100dvh]"
+      className="fixed inset-0 flex w-full overflow-hidden bg-canvas text-label"
       style={{ paddingLeft: "var(--safe-left)", paddingRight: "var(--safe-right)" }}
     >
       <Ambient />
@@ -266,12 +282,16 @@ export default function Layout({ children }: { children: ReactNode }) {
         </div>
       </aside>
 
-      <div className="relative z-[1] flex min-w-0 flex-1 flex-col">
+      <div className="relative z-[1] flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         <main
           id="main-content"
           ref={mainRef}
           tabIndex={-1}
-          className="relative flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden overscroll-contain focus:outline-none"
+          className={
+            isChatPane
+              ? "relative flex min-h-0 flex-1 flex-col overflow-hidden overscroll-none focus:outline-none"
+              : "relative flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden overscroll-contain focus:outline-none"
+          }
         >
           <SidebarSlotProvider value={slotNode}>{children}</SidebarSlotProvider>
         </main>
@@ -302,7 +322,7 @@ export default function Layout({ children }: { children: ReactNode }) {
           aria-hidden={keyboardOpen || undefined}
         >
           <div
-            className="glass pointer-events-auto relative flex w-full max-w-[460px] rounded-full p-1 md:max-w-2xl"
+            className="glass pointer-events-auto relative flex w-full max-w-[460px] touch-none rounded-full p-1 md:max-w-2xl"
             style={{ height: "var(--tabbar-h)" }}
           >
             <span aria-hidden="true" className="pointer-events-none absolute inset-1">
@@ -659,9 +679,11 @@ function useVisualViewportFit(shellRef: RefObject<HTMLElement>) {
       if (keyboardUp) {
         if (window.scrollY !== 0) window.scrollTo(0, 0);
         shell.style.height = `${vv.height}px`;
+        shell.style.bottom = "auto";
         shell.style.transform = vv.offsetTop > 0 ? `translateY(${vv.offsetTop}px)` : "";
       } else {
         shell.style.height = "";
+        shell.style.bottom = "";
         shell.style.transform = "";
       }
     };
@@ -676,6 +698,7 @@ function useVisualViewportFit(shellRef: RefObject<HTMLElement>) {
       vv.removeEventListener("resize", schedule);
       vv.removeEventListener("scroll", schedule);
       shell.style.height = "";
+      shell.style.bottom = "";
       shell.style.transform = "";
     };
   }, [shellRef]);
