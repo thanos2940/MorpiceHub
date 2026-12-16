@@ -21,6 +21,7 @@ import {
   ClockIcon,
   DiscordIcon,
   FilmIcon,
+  MoreHorizontalIcon,
   SearchIcon,
   Spinner,
   SubtitlesIcon,
@@ -1478,6 +1479,8 @@ function RequestCard({
   onDiscord: (req: SubtitleRequestItem) => void;
 }) {
   const { t } = useTranslation();
+  const [episodesExpanded, setEpisodesExpanded] = useState(false);
+  const [actionsOpen, setActionsOpen] = useState(false);
   const working = ACTIVE_STATUSES.has(request.status);
   const percent =
     request.progress != null
@@ -1615,77 +1618,150 @@ function RequestCard({
         </ul>
       ) : (
         request.media_type === "show" &&
-        request.episodes.length > 0 && (
-          <div className="mt-3 flex flex-wrap gap-1.5 border-t border-sep pt-3">
-            {request.episodes.map((e, i) => {
-              const epProgress =
-                e.progress != null && e.progress > 0 && e.progress < 100
-                  ? ` ${Math.round(e.progress)}%`
-                  : "";
-              return (
-                <span
-                  key={`${e.season}-${e.episode}-${i}`}
-                  title={[
-                    t(`subtitles.state.${e.state}`, { defaultValue: e.state }),
-                    e.queue_position ? t("subtitles.queuePosition", { n: e.queue_position }) : "",
-                    e.error ?? (e.detail ? t(`subtitles.reason.${e.detail}`, { defaultValue: e.detail }) : ""),
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                  className={`tag font-mono ${TONE[e.state] ?? QUIET_TONE}`}
+        request.episodes.length > 0 && (() => {
+          const shouldCollapse = request.episodes.length > 6;
+          const visibleEpisodes =
+            shouldCollapse && !episodesExpanded
+              ? request.episodes.slice(0, 6)
+              : request.episodes;
+          return (
+            <div className="mt-3 border-t border-sep pt-3">
+              <div className="flex flex-wrap gap-1.5">
+                {visibleEpisodes.map((e, i) => {
+                  const epProgress =
+                    e.progress != null && e.progress > 0 && e.progress < 100
+                      ? ` ${Math.round(e.progress)}%`
+                      : "";
+                  return (
+                    <span
+                      key={`${e.season}-${e.episode}-${i}`}
+                      title={[
+                        t(`subtitles.state.${e.state}`, { defaultValue: e.state }),
+                        e.queue_position ? t("subtitles.queuePosition", { n: e.queue_position }) : "",
+                        e.error ?? (e.detail ? t(`subtitles.reason.${e.detail}`, { defaultValue: e.detail }) : ""),
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                      className={`tag font-mono ${TONE[e.state] ?? QUIET_TONE}`}
+                    >
+                      {(episodeLabel(e) ?? "—") + epProgress}
+                    </span>
+                  );
+                })}
+              </div>
+              {shouldCollapse && (
+                <button
+                  type="button"
+                  aria-expanded={episodesExpanded}
+                  onClick={() => setEpisodesExpanded((prev) => !prev)}
+                  className="btn btn-sm btn-gray btn-wrap mt-2.5 px-3.5 text-footnote"
                 >
-                  {(episodeLabel(e) ?? "—") + epProgress}
-                </span>
-              );
-            })}
-          </div>
-        )
+                  {episodesExpanded
+                    ? t("subtitles.showLessEpisodes")
+                    : t("subtitles.showAllEpisodes", { count: request.episodes.length })}
+                </button>
+              )}
+            </div>
+          );
+        })()
       )}
 
       {(canCancel || hasProblem) && (
-        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-sep pt-3">
-          {isFailure && (
-            <button
-              type="button"
-              disabled={retrying}
-              onClick={() => onRetry(request)}
-              aria-label={`${t("common.retry")} — ${request.title}`}
-              className="btn btn-sm btn-filled gap-1.5"
-            >
-              {retrying ? <Spinner className="h-4 w-4" /> : <RefreshGlyph className="h-4 w-4" />}
-              <span>{t("common.retry")}</span>
-            </button>
-          )}
-          {hasProblem && (
-            <button
-              type="button"
-              onClick={() => onAskAi(request)}
-              className="btn btn-sm btn-tinted flex-1 gap-1.5"
-            >
-              <ChatIcon className="h-4 w-4 shrink-0" />
-              <span className="truncate">{t("subtitles.askAi")}</span>
-            </button>
-          )}
-          {hasProblem && (
-            <button
-              type="button"
-              onClick={() => onDiscord(request)}
-              className="btn btn-sm btn-gray flex-1 gap-1.5"
-            >
-              <DiscordIcon className="h-4 w-4 shrink-0" />
-              <span className="truncate">{t("subtitles.messageDiscord")}</span>
-            </button>
-          )}
-          {canCancel && (
+        <div className="mt-3 flex flex-wrap items-stretch gap-2 border-t border-sep pt-3">
+          {hasProblem ? (
+            <>
+              {isFailure ? (
+                <button
+                  type="button"
+                  disabled={retrying}
+                  onClick={() => onRetry(request)}
+                  aria-label={`${t("common.retry")} — ${request.title}`}
+                  className="btn btn-filled btn-wrap flex-1 gap-1.5 px-4"
+                >
+                  {retrying ? (
+                    <Spinner className="h-4 w-4 shrink-0" />
+                  ) : (
+                    <RefreshGlyph className="h-4 w-4 shrink-0" />
+                  )}
+                  <span>{t("common.retry")}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onAskAi(request)}
+                  className="btn btn-tinted btn-wrap flex-1 gap-1.5 px-4"
+                >
+                  <ChatIcon className="h-4 w-4 shrink-0" />
+                  <span>{t("subtitles.askAi")}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setActionsOpen(true)}
+                aria-haspopup="dialog"
+                aria-expanded={actionsOpen}
+                aria-label={`${t("common.moreActions")} — ${request.title}`}
+                className="btn btn-gray btn-wrap shrink-0 gap-1.5 px-4"
+              >
+                <MoreHorizontalIcon className="h-4 w-4 shrink-0" />
+                <span>{t("common.moreActions")}</span>
+              </button>
+              <Sheet
+                open={actionsOpen}
+                onClose={() => setActionsOpen(false)}
+                title={t("common.actionsSheetTitle", { title: request.title })}
+              >
+                <div className="flex flex-col gap-2.5 pt-1">
+                  {isFailure && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActionsOpen(false);
+                        onAskAi(request);
+                      }}
+                      className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
+                    >
+                      <ChatIcon className="h-4 w-4 shrink-0 text-label-2" />
+                      <span>{t("subtitles.askAi")}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActionsOpen(false);
+                      onDiscord(request);
+                    }}
+                    className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
+                  >
+                    <DiscordIcon className="h-4 w-4 shrink-0 text-label-2" />
+                    <span>{t("subtitles.messageDiscord")}</span>
+                  </button>
+                  {canCancel && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActionsOpen(false);
+                        onCancel(request);
+                      }}
+                      className="btn btn-destructive btn-wrap w-full justify-start gap-3 px-4 text-left"
+                    >
+                      <XIcon className="h-4 w-4 shrink-0" />
+                      <span>{t("subtitles.cancelRequest")}</span>
+                    </button>
+                  )}
+                </div>
+              </Sheet>
+            </>
+          ) : canCancel ? (
             <button
               type="button"
               onClick={() => onCancel(request)}
-              className="btn btn-sm btn-destructive gap-1.5"
+              className="btn btn-destructive btn-wrap gap-1.5 px-4"
             >
               <XIcon className="h-4 w-4 shrink-0" />
               <span>{t("subtitles.cancelRequest")}</span>
             </button>
-          )}
+          ) : null}
         </div>
       )}
     </article>

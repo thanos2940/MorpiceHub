@@ -961,6 +961,8 @@ const en = {
     },
     filterEmptyTitle: "Nothing under this filter",
     filterEmpty: "No subtitle requests match this filter.",
+    showAllEpisodes: "Show all {{count}} episodes",
+    showLessEpisodes: "Show fewer episodes",
   },
   common: {
     loading: "Loading…",
@@ -972,6 +974,8 @@ const en = {
     dialog: "Dialog",
     pullReleaseToRefresh: "Release to refresh",
     pullRefreshing: "Refreshing…",
+    moreActions: "More actions",
+    actionsSheetTitle: "{{title}} · Actions",
   },
   errorBoundary: {
     title: "Something broke on this screen",
@@ -1923,6 +1927,8 @@ const el: typeof en = {
     },
     filterEmptyTitle: "Τίποτα σε αυτό το φίλτρο",
     filterEmpty: "Κανένα αίτημα υποτίτλων δεν ταιριάζει με αυτό το φίλτρο.",
+    showAllEpisodes: "Εμφάνιση όλων ({{count}} επεισόδια)",
+    showLessEpisodes: "Εμφάνιση λιγότερων",
   },
   common: {
     loading: "Φόρτωση…",
@@ -1934,6 +1940,8 @@ const el: typeof en = {
     dialog: "Παράθυρο διαλόγου",
     pullReleaseToRefresh: "Άφησε για ανανέωση",
     pullRefreshing: "Ανανέωση…",
+    moreActions: "Περισσότερα",
+    actionsSheetTitle: "{{title}} · Ενέργειες",
   },
   errorBoundary: {
     title: "Κάτι χάλασε σε αυτή την οθόνη",

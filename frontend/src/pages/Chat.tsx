@@ -2580,12 +2580,12 @@ function ActionButtons({
 }) {
   const { t } = useTranslation();
   return (
-    <div className="mt-4 flex gap-2.5">
+    <div className="mt-4 flex flex-col-reverse gap-2 sm:flex-row sm:items-stretch">
       <button
         type="button"
         onClick={onCancel}
         disabled={sending}
-        className="btn btn-gray"
+        className="btn btn-gray btn-wrap w-full sm:w-auto"
       >
         {t("chat.confirm.cancel")}
       </button>
@@ -2593,10 +2593,10 @@ function ActionButtons({
         type="button"
         onClick={onConfirm}
         disabled={sending || disabled}
-        className={`btn min-w-0 flex-1 ${confirmClass}`}
+        className={`btn btn-wrap w-full sm:min-w-0 sm:flex-1 ${confirmClass}`}
       >
-        {sending ? <Spinner className="h-[18px] w-[18px]" /> : confirmIcon}
-        <span className="truncate">{sending ? sendingLabel : confirmLabel}</span>
+        {sending ? <Spinner className="h-[18px] w-[18px] shrink-0" /> : confirmIcon}
+        <span>{sending ? sendingLabel : confirmLabel}</span>
       </button>
     </div>
   );

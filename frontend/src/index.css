@@ -374,6 +374,10 @@
     position: absolute;
     inset: -5px -2px;
   }
+  /* Opt-in wrapping for buttons with longer localized labels on narrow screens. */
+  .btn-wrap {
+    @apply h-auto min-h-[44px] whitespace-normal rounded-[22px] py-2.5 text-center leading-snug;
+  }
 
   .btn-filled {
     @apply bg-accent text-accent-on shadow-[0_6px_20px_-6px_rgb(216_140_90/0.45)] hover:bg-accent-hover hover:shadow-[0_10px_26px_-6px_rgb(216_140_90/0.6)] active:bg-accent-active;
@@ -635,6 +639,10 @@
   /* Status tag. Sentence case, not shouty uppercase micro-type. */
   .tag {
     @apply inline-flex min-h-[24px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-0.5 text-caption font-semibold;
+  }
+  /* Opt-in wrapping for longer status labels on narrow cards. */
+  .tag-wrap {
+    @apply shrink whitespace-normal break-words py-1 leading-snug;
   }
   .tag-green {
     @apply bg-positive/[0.14] text-positive;

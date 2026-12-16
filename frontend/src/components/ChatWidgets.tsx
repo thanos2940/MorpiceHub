@@ -599,53 +599,55 @@ function QuotaWatchlistWidget({
 
             return (
               <li key={itemKey} className="px-3.5 py-2.5">
-                <div className="flex items-center gap-3">
-                  <PosterThumb
-                    src={item.thumb}
-                    alt={item.title}
-                    className="h-12 w-8 rounded-md"
-                  />
+                <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex min-w-0 flex-1 items-center gap-3">
+                    <PosterThumb
+                      src={item.thumb}
+                      alt={item.title}
+                      className="h-12 w-8 rounded-md"
+                    />
 
-                  <div className="min-w-0 flex-1">
-                    <p
-                      className={`truncate text-subhead font-medium ${
-                        isRemoved ? "text-label-3 line-through" : "text-label"
-                      }`}
-                      title={item.title}
-                    >
-                      {item.title}
-                    </p>
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                      {item.year && (
-                        <span className="text-footnote text-label-3">{item.year}</span>
-                      )}
-                      {isRemoved ? (
-                        <span className="tag tag-green">
-                          <CheckIcon className="h-3 w-3 [stroke-width:2.6]" />
-                          {t("chat.widgets.removed")}
-                        </span>
-                      ) : (
-                        <span className={`tag ${statusTone}`}>
-                          {t(`chat.widgets.itemStatus.${item.status}`, {
-                            defaultValue: item.status,
-                          })}
-                        </span>
-                      )}
+                    <div className="min-w-0 flex-1">
+                      <p
+                        className={`line-clamp-2 text-subhead font-medium ${
+                          isRemoved ? "text-label-3 line-through" : "text-label"
+                        }`}
+                        title={item.title}
+                      >
+                        {item.title}
+                      </p>
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                        {item.year && (
+                          <span className="text-footnote text-label-3">{item.year}</span>
+                        )}
+                        {isRemoved ? (
+                          <span className="tag tag-green tag-wrap">
+                            <CheckIcon className="h-3 w-3 shrink-0 [stroke-width:2.6]" />
+                            {t("chat.widgets.removed")}
+                          </span>
+                        ) : (
+                          <span className={`tag tag-wrap ${statusTone}`}>
+                            {t(`chat.widgets.itemStatus.${item.status}`, {
+                              defaultValue: item.status,
+                            })}
+                          </span>
+                        )}
+                      </div>
                     </div>
                   </div>
 
-                  {!isRemoved && (
-                    <div className="flex shrink-0 items-center gap-1.5">
+                  {!isRemoved && (item.on_server && item.plex_url || item.rating_key) && (
+                    <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
                       {item.on_server && item.plex_url && (
                         <a
                           href={item.plex_url}
                           target="_blank"
                           rel="noopener noreferrer"
                           aria-label={`${t("chat.widgets.watchOnPlex")} — ${item.title}`}
-                          className="btn btn-sm btn-filled gap-1 px-3"
+                          className="btn btn-sm btn-filled btn-wrap gap-1.5 px-3.5"
                         >
-                          <PlayIcon className="h-3.5 w-3.5 fill-current" />
-                          <span className="hidden sm:inline">{t("chat.widgets.watchOnPlex")}</span>
+                          <PlayIcon className="h-3.5 w-3.5 shrink-0 fill-current" />
+                          <span>{t("chat.widgets.watchOnPlex")}</span>
                         </a>
                       )}
                       {item.rating_key && (
@@ -654,12 +656,12 @@ function QuotaWatchlistWidget({
                           disabled={disabled || isRemoving}
                           onClick={() => void handleRemove(item, itemKey)}
                           aria-label={`${t("chat.widgets.remove")} ${item.title}`}
-                          className="btn btn-sm btn-destructive-tinted gap-1 px-3"
+                          className="btn btn-sm btn-destructive-tinted btn-wrap gap-1.5 px-3.5"
                         >
                           {isRemoving ? (
-                            <Spinner className="h-3.5 w-3.5" />
+                            <Spinner className="h-3.5 w-3.5 shrink-0" />
                           ) : (
-                            <TrashIcon className="h-3.5 w-3.5" />
+                            <TrashIcon className="h-3.5 w-3.5 shrink-0" />
                           )}
                           <span>
                             {isRemoving ? t("chat.widgets.removing") : t("chat.widgets.remove")}

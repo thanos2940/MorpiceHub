@@ -1278,6 +1278,16 @@ export default function AdminPage() {
                               )}
                             </div>
                           </div>
+                        </div>
+                        <progress
+                          className={`hub-progress mt-3 ${
+                            isDirect ? "hub-progress-ok" : "hub-progress-warn"
+                          }`}
+                          value={Math.max(0, Math.min(100, session.progress_percent))}
+                          max={100}
+                          aria-label={t("status.watchedPercent", { percent: session.progress_percent })}
+                        />
+                        <div className="mt-4 flex flex-wrap gap-2 border-t border-sep pt-3.5">
                           <button
                             type="button"
                             onClick={() =>
@@ -1296,20 +1306,12 @@ export default function AdminPage() {
                                 },
                               })
                             }
-                            className="btn btn-sm btn-gray shrink-0 gap-1.5"
+                            className="btn btn-sm btn-gray btn-wrap gap-1.5"
                           >
-                            <ChatIcon className="h-4 w-4" />
+                            <ChatIcon className="h-4 w-4 shrink-0" />
                             <span>{t("status.askAboutIt")}</span>
                           </button>
                         </div>
-                        <progress
-                          className={`hub-progress mt-3 ${
-                            isDirect ? "hub-progress-ok" : "hub-progress-warn"
-                          }`}
-                          value={Math.max(0, Math.min(100, session.progress_percent))}
-                          max={100}
-                          aria-label={t("status.watchedPercent", { percent: session.progress_percent })}
-                        />
                       </article>
                     );
                   })
