@@ -577,11 +577,30 @@ async def get_filtered_download_telemetry(
             continue
 
         item = dict(torrent) if torrent else _item_from_record(representative)
-        title = _group_title(records, group["media_type"], group["fallback_title"])
+        media_type = group["media_type"]
+        entity_key = "movie" if media_type == "movie" else "series"
+        entity = representative.get(entity_key) or records[0].get(entity_key) or {}
+        title = _group_title(records, media_type, group["fallback_title"])
         item["title"] = title
         item["name"] = title
         item["clean_title"] = title
-        item["media_type"] = group["media_type"]
+        item["media_type"] = media_type
+        if entity.get("title"):
+            item["base_title"] = entity.get("title")
+        if entity.get("year") is not None:
+            item["year"] = entity.get("year")
+        if entity.get("tmdbId") is not None:
+            item["tmdb_id"] = entity.get("tmdbId")
+        if entity.get("tvdbId") is not None:
+            item["tvdb_id"] = entity.get("tvdbId")
+        if media_type == "show":
+            seasons = {
+                (r.get("episode") or {}).get("seasonNumber")
+                for r in records
+                if (r.get("episode") or {}).get("seasonNumber") is not None
+            }
+            if len(seasons) == 1:
+                item["season"] = next(iter(seasons))
         if include_tags:
             item["_tags"] = sorted(group["tags"])
         visible.append(_apply_health(item, health, is_admin=is_admin))

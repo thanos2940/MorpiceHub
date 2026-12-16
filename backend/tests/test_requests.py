@@ -653,4 +653,234 @@ def test_get_my_requests_includes_subtitle_metadata_for_completed_items(
     assert movie["has_file"] is True
 
 
+def test_get_my_requests_dl_row_short_title_resolves_metadata(
+    client: TestClient, linked_viewer: User, monkeypatch
+):
+    """Unmatched dl-* rows with short episode-suffixed titles must resolve library metadata."""
+    async def fake_series():
+        return [
+            {
+                "title": "You",
+                "year": 2018,
+                "tvdbId": 342764,
+                "monitored": True,
+                "statistics": {"episodeFileCount": 10},
+                "seasons": [
+                    {"seasonNumber": 3, "monitored": True},
+                    {"seasonNumber": 4, "monitored": False},
+                ],
+                "images": [{"coverType": "poster", "remoteUrl": "https://img/you.jpg"}],
+            }
+        ]
+
+    async def fake_dl(_user):
+        return {
+            "available": True,
+            "downloads": [
+                {
+                    "hash": "dlhash-you",
+                    "title": "You - S04E01",
+                    "name": "You - S04E01",
+                    "clean_title": "You - S04E01",
+                    "media_type": "show",
+                    "progress": 55.0,
+                    "state": "downloading",
+                }
+            ],
+        }
+
+    async def fake_watchlist(_token):
+        return []
+
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(sonarr, "get_library_series", fake_series)
+    monkeypatch.setattr("app.routers.requests.get_filtered_download_telemetry", fake_dl)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.get("/api/requests/me")
+    assert resp.status_code == 200
+    items = resp.json()["requests"]
+    dl_item = next(r for r in items if r["id"] == "dl-dlhash-you")
+
+    assert dl_item["title"] == "You - S04E01"
+    assert dl_item["in_library"] is True
+    assert dl_item["monitored"] is True
+    assert dl_item["tvdb_id"] == 342764
+    assert dl_item["poster"] == "https://img/you.jpg"
+    assert dl_item["has_file"] is True
+
+
+def test_get_my_requests_unmonitored_season_in_monitored_show(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch
+):
+    """A request for an unmonitored season of a monitored show must report monitored=False."""
+    async def fake_series():
+        return [
+            {
+                "title": "Severance",
+                "year": 2022,
+                "tvdbId": 371980,
+                "monitored": True,
+                "statistics": {"episodeFileCount": 0},
+                "seasons": [
+                    {"seasonNumber": 1, "monitored": True},
+                    {"seasonNumber": 2, "monitored": False},
+                ],
+                "images": [{"coverType": "poster", "remoteUrl": "https://img/severance.jpg"}],
+            }
+        ]
+
+    async def fake_watchlist(_token):
+        return []
+
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(sonarr, "get_library_series", fake_series)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+
+    db.add(
+        RequestAudit(
+            user_id=linked_viewer.id,
+            media_type="show",
+            title="Severance",
+            external_id="rk-sev-s2",
+            backend="pulsarr",
+            result="submitted",
+            detail=json.dumps({"year": 2022, "season": 2}),
+        )
+    )
+    db.commit()
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.get("/api/requests/me")
+    assert resp.status_code == 200
+    sev = next(r for r in resp.json()["requests"] if r["title"] == "Severance")
+    assert sev["in_library"] is True
+    assert sev["season"] == 2
+    assert sev["monitored"] is False
+
+
+def test_get_my_requests_non_pending_queued_item_not_held_when_quota_limited(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch
+):
+    """When is_limited_for is True, queued items NOT in pending_items must remain unheld."""
+    from app.integrations.pulsarr import pulsarr
+    from app.routers.requests import _resolve_held_reason
+
+    limit_summary = {
+        "movie": {"exceeded": True, "watchlist_cap_exceeded": False},
+        "movie_exceeded": True,
+        "show_exceeded": False,
+        "any_exceeded": True,
+        "pending_items": [
+            {"title": "Actually Held Movie", "rating_key": "rk-held", "status": "quota_exceeded"}
+        ],
+    }
+
+    # Unit check: empty or non-matching pending_items returns None even when quota is exceeded.
+    assert (
+        _resolve_held_reason(
+            status_val="queued",
+            in_library=False,
+            has_file=False,
+            title="Unrelated Queued Movie",
+            media_type="movie",
+            rating_key="rk-other",
+            limit_summary=limit_summary,
+        )
+        is None
+    )
+    assert (
+        _resolve_held_reason(
+            status_val="queued",
+            in_library=False,
+            has_file=False,
+            title="Unrelated Queued Movie",
+            media_type="movie",
+            rating_key="rk-other",
+            limit_summary={**limit_summary, "pending_items": []},
+        )
+        is None
+    )
+    # Explicit caller tag still marks the item as held.
+    assert (
+        _resolve_held_reason(
+            status_val="queued",
+            in_library=False,
+            has_file=False,
+            title="Explicitly Held Movie",
+            media_type="movie",
+            rating_key="rk-exp",
+            limit_summary={**limit_summary, "pending_items": []},
+            explicitly_held=True,
+        )
+        == "quota_exceeded"
+    )
+
+    # End-to-end check on /api/requests/me
+    async def fake_ensure_pid(_user, _session):
+        return "pul-42"
+
+    async def fake_limit_summary(_pid):
+        return limit_summary
+
+    async def fake_watchlist(_token):
+        return [
+            {"rating_key": "rk-held", "title": "Actually Held Movie", "media_type": "movie", "year": 2025},
+            {"rating_key": "rk-other", "title": "Unrelated Queued Movie", "media_type": "movie", "year": 2025},
+        ]
+
+    monkeypatch.setattr(type(pulsarr), "configured", property(lambda self: True))
+    monkeypatch.setattr("app.routers.requests.ensure_pulsarr_user_id", fake_ensure_pid)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", fake_limit_summary)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.get("/api/requests/me")
+    assert resp.status_code == 200
+    by_title = {r["title"]: r for r in resp.json()["requests"]}
+    assert by_title["Actually Held Movie"]["held_reason"] == "quota_exceeded"
+    assert by_title["Unrelated Queued Movie"]["held_reason"] is None
+
+
+def test_get_my_requests_dune_not_falsely_completed_by_dune_part_two(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch
+):
+    """'Dune' must not be marked completed in RequestAudit when only 'Dune: Part Two' is in Radarr."""
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Dune",
+        external_id="rk-dune-1",
+        backend="pulsarr",
+        result="submitted",
+        detail=json.dumps({"year": 2021}),
+    )
+    db.add(audit)
+    db.commit()
+
+    async def fake_radarr_movies():
+        return [
+            {"id": 10, "title": "Dune: Part Two", "year": 2024, "tmdbId": 693134, "hasFile": True, "monitored": True}
+        ]
+
+    async def fake_watchlist(_token):
+        return []
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_library_movies", fake_radarr_movies)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.get("/api/requests/me")
+    assert resp.status_code == 200
+    dune = next(r for r in resp.json()["requests"] if r["title"] == "Dune")
+    assert dune["status"] == "queued"
+    assert dune["has_file"] is False
+    assert dune["in_library"] is False
+
+    db.refresh(audit)
+    assert audit.result == "submitted"
+
+
 

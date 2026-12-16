@@ -2874,13 +2874,17 @@ async def prepare_rescue_leaving_soon(
     for item in leaving:
         item_title = str(item.get("title") or "")
         norm_item = _normalize_title(item_title)
-        exact = 1 if norm_item == norm_query else 0
-        matched = exact or (1 if _matches_title(title, item_title) else 0)
-        if not matched:
+        if norm_item == norm_query:
+            match_rank = 2
+        elif _matches_title(title, item_title):
+            match_rank = 1
+        elif len(norm_query) >= 4 and norm_item.startswith(f"{norm_query} "):
+            match_rank = 0
+        else:
             continue
         type_ok = 1 if (not media_type or _type_matches(media_type, item.get("media_type"))) else 0
         days_prio = -int(item.get("days_left") or 999)
-        scored.append(((exact, type_ok, days_prio), item))
+        scored.append(((match_rank, type_ok, days_prio), item))
 
     if not scored:
         return {
