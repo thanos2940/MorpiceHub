@@ -128,8 +128,8 @@ export default function App() {
 
   if (!user) {
     return (
-        {/* Signed-out screens have no shell, so they bring their own scroller
-            (the document itself never scrolls — see index.css). */}
+        /* Signed-out screens have no shell, so they bring their own scroller
+         (the document itself never scrolls — see index.css). */
         <div className="relative h-full overflow-hidden bg-canvas">
           <Ambient />
           <main
