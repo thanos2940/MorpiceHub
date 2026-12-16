@@ -4,7 +4,9 @@ Environment is configured *before* importing app modules, because the settings
 object and the SQLite engine are both created at import time.
 """
 
+import atexit
 import os
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -13,6 +15,29 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 os.environ["SESSION_SECRET"] = "test-secret-not-used-anywhere-real"
 os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="morpicehub-test-")
 os.environ["CONTENT_DIR"] = str(_REPO_ROOT / "content")
+
+# In backend-only CI or fresh checkouts, `frontend/dist` has not been built yet.
+# Stage a temporary STATIC_DIR from the committed `frontend/public` PWA assets
+# plus a minimal built `index.html` so SPA/subpath routing tests pass without
+# requiring Node/Vite, while still using the real `frontend/dist` when present.
+if not os.environ.get("STATIC_DIR") and not (_REPO_ROOT / "frontend" / "dist" / "index.html").is_file():
+    _static_tmp = Path(tempfile.mkdtemp(prefix="morpicehub-static-"))
+    _public_dir = _REPO_ROOT / "frontend" / "public"
+    if _public_dir.is_dir():
+        shutil.copytree(_public_dir, _static_tmp, dirs_exist_ok=True)
+    (_static_tmp / "assets").mkdir(exist_ok=True)
+    (_static_tmp / "assets" / "index-test.js").write_text("", encoding="utf-8")
+    (_static_tmp / "assets" / "index-test.css").write_text("", encoding="utf-8")
+    (_static_tmp / "index.html").write_text(
+        '<!doctype html><html><head>'
+        '<script type="module" crossorigin src="/hub/assets/index-test.js"></script>'
+        '<link rel="stylesheet" crossorigin href="/hub/assets/index-test.css">'
+        '</head><body><div id="root"></div></body></html>\n',
+        encoding="utf-8",
+    )
+    os.environ["STATIC_DIR"] = str(_static_tmp)
+    atexit.register(shutil.rmtree, _static_tmp, True)
+
 os.environ["PUBLIC_URL"] = "http://testserver"
 os.environ["DEBUG"] = "false"
 os.environ["RADARR_URL"] = ""
