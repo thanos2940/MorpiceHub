@@ -34,7 +34,7 @@ interface PollingOptions {
  * current rather than however stale it was when you left.
  */
 export function usePolling(
-  poll: () => Promise<unknown>,
+  poll: (signal: AbortSignal) => Promise<unknown>,
   { activeMs, idleMs, isActive = false, enabled = true }: PollingOptions,
 ): void {
   // Held in refs so a re-render with a new callback or a changed cadence does
@@ -63,6 +63,7 @@ export function usePolling(
     // spinner on it, and a tab restored in the background would otherwise sit
     // on that spinner until someone looked at it.
     let isFirstRun = true;
+    let activeController: AbortController | null = null;
 
     const schedule = () => {
       window.clearTimeout(timerRef.current);
@@ -76,10 +77,16 @@ export function usePolling(
       try {
         if (isFirstRun || !document.hidden) {
           isFirstRun = false;
+          const controller = new AbortController();
+          activeController = controller;
           try {
-            await pollRef.current();
+            await pollRef.current(controller.signal);
           } catch {
-            /* One failed poll is not worth surfacing; the next one will try. */
+            /* One failed or aborted poll is not worth surfacing; the next one will try. */
+          } finally {
+            if (activeController === controller) {
+              activeController = null;
+            }
           }
         }
       } finally {
@@ -101,6 +108,8 @@ export function usePolling(
 
     return () => {
       cancelled = true;
+      activeController?.abort();
+      activeController = null;
       window.clearTimeout(timerRef.current);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };

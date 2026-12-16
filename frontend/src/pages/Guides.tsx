@@ -1,10 +1,20 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  Component,
+  Suspense,
+  lazy,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ErrorInfo,
+  type ReactNode,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { useAppConfig } from "../appConfig";
 import { useAuth } from "../auth";
-import DeviceFrame from "../components/DeviceFrame";
 import {
   AlertIcon,
   ChatIcon,
@@ -21,19 +31,38 @@ import {
   SparklesIcon,
   TvIcon,
 } from "../components/Icons";
+import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { BrandMark } from "../components/Layout";
-import { useTabReselect } from "../hooks/useTabReselect";
 import { BarButton, NavBar } from "../components/NavBar";
-import { guidesData, type GuidePlatform, type InteractiveGuide } from "../data/guidesData";
+import {
+  getGuideIndexById,
+  guidesIndex,
+  loadGuideContent,
+  warmGuideContent,
+} from "../data/guidesIndex";
+import type {
+  DeviceType,
+  GuideIndexItem,
+  GuideLang,
+  GuidePlatformIndex,
+  LocalizedGuideContent,
+} from "../data/guidesTypes";
+import { useTabReselect } from "../hooks/useTabReselect";
 
-const CATEGORY_TILE: Record<InteractiveGuide["category"], string> = {
+// DeviceFrame and the 29 PlexMockups scenes are only rendered inside an active
+// guide walkthrough. Defer them off the Step 1 / Step 2 wizard initial chunk
+// and warm them when the user picks an issue.
+const DeviceFrame = lazy(() => import("../components/DeviceFrame"));
+const warmDeviceFrame = () => void import("../components/DeviceFrame");
+
+const CATEGORY_TILE: Record<GuideIndexItem["category"], string> = {
   playback: "tile-amber",
   subtitles: "tile-orange",
   setup: "tile-blue",
   requests: "tile-green",
 };
 
-const PLATFORM_TILE: Record<GuidePlatform["icon"], string> = {
+const PLATFORM_TILE: Record<GuidePlatformIndex["icon"], string> = {
   tv: "tile-violet",
   "apple-tv": "tile-gray",
   mobile: "tile-blue",
@@ -49,6 +78,105 @@ function PlatformIcon({ icon, className }: { icon: string; className: string }) 
       return <PhoneIcon className={className} />;
     default:
       return <MonitorIcon className={className} />;
+  }
+}
+
+/** Fixed-height placeholder matching DeviceFrame bezels to prevent layout shift. */
+function DeviceFramePlaceholder({ deviceType }: { deviceType: DeviceType }) {
+  if (deviceType === "mobile") {
+    return (
+      <div
+        role="status"
+        aria-label="Loading preview"
+        className="flex w-full justify-center select-none"
+      >
+        <div className="w-full max-w-[304px]">
+          <div className="mx-auto min-h-[420px] rounded-[36px] border-[2.5px] border-white/[0.1] bg-[#0D0F12] p-2 shadow-2xl shadow-black/50">
+            <div className="h-[396px] w-full rounded-[28px] border border-white/[0.06] bg-[#181A1C] p-4">
+              <div className="skeleton mx-auto h-3 w-16 rounded-full" />
+              <div className="skeleton mt-6 h-4 w-3/4" />
+              <div className="skeleton mt-3 h-3 w-1/2" />
+              <div className="skeleton mt-6 h-32 w-full rounded-xl" />
+              <div className="skeleton mt-4 h-10 w-full rounded-xl" />
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      role="status"
+      aria-label="Loading preview"
+      className="flex w-full justify-center select-none"
+    >
+      <div className="w-full max-w-xl">
+        <div className="mx-auto min-h-[268px] sm:min-h-[312px] rounded-2xl sm:rounded-3xl border border-white/[0.1] bg-[#0D0F12] p-2 sm:p-2.5 shadow-2xl shadow-black/50">
+          <div className="flex min-h-[225px] sm:min-h-[268px] w-full flex-col justify-between rounded-xl sm:rounded-2xl border border-white/[0.06] bg-[#181A1C] p-4">
+            <div className="flex items-center justify-between gap-3">
+              <div className="skeleton h-3.5 w-24" />
+              <div className="skeleton h-3.5 w-16" />
+            </div>
+            <div className="space-y-3 py-4">
+              <div className="skeleton h-4 w-2/3" />
+              <div className="skeleton h-3 w-1/2" />
+              <div className="skeleton h-12 w-full rounded-lg" />
+            </div>
+            <div className="flex items-center justify-between">
+              <div className="skeleton h-3 w-20" />
+              <div className="skeleton h-5 w-16 rounded-full" />
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+interface DeviceFrameErrorBoundaryProps {
+  resetKey: string;
+  errorMessage: string;
+  children: ReactNode;
+}
+
+interface DeviceFrameErrorBoundaryState {
+  hasError: boolean;
+  retryKey: number;
+}
+
+class DeviceFrameErrorBoundary extends Component<
+  DeviceFrameErrorBoundaryProps,
+  DeviceFrameErrorBoundaryState
+> {
+  state: DeviceFrameErrorBoundaryState = { hasError: false, retryKey: 0 };
+
+  static getDerivedStateFromError(): Partial<DeviceFrameErrorBoundaryState> {
+    return { hasError: true };
+  }
+
+  componentDidCatch(_error: Error, _info: ErrorInfo) {
+    // Handled via inline retry banner below.
+  }
+
+  componentDidUpdate(prevProps: DeviceFrameErrorBoundaryProps) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.hasError) {
+      this.setState({ hasError: false });
+    }
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <InlineErrorBanner
+          message={this.props.errorMessage}
+          onRetry={() => this.setState((s) => ({ hasError: false, retryKey: s.retryKey + 1 }))}
+          className="w-full max-w-xl"
+        />
+      );
+    }
+
+    return <div key={this.state.retryKey} className="w-full">{this.props.children}</div>;
   }
 }
 
@@ -68,7 +196,7 @@ export default function GuidesPage() {
   const [wizardStep, setWizardStep] = useState<"issue" | "device">("issue");
   const [selectedGuideId, setSelectedGuideId] = useState<string | null>(null);
 
-  const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
+  const lang = (i18n.language === "el" ? "el" : "en") as GuideLang;
 
   // Tapping the Help tab again goes back to the list of issues.
   useTabReselect("/guides", () => {
@@ -76,16 +204,16 @@ export default function GuidesPage() {
     setSelectedGuideId(null);
   });
 
-  // Check if current guideId matches our rich structured guides
-  const activeGuide = useMemo<InteractiveGuide | undefined>(() => {
-    if (!guideId) return undefined;
-    return guidesData.find((g) => g.id === guideId);
-  }, [guideId]);
+  // Check if current guideId matches our structured guides index synchronously
+  const activeGuide = useMemo<GuideIndexItem | undefined>(
+    () => getGuideIndexById(guideId),
+    [guideId],
+  );
 
-  const wizardSelectedGuide = useMemo<InteractiveGuide | undefined>(() => {
-    if (!selectedGuideId) return undefined;
-    return guidesData.find((g) => g.id === selectedGuideId);
-  }, [selectedGuideId]);
+  const wizardSelectedGuide = useMemo<GuideIndexItem | undefined>(
+    () => getGuideIndexById(selectedGuideId ?? undefined),
+    [selectedGuideId],
+  );
 
   // Signed-out visitors have no tab bar, only the home indicator to clear.
   const pageClass = user ? "pb-tabbar" : "pb-[calc(var(--safe-bottom)+32px)]";
@@ -169,7 +297,7 @@ export default function GuidesPage() {
                     {platform.remoteTip?.[lang] || t("guides.defaultPlatformSub")}
                   </span>
                   <span className="mt-1 block text-footnote text-label-3">
-                    {t("guides.stepsCount", { count: platform.steps.length })}
+                    {t("guides.stepsCount", { count: platform.stepCount })}
                   </span>
                 </span>
                 <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
@@ -199,11 +327,13 @@ export default function GuidesPage() {
         <section>
           <h2 className="group-header">{t("guides.wizardStep1Title")}</h2>
           <div className="group-list group-list-icons">
-            {guidesData.map((guide) => (
+            {guidesIndex.map((guide) => (
               <button
                 key={guide.id}
                 type="button"
                 onClick={() => {
+                  warmDeviceFrame();
+                  warmGuideContent(guide.id, lang);
                   if (guide.platforms.length === 1) {
                     navigate(`/guides/${guide.id}?device=${guide.platforms[0].id}`);
                   } else {
@@ -238,10 +368,10 @@ export default function GuidesPage() {
               </span>
               <span className="min-w-0 flex-1">
                 <span className="block text-body font-medium text-label">
-                  {t("guides.fallbackTitle")}
+                  {t("guides.assistantCtaTitle")}
                 </span>
                 <span className="mt-0.5 block text-subhead text-label-2">
-                  {t("guides.fallbackSub")}
+                  {t("guides.assistantCtaSub")}
                 </span>
               </span>
               <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
@@ -270,21 +400,22 @@ function GuestActions({
   lang,
   setLocale,
 }: {
-  lang: "el" | "en";
+  lang: GuideLang;
   setLocale: (l: string) => Promise<void> | void;
 }) {
+  const { t } = useTranslation();
   return (
     <>
       <button
         type="button"
         onClick={() => void setLocale(lang === "el" ? "en" : "el")}
         className="bar-btn bar-btn-icon text-subhead font-semibold"
-        aria-label={lang === "el" ? "Switch to English" : "Αλλαγή σε Ελληνικά"}
+        aria-label={t("guides.switchLanguageAria")}
       >
-        {lang === "el" ? "EN" : "ΕΛ"}
+        {t("guides.switchLanguageShort")}
       </button>
       <Link to="/" className="bar-btn bg-accent px-4 text-subhead text-accent-on hover:bg-accent-hover">
-        {lang === "el" ? "Σύνδεση" : "Sign in"}
+        {t("guides.signIn")}
       </Link>
     </>
   );
@@ -300,8 +431,8 @@ function InteractiveGuideViewer({
   pageClass,
   guest,
 }: {
-  guide: InteractiveGuide;
-  lang: "el" | "en";
+  guide: GuideIndexItem;
+  lang: GuideLang;
   signedIn: boolean;
   pageClass: string;
   guest?: ReactNode;
@@ -331,6 +462,32 @@ function InteractiveGuideViewer({
 
   // Collapsible explanation toggle
   const [showWhy, setShowWhy] = useState(false);
+  const whyPanelId = useId();
+
+  // Lazily loaded localized guide content
+  const [loadedContent, setLoadedContent] = useState<LocalizedGuideContent | null>(null);
+  const [loadError, setLoadError] = useState(false);
+  const [reloadToken, setReloadToken] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoadError(false);
+
+    void loadGuideContent(guide.id, lang)
+      .then((data) => {
+        if (cancelled) return;
+        setLoadedContent(data);
+        setLoadError(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setLoadError(true);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [guide.id, lang, reloadToken]);
 
   // Sync state if device query param changes
   useEffect(() => {
@@ -341,13 +498,29 @@ function InteractiveGuideViewer({
     }
   }, [initialDeviceParam, guide.platforms]);
 
-  const activePlatform = useMemo(() => {
+  const activePlatformIndex = useMemo(() => {
     return guide.platforms.find((p) => p.id === platformId) || guide.platforms[0];
   }, [guide.platforms, platformId]);
 
-  const totalSteps = activePlatform.steps.length;
-  const safeStepIndex = Math.min(activeStepIndex, totalSteps - 1);
-  const currentStep = activePlatform.steps[safeStepIndex] || activePlatform.steps[0];
+  const activeContent =
+    loadedContent && loadedContent.id === guide.id && loadedContent.lang === lang
+      ? loadedContent
+      : null;
+
+  const activePlatformContent = useMemo(() => {
+    if (!activeContent) return null;
+    return (
+      activeContent.platforms.find((p) => p.id === activePlatformIndex.id) ||
+      activeContent.platforms[0] ||
+      null
+    );
+  }, [activeContent, activePlatformIndex.id]);
+
+  const totalSteps = activePlatformContent?.steps.length ?? activePlatformIndex.stepCount;
+  const safeStepIndex = Math.min(activeStepIndex, Math.max(0, totalSteps - 1));
+  const currentStep = activePlatformContent
+    ? activePlatformContent.steps[safeStepIndex] || activePlatformContent.steps[0]
+    : null;
   const isLast = safeStepIndex === totalSteps - 1;
 
   // The system share sheet, so a guide can go straight to whoever needs it
@@ -374,7 +547,7 @@ function InteractiveGuideViewer({
         trailing={
           <>
             {canShare && (
-              <BarButton label={lang === "el" ? "Κοινοποίηση" : "Share"} onClick={() => void share()}>
+              <BarButton label={t("guides.share")} onClick={() => void share()}>
                 <ShareIcon className="h-5 w-5" />
               </BarButton>
             )}
@@ -418,7 +591,7 @@ function InteractiveGuideViewer({
               {t("guides.celebrationTitle")}
             </h2>
             <p className="mt-2 max-w-sm text-body text-label-2">
-              {t("guides.celebrationBody", { device: activePlatform.name[lang] })}
+              {t("guides.celebrationBody", { device: activePlatformIndex.name[lang] })}
             </p>
             <div className="mt-8 flex w-full max-w-sm flex-col gap-2.5">
               <button
@@ -440,17 +613,57 @@ function InteractiveGuideViewer({
               </button>
             </div>
           </div>
-        ) : (
-          <div className="rounded-card bg-surface p-4 sm:p-6">
-            {/* Step progress */}
+        ) : loadError && !activePlatformContent ? (
+          <InlineErrorBanner
+            message={t("guides.loadFailed")}
+            onRetry={() => setReloadToken((n) => n + 1)}
+          />
+        ) : !activePlatformContent || !currentStep ? (
+          <div
+            role="status"
+            aria-label={t("common.loading")}
+            className="rounded-card bg-surface p-4 sm:p-6"
+          >
             <div className="flex items-center justify-between gap-3 text-footnote">
               <span className="font-semibold text-accent-text">
                 {t("guides.stepOf", { current: safeStepIndex + 1, total: totalSteps })}
               </span>
-              <span className="truncate text-label-2">{activePlatform.name[lang]}</span>
+              <span className="truncate text-label-2">{activePlatformIndex.name[lang]}</span>
             </div>
             <div className="-my-2.5 mt-0.5 flex gap-2">
-              {activePlatform.steps.map((_, idx) => (
+              {Array.from({ length: totalSteps }, (_, idx) => (
+                <div key={idx} className="flex min-h-[44px] flex-1 items-center">
+                  <span
+                    className={[
+                      "block h-[5px] w-full rounded-full",
+                      idx <= safeStepIndex ? "bg-accent" : "bg-fill-2",
+                    ].join(" ")}
+                  />
+                </div>
+              ))}
+            </div>
+            <div className="mt-4 space-y-3">
+              <div className="skeleton h-7 w-3/4" />
+              <div className="skeleton h-4 w-full" />
+              <div className="skeleton h-4 w-5/6" />
+            </div>
+            <div className="mt-6 flex w-full justify-center">
+              <DeviceFramePlaceholder deviceType={activePlatformIndex.deviceType} />
+            </div>
+          </div>
+        ) : (
+          <div className="rounded-card bg-surface p-4 sm:p-6">
+            {/* Step progress */}
+            <div className="flex items-baseline justify-between gap-3 text-footnote">
+              <span className="shrink-0 font-semibold text-accent-text">
+                {t("guides.stepOf", { current: safeStepIndex + 1, total: totalSteps })}
+              </span>
+              <span className="min-w-0 break-words text-right text-label-2">
+                {activePlatformIndex.name[lang]}
+              </span>
+            </div>
+            <div className="-my-2.5 mt-0.5 flex gap-2">
+              {activePlatformContent.steps.map((_, idx) => (
                 <button
                   key={idx}
                   type="button"
@@ -462,7 +675,7 @@ function InteractiveGuideViewer({
                   <span
                     className={[
                       "block h-[5px] w-full rounded-full transition-colors duration-500",
-                      idx <= safeStepIndex ? "bg-accent" : "bg-fill-2",
+                      idx <= safeStepIndex ? "bg-accent" : "bg-control-border",
                       idx < safeStepIndex ? "opacity-60" : "",
                     ].join(" ")}
                   />
@@ -471,10 +684,10 @@ function InteractiveGuideViewer({
             </div>
 
             <div key={`${platformId}-${safeStepIndex}`} className="animate-fade-up">
-              <h2 className="mt-4 text-title2 font-bold text-label">{currentStep.action[lang]}</h2>
+              <h2 className="mt-4 text-title2 font-bold text-label">{currentStep.action}</h2>
 
               <ul className="mt-4 space-y-3">
-                {currentStep.details[lang].map((detail, idx) => (
+                {currentStep.details.map((detail, idx) => (
                   <li key={idx} className="flex items-start gap-3 text-body text-label">
                     <span className="mt-[9px] h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
                     <span>{detail}</span>
@@ -483,35 +696,44 @@ function InteractiveGuideViewer({
               </ul>
 
               <div className="mt-6 flex w-full justify-center">
-                <DeviceFrame
-                  deviceType={activePlatform.deviceType}
-                  scene={currentStep.scene}
-                  schematicType={activePlatform.schematicType}
-                  altText={currentStep.action[lang]}
-                  highlightLabel={currentStep.highlightLabel?.[lang]}
-                  remoteTip={activePlatform.remoteTip?.[lang]}
-                  lang={lang}
-                  className="w-full"
-                />
+                <DeviceFrameErrorBoundary
+                  resetKey={`${guide.id}-${platformId}-${currentStep.scene}`}
+                  errorMessage={t("guides.mockupLoadFailed")}
+                >
+                  <Suspense
+                    fallback={<DeviceFramePlaceholder deviceType={activePlatformIndex.deviceType} />}
+                  >
+                    <DeviceFrame
+                      deviceType={activePlatformIndex.deviceType}
+                      scene={currentStep.scene}
+                      schematicType={activePlatformIndex.schematicType}
+                      altText={currentStep.action}
+                      highlightLabel={currentStep.highlightLabel}
+                      remoteTip={activePlatformIndex.remoteTip?.[lang]}
+                      lang={lang}
+                      className="w-full"
+                    />
+                  </Suspense>
+                </DeviceFrameErrorBoundary>
               </div>
 
               {/* Pro tip & watch-out on the final step */}
-              {activePlatform.proTip && isLast && (
+              {activePlatformContent.proTip && isLast && (
                 <div className="mt-6 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4 animate-fade-down">
                   <SparklesIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
                   <p className="text-subhead text-label">
                     <span className="font-semibold text-warning">{t("guides.proTip")} </span>
-                    <span className="text-label-2">{activePlatform.proTip[lang]}</span>
+                    <span className="text-label-2">{activePlatformContent.proTip}</span>
                   </p>
                 </div>
               )}
 
-              {activePlatform.watchOut && isLast && (
+              {activePlatformContent.watchOut && isLast && (
                 <div className="mt-3 flex gap-3 rounded-[16px] bg-danger/[0.1] p-4 animate-fade-down">
                   <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-danger" />
                   <p className="text-subhead text-label">
                     <span className="font-semibold text-danger">{t("guides.watchOut")} </span>
-                    <span className="text-label-2">{activePlatform.watchOut[lang]}</span>
+                    <span className="text-label-2">{activePlatformContent.watchOut}</span>
                   </p>
                 </div>
               )}
@@ -552,27 +774,30 @@ function InteractiveGuideViewer({
         )}
 
         {/* Why this happens — quiet, collapsed by default */}
-        <div className="group-list">
-          <button
-            type="button"
-            onClick={() => setShowWhy((v) => !v)}
-            aria-expanded={showWhy}
-            className="row row-press"
-          >
-            <InfoIcon className="h-5 w-5 shrink-0 text-accent-text" />
-            <span className="min-w-0 flex-1 text-body text-label">{t("guides.whyThisHappens")}</span>
-            <ChevronDown
-              className={`h-5 w-5 shrink-0 text-label-3 transition-transform duration-300 ${
-                showWhy ? "rotate-180" : ""
-              }`}
-            />
-          </button>
-          {showWhy && (
-            <p className="px-4 pb-4 text-subhead text-label-2 animate-fade-down">
-              {guide.whyItHappens[lang]}
-            </p>
-          )}
-        </div>
+        {activeContent && (
+          <div className="group-list">
+            <button
+              type="button"
+              onClick={() => setShowWhy((v) => !v)}
+              aria-expanded={showWhy}
+              aria-controls={whyPanelId}
+              className="row row-press"
+            >
+              <InfoIcon className="h-5 w-5 shrink-0 text-accent-text" />
+              <span className="min-w-0 flex-1 text-body text-label">{t("guides.whyThisHappens")}</span>
+              <ChevronDown
+                className={`h-5 w-5 shrink-0 text-label-3 transition-transform duration-300 ${
+                  showWhy ? "rotate-180" : ""
+                }`}
+              />
+            </button>
+            {showWhy && (
+              <p id={whyPanelId} className="px-4 pb-4 text-subhead text-label-2 animate-fade-down">
+                {activeContent.whyItHappens}
+              </p>
+            )}
+          </div>
+        )}
 
         {/* Still stuck? */}
         {signedIn && (
@@ -581,7 +806,11 @@ function InteractiveGuideViewer({
             <div className="group-list group-list-icons">
               <Link
                 to="/"
-                state={{ prompt: `${guide.title[lang]}: ${currentStep.action[lang]}` }}
+                state={{
+                  prompt: currentStep
+                    ? `${guide.title[lang]}: ${currentStep.action}`
+                    : guide.title[lang],
+                }}
                 className="row row-press"
               >
                 <span className="icon-tile tile-orange">
@@ -595,7 +824,7 @@ function InteractiveGuideViewer({
                 state={{
                   escalate: t("guides.escalateSummary", {
                     guide: guide.title[lang],
-                    device: activePlatform.name[lang],
+                    device: activePlatformIndex.name[lang],
                   }),
                 }}
                 className="row row-press"

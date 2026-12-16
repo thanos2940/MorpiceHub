@@ -98,6 +98,7 @@ class Settings(BaseSettings):
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1"
     gemini_thinking_level: str = "low"
     gemini_enable_google_search: bool = True
+    gemini_google_search_incompat_ttl: int = 3600
 
     # --- Email / Onboarding & Watchdog -------------------------------------
     smtp_host: str | None = None

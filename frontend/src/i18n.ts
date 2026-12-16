@@ -5,9 +5,24 @@ import type { TranslationDict } from "./locales/en";
 
 const DEFAULT_OWNER = "Thanos";
 
-function syncDocumentLang(lng?: string): void {
+const META_DESCRIPTION = {
+  el: "Ο κόμβος του Plex server σου — κάνε ερωτήσεις, ζήτησε ταινίες και σειρές, βρες βοήθεια.",
+  en: "Your Plex server's hub — ask questions, request content, find help.",
+} as const;
+
+export function syncDocumentLang(lng?: string): void {
   if (typeof document === "undefined") return;
-  document.documentElement.lang = lng?.startsWith("en") ? "en" : "el";
+  const normalized = lng?.startsWith("en") ? "en" : "el";
+  if (document.documentElement) {
+    document.documentElement.lang = normalized;
+  }
+  const meta =
+    typeof document.querySelector === "function"
+      ? document.querySelector('meta[name="description"]')
+      : null;
+  if (meta) {
+    meta.setAttribute("content", META_DESCRIPTION[normalized]);
+  }
 }
 
 export function setOwnerNameVariable(owner?: string): void {
@@ -21,7 +36,7 @@ export function setOwnerNameVariable(owner?: string): void {
   }
 }
 
-const el: TranslationDict = {
+export const el: TranslationDict = {
   nav: {
     chat: "Βοηθός",
     requests: "Αιτήματα",
@@ -33,6 +48,7 @@ const el: TranslationDict = {
     signOut: "Αποσύνδεση",
     primaryAria: "Κύρια πλοήγηση",
     tabBarAria: "Καρτέλες",
+    skipToContent: "Μετάβαση στο κύριο περιεχόμενο",
   },
   account: {
     member: "Μέλος Plex",
@@ -107,6 +123,27 @@ const el: TranslationDict = {
     handoffTitle: "Η έγκριση στο Plex έγινε",
     handoffBody: "Γύρνα στην εφαρμογή MorpiceHub στην αρχική οθόνη — θα ολοκληρώσει μόνη της τη σύνδεση. Αυτό το παράθυρο μπορείς να το κλείσεις.",
     signInHere: "Σύνδεση σε αυτόν τον browser",
+    openPlexAgain: "Άνοιξε το Plex ξανά",
+    freeAccountNote: "Συνδέσου με τον δωρεάν λογαριασμό Plex που έλαβε την πρόσκληση.",
+  },
+  pwa: {
+    modalTitle: "Εγκατάσταση MorpiceHub",
+    installNow: "Εγκατάσταση τώρα",
+    iosSubtitle: "Στο iPhone και το iPad γίνεται από το Safari, σε δύο βήματα:",
+    defaultSubtitle: "Άνοιξέ το σαν κανονική εφαρμογή, σε πλήρη οθόνη και χωρίς τις μπάρες του browser.",
+    iosStep1Before: "Πάτησε",
+    iosStep1Action: "Κοινοποίηση",
+    iosStep1After: "στη μπάρα του Safari.",
+    iosStep2Before: "Επίλεξε",
+    iosStep2Action: "Προσθήκη στην οθόνη αφετηρίας",
+    chromeStep1Before: "Άνοιξε το μενού",
+    chromeStep1After: "του Chrome (πάνω δεξιά).",
+    chromeStep2Before: "Επίλεξε",
+    chromeStep2Action: "Εγκατάσταση εφαρμογής",
+    bannerTitle: "Βάλ' το στην αρχική οθόνη",
+    bannerSub: "Ανοίγει σαν εφαρμογή",
+    bannerHow: "Πώς;",
+    bannerDismiss: "Απόρριψη",
   },
   chat: {
     title: "Βοηθός",
@@ -124,6 +161,7 @@ const el: TranslationDict = {
       transcoding: "Transcoding",
       directPlay: "Direct Play",
       analyzedForStream: "Ανάλυση ενεργής ροής: {{title}}",
+      defaultTitle: "Ροή Plex",
     },
     tools: {
       get_my_playback: "Βλέπω τι παίζεις",
@@ -139,6 +177,7 @@ const el: TranslationDict = {
       check_subtitles: "Ελέγχω τους υπότιτλους",
       request_subtitles: "Ετοιμάζω υπότιτλους",
       fix_subtitle_timing: "Ρυθμίζω τον συγχρονισμό",
+      rescue_leaving_soon: "Διατήρηση τίτλου από εκκαθάριση",
       generic: "Δουλεύω",
       get_media_tracks: "Έλεγχος κομματιών ήχου & υποτίτλων",
       get_my_playback_history: "Έλεγχος ιστορικού αναπαραγωγής",
@@ -162,6 +201,9 @@ const el: TranslationDict = {
       removeWatchlistTitle: "Αφαίρεση από το Watchlist;",
       removeWatchlistBlurb: "Αφαιρεί τον τίτλο από το Plex Watchlist σου για να ελευθερωθεί χώρος.",
       removeWatchlistConfirm: "Αφαίρεση από Watchlist",
+      rescueTitle: "Να σωθεί από διαγραφή;",
+      rescueBlurb: "Θα εξαιρεθεί από την αυτόματη διαγραφή και θα παραμείνει στο Plex.",
+      rescueConfirm: "Ναι, σώσε το",
       quotaWarningTitle: "Έφτασες το όριο αιτημάτων",
       quotaWarningBlurb: "Δες όσα έχεις ήδη στο Watchlist ή αφαίρεσε όσα δεν θες, ώστε να ξεκινήσουν νέα αιτήματα.",
       quotaWarningUsage: "Χρησιμοποίησες {{used}} από {{limit}}.",
@@ -207,6 +249,7 @@ const el: TranslationDict = {
       withDiagnostics_other: "Περιλαμβάνει στοιχεία από {{count}} ενεργά streams",
       cancel: "Άκυρο",
       cancelled: "Ακυρώθηκε.",
+      closed: "Η ενέργεια έκλεισε.",
       sending: "Αποστολή…",
       adminApproveTitle: "Έγκριση αυτού του αιτήματος;",
       adminRejectTitle: "Απόρριψη αυτού του αιτήματος;",
@@ -339,6 +382,47 @@ const el: TranslationDict = {
       recentlyAddedLabel: "Πρόσφατα στο Plex",
       upcomingLabel: "Έρχονται σύντομα",
       whatsNewEmpty: "Δεν υπάρχουν νέες ή προσεχείς προσθήκες αυτή τη στιγμή.",
+      showMoreItems: "Εμφάνιση {{count}} ακόμα",
+      showLessItems: "Εμφάνιση λιγότερων",
+      whatsNewPartial: "Δεν ήταν δυνατή η φόρτωση: {{sources}}.",
+      whatsNewSources: {
+        plex: "Plex",
+        radarr_calendar: "ημερολόγιο ταινιών",
+        sonarr_calendar: "ημερολόγιο σειρών",
+      },
+      unknownTitle: "Άγνωστος τίτλος",
+      playbackState: {
+        playing: "Αναπαραγωγή",
+        paused: "Παύση",
+        buffering: "Φόρτωση",
+        stopped: "Διακόπηκε",
+      },
+      playbackReasons: {
+        buffering: "Το stream κάνει φόρτωση (buffering) αυτή τη στιγμή",
+        slow_transcode: "Ο server κάνει μετατροπή με ταχύτητα {{speed}}x, πιο αργά από πραγματικό χρόνο, οπότε η αναπαραγωγή θα κολλάει",
+        subtitles_burned: "Οι υπότιτλοι ενσωματώνονται στην εικόνα (burn-in), κάτι που αναγκάζει πλήρη επανακωδικοποίηση του βίντεο",
+        video_downscaled: "Η ανάλυση του βίντεο μειώνεται από {{source}} σε {{target}}, συνήθως λόγω της ρύθμισης ποιότητας στην εφαρμογή Plex ή ορίου σύνδεσης",
+        video_codec_unsupported: "Το βίντεο {{source}} δεν υποστηρίζεται από αυτή τη συσκευή, οπότε μετατρέπεται σε {{target}}",
+        video_transcoding: "Το βίντεο μετατρέπεται για αυτή τη συσκευή",
+        video_remuxed: "Το βίντεο απλώς ανασυσκευάζεται (remux) χωρίς επανακωδικοποίηση, κάτι που δεν επιβαρύνει τον server",
+        audio_transcoding: "Ο ήχος μετατρέπεται για αυτή τη συσκευή",
+        audio_transcoding_codec: "Ο ήχος {{codec}} μετατρέπεται για αυτή τη συσκευή",
+        audio_transcoding_channels: "Ο ήχος ({{channels}} κανάλια) μετατρέπεται για αυτή τη συσκευή",
+        audio_transcoding_codec_channels: "Ο ήχος {{codec}} ({{channels}} κανάλια) μετατρέπεται για αυτή τη συσκευή",
+      },
+      subtitleNotes: {
+        unavailable_image_subtitles_only: "Το αρχείο έχει μόνο υπότιτλους σε μορφή εικόνας, που δεν μπορούν να μεταφραστούν αυτόματα.",
+        unavailable_no_subtitles: "Το αρχείο δεν περιέχει καθόλου υπότιτλους για να γίνει μετάφραση.",
+        unavailable_no_source_language: "Το αρχείο έχει υπότιτλους, αλλά κανέναν στα Αγγλικά για να γίνει μετάφραση.",
+        unavailable_media_unreachable: "Δεν ήταν δυνατή η ανάγνωση του αρχείου βίντεο αυτή τη στιγμή.",
+        unavailable_ffmpeg_unavailable: "Ο server δεν μπόρεσε να ελέγξει το εσωτερικό αυτού του αρχείου.",
+        unavailable_probe_failed: "Ο server δεν μπόρεσε να ελέγξει το εσωτερικό αυτού του αρχείου.",
+        unavailable_generic: "Δεν υπάρχει κατάλληλος υπότιτλος σε αυτό το αρχείο για μετάφραση.",
+        throughput_quota: "Ο μεταφραστής έφτασε το ημερήσιο όριο, οπότε τα επεισόδια στην ουρά περιμένουν. Θα συνεχίσει αυτόματα μόλις ανανεωθεί το όριο.",
+        throughput_quota_until: "Ο μεταφραστής έφτασε το ημερήσιο όριο, οπότε τα επεισόδια στην ουρά περιμένουν. Θα συνεχίσει αυτόματα γύρω στις {{until}} ώρα Ελλάδας.",
+        throughput_paused: "Οι μεταφράσεις έχουν τεθεί προσωρινά σε παύση· τα επεισόδια στην ουρά περιμένουν να συνεχιστούν.",
+        throughput_stopped: "Ο μεταφραστής δεν λειτουργεί αυτή τη στιγμή, οπότε τα επεισόδια στην ουρά περιμένουν να ξεκινήσει.",
+      },
       checkItem: "Έλεγχος",
       checkItemPrompt: "Έλεγξε τη διαθεσιμότητα και τους ελληνικούς υπότιτλους για το «{{title}}»",
       releaseReady: "Διαθέσιμο",
@@ -374,11 +458,15 @@ const el: TranslationDict = {
       assistant_rate_limited: "Ο βοηθός έφτασε το όριο χρήσης προς το παρόν. Οι οδηγοί δουλεύουν κανονικά.",
       assistant_unavailable: "Ο βοηθός κάνει ένα μικρό διάλειμμα μετά από κάποια σφάλματα. Δοκίμασε σε {{seconds}}δ.",
       rate_limited: "Έστειλες πολλά μηνύματα. Περίμενε περίπου {{minutes}} λεπτά.",
+      rate_limited_countdown: "Έστειλες πολλά μηνύματα. Δοκίμασε ξανά σε {{time}}.",
+      cooldown_ready: "Μπορείς να δοκιμάσεις ξανά τώρα.",
+      generation_stopped: "Η απάντηση σταμάτησε πριν φτάσει κάποιο κείμενο.",
       conversation_load_failed: "Δεν φόρτωσε αυτή η συζήτηση. Είναι ακόμα αποθηκευμένη — δοκίμασε ξανά σε λίγο.",
       escalation_failed: "Δεν μπόρεσα να ετοιμάσω την αναφορά προς τον διαχειριστή αυτή τη στιγμή. Δοκίμασε ξανά σε λίγο.",
       unauthorized: "Η συνεδρία σου έληξε. Συνδέσου ξανά για να συνεχίσεις.",
       openHelp: "Άνοιγμα Βοήθειας",
       retryEscalation: "Επανάληψη αναφοράς",
+      retryIn: "Δοκιμή σε {{time}}",
     },
     thinking: "Σκέφτομαι…",
     attachImage: "Επισύναψη εικόνας",
@@ -392,8 +480,11 @@ const el: TranslationDict = {
     copyFailed: "Αποτυχία αντιγραφής",
     historyEmpty: "Οι συζητήσεις σου θα εμφανίζονται εδώ.",
     historyEmptySheet: "Δεν υπάρχουν προηγούμενες συνομιλίες",
-    historySwipeHint: "Σύρε μια συζήτηση αριστερά για να τη διαγράψεις.",
+    historySwipeHint: "Πάτησε το κουμπί διαγραφής ή σύρε αριστερά για να διαγράψεις μια συζήτηση.",
     delete: "Διαγραφή",
+    transcriptAria: "Μηνύματα συνομιλίας",
+    assistantReplied: "Απάντηση βοηθού: {{reply}}",
+    assistantReplyReady: "Η απάντηση του βοηθού είναι έτοιμη.",
     downloadsStuckPrompt: "Γιατί έχουν κολλήσει οι λήψεις μου;",
     downloadsEtaPrompt: "Πότε θα είναι έτοιμα αυτά που κατεβαίνουν;",
   },
@@ -416,7 +507,17 @@ const el: TranslationDict = {
     buffering: "κολλάνε",
     unavailable: "Η ζωντανή κατάσταση δεν είναι διαθέσιμη τώρα.",
     directPlay: "Direct play",
+    directPlayCount: "{{count}} σε Direct Play",
     transcoding: "Transcoding",
+    transcodesCount: "{{count}} μετατροπή",
+    transcodesCount_other: "{{count}} μετατροπές",
+    sessionState: {
+      playing: "Αναπαραγωγή",
+      paused: "Σε παύση",
+      buffering: "Φόρτωση",
+      stopped: "Σταματημένο",
+      unknown: "Ενεργή",
+    },
     askAboutIt: "Ρώτα γι' αυτό",
     activeTranscoding: "Ενεργή μετατροπή",
     gpuIdle: "0% φόρτος GPU",
@@ -436,6 +537,7 @@ const el: TranslationDict = {
     stateSeeding: "Διαμοιρασμός",
     stateCompleted: "Ολοκληρώθηκε",
     stateError: "Σφάλμα",
+    stateUnknown: "Σε εξέλιξη",
     serverOperational: "Όλα λειτουργούν ομαλά στον Morpice Server",
     serverOperationalSub: "Ο server είναι online, έτοιμος για αναπαραγωγή και νέες λήψεις.",
     serverDegraded: "Ο server έχει πολλή κίνηση αυτή τη στιγμή",
@@ -508,6 +610,11 @@ const el: TranslationDict = {
     opsSubtitle: "Ζωντανή τηλεμετρία, χώρος δίσκων, όλες οι προβολές και διορθώσεις λήψεων",
     opsDownloadsSubtitle: "Ενεργές και σταματημένες μεταφορές σε Radarr, Sonarr και qBittorrent",
     servicesTitle: "Υπηρεσίες",
+    integrationState: {
+      reachable: "Προσβάσιμο",
+      unreachable: "Μη προσβάσιμο",
+      unconfigured: "Μη ρυθμισμένο",
+    },
     disksTitle: "Δίσκοι",
     diskFree: "{{free}} GB ελεύθερα από {{total}} GB",
     diskUsageAria: "Δίσκος {{path}} {{pct}}% σε χρήση",
@@ -542,13 +649,19 @@ const el: TranslationDict = {
     defaultPlatformSub: "Οδηγίες ρύθμισης Plex βήμα-βήμα για αυτή τη συσκευή.",
     stepsCount: "{{count}} βήμα",
     stepsCount_other: "{{count}} βήματα",
-    fallbackTitle: "Διάλεξε τη συσκευή σου",
-    fallbackSub: "Δεν βρέθηκε αυτός ο οδηγός — διάλεξε έναν από παρακάτω.",
+    assistantCtaTitle: "Χρειάζεσαι ακόμη βοήθεια;",
+    assistantCtaSub: "Ρώτα τον AI Βοηθό για αναπαραγωγή, υπότιτλους ή αιτήματα.",
+    switchLanguageAria: "Switch to English",
+    switchLanguageShort: "EN",
+    signIn: "Σύνδεση",
+    share: "Κοινοποίηση",
     celebrationTitle: "Έτοιμος!",
     celebrationBody: "Οι ρυθμίσεις για το {{device}} ολοκληρώθηκαν. Καλή προβολή σε πλήρη ποιότητα!",
     reviewSteps: "Επανεξέταση βημάτων",
     finishGuide: "Τέλος",
     escalateSummary: "Ακολούθησα τον οδηγό «{{guide}}» σε {{device}} και χρειάζομαι ακόμη βοήθεια.",
+    loadFailed: "Δεν ήταν δυνατή η φόρτωση του οδηγού. Έλεγξε τη σύνδεσή σου και δοκίμασε ξανά.",
+    mockupLoadFailed: "Δεν ήταν δυνατή η φόρτωση της προεπισκόπησης.",
   },
   triage: {
     whyTranscodingPrompt: "Γιατί κολλάει το βίντεο που βλέπω τώρα;",
@@ -573,6 +686,7 @@ const el: TranslationDict = {
   },
   admin: {
     title: "Διαχείριση",
+    tabsAria: "Ενότητες διαχείρισης",
     escalations: "Αναφορές",
     requests: "Αιτήματα",
     users: "Χρήστες",
@@ -612,6 +726,10 @@ const el: TranslationDict = {
       maintenanceError: "Αποτυχία αλλαγής συντήρησης για {{service}}.",
     },
     lastSeen: "Τελευταία είσοδος",
+    linkedState: {
+      linked: "Συνδεδεμένο",
+      unlinked: "Μη συνδεδεμένο",
+    },
     invite: {
       title: "Πρόσκληση χρήστη στο Plex",
       subtitle: "Στείλε αίτημα φιλίας, πρόσβαση στον server και τον οδηγό καλωσορίσματος με ένα κλικ.",
@@ -723,6 +841,7 @@ const el: TranslationDict = {
     loadFailed: "Δεν φόρτωσαν τα αιτήματά σου",
     loadFailedBlurb: "Δεν μπόρεσα να επικοινωνήσω με τον server, οπότε η λίστα μπορεί να μην είναι ενημερωμένη. Δεν χάθηκε τίποτα από όσα ζήτησες.",
     cancelSuccess: "Το αίτημα ακυρώθηκε.",
+    alreadyCancelled: "Έχει ήδη ακυρωθεί.",
     tabs: {
       all: "Όλα",
       downloading: "Σε λήψη",
@@ -736,6 +855,7 @@ const el: TranslationDict = {
     leavingSoonBlurb: "Τίτλοι που προγραμματίστηκαν για εκκαθάριση. Πάτα «Κράτησέ το» αν θέλεις να μείνει στον server.",
     leavingEmpty: "Τίποτα δεν φεύγει σύντομα",
     leavingEmptyBlurb: "Δεν υπάρχει κάποιος τίτλος προγραμματισμένος για αυτόματη αφαίρεση αυτή τη στιγμή.",
+    leavingToday: "Διαγράφεται σήμερα",
     daysLeftToday: "Φεύγει σήμερα",
     daysLeftOne: "Μένει 1 μέρα",
     daysLeft: "Μένουν {{days}} μέρες",
@@ -804,6 +924,7 @@ const el: TranslationDict = {
       quota_exceeded: "Έχεις φτάσει το όριο αιτημάτων σου. Το αίτημα μπήκε στη Watchlist σου, αλλά θα ξεκινήσει αφού δεις κάτι από όσα έχεις ήδη ή αφαιρέσεις τίτλους από τη Watchlist σου (ή όταν ανανεωθεί το όριο).",
       watchlist_only: "Ο τίτλος δεν υπάρχει ακόμα στη βιβλιοθήκη του server. Τα νέα αιτήματα γίνονται μόνο μέσω της Plex Watchlist σου.",
       added_and_searched: "Προστέθηκε στη βιβλιοθήκη και στάλθηκε εντολή αναζήτησης.",
+      added_to_library: "Προστέθηκε στη βιβλιοθήκη.",
       search_dispatched: "Στάλθηκε εντολή αναζήτησης.",
       already_in_library: "Αυτός ο τίτλος υπάρχει ήδη στη βιβλιοθήκη.",
     },
@@ -925,6 +1046,7 @@ const el: TranslationDict = {
     messageDiscord: "Μήνυμα στον Admin στο Discord",
     discordTitle: "Μήνυμα στον Admin στο Discord",
     discordSubtitle: "Στείλε ένα μήνυμα για το «{{title}}» στον {{owner}}. Η κατάσταση και οι λεπτομέρειες σφάλματος στέλνονται αυτόματα.",
+    discordMessageLabel: "Μήνυμα προς τον διαχειριστή",
     discordPlaceholder: "Γράψε τι πήγε στραβά ή τι θέλεις να ελεγχθεί…",
     discordSend: "Αποστολή στο Discord",
     discordSending: "Αποστολή…",
@@ -942,6 +1064,7 @@ const el: TranslationDict = {
     emptyBlurb: "Αναζήτησε παραπάνω για να επιλέξεις μια ταινία ή σειρά και να ζητήσεις ελληνικούς υπότιτλους.",
     empty: "Δεν έχεις ζητήσει υπότιτλους ακόμα. Ψάξε κάτι παραπάνω.",
     progress: "{{done}} από {{total}} έτοιμα",
+    progressAria: "Πρόοδος υποτίτλων για {{title}}",
     back: "Πίσω",
     nothingMissing: "Όλα εδώ έχουν ήδη ελληνικούς υπότιτλους ή δεν γίνεται να φτιαχτούν.",
     requestedToast: "Οι υπότιτλοι ζητήθηκαν",
@@ -1023,6 +1146,15 @@ const el: TranslationDict = {
     reload: "Επαναφόρτωση",
   },
 };
+
+declare module "i18next" {
+  interface CustomTypeOptions {
+    defaultNS: "translation";
+    resources: {
+      translation: TranslationDict;
+    };
+  }
+}
 
 let enLocalePromise: Promise<TranslationDict> | null = null;
 

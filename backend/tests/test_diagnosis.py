@@ -133,3 +133,52 @@ def test_anonymous_sessions_carry_no_identity():
     assert "Dune" not in serialised
     assert "user" not in normalised
     assert "title" not in normalised
+
+
+def test_reason_codes_cover_all_playback_diagnosis_causes():
+    clean = derive_playback_diagnosis(session())
+    assert clean["reason_codes"] == []
+
+    complex_stream = derive_playback_diagnosis(
+        session(
+            state="buffering",
+            transcode_decision="transcode",
+            video_decision="transcode",
+            audio_decision="transcode",
+            subtitle_decision="burn",
+            video_full_resolution="4k",
+            stream_video_full_resolution="1080p",
+            video_codec="hevc",
+            stream_video_codec="h264",
+            audio_codec="truehd",
+            audio_channels="8",
+        )
+    )
+    assert complex_stream["reason_codes"] == [
+        {"code": "buffering"},
+        {"code": "subtitles_burned"},
+        {"code": "video_downscaled", "source": "4k", "target": "1080p"},
+        {"code": "video_codec_unsupported", "source": "HEVC", "target": "H264"},
+        {"code": "audio_transcoding", "codec": "TRUEHD", "channels": 8},
+    ]
+
+    slow = derive_playback_diagnosis(
+        session(
+            transcode_decision="transcode",
+            video_decision="transcode",
+            transcode_speed="0.72",
+        )
+    )
+    assert slow["reason_codes"] == [
+        {"code": "slow_transcode", "speed": "0.72"},
+        {"code": "video_transcoding"},
+    ]
+
+    remux = derive_playback_diagnosis(
+        session(
+            transcode_decision="copy",
+            video_decision="copy",
+        )
+    )
+    assert remux["reason_codes"] == [{"code": "video_remuxed"}]
+

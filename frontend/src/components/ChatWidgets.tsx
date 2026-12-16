@@ -12,13 +12,30 @@ import {
 } from "../api";
 import { useAppConfig } from "../appConfig";
 import { humanEtaLabel, isGreekSubtitleTrack } from "../utils/media";
+import {
+  mergeEscalationState,
+  sliceWidgetItems,
+  type ResolvedEscalationState,
+} from "../utils/chatWidgets";
+import {
+  localizePlaybackState,
+  localizeSubtitleSummaryNote,
+  localizeWhatsNewPartial,
+  resolvePlaybackReasons,
+} from "../utils/widgetI18n";
+import {
+  localizeDownloadState,
+  localizeTrackLabel,
+} from "../utils/statusMappers";
 import { useStuckCopy } from "./StuckNotice";
 import {
   AlertIcon,
   BellIcon,
   BookmarkIcon,
   CheckIcon,
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
   DiscordIcon,
   DownloadIcon,
   ExternalLinkIcon,
@@ -68,35 +85,6 @@ function formatResetDate(raw: string | null | undefined, lang: "el" | "en"): str
   });
 }
 
-function localizeDownloadState(
-  rawState: string | null | undefined,
-  t: (key: string) => string,
-): string {
-  const normalized = (rawState || "").trim().toLowerCase();
-  switch (normalized) {
-    case "downloading":
-      return t("status.stateDownloading");
-    case "stalled":
-      return t("status.stateStalled");
-    case "paused":
-      return t("status.statePaused");
-    case "queued":
-    case "delay":
-      return t("status.stateQueued");
-    case "checking":
-      return t("status.stateChecking");
-    case "seeding":
-      return t("status.stateSeeding");
-    case "completed":
-      return t("status.stateCompleted");
-    case "error":
-    case "warning":
-      return t("status.stateError");
-    default:
-      return t("status.stateDownloading");
-  }
-}
-
 function progressToneClass(used: number, limit: number, exceeded: boolean): string {
   if (exceeded || used >= limit) return "hub-progress-danger";
   if (limit > 0 && used / limit >= 0.8) return "hub-progress-warn";
@@ -130,12 +118,14 @@ export const ChatWidgets = memo(function ChatWidgets({
   onActionPrompt,
   onEscalate,
   resolvedApprovalIds,
+  resolvedEscalations,
   disabled = false,
 }: {
   widgets?: ChatWidget[];
   onActionPrompt?: (prompt: string) => void;
   onEscalate?: (summary: string) => void;
   resolvedApprovalIds?: ReadonlySet<string>;
+  resolvedEscalations?: ReadonlyMap<string, ResolvedEscalationState>;
   disabled?: boolean;
 }) {
   if (!widgets || widgets.length === 0) return null;
@@ -231,6 +221,7 @@ export const ChatWidgets = memo(function ChatWidgets({
                 key={key}
                 widget={widget}
                 onActionPrompt={onActionPrompt}
+                resolvedEscalations={resolvedEscalations}
                 disabled={disabled}
               />
             );
@@ -302,9 +293,9 @@ function MediaStatusWidget({
         <PosterThumb src={widget.poster} alt={widget.title} />
 
         <div className="min-w-0 flex-1">
-          <h4 className="line-clamp-2 text-body font-semibold text-label" title={widget.title}>
+          <h2 className="line-clamp-2 text-body font-semibold text-label" title={widget.title}>
             {widget.title}
-          </h4>
+          </h2>
           <p className="mt-0.5 text-subhead text-label-2">
             {[
               widget.year,
@@ -580,7 +571,7 @@ function QuotaWatchlistWidget({
         <span className={`icon-tile ${quotaState.limited ? "tile-amber" : "tile-orange"}`}>
           <BookmarkIcon className="h-[18px] w-[18px]" />
         </span>
-        <h4 className="text-body font-semibold text-label">{t("chat.widgets.quotaTitle")}</h4>
+        <h2 className="text-body font-semibold text-label">{t("chat.widgets.quotaTitle")}</h2>
       </div>
 
       {quotaState.limited && (
@@ -715,7 +706,7 @@ function QuotaWatchlistWidget({
                     </div>
                   )}
                 </div>
-                {errMsg && <p className="mt-1.5 text-footnote text-danger">{errMsg}</p>}
+                {errMsg && <p role="alert" className="mt-1.5 text-footnote text-danger">{errMsg}</p>}
               </li>
             );
           })}
@@ -748,7 +739,7 @@ function DownloadsWidget({
           <span className="icon-tile tile-orange">
             <DownloadIcon className="h-[18px] w-[18px]" />
           </span>
-          <h4 className="text-body font-semibold text-label">{t("chat.widgets.downloadsTitle")}</h4>
+          <h2 className="text-body font-semibold text-label">{t("chat.widgets.downloadsTitle")}</h2>
         </div>
         {widget.total_download_speed && (
           <span className="tag tag-gray tabular-nums">
@@ -848,6 +839,9 @@ function PlaybackWidget({ widget }: { widget: PlaybackData }) {
       ? `${widget.source_resolution} → ${widget.stream_resolution}`
       : widget.stream_resolution || widget.source_resolution || null;
 
+  const stateLabel = localizePlaybackState(widget.state, t);
+  const displayReasons = resolvePlaybackReasons(widget.reason_codes, widget.reasons, t);
+
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
       <div className="flex items-start justify-between gap-3">
@@ -856,11 +850,11 @@ function PlaybackWidget({ widget }: { widget: PlaybackData }) {
             <TvIcon className="h-[18px] w-[18px]" />
           </span>
           <div className="min-w-0">
-            <h4 className="truncate text-body font-semibold text-label" title={widget.title}>
+            <h2 className="truncate text-body font-semibold text-label" title={widget.title}>
               {widget.title}
-            </h4>
+            </h2>
             <p className="mt-0.5 text-footnote text-label-2">
-              {[widget.player, widget.state].filter(Boolean).join(" · ")}
+              {[widget.player, stateLabel].filter(Boolean).join(" · ")}
             </p>
           </div>
         </div>
@@ -883,9 +877,9 @@ function PlaybackWidget({ widget }: { widget: PlaybackData }) {
         </div>
       )}
 
-      {widget.reasons.length > 0 && (
+      {displayReasons.length > 0 && (
         <ul className="mt-2.5 list-disc space-y-1 pl-5 text-footnote text-label-2">
-          {widget.reasons.map((reason, idx) => (
+          {displayReasons.map((reason, idx) => (
             <li key={`${reason}-${idx}`}>{reason}</li>
           ))}
         </ul>
@@ -914,7 +908,15 @@ function SubtitlesStatusWidget({
   onActionPrompt?: (prompt: string) => void;
   disabled: boolean;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
+  const summaryNote = localizeSubtitleSummaryNote(
+    widget.summary_note_code,
+    widget.summary_note_params,
+    widget.summary_note,
+    t,
+    lang,
+  );
 
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
@@ -922,9 +924,9 @@ function SubtitlesStatusWidget({
         <PosterThumb src={widget.poster} alt={widget.title} />
 
         <div className="min-w-0 flex-1">
-          <h4 className="line-clamp-2 text-body font-semibold text-label" title={widget.title}>
+          <h2 className="line-clamp-2 text-body font-semibold text-label" title={widget.title}>
             {widget.title}
-          </h4>
+          </h2>
           <p className="mt-0.5 text-subhead text-label-2">
             {[
               widget.year,
@@ -976,8 +978,8 @@ function SubtitlesStatusWidget({
         </ul>
       )}
 
-      {widget.summary_note && (
-        <p className="mt-2.5 text-footnote text-label-2">{widget.summary_note}</p>
+      {summaryNote && (
+        <p className="mt-2.5 text-footnote text-label-2">{summaryNote}</p>
       )}
 
       {widget.requestable_count > 0 && onActionPrompt && (
@@ -1045,9 +1047,9 @@ function MediaTracksWidget({
           </span>
         )}
         <div className="min-w-0 flex-1">
-          <h4 className="line-clamp-2 text-body font-semibold text-label" title={widget.title}>
+          <h2 className="line-clamp-2 text-body font-semibold text-label" title={widget.title}>
             {widget.title}
-          </h4>
+          </h2>
           <p className="mt-0.5 text-subhead text-label-2">
             {[
               widget.year,
@@ -1090,7 +1092,7 @@ function MediaTracksWidget({
                 return (
                   <li key={`${track.language ?? "aud"}-${idx}`}>
                     <span className={`tag ${track.selected ? "tag-green" : "tag-gray"}`}>
-                      <span>{track.language || track.title || "Audio"}</span>
+                      <span>{localizeTrackLabel(track, "audio", t)}</span>
                       {meta && <span className="font-mono opacity-85">{meta}</span>}
                       {track.selected && (
                         <span className="opacity-85">
@@ -1128,7 +1130,7 @@ function MediaTracksWidget({
                 return (
                   <li key={`${track.language ?? "sub"}-${idx}`}>
                     <span className={`tag ${track.selected ? "tag-green" : "tag-gray"}`}>
-                      <span>{track.language || track.title || "Subtitles"}</span>
+                      <span>{localizeTrackLabel(track, "subtitle", t)}</span>
                       {details && <span className="opacity-85">({details})</span>}
                     </span>
                   </li>
@@ -1198,9 +1200,9 @@ function AdminSessionsWidget({
           <span className="icon-tile tile-blue">
             <TvIcon className="h-[18px] w-[18px]" />
           </span>
-          <h4 className="text-body font-semibold text-label">
+          <h2 className="text-body font-semibold text-label">
             {widget.title || t("chat.widgets.adminSessionsTitle", { defaultValue: "Live server streams" })}
-          </h4>
+          </h2>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="tag tag-gray tabular-nums">
@@ -1250,6 +1252,8 @@ function AdminSessionsWidget({
                 : diag?.is_transcoding
                   ? "tag-amber"
                   : "tag-green";
+            const stateLabel = localizePlaybackState(session.state, t);
+            const displayReasons = resolvePlaybackReasons(diag?.reason_codes, diag?.reasons, t);
 
             return (
               <li
@@ -1262,7 +1266,7 @@ function AdminSessionsWidget({
                       {userName} · {streamTitle}
                     </p>
                     <p className="mt-0.5 truncate text-footnote text-label-2">
-                      {[session.player || session.product, session.state, bwMbps]
+                      {[session.player || session.product, stateLabel, bwMbps]
                         .filter(Boolean)
                         .join(" · ")}
                     </p>
@@ -1297,9 +1301,9 @@ function AdminSessionsWidget({
                   </div>
                 )}
 
-                {diag?.reasons && diag.reasons.length > 0 && (
+                {displayReasons.length > 0 && (
                   <ul className="mt-2 list-disc space-y-0.5 pl-4 text-footnote text-label-2">
-                    {diag.reasons.map((r, rIdx) => (
+                    {displayReasons.map((r, rIdx) => (
                       <li key={`${r}-${rIdx}`}>{r}</li>
                     ))}
                   </ul>
@@ -1352,9 +1356,9 @@ function AdminHealthWidget({ widget }: { widget: AdminHealthData }) {
           <span className={`icon-tile ${hasAlerts ? "tile-amber" : "tile-green"}`}>
             <ServerIcon className="h-[18px] w-[18px]" />
           </span>
-          <h4 className="text-body font-semibold text-label">
+          <h2 className="text-body font-semibold text-label">
             {widget.title || t("chat.widgets.adminHealthTitle", { defaultValue: "Server health" })}
-          </h4>
+          </h2>
         </div>
         {counts && (
           <div className="flex flex-wrap gap-1.5">
@@ -1407,7 +1411,7 @@ function AdminHealthWidget({ widget }: { widget: AdminHealthData }) {
                 <li key={name}>
                   <span className={`tag ${tone}`}>
                     <span className="capitalize">{name}</span>
-                    <span className="opacity-85">· {label}</span>
+                    <span className="font-normal">· {label}</span>
                   </span>
                 </li>
               );
@@ -1538,10 +1542,10 @@ function AdminApprovalsWidget({
           <span className="icon-tile tile-amber">
             <ShieldIcon className="h-[18px] w-[18px]" />
           </span>
-          <h4 className="text-body font-semibold text-label">
+          <h2 className="text-body font-semibold text-label">
             {widget.title ||
               t("chat.widgets.adminApprovalsTitle", { defaultValue: "Pending approvals" })}
-          </h4>
+          </h2>
         </div>
         <span className="tag tag-amber tabular-nums">{items.length}</span>
       </div>
@@ -1658,9 +1662,14 @@ function WhatsNewWidget({
 }) {
   const { t, i18n } = useTranslation();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
+  const [showAllRecent, setShowAllRecent] = useState(false);
+  const [showAllUpcoming, setShowAllUpcoming] = useState(false);
   const recent = widget.recently_added ?? [];
   const upcoming = widget.upcoming ?? [];
+  const recentSlice = sliceWidgetItems(recent, showAllRecent);
+  const upcomingSlice = sliceWidgetItems(upcoming, showAllUpcoming);
   const totalCount = recent.length + upcoming.length;
+  const partialNotice = localizeWhatsNewPartial(widget.partial_sources, widget.partial, t);
 
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
@@ -1669,15 +1678,15 @@ function WhatsNewWidget({
           <span className="icon-tile tile-orange">
             <SparklesIcon className="h-[18px] w-[18px]" />
           </span>
-          <h4 className="text-body font-semibold text-label">
+          <h2 className="text-body font-semibold text-label">
             {t("chat.widgets.whatsNewTitle", { defaultValue: "New & coming soon" })}
-          </h4>
+          </h2>
         </div>
         {totalCount > 0 && <span className="tag tag-orange tabular-nums">{totalCount}</span>}
       </div>
 
-      {widget.partial && (
-        <p className="mt-2.5 text-footnote text-warning">{widget.partial}</p>
+      {partialNotice && (
+        <p className="mt-2.5 text-footnote text-warning">{partialNotice}</p>
       )}
 
       {totalCount === 0 ? (
@@ -1694,8 +1703,8 @@ function WhatsNewWidget({
                 {t("chat.widgets.recentlyAddedLabel", { defaultValue: "Recently added on Plex" })}
               </p>
               <ul className="group-list bg-surface-2">
-                {recent.slice(0, 8).map((item, idx) => {
-                  const title = item.title || "Unknown";
+                {recentSlice.visibleItems.map((item, idx) => {
+                  const title = item.title || t("chat.widgets.unknownTitle");
                   const addedText = formatShortDate(item.added_at, lang);
                   return (
                     <li
@@ -1743,6 +1752,31 @@ function WhatsNewWidget({
                   );
                 })}
               </ul>
+              {recentSlice.hasOverflow && (
+                <button
+                  type="button"
+                  aria-expanded={showAllRecent}
+                  onClick={() => setShowAllRecent((v) => !v)}
+                  className="btn min-h-[44px] w-full btn-gray justify-center gap-1.5 text-footnote"
+                >
+                  {showAllRecent ? (
+                    <>
+                      <ChevronUp className="h-3.5 w-3.5" />
+                      <span>{t("chat.widgets.showLessItems", { defaultValue: "Show less" })}</span>
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown className="h-3.5 w-3.5" />
+                      <span>
+                        {t("chat.widgets.showMoreItems", {
+                          count: recentSlice.hiddenCount,
+                          defaultValue: `Show ${recentSlice.hiddenCount} more`,
+                        })}
+                      </span>
+                    </>
+                  )}
+                </button>
+              )}
             </div>
           )}
 
@@ -1752,8 +1786,8 @@ function WhatsNewWidget({
                 {t("chat.widgets.upcomingLabel", { defaultValue: "Coming soon" })}
               </p>
               <ul className="group-list bg-surface-2">
-                {upcoming.slice(0, 8).map((item, idx) => {
-                  const title = item.title || "Unknown";
+                {upcomingSlice.visibleItems.map((item, idx) => {
+                  const title = item.title || t("chat.widgets.unknownTitle");
                   const dateText = formatShortDate(item.release_date, lang);
                   const epCode =
                     item.season != null && item.episode != null
@@ -1839,6 +1873,31 @@ function WhatsNewWidget({
                   );
                 })}
               </ul>
+              {upcomingSlice.hasOverflow && (
+                <button
+                  type="button"
+                  aria-expanded={showAllUpcoming}
+                  onClick={() => setShowAllUpcoming((v) => !v)}
+                  className="btn min-h-[44px] w-full btn-gray justify-center gap-1.5 text-footnote"
+                >
+                  {showAllUpcoming ? (
+                    <>
+                      <ChevronUp className="h-3.5 w-3.5" />
+                      <span>{t("chat.widgets.showLessItems", { defaultValue: "Show less" })}</span>
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown className="h-3.5 w-3.5" />
+                      <span>
+                        {t("chat.widgets.showMoreItems", {
+                          count: upcomingSlice.hiddenCount,
+                          defaultValue: `Show ${upcomingSlice.hiddenCount} more`,
+                        })}
+                      </span>
+                    </>
+                  )}
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -1858,7 +1917,9 @@ function PlaybackHistoryWidget({
 }) {
   const { t, i18n } = useTranslation();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
+  const [showAllItems, setShowAllItems] = useState(false);
   const items = widget.items ?? [];
+  const itemsSlice = sliceWidgetItems(items, showAllItems);
   const checkup = widget.checkup;
   const showTroubleshoot = Boolean((checkup || widget.had_transcode) && onActionPrompt);
 
@@ -1869,9 +1930,9 @@ function PlaybackHistoryWidget({
           <span className="icon-tile tile-blue">
             <HistoryIcon className="h-[18px] w-[18px]" />
           </span>
-          <h4 className="text-body font-semibold text-label">
+          <h2 className="text-body font-semibold text-label">
             {t("chat.widgets.playbackHistoryTitle", { defaultValue: "Recent playback history" })}
-          </h4>
+          </h2>
         </div>
         {items.length > 0 && <span className="tag tag-blue tabular-nums">{items.length}</span>}
       </div>
@@ -1929,41 +1990,68 @@ function PlaybackHistoryWidget({
           })}
         </p>
       ) : (
-        <ul className="group-list mt-3 bg-surface-2">
-          {items.slice(0, 8).map((item, idx) => {
-            const watchedText = formatShortDate(item.watched_at, lang);
-            const pct =
-              item.percent_complete != null && Number.isFinite(Number(item.percent_complete))
-                ? Math.round(Number(item.percent_complete))
-                : null;
-            return (
-              <li key={`${item.title}-${idx}`} className="px-3.5 py-2.5">
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <p className="min-w-0 flex-1 truncate text-subhead font-semibold text-label" title={item.title}>
-                    {item.title}
-                  </p>
-                  <span className={`tag shrink-0 ${item.is_transcoding ? "tag-amber" : "tag-green"}`}>
-                    {item.is_transcoding
-                      ? t("chat.widgets.transcoding")
-                      : t("chat.widgets.directPlay")}
-                  </span>
-                </div>
-                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-caption1 text-label-3">
-                  {item.player && <span className="text-label-2">{item.player}</span>}
-                  {pct != null && (
-                    <span>
-                      {t("chat.widgets.watchedProgress", {
-                        percent: pct,
-                        defaultValue: `${pct}% watched`,
-                      })}
+        <div className="mt-3 space-y-1.5">
+          <ul className="group-list bg-surface-2">
+            {itemsSlice.visibleItems.map((item, idx) => {
+              const watchedText = formatShortDate(item.watched_at, lang);
+              const pct =
+                item.percent_complete != null && Number.isFinite(Number(item.percent_complete))
+                  ? Math.round(Number(item.percent_complete))
+                  : null;
+              return (
+                <li key={`${item.title}-${idx}`} className="px-3.5 py-2.5">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <p className="min-w-0 flex-1 truncate text-subhead font-semibold text-label" title={item.title}>
+                      {item.title}
+                    </p>
+                    <span className={`tag shrink-0 ${item.is_transcoding ? "tag-amber" : "tag-green"}`}>
+                      {item.is_transcoding
+                        ? t("chat.widgets.transcoding")
+                        : t("chat.widgets.directPlay")}
                     </span>
-                  )}
-                  {watchedText && <span>{watchedText}</span>}
-                </div>
-              </li>
-            );
-          })}
-        </ul>
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-caption1 text-label-3">
+                    {item.player && <span className="text-label-2">{item.player}</span>}
+                    {pct != null && (
+                      <span>
+                        {t("chat.widgets.watchedProgress", {
+                          percent: pct,
+                          defaultValue: `${pct}% watched`,
+                        })}
+                      </span>
+                    )}
+                    {watchedText && <span>{watchedText}</span>}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+          {itemsSlice.hasOverflow && (
+            <button
+              type="button"
+              aria-expanded={showAllItems}
+              onClick={() => setShowAllItems((v) => !v)}
+              className="btn min-h-[44px] w-full btn-gray justify-center gap-1.5 text-footnote"
+            >
+              {showAllItems ? (
+                <>
+                  <ChevronUp className="h-3.5 w-3.5" />
+                  <span>{t("chat.widgets.showLessItems", { defaultValue: "Show less" })}</span>
+                </>
+              ) : (
+                <>
+                  <ChevronDown className="h-3.5 w-3.5" />
+                  <span>
+                    {t("chat.widgets.showMoreItems", {
+                      count: itemsSlice.hiddenCount,
+                      defaultValue: `Show ${itemsSlice.hiddenCount} more`,
+                    })}
+                  </span>
+                </>
+              )}
+            </button>
+          )}
+        </div>
       )}
 
       {showTroubleshoot && (
@@ -1995,10 +2083,12 @@ function PlaybackHistoryWidget({
 function AdminEscalationsWidget({
   widget,
   onActionPrompt,
+  resolvedEscalations,
   disabled,
 }: {
   widget: AdminEscalationsData;
   onActionPrompt?: (prompt: string) => void;
+  resolvedEscalations?: ReadonlyMap<string, ResolvedEscalationState>;
   disabled: boolean;
 }) {
   const { t, i18n } = useTranslation();
@@ -2019,10 +2109,10 @@ function AdminEscalationsWidget({
           <span className="icon-tile tile-violet">
             <BellIcon className="h-[18px] w-[18px]" />
           </span>
-          <h4 className="text-body font-semibold text-label">
+          <h2 className="text-body font-semibold text-label">
             {widget.title ||
               t("chat.widgets.adminEscalationsTitle", { defaultValue: "User escalations" })}
-          </h4>
+          </h2>
         </div>
         <span className="tag bg-violet/[0.16] text-violet tabular-nums">{items.length}</span>
       </div>
@@ -2034,10 +2124,13 @@ function AdminEscalationsWidget({
       ) : (
         <ul className="group-list mt-3 bg-surface-2">
           {items.map((item) => {
-            const isResolved = item.status.toLowerCase() === "resolved";
+            const { status: effectiveStatus, adminReply, isResolved } = mergeEscalationState(
+              item,
+              resolvedEscalations,
+            );
             const createdText = formatShortDate(item.created_at, lang);
-            const statusLabel = t(`chat.widgets.escalationStatus.${item.status.toLowerCase()}`, {
-              defaultValue: item.status,
+            const statusLabel = t(`chat.widgets.escalationStatus.${effectiveStatus.toLowerCase()}`, {
+              defaultValue: effectiveStatus,
             });
             return (
               <li key={item.id} className="px-3.5 py-3">
@@ -2050,15 +2143,15 @@ function AdminEscalationsWidget({
                   </div>
                   <div className="flex items-center gap-1.5">
                     {createdText && <span className="text-caption1 text-label-3">{createdText}</span>}
-                    <span className={`tag ${statusTagClass(item.status)}`}>{statusLabel}</span>
+                    <span className={`tag ${statusTagClass(effectiveStatus)}`}>{statusLabel}</span>
                   </div>
                 </div>
 
                 <p className="mt-1.5 text-footnote text-label-2">{item.summary}</p>
 
-                {item.admin_reply && (
+                {adminReply && (
                   <p className="mt-1.5 rounded-lg bg-fill px-2.5 py-1.5 text-caption1 text-label-2">
-                    {item.admin_reply}
+                    {adminReply}
                   </p>
                 )}
 
@@ -2120,10 +2213,10 @@ function AdminQuotasWidget({ widget }: { widget: AdminQuotasData }) {
           <span className="icon-tile tile-blue">
             <UserIcon className="h-[18px] w-[18px]" />
           </span>
-          <h4 className="text-body font-semibold text-label">
+          <h2 className="text-body font-semibold text-label">
             {widget.title ||
               t("chat.widgets.adminQuotasTitle", { defaultValue: "User request quotas" })}
-          </h4>
+          </h2>
         </div>
         <span className="tag tag-blue tabular-nums">{users.length}</span>
       </div>

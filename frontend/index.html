@@ -13,7 +13,7 @@
       content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
     />
     <meta name="theme-color" content="#141211" />
-    <meta name="description" content="Your Plex server's hub — ask questions, request content, find help." />
+    <meta name="description" content="Ο κόμβος του Plex server σου — κάνε ερωτήσεις, ζήτησε ταινίες και σειρές, βρες βοήθεια." />
     
     <!-- PWA & Mobile Web App Meta -->
     <link rel="manifest" href="/manifest.webmanifest" />
@@ -54,22 +54,29 @@
     <meta name="msapplication-TileColor" content="#141211" />
 
     <!--
-      Loaded non-blocking. MorpiceHub is a self-hosted PWA whose server sits on
-      the LAN: a render-blocking stylesheet from fonts.googleapis.com means
-      that whenever the WAN link is down, or behind a captive portal, the app
-      that is perfectly reachable still shows a blank screen until the font
-      request times out. The system stack in tailwind.config.js carries the
-      page until Inter arrives, and the swap is invisible at these sizes.
-      Apple devices never use it: the stack puts San Francisco first.
+      Loaded non-blocking and only on non-Apple devices. MorpiceHub is a
+      self-hosted PWA whose server sits on the LAN: a render-blocking stylesheet
+      from fonts.googleapis.com means that whenever the WAN link is down, or
+      behind a captive portal, the app that is perfectly reachable still shows a
+      blank screen until the font request times out. The system stack in
+      tailwind.config.js carries the page until Inter arrives, and the swap is
+      invisible at these sizes. Apple devices never use Inter because the stack
+      puts San Francisco first, so skip Google Fonts connections on Apple UAs.
     -->
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
-      rel="stylesheet"
-      media="print"
-      onload="this.media='all';this.onload=null"
-    />
+    <script>
+      if (!/iPhone|iPad|iPod|Macintosh/.test(navigator.userAgent)) {
+        var fontLink = document.createElement("link");
+        fontLink.rel = "stylesheet";
+        fontLink.href =
+          "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap";
+        fontLink.media = "print";
+        fontLink.onload = function () {
+          this.media = "all";
+          this.onload = null;
+        };
+        document.head.appendChild(fontLink);
+      }
+    </script>
     <noscript>
       <link
         href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"

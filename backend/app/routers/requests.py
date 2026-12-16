@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlmodel import Session, col, desc, select
 
@@ -47,7 +47,12 @@ from app.integrations.download_health import (
 from app.integrations.maintainerr import maintainerr
 from app.integrations.plex import plex
 from app.integrations.plex_discover import plex_discover
-from app.integrations.pulsarr import ensure_pulsarr_user_id, is_limited_for, pulsarr
+from app.integrations.pulsarr import (
+    ensure_pulsarr_user_id,
+    is_limited_for,
+    pulsarr,
+    resolve_pulsarr_user_id,
+)
 from app.integrations.qbittorrent import qbittorrent
 from app.models import RequestAudit, Role, SharedMutationAudit, User, ensure_utc
 from app.redaction import redact_secrets
@@ -732,7 +737,11 @@ async def _plex_has_title(title: str, year: int | None, media_type: str | None) 
     return False
 
 
-async def warm_plex_lookups(titles: list[str]) -> None:
+async def warm_plex_lookups(
+    titles: list[str],
+    *,
+    gate: asyncio.Semaphore | None = None,
+) -> None:
     """Prime the Plex search cache for titles the *arr index could not answer.
 
     `is_media_available_on_server` awaits Plex inline, once per row. Firing
@@ -745,10 +754,10 @@ async def warm_plex_lookups(titles: list[str]) -> None:
     if not pending:
         return
 
-    gate = asyncio.Semaphore(6)
+    sem = gate or asyncio.Semaphore(6)
 
     async def warm(title: str) -> None:
-        async with gate:
+        async with sem:
             try:
                 await plex.search(title, limit=5)
             except Exception:
@@ -1105,6 +1114,7 @@ def _resolve_held_reason(
 
 @router.get("/me")
 async def get_my_requests(
+    limit: int | None = Query(default=None, ge=1),
     user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
@@ -1119,28 +1129,25 @@ async def get_my_requests(
     plex_token = decrypt_token(user.plex_token_encrypted)
     is_admin = getattr(user, "role", None) in {Role.ADMIN, "admin"}
     username = (user.username or "").strip().lower()
+    existing_pulsarr_uid = (
+        str(user.pulsarr_user_id) if getattr(user, "pulsarr_user_id", None) else None
+    )
 
-    # Resolve Pulsarr mapping sequentially before any concurrent work on `session`.
-    pulsarr_uid = await ensure_pulsarr_user_id(user, session)
-
-    # 1. Fetch user's RequestAudit records from DB
-    audit_records = session.exec(
+    # 1. Fetch user's RequestAudit records from DB (serialized on `session`)
+    audit_stmt = (
         select(RequestAudit)
         .where(RequestAudit.user_id == user.id)
         .order_by(desc(col(RequestAudit.created_at)), desc(col(RequestAudit.id)))
-    ).all()
+    )
+    if isinstance(limit, int) and limit > 0:
+        audit_stmt = audit_stmt.limit(limit)
+    audit_records = session.exec(audit_stmt).all()
 
-    # 2. Fetch active qBittorrent download telemetry for this user
+    # 2. Fetch downloads, queues, user tags, the shared availability index,
+    #    the watchlist, and Pulsarr quota resolution all concurrently in one gather.
+    #    Keep SQLAlchemy `session` untouched inside the concurrent batch; any
+    #    newly discovered `user.pulsarr_user_id` is persisted after the gather.
     active_downloads: list[dict] = []
-    try:
-        dl_telemetry = await get_filtered_download_telemetry(user)
-        if dl_telemetry.get("available"):
-            active_downloads = dl_telemetry.get("downloads", [])
-    except Exception as exc:
-        log.warning("Download telemetry unavailable for %s: %s", user.username, exc)
-
-    # 3. Queues, user tags, the shared availability index, the watchlist and
-    #    Pulsarr quota summary all at once.
     radarr_queue: list[dict] = []
     radarr_user_tags: set[int] = set()
     sonarr_queue: list[dict] = []
@@ -1148,9 +1155,25 @@ async def get_my_requests(
     availability: _AvailabilityIndex | None = None
     watchlist_items: list[dict] = []
     limit_summary: dict[str, Any] | None = None
+    resolved_pulsarr_uid: str | None = None
 
-    tasks: list[Any] = []
-    task_keys: list[str] = []
+    async def _fetch_pulsarr_quota() -> tuple[str | None, dict[str, Any] | None]:
+        # Session-free lookup: this runs inside the gather below, so the
+        # discovered id is persisted on `session` only after the gather.
+        pid = existing_pulsarr_uid or await resolve_pulsarr_user_id(user)
+        discovered_pid = pid if pid and not existing_pulsarr_uid else None
+        if not pid:
+            return None, None
+        try:
+            summary = await pulsarr.get_user_limit_summary(pid)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Failed to fetch quota for %s: %s", user.username, exc)
+            return discovered_pid, None
+        return discovered_pid, summary
+
+    tasks: list[Any] = [get_filtered_download_telemetry(user)]
+    task_keys: list[str] = ["downloads"]
+
     if radarr.configured:
         tasks.extend([radarr.get_queue(), radarr.get_user_tag_ids(username)])
         task_keys.extend(["radarr_queue", "radarr_user_tags"])
@@ -1165,16 +1188,22 @@ async def get_my_requests(
         tasks.append(plex_discover.get_watchlist(plex_token))
         task_keys.append("watchlist")
 
-    if pulsarr.configured and pulsarr_uid:
-        tasks.append(pulsarr.get_user_limit_summary(pulsarr_uid))
+    if pulsarr.configured:
+        tasks.append(_fetch_pulsarr_quota())
         task_keys.append("quota")
 
     results = await asyncio.gather(*tasks, return_exceptions=True)
     for key, res in zip(task_keys, results):
         if isinstance(res, Exception):
-            log.warning("Failed to fetch %s for %s: %s", key, user.username, res)
+            if key == "downloads":
+                log.warning("Download telemetry unavailable for %s: %s", user.username, res)
+            else:
+                log.warning("Failed to fetch %s for %s: %s", key, user.username, res)
             continue
-        if key == "radarr_queue" and isinstance(res, list):
+        if key == "downloads" and isinstance(res, dict):
+            if res.get("available"):
+                active_downloads = res.get("downloads", [])
+        elif key == "radarr_queue" and isinstance(res, list):
             radarr_queue = res
         elif key == "radarr_user_tags" and isinstance(res, set):
             radarr_user_tags = res
@@ -1186,8 +1215,28 @@ async def get_my_requests(
             availability = res
         elif key == "watchlist" and isinstance(res, list):
             watchlist_items = res
-        elif key == "quota" and isinstance(res, dict):
-            limit_summary = res
+        elif key == "quota" and isinstance(res, tuple):
+            discovered_pid, summary = res
+            if discovered_pid:
+                resolved_pulsarr_uid = discovered_pid
+            if isinstance(summary, dict):
+                limit_summary = summary
+
+    if resolved_pulsarr_uid:
+        try:
+            user.pulsarr_user_id = resolved_pulsarr_uid
+            session.add(user)
+            session.commit()
+        except Exception as exc:  # noqa: BLE001 - best-effort user resolution
+            log.warning(
+                "Could not persist Pulsarr user id for %s: %s",
+                getattr(user, "username", "?"),
+                exc,
+            )
+            try:
+                session.rollback()
+            except Exception:  # noqa: BLE001
+                pass
 
     # If the index could not be built, hand the loops an empty one rather than
     # None: None makes each row try to rebuild it, so one Radarr outage would
@@ -1197,12 +1246,21 @@ async def get_my_requests(
         availability = _AvailabilityIndex()
 
     # Anything the *arr libraries already know about needs no Plex round-trip;
-    # the rest are fetched together so the inline checks below hit cache.
+    # the rest (audit records, active/unmatched downloads, and watchlist items)
+    # are fetched together so the inline checks below hit cache.
+    dl_lookup_titles: list[str] = []
+    for dl in active_downloads:
+        dl_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or ""
+        dl_lookup_title = dl.get("base_title") or _strip_episode_suffix(dl_name) or dl_name
+        if dl_lookup_title:
+            dl_lookup_titles.append(dl_lookup_title)
+
     await warm_plex_lookups(
         [
             title
             for title in (
                 [a.title for a in audit_records]
+                + dl_lookup_titles
                 + [w.get("title") or "" for w in watchlist_items]
             )
             if title and not availability.has(title)
@@ -1232,6 +1290,7 @@ async def get_my_requests(
             user_sonarr_queue.append(s)
 
     # Process RequestAudit records first
+    audits_updated = False
     for audit in audit_records:
         norm_title = _normalize_title(audit.title)
         dedup_key = str(audit.external_id) if audit.external_id else norm_title
@@ -1303,7 +1362,7 @@ async def get_my_requests(
                 if audit.result != "completed":
                     audit.result = "completed"
                     session.add(audit)
-                    session.commit()
+                    audits_updated = True
             else:
                 # Check active downloads first (especially for partial TV shows)
                 for dl in unmatched_dls:
@@ -1347,7 +1406,7 @@ async def get_my_requests(
                         if audit.result != "completed":
                             audit.result = "completed"
                             session.add(audit)
-                            session.commit()
+                            audits_updated = True
                     else:
                         status_val = "queued"
 
@@ -1418,6 +1477,9 @@ async def get_my_requests(
                 **_stuck_fields(stuck_source, is_admin=is_admin),
             }
         )
+
+    if audits_updated:
+        session.commit()
 
     # Add active downloads that weren't in audit records
     for dl in unmatched_dls:
@@ -1588,16 +1650,26 @@ async def get_my_requests(
             }
         )
 
-    completed_titles = [
-        it["title"]
-        for it in items
-        if (it.get("status") == "completed" or it.get("has_file")) and it.get("title")
-    ][:25]
+    completed_titles = list(
+        dict.fromkeys(
+            it["title"]
+            for it in items
+            if (it.get("status") == "completed" or it.get("has_file")) and it.get("title")
+        )
+    )
     if completed_titles and plex.configured and settings.plex_machine_id:
-        await warm_plex_lookups(completed_titles)
+        plex_gate = asyncio.Semaphore(6)
+        await warm_plex_lookups(completed_titles, gate=plex_gate)
+
+        async def _bounded_resolve_plex_url(
+            title: str, year: int | None, media_type: str | None
+        ) -> str | None:
+            async with plex_gate:
+                return await _resolve_plex_url(title, year, media_type)
+
         urls = await asyncio.gather(
             *(
-                _resolve_plex_url(it["title"], it.get("year"), it.get("media_type"))
+                _bounded_resolve_plex_url(it["title"], it.get("year"), it.get("media_type"))
                 if (it.get("status") == "completed" or it.get("has_file"))
                 else _none()
                 for it in items
@@ -1746,11 +1818,13 @@ async def create_request(
         if quota_exceeded
         else ("already_available" if is_available else "watchlist_submitted")
     )
+    message_key = f"requests.reasons.{reason_code}"
 
     return {
         "ok": True,
         "status": "ok",
         "reason_code": reason_code,
+        "message_key": message_key,
         "message": "Request submitted to Plex Watchlist",
         "request_id": audit.id,
         "request": {
@@ -2050,11 +2124,13 @@ async def trigger_auto_search(
                 )
                 status_str = "watchlist_only"
 
+            blocked_reason = "quota_exceeded" if blocked_by_limit else "watchlist_only"
             return {
                 "ok": False,
                 "status": status_str,
-                "reason_code": "quota_exceeded" if blocked_by_limit else "watchlist_only",
-                "error_code": "quota_exceeded" if blocked_by_limit else "watchlist_only",
+                "reason_code": blocked_reason,
+                "error_code": blocked_reason,
+                "message_key": f"requests.reasons.{blocked_reason}",
                 "blocked_by_limit": blocked_by_limit,
                 "quota": limit_summary,
                 "created_new": False,
@@ -2148,6 +2224,25 @@ async def trigger_auto_search(
             if is_ok
             else "auto_search_failed"
         )
+        known_reason_keys = {
+            "watchlist_submitted",
+            "already_available",
+            "quota_exceeded",
+            "watchlist_only",
+            "added_and_searched",
+            "added_to_library",
+            "search_dispatched",
+            "already_in_library",
+        }
+        if is_ok:
+            if reason_code in known_reason_keys:
+                message_key = f"requests.reasons.{reason_code}"
+            else:
+                message_key = (
+                    "requests.kickstartCreated" if created_new else "requests.kickstartDispatched"
+                )
+        else:
+            message_key = "requests.errors.auto_search_failed"
         monitored_val = bool(res["monitored"]) if "monitored" in res else is_ok
 
         if hasattr(build_availability_index, "cache_clear"):
@@ -2162,6 +2257,7 @@ async def trigger_auto_search(
             "status": "success" if is_ok else "error",
             "reason_code": reason_code,
             "error_code": None if is_ok else "auto_search_failed",
+            "message_key": message_key,
             "created_new": created_new,
             "command_sent": command_sent,
             "command_name": cmd_name if is_ok else None,
@@ -2271,7 +2367,12 @@ async def cancel_request(
             )
 
         if audit.result == "cancelled":
-            return {"ok": True, "status": "cancelled", "message": "Already cancelled"}
+            return {
+                "ok": True,
+                "status": "cancelled",
+                "message_key": "requests.alreadyCancelled",
+                "message": "Already cancelled",
+            }
 
         # Check if already completed/available on the server
         is_avail = await is_media_available_on_server(
@@ -2329,7 +2430,13 @@ async def cancel_request(
         session.add(audit)
         session.commit()
 
-        return {"ok": True, "id": str(audit.id), "status": "cancelled"}
+        return {
+            "ok": True,
+            "id": str(audit.id),
+            "status": "cancelled",
+            "message_key": "requests.cancelSuccess",
+            "message": "Request cancelled.",
+        }
 
     # If the request was a direct download item (dl-<hash>)
     if request_id.startswith("dl-"):
@@ -2414,7 +2521,13 @@ async def cancel_request(
 
         if cancelled_something:
             session.commit()
-            return {"ok": True, "id": request_id, "status": "cancelled"}
+            return {
+                "ok": True,
+                "id": request_id,
+                "status": "cancelled",
+                "message_key": "requests.cancelSuccess",
+                "message": "Request cancelled.",
+            }
 
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Download not found.")
 
@@ -2439,7 +2552,13 @@ async def cancel_request(
                 a.result = "cancelled"
                 session.add(a)
             session.commit()
-            return {"ok": True, "id": request_id, "status": "cancelled"}
+            return {
+                "ok": True,
+                "id": request_id,
+                "status": "cancelled",
+                "message_key": "requests.cancelSuccess",
+                "message": "Request cancelled.",
+            }
         except Exception as exc:
             log.error(
                 "Failed to remove rating_key=%s from Plex watchlist during cancel for user %s: %s",

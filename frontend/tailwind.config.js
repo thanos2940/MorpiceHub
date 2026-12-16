@@ -36,7 +36,7 @@ export default {
         label: {
           DEFAULT: "#ebe5de", // label
           2: "rgb(235 229 222 / 0.70)", // secondaryLabel (>= 7:1 on canvas/surface)
-          3: "rgb(235 229 222 / 0.56)", // tertiaryLabel, placeholders (>= 4.8:1 AA on dark surfaces)
+          3: "rgb(235 229 222 / 0.60)", // tertiaryLabel, placeholders (>= 4.5:1 AA across nested dark surfaces)
         },
         sep: "rgb(255 248 240 / 0.08)", // separator (hairlines)
         fill: {
@@ -60,11 +60,13 @@ export default {
         },
         info: "#96b6dd",
         violet: "#b1a7e3",
-        // Control surfaces for segmented thumbs and toggle switch knobs.
+        // Control surfaces for segmented thumbs, toggle switch knobs, borders, and focus rings.
         control: {
           thumb: "#5a4c41",
           knob: "#f4efe9",
+          border: "rgb(235 229 222 / 0.45)", // resting control boundaries (>= 3:1 WCAG AA non-text)
         },
+        "focus-ring": "#eba676", // keyboard & pointer focus ring (>= 5:1 on dark controls)
 
         // Warm Roasted Espresso Palette
         cocoa: {
@@ -340,6 +342,22 @@ export default {
           from: { opacity: "0", transform: "translateY(-120%) scale(0.96)" },
           to: { opacity: "1", transform: "none" },
         },
+        "stagger-in": {
+          from: { opacity: "0", transform: "translateY(10px)" },
+          to: { opacity: "1", transform: "none" },
+        },
+        "toast-in": {
+          from: { opacity: "0", transform: "translateY(-48px) scale(0.95)" },
+          to: { opacity: "1", transform: "none" },
+        },
+        "toast-out": {
+          from: { opacity: "1", transform: "translateY(var(--toast-drag, 0px)) scale(1)" },
+          to: { opacity: "0", transform: "translateY(-48px) scale(0.95)" },
+        },
+        "toast-progress": {
+          from: { transform: "scaleX(1)" },
+          to: { transform: "scaleX(0)" },
+        },
       },
       animation: {
         "fade-up": "fade-up 0.45s cubic-bezier(0.16, 1, 0.3, 1) both",
@@ -367,6 +385,10 @@ export default {
         "dialog-out": "dialog-out 0.2s cubic-bezier(0.32, 0.72, 0, 1) both",
         "fade-out": "fade-out 0.25s cubic-bezier(0.32, 0.72, 0, 1) both",
         "banner-in": "banner-in 0.5s cubic-bezier(0.32, 0.72, 0, 1) both",
+        "stagger-in": "stagger-in 0.32s cubic-bezier(0.22, 1, 0.36, 1) backwards",
+        "toast-in": "toast-in 0.32s cubic-bezier(0.16, 1, 0.3, 1) backwards",
+        "toast-out": "toast-out 0.24s cubic-bezier(0.32, 0.72, 0, 1) both",
+        "toast-progress": "toast-progress 5s linear forwards",
       },
     },
   },

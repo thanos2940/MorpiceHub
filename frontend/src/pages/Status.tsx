@@ -5,6 +5,7 @@ import { Link, useNavigate } from "react-router-dom";
 import {
   api,
   ApiError,
+  isAbortError,
   peekApiCache,
   subscribeApiCache,
   type AdminOverview,
@@ -30,6 +31,7 @@ import { StuckBadge, useStuckCopy } from "../components/StuckNotice";
 import { Toast, type ToastData } from "../components/Toast";
 import { usePolling } from "../hooks/usePolling";
 import { getCleanMediaTitle, humanTimeLeft } from "../utils/media";
+import { localizeDownloadState, localizeSessionState } from "../utils/statusMappers";
 
 const POLL_INTERVAL = 10_000;
 const IDLE_POLL_INTERVAL = 45_000;
@@ -108,16 +110,25 @@ export default function StatusPage() {
     };
   }, []);
 
-  const poll = useCallback(async (force = false) => {
-    const opts = force ? { force: true } : undefined;
+  const poll = useCallback(async (forceOrSignal?: boolean | AbortSignal) => {
+    const force = forceOrSignal === true;
+    const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
+    const opts = force || signal ? { force, signal } : undefined;
     const [statusRes, overviewRes, dlRes] = await Promise.allSettled([
       api.serverStatus(opts),
       api.adminOverview(opts),
       api.adminDownloads(opts),
     ]);
 
+    if (signal?.aborted) return;
+
+    const nonAbortResults = [statusRes, overviewRes, dlRes].filter(
+      (r) => !(r.status === "rejected" && isAbortError(r.reason)),
+    );
+    if (nonAbortResults.length === 0) return;
+
     setUnreachable(
-      [statusRes, overviewRes, dlRes].every((r) => r.status === "rejected"),
+      nonAbortResults.every((r) => r.status === "rejected"),
     );
 
     if (statusRes.status === "fulfilled") {
@@ -254,7 +265,10 @@ export default function StatusPage() {
       <div className="stagger mx-auto w-full max-w-3xl space-y-8 px-5 sm:px-6 lg:px-8">
         {/* 1. Owner Server Health Summary + Expanded Live Metrics */}
         <section className="space-y-4">
-          <div className="rounded-card bg-surface p-4 sm:p-5">
+          <div
+            role={unreachable || !isOnline ? "alert" : "status"}
+            className="rounded-card bg-surface p-4 sm:p-5"
+          >
             <div className="flex items-center gap-4">
               <span className={`icon-tile h-12 w-12 rounded-[14px] ${toneTile}`}>
                 {!isOnline || isDegraded ? (
@@ -299,30 +313,38 @@ export default function StatusPage() {
                 : !isOnline
                   ? t("status.unavailable")
                   : isDegraded
-                    ? `${loadLabel} · ${load?.transcode_count ?? 0} transcodes`
+                    ? `${loadLabel} · ${t("status.transcodesCount", { count: load?.transcode_count ?? 0 })}`
                     : t("status.serverOperationalSub")}
             </p>
 
             {overview && (
-              <div className="mt-4 flex flex-wrap gap-2 gap-y-2.5 border-t border-sep pt-3.5">
+              <div className="mt-4 flex flex-wrap items-center gap-x-2 gap-y-0 border-t border-sep pt-1.5">
                 <Link
                   to="/admin?tab=escalations"
-                  className={`tag hit-44 h-7 px-3 ${
-                    overview.open_escalations > 0 ? "tag-amber" : "tag-gray"
-                  }`}
+                  className="inline-flex min-h-[44px] min-w-[44px] items-center rounded-full"
                 >
-                  {t("admin.ops.openEscalationsChip", { count: overview.open_escalations })}
+                  <span
+                    className={`tag h-7 px-3 ${
+                      overview.open_escalations > 0 ? "tag-amber" : "tag-gray"
+                    }`}
+                  >
+                    {t("admin.ops.openEscalationsChip", { count: overview.open_escalations })}
+                  </span>
                 </Link>
                 <Link
                   to="/admin?tab=approvals"
-                  className={`tag hit-44 h-7 px-3 ${
-                    overview.pending_approvals > 0 ? "tag-orange" : "tag-gray"
-                  }`}
+                  className="inline-flex min-h-[44px] min-w-[44px] items-center rounded-full"
                 >
-                  {t("admin.ops.pendingApprovalsChip", { count: overview.pending_approvals })}
+                  <span
+                    className={`tag h-7 px-3 ${
+                      overview.pending_approvals > 0 ? "tag-orange" : "tag-gray"
+                    }`}
+                  >
+                    {t("admin.ops.pendingApprovalsChip", { count: overview.pending_approvals })}
+                  </span>
                 </Link>
                 <span
-                  className={`tag h-7 px-3 ${
+                  className={`tag my-2 h-7 px-3 ${
                     overview.stuck_downloads > 0 ? "tag-red" : "tag-gray"
                   }`}
                 >
@@ -343,7 +365,9 @@ export default function StatusPage() {
                 label={t("status.streams")}
                 value={String(load.stream_count)}
                 subtext={
-                  load.direct_play_count > 0 ? `${load.direct_play_count} Direct Play` : undefined
+                  load.direct_play_count > 0
+                    ? t("status.directPlayCount", { count: load.direct_play_count })
+                    : undefined
                 }
               />
               <StatCard
@@ -378,29 +402,40 @@ export default function StatusPage() {
             <div className="rounded-card bg-surface p-4 sm:p-5">
               <h3 className="text-subhead font-semibold text-label">{t("status.servicesTitle")}</h3>
               <div className="mt-3 flex flex-wrap gap-2">
-                {Object.entries(integrations).map(([name, state]) => (
-                  <span
-                    key={name}
-                    className={`tag h-8 gap-2 px-3 text-footnote capitalize ${
-                      !state.configured
-                        ? "tag-gray"
-                        : state.reachable
-                          ? "tag-green"
-                          : "tag-red"
-                    }`}
-                  >
+                {Object.entries(integrations).map(([name, state]) => {
+                  const statusKey = !state.configured
+                    ? "unconfigured"
+                    : state.reachable
+                      ? "reachable"
+                      : "unreachable";
+                  const statusText = t(`status.integrationState.${statusKey}`);
+                  return (
                     <span
-                      className={`h-2 w-2 rounded-full ${
+                      key={name}
+                      title={`${name} — ${statusText}`}
+                      className={`tag h-8 gap-1.5 px-3 text-footnote capitalize ${
                         !state.configured
-                          ? "bg-label-3"
+                          ? "tag-gray"
                           : state.reachable
-                            ? "bg-positive"
-                            : "bg-danger"
+                            ? "tag-green"
+                            : "tag-red"
                       }`}
-                    />
-                    {name}
-                  </span>
-                ))}
+                    >
+                      {!state.configured ? (
+                        <span
+                          aria-hidden="true"
+                          className="h-2.5 w-2.5 shrink-0 rounded-full border-[1.5px] border-current opacity-70"
+                        />
+                      ) : state.reachable ? (
+                        <CheckIcon className="h-3.5 w-3.5 shrink-0 [stroke-width:2.5]" />
+                      ) : (
+                        <AlertIcon className="h-3.5 w-3.5 shrink-0 [stroke-width:2.2]" />
+                      )}
+                      <span>{name}</span>
+                      <span className="sr-only"> — {statusText}</span>
+                    </span>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -416,11 +451,11 @@ export default function StatusPage() {
                       : 0;
                   return (
                     <div key={disk.path} className="space-y-1.5 rounded-[14px] bg-surface-2 p-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-subhead font-semibold text-label">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="min-w-0 break-all font-mono text-subhead font-semibold text-label">
                           {disk.path}
                         </span>
-                        <span className={`tag ${disk.low ? "tag-red" : "tag-gray"} tabular-nums`}>
+                        <span className={`tag tag-wrap ${disk.low ? "tag-red" : "tag-gray"} tabular-nums`}>
                           {t("status.diskFree", { free: disk.free_gb, total: disk.total_gb })}
                         </span>
                       </div>
@@ -468,12 +503,12 @@ export default function StatusPage() {
 
         {/* 2. All Active User Streams */}
         <section>
-          <div className="flex items-center justify-between gap-3 pb-3">
-            <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 pb-3">
+            <div className="flex min-w-0 items-center gap-2">
               <h2 className="section-title pb-0">{t("status.allStreamsTitle")}</h2>
-              {sessions.length > 0 && <span className="tag tag-orange">{sessions.length}</span>}
+              {sessions.length > 0 && <span className="tag tag-orange shrink-0">{sessions.length}</span>}
             </div>
-            <Link to="/guides/playback-quality" className="btn btn-plain -mr-2 shrink-0 text-subhead">
+            <Link to="/guides/playback-quality" className="btn btn-plain text-subhead">
               {t("status.qualityGuide")}
             </Link>
           </div>
@@ -581,13 +616,15 @@ function StatCard({
   subtext?: string;
 }) {
   return (
-    <div className="rounded-card bg-surface p-4">
-      <p className="truncate text-footnote font-medium text-label-2">{label}</p>
-      <p className={`mt-1 truncate text-title1 font-bold tabular-nums ${tone ?? "text-label"}`}>
+    <div className="min-w-0 rounded-card bg-surface p-4">
+      <p className="break-words text-footnote font-medium text-label-2">{label}</p>
+      <p className={`mt-1 break-words text-title1 font-bold tabular-nums ${tone ?? "text-label"}`}>
         {value}
         {unit && <span className="ml-1 text-subhead font-medium text-label-2">{unit}</span>}
       </p>
-      {subtext && <p className="mt-0.5 truncate text-footnote text-label-3">{subtext}</p>}
+      {subtext && (
+        <p className="mt-0.5 line-clamp-2 break-words text-footnote text-label-3">{subtext}</p>
+      )}
     </div>
   );
 }
@@ -668,7 +705,7 @@ function SessionCard({
       <div className="mt-4">
         <div className="flex items-center justify-between text-footnote text-label-2">
           <span>{t("status.watchedPercent", { percent: session.progress_percent })}</span>
-          <span className="capitalize">{session.state}</span>
+          <span>{localizeSessionState(session.state, t)}</span>
         </div>
         <progress
           className={`hub-progress mt-1.5 ${isDirect ? "hub-progress-ok" : "hub-progress-warn"}`}
@@ -727,24 +764,7 @@ function AdminDownloadCard({
         ? "tag-red"
         : "tag-amber";
 
-  const stateLabel =
-    download.state === "downloading"
-      ? t("status.stateDownloading")
-      : download.state === "stalled"
-        ? t("status.stateStalled")
-        : download.state === "paused"
-          ? t("status.statePaused")
-          : download.state === "queued"
-            ? t("status.stateQueued")
-            : download.state === "checking"
-              ? t("status.stateChecking")
-              : download.state === "seeding"
-                ? t("status.stateSeeding")
-                : download.state === "completed"
-                  ? t("status.stateCompleted")
-                  : download.state === "error"
-                    ? t("status.stateError")
-                    : download.state;
+  const stateLabel = localizeDownloadState(download.state, t);
 
   const timeLeft = humanTimeLeft(download.eta, lang);
   const cleanTitle = getCleanMediaTitle(download);

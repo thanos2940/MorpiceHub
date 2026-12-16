@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
@@ -10,6 +10,7 @@ import { humanEtaLabel } from "../utils/media";
 import {
   api,
   ApiError,
+  isAbortError,
   NetworkError,
   peekApiCache,
   subscribeApiCache,
@@ -70,7 +71,24 @@ const ACTIVE_SUB_STATES = new Set([
 
 const DONE_SUB_STATES = new Set(["available", "completed", "complete"]);
 
-function normalizeTitleKey(value: string | null | undefined): string {
+export type SubtitleIndex = Map<string, SubtitleRequestItem[]>;
+
+const requestDateFormatters = new Map<string, Intl.DateTimeFormat>();
+
+export function formatRequestDate(iso: string, lang: "el" | "en"): string {
+  const locale = lang === "el" ? "el-GR" : "en-US";
+  let fmt = requestDateFormatters.get(locale);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(locale, {
+      month: "short",
+      day: "numeric",
+    });
+    requestDateFormatters.set(locale, fmt);
+  }
+  return fmt.format(new Date(iso));
+}
+
+export function normalizeTitleKey(value: string | null | undefined): string {
   return (value ?? "")
     .toLowerCase()
     .replace(/\(\s*(?:19|20)\d{2}\s*\)/g, "")
@@ -78,35 +96,48 @@ function normalizeTitleKey(value: string | null | undefined): string {
     .trim();
 }
 
-function matchSubtitleStatusForCard(
+export function buildSubtitleIndex(mySubs: SubtitleRequestItem[]): SubtitleIndex {
+  const index: SubtitleIndex = new Map();
+  for (const sub of mySubs) {
+    const key = `${sub.media_type}::${normalizeTitleKey(sub.title)}`;
+    let bucket = index.get(key);
+    if (!bucket) {
+      bucket = [];
+      index.set(key, bucket);
+    }
+    bucket.push(sub);
+  }
+  return index;
+}
+
+export function matchSubtitleStatusForCard(
   item: UserRequestItem,
-  mySubs: SubtitleRequestItem[],
+  subtitleIndex: SubtitleIndex,
 ): CardSubtitleState | null {
   const mediaType = item.media_type === "movie" ? "movie" : "show";
-  const norm = normalizeTitleKey(item.title);
-  const matches = mySubs.filter((sub) => {
-    if (sub.media_type !== mediaType) return false;
-    if (normalizeTitleKey(sub.title) !== norm) return false;
+  const bucket = subtitleIndex.get(`${mediaType}::${normalizeTitleKey(item.title)}`);
+  if (!bucket || bucket.length === 0) return null;
+
+  let hasDone = false;
+  for (const sub of bucket) {
     if (item.year != null && sub.year != null && Math.abs(item.year - sub.year) > 1) {
-      return false;
+      continue;
     }
     if (mediaType === "show" && item.season != null && !sub.whole_show) {
-      if (sub.seasons?.length) return sub.seasons.includes(item.season);
-      if (sub.season != null) return sub.season === item.season;
+      if (sub.seasons?.length) {
+        if (!sub.seasons.includes(item.season)) continue;
+      } else if (sub.season != null) {
+        if (sub.season !== item.season) continue;
+      }
     }
-    return true;
-  });
-
-  if (matches.some((m) => ACTIVE_SUB_STATES.has(m.status))) {
-    return "in_progress";
+    if (ACTIVE_SUB_STATES.has(sub.status)) {
+      return "in_progress";
+    }
+    if (mediaType === "movie" && DONE_SUB_STATES.has(sub.status)) {
+      hasDone = true;
+    }
   }
-  if (
-    mediaType === "movie" &&
-    matches.some((m) => DONE_SUB_STATES.has(m.status))
-  ) {
-    return "available";
-  }
-  return null;
+  return hasDone ? "available" : null;
 }
 
 function isIdleDownloadSpeed(speed: string | number | null | undefined): boolean {
@@ -333,41 +364,53 @@ export default function RequestsPage() {
   // is actually looking at.
   const searchSeqRef = useRef(0);
 
-  const fetchMySubtitles = useCallback(async (force = false) => {
+  const fetchMySubtitles = useCallback(async (forceOrSignal?: boolean | AbortSignal) => {
+    const force = forceOrSignal === true;
+    const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
     try {
-      const res = await api.mySubtitles(force ? { force: true } : undefined);
+      const res = await api.mySubtitles(force || signal ? { force, signal } : undefined);
+      if (signal?.aborted) return;
       setSubtitlesConfigured(res.configured);
       setMySubtitles(res.requests ?? []);
-    } catch {
+    } catch (err) {
+      if (isAbortError(err)) return;
       /* Subtitle status is supplementary on the Requests page. */
     }
   }, []);
 
-  const fetchLeavingSoon = useCallback(async (force = false) => {
+  const fetchLeavingSoon = useCallback(async (forceOrSignal?: boolean | AbortSignal) => {
+    const force = forceOrSignal === true;
+    const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
     try {
-      const res = await api.leavingSoon(force ? { force: true } : undefined);
+      const res = await api.leavingSoon(force || signal ? { force, signal } : undefined);
+      if (signal?.aborted) return;
       setLeavingConfigured(Boolean(res.configured));
       setLeavingItems(res.items ?? []);
-    } catch {
+    } catch (err) {
+      if (isAbortError(err)) return;
       /* Leaving Soon is supplementary on the Requests page. */
     } finally {
-      setLeavingLoading(false);
+      if (!signal?.aborted) setLeavingLoading(false);
     }
   }, []);
 
-  const fetchMyRequests = useCallback(async (force = false) => {
+  const fetchMyRequests = useCallback(async (forceOrSignal?: boolean | AbortSignal) => {
+    const force = forceOrSignal === true;
+    const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
     try {
-      const res = await api.myRequests(force ? { force: true } : undefined);
+      const res = await api.myRequests(force || signal ? { force, signal } : undefined);
+      if (signal?.aborted) return;
       setRequests(res.requests);
       setQuota(res.quota ?? null);
       setRemovedWatchlistKeys({});
       setLoadFailed(false);
     } catch (err) {
+      if (isAbortError(err)) return;
       console.warn("Could not fetch user requests:", err);
       // Otherwise a failed load looks exactly like "you have no requests".
       setLoadFailed(true);
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, []);
 
@@ -460,12 +503,15 @@ export default function RequestsPage() {
   useEffect(() => {
     const trimmed = query.trim();
     if (!trimmed) {
+      searchSeqRef.current++;
       setCandidates([]);
       setHasSearched(false);
       setSearchError(false);
+      setSearching(false);
       return;
     }
 
+    const controller = new AbortController();
     const timer = window.setTimeout(async () => {
       const seq = ++searchSeqRef.current;
       setSearching(true);
@@ -474,159 +520,210 @@ export default function RequestsPage() {
         const res = await api.searchMedia(
           trimmed,
           searchType === "all" ? undefined : searchType,
+          controller.signal,
         );
-        if (seq !== searchSeqRef.current) return; // a newer search has started
+        if (seq !== searchSeqRef.current || controller.signal.aborted) return; // a newer search has started
         setCandidates(res.candidates);
         setHasSearched(true);
       } catch (err) {
-        if (seq !== searchSeqRef.current) return;
+        if (isAbortError(err) || seq !== searchSeqRef.current) return;
         console.warn("Discover search error:", err);
         setCandidates([]);
         setSearchError(true);
         setHasSearched(true);
       } finally {
-        if (seq === searchSeqRef.current) setSearching(false);
+        if (seq === searchSeqRef.current && !controller.signal.aborted) setSearching(false);
       }
     }, 350);
 
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [query, searchType, searchNonce]);
 
-  const handleAutoSearch = async (
-    title: string,
-    mediaType?: string | null,
-    year?: number | null,
-    ratingKey?: string | null,
-    season?: number | null,
-    episode?: number | null,
-    keyId?: string,
-    requestId?: number,
-  ) => {
-    const id = keyId || ratingKey || title;
-    if (autoSearchingKeys[id] || kickstartCooldownKeys[id]) return;
-    setAutoSearchingKeys((prev) => ({ ...prev, [id]: true }));
-    setToast(null);
-    try {
-      const res = await api.autoSearch({
-        title,
-        media_type: mediaType ?? (season != null || episode != null ? "show" : "movie"),
-        year: year ?? null,
-        rating_key: ratingKey ?? null,
-        season: season ?? null,
-        episode: episode ?? null,
-        search_now: true,
-        request_id: requestId ?? null,
-      });
-      if (res.quota) {
-        setQuota(res.quota);
+  const resolveApiMessage = useCallback(
+    (
+      messageKey: string | null | undefined,
+      fallbackKey: string | null | undefined,
+      fallbackDefault: string,
+      rawMessage?: string | null,
+    ): string => {
+      if (messageKey && i18n.exists(messageKey)) {
+        return t(messageKey, { defaultValue: fallbackDefault });
       }
-      if (res.ok || res.status === "success") {
-        const isCreatedNew = Boolean(res.created_new || (!res.already_existed && res.action?.includes("added")));
-        const actionLabel =
-          res.command_name === "EpisodeSearch" || episode != null
-            ? t("requests.actions.episodeSearch")
-            : res.command_name === "SeasonSearch" || season != null
-              ? t("requests.actions.seasonSearch")
-              : (res.media_type ?? mediaType) === "movie" || res.command_name === "MoviesSearch"
-                ? t("requests.actions.movieSearch")
-                : t("requests.actions.seriesSearch");
-        const reasonKey = res.reason_code ? `requests.reasons.${res.reason_code}` : null;
-        const fallbackMsg = isCreatedNew
-          ? t("requests.kickstartCreated")
-          : t("requests.kickstartDispatched");
-        const localizedMsg = reasonKey ? t(reasonKey, { defaultValue: fallbackMsg }) : fallbackMsg;
-        const isMonitored = res.monitored !== false;
+      if (fallbackKey && i18n.exists(fallbackKey)) {
+        return t(fallbackKey, { defaultValue: fallbackDefault });
+      }
+      if (fallbackDefault) {
+        return fallbackDefault;
+      }
+      return rawMessage || "";
+    },
+    [i18n, t],
+  );
 
-        if (!isMonitored || res.warning) {
+  const autoSearchingKeysRef = useRef(autoSearchingKeys);
+  autoSearchingKeysRef.current = autoSearchingKeys;
+  const kickstartCooldownKeysRef = useRef(kickstartCooldownKeys);
+  kickstartCooldownKeysRef.current = kickstartCooldownKeys;
+
+  const handleAutoSearch = useCallback(
+    async (
+      title: string,
+      mediaType?: string | null,
+      year?: number | null,
+      ratingKey?: string | null,
+      season?: number | null,
+      episode?: number | null,
+      keyId?: string,
+      requestId?: number,
+    ) => {
+      const id = keyId || ratingKey || title;
+      if (autoSearchingKeysRef.current[id] || kickstartCooldownKeysRef.current[id]) return;
+      setAutoSearchingKeys((prev) => ({ ...prev, [id]: true }));
+      setToast(null);
+      try {
+        const res = await api.autoSearch({
+          title,
+          media_type: mediaType ?? (season != null || episode != null ? "show" : "movie"),
+          year: year ?? null,
+          rating_key: ratingKey ?? null,
+          season: season ?? null,
+          episode: episode ?? null,
+          search_now: true,
+          request_id: requestId ?? null,
+        });
+        if (res.quota) {
+          setQuota(res.quota);
+        }
+        if (res.ok || res.status === "success") {
+          const isCreatedNew = Boolean(res.created_new || (!res.already_existed && res.action?.includes("added")));
+          const actionLabel =
+            res.command_name === "EpisodeSearch" || episode != null
+              ? t("requests.actions.episodeSearch")
+              : res.command_name === "SeasonSearch" || season != null
+                ? t("requests.actions.seasonSearch")
+                : (res.media_type ?? mediaType) === "movie" || res.command_name === "MoviesSearch"
+                  ? t("requests.actions.movieSearch")
+                  : t("requests.actions.seriesSearch");
+          const reasonKey = res.reason_code ? `requests.reasons.${res.reason_code}` : null;
+          const fallbackMsg = isCreatedNew
+            ? t("requests.kickstartCreated")
+            : t("requests.kickstartDispatched");
+          const localizedMsg = resolveApiMessage(
+            res.message_key,
+            reasonKey,
+            fallbackMsg,
+            res.message,
+          );
+          const isMonitored = res.monitored !== false;
+
+          if (!isMonitored || res.warning) {
+            setToast({
+              id: `${Date.now()}-${id}`,
+              type: "error",
+              title: t("requests.kickstartMonitorWarningTitle"),
+              message: localizedMsg,
+              actionLabel,
+              monitored: isMonitored,
+              diagnostic: res.diagnostic || res.warning || undefined,
+            });
+          } else {
+            setToast({
+              id: `${Date.now()}-${id}`,
+              type: "success",
+              title: isCreatedNew
+                ? t("requests.kickstartCreatedTitle")
+                : t("requests.kickstartExistingTitle"),
+              message: localizedMsg,
+              badge: isCreatedNew
+                ? t("requests.createdNewBadge")
+                : t("requests.existingBadge"),
+              actionLabel,
+              createdNew: isCreatedNew,
+              monitored: true,
+            });
+          }
+          startKickstartCooldown(id);
+          activatePostKickstartFastPoll();
+          void fetchMyRequests();
+        } else if (
+          res.blocked_by_limit ||
+          res.status === "quota_exceeded" ||
+          res.reason_code === "quota_exceeded"
+        ) {
+          setToast({
+            id: `${Date.now()}-${id}`,
+            type: "warning",
+            title: t("requests.quotaBannerTitle"),
+            message: resolveApiMessage(
+              res.message_key,
+              "requests.quotaBannerBody",
+              t("requests.quotaBannerBody"),
+              res.message,
+            ),
+          });
+        } else if (res.status === "watchlist_only" || res.reason_code === "watchlist_only") {
+          setToast({
+            id: `${Date.now()}-${id}`,
+            type: "info",
+            title: t("requests.watchlistOnlyTitle"),
+            message: resolveApiMessage(
+              res.message_key,
+              "requests.reasons.watchlist_only",
+              t("requests.reasons.watchlist_only"),
+              res.message,
+            ),
+          });
+        } else {
+          const code = res.error_code || res.reason_code || undefined;
+          const localizedErr = resolveApiMessage(
+            res.message_key,
+            code ? `requests.errors.${code}` : null,
+            t("requests.errors.auto_search_failed"),
+            res.message,
+          );
           setToast({
             id: `${Date.now()}-${id}`,
             type: "error",
-            title: t("requests.kickstartMonitorWarningTitle"),
-            message: localizedMsg,
-            actionLabel,
-            monitored: isMonitored,
-            diagnostic: res.diagnostic || res.warning || undefined,
-          });
-        } else {
-          setToast({
-            id: `${Date.now()}-${id}`,
-            type: "success",
-            title: isCreatedNew
-              ? t("requests.kickstartCreatedTitle")
-              : t("requests.kickstartExistingTitle"),
-            message: localizedMsg,
-            badge: isCreatedNew
-              ? t("requests.createdNewBadge")
-              : t("requests.existingBadge"),
-            actionLabel,
-            createdNew: isCreatedNew,
-            monitored: true,
+            title: t("requests.kickstartFailedTitle"),
+            message: t("requests.autoSearchFailed", { title, error: localizedErr }),
+            diagnostic: code ? { code } : undefined,
           });
         }
-        startKickstartCooldown(id);
-        activatePostKickstartFastPoll();
-        void fetchMyRequests();
-      } else if (
-        res.blocked_by_limit ||
-        res.status === "quota_exceeded" ||
-        res.reason_code === "quota_exceeded"
-      ) {
-        setToast({
-          id: `${Date.now()}-${id}`,
-          type: "warning",
-          title: t("requests.quotaBannerTitle"),
-          message: t("requests.quotaBannerBody"),
-        });
-      } else if (res.status === "watchlist_only" || res.reason_code === "watchlist_only") {
-        setToast({
-          id: `${Date.now()}-${id}`,
-          type: "info",
-          title: t("requests.watchlistOnlyTitle"),
-          message: t("requests.reasons.watchlist_only"),
-        });
-      } else {
-        const code = res.error_code || res.reason_code || undefined;
-        const localizedErr = code
-          ? t(`requests.errors.${code}`, { defaultValue: t("requests.errors.auto_search_failed") })
-          : t("requests.errors.auto_search_failed");
+      } catch (err: unknown) {
+        console.error("Auto-search error:", err);
+        let localizedErr = t("requests.errors.auto_search_failed");
+        let diagnostic: { code?: string | number; detail?: string } | undefined;
+
+        if (err instanceof ApiError) {
+          if (err.errorCode) {
+            localizedErr = t(`requests.errors.${err.errorCode}`, {
+              defaultValue: t("requests.errors.auto_search_failed"),
+            });
+            diagnostic = { code: err.errorCode };
+          } else {
+            diagnostic = { code: err.status };
+          }
+        } else if (err instanceof NetworkError) {
+          localizedErr = t("common.offline");
+          diagnostic = { detail: t("common.offline") };
+        }
+
         setToast({
           id: `${Date.now()}-${id}`,
           type: "error",
           title: t("requests.kickstartFailedTitle"),
           message: t("requests.autoSearchFailed", { title, error: localizedErr }),
-          diagnostic: code ? { code } : undefined,
+          diagnostic,
         });
+      } finally {
+        setAutoSearchingKeys((prev) => ({ ...prev, [id]: false }));
       }
-    } catch (err: unknown) {
-      console.error("Auto-search error:", err);
-      let localizedErr = t("requests.errors.auto_search_failed");
-      let diagnostic: { code?: string | number; detail?: string } | undefined;
-
-      if (err instanceof ApiError) {
-        if (err.errorCode) {
-          localizedErr = t(`requests.errors.${err.errorCode}`, {
-            defaultValue: t("requests.errors.auto_search_failed"),
-          });
-          diagnostic = { code: err.errorCode };
-        } else {
-          diagnostic = { code: err.status };
-        }
-      } else if (err instanceof NetworkError) {
-        localizedErr = t("common.offline");
-        diagnostic = { detail: t("common.offline") };
-      }
-
-      setToast({
-        id: `${Date.now()}-${id}`,
-        type: "error",
-        title: t("requests.kickstartFailedTitle"),
-        message: t("requests.autoSearchFailed", { title, error: localizedErr }),
-        diagnostic,
-      });
-    } finally {
-      setAutoSearchingKeys((prev) => ({ ...prev, [id]: false }));
-    }
-  };
+    },
+    [t, resolveApiMessage, startKickstartCooldown, activatePostKickstartFastPoll, fetchMyRequests],
+  );
 
   const handleCreateRequest = async (candidate: RequestSearchCandidate) => {
     setRequestingKeys((prev) => ({ ...prev, [candidate.rating_key]: true }));
@@ -648,13 +745,24 @@ export default function RequestsPage() {
           id: `${Date.now()}-${candidate.rating_key}`,
           type: "warning",
           title: t("requests.requestQuotaTitle"),
-          message: t("requests.reasons.quota_exceeded"),
+          message: resolveApiMessage(
+            res.message_key,
+            "requests.reasons.quota_exceeded",
+            t("requests.reasons.quota_exceeded"),
+            res.message,
+          ),
         });
       } else {
-        const successMsg =
+        const fallbackKey =
           res.reason_code === "already_available"
-            ? t("requests.reasons.already_available")
-            : t("requests.requestSuccess");
+            ? "requests.reasons.already_available"
+            : "requests.requestSuccess";
+        const successMsg = resolveApiMessage(
+          res.message_key,
+          fallbackKey,
+          t("requests.requestSuccess"),
+          res.message,
+        );
         setToast({
           id: `${Date.now()}-${candidate.rating_key}`,
           type: "success",
@@ -699,12 +807,17 @@ export default function RequestsPage() {
     setCancelling(true);
     setCancelError(null);
     try {
-      await api.cancelRequest(itemToCancel.id);
+      const res = await api.cancelRequest(itemToCancel.id);
       setItemToCancel(null);
       setToast({
         id: `cancel-${Date.now()}`,
         type: "success",
-        title: t("requests.cancelSuccess"),
+        title: resolveApiMessage(
+          res.message_key,
+          "requests.cancelSuccess",
+          t("requests.cancelSuccess"),
+          res.message,
+        ),
         message: cancelledTitle,
       });
       void fetchMyRequests();
@@ -716,49 +829,55 @@ export default function RequestsPage() {
     }
   };
 
-  const handleRemoveWatchlist = async (item: RequestItemWithKey) => {
-    const ratingKey = item.rating_key || (item.id.startsWith("wl-") ? item.id.replace(/^wl-/, "") : "");
-    if (!ratingKey) return;
-    setRemovingWatchlistKeys((prev) => ({ ...prev, [ratingKey]: true }));
-    setToast(null);
-    try {
-      const res = await api.removeWatchlistItem(ratingKey, item.title);
-      if (res.quota !== undefined) {
-        setQuota(res.quota ?? null);
+  const handleRemoveWatchlist = useCallback(
+    async (item: RequestItemWithKey, explicitRatingKey?: string | null) => {
+      const ratingKey =
+        explicitRatingKey ||
+        item.rating_key ||
+        (item.id.startsWith("wl-") ? item.id.replace(/^wl-/, "") : "");
+      if (!ratingKey) return;
+      setRemovingWatchlistKeys((prev) => ({ ...prev, [ratingKey]: true }));
+      setToast(null);
+      try {
+        const res = await api.removeWatchlistItem(ratingKey, item.title);
+        if (res.quota !== undefined) {
+          setQuota(res.quota ?? null);
+        }
+        setRemovedWatchlistKeys((prev) => ({ ...prev, [ratingKey]: true }));
+        setToast({
+          id: `wl-rm-${Date.now()}-${ratingKey}`,
+          type: "success",
+          title: t("requests.watchlistRemovedTitle"),
+          message: t("requests.watchlistRemovedToast", { title: item.title }),
+        });
+        void fetchMyRequests();
+      } catch (err) {
+        const errorCode = err instanceof ApiError ? err.errorCode : undefined;
+        const errMsg =
+          err instanceof NetworkError
+            ? t("common.offline")
+            : errorCode
+              ? t(`requests.errors.${errorCode}`, {
+                  defaultValue: t("requests.watchlistRemoveFailed"),
+                })
+              : t("requests.watchlistRemoveFailed");
+        setToast({
+          id: `wl-rm-err-${Date.now()}-${ratingKey}`,
+          type: "error",
+          title: t("common.error"),
+          message: errMsg,
+          diagnostic: errorCode
+            ? { code: errorCode }
+            : err instanceof ApiError
+              ? { code: err.status }
+              : undefined,
+        });
+      } finally {
+        setRemovingWatchlistKeys((prev) => ({ ...prev, [ratingKey]: false }));
       }
-      setRemovedWatchlistKeys((prev) => ({ ...prev, [ratingKey]: true }));
-      setToast({
-        id: `wl-rm-${Date.now()}-${ratingKey}`,
-        type: "success",
-        title: t("requests.watchlistRemovedTitle"),
-        message: t("requests.watchlistRemovedToast", { title: item.title }),
-      });
-      void fetchMyRequests();
-    } catch (err) {
-      const errorCode = err instanceof ApiError ? err.errorCode : undefined;
-      const errMsg =
-        err instanceof NetworkError
-          ? t("common.offline")
-          : errorCode
-            ? t(`requests.errors.${errorCode}`, {
-                defaultValue: t("requests.watchlistRemoveFailed"),
-              })
-            : t("requests.watchlistRemoveFailed");
-      setToast({
-        id: `wl-rm-err-${Date.now()}-${ratingKey}`,
-        type: "error",
-        title: t("common.error"),
-        message: errMsg,
-        diagnostic: errorCode
-          ? { code: errorCode }
-          : err instanceof ApiError
-            ? { code: err.status }
-            : undefined,
-      });
-    } finally {
-      setRemovingWatchlistKeys((prev) => ({ ...prev, [ratingKey]: false }));
-    }
-  };
+    },
+    [t, fetchMyRequests],
+  );
 
   // Index watchlist rating_keys from `quota.watchlist_items` / `quota.pending_items`
   // so completed or held audit items on the user's watchlist can also be removed in 1 tap.
@@ -856,26 +975,44 @@ export default function RequestsPage() {
     return map;
   }, [requests]);
 
-  // Filter requests according to tab
-  const filteredRequests: RequestItemWithKey[] =
-    activeTab === "watchlist"
-      ? watchlistHeldItems
-      : requests.filter((r) => {
-          if (activeTab === "all") return true;
-          if (activeTab === "downloading") return r.status === "downloading";
-          if (activeTab === "queued") return r.status === "queued";
-          if (activeTab === "completed") return r.status === "completed";
-          if (activeTab === "stuck") return r.status === "stuck";
-          return true;
-        });
+  // Pre-index user subtitle jobs by media type + normalized title for O(1) card badge lookups
+  const subtitleIndex = useMemo(() => buildSubtitleIndex(mySubtitles), [mySubtitles]);
 
-  const countDownloading = requests.filter((r) => r.status === "downloading").length;
-  const countQueued = requests.filter((r) => r.status === "queued").length;
-  const countCompleted = requests.filter((r) => r.status === "completed").length;
+  // Single-pass status counts and stuck list over `requests`
+  const { countDownloading, countQueued, countCompleted, stuckRequests } = useMemo(() => {
+    let downloading = 0;
+    let queued = 0;
+    let completed = 0;
+    const stuck: UserRequestItem[] = [];
+    for (const r of requests) {
+      if (r.status === "downloading") downloading++;
+      else if (r.status === "queued") queued++;
+      else if (r.status === "completed") completed++;
+      else if (r.status === "stuck") stuck.push(r);
+    }
+    return {
+      countDownloading: downloading,
+      countQueued: queued,
+      countCompleted: completed,
+      stuckRequests: stuck,
+    };
+  }, [requests]);
+
+  // Filter requests according to tab
+  const filteredRequests = useMemo<RequestItemWithKey[]>(() => {
+    if (activeTab === "watchlist") return watchlistHeldItems;
+    if (activeTab === "all") return requests;
+    if (activeTab === "stuck") return stuckRequests;
+    return requests.filter((r) => {
+      if (activeTab === "downloading") return r.status === "downloading";
+      if (activeTab === "queued") return r.status === "queued";
+      if (activeTab === "completed") return r.status === "completed";
+      return true;
+    });
+  }, [requests, watchlistHeldItems, activeTab, stuckRequests]);
 
   // A stuck request is the one thing on this page nobody can resolve by
   // waiting, so it gets its own tab and a summary the owner can act on.
-  const stuckRequests = requests.filter((r) => r.status === "stuck");
   const stuckSummary =
     stuckRequests.length === 0
       ? ""
@@ -948,14 +1085,44 @@ export default function RequestsPage() {
         (quota.show && quota.show.watchlist_cap != null && quota.show.watchlist_cap > 0)),
   );
 
-  const askAssistantForRequest = (item: UserRequestItem) => {
-    const prompt = item.held_reason
-      ? t("requests.askAssistantHeldPrompt", { title: item.title })
-      : item.status === "stuck"
-        ? t("requests.askAssistantStuckPrompt", { title: item.title })
-        : t("requests.askAssistantQueuedPrompt", { title: item.title });
-    navigate("/", { state: { prompt } });
-  };
+  const askAssistantForRequest = useCallback(
+    (item: UserRequestItem) => {
+      const prompt = item.held_reason
+        ? t("requests.askAssistantHeldPrompt", { title: item.title })
+        : item.status === "stuck"
+          ? t("requests.askAssistantStuckPrompt", { title: item.title })
+          : t("requests.askAssistantQueuedPrompt", { title: item.title });
+      navigate("/", { state: { prompt } });
+    },
+    [t, navigate],
+  );
+
+  const handleCardSearchNow = useCallback(
+    (item: RequestItemWithKey, rk: string | null) => {
+      void handleAutoSearch(
+        item.title,
+        item.media_type,
+        item.year,
+        rk,
+        item.season,
+        item.episode,
+        item.id,
+        item.audit_id ? Number(item.audit_id) : (Number(item.id) || undefined),
+      );
+    },
+    [handleAutoSearch],
+  );
+
+  const handleCardRemoveWatchlist = useCallback(
+    (item: RequestItemWithKey, rk: string) => {
+      void handleRemoveWatchlist(item, rk);
+    },
+    [handleRemoveWatchlist],
+  );
+
+  const handleCardCancel = useCallback((item: RequestItemWithKey) => {
+    setItemToCancel(item);
+  }, []);
 
   return (
     <div className="pb-tabbar">
@@ -1013,7 +1180,7 @@ export default function RequestsPage() {
              iOS search: two stacked lists competed for the same attention. */
           <section className="animate-fade-in">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex gap-2" role="group" aria-label={t("requests.typeFilterAria")}>
+              <div className="flex flex-wrap gap-2" role="group" aria-label={t("requests.typeFilterAria")}>
                 {(
                   [
                     { key: "all", label: t("requests.tabs.all") },
@@ -1093,7 +1260,7 @@ export default function RequestsPage() {
               </ul>
             ) : hasSearched && !searching ? (
               searchError ? (
-                <div className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
+                <div role="alert" className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
                   <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
                     <AlertIcon className="h-6 w-6" />
                   </span>
@@ -1157,7 +1324,13 @@ export default function RequestsPage() {
                         </span>
                       )}
                       <span>{tab.label}</span>
-                      <span className="tabular-nums opacity-60">{tab.count}</span>
+                      <span
+                        className={`tabular-nums font-normal ${
+                          activeTab === tab.key ? "" : "text-label-3"
+                        }`}
+                      >
+                        {tab.count}
+                      </span>
                     </button>
                   ))}
                 </div>
@@ -1244,34 +1417,22 @@ export default function RequestsPage() {
                       <div className="stagger grid grid-cols-1 gap-3 md:grid-cols-2">
                         {filteredRequests.map((item) => {
                           const rk = resolveRatingKey(item);
-                          const subBadge = matchSubtitleStatusForCard(item, mySubtitles);
+                          const subBadge = matchSubtitleStatusForCard(item, subtitleIndex);
                           return (
                             <RequestCard
                               key={item.id}
-                              item={{ ...item, rating_key: rk }}
+                              item={item}
+                              ratingKey={rk}
                               lang={lang}
                               searchingNow={Boolean(autoSearchingKeys[item.id])}
                               kickstartCooldown={Boolean(kickstartCooldownKeys[item.id])}
                               removingWatchlist={Boolean(rk && removingWatchlistKeys[rk])}
                               subtitlesConfigured={subtitlesConfigured}
                               subBadge={subBadge}
-                              onSearchNow={() =>
-                                void handleAutoSearch(
-                                  item.title,
-                                  item.media_type,
-                                  item.year,
-                                  rk,
-                                  item.season,
-                                  item.episode,
-                                  item.id,
-                                  item.audit_id ? Number(item.audit_id) : (Number(item.id) || undefined),
-                                )
-                              }
-                              onRemoveWatchlist={
-                                rk ? () => void handleRemoveWatchlist({ ...item, rating_key: rk }) : undefined
-                              }
-                              onAskAssistant={() => askAssistantForRequest(item)}
-                              onCancel={() => setItemToCancel(item)}
+                              onSearchNow={handleCardSearchNow}
+                              onRemoveWatchlist={handleCardRemoveWatchlist}
+                              onAskAssistant={askAssistantForRequest}
+                              onCancel={handleCardCancel}
                             />
                           );
                         })}
@@ -1393,8 +1554,9 @@ const STATUS_TAG: Record<UserRequestItem["status"], string> = {
   cancelled: "tag-red",
 };
 
-function RequestCard({
+const RequestCard = memo(function RequestCard({
   item,
+  ratingKey,
   lang,
   searchingNow,
   kickstartCooldown,
@@ -1407,16 +1569,17 @@ function RequestCard({
   onCancel,
 }: {
   item: RequestItemWithKey;
+  ratingKey: string | null;
   lang: "el" | "en";
   searchingNow: boolean;
   kickstartCooldown: boolean;
   removingWatchlist: boolean;
   subtitlesConfigured: boolean;
   subBadge: CardSubtitleState | null;
-  onSearchNow: () => void;
-  onRemoveWatchlist?: () => void;
-  onAskAssistant: () => void;
-  onCancel: () => void;
+  onSearchNow: (item: RequestItemWithKey, ratingKey: string | null) => void;
+  onRemoveWatchlist: (item: RequestItemWithKey, ratingKey: string) => void;
+  onAskAssistant: (item: RequestItemWithKey) => void;
+  onCancel: (item: RequestItemWithKey) => void;
 }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -1439,7 +1602,7 @@ function RequestCard({
     item.plex_url && (isCompleted || item.has_file === true) && !isCancelled,
   );
   const showAskAssistant = Boolean(item.held_reason) || isQueued;
-  const showRemoveWatchlist = Boolean(isCompleted && onRemoveWatchlist);
+  const showRemoveWatchlist = Boolean(isCompleted && ratingKey);
   const showCancel = !isCompleted && !isCancelled;
   const canSearchNow = canKickstart(item);
   const stuckSummary = t("requests.stuckCardSummary", { title: item.title });
@@ -1478,9 +1641,9 @@ function RequestCard({
         />
 
         <div className="min-w-0 flex-1">
-          <h3 className="line-clamp-2 text-body font-semibold text-label" title={item.title}>
+          <h2 className="line-clamp-2 text-body font-semibold text-label" title={item.title}>
             {item.title}
-          </h3>
+          </h2>
           <p className="mt-0.5 text-subhead text-label-2">
             {[
               item.year,
@@ -1533,10 +1696,7 @@ function RequestCard({
             )}
             {item.created_at && (
               <span className="ml-1 text-footnote text-label-3">
-                {new Date(item.created_at).toLocaleDateString(lang === "el" ? "el-GR" : "en-US", {
-                  month: "short",
-                  day: "numeric",
-                })}
+                {formatRequestDate(item.created_at, lang)}
               </span>
             )}
           </div>
@@ -1566,7 +1726,7 @@ function RequestCard({
             active={isActivelyDownloading}
             className="mt-1.5"
             toneClass="bg-accent"
-            ariaLabel={`${item.title} — ${Math.round(progress)}%`}
+            ariaLabel={t("chat.widgets.progressLabel", { title: item.title })}
           />
         </div>
       )}
@@ -1656,7 +1816,7 @@ function RequestCard({
                     disabled={searchingNow || kickstartCooldown}
                     onClick={() => {
                       setActionsOpen(false);
-                      onSearchNow();
+                      onSearchNow(item, ratingKey);
                     }}
                     className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
                   >
@@ -1716,7 +1876,7 @@ function RequestCard({
                     disabled={removingWatchlist}
                     onClick={() => {
                       setActionsOpen(false);
-                      onRemoveWatchlist?.();
+                      if (ratingKey) onRemoveWatchlist(item, ratingKey);
                     }}
                     className="btn btn-destructive btn-wrap w-full justify-start gap-3 px-4 text-left"
                   >
@@ -1732,7 +1892,7 @@ function RequestCard({
                     type="button"
                     onClick={() => {
                       setActionsOpen(false);
-                      onCancel();
+                      onCancel(item);
                     }}
                     className="btn btn-destructive btn-wrap w-full justify-start gap-3 px-4 text-left"
                   >
@@ -1766,7 +1926,7 @@ function RequestCard({
               <button
                 type="button"
                 disabled={searchingNow || kickstartCooldown}
-                onClick={onSearchNow}
+                onClick={() => onSearchNow(item, ratingKey)}
                 aria-label={`${t("requests.searchNow")} — ${item.title}`}
                 className="btn btn-sm btn-gray btn-wrap"
               >
@@ -1806,7 +1966,7 @@ function RequestCard({
             {showAskAssistant && (
               <button
                 type="button"
-                onClick={onAskAssistant}
+                onClick={() => onAskAssistant(item)}
                 aria-label={`${t("requests.askAssistant")} — ${item.title}`}
                 className="btn btn-sm btn-tinted btn-wrap gap-1.5"
               >
@@ -1819,7 +1979,9 @@ function RequestCard({
             <button
               type="button"
               disabled={removingWatchlist}
-              onClick={onRemoveWatchlist}
+              onClick={() => {
+                if (ratingKey) onRemoveWatchlist(item, ratingKey);
+              }}
               aria-label={`${t("requests.removeFromWatchlist")} — ${item.title}`}
               className="btn btn-sm btn-gray btn-wrap gap-1.5 text-label-2 hover:text-danger"
             >
@@ -1829,7 +1991,7 @@ function RequestCard({
           ) : showCancel ? (
             <button
               type="button"
-              onClick={onCancel}
+              onClick={() => onCancel(item)}
               aria-label={`${t("requests.cancelRequest")} — ${item.title}`}
               className="btn btn-sm btn-wrap -mr-2 px-3 text-danger"
             >
@@ -1840,7 +2002,7 @@ function RequestCard({
       )}
     </article>
   );
-}
+});
 
 function LeavingSoonCard({
   item,
@@ -1866,9 +2028,9 @@ function LeavingSoonCard({
         <Poster src={item.poster} alt={item.title} className="h-24 w-16 rounded-[10px]" />
 
         <div className="min-w-0 flex-1">
-          <h3 className="line-clamp-2 text-body font-semibold text-label" title={item.title}>
+          <h2 className="line-clamp-2 text-body font-semibold text-label" title={item.title}>
             {item.title}
-          </h3>
+          </h2>
           <p className="mt-0.5 text-subhead text-label-2">
             {[
               item.year,
@@ -1963,9 +2125,9 @@ function QuotaMeterBanner({
         )}
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className={exceeded ? "text-body font-semibold text-label" : "text-subhead font-semibold text-label"}>
+            <h2 className={exceeded ? "text-body font-semibold text-label" : "text-subhead font-semibold text-label"}>
               {exceeded ? t("requests.quotaBannerTitle") : t("requests.quotaMeterTitle")}
-            </h3>
+            </h2>
             <div className="flex flex-wrap items-center gap-1.5">
               {watchlistCap != null && watchlistCap > 0 && watchlistUsage != null && (
                 <span

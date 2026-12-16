@@ -1,10 +1,7 @@
-import { useId, useRef, type KeyboardEvent, type ReactNode } from "react";
-import { m } from "framer-motion";
-
-import { SPRING_SNAPPY } from "./Motion";
+import { useRef, type KeyboardEvent, type ReactNode } from "react";
 
 /**
- * iOS segmented control with physics-based `layoutId` sliding thumb.
+ * iOS segmented control with CSS-translated sliding thumb.
  */
 export function Segmented<T extends string>({
   value,
@@ -20,9 +17,9 @@ export function Segmented<T extends string>({
   label: string;
   className?: string;
 }) {
-  const thumbId = useId();
   const buttonRefs = useRef<(HTMLButtonElement | null)[]>([]);
-  const activeIndex = Math.max(0, options.findIndex((o) => o.value === value));
+  const selectedIndex = options.findIndex((o) => o.value === value);
+  const activeIndex = Math.max(0, selectedIndex);
 
   const moveFocusAndSelect = (targetIndex: number) => {
     const nextOption = options[targetIndex];
@@ -54,10 +51,22 @@ export function Segmented<T extends string>({
       aria-label={label}
       className={`relative grid min-h-[44px] auto-cols-fr grid-flow-col rounded-full bg-fill-2 p-[3px] ring-1 ring-inset ring-white/[0.05] ${className}`}
     >
+      {options.length > 0 && selectedIndex >= 0 && (
+        <span aria-hidden="true" className="pointer-events-none absolute inset-[3px]">
+          <span
+            data-segmented-thumb=""
+            className="block h-full rounded-full bg-control-thumb shadow-thumb ring-1 ring-inset ring-white/[0.1] transition-transform duration-300 ease-spring"
+            style={{
+              width: `${100 / options.length}%`,
+              transform: `translate3d(${activeIndex * 100}%, 0, 0)`,
+            }}
+          />
+        </span>
+      )}
       {options.map((option, index) => {
         const selected = option.value === value;
         return (
-          <m.button
+          <button
             key={option.value}
             ref={(el) => {
               buttonRefs.current[index] = el;
@@ -66,23 +75,14 @@ export function Segmented<T extends string>({
             role="radio"
             aria-checked={selected}
             tabIndex={index === activeIndex ? 0 : -1}
-            whileTap={{ scale: 0.97 }}
             onClick={() => onChange(option.value)}
             onKeyDown={handleKeyDown(index)}
-            className={`relative z-10 flex min-h-[44px] min-w-0 items-center justify-center truncate rounded-full px-3 py-1.5 text-subhead transition-colors duration-200 ${
+            className={`relative z-10 flex min-h-[44px] min-w-0 items-center justify-center truncate rounded-full px-3 py-1.5 text-subhead transition-[color,transform] duration-200 active:scale-[0.97] ${
               selected ? "font-semibold text-label" : "font-medium text-label-2 hover:text-label"
             }`}
           >
-            {selected && (
-              <m.span
-                layoutId={thumbId}
-                transition={SPRING_SNAPPY}
-                aria-hidden="true"
-                className="absolute inset-0 -z-10 rounded-full bg-control-thumb shadow-thumb ring-1 ring-inset ring-white/[0.1]"
-              />
-            )}
             <span className="truncate">{option.label}</span>
-          </m.button>
+          </button>
         );
       })}
     </div>

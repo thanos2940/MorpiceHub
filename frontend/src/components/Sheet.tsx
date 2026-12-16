@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type PointerEvent, type ReactNode }
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 
+import { useModalDialog } from "../hooks/useModalDialog";
 import { haptic } from "../utils/haptics";
 import { AlertIcon, Spinner, XIcon } from "./Icons";
 
@@ -9,7 +10,6 @@ const EXIT_MS = 300;
 const SNAP_BACK_FALLBACK_MS = 500;
 const DISMISS_DISTANCE = 110;
 const DISMISS_VELOCITY = 0.55; // px per ms
-let activeSheetCount = 0;
 
 /**
  * Bottom sheet on phones, centred card on wider screens.
@@ -53,11 +53,6 @@ export function Sheet({
   const [mounted, setMounted] = useState(open);
   const [closing, setClosing] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
-  // Callers pass inline arrows; reading through a ref keeps the focus effect
-  // from re-running (and yanking focus) on every parent render.
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-  const restoreFocusRef = useRef<HTMLElement | null>(null);
   const drag = useRef<{ startY: number; lastY: number; lastT: number; velocity: number } | null>(
     null,
   );
@@ -85,69 +80,9 @@ export function Sheet({
     return () => window.clearTimeout(timer);
   }, [open]);
 
-  // Mark the underlying app root inert while any modal sheet is open so
-  // screen readers and keyboard focus stay contained inside the overlay.
-  useEffect(() => {
-    if (!open || typeof document === "undefined") return;
-    const rootEl = document.getElementById("root") as (HTMLElement & { inert: boolean }) | null;
-    activeSheetCount += 1;
-    if (rootEl && activeSheetCount === 1) {
-      rootEl.inert = true;
-    }
-    return () => {
-      activeSheetCount = Math.max(0, activeSheetCount - 1);
-      if (rootEl && activeSheetCount === 0) {
-        rootEl.inert = false;
-      }
-    };
-  }, [open]);
+  useModalDialog({ open, onClose, panelRef });
 
-  // Focus moves into the sheet (not onto a field — that would raise the
-  // keyboard uninvited) and returns to whatever opened it.
-  useEffect(() => {
-    if (!open) return;
-    restoreFocusRef.current = document.activeElement as HTMLElement | null;
-    const frame = requestAnimationFrame(() => panelRef.current?.focus({ preventScroll: true }));
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onCloseRef.current();
-        return;
-      }
-      // Keep Tab inside the sheet: behind the backdrop is out of reach for a
-      // finger, so it should be for a keyboard or VoiceOver user too.
-      if (event.key !== "Tab") return;
-      const panel = panelRef.current;
-      if (!panel) return;
-      const focusable = Array.from(
-        panel.querySelectorAll<HTMLElement>(
-          'a[href], button:not([disabled]), textarea, input, select, [tabindex]:not([tabindex="-1"])',
-        ),
-      ).filter((el) => el.getClientRects().length > 0);
-      if (focusable.length === 0) {
-        event.preventDefault();
-        return;
-      }
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      const active = document.activeElement;
-      if (event.shiftKey && (active === first || active === panel)) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && (active === last || !panel.contains(active))) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => {
-      cancelAnimationFrame(frame);
-      window.removeEventListener("keydown", onKey);
-      restoreFocusRef.current?.focus?.({ preventScroll: true });
-    };
-  }, [open]);
-
-  if (!mounted || typeof document === "undefined") return null;
+  if ((!open && !mounted) || typeof document === "undefined") return null;
 
   const isWide = () => window.matchMedia("(min-width: 640px)").matches;
 

@@ -167,14 +167,14 @@ export default function LoginPage() {
       {/* Actions, within thumb reach */}
       <div className="mt-10 w-full animate-fade-up [animation-delay:80ms]">
         {phase === "denied" && (
-          <div className="mb-4 flex gap-3 rounded-[16px] bg-danger/[0.1] p-4 text-left animate-fade-down">
+          <div role="alert" className="mb-4 flex gap-3 rounded-[16px] bg-danger/[0.1] p-4 text-left animate-fade-down">
             <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-danger" />
             <p className="text-subhead text-label">{t("login.denied")}</p>
           </div>
         )}
 
         {phase === "failed" && (
-          <div className="mb-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4 text-left animate-fade-down">
+          <div role="alert" className="mb-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4 text-left animate-fade-down">
             <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
             <p className="text-subhead text-label">{t("login.failed")}</p>
           </div>
@@ -196,7 +196,7 @@ export default function LoginPage() {
             </button>
           </div>
         ) : phase === "waiting" ? (
-          <div className="flex flex-col items-center gap-3 text-center">
+          <div role="status" aria-live="polite" className="flex flex-col items-center gap-3 text-center">
             <div className="flex items-center gap-2.5 py-2 text-body font-semibold text-label">
               <Spinner className="h-5 w-5 text-accent-text" />
               <span>{t("login.connecting")}</span>
@@ -209,7 +209,7 @@ export default function LoginPage() {
                 rel="noopener noreferrer"
                 className="btn btn-lg btn-gray mt-2 w-full"
               >
-                {lang === "el" ? "Άνοιξε το Plex ξανά" : "Open Plex Sign-In"}
+                {t("login.openPlexAgain")}
               </a>
             )}
             <button
@@ -236,23 +236,21 @@ export default function LoginPage() {
               <span>{t("login.signIn")}</span>
             </button>
             <p className="mt-3 px-4 text-center text-footnote text-label-2">
-              {lang === "el"
-                ? "Συνδέσου με τον δωρεάν λογαριασμό Plex που έλαβε την πρόσκληση."
-                : "Sign in with the free Plex account that was invited to Morpice."}
+              {t("login.freeAccountNote")}
             </p>
           </>
         )}
 
         <div className="mt-6 flex justify-center">
-          <Link to="/guides" className="btn btn-plain">
-            <BookIcon className="h-5 w-5" />
+          <Link to="/guides" className="btn btn-plain max-w-full">
+            <BookIcon className="h-5 w-5 shrink-0" />
             <span className="text-body">{t("login.guestGuides")}</span>
           </Link>
         </div>
 
         <Segmented
           className="mx-auto mt-6 max-w-[260px]"
-          label={lang === "el" ? "Γλώσσα" : "Language"}
+          label={t("account.language")}
           value={lang}
           onChange={(code) => void i18n.changeLanguage(code)}
           options={[

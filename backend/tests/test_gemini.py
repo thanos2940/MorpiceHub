@@ -224,3 +224,121 @@ async def test_thinking_chunks_filtered_from_stream(gemini_client):
     assert "<thought>" not in final.result.text
     assert "Internal thoughts" not in final.result.text
     assert final.result.text == "Sure! Here are some great horror recommendations."
+
+
+@respx.mock
+async def test_rate_limit_exhaustion_records_failure_and_trips_breaker(
+    gemini_client, monkeypatch
+):
+    """When every configured model returns HTTP 429, breaker.record_failure() is called and trips at threshold."""
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    monkeypatch.setattr(breaker, "threshold", 2)
+    monkeypatch.setattr(breaker, "cooldown", 120)
+    breaker.reset()
+
+    route = respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(429, json={"error": "quota"})
+    )
+
+    events1 = await collect(gemini_client, user_input="hi")
+    assert events1[-1].kind == "error"
+    assert events1[-1].text == "assistant_rate_limited"
+    assert route.call_count == 2  # tried both models before recording failure
+    assert breaker.failures == 1
+    assert breaker.state == "closed"
+
+    events2 = await collect(gemini_client, user_input="hi again")
+    assert events2[-1].kind == "error"
+    assert events2[-1].text == "assistant_rate_limited"
+    assert route.call_count == 4
+    assert breaker.failures == 2
+    assert breaker.state == "open"
+    assert breaker.is_open is True
+    assert breaker.retry_after() > 0
+
+    # Once open, subsequent calls fail fast without hitting Gemini.
+    events3 = await collect(gemini_client, user_input="blocked")
+    assert events3[-1].kind == "error"
+    assert events3[-1].text.startswith("assistant_unavailable:")
+    assert route.call_count == 4
+
+
+@respx.mock
+async def test_rate_limit_single_model_fallback_succeeds_without_breaker_failure(
+    gemini_client, monkeypatch
+):
+    """HTTP 429 on the first model falls back to the next model without recording a breaker failure."""
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    breaker.reset()
+
+    route = respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(429, json={"error": "quota"}),
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_fb"}',
+                    '{"event_type":"step.delta","index":0,"delta":{"text":"Fallback reply"}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_fb","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    events = await collect(gemini_client, user_input="hello")
+    assert route.call_count == 2
+    assert events[-1].kind == "complete"
+    assert events[-1].result.text == "Fallback reply"
+    assert breaker.failures == 0
+    assert breaker.state == "closed"
+
+
+@respx.mock
+async def test_half_open_probe_429_exhaustion_reopens_breaker_with_fresh_cooldown(
+    gemini_client, monkeypatch
+):
+    """A half-open probe that exhausts all models with HTTP 429 immediately re-opens breaker with a fresh cooldown."""
+    import time
+
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    monkeypatch.setattr(breaker, "threshold", 1)
+    monkeypatch.setattr(breaker, "cooldown", 120)
+    breaker.reset()
+
+    # Open the breaker and simulate an elapsed cooldown so the next call is a half-open probe.
+    breaker.record_failure()
+    assert breaker.state == "open"
+    stale_opened_at = time.monotonic() - 125.0
+    breaker.opened_at = stale_opened_at
+    assert breaker.is_open is False
+
+    route = respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(429, json={"error": "quota"})
+    )
+
+    events = await collect(gemini_client, user_input="probe")
+    assert route.call_count == 2
+    assert events[-1].kind == "error"
+    assert events[-1].text == "assistant_rate_limited"
+
+    # Must be re-opened with a refreshed opened_at (not released via cancel_probe with stale timestamp).
+    assert breaker.state == "open"
+    assert breaker.opened_at is not None
+    assert breaker.opened_at > stale_opened_at + 100.0
+    assert breaker.is_open is True
+    assert breaker.retry_after() > 0
+
+    # Immediate follow-up must fail fast without hitting Gemini.
+    follow_up = await collect(gemini_client, user_input="after probe")
+    assert route.call_count == 2
+    assert follow_up[-1].kind == "error"
+    assert follow_up[-1].text.startswith("assistant_unavailable:")
+

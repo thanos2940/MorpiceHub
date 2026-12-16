@@ -1,0 +1,160 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { createServer } from "vite";
+
+const testsDir = path.dirname(fileURLToPath(import.meta.url));
+const frontendRoot = path.resolve(testsDir, "..");
+
+const server = await createServer({
+  root: frontendRoot,
+  server: { middlewareMode: true },
+  appType: "custom",
+  logLevel: "silent",
+});
+
+const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
+const i18n = i18nMod.default;
+await i18n.loadLanguages("en");
+const {
+  formatDaysLeft,
+  localizeDownloadState,
+  localizeSessionState,
+  localizeStreamTitle,
+  localizeTrackLabel,
+} = await server.ssrLoadModule("./src/utils/statusMappers.ts");
+
+test.after(() => server.close());
+
+test("guides Assistant CTA and rescue confirmation keys exist in both EN and EL", async () => {
+  const tEn = i18n.getFixedT("en");
+  const tEl = i18n.getFixedT("el");
+
+  assert.equal(tEn("guides.assistantCtaTitle"), "Still need help?");
+  assert.equal(
+    tEn("guides.assistantCtaSub"),
+    "Ask the AI Assistant about playback, subtitles, or requests.",
+  );
+  assert.equal(tEl("guides.assistantCtaTitle"), "Χρειάζεσαι ακόμη βοήθεια;");
+  assert.equal(
+    tEl("guides.assistantCtaSub"),
+    "Ρώτα τον AI Βοηθό για αναπαραγωγή, υπότιτλους ή αιτήματα.",
+  );
+
+  // Rescue leaving-soon keys are fully localized with no Greek leakage in English.
+  assert.equal(tEn("chat.confirm.rescueTitle"), "Keep this title on the server?");
+  assert.equal(
+    tEn("chat.confirm.rescueBlurb"),
+    "It will be excluded from automatic cleanup and stay on Plex.",
+  );
+  assert.equal(tEn("chat.confirm.rescueConfirm"), "Yes, keep it");
+  assert.equal(tEl("chat.confirm.rescueTitle"), "Να σωθεί από διαγραφή;");
+  assert.equal(tEl("chat.confirm.rescueConfirm"), "Ναι, σώσε το");
+});
+
+test("formatDaysLeft uses existing localized requests.daysLeft* keys in EN and EL", () => {
+  const tEn = i18n.getFixedT("en");
+  const tEl = i18n.getFixedT("el");
+
+  assert.equal(formatDaysLeft(0, tEn), "Leaves today");
+  assert.equal(formatDaysLeft(-1, tEn), "Leaves today");
+  assert.equal(formatDaysLeft(1, tEn), "1 day left");
+  assert.equal(formatDaysLeft(5, tEn), "5 days left");
+
+  assert.equal(formatDaysLeft(0, tEl), "Φεύγει σήμερα");
+  assert.equal(formatDaysLeft(1, tEl), "Μένει 1 μέρα");
+  assert.equal(formatDaysLeft(5, tEl), "Μένουν 5 μέρες");
+});
+
+test("admin.ops.timingOffset formats signed offsets with a single ms unit", () => {
+  const tEn = i18n.getFixedT("en");
+  const tEl = i18n.getFixedT("el");
+
+  const formatOffset = (offsetMs) => (offsetMs > 0 ? `+${offsetMs}` : `${offsetMs}`);
+
+  assert.equal(tEn("admin.ops.timingOffset", { offset: formatOffset(500) }), "Offset: +500 ms");
+  assert.equal(tEn("admin.ops.timingOffset", { offset: formatOffset(-250) }), "Offset: -250 ms");
+  assert.equal(tEn("admin.ops.timingOffset", { offset: formatOffset(0) }), "Offset: 0 ms");
+
+  assert.equal(
+    tEl("admin.ops.timingOffset", { offset: formatOffset(500) }),
+    "Μετατόπιση: +500 ms",
+  );
+  assert.equal(
+    tEl("admin.ops.timingOffset", { offset: formatOffset(-250) }),
+    "Μετατόπιση: -250 ms",
+  );
+});
+
+test("localizeDownloadState maps known and unknown states to plain language in EN and EL", () => {
+  const tEn = i18n.getFixedT("en");
+  const tEl = i18n.getFixedT("el");
+
+  assert.equal(localizeDownloadState("downloading", tEn), "Downloading");
+  assert.equal(localizeDownloadState("stalled", tEn), "Stalled");
+  assert.equal(localizeDownloadState("paused", tEn), "Paused");
+  assert.equal(localizeDownloadState("delay", tEn), "Queued");
+  assert.equal(localizeDownloadState("warning", tEn), "Error");
+  assert.equal(localizeDownloadState("weird_backend_enum", tEn), "In progress");
+  assert.equal(localizeDownloadState(null, tEn), "In progress");
+
+  assert.equal(localizeDownloadState("downloading", tEl), "Λήψη");
+  assert.equal(localizeDownloadState("stalled", tEl), "Στάσιμη");
+  assert.equal(localizeDownloadState("paused", tEl), "Σε παύση");
+  assert.equal(localizeDownloadState("queued", tEl), "Στην ουρά");
+  assert.equal(localizeDownloadState("weird_backend_enum", tEl), "Σε εξέλιξη");
+});
+
+test("localizeSessionState maps known and unknown playback states in EN and EL", () => {
+  const tEn = i18n.getFixedT("en");
+  const tEl = i18n.getFixedT("el");
+
+  assert.equal(localizeSessionState("playing", tEn), "Playing");
+  assert.equal(localizeSessionState("paused", tEn), "Paused");
+  assert.equal(localizeSessionState("buffering", tEn), "Buffering");
+  assert.equal(localizeSessionState("stopped", tEn), "Stopped");
+  assert.equal(localizeSessionState("mystery_state", tEn), "Active");
+
+  assert.equal(localizeSessionState("playing", tEl), "Αναπαραγωγή");
+  assert.equal(localizeSessionState("paused", tEl), "Σε παύση");
+  assert.equal(localizeSessionState("buffering", tEl), "Φόρτωση");
+  assert.equal(localizeSessionState("stopped", tEl), "Σταματημένο");
+  assert.equal(localizeSessionState("mystery_state", tEl), "Ενεργή");
+});
+
+test("localizeTrackLabel and localizeStreamTitle fall back to localized labels", () => {
+  const tEn = i18n.getFixedT("en");
+  const tEl = i18n.getFixedT("el");
+
+  assert.equal(localizeTrackLabel({ language: "Greek", title: "AC3" }, "audio", tEn), "Greek");
+  assert.equal(localizeTrackLabel({ language: "", title: "Surround" }, "audio", tEn), "Surround");
+  assert.equal(localizeTrackLabel({}, "audio", tEn), "Audio");
+  assert.equal(localizeTrackLabel({}, "subtitle", tEn), "Subtitles");
+  assert.equal(localizeTrackLabel({}, "audio", tEl), "Ήχος");
+  assert.equal(localizeTrackLabel({}, "subtitle", tEl), "Υπότιτλοι");
+
+  assert.equal(localizeStreamTitle("Dune: Part Two", tEn), "Dune: Part Two");
+  assert.equal(localizeStreamTitle("", tEn), "Plex stream");
+  assert.equal(localizeStreamTitle(undefined, tEl), "Ροή Plex");
+});
+
+test("PWAInstallPrompt, Login, and Guides contain no inline isEl or lang === 'el' copy ternaries", () => {
+  const pwaSrc = fs.readFileSync(path.join(frontendRoot, "src/components/PWAInstallPrompt.tsx"), "utf8");
+  const loginSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Login.tsx"), "utf8");
+  const guidesSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Guides.tsx"), "utf8");
+
+  assert.equal(/\bisEl\b/.test(pwaSrc), false, "PWAInstallPrompt.tsx must not use isEl");
+  assert.equal(/lang\s*===\s*["']el["']/.test(pwaSrc), false, "PWAInstallPrompt.tsx must not branch on lang === 'el'");
+
+  // Login.tsx may read i18n.language === "el" to pass value={lang} to Segmented, but not inline copy ternaries.
+  assert.equal(/lang\s*===\s*["']el["']\s*\?/.test(loginSrc), false, "Login.tsx must not contain inline lang === 'el' ternaries");
+
+  // Guides.tsx only uses lang === "el" ? "en" : "el" to toggle the locale code in setLocale().
+  const guidesTernaries = guidesSrc.match(/lang\s*===\s*["']el["']\s*\?[^\n]+/g) ?? [];
+  for (const match of guidesTernaries) {
+    assert.match(match, /lang\s*===\s*["']el["']\s*\?\s*["']en["']\s*:\s*["']el["']/);
+  }
+});

@@ -1,8 +1,6 @@
-import { Suspense, lazy } from "react";
-import { LazyMotion, MotionConfig } from "framer-motion";
+import { Suspense, lazy, useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
-
-const loadMotionFeatures = () => import("./motionFeatures").then((mod) => mod.default);
 
 import { useAuth } from "./auth";
 import { Ambient } from "./components/Ambient";
@@ -21,38 +19,123 @@ const StatusPage = lazy(() => import("./pages/Status"));
 const AdminPage = lazy(() => import("./pages/Admin"));
 const AccountPage = lazy(() => import("./pages/Account"));
 
+export type RouteChunkKey =
+  | "chat"
+  | "login"
+  | "requests"
+  | "subtitles"
+  | "account"
+  | "status"
+  | "admin"
+  | "guides";
+
+const ROUTE_PREFETCHERS: Record<RouteChunkKey, () => Promise<unknown>> = {
+  chat: () => import("./pages/Chat"),
+  login: () => import("./pages/Login"),
+  requests: () => import("./pages/Requests"),
+  subtitles: () => import("./pages/Subtitles"),
+  account: () => import("./pages/Account"),
+  status: () => import("./pages/Status"),
+  admin: () => import("./pages/Admin"),
+  guides: () => import("./pages/Guides"),
+};
+
+/**
+ * Resolve the route chunk key for a router-relative pathname so we can
+ * prefetch the target lazy module in parallel with GET /api/auth/me.
+ */
+export function resolveRouteChunkKey(pathname: string): RouteChunkKey | null {
+  const normalized =
+    pathname.length > 1 && pathname.endsWith("/")
+      ? pathname.slice(0, -1)
+      : pathname || "/";
+
+  if (normalized === "/") return "chat";
+  if (normalized === "/login") return "login";
+  if (normalized === "/requests") return "requests";
+  if (normalized === "/subtitles") return "subtitles";
+  if (normalized === "/account") return "account";
+  if (normalized === "/status") return "status";
+  if (normalized === "/admin") return "admin";
+  if (normalized === "/guides" || normalized.startsWith("/guides/")) return "guides";
+  return null;
+}
+
+export function prefetchRouteChunk(
+  pathname: string,
+  prefetchers: Partial<Record<RouteChunkKey, () => Promise<unknown>>> = ROUTE_PREFETCHERS,
+): Promise<unknown> | null {
+  const key = resolveRouteChunkKey(pathname);
+  if (!key) return null;
+  const loader = prefetchers[key];
+  if (!loader) return null;
+  // Swallow network/offline rejections during speculative prefetch; React.lazy
+  // and ErrorBoundary will handle real load failures once auth settles.
+  return loader().catch(() => undefined);
+}
+
 function RouteFallback() {
+  const { t } = useTranslation();
   return (
-    <div className="flex min-h-0 flex-1 items-center justify-center p-10">
+    <div role="status" aria-live="polite" className="flex min-h-0 flex-1 items-center justify-center p-10">
       <Spinner className="h-6 w-6 text-label-3" />
+      <span className="sr-only">{t("common.loading", { defaultValue: "Loading…" })}</span>
     </div>
   );
 }
 
 export default function App() {
+  const { t } = useTranslation();
   const { user, loading } = useAuth();
   const location = useLocation();
+  const onChat = location.pathname === "/";
+  const [hasVisitedChat, setHasVisitedChat] = useState(
+    () => location.pathname === "/",
+  );
 
-  let content: JSX.Element;
+  // Kick off the pathname-matched lazy chunk while GET /api/auth/me is in
+  // flight so the route bundle downloads in parallel instead of serially.
+  useEffect(() => {
+    if (!loading) return;
+    void prefetchRouteChunk(location.pathname);
+  }, [loading, location.pathname]);
+
+  // Latch hasVisitedChat on the first signed-in visit to "/" and clear it on
+  // sign-out so a later sign-in on a non-chat deep link never mounts a stale
+  // hidden ChatPage.
+  useEffect(() => {
+    if (!user) {
+      setHasVisitedChat(false);
+      return;
+    }
+    if (onChat) {
+      setHasVisitedChat(true);
+    }
+  }, [user, onChat]);
 
   if (loading) {
     // Same mark, size and place as the launch image and the boot screen in
     // index.html, so starting the app reads as one continuous picture. The
     // spinner hangs below it without moving it off centre.
-    content = (
-      <div className="relative flex h-full items-center justify-center bg-canvas">
-        <BrandMark size={72} />
-        <Spinner className="absolute left-1/2 top-[calc(50%+68px)] h-5 w-5 -translate-x-1/2 text-label-3" />
-      </div>
+    return (
+        <div role="status" aria-live="polite" className="relative flex h-full items-center justify-center bg-canvas">
+          <BrandMark size={72} />
+          <Spinner className="absolute left-1/2 top-[calc(50%+68px)] h-5 w-5 -translate-x-1/2 text-label-3" />
+          <span className="sr-only">{t("common.loading", { defaultValue: "Loading…" })}</span>
+        </div>
     );
-  } else if (!user) {
-    content = (
-      <>
-        {/* Signed-out screens have no shell, so they bring their own scroller
-            (the document itself never scrolls — see index.css). */}
+  }
+
+  if (!user) {
+    return (
+        /* Signed-out screens have no shell, so they bring their own scroller
+         (the document itself never scrolls — see index.css). */
         <div className="relative h-full overflow-hidden bg-canvas">
           <Ambient />
-          <div className="relative z-[1] h-full overflow-y-auto overflow-x-hidden overscroll-contain">
+          <main
+            id="main-content"
+            className="relative z-[1] h-full overflow-y-auto overflow-x-hidden overscroll-contain"
+          >
           <ErrorBoundary resetKey={location.pathname}>
             <Suspense fallback={<RouteFallback />}>
               <Routes>
@@ -64,26 +147,29 @@ export default function App() {
               </Routes>
             </Suspense>
           </ErrorBoundary>
-          </div>
+          </main>
         </div>
-      </>
     );
-  } else {
-    // The chat stays mounted while other tabs are open, as a native tab bar
-    // keeps each tab's state: glancing at Requests mid-conversation used to
-    // throw the conversation away, and an answer still streaming was lost.
-    const onChat = location.pathname === "/";
-    const section = location.pathname.split("/")[1] ?? "";
+  }
 
-    content = (
+  // Once the user has visited "/" in this session, ChatPage stays mounted
+  // while other tabs are open so conversations, active streams, and scroll
+  // position survive tab switches. Deep links to non-chat routes defer
+  // mounting ChatPage until the user actually opens "/".
+  const shouldMountChat = hasVisitedChat || onChat;
+  const section = location.pathname.split("/")[1] ?? "";
+
+  return (
       <Layout>
-      <div className={onChat ? "flex min-h-0 flex-1 flex-col animate-page-in" : "hidden"}>
-        <ErrorBoundary resetKey={location.pathname}>
-          <Suspense fallback={<RouteFallback />}>
-            <ChatPage active={onChat} />
-          </Suspense>
-        </ErrorBoundary>
-      </div>
+      {shouldMountChat && (
+        <div className={onChat ? "flex min-h-0 flex-1 flex-col animate-page-in" : "hidden"}>
+          <ErrorBoundary resetKey={location.pathname}>
+            <Suspense fallback={<RouteFallback />}>
+              <ChatPage active={onChat} />
+            </Suspense>
+          </ErrorBoundary>
+        </div>
+      )}
 
       {!onChat && (
         <ErrorBoundary resetKey={location.pathname}>
@@ -118,12 +204,5 @@ export default function App() {
         </ErrorBoundary>
       )}
       </Layout>
-    );
-  }
-
-  return (
-    <LazyMotion features={loadMotionFeatures} strict>
-      <MotionConfig reducedMotion="user">{content}</MotionConfig>
-    </LazyMotion>
   );
 }

@@ -408,7 +408,7 @@ def test_chat_stream_preloads_subtitle_context(as_viewer, db, viewer, monkeypatc
 
     captured_inputs = []
 
-    async def fake_stream(*, user_input, system_instruction, tools, previous_interaction_id=None):
+    async def fake_stream(*, user_input, system_instruction, tools, previous_interaction_id=None, **_kwargs):
         captured_inputs.append(user_input)
         yield Event(kind="text", text="There is no English subtitle to translate from.")
         yield Event(kind="complete", result=InteractionResult(interaction_id="int-1", text="...", function_calls=[]))

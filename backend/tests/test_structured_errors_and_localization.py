@@ -16,7 +16,7 @@ from app.integrations.plex import plex
 from app.integrations.plex_discover import plex_discover
 from app.integrations.pulsarr import pulsarr
 from app.integrations.qbittorrent import qbittorrent
-from app.models import User
+from app.models import RequestAudit, User
 from app.security import COOKIE_NAME, encrypt_token, issue_session
 
 FORBIDDEN_LEAKS = (
@@ -122,6 +122,8 @@ def test_create_request_returns_reason_code_and_sanitized_errors(
     body = resp.json()
     assert body["ok"] is True
     assert body["reason_code"] == "watchlist_submitted"
+    assert body["message_key"] == "requests.reasons.watchlist_submitted"
+    assert body["message"] == "Request submitted to Plex Watchlist"
     assert body["quota_exceeded"] is False
 
     async def broken_add(rk, token):
@@ -185,8 +187,57 @@ def test_auto_search_errors_and_success_return_structured_codes_without_leaks(
     ok_body = resp_ok.json()
     assert ok_body["ok"] is True
     assert ok_body["reason_code"] == "search_dispatched"
+    assert ok_body["message_key"] == "requests.reasons.search_dispatched"
     assert ok_body["error_code"] is None
     _assert_no_leaks(ok_body["message"])
+
+
+def test_cancel_request_returns_message_key_and_backwards_compatible_message(
+    client: TestClient, viewer: User, db, monkeypatch
+):
+    viewer.plex_token_encrypted = encrypt_token("valid-plex-token")
+    db.add(viewer)
+    db.commit()
+    client.cookies.set(COOKIE_NAME, issue_session(viewer.id))
+
+    async def ok_remove(rk, token):
+        return True
+
+    async def not_avail(**kwargs):
+        return False
+
+    monkeypatch.setattr(plex_discover, "remove_from_watchlist", ok_remove)
+    monkeypatch.setattr("app.routers.requests.is_media_available_on_server", not_avail)
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(sonarr, "base_url", None)
+
+    audit = RequestAudit(
+        user_id=viewer.id,
+        media_type="movie",
+        title="Dune",
+        external_id="rk-dune-cancel",
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    resp = client.post(f"/api/requests/{audit.id}/cancel")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["status"] == "cancelled"
+    assert body["message_key"] == "requests.cancelSuccess"
+    assert body["message"] == "Request cancelled."
+
+    resp_again = client.post(f"/api/requests/{audit.id}/cancel")
+    assert resp_again.status_code == 200
+    body_again = resp_again.json()
+    assert body_again["ok"] is True
+    assert body_again["status"] == "cancelled"
+    assert body_again["message_key"] == "requests.alreadyCancelled"
+    assert body_again["message"] == "Already cancelled"
 
 
 @pytest.mark.asyncio

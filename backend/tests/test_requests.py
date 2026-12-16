@@ -1170,7 +1170,7 @@ def test_get_my_requests_non_pending_queued_item_not_held_when_quota_limited(
     )
 
     # End-to-end check on /api/requests/me
-    async def fake_ensure_pid(_user, _session):
+    async def fake_resolve_pid(_user):
         return "pul-42"
 
     async def fake_limit_summary(_pid):
@@ -1183,7 +1183,7 @@ def test_get_my_requests_non_pending_queued_item_not_held_when_quota_limited(
         ]
 
     monkeypatch.setattr(type(pulsarr), "configured", property(lambda self: True))
-    monkeypatch.setattr("app.routers.requests.ensure_pulsarr_user_id", fake_ensure_pid)
+    monkeypatch.setattr("app.routers.requests.resolve_pulsarr_user_id", fake_resolve_pid)
     monkeypatch.setattr(pulsarr, "get_user_limit_summary", fake_limit_summary)
     monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
 

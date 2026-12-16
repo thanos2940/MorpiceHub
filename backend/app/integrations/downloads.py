@@ -36,6 +36,24 @@ from app.models import Role, User
 log = logging.getLogger(__name__)
 
 
+_TV_RELEASE_RE = re.compile(
+    r"^(.*?)[. _-]+[Ss](\d{1,2})[Ee](\d{1,2})(?:[. _-]+.*)?$",
+    re.IGNORECASE,
+)
+_MOVIE_RELEASE_RE = re.compile(
+    r"^(.*?)[. _-]+((?:19|20)\d{2})(?:[. _-]+.*)?$",
+    re.IGNORECASE,
+)
+_RELEASE_TAGS_RE = re.compile(
+    r"[. _-]+(?:1080p|720p|2160p|480p|4k|uhd|web-?dl|webrip|bluray|bdrip|brrip|hdtv|"
+    r"x264|x265|hevc|avc|h\.?264|h\.?265|ddp5\.?1|aac|ac3|dts|atmos|truehd|"
+    r"remux|repack|proper|internal|extended|unrated|directors\.cut).*",
+    re.IGNORECASE,
+)
+_RELEASE_GROUP_RE = re.compile(r"-[A-Za-z0-9_]+$")
+_NORM_KEY_RE = re.compile(r"[^\w]+")
+
+
 def clean_torrent_name(raw_name: str) -> str:
     """Transform a raw torrent release name into a clean, human-friendly title.
 
@@ -50,11 +68,7 @@ def clean_torrent_name(raw_name: str) -> str:
     name = raw_name.strip()
 
     # 1. Match TV Show pattern: Name.S01E02... or Name S01E02...
-    tv_match = re.match(
-        r"^(.*?)[. _-]+[Ss](\d{1,2})[Ee](\d{1,2})(?:[. _-]+.*)?$",
-        name,
-        re.IGNORECASE,
-    )
+    tv_match = _TV_RELEASE_RE.match(name)
     if tv_match:
         show_title = tv_match.group(1).replace(".", " ").replace("_", " ").strip()
         season = int(tv_match.group(2))
@@ -62,11 +76,7 @@ def clean_torrent_name(raw_name: str) -> str:
         return f"{show_title} - S{season:02d}E{episode:02d}"
 
     # 2. Match Movie pattern with 4-digit Year: Name.2024.1080p...
-    movie_match = re.match(
-        r"^(.*?)[. _-]+((?:19|20)\d{2})(?:[. _-]+.*)?$",
-        name,
-        re.IGNORECASE,
-    )
+    movie_match = _MOVIE_RELEASE_RE.match(name)
     if movie_match:
         movie_title = movie_match.group(1).replace(".", " ").replace("_", " ").strip()
         year = movie_match.group(2)
@@ -76,16 +86,9 @@ def clean_torrent_name(raw_name: str) -> str:
         return f"{movie_title} ({year})" if movie_title else f"Movie ({year})"
 
     # 3. Fallback: Strip release scene tags, resolutions, codecs, audio, groups
-    cleaned = re.sub(
-        r"[. _-]+(?:1080p|720p|2160p|480p|4k|uhd|web-?dl|webrip|bluray|bdrip|brrip|hdtv|"
-        r"x264|x265|hevc|avc|h\.?264|h\.?265|ddp5\.?1|aac|ac3|dts|atmos|truehd|"
-        r"remux|repack|proper|internal|extended|unrated|directors\.cut).*",
-        "",
-        name,
-        flags=re.IGNORECASE,
-    )
+    cleaned = _RELEASE_TAGS_RE.sub("", name)
     # Strip release group at end: "-GROUP"
-    cleaned = re.sub(r"-[A-Za-z0-9_]+$", "", cleaned)
+    cleaned = _RELEASE_GROUP_RE.sub("", cleaned)
     cleaned = cleaned.replace(".", " ").replace("_", " ").strip()
     return cleaned or name
 
@@ -216,7 +219,7 @@ def _is_active_download(torrent: dict) -> bool:
 
 
 def _norm_key(text: str) -> str:
-    return re.sub(r"[^\w]+", " ", (text or "").lower()).strip()
+    return _NORM_KEY_RE.sub(" ", (text or "").lower()).strip()
 
 
 #: Release-name noise that carries no identity. Stripping it before comparing
@@ -271,7 +274,8 @@ class _TorrentIndex:
     def __init__(self, torrents: list[dict]) -> None:
         self._by_hash: dict[str, dict] = {}
         self._by_title: dict[str, dict] = {}
-        self._by_token: dict[str, list[tuple[frozenset[str], int | None, dict]]] = {}
+        self._named_torrents: list[tuple[str, dict]] = []
+        self._by_token: dict[str, list[tuple[frozenset[str], int | None, dict]]] | None = None
 
         for torrent in torrents:
             if hash_value := torrent.get("hash"):
@@ -279,12 +283,21 @@ class _TorrentIndex:
             name = torrent.get("name")
             if not name:
                 continue
-            self._by_title[str(name).strip().lower()] = torrent
-            tokens, year = _title_tokens_for_match(str(name))
-            if not tokens:
-                continue
-            for token in tokens:
-                self._by_token.setdefault(token, []).append((tokens, year, torrent))
+            name_str = str(name)
+            self._by_title[name_str.strip().lower()] = torrent
+            self._named_torrents.append((name_str, torrent))
+
+    def _ensure_token_index(self) -> dict[str, list[tuple[frozenset[str], int | None, dict]]]:
+        if self._by_token is None:
+            by_token: dict[str, list[tuple[frozenset[str], int | None, dict]]] = {}
+            for name_str, torrent in self._named_torrents:
+                tokens, year = _title_tokens_for_match(name_str)
+                if not tokens:
+                    continue
+                for token in tokens:
+                    by_token.setdefault(token, []).append((tokens, year, torrent))
+            self._by_token = by_token
+        return self._by_token
 
     def match(self, record: dict) -> dict | None:
         download_id = str(record.get("downloadId") or "").strip().lower()
@@ -301,13 +314,15 @@ class _TorrentIndex:
         if not wanted:
             return None
 
+        by_token = self._ensure_token_index()
+
         # Only torrents sharing at least one meaningful token are scored, so
         # this touches a handful of candidates rather than the whole client.
         best: dict | None = None
         best_score = 0.0
         seen: set[int] = set()
         for token in wanted:
-            for tokens, year, torrent in self._by_token.get(token, ()):
+            for tokens, year, torrent in by_token.get(token, ()):
                 key = id(torrent)
                 if key in seen:
                     continue
@@ -515,38 +530,16 @@ async def get_filtered_download_telemetry(
             total_upload_speed=telemetry.get("total_upload_speed", 0),
         )
 
-    # --- Torrent client: best effort ----------------------------------------
-    # A dead qBittorrent is precisely when things are stuck, so its absence
-    # degrades the payload rather than emptying it — the *arr queue still knows
-    # what is wrong.
-    torrents: list[dict] = []
+    # --- Queues, per-user tags, and lightweight transfer status -------------
+    # Fetch Radarr/Sonarr queues + user tags and qBittorrent transfer_info first.
+    # Only fetch and index the full torrent list if the caller actually has
+    # authorized queue records to match against.
     connection_status = "unknown"
     degraded_reasons: list[str] = []
     degraded: dict[str, str] = {}
     configured_services = 0
     failed_services = 0
 
-    if qbittorrent.configured:
-        configured_services += 1
-        try:
-            torrents, transfer = await asyncio.gather(
-                qbittorrent.get_all_torrents_summary(),
-                qbittorrent.get_transfer_info(),
-            )
-            connection_status = str(transfer.get("connection_status") or "unknown")
-        except IntegrationError as exc:
-            log.warning("qBittorrent unavailable, falling back to *arr queues only: %s", exc)
-            degraded_reasons.append("qBittorrent is not responding")
-            degraded["qbittorrent"] = sanitize_error_message(exc)
-            failed_services += 1
-
-    qb_unavailable = (not qbittorrent.configured) or ("qbittorrent" in degraded)
-    torrent_index = _TorrentIndex(torrents)
-
-    # --- Queues and per-user tags -------------------------------------------
-    # Treat each *arr service's queue and user-tag lookup as a single fault unit:
-    # if tag resolution fails, discard that service's queue records so non-admin
-    # users never see untagged/unowned items.
     async def _fetch_arr_unit(client: Any) -> tuple[list[dict], set[int]]:
         queue, tags = await asyncio.gather(
             client.get_queue(),
@@ -557,18 +550,36 @@ async def get_filtered_download_telemetry(
     async def _empty_arr_unit() -> tuple[list[dict], set[int]]:
         return [], set()
 
+    async def _empty_dict() -> dict:
+        return {}
+
+    qb_configured = qbittorrent.configured
     radarr_configured = radarr.configured
     sonarr_configured = sonarr.configured
+    if qb_configured:
+        configured_services += 1
     if radarr_configured:
         configured_services += 1
     if sonarr_configured:
         configured_services += 1
 
-    radarr_res, sonarr_res = await asyncio.gather(
+    transfer_res, radarr_res, sonarr_res = await asyncio.gather(
+        qbittorrent.get_transfer_info() if qb_configured else _empty_dict(),
         _fetch_arr_unit(radarr) if radarr_configured else _empty_arr_unit(),
         _fetch_arr_unit(sonarr) if sonarr_configured else _empty_arr_unit(),
         return_exceptions=True,
     )
+
+    if qb_configured:
+        if isinstance(transfer_res, IntegrationError):
+            log.warning("qBittorrent unavailable, falling back to *arr queues only: %s", transfer_res)
+            degraded_reasons.append("qBittorrent is not responding")
+            degraded["qbittorrent"] = sanitize_error_message(transfer_res)
+            failed_services += 1
+        elif isinstance(transfer_res, Exception):
+            raise transfer_res
+        else:
+            connection_status = str(transfer_res.get("connection_status") or "unknown")
 
     radarr_queue: list[dict] = []
     radarr_user_tags: set[int] = set()
@@ -605,9 +616,8 @@ async def get_filtered_download_telemetry(
         result["degraded"] = degraded
         return result
 
-    # --- Group the caller's queue records by the torrent behind them ---------
-    groups: dict[str, dict[str, Any]] = {}
-
+    # --- Filter authorized queue records before touching qBittorrent torrents
+    authorized_records: list[tuple[dict, str]] = []
     for records, media_type, user_tags in (
         (radarr_queue or [], "movie", radarr_user_tags),
         (sonarr_queue or [], "show", sonarr_user_tags),
@@ -617,36 +627,74 @@ async def get_filtered_download_telemetry(
                 continue
             if not is_admin and not (user_tags and (user_tags & _record_tags(record, media_type))):
                 continue
+            authorized_records.append((record, media_type))
 
-            torrent = torrent_index.match(record)
-            fallback_title = clean_torrent_name(str(record.get("title") or ""))
-            key = (
-                torrent["hash"].lower()
-                if torrent and torrent.get("hash")
-                else f"{media_type}:{_norm_key(record.get('title') or fallback_title)}"
-            )
+    if not authorized_records:
+        result = _telemetry([], connection_status=connection_status, reason=combined_reason)
+        if degraded:
+            result["degraded"] = degraded
+        return result
 
-            group = groups.setdefault(
-                key,
-                {
-                    "records": [],
-                    "torrent": torrent,
-                    "media_type": media_type,
-                    "fallback_title": fallback_title,
-                    "active": False,
-                    "tags": set(),
-                },
-            )
-            group["records"].append(record)
-            group["tags"].update(_record_tags(record, media_type))
-            group["torrent"] = group["torrent"] or torrent
-            if _is_arr_record_importing(record):
-                group["active"] = True
-            elif is_arr_record_downloading(record) and (
-                (torrent and _is_active_download(torrent))
-                or qb_unavailable
-            ):
-                group["active"] = True
+    # --- Torrent client: best effort ----------------------------------------
+    # A dead qBittorrent is precisely when things are stuck, so its absence
+    # degrades the payload rather than emptying it — the *arr queue still knows
+    # what is wrong.
+    torrents: list[dict] = []
+    if qb_configured and "qbittorrent" not in degraded:
+        try:
+            torrents = await qbittorrent.get_all_torrents_summary()
+        except IntegrationError as exc:
+            log.warning("qBittorrent unavailable, falling back to *arr queues only: %s", exc)
+            degraded_reasons.append("qBittorrent is not responding")
+            degraded["qbittorrent"] = sanitize_error_message(exc)
+            failed_services += 1
+            combined_reason = "; ".join(degraded_reasons) if degraded_reasons else None
+            if configured_services > 0 and failed_services == configured_services:
+                result = _telemetry(
+                    [],
+                    available=False,
+                    connection_status=connection_status,
+                    reason=combined_reason,
+                )
+                result["degraded"] = degraded
+                return result
+
+    qb_unavailable = (not qb_configured) or ("qbittorrent" in degraded)
+    torrent_index = _TorrentIndex(torrents)
+
+    # --- Group the caller's queue records by the torrent behind them ---------
+    groups: dict[str, dict[str, Any]] = {}
+
+    for record, media_type in authorized_records:
+        torrent = torrent_index.match(record)
+        fallback_title = clean_torrent_name(str(record.get("title") or ""))
+        key = (
+            torrent["hash"].lower()
+            if torrent and torrent.get("hash")
+            else f"{media_type}:{_norm_key(record.get('title') or fallback_title)}"
+        )
+
+        group = groups.setdefault(
+            key,
+            {
+                "records": [],
+                "torrent": torrent,
+                "media_type": media_type,
+                "fallback_title": fallback_title,
+                "active": False,
+                "tags": set(),
+            },
+        )
+        group["records"].append(record)
+        group["tags"].update(_record_tags(record, media_type))
+        group["torrent"] = group["torrent"] or torrent
+        if _is_arr_record_importing(record):
+            group["active"] = True
+        elif is_arr_record_downloading(record) and (
+            (torrent and _is_active_download(torrent))
+            or qb_unavailable
+        ):
+            group["active"] = True
 
     # --- One item per group, kept only if it is live or in trouble -----------
     visible: list[dict[str, Any]] = []

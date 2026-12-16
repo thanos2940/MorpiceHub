@@ -7,6 +7,7 @@ here, so we search both and merge.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import logging
@@ -145,6 +146,42 @@ def _parse_tracks_from_item(item: dict) -> dict[str, Any]:
     return {"video": video, "audio": audio, "subtitles": subtitles}
 
 
+def _extract_server_log_tail(
+    blob: bytes,
+    max_bytes: int,
+    service_name: str = "plex",
+) -> str:
+    """Decompress and return the UTF-8 tail of `Plex Media Server.log`."""
+    if not blob:
+        raise IntegrationError(service_name, "log archive was empty")
+
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(blob))
+    except zipfile.BadZipFile as exc:
+        # Some setups return the log as plain text rather than an archive.
+        text = blob.decode("utf-8", "replace")
+        if "Plex Media Server" in text or " - " in text:
+            return text[-max_bytes:]
+        raise IntegrationError(service_name, "log archive was not readable") from exc
+
+    with archive:
+        names = archive.namelist()
+        wanted = next(
+            (n for n in names if n.endswith("Plex Media Server.log")),
+            None,
+        )
+        if wanted is None:
+            raise IntegrationError(service_name, "main log file not present in archive")
+
+        # Guard against a decompression bomb before reading anything.
+        info = archive.getinfo(wanted)
+        with archive.open(info) as handle:
+            if info.file_size > max_bytes:
+                handle.seek(info.file_size - max_bytes)
+            data = handle.read(max_bytes)
+    return data.decode("utf-8", "replace")
+
+
 class PlexClient(ServiceClient):
     name = "plex"
 
@@ -227,30 +264,7 @@ class PlexClient(ServiceClient):
         if not blob:
             raise IntegrationError(self.name, "log archive was empty")
 
-        try:
-            archive = zipfile.ZipFile(io.BytesIO(blob))
-        except zipfile.BadZipFile as exc:
-            # Some setups return the log as plain text rather than an archive.
-            text = blob.decode("utf-8", "replace")
-            if "Plex Media Server" in text or " - " in text:
-                return text[-max_bytes:]
-            raise IntegrationError(self.name, "log archive was not readable") from exc
-
-        names = archive.namelist()
-        wanted = next(
-            (n for n in names if n.endswith("Plex Media Server.log")),
-            None,
-        )
-        if wanted is None:
-            raise IntegrationError(self.name, "main log file not present in archive")
-
-        # Guard against a decompression bomb before reading anything.
-        info = archive.getinfo(wanted)
-        with archive.open(info) as handle:
-            if info.file_size > max_bytes:
-                handle.seek(info.file_size - max_bytes)
-            data = handle.read(max_bytes)
-        return data.decode("utf-8", "replace")
+        return await asyncio.to_thread(_extract_server_log_tail, blob, max_bytes, self.name)
 
     async def episode_keys(self, show_key: str, season: int, episodes: list[int]) -> list[str]:
         """Rating keys of specific episodes of a show in the local library."""

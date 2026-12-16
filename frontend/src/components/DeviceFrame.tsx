@@ -1,22 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { useModalDialog } from "../hooks/useModalDialog";
 import { RemoteIcon, SearchIcon, XIcon } from "./Icons";
-import { PlexMockup, type PlexSceneId } from "./PlexMockups";
+import { PlexMockup } from "./PlexMockups";
+import type { DeviceType, PlexSceneId, SchematicType } from "../data/guidesTypes";
 
-export type DeviceType = "tv" | "mobile" | "web";
-export type { PlexSceneId };
-
-export type SchematicType =
-  | "tv-quality"
-  | "tv-subtitles"
-  | "tv-pin"
-  | "mobile-quality"
-  | "mobile-subtitles"
-  | "mobile-pin"
-  | "web-quality"
-  | "web-subtitles"
-  | "web-pin"
-  | "watchlist"
-  | "account-invite";
+export type { DeviceType, PlexSceneId, SchematicType };
 
 const LEGACY_SCENE_FALLBACK: Record<SchematicType, PlexSceneId> = {
   "tv-quality": "tv-quality-3",
@@ -49,7 +38,7 @@ export default function DeviceFrame({
   scene,
   schematicType = "tv-quality",
   screenshotSrc,
-  altText = "Plex interface mockup",
+  altText,
   highlightLabel,
   remoteTip,
   lang = "el",
@@ -57,26 +46,26 @@ export default function DeviceFrame({
 }: DeviceFrameProps) {
   const [imageFailed, setImageFailed] = useState(false);
   const [zoomed, setZoomed] = useState(false);
+  const lightboxPanelRef = useRef<HTMLDivElement>(null);
+  const lightboxTitleId = useId();
 
   const resolvedScene: PlexSceneId = scene ?? LEGACY_SCENE_FALLBACK[schematicType];
+  const resolvedAltText =
+    altText?.trim() || (lang === "el" ? "Ενδεικτική οθόνη Plex" : "Plex interface mockup");
+  const trimmedHighlightLabel = highlightLabel?.trim() || undefined;
+  const lightboxAriaLabel = trimmedHighlightLabel
+    ? undefined
+    : altText?.trim() || (lang === "el" ? "Μεγεθυμένη προεπισκόπηση" : "Expanded preview");
 
   useEffect(() => {
     setImageFailed(false);
   }, [screenshotSrc]);
 
-  useEffect(() => {
-    if (!zoomed) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setZoomed(false);
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    const originalOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    return () => {
-      window.removeEventListener("keydown", handleKeyDown);
-      document.body.style.overflow = originalOverflow;
-    };
-  }, [zoomed]);
+  useModalDialog({
+    open: zoomed,
+    onClose: () => setZoomed(false),
+    panelRef: lightboxPanelRef,
+  });
 
   const hasScreenshot = Boolean(screenshotSrc && !imageFailed);
 
@@ -84,7 +73,7 @@ export default function DeviceFrame({
     hasScreenshot ? (
       <img
         src={screenshotSrc}
-        alt={altText}
+        alt={resolvedAltText}
         onError={() => setImageFailed(true)}
         className={
           expanded
@@ -93,7 +82,13 @@ export default function DeviceFrame({
         }
       />
     ) : (
-      <PlexMockup scene={resolvedScene} lang={lang} />
+      <figure className="m-0 w-full">
+        <div role="img" aria-label={resolvedAltText} className="w-full">
+          <div aria-hidden="true">
+            <PlexMockup scene={resolvedScene} lang={lang} />
+          </div>
+        </div>
+      </figure>
     );
 
   return (
@@ -105,7 +100,10 @@ export default function DeviceFrame({
         <div className="w-full max-w-xl">
           <div className="relative mx-auto rounded-2xl sm:rounded-3xl border border-white/[0.1] bg-[#0D0F12] p-2 sm:p-2.5 shadow-2xl shadow-black/60">
             {/* Subtle top bezel highlight */}
-            <div className="pointer-events-none absolute inset-x-6 top-0 h-[1px] bg-gradient-to-r from-transparent via-white/20 to-transparent" />
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-6 top-0 h-[1px] bg-gradient-to-r from-transparent via-white/20 to-transparent"
+            />
 
             {/* Screen Viewport */}
             <div className="relative w-full overflow-hidden rounded-xl sm:rounded-2xl border border-white/[0.08] bg-[#181A1C]">
@@ -115,9 +113,12 @@ export default function DeviceFrame({
             {/* TV Bottom Chin */}
             <div className="mt-1.5 flex items-center justify-between px-2">
               <div className="flex items-center gap-2">
-                <span className="h-1.5 w-1.5 rounded-full bg-[#E5A00D] shadow-[0_0_6px_rgba(229,160,13,0.8)]" />
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 rounded-full bg-[#E5A00D] shadow-[0_0_6px_rgba(229,160,13,0.8)]"
+                />
                 <span className="text-[10px] font-semibold tracking-wider text-[#8A9099] uppercase">
-                  {highlightLabel || "Plex TV"}
+                  {trimmedHighlightLabel || "Plex TV"}
                 </span>
               </div>
               <button
@@ -132,8 +133,8 @@ export default function DeviceFrame({
           </div>
 
           {/* Minimalist TV Stand */}
-          <div className="mx-auto h-1.5 w-16 rounded-b-sm bg-[#232629]" />
-          <div className="mx-auto h-1 w-32 rounded-full bg-[#1C1F23] shadow" />
+          <div aria-hidden="true" className="mx-auto h-1.5 w-16 rounded-b-sm bg-[#232629]" />
+          <div aria-hidden="true" className="mx-auto h-1 w-32 rounded-full bg-[#1C1F23] shadow" />
 
           {/* Remote Control Hint */}
           {remoteTip && (
@@ -152,7 +153,10 @@ export default function DeviceFrame({
         <div className="w-full max-w-[304px]">
           <div className="relative mx-auto rounded-[36px] border-[2.5px] border-white/[0.12] bg-[#0D0F12] p-2 shadow-2xl shadow-black/60">
             {/* Dynamic Island */}
-            <div className="pointer-events-none absolute left-1/2 top-3 z-20 flex h-3.5 w-[72px] -translate-x-1/2 items-center justify-end rounded-full bg-black px-2 border border-white/[0.06]">
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute left-1/2 top-3 z-20 flex h-3.5 w-[72px] -translate-x-1/2 items-center justify-end rounded-full bg-black px-2 border border-white/[0.06]"
+            >
               <span className="h-1.5 w-1.5 rounded-full bg-[#182230]" />
             </div>
 
@@ -162,7 +166,7 @@ export default function DeviceFrame({
             </div>
 
             {/* Home Indicator */}
-            <div className="mt-1.5 flex justify-center pb-0.5">
+            <div aria-hidden="true" className="mt-1.5 flex justify-center pb-0.5">
               <div className="h-1 w-20 rounded-full bg-white/25" />
             </div>
           </div>
@@ -183,12 +187,15 @@ export default function DeviceFrame({
           <div className="rounded-2xl sm:rounded-3xl border border-white/[0.1] bg-[#0D0F12] shadow-2xl shadow-black/60">
             {/* Desktop Window Chrome */}
             <div className="flex items-center justify-between gap-2 rounded-t-2xl sm:rounded-t-3xl border-b border-white/[0.08] bg-[#16181B] px-3 py-2">
-              <div className="flex items-center gap-1.5">
+              <div aria-hidden="true" className="flex items-center gap-1.5">
                 <span className="h-2.5 w-2.5 rounded-full bg-[#FF5F56]/80" />
                 <span className="h-2.5 w-2.5 rounded-full bg-[#FFBD2E]/80" />
                 <span className="h-2.5 w-2.5 rounded-full bg-[#27C93F]/80" />
               </div>
-              <div className="mx-auto flex h-5 max-w-[200px] flex-1 items-center justify-center rounded-md bg-[#0D0F12] px-2.5 font-mono text-[10px] text-[#9EA4AE] border border-white/[0.06]">
+              <div
+                aria-hidden="true"
+                className="mx-auto flex h-5 max-w-[200px] flex-1 items-center justify-center rounded-md bg-[#0D0F12] px-2.5 font-mono text-[10px] text-[#9EA4AE] border border-white/[0.06]"
+              >
                 app.plex.tv
               </div>
               <button
@@ -213,38 +220,49 @@ export default function DeviceFrame({
       {/* ================================================================
           EXPANDED LIGHTBOX MODAL (Works for both mockups & screenshots)
          ================================================================ */}
-      {zoomed && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          onClick={() => setZoomed(false)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-md animate-fade-in"
-        >
-          <div
-            className="relative w-full max-w-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <button
-              type="button"
+      {zoomed &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 animate-fade-in">
+            <div
+              aria-hidden="true"
               onClick={() => setZoomed(false)}
-              className="absolute -top-4 -right-2 z-20 flex h-11 w-11 items-center justify-center rounded-full active:scale-90"
-              aria-label={lang === "el" ? "Κλείσιμο" : "Close"}
+              className="absolute inset-0 bg-black/85 backdrop-blur-md"
+            />
+            <div
+              ref={lightboxPanelRef}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby={trimmedHighlightLabel ? lightboxTitleId : undefined}
+              aria-label={lightboxAriaLabel}
+              tabIndex={-1}
+              className="relative z-10 w-full max-w-2xl outline-none"
             >
-              <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[#232629] text-white border border-white/20 shadow-2xl hover:bg-[#E5A00D] hover:text-[#181A1C] transition-colors">
-                <XIcon className="h-4 w-4" />
-              </span>
-            </button>
-            <div className="overflow-hidden rounded-2xl border border-white/15 bg-[#181A1C] shadow-2xl">
-              {renderScreenContent(true)}
+              <button
+                type="button"
+                onClick={() => setZoomed(false)}
+                className="absolute -top-4 -right-2 z-20 flex h-11 w-11 items-center justify-center rounded-full active:scale-90"
+                aria-label={lang === "el" ? "Κλείσιμο" : "Close"}
+              >
+                <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[#232629] text-white border border-white/20 shadow-2xl hover:bg-[#E5A00D] hover:text-[#181A1C] transition-colors">
+                  <XIcon className="h-4 w-4" />
+                </span>
+              </button>
+              <div className="overflow-hidden rounded-2xl border border-white/15 bg-[#181A1C] shadow-2xl">
+                {renderScreenContent(true)}
+              </div>
+              {trimmedHighlightLabel && (
+                <p
+                  id={lightboxTitleId}
+                  className="mt-3 text-center text-xs font-semibold text-[#E5A00D]"
+                >
+                  {trimmedHighlightLabel}
+                </p>
+              )}
             </div>
-            {highlightLabel && (
-              <p className="mt-3 text-center text-xs font-semibold text-[#E5A00D]">
-                {highlightLabel}
-              </p>
-            )}
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

@@ -3,25 +3,16 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const srcDir = path.join(root, "src");
-const appSrc = fs.readFileSync(path.join(srcDir, "App.tsx"), "utf8");
-const chatSrc = fs.readFileSync(path.join(srcDir, "pages/Chat.tsx"), "utf8");
-const i18nSrc = fs.readFileSync(path.join(srcDir, "i18n.ts"), "utf8");
+const appSrc = fs.readFileSync(path.join(root, "src/App.tsx"), "utf8");
+const chatSrc = fs.readFileSync(path.join(root, "src/pages/Chat.tsx"), "utf8");
+const guidesSrc = fs.readFileSync(path.join(root, "src/pages/Guides.tsx"), "utf8");
+const i18nSrc = fs.readFileSync(path.join(root, "src/i18n.ts"), "utf8");
 const assetsDir = path.join(root, "dist/assets");
 
 const failures = [];
 
-function walkSourceFiles(dir) {
-  const results = [];
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      results.push(...walkSourceFiles(full));
-    } else if (/\.(ts|tsx)$/.test(entry.name)) {
-      results.push(full);
-    }
-  }
-  return results;
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function checkNoStaticImport(source, fileLabel, specifierPattern, symbolDesc) {
@@ -49,63 +40,92 @@ function checkHasDynamicImport(source, fileLabel, specifierPattern, symbolDesc) 
   }
 }
 
+function checkNoStaticChunkEdge(parentLabel, parentCode, targetName, targetFile) {
+  if (!targetFile) return;
+  const escaped = escapeRegex(targetFile);
+  // Match static ES module imports (`import ... from "./chunk.js"` or side-effect `import"./chunk.js"`),
+  // while allowing dynamic `import("./chunk.js")` calls used by React.lazy and dynamic loaders.
+  const staticEdgeRe = new RegExp(`(?:from\\s*|\\bimport\\s*)["']\\./${escaped}["']`);
+  if (staticEdgeRe.test(parentCode)) {
+    failures.push(`${parentLabel} statically imports async chunk ${targetFile} (${targetName})`);
+  }
+}
+
 // 1. Guard source files against reverting to eager static imports.
 checkNoStaticImport(appSrc, "src/App.tsx", "\\./pages/Chat", "ChatPage (./pages/Chat)");
 checkNoStaticImport(appSrc, "src/App.tsx", "\\./pages/Login", "LoginPage (./pages/Login)");
 checkHasLazyImport(appSrc, "src/App.tsx", "\\./pages/Chat", "ChatPage (./pages/Chat)");
 checkHasLazyImport(appSrc, "src/App.tsx", "\\./pages/Login", "LoginPage (./pages/Login)");
 
-checkNoStaticImport(appSrc, "src/App.tsx", "\\./motionFeatures", "motionFeatures (./motionFeatures)");
-checkHasDynamicImport(appSrc, "src/App.tsx", "\\./motionFeatures", "motionFeatures (./motionFeatures)");
-if (!/<LazyMotion\b[^>]*\bstrict\b/.test(appSrc)) {
-  failures.push("src/App.tsx must wrap the app root in <LazyMotion ... strict>");
-}
-
 checkNoStaticImport(i18nSrc, "src/i18n.ts", "\\./locales/en", "English locale (./locales/en)");
 checkHasDynamicImport(i18nSrc, "src/i18n.ts", "\\./locales/en", "English locale (./locales/en)");
 
-// Guard all frontend source files against importing full `motion` from framer-motion.
-const framerMotionImportRe = /import\s+(?!type\b)([^;]*?)\s+from\s+["']framer-motion["']/g;
-for (const filePath of walkSourceFiles(srcDir)) {
-  const rel = path.relative(root, filePath).replace(/\\/g, "/");
-  const code = fs.readFileSync(filePath, "utf8");
-  for (const match of code.matchAll(framerMotionImportRe)) {
-    const bindings = match[1];
-    if (/\bmotion\b/.test(bindings)) {
-      failures.push(`${rel} must import \`m\` (not \`motion\`) from "framer-motion" for LazyMotion`);
-    }
-    if (rel !== "src/motionFeatures.ts" && /\bdomMax\b/.test(bindings)) {
-      failures.push(`${rel} must not statically import \`domMax\` (keep it isolated in src/motionFeatures.ts)`);
-    }
-  }
-}
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./components/ChatWidgets",
+  "ChatWidgets (../components/ChatWidgets)",
+);
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./components/ChatConfirmationCards",
+  "ChatConfirmationCards (../components/ChatConfirmationCards)",
+);
+checkHasLazyImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./components/ChatWidgets",
+  "ChatWidgets (../components/ChatWidgets)",
+);
+checkHasLazyImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./components/ChatConfirmationCards",
+  "ChatConfirmationCards (../components/ChatConfirmationCards)",
+);
 
 checkNoStaticImport(
-  chatSrc,
-  "src/pages/Chat.tsx",
-  "\\.\\./components/ChatWidgets",
-  "ChatWidgets (../components/ChatWidgets)",
+  guidesSrc,
+  "src/pages/Guides.tsx",
+  "\\.\\./components/DeviceFrame",
+  "DeviceFrame (../components/DeviceFrame)",
 );
 checkNoStaticImport(
-  chatSrc,
-  "src/pages/Chat.tsx",
-  "\\.\\./components/ChatConfirmationCards",
-  "ChatConfirmationCards (../components/ChatConfirmationCards)",
+  guidesSrc,
+  "src/pages/Guides.tsx",
+  "\\.\\./data/guidesData",
+  "guidesData (../data/guidesData)",
 );
 checkHasLazyImport(
-  chatSrc,
-  "src/pages/Chat.tsx",
-  "\\.\\./components/ChatWidgets",
-  "ChatWidgets (../components/ChatWidgets)",
-);
-checkHasLazyImport(
-  chatSrc,
-  "src/pages/Chat.tsx",
-  "\\.\\./components/ChatConfirmationCards",
-  "ChatConfirmationCards (../components/ChatConfirmationCards)",
+  guidesSrc,
+  "src/pages/Guides.tsx",
+  "\\.\\./components/DeviceFrame",
+  "DeviceFrame (../components/DeviceFrame)",
 );
 
 // 2. Verify emitted Vite build chunks.
+const guideSceneChunks = [
+  "playbackQualityScenes",
+  "subtitlesScenes",
+  "pinLibrariesScenes",
+  "gettingStartedScenes",
+  "requestContentScenes",
+];
+
+const guideLocaleChunks = [
+  "playback-quality.el",
+  "playback-quality.en",
+  "subtitles.el",
+  "subtitles.en",
+  "pin-libraries.el",
+  "pin-libraries.en",
+  "getting-started.el",
+  "getting-started.en",
+  "request-content.el",
+  "request-content.en",
+];
+
 if (!fs.existsSync(assetsDir)) {
   failures.push("dist/assets directory not found — run `vite build` first");
 } else {
@@ -121,11 +141,15 @@ if (!fs.existsSync(assetsDir)) {
     "ChatWidgets",
     "ChatConfirmationCards",
     "en",
-    "motionFeatures",
+    "Guides",
+    "DeviceFrame",
+    ...guideSceneChunks,
+    ...guideLocaleChunks,
   ];
   const foundChunks = {};
   for (const name of requiredAsyncChunks) {
-    const match = files.find((f) => new RegExp(`^${name}-[^.]+\\.js$`).test(f));
+    const escapedName = escapeRegex(name);
+    const match = files.find((f) => new RegExp(`^${escapedName}-[^.]+\\.js$`).test(f));
     if (!match) {
       failures.push(`Missing separate async chunk for ${name} (${name}-*.js) in dist/assets`);
     } else {
@@ -136,26 +160,33 @@ if (!fs.existsSync(assetsDir)) {
   if (entryChunk) {
     const entryCode = fs.readFileSync(path.join(assetsDir, entryChunk), "utf8");
     for (const [name, chunkFile] of Object.entries(foundChunks)) {
-      const escaped = chunkFile.replace(/\./g, "\\.");
-      // Match static ES module imports (`import ... from "./chunk.js"` or side-effect `import"./chunk.js"`),
-      // while allowing dynamic `import("./chunk.js")` calls used by React.lazy / dynamic import().
-      const staticEdgeRe = new RegExp(`(?:from\\s*|\\bimport\\s*)["']\\./${escaped}["']`);
-      if (staticEdgeRe.test(entryCode)) {
-        failures.push(`Entry chunk ${entryChunk} statically imports async chunk ${chunkFile} (${name})`);
-      }
+      checkNoStaticChunkEdge(`Entry chunk ${entryChunk}`, entryCode, name, chunkFile);
     }
   }
 
   if (foundChunks.Chat) {
     const chatCode = fs.readFileSync(path.join(assetsDir, foundChunks.Chat), "utf8");
     for (const name of ["ChatWidgets", "ChatConfirmationCards"]) {
-      const chunkFile = foundChunks[name];
-      if (!chunkFile) continue;
-      const escaped = chunkFile.replace(/\./g, "\\.");
-      const staticEdgeRe = new RegExp(`(?:from\\s*|\\bimport\\s*)["']\\./${escaped}["']`);
-      if (staticEdgeRe.test(chatCode)) {
-        failures.push(`Chat chunk ${foundChunks.Chat} statically imports async chunk ${chunkFile} (${name})`);
-      }
+      checkNoStaticChunkEdge(`Chat chunk ${foundChunks.Chat}`, chatCode, name, foundChunks[name]);
+    }
+  }
+
+  if (foundChunks.Guides) {
+    const guidesCode = fs.readFileSync(path.join(assetsDir, foundChunks.Guides), "utf8");
+    for (const name of ["DeviceFrame", ...guideSceneChunks, ...guideLocaleChunks]) {
+      checkNoStaticChunkEdge(`Guides chunk ${foundChunks.Guides}`, guidesCode, name, foundChunks[name]);
+    }
+  }
+
+  if (foundChunks.DeviceFrame) {
+    const deviceFrameCode = fs.readFileSync(path.join(assetsDir, foundChunks.DeviceFrame), "utf8");
+    for (const name of guideSceneChunks) {
+      checkNoStaticChunkEdge(
+        `DeviceFrame chunk ${foundChunks.DeviceFrame}`,
+        deviceFrameCode,
+        name,
+        foundChunks[name],
+      );
     }
   }
 }
@@ -169,5 +200,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  "Chunk split verification passed: Chat, Login, ChatWidgets, ChatConfirmationCards, en locale, and motionFeatures are isolated async chunks.",
+  "Chunk split verification passed: Chat, Login, ChatWidgets, ChatConfirmationCards, en locale, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks.",
 );

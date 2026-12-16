@@ -1,0 +1,122 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import tailwindConfig from "../tailwind.config.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const frontendDir = path.resolve(__dirname, "..");
+const repoDir = path.resolve(frontendDir, "..");
+
+function parseColor(value) {
+  const trimmed = value.trim();
+  if (trimmed.startsWith("#")) {
+    const hex = trimmed.slice(1);
+    const n = Number.parseInt(hex, 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255, 1];
+  }
+  const match = trimmed.match(/^rgb\(\s*(\d+)\s+(\d+)\s+(\d+)\s*\/\s*([\d.]+)\s*\)$/);
+  if (!match) {
+    throw new Error(`Unsupported color syntax: ${value}`);
+  }
+  return [
+    Number.parseInt(match[1], 10),
+    Number.parseInt(match[2], 10),
+    Number.parseInt(match[3], 10),
+    Number.parseFloat(match[4]),
+  ];
+}
+
+function composite(fg, bg) {
+  const a = fg[3];
+  return [
+    fg[0] * a + bg[0] * (1 - a),
+    fg[1] * a + bg[1] * (1 - a),
+    fg[2] * a + bg[2] * (1 - a),
+    1,
+  ];
+}
+
+function relativeLuminance(rgba) {
+  const [r, g, b] = rgba.slice(0, 3).map((channel) => {
+    const s = channel / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function contrastRatio(a, b) {
+  const l1 = relativeLuminance(a);
+  const l2 = relativeLuminance(b);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+test("semantic control-border and focus-ring tokens are synchronized across Tailwind, CSS, and DESIGN.md", () => {
+  const colors = tailwindConfig.theme.extend.colors;
+  assert.equal(colors.control.border, "rgb(235 229 222 / 0.45)");
+  assert.equal(colors["focus-ring"], "#eba676");
+
+  const designMd = fs.readFileSync(path.join(repoDir, "DESIGN.md"), "utf8");
+  assert.match(designMd, /controlBorder:\s*"rgb\(235 229 222 \/ 0\.45\)"/);
+  assert.match(designMd, /focusRing:\s*"#eba676"/);
+
+  const indexCss = fs.readFileSync(path.join(frontendDir, "src/index.css"), "utf8");
+  assert.match(indexCss, /--color-control-border:\s*rgb\(235 229 222 \/ 0\.45\);/);
+  assert.match(indexCss, /--color-focus-ring:\s*#eba676;/);
+});
+
+test("all non-text UI control pairings meet WCAG 2.1 AA SC 1.4.11 (>= 3.0:1)", () => {
+  const colors = tailwindConfig.theme.extend.colors;
+  const canvas = parseColor(colors.canvas);
+  const surface = composite(parseColor(colors.surface.DEFAULT), canvas);
+  const surfaceSolid = parseColor(colors.surface.solid);
+  const surfaceSolid90 = composite([surfaceSolid[0], surfaceSolid[1], surfaceSolid[2], 0.9], canvas);
+  const landingBg = composite([26, 22, 20, 0.78], canvas);
+  const fill2OnCanvas = composite(parseColor(colors.fill[2]), canvas);
+  const fill3OnCanvas = composite(parseColor(colors.fill[3]), canvas);
+  const fill2OnSurface = composite(parseColor(colors.fill[2]), surface);
+  const fill3OnSurface = composite(parseColor(colors.fill[3]), surface);
+  const fillOnSurface = composite(parseColor(colors.fill.DEFAULT), surface);
+  const positive = parseColor(colors.positive);
+  const controlBorder = parseColor(colors.control.border);
+  const focusRing = parseColor(colors["focus-ring"]);
+
+  const cases = [
+    ["Guides upcoming step bar over canvas", composite(controlBorder, canvas), canvas],
+    ["Switch unchecked track ring over surface", composite(controlBorder, surface), surface],
+    ["Switch checked thumb over positive track", surfaceSolid, positive],
+    [".search-field/.field resting border on canvas", composite(controlBorder, fill2OnCanvas), fill2OnCanvas],
+    ["Admin .field resting border on surface card", composite(controlBorder, fill2OnSurface), fill2OnSurface],
+    [".search-field/.field focus ring on canvas", focusRing, fill3OnCanvas],
+    ["Admin .field focus ring on surface card", focusRing, fill3OnSurface],
+    ["Chat active composer focus ring over surface-solid/90", focusRing, surfaceSolid90],
+    ["Chat landing composer focus ring over landing glass", focusRing, landingBg],
+    ["Subtitles report textarea resting border", composite(controlBorder, fillOnSurface), fillOnSurface],
+  ];
+
+  for (const [label, fg, bg] of cases) {
+    const ratio = contrastRatio(fg, bg);
+    assert.ok(ratio >= 3.0, `${label} contrast ${ratio.toFixed(2)}:1 is below 3.0:1`);
+  }
+});
+
+test("interactive UI controls reference semantic control-border and focus-ring tokens", () => {
+  const indexCss = fs.readFileSync(path.join(frontendDir, "src/index.css"), "utf8");
+  assert.match(indexCss, /\.search-field\s*\{[\s\S]*?var\(--color-control-border\)/);
+  assert.match(indexCss, /\.field\s*\{[\s\S]*?var\(--color-control-border\)/);
+  assert.match(indexCss, /\.search-field:focus,\s*\.field:focus\s*\{[\s\S]*?2px var\(--color-focus-ring\)/);
+
+  const chatTsx = fs.readFileSync(path.join(frontendDir, "src/pages/Chat.tsx"), "utf8");
+  const focusRingMatches = chatTsx.match(/focus-within:ring-2 focus-within:ring-focus-ring/g) ?? [];
+  assert.ok(focusRingMatches.length >= 2, "Both landing and active chat composers should use 2px focus-ring");
+  assert.doesNotMatch(chatTsx, /focus-within:ring-1 focus-within:ring-accent\/45/);
+
+  const switchTsx = fs.readFileSync(path.join(frontendDir, "src/components/Switch.tsx"), "utf8");
+  assert.match(switchTsx, /ring-1 ring-inset ring-control-border/);
+  assert.match(switchTsx, /checked \? "translate-x-5 bg-surface-solid"/);
+
+  const guidesTsx = fs.readFileSync(path.join(frontendDir, "src/pages/Guides.tsx"), "utf8");
+  assert.match(guidesTsx, /idx <= safeStepIndex \? "bg-accent" : "bg-control-border"/);
+});

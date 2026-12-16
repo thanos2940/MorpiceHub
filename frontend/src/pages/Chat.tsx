@@ -12,15 +12,14 @@ import {
   useState,
   type ClipboardEvent,
 } from "react";
-import { m } from "framer-motion";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useNavigationType } from "react-router-dom";
 
-import { SPRING_SNAPPY } from "../components/Motion";
 import { Toast, type ToastData } from "../components/Toast";
 
 import {
   api,
+  isAbortError,
   streamChat,
   type ChatEvent,
   type ChatOption,
@@ -36,6 +35,7 @@ import {
 } from "../api";
 import { useAppConfig } from "../appConfig";
 import { useAuth } from "../auth";
+import { localizeStreamTitle } from "../utils/statusMappers";
 import {
   AlertIcon,
   ArrowDownIcon,
@@ -75,6 +75,7 @@ import { Sheet } from "../components/Sheet";
 import { ChatThreadSkeleton } from "../components/Skeleton";
 import { SwipeRow } from "../components/SwipeRow";
 import { SidebarSlot } from "../components/SidebarSlot";
+import { useChatRequestLifecycle } from "../hooks/useChatRequestLifecycle";
 import { usePolling } from "../hooks/usePolling";
 import { useTabReselect } from "../hooks/useTabReselect";
 import { getCleanMediaTitle, humanTimeLeft, parseOptions } from "../utils/media";
@@ -83,6 +84,15 @@ import {
   resolveEscalationPrompt,
   type ResolvedChipIntent,
 } from "../utils/chatOptions";
+import {
+  formatCooldownDuration,
+  isCooldownErrorCode,
+  parseCooldownSeconds,
+} from "../utils/chatErrors";
+import {
+  buildResolvedEscalationsMap,
+  type ResolvedEscalationState,
+} from "../utils/chatWidgets";
 
 interface PendingImage {
   base64: string;
@@ -113,6 +123,7 @@ interface ChatMessage {
   confirmations?: Confirmation[];
   isThinking?: boolean;
   error?: string;
+  errorText?: string;
   attachedStream?: PlaybackSession;
   imagePreviewUrl?: string;
   retryPayload?: RetryPayload;
@@ -388,6 +399,8 @@ function autosizeTextarea(el: HTMLTextAreaElement | null): void {
   el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
 }
 
+const STREAM_FLUSH_INTERVAL_MS = 64;
+
 const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean }) {
   const { t, i18n } = useTranslation();
   const { user, refresh } = useAuth();
@@ -410,13 +423,22 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadingConversation, setLoadingConversation] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const {
+    busy,
+    isBusy,
+    begin: beginRequest,
+    abort: abortRequest,
+    isCurrent: isCurrentRequest,
+    finish: finishRequest,
+  } = useChatRequestLifecycle();
   const [conversationId, setConversationId] = useState<number | null>(null);
   const [history, setHistory] = useState<ChatHistoryItem[]>([]);
   const [showHistory, setShowHistory] = useState(false);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const [atTop, setAtTop] = useState(true);
   const [toast, setToast] = useState<ToastData | null>(null);
+  const [liveAnnouncement, setLiveAnnouncement] = useState("");
+  const pendingDoneAnnounceIdRef = useRef<string | null>(null);
 
   // Live Stream Telemetry & Active Downloads State
   const [activeSession, setActiveSession] = useState<PlaybackSession | null>(null);
@@ -434,8 +456,6 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const landingComposerRef = useRef<ChatComposerHandle>(null);
   const threadComposerRef = useRef<ChatComposerHandle>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const abortRef = useRef<AbortController | null>(null);
-  const openConversationSeqRef = useRef(0);
   const loadingConversationRef = useRef(false);
   loadingConversationRef.current = loadingConversation;
   const lastHandledKeyRef = useRef<string | null>(null);
@@ -456,8 +476,6 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   messagesRef.current = messages;
   const pendingImageRef = useRef<PendingImage | null>(pendingImage);
   pendingImageRef.current = pendingImage;
-  const busyRef = useRef(busy);
-  busyRef.current = busy;
   const conversationIdRef = useRef(conversationId);
   conversationIdRef.current = conversationId;
   const attachedStreamRef = useRef<PlaybackSession | null>(attachedStream);
@@ -467,12 +485,16 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const locationRef = useRef(location);
   locationRef.current = location;
 
-  // rAF-batched SSE text buffer and scroll/auto-scroll frame handles.
+  // Throttled SSE text buffer and scroll/auto-scroll frame handles.
   const pendingTextRef = useRef<{ messageId: string; text: string } | null>(null);
   const textFlushRafRef = useRef<number | null>(null);
+  const textFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTextFlushAtRef = useRef(0);
   const scrollRafRef = useRef<number | null>(null);
   const autoScrollRafRef = useRef<number | null>(null);
   const pendingScrollRestoreRef = useRef(false);
+  const showJumpToLatestRef = useRef(showJumpToLatest);
+  showJumpToLatestRef.current = showJumpToLatest;
 
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
 
@@ -537,12 +559,14 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   );
 
   // Poll for active stream session & active torrent downloads
-  const checkTelemetry = useCallback(async () => {
+  const checkTelemetry = useCallback(async (signal?: AbortSignal) => {
+    const opts = signal ? { signal } : undefined;
     try {
       const [mineRes, dlRes] = await Promise.allSettled([
-        api.myStatus(),
-        api.downloads(),
+        api.myStatus(opts),
+        api.downloads(opts),
       ]);
+      if (signal?.aborted) return;
       if (mineRes.status === "fulfilled" && mineRes.value.sessions?.length > 0) {
         const sessions = mineRes.value.sessions;
         const firstSession = sessions[0];
@@ -554,15 +578,16 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           }
           return userDetachedRef.current ? null : firstSession;
         });
-      } else {
+      } else if (!(mineRes.status === "rejected" && isAbortError(mineRes.reason))) {
         setActiveSession(null);
       }
       if (dlRes.status === "fulfilled" && dlRes.value.downloads?.length > 0) {
         setActiveDownloads(dlRes.value.downloads);
-      } else {
+      } else if (!(dlRes.status === "rejected" && isAbortError(dlRes.reason))) {
         setActiveDownloads([]);
       }
-    } catch {
+    } catch (err) {
+      if (isAbortError(err) || signal?.aborted) return;
       setActiveSession(null);
       setActiveDownloads([]);
     }
@@ -587,15 +612,28 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     }
   }, []);
 
+  const mountedRef = useRef(true);
   useEffect(() => {
-    void loadHistory();
-  }, [loadHistory]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
+  const hasLoadedHistoryRef = useRef(false);
   useEffect(() => {
-    let mounted = true;
+    if (!active || hasLoadedHistoryRef.current) return;
+    hasLoadedHistoryRef.current = true;
+    void loadHistory();
+  }, [active, loadHistory]);
+
+  const hasLoadedAlertsRef = useRef(false);
+  useEffect(() => {
+    if (!active || hasLoadedAlertsRef.current) return;
+    hasLoadedAlertsRef.current = true;
     void Promise.allSettled([api.playbackCheckup(), api.myEscalations()]).then(
       ([checkupRes, escalationsRes]) => {
-        if (!mounted) return;
+        if (!mountedRef.current) return;
         if (checkupRes.status === "fulfilled" && checkupRes.value.issue) {
           const issue = checkupRes.value.issue;
           if (!isCheckupDismissed(issue)) setCheckup(issue);
@@ -608,10 +646,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         }
       },
     );
-    return () => {
-      mounted = false;
-    };
-  }, []);
+  }, [active]);
 
   const patchMessageById = useCallback(
     (messageId: string, update: (m: ChatMessage) => ChatMessage) => {
@@ -632,6 +667,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   }, []);
 
   const cancelScheduledTextFlush = useCallback(() => {
+    if (textFlushTimerRef.current !== null) {
+      clearTimeout(textFlushTimerRef.current);
+      textFlushTimerRef.current = null;
+    }
     if (textFlushRafRef.current !== null) {
       cancelAnimationFrame(textFlushRafRef.current);
       textFlushRafRef.current = null;
@@ -653,6 +692,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       }
       const { messageId, text } = pending;
       pendingTextRef.current = null;
+      lastTextFlushAtRef.current = performance.now();
       patchMessageById(messageId, (m) => ({
         ...m,
         isThinking: false,
@@ -664,12 +704,28 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   );
 
   const scheduleTextFlush = useCallback(() => {
-    if (!activeRef.current || textFlushRafRef.current !== null) return;
-    textFlushRafRef.current = requestAnimationFrame(() => {
-      textFlushRafRef.current = null;
-      if (!activeRef.current) return;
-      flushPendingText();
-    });
+    if (
+      !activeRef.current ||
+      textFlushTimerRef.current !== null ||
+      textFlushRafRef.current !== null
+    ) {
+      return;
+    }
+    const elapsed = performance.now() - lastTextFlushAtRef.current;
+    const remaining = STREAM_FLUSH_INTERVAL_MS - elapsed;
+    if (remaining <= 0) {
+      textFlushRafRef.current = requestAnimationFrame(() => {
+        textFlushRafRef.current = null;
+        if (!activeRef.current) return;
+        flushPendingText();
+      });
+    } else {
+      textFlushTimerRef.current = setTimeout(() => {
+        textFlushTimerRef.current = null;
+        if (!activeRef.current) return;
+        flushPendingText();
+      }, remaining);
+    }
   }, [flushPendingText]);
 
   // Cancel any pending rAF handles on unmount.
@@ -725,9 +781,16 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   }, [messages]);
 
   // Keep the newest message in view as tokens stream in if already near the
-  // bottom. Layout reads and writes are batched into one rAF per commit.
+  // bottom. Skip layout reads and writes completely when the user has scrolled
+  // away from the bottom.
   useEffect(() => {
     if (!activeRef.current || messages.length === 0) return;
+    if (!followRef.current && !nearBottomRef.current) {
+      if (!showJumpToLatestRef.current) {
+        setShowJumpToLatest(true);
+      }
+      return;
+    }
     if (autoScrollRafRef.current !== null) {
       cancelAnimationFrame(autoScrollRafRef.current);
     }
@@ -735,14 +798,22 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       autoScrollRafRef.current = null;
       const el = scrollRef.current;
       if (!el || !activeRef.current || messagesRef.current.length === 0) return;
+      if (!followRef.current && !nearBottomRef.current) {
+        if (!showJumpToLatestRef.current) {
+          setShowJumpToLatest(true);
+        }
+        return;
+      }
       const { scrollHeight, scrollTop, clientHeight } = el;
       const isNearBottom = scrollHeight - scrollTop - clientHeight < 220;
       if (followRef.current) {
         followRef.current = false;
+        nearBottomRef.current = true;
         el.scrollTo({ top: scrollHeight, behavior: "smooth" });
         setShowJumpToLatest((prev) => (prev ? false : prev));
       } else if (isNearBottom) {
-        if (busyRef.current) {
+        nearBottomRef.current = true;
+        if (isBusy()) {
           el.scrollTop = scrollHeight;
         } else {
           el.scrollTo({
@@ -751,6 +822,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           });
         }
       } else {
+        nearBottomRef.current = false;
         setShowJumpToLatest((prev) => (prev ? prev : true));
       }
     });
@@ -782,14 +854,12 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   }, []);
 
   const resetChatLocal = useCallback(() => {
-    openConversationSeqRef.current += 1;
-    abortRef.current?.abort();
-    abortRef.current = null;
+    abortRequest();
     cancelScheduledTextFlush();
     pendingTextRef.current = null;
-    busyRef.current = false;
+    pendingDoneAnnounceIdRef.current = null;
     conversationIdRef.current = null;
-    setBusy(false);
+    setLiveAnnouncement("");
     setLoadingConversation(false);
     setMessages([]);
     setConversationId(null);
@@ -797,8 +867,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     setImageError(null);
     setShowHistory(false);
     setShowJumpToLatest(false);
+    nearBottomRef.current = true;
+    savedScrollRef.current = 0;
     scrollRef.current?.scrollTo({ top: 0 });
-  }, [cancelScheduledTextFlush]);
+  }, [abortRequest, cancelScheduledTextFlush]);
 
   const ensureChatHistoryEntry = useCallback(() => {
     if (
@@ -847,6 +919,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const jumpToLatest = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
+    nearBottomRef.current = true;
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     setShowJumpToLatest(false);
   }, []);
@@ -860,6 +933,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         case "thinking":
           flushPendingText(assistantMessageId);
           targetPatch((m) => ({ ...m, isThinking: true }));
+          setLiveAnnouncement(
+            t("chat.thinking", { defaultValue: lang === "el" ? "Σκέφτομαι…" : "Thinking…" }),
+          );
           break;
 
         case "text": {
@@ -878,6 +954,15 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
         case "tool":
           flushPendingText(assistantMessageId);
+          if (event.status === "running") {
+            setLiveAnnouncement(
+              t(`chat.tools.${event.name}`, {
+                defaultValue: t("chat.tools.generic", {
+                  defaultValue: lang === "el" ? "Έλεγχος…" : "Checking…",
+                }),
+              }),
+            );
+          }
           targetPatch((m) => {
             const tools = [...m.tools];
             if (event.status === "running") {
@@ -934,6 +1019,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
         case "done":
           flushPendingText(assistantMessageId);
+          pendingDoneAnnounceIdRef.current = assistantMessageId;
           targetPatch((m) => ({ ...m, isThinking: false }));
           conversationIdRef.current = event.conversation_id;
           setConversationId(event.conversation_id);
@@ -942,15 +1028,47 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
         case "error":
           flushPendingText(assistantMessageId);
-          targetPatch((m) => ({ ...m, isThinking: false, error: event.code }));
+          targetPatch((m) => ({ ...m, isThinking: false, error: event.code, errorText: undefined }));
           if (event.code === "unauthorized") {
             void refresh();
           }
           break;
       }
     },
-    [patchMessageById, flushPendingText, scheduleTextFlush, loadHistory, refresh],
+    [patchMessageById, flushPendingText, scheduleTextFlush, loadHistory, refresh, t, lang],
   );
+
+  // Announce completed assistant replies once streaming finishes instead of
+  // flooding screen readers on every streamed token.
+  useEffect(() => {
+    if (busy || !pendingDoneAnnounceIdRef.current) return;
+    const targetId = pendingDoneAnnounceIdRef.current;
+    pendingDoneAnnounceIdRef.current = null;
+    const completed = messages.find((m) => m.id === targetId);
+    if (!completed || completed.error) return;
+    const { cleanContent } = parseOptions(completed.content);
+    const trimmedReply = cleanContent.trim();
+    if (trimmedReply) {
+      setLiveAnnouncement(
+        t("chat.assistantReplied", {
+          reply: trimmedReply,
+          defaultValue:
+            lang === "el"
+              ? `Απάντηση βοηθού: ${trimmedReply}`
+              : `Assistant replied: ${trimmedReply}`,
+        }),
+      );
+    } else if (completed.widgets?.length || completed.confirmations?.length) {
+      setLiveAnnouncement(
+        t("chat.assistantReplyReady", {
+          defaultValue:
+            lang === "el"
+              ? "Η απάντηση του βοηθού είναι έτοιμη."
+              : "Assistant reply ready.",
+        }),
+      );
+    }
+  }, [busy, messages, t, lang]);
 
   const send = useCallback(
     async (
@@ -979,14 +1097,15 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       const hasImage = Boolean(
         imageToUse?.base64 || (chatOptions?.imageBase64 && chatOptions?.imageMimeType),
       );
-      if ((!trimmed && !hasImage) || busyRef.current) return;
+      const forceNew = Boolean(extra?.forceNewConversation);
+      if ((!trimmed && !hasImage) || (isBusy() && !forceNew)) return;
 
-      openConversationSeqRef.current += 1;
+      const { epoch, signal } = beginRequest();
+      pendingDoneAnnounceIdRef.current = null;
+      setLiveAnnouncement("");
       setLoadingConversation(false);
 
-      const forceNew = Boolean(extra?.forceNewConversation);
       if (forceNew) {
-        abortRef.current?.abort();
         cancelScheduledTextFlush();
         pendingTextRef.current = null;
         conversationIdRef.current = null;
@@ -1025,8 +1144,6 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         setPendingImage(null);
         setImageError(null);
       }
-      busyRef.current = true;
-      setBusy(true);
       setShowHistory(false);
       followRef.current = true;
       warmMarkdown();
@@ -1044,6 +1161,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           confirmations: undefined,
           isThinking: false,
           error: undefined,
+          errorText: undefined,
           retryPayload,
         }));
       } else {
@@ -1067,39 +1185,44 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         );
       }
 
-      const controller = new AbortController();
-      abortRef.current = controller;
-
       try {
         await streamChat({
           message: trimmed,
           conversationId: forceNew ? null : conversationIdRef.current,
-          onEvent: (ev) => handleEventFor(assistantId, ev),
-          signal: controller.signal,
+          onEvent: (ev) => {
+            if (!isCurrentRequest(epoch) || signal.aborted) return;
+            handleEventFor(assistantId, ev);
+          },
+          signal,
           ...effectiveOptions,
         });
       } catch (err) {
-        if (!controller.signal.aborted) {
+        if (isCurrentRequest(epoch) && !signal.aborted) {
           flushPendingText(assistantId);
           patchMessageById(assistantId, (m) => ({
             ...m,
             isThinking: false,
             error: isStreamConnectivityError(err) ? "assistant_unreachable" : "assistant_error",
+            errorText: undefined,
           }));
         }
       } finally {
-        flushPendingText(assistantId);
-        patchMessageById(assistantId, (m) => ({
-          ...m,
-          isThinking: false,
-          tools: m.tools.map((tool) => ({ ...tool, status: "done" as const })),
-        }));
-        busyRef.current = false;
-        setBusy(false);
-        abortRef.current = null;
+        if (isCurrentRequest(epoch)) {
+          flushPendingText(assistantId);
+          patchMessageById(assistantId, (m) => ({
+            ...m,
+            isThinking: false,
+            tools: m.tools.map((tool) => ({ ...tool, status: "done" as const })),
+          }));
+          finishRequest(epoch);
+        }
       }
     },
     [
+      isBusy,
+      beginRequest,
+      isCurrentRequest,
+      finishRequest,
       handleEventFor,
       patchMessageById,
       ensureChatHistoryEntry,
@@ -1109,24 +1232,29 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   );
 
   const stopGenerating = useCallback(() => {
-    abortRef.current?.abort();
-    abortRef.current = null;
+    pendingDoneAnnounceIdRef.current = null;
+    abortRequest();
     flushPendingText();
-    patchLast((m) => ({
-      ...m,
-      isThinking: false,
-      tools: m.tools.map((tool) => ({ ...tool, status: "done" as const })),
-    }));
-    busyRef.current = false;
-    setBusy(false);
-  }, [flushPendingText, patchLast]);
+    patchLast((m) => {
+      const isEmptyAssistant =
+        m.role === "assistant" &&
+        m.content.trim().length === 0 &&
+        !m.error &&
+        !m.errorText &&
+        (!m.confirmations || m.confirmations.length === 0) &&
+        (!m.widgets || m.widgets.length === 0) &&
+        (!m.options || m.options.length === 0);
+      return {
+        ...m,
+        isThinking: false,
+        tools: m.tools.map((tool) => ({ ...tool, status: "done" as const })),
+        ...(isEmptyAssistant ? { error: "generation_stopped", errorText: undefined } : {}),
+      };
+    });
+  }, [abortRequest, flushPendingText, patchLast]);
 
   const openConversation = useCallback(async (id: number) => {
-    const requestSeq = ++openConversationSeqRef.current;
-    abortRef.current?.abort();
-    abortRef.current = null;
-    busyRef.current = false;
-    setBusy(false);
+    const { epoch } = beginRequest({ busy: false });
     cancelScheduledTextFlush();
     pendingTextRef.current = null;
     setShowHistory(false);
@@ -1139,7 +1267,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     warmConfirmationCards();
     try {
       const conversation = await api.conversation(id);
-      if (openConversationSeqRef.current !== requestSeq) return;
+      if (!isCurrentRequest(epoch)) return;
       conversationIdRef.current = id;
       setConversationId(id);
       setMessages(
@@ -1163,7 +1291,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         })),
       );
     } catch {
-      if (openConversationSeqRef.current !== requestSeq) return;
+      if (!isCurrentRequest(epoch)) return;
       // Tapping a conversation and having nothing at all happen reads as the
       // app being broken. Show the thread as failed rather than staying put.
       setMessages([
@@ -1177,11 +1305,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         },
       ]);
     } finally {
-      if (openConversationSeqRef.current === requestSeq) {
+      if (isCurrentRequest(epoch)) {
         setLoadingConversation(false);
       }
     }
-  }, [cancelScheduledTextFlush, ensureChatHistoryEntry]);
+  }, [beginRequest, isCurrentRequest, cancelScheduledTextFlush, ensureChatHistoryEntry]);
 
   const removeConversation = useCallback(
     async (id: number) => {
@@ -1212,6 +1340,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           m.id === messageId
             ? {
                 ...m,
+                error: undefined,
+                errorText: undefined,
                 confirmations: (m.confirmations ?? []).map((c) =>
                   c.token === token ? { ...c, state: "sending" as const } : c,
                 ),
@@ -1228,6 +1358,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
               m.id === messageId
                 ? {
                     ...m,
+                    error: undefined,
+                    errorText: undefined,
                     confirmations: (m.confirmations ?? []).map((c) =>
                       c.token === token
                         ? {
@@ -1243,15 +1375,25 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
             ),
           );
         } else {
+          const retryable = result.retryable !== false;
           setMessages((current) =>
             current.map((m) =>
               m.id === messageId
                 ? {
                     ...m,
                     confirmations: (m.confirmations ?? []).map((c) =>
-                      c.token === token ? { ...c, state: "pending" as const } : c,
+                      c.token === token
+                        ? retryable
+                          ? { ...c, state: "pending" as const }
+                          : {
+                              ...c,
+                              state: "cancelled" as const,
+                              outcome: t("chat.confirm.closed"),
+                            }
+                        : c,
                     ),
-                    error: result.message,
+                    error: result.message ? undefined : "assistant_error",
+                    errorText: result.message || undefined,
                   }
                 : m,
             ),
@@ -1266,7 +1408,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   confirmations: (m.confirmations ?? []).map((c) =>
                     c.token === token ? { ...c, state: "pending" as const } : c,
                   ),
-                  error: t("common.error"),
+                  error: undefined,
+                  errorText: t("common.error"),
                 }
               : m,
           ),
@@ -1314,18 +1457,18 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   const triggerDiscordEscalation = useCallback(
     async (summary?: string, forceNew = false, retryMessageId?: string) => {
-      if (busyRef.current && !forceNew) return;
+      if (isBusy() && !forceNew) return;
+      const { epoch, signal } = beginRequest();
+      setLoadingConversation(false);
       if (forceNew) {
-        abortRef.current?.abort();
         cancelScheduledTextFlush();
         pendingTextRef.current = null;
         conversationIdRef.current = null;
         setConversationId(null);
       }
-      busyRef.current = true;
-      setBusy(true);
       setShowHistory(false);
       ensureChatHistoryEntry();
+      warmConfirmationCards();
       if (retryMessageId) {
         patchMessageById(retryMessageId, (m) => ({
           ...m,
@@ -1337,7 +1480,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         const resp = await api.prepareEscalation(
           summary,
           forceNew ? null : conversationIdRef.current,
+          signal,
         );
+        if (!isCurrentRequest(epoch) || signal.aborted) return;
         conversationIdRef.current = resp.conversation_id;
         setConversationId(resp.conversation_id);
         followRef.current = true;
@@ -1366,7 +1511,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           };
           setMessages((current) => (forceNew ? [escalationMsg] : [...current, escalationMsg]));
         }
+        void loadHistory();
       } catch {
+        if (!isCurrentRequest(epoch) || signal.aborted) return;
         followRef.current = true;
         const retryEscalation: RetryEscalationPayload = { summary, forceNew };
         if (retryMessageId) {
@@ -1387,11 +1534,19 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           setMessages((current) => (forceNew ? [errorMsg] : [...current, errorMsg]));
         }
       } finally {
-        busyRef.current = false;
-        setBusy(false);
+        finishRequest(epoch);
       }
     },
-    [ensureChatHistoryEntry, patchMessageById, cancelScheduledTextFlush],
+    [
+      isBusy,
+      beginRequest,
+      isCurrentRequest,
+      finishRequest,
+      ensureChatHistoryEntry,
+      patchMessageById,
+      cancelScheduledTextFlush,
+      loadHistory,
+    ],
   );
 
   // Handle incoming contextual navigation state (prompt, escalate, subtitleContext, attachedStream).
@@ -1488,7 +1643,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   const handleRetryMessage = useCallback(
     (message: ChatMessage) => {
-      if (busyRef.current) return;
+      if (isBusy()) return;
       if (message.retryOpenConversationId != null) {
         void openConversation(message.retryOpenConversationId);
         return;
@@ -1509,7 +1664,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         });
       }
     },
-    [openConversation, send, triggerDiscordEscalation],
+    [isBusy, openConversation, send, triggerDiscordEscalation],
   );
 
   const openHistory = useCallback(() => setShowHistory(true), []);
@@ -1561,6 +1716,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     }
     return ids;
   }, [messages]);
+
+  const resolvedEscalations = useMemo(
+    () => buildResolvedEscalationsMap(messages),
+    [messages],
+  );
 
   // Three quick starts under the question. Everything else the person says
   // in their own words: the old four-row menu asked them to read and choose
@@ -1635,6 +1795,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         onOpenConversation={openConversation}
         onRemoveConversation={removeConversation}
       />
+
+      <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+        {liveAnnouncement}
+      </div>
 
       <input
         ref={fileInputRef}
@@ -1739,11 +1903,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   {checkup && (
                     <div className="rounded-[22px] bg-surface p-4 shadow-[inset_0_0_0_1px_rgb(255_255_255/0.08)] backdrop-blur-xl">
                       <div className="flex items-start justify-between gap-3">
-                        <div className="flex min-w-0 items-start gap-3">
+                        <div className="flex min-w-0 flex-1 items-start gap-3">
                           <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-warning/[0.15] text-warning">
                             <LightbulbIcon className="h-[18px] w-[18px]" />
                           </span>
-                          <div className="min-w-0">
+                          <div className="min-w-0 flex-1">
                             <span className="tag tag-amber mb-1.5">{t("home.checkup.badge")}</span>
                             <p className="text-subhead font-semibold text-label">
                               {t(`home.checkup.${checkup.kind}Title`, {
@@ -1765,10 +1929,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                             </p>
                             <Link
                               to={`/guides/${checkup.guide_id}`}
-                              className="btn btn-sm btn-tinted mt-3 inline-flex gap-1"
+                              className="btn btn-sm btn-tinted mt-3 inline-flex min-w-0 max-w-full gap-1"
                             >
-                              <span>{t("home.checkup.openGuide")}</span>
-                              <ChevronRight className="h-3.5 w-3.5" />
+                              <span className="min-w-0">{t("home.checkup.openGuide")}</span>
+                              <ChevronRight className="h-3.5 w-3.5 shrink-0" />
                             </Link>
                           </div>
                         </div>
@@ -1823,7 +1987,14 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
               </div>
             </div>
           ) : (
-            <div className="space-y-6 pb-2 pt-3">
+            <div
+              role="log"
+              aria-live="off"
+              aria-label={t("chat.transcriptAria", {
+                defaultValue: lang === "el" ? "Μηνύματα συνομιλίας" : "Chat messages",
+              })}
+              className="space-y-6 pb-2 pt-3"
+            >
               {messages.map((message, idx) => (
                 <MessageBubble
                   key={message.id}
@@ -1845,6 +2016,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   resolvedApprovalIds={
                     message.widgets?.some((w) => w.kind === "admin_approvals")
                       ? resolvedApprovalIds
+                      : undefined
+                  }
+                  resolvedEscalations={
+                    message.widgets?.some((w) => w.kind === "admin_escalations")
+                      ? resolvedEscalations
                       : undefined
                   }
                   isBusy={
@@ -1999,7 +2175,7 @@ export const ChatComposer = memo(
           }}
           className="glow-field"
         >
-          <div className="flex min-h-[60px] items-end gap-1.5 rounded-[29px] bg-[rgb(26_22_20/0.78)] py-2 pl-2 pr-2 backdrop-blur-xl">
+          <div className="flex min-h-[60px] items-end gap-1.5 rounded-[29px] bg-[rgb(26_22_20/0.78)] py-2 pl-2 pr-2 backdrop-blur-xl transition-shadow duration-300 focus-within:ring-2 focus-within:ring-focus-ring">
             <button
               type="button"
               onClick={onAttachImageClick}
@@ -2051,7 +2227,7 @@ export const ChatComposer = memo(
           event.preventDefault();
           submitCurrent();
         }}
-        className="mx-auto flex w-full max-w-3xl items-end gap-1.5 rounded-[28px] bg-surface-solid/90 py-1.5 pl-1.5 pr-1.5 shadow-[inset_0_0.5px_0_rgb(255_255_255/0.1),inset_0_0_0_1px_rgb(255_255_255/0.07),0_12px_32px_-12px_rgb(0_0_0/0.6)] backdrop-blur-xl transition-shadow duration-300 focus-within:ring-1 focus-within:ring-accent/45"
+        className="mx-auto flex w-full max-w-3xl items-end gap-1.5 rounded-[28px] bg-surface-solid/90 py-1.5 pl-1.5 pr-1.5 shadow-[inset_0_0.5px_0_rgb(255_255_255/0.1),inset_0_0_0_1px_rgb(255_255_255/0.07),0_12px_32px_-12px_rgb(0_0_0/0.6)] backdrop-blur-xl transition-shadow duration-300 focus-within:ring-2 focus-within:ring-focus-ring"
       >
         {(attachedStream || activeSession) && (
           <button
@@ -2298,7 +2474,7 @@ export const ChatHistorySheet = memo(function ChatHistorySheet({
                         onClose();
                         onOpenConversation(conversation.id);
                       }}
-                      className="row row-press min-w-0 flex-1 [@media(hover:hover)]:pr-1"
+                      className="row row-press min-w-0 flex-1 pr-1"
                     >
                       <span className="min-w-0 flex-1">
                         <span
@@ -2311,11 +2487,11 @@ export const ChatHistorySheet = memo(function ChatHistorySheet({
                         </span>
                       </span>
                     </button>
-                    {/* With a mouse there is no swipe, so the button stays. */}
+                    {/* Always visible so keyboard and screen reader users on touch devices can delete rows without swiping. */}
                     <button
                       type="button"
                       onClick={() => onRemoveConversation(conversation.id)}
-                      className="hidden h-12 w-12 shrink-0 items-center justify-center text-label-3 transition-colors hover:text-danger [@media(hover:hover)]:flex"
+                      className="flex h-12 w-12 shrink-0 items-center justify-center text-label-3 transition-colors hover:text-danger"
                       aria-label={`${t("chat.delete", { defaultValue: lang === "el" ? "Διαγραφή" : "Delete" })} ${conversation.title}`}
                     >
                       <TrashIcon className="h-[18px] w-[18px]" />
@@ -2330,8 +2506,8 @@ export const ChatHistorySheet = memo(function ChatHistorySheet({
               {t("chat.historySwipeHint", {
                 defaultValue:
                   lang === "el"
-                    ? "Σύρε μια συζήτηση αριστερά για να τη διαγράψεις."
-                    : "Swipe a conversation left to delete it.",
+                    ? "Πάτησε το κουμπί διαγραφής ή σύρε αριστερά για να διαγράψεις μια συζήτηση."
+                    : "Tap the delete button or swipe left to delete a conversation.",
               })}
             </p>
           )}
@@ -2448,10 +2624,10 @@ function StatusCard({
             <span
               className={`flex items-center gap-1.5 text-footnote ${struggling ? "text-warning" : "text-positive"}`}
             >
-              <span className="dot-live h-[7px] w-[7px] rounded-full bg-current" />
+              <span className="dot-live h-[7px] w-[7px] shrink-0 rounded-full bg-current" />
               {struggling ? t("home.lowQuality") : t("now.playingFine")}
             </span>
-            <span className="block truncate text-callout font-semibold text-label">
+            <span className="line-clamp-2 break-words text-callout font-semibold text-label">
               {session.title || "Plex"}
             </span>
           </span>
@@ -2516,8 +2692,21 @@ function StatusCard({
                 : (leadTime ?? `${lead.progress}%`)}
             </span>
           </span>
-          <span className="block h-[3px] w-full overflow-hidden rounded-full bg-fill-2">
+          <span
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(lead.progress)}
+            aria-label={t("chat.widgets.progressLabel", {
+              title:
+                downloads.length === 1
+                  ? getCleanMediaTitle(lead)
+                  : t("now.downloadingMany", { count: downloads.length }),
+            })}
+            className="block h-[3px] w-full overflow-hidden rounded-full bg-fill-2"
+          >
             <span
+              aria-hidden="true"
               className={`block h-full rounded-full transition-[width] duration-1000 ease-smooth ${
                 lead.stuck
                   ? "bg-warning/70"
@@ -2550,6 +2739,7 @@ export const MessageBubble = memo(function MessageBubble({
   onEscalate,
   onRetry,
   resolvedApprovalIds,
+  resolvedEscalations,
   isBusy,
 }: {
   message: ChatMessage;
@@ -2564,6 +2754,7 @@ export const MessageBubble = memo(function MessageBubble({
   onEscalate?: (summary: string) => void;
   onRetry?: (message: ChatMessage) => void;
   resolvedApprovalIds?: ReadonlySet<string>;
+  resolvedEscalations?: ReadonlyMap<string, ResolvedEscalationState>;
   isBusy?: boolean;
 }) {
   const { t } = useTranslation();
@@ -2582,17 +2773,12 @@ export const MessageBubble = memo(function MessageBubble({
 
   if (message.role === "user") {
     return (
-      <m.div
-        initial={{ opacity: 0, y: 10, scale: 0.96 }}
-        animate={{ opacity: 1, y: 0, scale: 1 }}
-        transition={SPRING_SNAPPY}
-        className="flex origin-bottom-right flex-col items-end gap-1.5"
-      >
+      <div className="flex origin-bottom-right flex-col items-end gap-1.5 animate-bubble-user">
         {message.attachedStream && (
           <div className="flex max-w-[85%] items-center gap-1.5 text-footnote text-label-2">
             <FilmIcon className="h-3.5 w-3.5 shrink-0 text-warning" />
             <span className="truncate">
-              {message.attachedStream.title || "Plex Stream"}
+              {localizeStreamTitle(message.attachedStream.title, t)}
               {" · "}
               {message.attachedStream.diagnosis.is_transcoding
                 ? t("chat.attachedStream.transcoding")
@@ -2612,7 +2798,7 @@ export const MessageBubble = memo(function MessageBubble({
             {message.content}
           </div>
         )}
-      </m.div>
+      </div>
     );
   }
 
@@ -2623,9 +2809,11 @@ export const MessageBubble = memo(function MessageBubble({
   const hasPendingConfirmation = confirmations.some(
     (c) => c.state === "pending" || c.state === "sending",
   );
+  const hasError = Boolean(message.error || message.errorText);
   const thinking =
+    Boolean(isLatestAssistant && isBusy) &&
     message.content.length === 0 &&
-    !message.error &&
+    !hasError &&
     confirmations.length === 0 &&
     (!message.widgets || message.widgets.length === 0);
   const canRetry = Boolean(
@@ -2634,27 +2822,23 @@ export const MessageBubble = memo(function MessageBubble({
         message.retryOpenConversationId != null ||
         message.retryEscalation != null),
   );
-  const showCopy = Boolean(cleanContent) && !(isLatestAssistant && isBusy);
+  const isStreaming = Boolean(isLatestAssistant && isBusy);
+  const showCopy = Boolean(cleanContent) && !isStreaming;
 
   return (
-    <m.div
-      initial={{ opacity: 0, y: 8 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={SPRING_SNAPPY}
-      className="min-w-0 space-y-3"
-    >
+    <div className="min-w-0 space-y-3 animate-bubble-assistant">
       {attachedStreamContext && (
         <div className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-warning/[0.1] px-3 py-1 text-footnote font-medium text-warning">
           <FilmIcon className="h-3.5 w-3.5 shrink-0 text-warning" />
           <span className="truncate">
             {t("chat.attachedStream.analyzedForStream", {
-              title: attachedStreamContext.title || "Plex Stream",
+              title: localizeStreamTitle(attachedStreamContext.title, t),
             })}
           </span>
         </div>
       )}
       {message.tools.length > 0 && (
-        <div className="flex flex-wrap gap-1.5">
+        <div role="status" aria-live="polite" className="flex flex-wrap gap-1.5">
           {message.tools.map((tool) => (
             <span
               key={tool.id}
@@ -2676,6 +2860,8 @@ export const MessageBubble = memo(function MessageBubble({
       {/* Typing / thinking indicator */}
       {thinking && running.length === 0 && (
         <div
+          role="status"
+          aria-live="polite"
           className="inline-flex items-center gap-2 rounded-full bg-surface px-4 py-3"
           aria-label={
             message.isThinking
@@ -2709,7 +2895,9 @@ export const MessageBubble = memo(function MessageBubble({
               <div className="prose-hub prose-chat whitespace-pre-wrap">{cleanContent}</div>
             }
           >
-            <Markdown compact>{cleanContent}</Markdown>
+            <Markdown compact streaming={isStreaming}>
+              {cleanContent}
+            </Markdown>
           </Suspense>
           {showCopy && <CopyMessageButton text={cleanContent} />}
         </div>
@@ -2722,6 +2910,7 @@ export const MessageBubble = memo(function MessageBubble({
             onActionPrompt={onActionPrompt}
             onEscalate={onEscalate}
             resolvedApprovalIds={resolvedApprovalIds}
+            resolvedEscalations={resolvedEscalations}
             disabled={isBusy}
           />
         </Suspense>
@@ -2767,9 +2956,10 @@ export const MessageBubble = memo(function MessageBubble({
         </div>
       )}
 
-      {message.error && (
+      {hasError && (
         <ErrorNotice
           code={message.error}
+          rawMessage={message.errorText}
           onRetry={canRetry ? handleRetry : undefined}
           disabled={Boolean(isBusy)}
         />
@@ -2792,7 +2982,7 @@ export const MessageBubble = memo(function MessageBubble({
           />
         </Suspense>
       ))}
-    </m.div>
+    </div>
   );
 });
 
@@ -2894,23 +3084,54 @@ function CopyMessageButton({ text }: { text: string }) {
 
 function ErrorNotice({
   code,
+  rawMessage,
   onRetry,
   disabled = false,
 }: {
-  code: string;
+  code?: string;
+  rawMessage?: string;
   onRetry?: () => void;
   disabled?: boolean;
 }) {
-  const { t } = useTranslation();
-  const [base, argument] = code.split(":");
+  const { t, i18n } = useTranslation();
+  const base = code ? code.split(":")[0] : "";
+  const isCooldown = !rawMessage && isCooldownErrorCode(code);
+  const initialSeconds = useMemo(
+    () => (isCooldown ? parseCooldownSeconds(code) : 0),
+    [code, isCooldown],
+  );
+  const [remainingSeconds, setRemainingSeconds] = useState(initialSeconds);
+
+  useEffect(() => {
+    setRemainingSeconds(initialSeconds);
+    if (initialSeconds <= 0) return;
+    const deadline = Date.now() + initialSeconds * 1000;
+    const timer = window.setInterval(() => {
+      const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      setRemainingSeconds(left);
+      if (left <= 0) {
+        window.clearInterval(timer);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [code, initialSeconds]);
+
+  const countdownLabel = formatCooldownDuration(remainingSeconds, i18n.language || "en");
+  const isCoolingDown = isCooldown && remainingSeconds > 0;
 
   let text: string;
-  if (base === "rate_limited") {
-    text = t("chat.errors.rate_limited", {
-      minutes: Math.max(1, Math.ceil(Number(argument ?? 0) / 60)),
-    });
+  if (rawMessage) {
+    text = rawMessage;
+  } else if (base === "rate_limited") {
+    text =
+      remainingSeconds > 0
+        ? t("chat.errors.rate_limited_countdown", { time: countdownLabel })
+        : t("chat.errors.cooldown_ready");
   } else if (base === "assistant_unavailable") {
-    text = t("chat.errors.assistant_unavailable", { seconds: Number(argument ?? 60) });
+    text =
+      remainingSeconds > 0
+        ? t("chat.errors.assistant_unavailable", { seconds: remainingSeconds })
+        : t("chat.errors.cooldown_ready");
   } else if (base === "unauthorized") {
     text = t("chat.errors.unauthorized", {
       defaultValue: "Your session expired. Sign in again to continue.",
@@ -2920,17 +3141,21 @@ function ErrorNotice({
   }
 
   const showHelp =
-    base === "assistant_unreachable" ||
-    base === "assistant_not_configured" ||
-    base === "assistant_rate_limited" ||
-    base === "assistant_unavailable" ||
-    base === "assistant_error" ||
-    base === "escalation_failed" ||
-    base === "rate_limited";
+    !rawMessage &&
+    (base === "assistant_unreachable" ||
+      base === "assistant_not_configured" ||
+      base === "assistant_rate_limited" ||
+      base === "assistant_unavailable" ||
+      base === "assistant_error" ||
+      base === "escalation_failed" ||
+      base === "rate_limited");
   const showRetry =
     Boolean(onRetry) && base !== "assistant_not_configured" && base !== "unauthorized";
-  const retryLabel =
-    base === "escalation_failed" ? t("chat.errors.retryEscalation") : t("common.retry");
+  const retryLabel = isCoolingDown
+    ? t("chat.errors.retryIn", { time: countdownLabel })
+    : base === "escalation_failed"
+      ? t("chat.errors.retryEscalation")
+      : t("common.retry");
 
   return (
     <div
@@ -2955,7 +3180,7 @@ function ErrorNotice({
             <button
               type="button"
               onClick={onRetry}
-              disabled={disabled}
+              disabled={disabled || isCoolingDown}
               className="btn btn-sm btn-tinted shrink-0 gap-1.5"
             >
               <RefreshIcon className="h-3.5 w-3.5" />

@@ -7,19 +7,18 @@
 // that is not this one, so a bump is what actually evicts a stale offline
 // shell — with a constant name the cleanup loop below could never match
 // anything and old entries lived forever.
-const CACHE_NAME = "morpicehub-pwa-v10";
+const CACHE_NAME = "morpicehub-pwa-v11";
 const SCOPE_PATH = new URL(self.registration.scope).pathname.replace(/\/$/, "");
-const STATIC_ASSETS = [
+const RELOAD_ASSETS = [
   `${SCOPE_PATH}/`,
   `${SCOPE_PATH}/index.html`,
   `${SCOPE_PATH}/manifest.webmanifest`,
-  `${SCOPE_PATH}/manifest.json`,
+];
+const RELOAD_ASSET_SET = new Set(RELOAD_ASSETS);
+const STATIC_ASSETS = [
+  ...RELOAD_ASSETS,
   `${SCOPE_PATH}/icons/icon-192.png`,
-  `${SCOPE_PATH}/icons/icon-512.png`,
-  `${SCOPE_PATH}/icons/icon-maskable-192.png`,
-  `${SCOPE_PATH}/icons/icon-maskable-512.png`,
   `${SCOPE_PATH}/icons/apple-touch-icon.png`,
-  `${SCOPE_PATH}/apple-touch-icon.png`,
   `${SCOPE_PATH}/favicon-32x32.png`,
   `${SCOPE_PATH}/favicon.ico`,
 ];
@@ -28,11 +27,16 @@ const STATIC_ASSETS = [
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then(async (cache) => {
-      // 1. Precache static assets one at a time for resiliency
+      // 1. Precache static assets one at a time for resiliency.
+      // Only force reload for HTML and manifest deploy pointers; icons reuse HTTP cache.
       await Promise.all(
         STATIC_ASSETS.map(async (asset) => {
           try {
-            await cache.add(new Request(asset, { cache: "reload" }));
+            if (RELOAD_ASSET_SET.has(asset)) {
+              await cache.add(new Request(asset, { cache: "reload" }));
+            } else {
+              await cache.add(asset);
+            }
           } catch (err) {
             console.warn("[SW] Could not precache", asset, err);
           }
@@ -40,7 +44,8 @@ self.addEventListener("install", (event) => {
       );
 
       // 2. Discover and precache entry JS/CSS bundles referenced in index.html
-      // This guarantees the app shell scripts/styles are cached before first offline use.
+      // This guarantees the app shell scripts/styles are cached before first offline use
+      // while reusing the immutable HTTP cache populated during page boot.
       try {
         const indexResponse =
           (await cache.match(`${SCOPE_PATH}/index.html`)) ||
@@ -56,7 +61,7 @@ self.addEventListener("install", (event) => {
           await Promise.all(
             Array.from(bundleUrls).map(async (bundleUrl) => {
               try {
-                await cache.add(new Request(bundleUrl, { cache: "reload" }));
+                await cache.add(bundleUrl);
               } catch (err) {
                 console.warn("[SW] Could not precache discovered bundle", bundleUrl, err);
               }
@@ -133,10 +138,13 @@ self.addEventListener("fetch", (event) => {
             (await caches.match("/index.html", { ignoreSearch: true })) ||
             (await caches.match("/", { ignoreSearch: true }));
           if (fallback) return fallback;
-          return new Response("MorpiceHub is currently offline.", {
-            status: 503,
-            headers: { "Content-Type": "text/plain; charset=utf-8" },
-          });
+          return new Response(
+            "Το MorpiceHub δεν είναι διαθέσιμο εκτός σύνδεσης αυτή τη στιγμή.\nMorpiceHub is currently offline.",
+            {
+              status: 503,
+              headers: { "Content-Type": "text/plain; charset=utf-8" },
+            },
+          );
         })
     );
     return;

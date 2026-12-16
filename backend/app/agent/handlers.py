@@ -508,6 +508,7 @@ async def get_my_playback(ctx: ToolContext) -> dict:
                 "stream_resolution": s.get("stream_resolution"),
                 "transcode_speed": diag.get("transcode_speed"),
                 "reasons": [str(r) for r in (diag.get("reasons") or [])],
+                "reason_codes": list(diag.get("reason_codes") or []),
                 "severity": severity,
                 "guide_id": _playback_guide_id(s),
             }
@@ -1362,11 +1363,13 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
     )
 
     errors: list[str] = []
+    partial_sources: list[str] = []
     recently_added: list[dict[str, Any]] = []
     if want_recent:
         if isinstance(recent_res, Exception):
             log.warning("get_whats_new_and_upcoming Plex recently added failed: %s", recent_res)
             errors.append("Plex")
+            partial_sources.append("plex")
         elif isinstance(recent_res, list):
             for item in recent_res[:12]:
                 if not isinstance(item, dict):
@@ -1385,6 +1388,7 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
         if isinstance(radarr_res, Exception):
             log.warning("get_whats_new_and_upcoming Radarr calendar failed: %s", radarr_res)
             errors.append("movies calendar")
+            partial_sources.append("radarr_calendar")
         elif isinstance(radarr_res, list):
             for item in radarr_res:
                 if not isinstance(item, dict):
@@ -1407,6 +1411,7 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
         if isinstance(sonarr_res, Exception):
             log.warning("get_whats_new_and_upcoming Sonarr calendar failed: %s", sonarr_res)
             errors.append("series calendar")
+            partial_sources.append("sonarr_calendar")
         elif isinstance(sonarr_res, list):
             for item in sonarr_res:
                 if not isinstance(item, dict):
@@ -1414,7 +1419,7 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
                 series = item.get("series") or {}
                 upcoming.append(
                     {
-                        "title": series.get("title") or item.get("title") or "Unknown",
+                        "title": series.get("title") or item.get("title"),
                         "episode_title": item.get("title"),
                         "season": item.get("seasonNumber"),
                         "episode": item.get("episodeNumber"),
@@ -1443,6 +1448,7 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
             "recently_added": recently_added if want_recent else [],
             "upcoming": upcoming if want_upcoming else [],
             "partial": out.get("partial"),
+            "partial_sources": partial_sources,
         }
     ]
     return out
@@ -1797,7 +1803,8 @@ async def get_playback_logs(ctx: ToolContext) -> dict:
             "_options": [_escalate_option(ctx.locale)],
         }
 
-    report = extract_relevant_lines(
+    report = await asyncio.to_thread(
+        extract_relevant_lines,
         raw,
         own_markers=[m for m in own if len(m) > 2],
         foreign_markers=foreign_markers,
@@ -2006,33 +2013,111 @@ async def get_my_requests(ctx: ToolContext) -> dict:
     return out_req
 
 
+def _build_guide_payload(
+    guide: Any,
+    *,
+    query: str | None = None,
+    section: str | None = None,
+) -> dict[str, Any]:
+    from app.guides import match_guide_sections
+
+    base: dict[str, Any] = {
+        "id": guide.id,
+        "title": guide.title,
+        "locale": guide.locale,
+    }
+
+    clean_section = (section or "").strip()
+    if clean_section:
+        matched_sec = guide.find_section(clean_section)
+        if matched_sec is not None:
+            other_headings = [
+                s.heading for s in guide.sections if s.slug != matched_sec.slug
+            ]
+            return {
+                **base,
+                "content": matched_sec.content,
+                "available_sections": other_headings,
+            }
+
+    clean_query = (query or "").strip()
+    if clean_query:
+        matched_sections = match_guide_sections(guide, clean_query)
+        if matched_sections:
+            matched_slugs = {s.slug for s in matched_sections}
+            other_headings = [
+                s.heading for s in guide.sections if s.slug not in matched_slugs
+            ]
+            return {
+                **base,
+                "content": "\n\n".join(s.content for s in matched_sections),
+                "available_sections": other_headings,
+            }
+
+    return {
+        **base,
+        "content": guide.body,
+    }
+
+
 async def search_guides(
     ctx: ToolContext,
     query: str | None = None,
     guide_id: str | None = None,
+    section: str | None = None,
 ) -> dict:
-    from app.guides import get_guide, load_guides
+    from app.guides import get_guide, list_guides, load_guides
 
     primary_locale = (ctx.locale or settings.default_locale or "el").strip().lower()
     note_follow = "Follow these steps as written. Do not invent extra steps or menu names."
 
     clean_guide_id = (guide_id or "").strip()
+    clean_query = (query or "").strip()
+    clean_section = (section or "").strip()
+
     if clean_guide_id:
         direct = get_guide(clean_guide_id, primary_locale)
         if direct is not None:
             return {
                 "guides": [
-                    {
-                        "id": direct.id,
-                        "title": direct.title,
-                        "locale": direct.locale,
-                        "content": direct.body,
-                    }
+                    _build_guide_payload(
+                        direct,
+                        query=clean_query or None,
+                        section=clean_section or None,
+                    )
                 ],
                 "note": note_follow,
             }
 
-    clean_query = (query or "").strip()
+    if not clean_query and clean_section:
+        all_locales = sorted({g.locale for g in load_guides().values()} | {"el", "en"})
+        ordered_locales = [primary_locale] + [
+            loc for loc in all_locales if loc != primary_locale
+        ]
+        for loc in ordered_locales:
+            for g in list_guides(loc):
+                matched_sec = g.find_section(clean_section)
+                if matched_sec is not None:
+                    target = get_guide(g.id, primary_locale) or g
+                    # If the section matched in the alternate locale, map by index
+                    # when the section layout is 1-to-1; otherwise use the matched doc.
+                    if target.locale != g.locale:
+                        sec_idx = next(
+                            (i for i, s in enumerate(g.sections) if s.slug == matched_sec.slug),
+                            None,
+                        )
+                        if sec_idx is not None and len(target.sections) == len(g.sections):
+                            target_sec = target.sections[sec_idx]
+                            entry = _build_guide_payload(target, section=target_sec.heading)
+                        else:
+                            entry = _build_guide_payload(g, section=matched_sec.heading)
+                    else:
+                        entry = _build_guide_payload(target, section=matched_sec.heading)
+                    return {
+                        "guides": [entry],
+                        "note": note_follow,
+                    }
+
     if not clean_query:
         return {
             "guides": [],
@@ -2071,7 +2156,11 @@ async def search_guides(
 
     top = matches[0]
     guide_entries: list[dict[str, Any]] = [
-        {"id": top.id, "title": top.title, "locale": top.locale, "content": top.body}
+        _build_guide_payload(
+            top,
+            query=clean_query or None,
+            section=clean_section or None,
+        )
     ]
     for secondary in matches[1:]:
         guide_entries.append(
@@ -2136,11 +2225,13 @@ def _subtitle_rows(result: dict) -> list[dict]:
     return rows
 
 
-def _my_recent_requests(ctx: ToolContext, item: dict) -> list[dict]:
+def _my_recent_requests_with_note_code(
+    ctx: ToolContext, item: dict
+) -> tuple[list[dict], tuple[str, dict[str, Any]] | None]:
     """The caller's own requests for this title, newest first — 'are mine ready?'."""
     ext_id = item.get("tmdb_id") if item.get("media_type") == "movie" else item.get("tvdb_id")
     if not ext_id:
-        return []
+        return [], None
     id_clause = (
         SubtitleRequest.tmdb_id == ext_id
         if item.get("media_type") == "movie"
@@ -2153,6 +2244,7 @@ def _my_recent_requests(ctx: ToolContext, item: dict) -> list[dict]:
         .limit(12)
     ).all()
     out = []
+    first_note_code: tuple[str, dict[str, Any]] | None = None
     for group in subtitles.group_rows(list(rows))[:2]:
         view = subtitles.public_group(group)
         entry: dict[str, Any] = {
@@ -2181,8 +2273,16 @@ def _my_recent_requests(ctx: ToolContext, item: dict) -> list[dict]:
             entry["error"] = view["error"]
         if note := subtitles.throughput_note(view["throughput"]):
             entry["why_waiting"] = note
+            if first_note_code is None:
+                first_note_code = subtitles.throughput_note_code(view["throughput"])
         out.append(entry)
-    return out
+    return out, first_note_code
+
+
+def _my_recent_requests(ctx: ToolContext, item: dict) -> list[dict]:
+    """The caller's own requests for this title, newest first — 'are mine ready?'."""
+    entries, _ = _my_recent_requests_with_note_code(ctx, item)
+    return entries
 
 
 async def check_subtitles(
@@ -2256,6 +2356,8 @@ async def check_subtitles(
     in_progress_count = 0
     unavailable_count = 0
     summary_note: str | None = None
+    summary_note_code: str | None = None
+    summary_note_params: dict[str, Any] | None = None
 
     if result.get("seasons"):
         payload["seasons"] = [
@@ -2335,6 +2437,17 @@ async def check_subtitles(
             first_why = next((r.get("why") for r in rows if r.get("status") == "unavailable" and r.get("why")), None)
             if first_why:
                 summary_note = str(first_why)
+            first_unavail_ep = next(
+                (ep for ep in (result.get("episodes") or []) if ep.get("state") == "unavailable"),
+                None,
+            )
+            if first_unavail_ep is not None:
+                summary_note_code = subtitles.reason_code(
+                    first_unavail_ep.get("state"),
+                    first_unavail_ep.get("source"),
+                    first_unavail_ep.get("detail"),
+                    first_unavail_ep.get("origin"),
+                )
         states = {r.get("status") for r in rows}
         state_cues: list[str] = []
         if "requestable" in states:
@@ -2350,10 +2463,15 @@ async def check_subtitles(
             if state_cues
             else "No actionable episodes returned."
         )
-    if mine := _my_recent_requests(ctx, item):
+    mine, throughput_code_info = _my_recent_requests_with_note_code(ctx, item)
+    if mine:
         payload["my_requests"] = mine
         if not summary_note:
             summary_note = next((m.get("why_waiting") for m in mine if m.get("why_waiting")), None)
+            if throughput_code_info is not None:
+                summary_note_code, params = throughput_code_info
+                if params:
+                    summary_note_params = params
     if len(items) > 1:
         payload["alternatives"] = [
             {"title": i["title"], "year": i["year"], "media_type": i["media_type"]}
@@ -2372,6 +2490,10 @@ async def check_subtitles(
         "unavailable_count": unavailable_count,
         "summary_note": summary_note,
     }
+    if summary_note_code:
+        sub_widget["summary_note_code"] = summary_note_code
+    if summary_note_params:
+        sub_widget["summary_note_params"] = summary_note_params
     if widget_seasons is not None:
         sub_widget["seasons"] = widget_seasons
     payload["_widgets"] = [sub_widget]
@@ -3849,14 +3971,11 @@ async def execute_contact_owner(ctx: ToolContext, payload: dict) -> dict:
 
     try:
         await push.notify_admins(
-            title=(
-                f"Νέα αναφορά από {ctx.user.username}"
-                if ctx.locale == "el"
-                else f"New issue report from {ctx.user.username}"
-            ),
+            template_key="admin_escalation",
             body=summary[:180],
             url="/admin",
             tag=f"escalation-{escalation.id or 'new'}",
+            username=ctx.user.username,
         )
     except Exception as exc:  # noqa: BLE001 - best-effort admin push
         log.warning("Admin push notification failed for escalation: %s", exc)
@@ -4707,6 +4826,7 @@ async def prepare_admin_invite_plex_user(
     email: str | None = None,
     send_plex_invite: bool = True,
     send_welcome_email: bool = True,
+    locale: str | None = None,
 ) -> dict:
     """Prepare a confirmation card to invite a Plex user and/or send welcome email."""
     if ctx.user.role != Role.ADMIN:
@@ -4737,6 +4857,12 @@ async def prepare_admin_invite_plex_user(
         except Exception as exc:  # noqa: BLE001
             log.debug("Could not fetch Plex libraries for invite preview: %s", exc)
 
+    norm_locale: str | None = None
+    if locale is not None:
+        clean_loc = str(locale).strip().lower()
+        if clean_loc in {"el", "en"}:
+            norm_locale = clean_loc
+
     el = ctx.locale == "el"
     confirm_label = "Αποστολή πρόσκλησης" if el else "Send invite"
     return {
@@ -4748,6 +4874,7 @@ async def prepare_admin_invite_plex_user(
             "send_welcome_email": bool(send_welcome_email),
             "libraries": library_names,
             "library_section_ids": library_ids,
+            "locale": norm_locale,
         },
         "confirm_button_label": confirm_label,
         "note": _confirm_note(
@@ -4772,6 +4899,7 @@ async def execute_admin_invite_plex_user(
     explicit_email = str(payload.get("email") or "").strip() or None
     do_plex = bool(payload.get("send_plex_invite", True))
     do_email = bool(payload.get("send_welcome_email", True))
+    email_locale = str(payload.get("locale") or "").strip().lower() or None
 
     plex_invited = False
     plex_status: str | None = None
@@ -4802,7 +4930,10 @@ async def execute_admin_invite_plex_user(
                 }
         else:
             try:
-                await onboarding.send_welcome_email(resolved_email)
+                if email_locale:
+                    await onboarding.send_welcome_email(resolved_email, locale=email_locale)
+                else:
+                    await onboarding.send_welcome_email(resolved_email)
                 email_sent = True
             except IntegrationError as exc:
                 email_note = str(exc)
