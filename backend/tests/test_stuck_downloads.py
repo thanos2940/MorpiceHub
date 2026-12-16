@@ -455,3 +455,300 @@ def test_public_config_exposes_the_discord_link(client: TestClient, monkeypatch)
 
     assert data["discord_invite_url"] == "https://discord.gg/example"
     assert data["owner_name"] == "Thanos"
+
+
+# ---------------------------------------------------------------------------
+# Hardening regressions: delay, importing, outage fallback, severity, restarts
+# ---------------------------------------------------------------------------
+
+
+def test_arr_delay_is_not_classified_as_client_offline():
+    delay_record = {
+        "status": "delay",
+        "trackedDownloadStatus": "ok",
+        "trackedDownloadState": "queued",
+    }
+    assert health.diagnose_arr_record(delay_record) is None
+    assert health.diagnose(identity="delay-1", arr_record=delay_record) is None
+
+    offline_record = {
+        "status": "downloadClientUnavailable",
+        "trackedDownloadStatus": "ok",
+        "trackedDownloadState": "queued",
+    }
+    assert health.diagnose_arr_record(offline_record) == (health.CLIENT_OFFLINE, None)
+
+
+def test_reason_severity_ranks_hard_failures_ahead_of_soft_reasons():
+    hard = [
+        health.NO_SPACE,
+        health.PERMISSIONS,
+        health.CLIENT_OFFLINE,
+        health.IMPORT_FAILED,
+        health.DOWNLOAD_ERROR,
+        health.UNKNOWN,
+    ]
+    soft = [
+        health.NO_SEEDS,
+        health.STALLED,
+        health.NO_METADATA,
+        health.PAUSED,
+        health.IMPORT_STUCK,
+    ]
+    for h in hard:
+        for s in soft:
+            assert health.reason_severity(h) < health.reason_severity(s)
+    for s in soft:
+        assert health.reason_severity(s) < health.reason_severity(None)
+
+
+def test_qbittorrent_v5_stopped_dl_triggers_paused_diagnosis():
+    parsed = qbittorrent._parse_torrent({**TORRENT_HEALTHY, "state": "stoppedDL", "dlspeed": 0})
+    assert parsed["state"] == "paused"
+    assert health.diagnose_torrent(parsed) == (health.PAUSED, "stoppedDL")
+
+
+@pytest.mark.parametrize("tracked_state", ["importing", "importPending"])
+@pytest.mark.asyncio
+@respx.mock
+async def test_importing_items_stay_visible_during_grace(viewer: User, tracked_state: str):
+    """Finishing items remain visible with state='importing' during the IMPORT_STUCK grace window."""
+    record = radarr_record(
+        tracked_state=tracked_state,
+        status="completed",
+    )
+    record["trackedDownloadStatus"] = "ok"
+    record["statusMessages"] = []
+
+    mock_upstreams(
+        torrents=[TORRENT_DUNE_SEEDING],
+        radarr_queue=[record],
+    )
+
+    telemetry = await get_filtered_download_telemetry(viewer)
+
+    assert telemetry["stuck_count"] == 0
+    assert len(telemetry["downloads"]) == 1
+    item = telemetry["downloads"][0]
+    assert item["title"] == "Dune: Part Two (2024)"
+    assert item["state"] == "importing"
+    assert item["stuck"] is False
+
+
+@respx.mock
+def test_requests_me_does_not_regress_importing_item_to_queued(
+    as_viewer: TestClient, db: Session, viewer: User
+):
+    from app.models import RequestAudit
+
+    db.add(
+        RequestAudit(
+            user_id=viewer.id,
+            title="Dune: Part Two",
+            media_type="movie",
+            result="submitted",
+        )
+    )
+    db.commit()
+
+    record = radarr_record(tracked_state="importPending", status="completed")
+    record["trackedDownloadStatus"] = "ok"
+    record["statusMessages"] = []
+
+    mock_upstreams(torrents=[TORRENT_DUNE_SEEDING], radarr_queue=[record])
+    respx.get(f"{MOCK_RADARR_URL}/api/v3/movie").respond(200, json=[])
+    respx.get(f"{MOCK_SONARR_URL}/api/v3/series").respond(200, json=[])
+
+    data = as_viewer.get("/api/requests/me").json()
+    row = next(r for r in data["requests"] if "Dune" in r["title"])
+    assert row["status"] == "downloading"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_qbittorrent_outage_fallback_keeps_healthy_downloads_and_excludes_delay(viewer: User):
+    import httpx
+
+    respx.get(f"{MOCK_QB_URL}/api/v2/transfer/info").mock(
+        side_effect=httpx.ConnectError("Connection refused")
+    )
+    respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").mock(
+        side_effect=httpx.ConnectError("Connection refused")
+    )
+
+    delay_movie = radarr_record(download_id="DELAY-1", status="delay", tracked_state="queued")
+    delay_movie["trackedDownloadStatus"] = "ok"
+    delay_movie["statusMessages"] = []
+    delay_movie["movie"] = {"id": 99, "title": "Delayed Movie", "year": 2025, "tags": [VIEWER_TAG_ID]}
+    delay_movie["title"] = "Delayed.Movie.2025.1080p"
+
+    respx.get(f"{MOCK_RADARR_URL}/api/v3/queue").respond(
+        200, json={"records": [delay_movie]}
+    )
+    respx.get(f"{MOCK_SONARR_URL}/api/v3/queue").respond(
+        200, json={"records": [sonarr_record(download_id="HASH-SEVERANCE")]}
+    )
+    for base in (MOCK_RADARR_URL, MOCK_SONARR_URL):
+        respx.get(f"{base}/api/v3/tag").respond(
+            200,
+            json=[{"id": VIEWER_TAG_ID, "label": "pulsarr-nikos"}],
+        )
+
+    telemetry = await get_filtered_download_telemetry(viewer)
+
+    assert telemetry["available"] is True
+    assert telemetry["reason"] == "qBittorrent is not responding"
+    assert telemetry["stuck_count"] == 0
+    assert len(telemetry["downloads"]) == 1
+    item = telemetry["downloads"][0]
+    assert item["title"] == "Severance - S02E01"
+    assert item["state"] == "downloading"
+    assert item["progress"] == 40.0
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_unconfigured_qbittorrent_keeps_healthy_arr_downloads(viewer: User, monkeypatch):
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+    respx.get(f"{MOCK_RADARR_URL}/api/v3/queue").respond(200, json={"records": []})
+    respx.get(f"{MOCK_SONARR_URL}/api/v3/queue").respond(
+        200, json={"records": [sonarr_record(download_id="HASH-SEVERANCE")]}
+    )
+    for base in (MOCK_RADARR_URL, MOCK_SONARR_URL):
+        respx.get(f"{base}/api/v3/tag").respond(
+            200,
+            json=[{"id": VIEWER_TAG_ID, "label": "pulsarr-nikos"}],
+        )
+
+    telemetry = await get_filtered_download_telemetry(viewer)
+
+    assert telemetry["available"] is True
+    assert len(telemetry["downloads"]) == 1
+    assert telemetry["downloads"][0]["title"] == "Severance - S02E01"
+    assert telemetry["downloads"][0]["state"] == "downloading"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_season_pack_surfaces_worst_severity_over_first_flagged_episode(viewer: User):
+    """Episode 1 in grace-suppressed IMPORT_STUCK must not hide NO_SPACE on episode 2."""
+    ep1 = sonarr_record(download_id="HASH-SEVERANCE")
+    ep1["id"] = 201
+    ep1["episode"] = {"seasonNumber": 2, "episodeNumber": 1}
+    ep1["status"] = "completed"
+    ep1["trackedDownloadState"] = "importPending"
+    ep1["trackedDownloadStatus"] = "ok"
+    ep1["statusMessages"] = []
+
+    ep2 = sonarr_record(download_id="HASH-SEVERANCE")
+    ep2["id"] = 202
+    ep2["episode"] = {"seasonNumber": 2, "episodeNumber": 2}
+    ep2["status"] = "completed"
+    ep2["trackedDownloadState"] = "importBlocked"
+    ep2["trackedDownloadStatus"] = "warning"
+    ep2["statusMessages"] = [
+        {"title": "x", "messages": ["Not enough free space to import Severance"]}
+    ]
+
+    mock_upstreams(torrents=[TORRENT_DUNE_SEEDING], sonarr_queue=[ep1, ep2])
+
+    telemetry = await get_filtered_download_telemetry(viewer)
+
+    assert len(telemetry["downloads"]) == 1
+    item = telemetry["downloads"][0]
+    assert item["stuck"] is True
+    assert item["stuck_reason"] == health.NO_SPACE
+    assert item["needs_owner"] is True
+
+
+def test_restart_safe_grace_anchoring_uses_upstream_timestamps():
+    import time
+    from datetime import datetime, timedelta, timezone
+
+    now = int(time.time())
+
+    # 1. NO_SEEDS / STALLED use last_activity (not added_on) so a torrent that ran
+    #    for an hour before stalling still gets its full grace window.
+    recently_stalled = qbittorrent._parse_torrent(
+        {
+            **TORRENT_NO_SEEDS,
+            "added_on": now - 7200,
+            "last_activity": now - 60,
+        }
+    )
+    assert health.diagnose(identity="anchor-recent", torrent=recently_stalled) is None
+
+    # 2. After restart (_tracker.reset()), an old last_activity past grace reports immediately.
+    health._tracker.reset()
+    long_stalled = qbittorrent._parse_torrent(
+        {
+            **TORRENT_NO_SEEDS,
+            "added_on": now - 7200,
+            "last_activity": now - (health.GRACE_SECONDS[health.NO_SEEDS] + 120),
+        }
+    )
+    verdict = health.diagnose(identity="anchor-old", torrent=long_stalled)
+    assert verdict is not None
+    assert verdict["reason"] == health.NO_SEEDS
+    assert verdict["stuck_for_seconds"] >= health.GRACE_SECONDS[health.NO_SEEDS] + 100
+
+    # 3. NO_METADATA anchors to added_on.
+    health._tracker.reset()
+    old_meta = qbittorrent._parse_torrent(
+        {
+            **TORRENT_NO_SEEDS,
+            "state": "metaDL",
+            "added_on": now - (health.GRACE_SECONDS[health.NO_METADATA] + 60),
+        }
+    )
+    meta_verdict = health.diagnose(identity="anchor-meta", torrent=old_meta)
+    assert meta_verdict is not None
+    assert meta_verdict["reason"] == health.NO_METADATA
+    assert meta_verdict["stuck_for_seconds"] >= health.GRACE_SECONDS[health.NO_METADATA]
+
+    # 4. IMPORT_STUCK anchors to completion_on, or falls back to Arr added.
+    health._tracker.reset()
+    import_rec = {
+        "status": "completed",
+        "trackedDownloadStatus": "ok",
+        "trackedDownloadState": "importPending",
+    }
+    old_done_torrent = qbittorrent._parse_torrent(
+        {
+            **TORRENT_DUNE_SEEDING,
+            "completion_on": now - (health.GRACE_SECONDS[health.IMPORT_STUCK] + 90),
+        }
+    )
+    imp_verdict = health.diagnose(
+        identity="anchor-imp-torrent",
+        torrent=old_done_torrent,
+        arr_record=import_rec,
+    )
+    assert imp_verdict is not None
+    assert imp_verdict["reason"] == health.IMPORT_STUCK
+    assert imp_verdict["stuck_for_seconds"] >= health.GRACE_SECONDS[health.IMPORT_STUCK]
+
+    health._tracker.reset()
+    added_iso = (
+        datetime.now(timezone.utc)
+        - timedelta(seconds=health.GRACE_SECONDS[health.IMPORT_STUCK] + 90)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    imp_arr_verdict = health.diagnose(
+        identity="anchor-imp-arr",
+        torrent=None,
+        arr_record={**import_rec, "added": added_iso},
+    )
+    assert imp_arr_verdict is not None
+    assert imp_arr_verdict["reason"] == health.IMPORT_STUCK
+    assert imp_arr_verdict["stuck_for_seconds"] >= health.GRACE_SECONDS[health.IMPORT_STUCK]
+
+    # 5. Future / skewed timestamps clamp initial elapsed to 0.0 (staying in grace).
+    health._tracker.reset()
+    future_stalled = qbittorrent._parse_torrent(
+        {
+            **TORRENT_NO_SEEDS,
+            "last_activity": now + 3600,
+        }
+    )
+    assert health.diagnose(identity="anchor-future", torrent=future_stalled) is None
+

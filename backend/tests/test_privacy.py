@@ -456,7 +456,7 @@ async def test_unmanaged_qbit_downloads_ignored_and_arr_downloading_only(as_view
 
     # Radarr queue:
     # 1. Dune: actively downloading (status="downloading")
-    # 2. Inception: completed/imported (status="completed", trackedDownloadState="importPending") -> MUST BE IGNORED
+    # 2. Inception: completed/imported (status="completed", trackedDownloadState="imported") -> MUST BE IGNORED
     radarr_queue = {
         "records": [
             {
@@ -470,7 +470,7 @@ async def test_unmanaged_qbit_downloads_ignored_and_arr_downloading_only(as_view
                 "downloadId": "hash-inception-movie",
                 "title": "Inception.2010.1080p-GROUP",
                 "status": "completed",
-                "trackedDownloadState": "importPending",
+                "trackedDownloadState": "imported",
                 "movie": {"id": 102, "title": "Inception", "year": 2010, "tags": [1]},
             },
         ]

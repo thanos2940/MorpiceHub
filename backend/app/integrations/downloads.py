@@ -20,7 +20,10 @@ from typing import Any
 
 from app.integrations.arr import queue_status, radarr, sonarr
 from app.integrations.base import IntegrationError
-from app.integrations.download_health import diagnose, diagnose_arr_record
+from app.integrations.download_health import (
+    diagnose,
+    select_worst_arr_record,
+)
 from app.integrations.qbittorrent import (
     ACTIVE_DOWNLOAD_STATES,
     format_eta,
@@ -114,8 +117,17 @@ def is_arr_record_downloading(record: dict) -> bool:
     status = str(record.get("status") or "").strip().lower()
     tracked_state = str(record.get("trackedDownloadState") or "").strip().lower()
 
-    # Reject items that are already completed, imported, or errored out
-    if status in {"completed", "downloaded", "failed", "error", "imported", "importing", "importpending"}:
+    # Reject items that are already completed, imported, delayed, or errored out
+    if status in {
+        "completed",
+        "downloaded",
+        "failed",
+        "error",
+        "imported",
+        "importing",
+        "importpending",
+        "delay",
+    }:
         return False
     if tracked_state in {"failed", "importpending", "imported", "importing"}:
         return False
@@ -132,6 +144,18 @@ def is_arr_record_downloading(record: dict) -> bool:
         return True
 
     return False
+
+
+def _is_arr_record_importing(record: dict) -> bool:
+    """Check if a Radarr or Sonarr queue record is actively importing or waiting to import."""
+    if not record:
+        return False
+    status = str(record.get("status") or "").strip().lower()
+    tracked_state = str(record.get("trackedDownloadState") or "").strip().lower()
+    tracked_status = str(record.get("trackedDownloadStatus") or "").strip().lower()
+    if tracked_status in {"warning", "error"} or status in {"failed", "error"}:
+        return False
+    return status in {"importing", "importpending"} or tracked_state in {"importing", "importpending"}
 
 
 async def user_can_see_media_download(
@@ -507,6 +531,7 @@ async def get_filtered_download_telemetry(
             log.warning("qBittorrent unavailable, falling back to *arr queues only: %s", exc)
             qb_reason = "qBittorrent is not responding"
 
+    qb_unavailable = (not qbittorrent.configured) or (qb_reason is not None)
     torrent_index = _TorrentIndex(torrents)
 
     # --- Queues and per-user tags -------------------------------------------
@@ -558,7 +583,12 @@ async def get_filtered_download_telemetry(
             group["records"].append(record)
             group["tags"].update(_record_tags(record, media_type))
             group["torrent"] = group["torrent"] or torrent
-            if is_arr_record_downloading(record) and torrent and _is_active_download(torrent):
+            if _is_arr_record_importing(record):
+                group["active"] = True
+            elif is_arr_record_downloading(record) and (
+                (torrent and _is_active_download(torrent))
+                or qb_unavailable
+            ):
                 group["active"] = True
 
     # --- One item per group, kept only if it is live or in trouble -----------
@@ -570,13 +600,17 @@ async def get_filtered_download_telemetry(
 
         # Diagnose once per group, on the unhappiest record in it, so a single
         # failing episode of a season pack still speaks for the whole download.
-        representative = next((r for r in records if diagnose_arr_record(r)), records[0])
+        representative = select_worst_arr_record(records)
         health = diagnose(identity=key, torrent=torrent, arr_record=representative)
 
         if not health and not group["active"]:
             continue
 
         item = dict(torrent) if torrent else _item_from_record(representative)
+        if _is_arr_record_importing(representative) and (
+            not torrent or not _is_active_download(torrent)
+        ):
+            item["state"] = "importing"
         title = _group_title(records, group["media_type"], group["fallback_title"])
         item["title"] = title
         item["name"] = title

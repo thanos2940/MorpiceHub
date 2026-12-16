@@ -139,11 +139,46 @@ def test_normalize_state():
     assert normalize_state("forcedDL") == "downloading"
     assert normalize_state("stalledDL") == "stalled"
     assert normalize_state("pausedDL") == "paused"
+    assert normalize_state("stoppedDL") == "paused"
     assert normalize_state("pausedUP") == "completed"
+    assert normalize_state("stoppedUP") == "completed"
     assert normalize_state("uploading") == "seeding"
     assert normalize_state("stalledUP") == "seeding"
     assert normalize_state("queuedDL") == "queued"
     assert normalize_state("error") == "error"
+
+
+def test_parse_torrent_optional_timestamps():
+    parsed = qbittorrent._parse_torrent(
+        {
+            "hash": "abc",
+            "name": "Movie.2024",
+            "progress": 0.5,
+            "state": "downloading",
+            "added_on": 1700000100,
+            "last_activity": "1700000200",
+            "completion_on": -1,
+        }
+    )
+    assert parsed["added_on"] == 1700000100
+    assert parsed["last_activity"] == 1700000200
+    assert parsed["completion_on"] is None
+
+    invalid = qbittorrent._parse_torrent(
+        {
+            "hash": "def",
+            "name": "Movie.2025",
+            "progress": 1.0,
+            "state": "stoppedUP",
+            "added_on": 0,
+            "last_activity": "not-a-timestamp",
+            "completion_on": True,
+        }
+    )
+    assert invalid["added_on"] is None
+    assert invalid["last_activity"] is None
+    assert invalid["completion_on"] is None
+    assert invalid["state"] == "completed"
 
 
 def test_normalize_progress():
@@ -715,4 +750,58 @@ async def test_check_media_paused_or_completed_note(db: Session, viewer: User, m
     assert result["downloading"]["status"] == "paused"
     assert "paused in qbittorrent" in result["note"].lower()
     assert result["downloading"]["download_speed"] == "0 B/s"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_stopped_v5_states_in_telemetry():
+    """qBittorrent v5 stoppedDL must appear as paused while stoppedUP is excluded."""
+    v5_torrents = [
+        {
+            "hash": "hash-stopped-dl",
+            "name": "Gladiator.II.2024.1080p",
+            "progress": 0.35,
+            "dlspeed": 0,
+            "upspeed": 0,
+            "eta": 8640000,
+            "state": "stoppedDL",
+            "size": 10000000000,
+            "completed": 3500000000,
+            "num_seeds": 0,
+            "num_leechs": 0,
+        },
+        {
+            "hash": "hash-stopped-up",
+            "name": "The.Matrix.1999.1080p",
+            "progress": 1.0,
+            "dlspeed": 0,
+            "upspeed": 0,
+            "eta": 8640000,
+            "state": "stoppedUP",
+            "size": 8000000000,
+            "completed": 8000000000,
+            "num_seeds": 0,
+            "num_leechs": 0,
+        },
+    ]
+
+    respx.post(f"{MOCK_QB_URL}/api/v2/auth/login").respond(
+        status_code=200,
+        text="Ok.",
+        headers={"set-cookie": "SID=sid-1; HttpOnly; path=/"},
+    )
+    respx.get(f"{MOCK_QB_URL}/api/v2/transfer/info").respond(
+        status_code=200,
+        json=TRANSFER_DATA,
+    )
+    respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").respond(
+        status_code=200,
+        json=v5_torrents,
+    )
+
+    telemetry = await qbittorrent.get_download_telemetry()
+    assert telemetry["available"] is True
+    assert telemetry["active_count"] == 1
+    assert telemetry["downloads"][0]["name"] == "Gladiator.II.2024.1080p"
+    assert telemetry["downloads"][0]["state"] == "paused"
 

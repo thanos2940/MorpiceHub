@@ -85,6 +85,14 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return default
 
 
+def _optional_epoch(val: Any) -> int | None:
+    """Parse a positive Unix epoch timestamp, returning None if absent or non-positive."""
+    if isinstance(val, bool):
+        return None
+    parsed = _safe_int(val, default=0)
+    return parsed if parsed > 0 else None
+
+
 def normalize_state(raw_state: str) -> str:
     """Normalize qBittorrent states into consistent user-facing categories."""
     raw = (raw_state or "").strip()
@@ -92,7 +100,7 @@ def normalize_state(raw_state: str) -> str:
         return "downloading"
     if raw == "stalledDL":
         return "stalled"
-    if raw in {"pausedDL"}:
+    if raw in {"pausedDL", "stoppedDL"}:
         return "paused"
     if raw in {"queuedDL", "queuedUP"}:
         return "queued"
@@ -100,7 +108,7 @@ def normalize_state(raw_state: str) -> str:
         return "checking"
     if raw in {"uploading", "stalledUP", "forcedUP"}:
         return "seeding"
-    if raw == "pausedUP":
+    if raw in {"pausedUP", "stoppedUP"}:
         return "completed"
     if raw in {"error", "missingFiles"}:
         return "error"
@@ -405,6 +413,9 @@ class QBittorrentClient(ServiceClient):
             "downloaded_human": format_size(downloaded),
             "seeds": seeds,
             "peers": peers,
+            "added_on": _optional_epoch(torrent.get("added_on")),
+            "last_activity": _optional_epoch(torrent.get("last_activity")),
+            "completion_on": _optional_epoch(torrent.get("completion_on")),
         }
 
     async def get_download_telemetry(self) -> dict[str, Any]:
