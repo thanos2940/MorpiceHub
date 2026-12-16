@@ -7,13 +7,11 @@ import { Ambient } from "./components/Ambient";
 import ErrorBoundary from "./components/ErrorBoundary";
 import Layout, { BrandMark } from "./components/Layout";
 import { Spinner } from "./components/Icons";
-import ChatPage from "./pages/Chat";
-import LoginPage from "./pages/Login";
-
-// Split off the routes that are not the first thing anyone sees. Guides drags
-// in the whole illustrated walkthrough catalogue, and Status and Admin are
-// owner-only — shipping all of it in the entry chunk made every phone download
-// the admin dashboard before it could render the chat.
+// Split off route pages so signed-out visitors on /login or /guides never
+// download ChatPage, and signed-in users never download LoginPage, Guides,
+// or owner-only dashboards on initial load.
+const ChatPage = lazy(() => import("./pages/Chat"));
+const LoginPage = lazy(() => import("./pages/Login"));
 const RequestsPage = lazy(() => import("./pages/Requests"));
 const SubtitlesPage = lazy(() => import("./pages/Subtitles"));
 const GuidesPage = lazy(() => import("./pages/Guides"));
@@ -83,7 +81,9 @@ export default function App() {
       <Layout>
       <div className={onChat ? "flex min-h-0 flex-1 flex-col animate-page-in" : "hidden"}>
         <ErrorBoundary resetKey={location.pathname}>
-          <ChatPage active={onChat} />
+          <Suspense fallback={<RouteFallback />}>
+            <ChatPage active={onChat} />
+          </Suspense>
         </ErrorBoundary>
       </div>
 

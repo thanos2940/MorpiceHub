@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "build": "tsc -b && vite build && node scripts/verify-chunks.mjs",
+    "check:chunks": "node scripts/verify-chunks.mjs",
     "preview": "vite preview",
     "test": "node --test tests/*.test.mjs"
   },
