@@ -159,11 +159,14 @@ def fresh_upstream_caches():
     ]
 
     def clear() -> None:
+        from app.agent.gemini import breaker as gemini_breaker
+
         for entry in cached:
             entry.cache_clear()
         for svc in clients:
             svc.breaker.reset()
         gemini_client.clear_google_search_capability_cache()
+        gemini_breaker.reset()
         _tracker.reset()
 
     clear()

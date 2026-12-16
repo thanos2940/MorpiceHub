@@ -17,13 +17,13 @@ from pydantic import BaseModel, Field
 from sqlmodel import Session, col, desc, select
 
 from app import subtitles
+from app.agent.gemini import breaker, gemini
 from app.agent.handlers import ToolContext, prepare_contact_owner
 from app.agent.loop import (
     _public_confirmation,
     check_rate_limit,
     execute_confirmation,
     pending,
-    record_usage,
     run_turn,
 )
 from app.auth.deps import get_current_user
@@ -263,21 +263,49 @@ async def stream_chat(
         )
 
     model_context = _format_request_context(session, user, payload)
-    conversation = _resolve_conversation(session, user, payload.conversation_id)
-    conversation_id = conversation.id
+    existing_conversation_id: int | None = None
+    if payload.conversation_id is not None:
+        conversation = session.get(Conversation, payload.conversation_id)
+        if conversation is None or conversation.user_id != user.id:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+        existing_conversation_id = conversation.id
     user_id = user.id
 
-    record_usage(session, user)
+    if gemini.configured and breaker.is_open:
+        retry_after = breaker.retry_after()
+
+        async def unavailable_generator() -> AsyncIterator[str]:
+            yield _sse({"type": "error", "code": f"assistant_unavailable:{retry_after}"})
+
+        return StreamingResponse(
+            unavailable_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                # Stops nginx buffering the stream into one lump.
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     async def generator() -> AsyncIterator[str]:
         # A dedicated session: FastAPI closes dependency-scoped ones before a
         # streaming body finishes, which would detach these ORM objects.
         with Session(engine, expire_on_commit=False) as own_session:
             own_user = own_session.get(User, user_id)
-            own_conversation = own_session.get(Conversation, conversation_id)
-            if own_user is None or own_conversation is None:
+            if own_user is None:
                 yield _sse({"type": "error", "code": "assistant_error"})
                 return
+
+            if existing_conversation_id is not None:
+                own_conversation = own_session.get(
+                    Conversation, existing_conversation_id
+                )
+                if own_conversation is None:
+                    yield _sse({"type": "error", "code": "assistant_error"})
+                    return
+            else:
+                own_conversation = Conversation(user_id=own_user.id or 0)
 
             ctx = ToolContext(
                 user=own_user,
@@ -289,6 +317,7 @@ async def stream_chat(
                 ctx,
                 own_conversation,
                 payload.message,
+                record_rate_limit=True,
                 model_context=model_context,
                 image=image,
             ).__aiter__()
