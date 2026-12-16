@@ -47,9 +47,12 @@ from app.integrations.download_health import (
 from app.integrations.maintainerr import maintainerr
 from app.integrations.plex import plex
 from app.integrations.plex_discover import plex_discover
-from app.integrations.pulsarr import ensure_pulsarr_user_id, is_limited_for, pulsarr
-
-_ORIGINAL_ENSURE_PULSARR_USER_ID = ensure_pulsarr_user_id
+from app.integrations.pulsarr import (
+    ensure_pulsarr_user_id,
+    is_limited_for,
+    pulsarr,
+    resolve_pulsarr_user_id,
+)
 from app.integrations.qbittorrent import qbittorrent
 from app.models import RequestAudit, Role, SharedMutationAudit, User, ensure_utc
 from app.redaction import redact_secrets
@@ -1155,34 +1158,10 @@ async def get_my_requests(
     resolved_pulsarr_uid: str | None = None
 
     async def _fetch_pulsarr_quota() -> tuple[str | None, dict[str, Any] | None]:
-        pid = existing_pulsarr_uid
-        discovered_pid: str | None = None
-        if not pid:
-            if ensure_pulsarr_user_id is not _ORIGINAL_ENSURE_PULSARR_USER_ID:
-                try:
-                    pid = await ensure_pulsarr_user_id(user, None)  # type: ignore[arg-type]
-                except Exception as exc:  # noqa: BLE001 - best-effort user resolution
-                    log.warning(
-                        "Could not resolve Pulsarr user id for %s: %s",
-                        getattr(user, "username", "?"),
-                        exc,
-                    )
-                    return None, None
-            else:
-                try:
-                    rec = await pulsarr.find_user(
-                        user.username, getattr(user, "plex_uuid", None)
-                    )
-                    if rec and rec.get("id") is not None:
-                        pid = str(rec["id"])
-                        discovered_pid = pid
-                except Exception as exc:  # noqa: BLE001 - best-effort user resolution
-                    log.warning(
-                        "Could not resolve Pulsarr user id for %s: %s",
-                        getattr(user, "username", "?"),
-                        exc,
-                    )
-                    return None, None
+        # Session-free lookup: this runs inside the gather below, so the
+        # discovered id is persisted on `session` only after the gather.
+        pid = existing_pulsarr_uid or await resolve_pulsarr_user_id(user)
+        discovered_pid = pid if pid and not existing_pulsarr_uid else None
         if not pid:
             return None, None
         try:

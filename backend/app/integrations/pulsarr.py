@@ -536,21 +536,40 @@ class PulsarrClient(ServiceClient):
         }
 
 
-async def ensure_pulsarr_user_id(user: User, session: Session) -> str | None:
-    """Resolve and persist `user.pulsarr_user_id` lazily if missing."""
+async def resolve_pulsarr_user_id(user: User) -> str | None:
+    """Look up the Pulsarr user id for `user` without touching any DB session.
+
+    Returns the stored id when present, otherwise asks Pulsarr. Safe to run
+    inside an `asyncio.gather` alongside other work; callers persist the result.
+    """
     if getattr(user, "pulsarr_user_id", None):
         return str(user.pulsarr_user_id)
     if not pulsarr.configured:
         return None
     try:
         rec = await pulsarr.find_user(user.username, getattr(user, "plex_uuid", None))
-        if rec and rec.get("id") is not None:
-            user.pulsarr_user_id = str(rec["id"])
-            session.add(user)
-            session.commit()
-            return user.pulsarr_user_id
     except Exception as exc:  # noqa: BLE001 - best-effort user resolution
         log.warning("Could not resolve Pulsarr user id for %s: %s", getattr(user, "username", "?"), exc)
+        return None
+    if rec and rec.get("id") is not None:
+        return str(rec["id"])
+    return None
+
+
+async def ensure_pulsarr_user_id(user: User, session: Session) -> str | None:
+    """Resolve and persist `user.pulsarr_user_id` lazily if missing."""
+    if getattr(user, "pulsarr_user_id", None):
+        return str(user.pulsarr_user_id)
+    pid = await resolve_pulsarr_user_id(user)
+    if not pid:
+        return None
+    try:
+        user.pulsarr_user_id = pid
+        session.add(user)
+        session.commit()
+        return user.pulsarr_user_id
+    except Exception as exc:  # noqa: BLE001 - best-effort user resolution
+        log.warning("Could not persist Pulsarr user id for %s: %s", getattr(user, "username", "?"), exc)
         try:
             session.rollback()
         except Exception:  # noqa: BLE001

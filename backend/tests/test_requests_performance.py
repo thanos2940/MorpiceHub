@@ -61,7 +61,8 @@ def perf_user(db: Session) -> User:
 
 @pytest.mark.asyncio
 async def test_download_telemetry_parallelizes_qb_and_arr(perf_user: User, monkeypatch):
-    """qBittorrent, Radarr, and Sonarr must execute concurrently in get_filtered_download_telemetry."""
+    """qBittorrent transfer info, Radarr, and Sonarr execute concurrently; the full torrent
+    list is fetched only once authorized queue records exist (one extra stage)."""
     delay = 0.10
 
     async def slow_torrents():
@@ -125,9 +126,9 @@ async def test_download_telemetry_parallelizes_qb_and_arr(perf_user: User, monke
     assert telemetry["available"] is True
     assert telemetry["connection_status"] == "connected"
     assert len(telemetry["downloads"]) == 1
-    # Serial execution would take >= 200 ms (qBittorrent stage + *arr stage).
-    # Parallel execution should complete in ~100 ms.
-    assert elapsed < 0.18, f"Expected parallel qB+*arr (~100ms), took {elapsed * 1000:.1f}ms"
+    # Fully serial execution would take >= 400 ms. Stage 1 (transfer info + both *arr
+    # units in parallel) and stage 2 (deferred torrent list) should take ~200 ms.
+    assert elapsed < 0.30, f"Expected two parallel stages (~200ms), took {elapsed * 1000:.1f}ms"
 
 
 @pytest.mark.asyncio
