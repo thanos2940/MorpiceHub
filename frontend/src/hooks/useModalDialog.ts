@@ -1,0 +1,100 @@
+import { useEffect, useRef, type RefObject } from "react";
+
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), textarea, input, select, [tabindex]:not([tabindex="-1"])';
+
+const activeModalStack: symbol[] = [];
+
+/**
+ * Shared modal dialog primitive managing:
+ * - A module-level reference-counted `#root` `inert` lock (so overlapping
+ *   modals keep the background inert until the last modal closes)
+ * - Topmost-modal `Escape` dismissal
+ * - `Tab` / `Shift+Tab` focus trapping inside `panelRef`
+ * - Initial focus placement on the dialog panel and focus restoration on close
+ */
+export function useModalDialog({
+  open,
+  onClose,
+  panelRef,
+}: {
+  open: boolean;
+  onClose: () => void;
+  panelRef: RefObject<HTMLElement>;
+}): void {
+  // Callers pass inline arrows; reading through a ref keeps the effect from
+  // re-running (and yanking focus) on every parent render.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const restoreFocusRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!open || typeof document === "undefined") return;
+
+    const token = Symbol("modal-dialog");
+    const rootEl = document.getElementById("root") as (HTMLElement & { inert: boolean }) | null;
+
+    // Capture the previously focused element BEFORE marking `#root` inert,
+    // because setting `inert = true` immediately blurs focused descendants.
+    restoreFocusRef.current = document.activeElement as HTMLElement | null;
+
+    activeModalStack.push(token);
+    if (rootEl && activeModalStack.length === 1) {
+      rootEl.inert = true;
+    }
+
+    const frame = requestAnimationFrame(() => panelRef.current?.focus({ preventScroll: true }));
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      // Only the topmost open modal should intercept keyboard navigation.
+      if (activeModalStack[activeModalStack.length - 1] !== token) return;
+
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+
+      if (event.key !== "Tab") return;
+      const panel = panelRef.current;
+      if (!panel) return;
+
+      const focusable = Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+        (el) => el.getClientRects().length > 0,
+      );
+      if (focusable.length === 0) {
+        event.preventDefault();
+        return;
+      }
+
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey && (active === first || active === panel || !panel.contains(active))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (active === last || !panel.contains(active))) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("keydown", onKeyDown);
+
+      const idx = activeModalStack.lastIndexOf(token);
+      if (idx !== -1) {
+        activeModalStack.splice(idx, 1);
+      }
+      // Clear `#root` inert before restoring focus — browsers ignore `.focus()`
+      // calls targeting elements inside an inert subtree.
+      if (rootEl && activeModalStack.length === 0) {
+        rootEl.inert = false;
+      }
+      restoreFocusRef.current?.focus?.({ preventScroll: true });
+    };
+  }, [open, panelRef]);
+}
