@@ -1236,6 +1236,10 @@ _ERRORS = {
         "Η υπηρεσία υποτίτλων δεν απαντά αυτή τη στιγμή. Δοκίμασε ξανά σε λίγο.",
         "The subtitle service isn't responding right now. Please try again shortly.",
     ),
+    "maintenance": (
+        "Η υπηρεσία υποτίτλων βρίσκεται προσωρινά σε συντήρηση. Δοκίμασε ξανά σε λίγο.",
+        "The subtitle service is temporarily in maintenance mode. Please try again shortly.",
+    ),
     "no_target": (
         "Δεν υπάρχει αρχείο ελληνικών υποτίτλων δίπλα στο βίντεο για να διορθωθεί.",
         "There's no Greek subtitle file next to the video to fix.",

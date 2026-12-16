@@ -16,7 +16,11 @@ from app.auth.deps import require_admin
 from app.db import get_session
 from app.integrations import onboarding
 from app.integrations.arr import radarr, sonarr
-from app.integrations.base import IntegrationError
+from app.integrations.base import (
+    IntegrationError,
+    sanitize_error_message,
+    set_service_maintenance,
+)
 from app.integrations.downloads import get_filtered_download_telemetry
 from app.integrations.omnisub import OmnisubError, omnisub
 from app.integrations.pulsarr import pulsarr
@@ -33,7 +37,13 @@ from app.models import (
 )
 from app.redaction import redact_secrets
 from app.routers.requests import _matches_title
-from app.routers.status import _probe_integrations, get_arr_health_summary, get_disk_metrics
+from app.routers.status import (
+    INTEGRATION_CLIENTS,
+    _probe_integrations,
+    get_arr_health_summary,
+    get_disk_metrics,
+    probe_single_integration,
+)
 
 log = logging.getLogger(__name__)
 router = APIRouter(tags=["admin"])
@@ -68,6 +78,10 @@ class DownloadRemediateRequest(BaseModel):
     episode_ids: list[int] | None = None
     torrent_hash: str | None = None
     title: str | None = None
+
+
+class IntegrationMaintenanceUpdate(BaseModel):
+    maintenance: bool
 
 
 @router.get("/escalations")
@@ -386,6 +400,44 @@ async def admin_overview(
         return_exceptions=True,
     )
 
+    degraded: dict[str, str] = {}
+
+    if isinstance(approvals_res, Exception):
+        sanitized = sanitize_error_message(approvals_res)
+        log.warning("Admin overview failed to load Pulsarr approvals: %s", sanitized)
+        degraded["pulsarr"] = sanitized
+
+    if isinstance(downloads_res, Exception):
+        sanitized = sanitize_error_message(downloads_res)
+        source = (
+            downloads_res.service
+            if isinstance(downloads_res, IntegrationError) and downloads_res.service
+            else "downloads"
+        )
+        log.warning("Admin overview failed to load downloads (%s): %s", source, sanitized)
+        degraded[source] = sanitized
+    elif isinstance(downloads_res, dict) and isinstance(downloads_res.get("degraded"), dict):
+        for src, err_msg in downloads_res["degraded"].items():
+            degraded.setdefault(str(src), sanitize_error_message(err_msg))
+
+    if isinstance(activity_res, Exception):
+        sanitized = sanitize_error_message(activity_res)
+        log.warning("Admin overview failed to load Tautulli activity: %s", sanitized)
+        degraded["tautulli"] = sanitized
+
+    if isinstance(services_res, Exception):
+        sanitized = sanitize_error_message(services_res)
+        log.warning("Admin overview failed to probe integrations: %s", sanitized)
+        degraded["integrations"] = sanitized
+
+    if isinstance(arr_health_res, Exception):
+        sanitized = sanitize_error_message(arr_health_res)
+        log.warning("Admin overview failed to load Arr health: %s", sanitized)
+        degraded["arr_health"] = sanitized
+    elif isinstance(arr_health_res, dict) and isinstance(arr_health_res.get("degraded"), dict):
+        for src, err_msg in arr_health_res["degraded"].items():
+            degraded.setdefault(str(src), sanitize_error_message(err_msg))
+
     pending_approvals = len(approvals_res) if isinstance(approvals_res, list) else 0
     stuck_downloads = (
         int(downloads_res.get("stuck_count") or 0)
@@ -401,7 +453,7 @@ async def admin_overview(
     arr_health = (
         arr_health_res
         if isinstance(arr_health_res, dict)
-        else {"radarr": [], "sonarr": []}
+        else {"radarr": [], "sonarr": [], "degraded": {}}
     )
     disks = get_disk_metrics()
 
@@ -414,6 +466,74 @@ async def admin_overview(
         "services": services,
         "disks": disks,
         "arr_health": arr_health,
+        "degraded": degraded,
+    }
+
+
+@router.post("/integrations/{service}/test")
+async def admin_test_integration(
+    service: str,
+    _: User = Depends(require_admin),
+) -> dict[str, Any]:
+    """Run an on-demand live probe for a single integration and refresh its cache."""
+    key = service.strip().lower()
+    if key not in INTEGRATION_CLIENTS:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Unknown integration: {service}")
+    result = await probe_single_integration(key)
+    return {"ok": True, "service": key, **result}
+
+
+@router.patch("/integrations/{service}")
+async def admin_update_integration(
+    service: str,
+    payload: IntegrationMaintenanceUpdate,
+    admin: User = Depends(require_admin),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """Toggle persisted maintenance mode for one integration and record an audit entry."""
+    key = service.strip().lower()
+    if key not in INTEGRATION_CLIENTS:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Unknown integration: {service}")
+
+    previous = set_service_maintenance(
+        key,
+        payload.maintenance,
+        user_id=admin.id,
+        session=session,
+    )
+
+    if admin.id is not None:
+        audit = SharedMutationAudit(
+            user_id=admin.id,
+            kind="integration_maintenance",
+            title=f"{key} maintenance {'enabled' if payload.maintenance else 'disabled'}",
+            detail_json=json.dumps(
+                {
+                    "service": key,
+                    "maintenance": bool(payload.maintenance),
+                    "previous": previous,
+                }
+            ),
+        )
+        session.add(audit)
+        session.commit()
+
+    # Clear cached client responses where relevant and refresh diagnostic cache.
+    client = INTEGRATION_CLIENTS[key]
+    for attr in dir(client):
+        fn = getattr(client, attr, None)
+        if callable(fn) and hasattr(fn, "cache_clear"):
+            try:
+                fn.cache_clear()
+            except Exception:  # noqa: BLE001
+                pass
+
+    fresh_status = await probe_single_integration(key)
+    return {
+        "ok": True,
+        "service": key,
+        "maintenance": bool(payload.maintenance),
+        "status": fresh_status,
     }
 
 

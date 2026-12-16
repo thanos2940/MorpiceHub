@@ -27,6 +27,7 @@ from app.integrations.base import (
     ServiceClient,
     build_timeout,
     format_transport_error,
+    ServiceMaintenanceError,
     get_http_client,
 )
 
@@ -53,6 +54,13 @@ class OmnisubError(IntegrationError):
         self.code = code
         self.detail = message
         self.extra = extra or {}
+
+
+class OmnisubMaintenanceError(OmnisubError, ServiceMaintenanceError):
+    """Raised when Omnisub is paused in maintenance mode."""
+
+    def __init__(self, message: str = "service is in maintenance mode"):
+        OmnisubError.__init__(self, "maintenance", message, status_code=503)
 
 
 class OmnisubClient(ServiceClient):
@@ -94,7 +102,11 @@ class OmnisubClient(ServiceClient):
         json: Any = None,
         timeout: float | httpx.Timeout | None = None,
     ) -> Any:
-        url = f"{self._require().strip().rstrip('/')}{path}"
+        try:
+            base = self._require().strip().rstrip("/")
+        except ServiceMaintenanceError as exc:
+            raise OmnisubMaintenanceError("service is in maintenance mode") from exc
+        url = f"{base}{path}"
         effective_timeout = build_timeout(self.timeout if timeout is None else timeout)
         try:
             response = await self._send(

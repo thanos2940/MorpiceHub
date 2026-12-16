@@ -17,15 +17,19 @@ import hashlib
 import json
 import logging
 import re
+import threading
 import time
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
 from typing import Any, TypeVar
 
 import httpx
 
-from app.config import settings
+from sqlmodel import Session, select
 
-from app.redaction import redact_secrets, sanitize_error_message
+from app.config import settings
+from app.redaction import redact_secrets
+from app.redaction import sanitize_error_message as _sanitize_text
 
 log = logging.getLogger(__name__)
 
@@ -69,6 +73,129 @@ def build_timeout(
 
 _client: httpx.AsyncClient | None = None
 _client_lock = asyncio.Lock()
+
+# In-memory cache of persisted per-integration maintenance flags.
+_maintenance_flags: dict[str, bool] = {}
+_maintenance_loaded: bool = False
+_maintenance_lock = threading.Lock()
+
+# Diagnostics also show "key: value" pairs (headers, config dumps), which the
+# query-string redaction in app.redaction does not cover.
+_DIAG_SECRET_RE = re.compile(
+    r"(?i)((?:api[_-]?key|apikey|token|x-plex-token|x-api-key|secret|password|passwd|pass|auth|sid)\s*[=:]\s*)([^\s&;,'\"\)\]]+)"
+)
+_SERVICE_PREFIX_RE = re.compile(r"^\[[a-z0-9_-]+\]\s*", re.IGNORECASE)
+
+
+def sanitize_error_message(message: Any, *, max_length: int = 240) -> str:
+    """Strip secrets, API keys, tokens, and excess noise from diagnostic errors.
+
+    Builds on app.redaction (HTML stripping, query-string and configured-secret
+    redaction, length bound) and also drops the "[service]" prefix, since
+    diagnostics are already keyed by service.
+    """
+    text = str(message or "").strip()
+    if not text:
+        return "Unknown error"
+    text = _SERVICE_PREFIX_RE.sub("", text)
+    text = _DIAG_SECRET_RE.sub(r"\1[redacted]", text)
+    text = _sanitize_text(text, max_length=max_length)
+    return text or "Unknown error"
+
+
+def reset_maintenance_state_cache() -> None:
+    """Clear the in-memory maintenance flag cache (used by tests or reloads)."""
+    global _maintenance_loaded
+    with _maintenance_lock:
+        _maintenance_flags.clear()
+        _maintenance_loaded = False
+
+
+def load_maintenance_state(session: Session | None = None) -> dict[str, bool]:
+    """Load persisted integration maintenance flags from SQLite into memory."""
+    global _maintenance_loaded
+    from app.db import engine
+    from app.models import IntegrationStateEntry
+
+    with _maintenance_lock:
+        try:
+            if session is not None:
+                rows = session.exec(select(IntegrationStateEntry)).all()
+            else:
+                with Session(engine) as db_session:
+                    rows = db_session.exec(select(IntegrationStateEntry)).all()
+            _maintenance_flags.clear()
+            for row in rows:
+                _maintenance_flags[row.service.strip().lower()] = bool(row.maintenance)
+            _maintenance_loaded = True
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Could not load integration maintenance state: %s", exc)
+        return dict(_maintenance_flags)
+
+
+def is_service_in_maintenance(service: str) -> bool:
+    """Return True if the named integration is currently paused in maintenance mode."""
+    global _maintenance_loaded
+    if not _maintenance_loaded:
+        with _maintenance_lock:
+            if not _maintenance_loaded:
+                from app.db import engine
+                from app.models import IntegrationStateEntry
+
+                try:
+                    with Session(engine) as db_session:
+                        rows = db_session.exec(select(IntegrationStateEntry)).all()
+                    _maintenance_flags.clear()
+                    for row in rows:
+                        _maintenance_flags[row.service.strip().lower()] = bool(row.maintenance)
+                    _maintenance_loaded = True
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("Could not load integration maintenance state: %s", exc)
+    return bool(_maintenance_flags.get((service or "").strip().lower(), False))
+
+
+def set_service_maintenance(
+    service: str,
+    enabled: bool,
+    *,
+    user_id: int | None = None,
+    session: Session | None = None,
+) -> bool:
+    """Persist the maintenance flag for `service` and return its previous value."""
+    global _maintenance_loaded
+    from app.db import engine
+    from app.models import IntegrationStateEntry, utcnow
+
+    key = (service or "").strip().lower()
+    if not _maintenance_loaded:
+        load_maintenance_state(session=session)
+    previous = bool(_maintenance_flags.get(key, False))
+
+    def _apply(db_session: Session) -> None:
+        row = db_session.get(IntegrationStateEntry, key)
+        if row is None:
+            row = IntegrationStateEntry(
+                service=key,
+                maintenance=bool(enabled),
+                updated_at=utcnow(),
+                updated_by_user_id=user_id,
+            )
+        else:
+            row.maintenance = bool(enabled)
+            row.updated_at = utcnow()
+            row.updated_by_user_id = user_id
+        db_session.add(row)
+        db_session.commit()
+
+    if session is not None:
+        _apply(session)
+    else:
+        with Session(engine) as db_session:
+            _apply(db_session)
+
+    _maintenance_flags[key] = bool(enabled)
+    _maintenance_loaded = True
+    return previous
 
 
 async def get_http_client() -> httpx.AsyncClient:
@@ -144,9 +271,9 @@ class IntegrationError(RuntimeError):
     ):
         self.service = service
         self.status_code = status_code
-        sanitized = sanitize_error_message(message)
+        sanitized = _sanitize_text(message)
         self.public_message = (
-            sanitize_error_message(public_message)
+            _sanitize_text(public_message)
             if public_message
             else _build_public_message(service, sanitized, status_code)
         )
@@ -258,6 +385,16 @@ class CircuitBreaker:
         if self.opened_at is None:
             return 0
         return max(0, int(self.cooldown - (time.monotonic() - self.opened_at)))
+class ServiceMaintenanceError(IntegrationError):
+    """Raised when an integration is paused in maintenance mode by an admin."""
+
+    def __init__(
+        self,
+        service: str,
+        message: str = "service is in maintenance mode",
+        status_code: int | None = 503,
+    ):
+        super().__init__(service, message, status_code=status_code)
 
 
 T = TypeVar("T")
@@ -309,7 +446,20 @@ def async_ttl_cache(
                 entries.pop(oldest, None)
             return result
 
+        def cache_get(*args, **kwargs) -> Any:
+            key = make_key(args, kwargs)
+            hit = entries.get(key)
+            if hit is not None and time.monotonic() - hit[0] < ttl:
+                return hit[1]
+            return None
+
+        def cache_set(value: Any, *args, **kwargs) -> None:
+            key = make_key(args, kwargs)
+            entries[key] = (time.monotonic(), value)
+
         wrapper.cache_clear = entries.clear  # type: ignore[attr-defined]
+        wrapper.cache_get = cache_get  # type: ignore[attr-defined]
+        wrapper.cache_set = cache_set  # type: ignore[attr-defined]
         return wrapper
 
     return decorator
@@ -339,6 +489,8 @@ class ServiceClient:
     def _require(self) -> str:
         if not self.base_url:
             raise NotConfigured(self.name)
+        if is_service_in_maintenance(self.name):
+            raise ServiceMaintenanceError(self.name)
         return self.base_url
 
     async def _get_http_client(self) -> httpx.AsyncClient:
@@ -426,7 +578,7 @@ class ServiceClient:
             raise IntegrationError(self.name, format_transport_error(exc)) from exc
 
         if response.status_code >= 400:
-            detail = sanitize_error_message(response.text[:4000])
+            detail = _sanitize_text(response.text[:4000])
             msg = f"HTTP {response.status_code}: {detail}" if detail else f"HTTP {response.status_code}"
             raise IntegrationError(
                 self.name,
@@ -450,14 +602,71 @@ class ServiceClient:
     async def put(self, path: str, **kwargs) -> Any:
         return await self.request("PUT", path, **kwargs)
 
-    async def ping(self) -> bool:
-        """Cheap reachability check for the admin panel. Never raises."""
+    async def probe(self) -> dict[str, Any]:
+        """Structured reachability probe for diagnostics. Never raises."""
+        checked_at = datetime.now(timezone.utc).isoformat()
+        maintenance = is_service_in_maintenance(self.name)
+
+        if not self.configured:
+            return {
+                "configured": False,
+                "reachable": False,
+                "maintenance": maintenance,
+                "latency_ms": None,
+                "status_code": None,
+                "error": None,
+                "checked_at": checked_at,
+            }
+
+        if maintenance:
+            return {
+                "configured": True,
+                "reachable": False,
+                "maintenance": True,
+                "latency_ms": 0,
+                "status_code": 503,
+                "error": "Service is in maintenance mode",
+                "checked_at": checked_at,
+            }
+
+        started = time.perf_counter()
         try:
             await self.healthcheck()
-            return True
+            latency_ms = max(0, round((time.perf_counter() - started) * 1000))
+            return {
+                "configured": True,
+                "reachable": True,
+                "maintenance": False,
+                "latency_ms": latency_ms,
+                "status_code": 200,
+                "error": None,
+                "checked_at": checked_at,
+            }
         except Exception as exc:  # noqa: BLE001 - status reporting must not fail
-            log.debug("%s ping failed: %s", self.name, redact_secrets(str(exc)))
-            return False
+            latency_ms = max(0, round((time.perf_counter() - started) * 1000))
+            status_code = exc.status_code if isinstance(exc, IntegrationError) else None
+            sanitized = sanitize_error_message(exc)
+            log.warning(
+                "%s health probe failed (status=%s, latency_ms=%s): %s",
+                self.name,
+                status_code,
+                latency_ms,
+                sanitized,
+            )
+            return {
+                "configured": True,
+                "reachable": False,
+                "maintenance": is_service_in_maintenance(self.name),
+                "latency_ms": latency_ms,
+                "status_code": status_code,
+                "error": sanitized,
+                "checked_at": checked_at,
+            }
+
+    async def ping(self) -> bool:
+        """Cheap reachability check for backward compatibility. Never raises."""
+        result = await self.probe()
+        return bool(result.get("reachable"))
 
     async def healthcheck(self) -> Any:
         raise NotImplementedError

@@ -1,0 +1,299 @@
+"""Tests for structured integration diagnostics, on-demand probes, degraded reporting, and maintenance mode."""
+
+from __future__ import annotations
+
+import logging
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+import respx
+from fastapi.testclient import TestClient
+from sqlmodel import Session, select
+
+from app.config import settings
+from app.integrations.arr import radarr, sonarr
+from app.integrations.base import (
+    IntegrationError,
+    ServiceMaintenanceError,
+    is_service_in_maintenance,
+    load_maintenance_state,
+    reset_maintenance_state_cache,
+    sanitize_error_message,
+)
+from app.integrations.omnisub import OmnisubError, OmnisubMaintenanceError, omnisub
+from app.integrations.pulsarr import pulsarr
+from app.integrations.qbittorrent import qbittorrent
+from app.integrations.tautulli import tautulli
+from app.models import IntegrationStateEntry, SharedMutationAudit
+from app.routers.status import get_arr_health_summary
+
+
+def test_sanitize_error_message_redacts_secrets(monkeypatch):
+    monkeypatch.setattr(settings, "tautulli_api_key", "super-secret-tautulli-key")
+    monkeypatch.setattr(settings, "plex_token", "plex-tok-987654")
+
+    raw = (
+        "[tautulli] HTTP 502: GET http://tautulli:8181/api/v2"
+        "?apikey=super-secret-tautulli-key&X-Plex-Token=plex-tok-987654"
+        " Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"
+    )
+    cleaned = sanitize_error_message(raw)
+    assert "super-secret-tautulli-key" not in cleaned
+    assert "plex-tok-987654" not in cleaned
+    assert "eyJhbGciOiJIUzI1NiJ9" not in cleaned
+    assert "[redacted]" in cleaned
+    assert not cleaned.startswith("[tautulli]")
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_service_client_probe_records_diagnostics_and_logs_warning(monkeypatch, caplog):
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-secret-xyz")
+
+    respx.get("http://radarr.test:7878/api/v3/system/status").respond(
+        status_code=503,
+        text="Service unavailable for api_key=radarr-secret-xyz",
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.integrations.base"):
+        result = await radarr.probe()
+
+    assert result["configured"] is True
+    assert result["reachable"] is False
+    assert result["maintenance"] is False
+    assert result["status_code"] == 503
+    assert isinstance(result["latency_ms"], int) and result["latency_ms"] >= 0
+    assert result["checked_at"]
+    assert result["error"] is not None
+    assert "radarr-secret-xyz" not in result["error"]
+    assert any("radarr health probe failed" in rec.message for rec in caplog.records)
+
+    # Backward-compatible ping() returns False.
+    assert await radarr.ping() is False
+
+
+@respx.mock
+def test_integrations_force_bypass_and_single_service_test(
+    as_owner: TestClient,
+    monkeypatch,
+):
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key-123")
+
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(500, text="database locked")
+        return httpx.Response(200, json={"version": "5.0.0"})
+
+    respx.get("http://radarr.test:7878/api/v3/system/status").mock(side_effect=handler)
+
+    # First call populates cache with failing state.
+    r1 = as_owner.get("/api/status/integrations")
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert len(d1) == 8
+    assert d1["radarr"]["configured"] is True
+    assert d1["radarr"]["reachable"] is False
+    assert d1["radarr"]["status_code"] == 500
+    assert "database locked" in (d1["radarr"]["error"] or "")
+    assert d1["radarr"]["checked_at"]
+    assert calls == 1
+
+    # Second call without force uses cache (no new upstream call).
+    r2 = as_owner.get("/api/status/integrations")
+    assert r2.status_code == 200
+    assert r2.json()["radarr"]["reachable"] is False
+    assert calls == 1
+
+    # On-demand single-service test bypasses cache and updates cached state.
+    r_test = as_owner.post("/api/admin/integrations/radarr/test")
+    assert r_test.status_code == 200
+    body = r_test.json()
+    assert body["ok"] is True
+    assert body["service"] == "radarr"
+    assert body["reachable"] is True
+    assert body["status_code"] == 200
+    assert body["error"] is None
+    assert calls == 2
+
+    # Cached GET now reflects the refreshed healthy state without re-probing.
+    r3 = as_owner.get("/api/status/integrations")
+    assert r3.status_code == 200
+    assert r3.json()["radarr"]["reachable"] is True
+    assert calls == 2
+
+    # force=true clears the cache and executes a fresh probe.
+    r4 = as_owner.get("/api/status/integrations?force=true")
+    assert r4.status_code == 200
+    assert r4.json()["radarr"]["reachable"] is True
+    assert calls == 3
+
+    assert as_owner.post("/api/admin/integrations/nonexistent/test").status_code == 404
+
+
+def test_non_admin_forbidden_from_integration_controls(as_viewer: TestClient):
+    assert as_viewer.get("/api/status/integrations").status_code == 403
+    assert as_viewer.get("/api/status/integrations?force=true").status_code == 403
+    assert as_viewer.post("/api/admin/integrations/radarr/test").status_code == 403
+    assert as_viewer.patch("/api/admin/integrations/omnisub", json={"maintenance": True}).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_arr_health_summary_logs_warning_and_marks_degraded(monkeypatch, caplog):
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "secret-radarr")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "secret-sonarr")
+
+    monkeypatch.setattr(
+        radarr,
+        "get_health",
+        AsyncMock(side_effect=IntegrationError("radarr", "HTTP 502: bad gateway", status_code=502)),
+    )
+    monkeypatch.setattr(
+        sonarr,
+        "get_health",
+        AsyncMock(return_value=[{"type": "warning", "message": "Disk low", "source": "DiskCheck"}]),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.routers.status"):
+        summary = await get_arr_health_summary()
+
+    assert summary["radarr"] == []
+    assert len(summary["sonarr"]) == 1
+    assert "radarr" in summary["degraded"]
+    assert "502" in summary["degraded"]["radarr"]
+    assert "sonarr" not in summary["degraded"]
+    assert any("Arr health check failed for radarr" in r.message for r in caplog.records)
+
+
+def test_admin_overview_surfaces_degraded_sources_and_logs_warning(
+    as_owner: TestClient,
+    monkeypatch,
+    caplog,
+):
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test:3003")
+    monkeypatch.setattr(pulsarr, "api_key", "pulsarr-key")
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli.test:8181")
+    monkeypatch.setattr(tautulli, "api_key", "tautulli-key")
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb.test:8080")
+
+    monkeypatch.setattr(
+        pulsarr,
+        "get_all_pending_approvals",
+        AsyncMock(side_effect=IntegrationError("pulsarr", "HTTP 503: unavailable", status_code=503)),
+    )
+    monkeypatch.setattr(
+        tautulli,
+        "get_activity",
+        AsyncMock(side_effect=IntegrationError("tautulli", "unreachable: timed out")),
+    )
+    monkeypatch.setattr(
+        radarr,
+        "get_health",
+        AsyncMock(side_effect=IntegrationError("radarr", "HTTP 500: error", status_code=500)),
+    )
+    monkeypatch.setattr(radarr, "get_queue", AsyncMock(return_value=[]))
+    monkeypatch.setattr(radarr, "get_user_tag_ids", AsyncMock(return_value=set()))
+    monkeypatch.setattr(
+        qbittorrent,
+        "get_all_torrents_summary",
+        AsyncMock(side_effect=IntegrationError("qbittorrent", "unreachable: connection refused")),
+    )
+    monkeypatch.setattr(
+        qbittorrent,
+        "get_transfer_info",
+        AsyncMock(side_effect=IntegrationError("qbittorrent", "unreachable: connection refused")),
+    )
+    monkeypatch.setattr(
+        "app.routers.admin._probe_integrations",
+        AsyncMock(return_value={}),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        resp = as_owner.get("/api/admin/overview")
+
+    assert resp.status_code == 200
+    data = resp.json()
+    # Backward-compatible numeric fields still present.
+    assert data["pending_approvals"] == 0
+    assert data["active_streams"] == 0
+    assert data["stuck_downloads"] == 0
+    # Degraded map explicitly names every failing upstream.
+    degraded = data["degraded"]
+    assert "pulsarr" in degraded
+    assert "tautulli" in degraded
+    assert "radarr" in degraded
+    assert "qbittorrent" in degraded
+    assert any("Pulsarr" in r.message for r in caplog.records)
+    assert any("Tautulli" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_maintenance_mode_persists_audits_and_short_circuits_clients(
+    as_owner: TestClient,
+    db: Session,
+    monkeypatch,
+):
+    monkeypatch.setattr(omnisub, "base_url", "http://omnisub.test:9000")
+    monkeypatch.setattr(omnisub, "api_key", "omni-key")
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+
+    # Unknown service returns 404.
+    assert as_owner.patch("/api/admin/integrations/unknown", json={"maintenance": True}).status_code == 404
+
+    # Enable maintenance mode on omnisub.
+    resp = as_owner.patch("/api/admin/integrations/omnisub", json={"maintenance": True})
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["ok"] is True
+    assert payload["service"] == "omnisub"
+    assert payload["maintenance"] is True
+    assert payload["status"]["maintenance"] is True
+    assert payload["status"]["reachable"] is False
+    assert payload["status"]["status_code"] == 503
+
+    # Verify DB persistence & SharedMutationAudit row.
+    entry = db.get(IntegrationStateEntry, "omnisub")
+    assert entry is not None and entry.maintenance is True
+
+    audits = db.exec(
+        select(SharedMutationAudit).where(SharedMutationAudit.kind == "integration_maintenance")
+    ).all()
+    assert len(audits) == 1
+    assert "omnisub" in audits[0].title
+
+    # Simulate server restart by clearing in-memory cache and reloading from SQLite.
+    reset_maintenance_state_cache()
+    load_maintenance_state()
+    assert is_service_in_maintenance("omnisub") is True
+
+    # Outbound calls to omnisub short-circuit immediately with OmnisubMaintenanceError (also ServiceMaintenanceError & OmnisubError).
+    with pytest.raises(OmnisubMaintenanceError) as exc_info:
+        await omnisub.capabilities()
+    assert isinstance(exc_info.value, ServiceMaintenanceError)
+    assert isinstance(exc_info.value, OmnisubError)
+    assert exc_info.value.code == "maintenance"
+    assert exc_info.value.status_code == 503
+
+    # Enable maintenance on radarr and confirm ServiceClient._require short-circuits.
+    r_rad = as_owner.patch("/api/admin/integrations/radarr", json={"maintenance": True})
+    assert r_rad.status_code == 200
+    with pytest.raises(ServiceMaintenanceError):
+        await radarr.get("/api/v3/system/status")
+
+    # Disable maintenance on omnisub and verify persisted update + second audit entry.
+    r_off = as_owner.patch("/api/admin/integrations/omnisub", json={"maintenance": False})
+    assert r_off.status_code == 200
+    assert r_off.json()["maintenance"] is False
+    reset_maintenance_state_cache()
+    assert is_service_in_maintenance("omnisub") is False

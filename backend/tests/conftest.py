@@ -112,9 +112,13 @@ def fresh_upstream_caches():
 
 @pytest.fixture(autouse=True)
 def fresh_database():
+    from app.integrations.base import reset_maintenance_state_cache
+
+    reset_maintenance_state_cache()
     SQLModel.metadata.drop_all(engine)
     SQLModel.metadata.create_all(engine)
     yield
+    reset_maintenance_state_cache()
     SQLModel.metadata.drop_all(engine)
 
 

@@ -60,6 +60,17 @@ export interface ArrHealthItem {
 export interface ArrHealthSummary {
   radarr: ArrHealthItem[];
   sonarr: ArrHealthItem[];
+  degraded?: Record<string, string>;
+}
+
+export interface IntegrationDiagnostic {
+  configured: boolean;
+  reachable: boolean;
+  maintenance?: boolean;
+  latency_ms?: number | null;
+  status_code?: number | null;
+  error?: string | null;
+  checked_at?: string | null;
 }
 
 export interface ServerLoad {
@@ -593,9 +604,9 @@ export const api = {
   myEscalations: () =>
     request<{ escalations: UserEscalation[] }>("/status/escalations/mine"),
   downloads: () => request<DownloadTelemetry>("/status/downloads"),
-  integrations: () =>
-    request<Record<string, { configured: boolean; reachable: boolean }>>(
-      "/status/integrations",
+  integrations: (force = false) =>
+    request<Record<string, IntegrationDiagnostic>>(
+      force ? "/status/integrations?force=true" : "/status/integrations",
     ),
 
   // --- guides -------------------------------------------------------------
@@ -764,6 +775,21 @@ export const api = {
 
   // --- admin --------------------------------------------------------------
   adminOverview: () => request<AdminOverview>("/admin/overview"),
+  testIntegration: (service: string) =>
+    request<IntegrationDiagnostic & { ok: boolean; service: string }>(
+      `/admin/integrations/${encodeURIComponent(service)}/test`,
+      { method: "POST" },
+    ),
+  setIntegrationMaintenance: (service: string, maintenance: boolean) =>
+    request<{
+      ok: boolean;
+      service: string;
+      maintenance: boolean;
+      status: IntegrationDiagnostic;
+    }>(`/admin/integrations/${encodeURIComponent(service)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ maintenance }),
+    }),
   adminSessions: () => request<AdminSessionsResponse>("/admin/sessions"),
   adminApprovals: () => request<AdminApprovalsResponse>("/admin/approvals"),
   approvePulsarrRequest: (requestId: string, notes?: string) =>
@@ -875,9 +901,10 @@ export interface AdminOverview {
   pending_approvals: number;
   stuck_downloads: number;
   active_streams: number;
-  services: Record<string, { configured: boolean; reachable: boolean }>;
+  services: Record<string, IntegrationDiagnostic>;
   disks: DiskMetric[];
   arr_health: ArrHealthSummary;
+  degraded?: Record<string, string>;
 }
 
 export interface AdminSessionsResponse {

@@ -13,6 +13,7 @@ import {
   type AdminUser,
   type DownloadItem,
   type DownloadTelemetry,
+  type IntegrationDiagnostic,
   type PlaybackSession,
   type PlexLibrarySection,
   type QuotaMeter,
@@ -161,8 +162,11 @@ export default function AdminPage() {
   const [updatingUserId, setUpdatingUserId] = useState<number | null>(null);
 
   const [integrations, setIntegrations] = useState<
-    Record<string, { configured: boolean; reachable: boolean }>
+    Record<string, IntegrationDiagnostic>
   >({});
+  const [testingService, setTestingService] = useState<string | null>(null);
+  const [togglingMaintenance, setTogglingMaintenance] = useState<string | null>(null);
+  const [forceRefreshingIntegrations, setForceRefreshingIntegrations] = useState(false);
 
   const [loadedTabs, setLoadedTabs] = useState<Set<Tab>>(new Set());
   const [tabLoading, setTabLoading] = useState(false);
@@ -252,7 +256,7 @@ export default function AdminPage() {
             );
           }
         } else if (targetTab === "integrations") {
-          const i = await api.integrations();
+          const i = await api.integrations(force);
           setIntegrations(i);
         }
         setLoadedTabs((prev) => new Set([...prev, targetTab]));
@@ -289,6 +293,102 @@ export default function AdminPage() {
       await Promise.all([loadOverview(), loadTab(tab, true)]);
     } finally {
       setRefreshing(false);
+    }
+  };
+
+  const handleForceRefreshIntegrations = async () => {
+    if (forceRefreshingIntegrations) return;
+    setForceRefreshingIntegrations(true);
+    try {
+      const fresh = await api.integrations(true);
+      setIntegrations(fresh);
+      setLoadedTabs((prev) => new Set([...prev, "integrations"]));
+      void loadOverview();
+    } catch (err) {
+      setToast({
+        id: `int-refresh-err-${Date.now()}`,
+        type: "error",
+        title: t("common.error"),
+        message: errorMessage(err, t("admin.loadError")),
+      });
+    } finally {
+      setForceRefreshingIntegrations(false);
+    }
+  };
+
+  const handleTestIntegration = async (service: string) => {
+    if (testingService) return;
+    setTestingService(service);
+    try {
+      const res = await api.testIntegration(service);
+      const updated: IntegrationDiagnostic = {
+        configured: res.configured,
+        reachable: res.reachable,
+        maintenance: res.maintenance,
+        latency_ms: res.latency_ms,
+        status_code: res.status_code,
+        error: res.error,
+        checked_at: res.checked_at,
+      };
+      setIntegrations((prev) => ({ ...prev, [service]: updated }));
+      const label = service.charAt(0).toUpperCase() + service.slice(1);
+      if (res.reachable) {
+        setToast({
+          id: `int-test-ok-${service}-${Date.now()}`,
+          type: "success",
+          title: label,
+          message:
+            res.latency_ms != null
+              ? t("admin.integrationDiag.testSuccess", { service: label, ms: res.latency_ms })
+              : t("admin.integrationDiag.testSuccessNoLatency", { service: label }),
+        });
+      } else {
+        setToast({
+          id: `int-test-fail-${service}-${Date.now()}`,
+          type: "error",
+          title: t("admin.integrationDiag.testFailed", { service: label }),
+          message: res.error ?? t("admin.unreachable"),
+        });
+      }
+      void loadOverview();
+    } catch (err) {
+      setToast({
+        id: `int-test-err-${service}-${Date.now()}`,
+        type: "error",
+        title: t("common.error"),
+        message: errorMessage(err, t("admin.loadError")),
+      });
+    } finally {
+      setTestingService(null);
+    }
+  };
+
+  const handleToggleMaintenance = async (service: string, next: boolean) => {
+    if (togglingMaintenance) return;
+    setTogglingMaintenance(service);
+    try {
+      const res = await api.setIntegrationMaintenance(service, next);
+      setIntegrations((prev) => ({ ...prev, [service]: res.status }));
+      const label = service.charAt(0).toUpperCase() + service.slice(1);
+      setToast({
+        id: `int-maint-${service}-${Date.now()}`,
+        type: next ? "info" : "success",
+        title: label,
+        message: next
+          ? t("admin.integrationDiag.maintenanceEnabled", { service: label })
+          : t("admin.integrationDiag.maintenanceDisabled", { service: label }),
+      });
+      void loadOverview();
+    } catch (err) {
+      const label = service.charAt(0).toUpperCase() + service.slice(1);
+      setToast({
+        id: `int-maint-err-${service}-${Date.now()}`,
+        type: "error",
+        title: t("admin.integrationDiag.maintenanceError", { service: label }),
+        message: errorMessage(err, t("admin.loadError")),
+      });
+    } finally {
+      setTogglingMaintenance(null);
     }
   };
 
@@ -580,62 +680,127 @@ export default function AdminPage() {
           </BarButton>
         }
       >
-        {overview && (
-          <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
-            <button
-              type="button"
-              onClick={() => selectTab("escalations")}
-              className="rounded-[14px] bg-surface px-3 py-2.5 text-left transition-colors hover:bg-surface-2"
-            >
-              <span className="block text-caption text-label-2">{t("admin.escalations")}</span>
-              <span
-                className={`mt-0.5 block text-title3 font-bold tabular-nums ${
-                  overview.open_escalations > 0 ? "text-warning" : "text-label"
-                }`}
-              >
-                {overview.open_escalations}
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => selectTab("approvals")}
-              className="rounded-[14px] bg-surface px-3 py-2.5 text-left transition-colors hover:bg-surface-2"
-            >
-              <span className="block text-caption text-label-2">{t("admin.ops.approvalsTab")}</span>
-              <span
-                className={`mt-0.5 block text-title3 font-bold tabular-nums ${
-                  overview.pending_approvals > 0 ? "text-accent-text" : "text-label"
-                }`}
-              >
-                {overview.pending_approvals}
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => selectTab("downloads")}
-              className="rounded-[14px] bg-surface px-3 py-2.5 text-left transition-colors hover:bg-surface-2"
-            >
-              <span className="block text-caption text-label-2">{t("admin.ops.stuckLabel")}</span>
-              <span
-                className={`mt-0.5 block text-title3 font-bold tabular-nums ${
-                  overview.stuck_downloads > 0 ? "text-danger" : "text-label"
-                }`}
-              >
-                {overview.stuck_downloads}
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => selectTab("streams")}
-              className="rounded-[14px] bg-surface px-3 py-2.5 text-left transition-colors hover:bg-surface-2"
-            >
-              <span className="block text-caption text-label-2">{t("status.streams")}</span>
-              <span className="mt-0.5 block text-title3 font-bold tabular-nums text-label">
-                {overview.active_streams}
-              </span>
-            </button>
-          </div>
-        )}
+        {overview && (() => {
+          const degradedMap = overview.degraded ?? {};
+          const degradedKeys = Object.keys(degradedMap);
+          const degradedNames = degradedKeys
+            .map((k) => k.charAt(0).toUpperCase() + k.slice(1))
+            .join(", ");
+          const approvalsDegraded = "pulsarr" in degradedMap;
+          const downloadsDegraded =
+            "downloads" in degradedMap ||
+            "radarr" in degradedMap ||
+            "sonarr" in degradedMap ||
+            "qbittorrent" in degradedMap;
+          const streamsDegraded = "tautulli" in degradedMap;
+
+          return (
+            <>
+              {degradedKeys.length > 0 && (
+                <div
+                  role="status"
+                  className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-warning/30 bg-warning/[0.11] px-3.5 py-2.5 text-footnote text-warning"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <AlertIcon className="h-4 w-4 shrink-0" />
+                    <span className="truncate font-medium">
+                      {t("admin.degradedBannerTitle", { services: degradedNames })}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => selectTab("integrations")}
+                    className="shrink-0 rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-colors hover:bg-warning/30"
+                  >
+                    {t("admin.degradedBannerAction")}
+                  </button>
+                </div>
+              )}
+
+              <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                <button
+                  type="button"
+                  onClick={() => selectTab("escalations")}
+                  className="rounded-[14px] bg-surface px-3 py-2.5 text-left transition-colors hover:bg-surface-2"
+                >
+                  <span className="block text-caption text-label-2">{t("admin.escalations")}</span>
+                  <span
+                    className={`mt-0.5 block text-title3 font-bold tabular-nums ${
+                      overview.open_escalations > 0 ? "text-warning" : "text-label"
+                    }`}
+                  >
+                    {overview.open_escalations}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => selectTab(approvalsDegraded ? "integrations" : "approvals")}
+                  className={`rounded-[14px] bg-surface px-3 py-2.5 text-left transition-colors hover:bg-surface-2 ${
+                    approvalsDegraded ? "ring-1 ring-warning/35" : ""
+                  }`}
+                >
+                  <span className="block text-caption text-label-2">{t("admin.ops.approvalsTab")}</span>
+                  {approvalsDegraded ? (
+                    <span className="mt-1 inline-flex items-center gap-1 text-footnote font-semibold text-warning">
+                      <AlertIcon className="h-3.5 w-3.5 shrink-0" />
+                      {t("admin.unavailable")}
+                    </span>
+                  ) : (
+                    <span
+                      className={`mt-0.5 block text-title3 font-bold tabular-nums ${
+                        overview.pending_approvals > 0 ? "text-accent-text" : "text-label"
+                      }`}
+                    >
+                      {overview.pending_approvals}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => selectTab(downloadsDegraded ? "integrations" : "downloads")}
+                  className={`rounded-[14px] bg-surface px-3 py-2.5 text-left transition-colors hover:bg-surface-2 ${
+                    downloadsDegraded ? "ring-1 ring-warning/35" : ""
+                  }`}
+                >
+                  <span className="block text-caption text-label-2">{t("admin.ops.stuckLabel")}</span>
+                  {downloadsDegraded ? (
+                    <span className="mt-1 inline-flex items-center gap-1 text-footnote font-semibold text-warning">
+                      <AlertIcon className="h-3.5 w-3.5 shrink-0" />
+                      {t("admin.unavailable")}
+                    </span>
+                  ) : (
+                    <span
+                      className={`mt-0.5 block text-title3 font-bold tabular-nums ${
+                        overview.stuck_downloads > 0 ? "text-danger" : "text-label"
+                      }`}
+                    >
+                      {overview.stuck_downloads}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => selectTab(streamsDegraded ? "integrations" : "streams")}
+                  className={`rounded-[14px] bg-surface px-3 py-2.5 text-left transition-colors hover:bg-surface-2 ${
+                    streamsDegraded ? "ring-1 ring-warning/35" : ""
+                  }`}
+                >
+                  <span className="block text-caption text-label-2">{t("status.streams")}</span>
+                  {streamsDegraded ? (
+                    <span className="mt-1 inline-flex items-center gap-1 text-footnote font-semibold text-warning">
+                      <AlertIcon className="h-3.5 w-3.5 shrink-0" />
+                      {t("admin.unavailable")}
+                    </span>
+                  ) : (
+                    <span className="mt-0.5 block text-title3 font-bold tabular-nums text-label">
+                      {overview.active_streams}
+                    </span>
+                  )}
+                </button>
+              </div>
+            </>
+          );
+        })()}
 
         <div className="-mx-5 mt-4 flex gap-2 overflow-x-auto px-5 scrollbar-none sm:-mx-6 sm:px-6 lg:-mx-8 lg:px-8">
           {tabs.map(({ key, label, count }) => (
@@ -1431,31 +1596,154 @@ export default function AdminPage() {
               </div>
             )}
 
-            {tab === "integrations" && (
-              <ul className="group-list">
-                {Object.entries(integrations).map(([name, state]) => (
-                  <li key={name} className="row">
-                    <span
-                      className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-                        state.reachable ? "bg-positive" : "bg-danger"
-                      }`}
-                    />
-                    <p className="min-w-0 flex-1 truncate text-body capitalize text-label">{name}</p>
-                    <span className={`tag ${state.configured ? "tag-gray" : "tag-amber"}`}>
-                      {t("admin.configured")}: {state.configured ? "✓" : "—"}
-                    </span>
-                    <span className={`tag ${state.reachable ? "tag-green" : "tag-red"}`}>
-                      {state.reachable ? (
-                        <CheckIcon className="h-3.5 w-3.5 [stroke-width:2.6]" />
-                      ) : (
-                        <XIcon className="h-3.5 w-3.5 [stroke-width:2.6]" />
-                      )}
-                      {t("admin.reachable")}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
+            {tab === "integrations" && (() => {
+              const entries = Object.entries(integrations);
+              const configuredCount = entries.filter(([, s]) => s.configured).length;
+              const onlineCount = entries.filter(([, s]) => s.configured && s.reachable).length;
+
+              return (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                    <p className="text-footnote text-label-2 tabular-nums">
+                      {t("admin.integrationDiag.summaryOnline", {
+                        online: onlineCount,
+                        configured: configuredCount,
+                      })}
+                    </p>
+                    <button
+                      type="button"
+                      disabled={forceRefreshingIntegrations}
+                      onClick={() => void handleForceRefreshIntegrations()}
+                      className="btn btn-sm btn-gray inline-flex min-h-[40px] items-center gap-2"
+                    >
+                      <RefreshGlyph
+                        className={`h-4 w-4 ${forceRefreshingIntegrations ? "animate-spin text-accent-text" : ""}`}
+                      />
+                      <span>
+                        {forceRefreshingIntegrations
+                          ? t("admin.integrationDiag.refreshingAll")
+                          : t("admin.integrationDiag.forceRefresh")}
+                      </span>
+                    </button>
+                  </div>
+
+                  <ul className="group-list">
+                    {entries.map(([name, state]) => {
+                      const inMaintenance = Boolean(state.maintenance);
+                      const isTesting = testingService === name;
+                      const isToggling = togglingMaintenance === name;
+                      const dotClass = inMaintenance
+                        ? "bg-warning"
+                        : state.reachable
+                          ? "bg-positive"
+                          : state.configured
+                            ? "bg-danger"
+                            : "bg-label-3";
+
+                      return (
+                        <li
+                          key={name}
+                          className="flex flex-col gap-3 px-4 py-3.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${dotClass}`} />
+                              <p className="truncate text-body font-medium capitalize text-label">
+                                {name}
+                              </p>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className={`tag ${state.configured ? "tag-gray" : "tag-amber"}`}>
+                                {state.configured ? t("admin.configured") : t("admin.notConfigured")}
+                              </span>
+
+                              {inMaintenance ? (
+                                <span className="tag tag-amber">
+                                  {t("admin.integrationDiag.maintenanceActive")}
+                                </span>
+                              ) : state.configured ? (
+                                <span className={`tag ${state.reachable ? "tag-green" : "tag-red"}`}>
+                                  {state.reachable ? (
+                                    <CheckIcon className="h-3.5 w-3.5 [stroke-width:2.6]" />
+                                  ) : (
+                                    <XIcon className="h-3.5 w-3.5 [stroke-width:2.6]" />
+                                  )}
+                                  {state.reachable ? t("admin.reachable") : t("admin.unreachable")}
+                                </span>
+                              ) : null}
+
+                              {state.latency_ms != null && state.configured && !inMaintenance && (
+                                <span className="tag tag-gray tabular-nums">
+                                  {t("admin.integrationDiag.latency", { ms: state.latency_ms })}
+                                </span>
+                              )}
+
+                              {state.status_code != null && !state.reachable && !inMaintenance && (
+                                <span className="tag tag-red tabular-nums">
+                                  {t("admin.integrationDiag.httpStatus", { code: state.status_code })}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {state.error && (
+                            <p
+                              className={`rounded-[10px] border px-3 py-2 text-footnote break-words ${
+                                inMaintenance
+                                  ? "border-warning/25 bg-warning/[0.09] text-warning"
+                                  : "border-danger/25 bg-danger/[0.09] text-danger"
+                              }`}
+                            >
+                              {state.error}
+                            </p>
+                          )}
+
+                          <div className="flex flex-wrap items-center justify-between gap-3">
+                            <span className="text-caption text-label-3 tabular-nums">
+                              {t("admin.integrationDiag.lastChecked")}:{" "}
+                              {formatDateTime(state.checked_at, lang)}
+                            </span>
+
+                            <div className="flex flex-wrap items-center gap-3">
+                              <button
+                                type="button"
+                                disabled={!state.configured || isTesting || isToggling}
+                                onClick={() => void handleTestIntegration(name)}
+                                className="btn btn-sm btn-gray inline-flex min-h-[38px] items-center gap-1.5"
+                              >
+                                {isTesting ? (
+                                  <Spinner className="h-3.5 w-3.5" />
+                                ) : (
+                                  <RefreshGlyph className="h-3.5 w-3.5" />
+                                )}
+                                <span>
+                                  {isTesting
+                                    ? t("admin.integrationDiag.testing")
+                                    : t("admin.integrationDiag.testNow")}
+                                </span>
+                              </button>
+
+                              <div className="flex items-center gap-2">
+                                <span className="text-footnote text-label-2">
+                                  {t("admin.integrationDiag.maintenance")}
+                                </span>
+                                <Switch
+                                  checked={inMaintenance}
+                                  disabled={isToggling || isTesting}
+                                  onChange={(next) => void handleToggleMaintenance(name, next)}
+                                  label={`${t("admin.integrationDiag.maintenance")} — ${name}`}
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              );
+            })()}
           </div>
         )}
       </div>

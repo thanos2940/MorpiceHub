@@ -21,6 +21,39 @@ _SECRET_PARAM_RE = re.compile(
     re.IGNORECASE,
 )
 
+_AUTH_SCHEME_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+")
+
+# Configured credentials are redacted verbatim wherever they appear, which also
+# catches them in places no parameter pattern can (paths, webhook URLs, bodies).
+_CONFIGURED_SECRET_ATTRS = (
+    "plex_token",
+    "tautulli_api_key",
+    "radarr_api_key",
+    "sonarr_api_key",
+    "pulsarr_api_key",
+    "omnisub_api_key",
+    "qbittorrent_password",
+    "gemini_api_key",
+    "discord_webhook_url",
+    "session_secret",
+    "smtp_password",
+)
+
+
+def _configured_secret_values() -> list[str]:
+    try:
+        from app.config import settings
+    except Exception:  # noqa: BLE001 - redaction must never fail
+        return []
+    values: list[str] = []
+    for attr in _CONFIGURED_SECRET_ATTRS:
+        val = getattr(settings, attr, None)
+        if isinstance(val, str) and len(val.strip()) >= 4:
+            values.append(val.strip())
+    # Longest first so a secret containing another is replaced whole.
+    return sorted(values, key=len, reverse=True)
+
+
 _SCRIPT_STYLE_RE = re.compile(
     r"<(script|style)\b[^>]*>.*?</\1>",
     re.IGNORECASE | re.DOTALL,
@@ -35,7 +68,10 @@ def redact_secrets(text: str) -> str:
     """Scrub sensitive query parameter values and URL-encoded variants."""
     if not text:
         return ""
-    return _SECRET_PARAM_RE.sub(r"\g<prefix>\g<name>\g<sep>[redacted]", text)
+    for value in _configured_secret_values():
+        text = text.replace(value, "[redacted]")
+    text = _SECRET_PARAM_RE.sub(r"\g<prefix>\g<name>\g<sep>[redacted]", text)
+    return _AUTH_SCHEME_RE.sub(r"\1 [redacted]", text)
 
 
 def sanitize_error_message(

@@ -19,7 +19,7 @@ import re
 from typing import Any
 
 from app.integrations.arr import queue_status, radarr, sonarr
-from app.integrations.base import IntegrationError
+from app.integrations.base import IntegrationError, sanitize_error_message
 from app.integrations.download_health import diagnose, diagnose_arr_record
 from app.integrations.qbittorrent import (
     ACTIVE_DOWNLOAD_STATES,
@@ -495,6 +495,7 @@ async def get_filtered_download_telemetry(
     torrents: list[dict] = []
     connection_status = "unknown"
     qb_reason: str | None = None
+    qb_error: str | None = None
 
     if qbittorrent.configured:
         try:
@@ -506,6 +507,7 @@ async def get_filtered_download_telemetry(
         except IntegrationError as exc:
             log.warning("qBittorrent unavailable, falling back to *arr queues only: %s", exc)
             qb_reason = "qBittorrent is not responding"
+            qb_error = sanitize_error_message(exc)
 
     torrent_index = _TorrentIndex(torrents)
 
@@ -588,7 +590,10 @@ async def get_filtered_download_telemetry(
 
     visible.sort(key=_sort_key, reverse=True)
 
-    return _telemetry(visible, connection_status=connection_status, reason=qb_reason)
+    result = _telemetry(visible, connection_status=connection_status, reason=qb_reason)
+    if qb_error:
+        result["degraded"] = {"qbittorrent": qb_error}
+    return result
 
 
 async def find_user_download(
