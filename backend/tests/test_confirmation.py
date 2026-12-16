@@ -557,4 +557,135 @@ async def test_download_media_runs_once_and_only_on_confirm(linked_viewer, db, m
     # The token is spent: a second click must not search again.
     again = await execute_confirmation(ctx, token, None)
     assert again["ok"] is False
+    assert again["retryable"] is False
     assert len(dispatched) == 1
+
+
+@pytest.mark.parametrize(
+    ("locale", "expired_substr", "admin_substr", "unavailable_substr"),
+    [
+        ("en", "expired", "Admin privileges", "no longer available"),
+        ("el", "έληξε", "δικαιώματα διαχειριστή", "δεν είναι πλέον διαθέσιμη"),
+    ],
+)
+async def test_execute_confirmation_marks_retryable_flag_by_failure_kind(
+    linked_viewer,
+    db,
+    monkeypatch,
+    locale,
+    expired_substr,
+    admin_substr,
+    unavailable_substr,
+):
+    """Non-retryable confirmation errors return retryable=False; retryable ones return True."""
+    linked_viewer.locale = locale
+    db.add(linked_viewer)
+    db.commit()
+    ctx = ToolContext(user=linked_viewer, session=db)
+
+    # 1. Expired / unknown token -> retryable=False
+    expired = await execute_confirmation(ctx, "missing-token", None)
+    assert expired["ok"] is False
+    assert expired["retryable"] is False
+    assert expired_substr in expired["message"]
+
+    # 2. Unauthorized admin_* token -> retryable=False and consumed
+    admin_token = pending.add(
+        linked_viewer.id or 0,
+        0,
+        {"kind": "admin_invite_plex_user", "email": "a@example.com"},
+    )
+    unauth = await execute_confirmation(ctx, admin_token, None)
+    assert unauth["ok"] is False
+    assert unauth["retryable"] is False
+    assert admin_substr in unauth["message"]
+
+    # 3. Unknown / unavailable handler -> retryable=False
+    unknown_token = pending.add(
+        linked_viewer.id or 0,
+        0,
+        {"kind": "legacy_removed_action"},
+    )
+    unavail = await execute_confirmation(ctx, unknown_token, None)
+    assert unavail["ok"] is False
+    assert unavail["retryable"] is False
+    assert unavailable_substr in unavail["message"]
+
+    # 4. Missing candidate selection -> retryable=True and token stays live
+    choice_token = pending.add(
+        linked_viewer.id or 0,
+        0,
+        {"kind": "request_media", "candidates": CANDIDATES},
+    )
+    no_choice = await execute_confirmation(ctx, choice_token, None)
+    assert no_choice["ok"] is False
+    assert no_choice["retryable"] is True
+
+    # 5. Handler raises exception -> retryable=True and token stays live
+    async def boom_handler(_ctx, _arg):
+        raise RuntimeError("transient outage")
+
+    monkeypatch.setitem(loop_module.EXECUTE_HANDLERS, "contact_owner", boom_handler)
+    boom_token = pending.add(
+        linked_viewer.id or 0,
+        0,
+        {"kind": "contact_owner", "summary": "buffering"},
+    )
+    failed = await execute_confirmation(ctx, boom_token, None)
+    assert failed["ok"] is False
+    assert failed["retryable"] is True
+    # Released token can still be claimed
+    assert pending.claim(boom_token, linked_viewer.id or 0) is not None
+
+
+def test_confirm_endpoint_closes_persisted_card_on_non_retryable_failure(
+    as_viewer, viewer, db
+):
+    """POST /api/chat/confirm marks persisted confirmation cancelled when retryable=False."""
+    from app.models import Conversation, Message, MessageRole
+
+    viewer.locale = "en"
+    db.add(viewer)
+    db.commit()
+
+    conv = Conversation(user_id=viewer.id or 0, title="Admin action")
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+
+    token = pending.add(
+        viewer.id or 0,
+        conv.id or 0,
+        {"kind": "admin_invite_plex_user", "email": "friend@example.com"},
+    )
+    msg = Message(
+        conversation_id=conv.id or 0,
+        role=MessageRole.ASSISTANT,
+        content="Ready to invite.",
+        confirmations_json=json.dumps(
+            [
+                {
+                    "token": token,
+                    "kind": "admin_invite_plex_user",
+                    "payload": {"email": "friend@example.com"},
+                    "state": "pending",
+                }
+            ]
+        ),
+    )
+    db.add(msg)
+    db.commit()
+
+    resp = as_viewer.post("/api/chat/confirm", json={"token": token})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is False
+    assert body["retryable"] is False
+    assert "Admin privileges" in body["message"]
+
+    detail = as_viewer.get(f"/api/chat/conversations/{conv.id}")
+    assert detail.status_code == 200
+    persisted = detail.json()["messages"][0]["confirmations"][0]
+    assert persisted["state"] == "cancelled"
+    assert "Admin privileges" in (persisted.get("outcome") or "")
+

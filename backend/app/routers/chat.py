@@ -412,6 +412,14 @@ async def confirm(
                     kind=confirmation_kind,
                     outcome=result.get("message"),
                 )
+            elif result.get("retryable") is False:
+                _sync_confirmation_state(
+                    session,
+                    conversation.id or 0,
+                    payload.token,
+                    state="cancelled",
+                    outcome=result.get("message"),
+                )
             if result.get("message"):
                 session.add(
                     Message(
