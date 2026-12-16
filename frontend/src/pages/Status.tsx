@@ -419,10 +419,10 @@ export default function StatusPage() {
           )}
 
           <div className="rounded-card bg-surface p-4 sm:p-5">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-subhead font-semibold text-label">{t("status.arrHealthTitle")}</h3>
               {arrWarnings.length === 0 && (
-                <span className="tag tag-green">{t("status.arrHealthClean")}</span>
+                <span className="tag tag-green tag-wrap">{t("status.arrHealthClean")}</span>
               )}
             </div>
             {arrWarnings.length > 0 && (

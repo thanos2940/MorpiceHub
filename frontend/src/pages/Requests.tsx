@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
 import { usePolling } from "../hooks/usePolling";
+import { useAppConfig } from "../appConfig";
 import { humanEtaLabel } from "../utils/media";
 
 import {
@@ -22,9 +23,11 @@ import {
   CheckIcon,
   ChevronRight,
   ClockIcon,
+  DiscordIcon,
   ExternalLinkIcon,
   FilmIcon,
   HeartIcon,
+  MoreHorizontalIcon,
   PlayIcon,
   SearchIcon,
   Spinner,
@@ -37,7 +40,7 @@ import { BarButton, NavBar } from "../components/NavBar";
 import { NotifyPrompt } from "../components/Notifications";
 import { PullToRefresh } from "../components/PullToRefresh";
 import { CardSkeleton, FadeImage } from "../components/Skeleton";
-import { ConfirmSheet } from "../components/Sheet";
+import { ConfirmSheet, Sheet } from "../components/Sheet";
 import { StuckBanner, StuckReasonBlock } from "../components/StuckNotice";
 import { Toast, type ToastData } from "../components/Toast";
 
@@ -1120,6 +1123,9 @@ function RequestCard({
   onCancel: () => void;
 }) {
   const { t } = useTranslation();
+  const navigate = useNavigate();
+  const { owner_name: owner, discord_invite_url: discordInvite } = useAppConfig();
+  const [actionsOpen, setActionsOpen] = useState(false);
   const isDownloading = item.status === "downloading";
   const isCompleted = item.status === "completed";
   const isCancelled = item.status === "cancelled";
@@ -1132,16 +1138,25 @@ function RequestCard({
   const showPlexLink = Boolean(
     item.plex_url && (isCompleted || item.has_file === true) && !isCancelled,
   );
-  const showAskAssistant = Boolean(item.held_reason) || isQueued || isStuck;
+  const showAskAssistant = Boolean(item.held_reason) || isQueued;
   const showRemoveWatchlist = Boolean(isCompleted && onRemoveWatchlist);
   const showCancel = !isCompleted && !isCancelled;
+  const canSearchNow = canKickstart(item);
+  const stuckSummary = t("requests.stuckCardSummary", { title: item.title });
+  const hasStuckOverflow =
+    canSearchNow ||
+    Boolean(discordInvite) ||
+    showCancel ||
+    showRemoveWatchlist ||
+    showSubtitlesAction ||
+    showPlexLink;
 
   const subtitlesDeepLink = `/subtitles?title=${encodeURIComponent(item.title)}&type=${encodeURIComponent(
     item.media_type === "movie" ? "movie" : "show",
   )}${item.year != null ? `&year=${item.year}` : ""}`;
 
   const hasActions =
-    canKickstart(item) ||
+    canSearchNow ||
     showCancel ||
     showRemoveWatchlist ||
     showSubtitlesAction ||
@@ -1252,15 +1267,137 @@ function RequestCard({
       )}
 
       {isStuck && (
-        <StuckReasonBlock
-          reason={item.stuck_reason}
-          message={item.stuck_message}
-          lang={lang}
-          summary={t("requests.stuckCardSummary", { title: item.title })}
-        />
+        <>
+          <StuckReasonBlock
+            reason={item.stuck_reason}
+            message={item.stuck_message}
+            lang={lang}
+            summary={stuckSummary}
+            hideActions
+          />
+          <div className="mt-4 flex flex-wrap items-stretch gap-2 border-t border-sep pt-3">
+            <button
+              type="button"
+              onClick={() => navigate("/", { state: { escalate: stuckSummary } })}
+              className="btn btn-filled btn-wrap min-w-[180px] flex-1 px-4"
+            >
+              <DiscordIcon className="h-4 w-4 shrink-0" />
+              <span>{t("status.stuck.reportInApp", { owner })}</span>
+            </button>
+            {hasStuckOverflow && (
+              <button
+                type="button"
+                onClick={() => setActionsOpen(true)}
+                aria-haspopup="dialog"
+                aria-expanded={actionsOpen}
+                aria-label={`${t("common.moreActions")} — ${item.title}`}
+                className="btn btn-gray btn-wrap flex-1 px-4 sm:flex-none"
+              >
+                <MoreHorizontalIcon className="h-4 w-4 shrink-0" />
+                <span>{t("common.moreActions")}</span>
+              </button>
+            )}
+          </div>
+          {hasStuckOverflow && (
+            <Sheet
+              open={actionsOpen}
+              onClose={() => setActionsOpen(false)}
+              title={t("common.actionsSheetTitle", { title: item.title })}
+            >
+              <div className="flex flex-col gap-2.5 pt-1">
+                {canSearchNow && (
+                  <button
+                    type="button"
+                    disabled={searchingNow}
+                    onClick={() => {
+                      setActionsOpen(false);
+                      onSearchNow();
+                    }}
+                    className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
+                  >
+                    {searchingNow ? (
+                      <Spinner className="h-4 w-4 shrink-0" />
+                    ) : (
+                      <SearchIcon className="h-4 w-4 shrink-0 text-label-2" />
+                    )}
+                    <span>{t("requests.searchNow")}</span>
+                  </button>
+                )}
+                {showPlexLink && (
+                  <a
+                    href={item.plex_url!}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => setActionsOpen(false)}
+                    className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
+                  >
+                    <PlayIcon className="h-4 w-4 shrink-0 fill-current text-label-2" />
+                    <span className="flex-1">{t("requests.watchOnPlex")}</span>
+                    <ExternalLinkIcon className="h-4 w-4 shrink-0 text-label-3" />
+                  </a>
+                )}
+                {showSubtitlesAction && (
+                  <Link
+                    to={subtitlesDeepLink}
+                    onClick={() => setActionsOpen(false)}
+                    className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
+                  >
+                    <SubtitlesIcon className="h-4 w-4 shrink-0 text-label-2" />
+                    <span>
+                      {subBadge != null ? t("requests.openSubtitles") : t("requests.requestSubtitles")}
+                    </span>
+                  </Link>
+                )}
+                {discordInvite && (
+                  <a
+                    href={discordInvite}
+                    target="_blank"
+                    rel="noreferrer noopener"
+                    onClick={() => setActionsOpen(false)}
+                    className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
+                  >
+                    <DiscordIcon className="h-4 w-4 shrink-0 text-label-2" />
+                    <span className="flex-1">{t("status.stuck.contactDiscord", { owner })}</span>
+                    <ExternalLinkIcon className="h-4 w-4 shrink-0 text-label-3" />
+                  </a>
+                )}
+                {showRemoveWatchlist ? (
+                  <button
+                    type="button"
+                    disabled={removingWatchlist}
+                    onClick={() => {
+                      setActionsOpen(false);
+                      onRemoveWatchlist?.();
+                    }}
+                    className="btn btn-destructive btn-wrap w-full justify-start gap-3 px-4 text-left"
+                  >
+                    {removingWatchlist ? (
+                      <Spinner className="h-4 w-4 shrink-0" />
+                    ) : (
+                      <TrashIcon className="h-4 w-4 shrink-0" />
+                    )}
+                    <span>{t("requests.removeFromWatchlist")}</span>
+                  </button>
+                ) : showCancel ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActionsOpen(false);
+                      onCancel();
+                    }}
+                    className="btn btn-destructive btn-wrap w-full justify-start gap-3 px-4 text-left"
+                  >
+                    <XIcon className="h-4 w-4 shrink-0" />
+                    <span>{t("requests.cancelRequest")}</span>
+                  </button>
+                ) : null}
+              </div>
+            </Sheet>
+          )}
+        </>
       )}
 
-      {hasActions && (
+      {!isStuck && hasActions && (
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-sep pt-3">
           <div className="flex flex-wrap items-center gap-2">
             {showPlexLink && (
@@ -1269,22 +1406,22 @@ function RequestCard({
                 target="_blank"
                 rel="noopener noreferrer"
                 aria-label={`${t("requests.watchOnPlex")} — ${item.title}`}
-                className="btn btn-sm btn-filled gap-1.5"
+                className="btn btn-sm btn-filled btn-wrap gap-1.5"
               >
-                <PlayIcon className="h-3.5 w-3.5 fill-current" />
+                <PlayIcon className="h-3.5 w-3.5 shrink-0 fill-current" />
                 <span>{t("requests.watchOnPlex")}</span>
-                <ExternalLinkIcon className="h-3.5 w-3.5 opacity-80" />
+                <ExternalLinkIcon className="h-3.5 w-3.5 shrink-0 opacity-80" />
               </a>
             )}
-            {canKickstart(item) && (
+            {canSearchNow && (
               <button
                 type="button"
                 disabled={searchingNow}
                 onClick={onSearchNow}
                 aria-label={`${t("requests.searchNow")} — ${item.title}`}
-                className="btn btn-sm btn-gray"
+                className="btn btn-sm btn-gray btn-wrap"
               >
-                {searchingNow ? <Spinner className="h-4 w-4" /> : <SearchIcon className="h-4 w-4" />}
+                {searchingNow ? <Spinner className="h-4 w-4 shrink-0" /> : <SearchIcon className="h-4 w-4 shrink-0" />}
                 <span>{t("requests.searchNow")}</span>
               </button>
             )}
@@ -1294,13 +1431,13 @@ function RequestCard({
                 aria-label={`${
                   subBadge != null ? t("requests.openSubtitles") : t("requests.requestSubtitles")
                 } — ${item.title}`}
-                className={`btn btn-sm gap-1.5 ${subBadge != null ? "btn-gray" : "btn-tinted"}`}
+                className={`btn btn-sm btn-wrap gap-1.5 ${subBadge != null ? "btn-gray" : "btn-tinted"}`}
               >
                 <SubtitlesIcon className="h-4 w-4 shrink-0" />
                 <span>
                   {subBadge != null ? t("requests.openSubtitles") : t("requests.requestSubtitles")}
                 </span>
-                {subBadge != null && <ChevronRight className="h-3.5 w-3.5 text-label-3" />}
+                {subBadge != null && <ChevronRight className="h-3.5 w-3.5 shrink-0 text-label-3" />}
               </Link>
             )}
             {showAskAssistant && (
@@ -1308,7 +1445,7 @@ function RequestCard({
                 type="button"
                 onClick={onAskAssistant}
                 aria-label={`${t("requests.askAssistant")} — ${item.title}`}
-                className="btn btn-sm btn-tinted gap-1.5"
+                className="btn btn-sm btn-tinted btn-wrap gap-1.5"
               >
                 <ChatIcon className="h-4 w-4 shrink-0" />
                 <span>{t("requests.askAssistant")}</span>
@@ -1321,9 +1458,9 @@ function RequestCard({
               disabled={removingWatchlist}
               onClick={onRemoveWatchlist}
               aria-label={`${t("requests.removeFromWatchlist")} — ${item.title}`}
-              className="btn btn-sm btn-gray gap-1.5 text-label-2 hover:text-danger"
+              className="btn btn-sm btn-gray btn-wrap gap-1.5 text-label-2 hover:text-danger"
             >
-              {removingWatchlist ? <Spinner className="h-3.5 w-3.5" /> : <TrashIcon className="h-3.5 w-3.5" />}
+              {removingWatchlist ? <Spinner className="h-3.5 w-3.5 shrink-0" /> : <TrashIcon className="h-3.5 w-3.5 shrink-0" />}
               <span>{t("requests.removeFromWatchlist")}</span>
             </button>
           ) : showCancel ? (
@@ -1331,7 +1468,7 @@ function RequestCard({
               type="button"
               onClick={onCancel}
               aria-label={`${t("requests.cancelRequest")} — ${item.title}`}
-              className="btn btn-sm -mr-2 px-3 text-danger"
+              className="btn btn-sm btn-wrap -mr-2 px-3 text-danger"
             >
               {t("requests.cancelRequest")}
             </button>

@@ -1067,6 +1067,16 @@ export default function AdminPage() {
                               )}
                             </div>
                           </div>
+                        </div>
+                        <progress
+                          className={`hub-progress mt-3 ${
+                            isDirect ? "hub-progress-ok" : "hub-progress-warn"
+                          }`}
+                          value={Math.max(0, Math.min(100, session.progress_percent))}
+                          max={100}
+                          aria-label={t("status.watchedPercent", { percent: session.progress_percent })}
+                        />
+                        <div className="mt-4 flex flex-wrap gap-2 border-t border-sep pt-3.5">
                           <button
                             type="button"
                             onClick={() =>
@@ -1085,20 +1095,12 @@ export default function AdminPage() {
                                 },
                               })
                             }
-                            className="btn btn-sm btn-gray shrink-0 gap-1.5"
+                            className="btn btn-sm btn-gray btn-wrap gap-1.5"
                           >
-                            <ChatIcon className="h-4 w-4" />
+                            <ChatIcon className="h-4 w-4 shrink-0" />
                             <span>{t("status.askAboutIt")}</span>
                           </button>
                         </div>
-                        <progress
-                          className={`hub-progress mt-3 ${
-                            isDirect ? "hub-progress-ok" : "hub-progress-warn"
-                          }`}
-                          value={Math.max(0, Math.min(100, session.progress_percent))}
-                          max={100}
-                          aria-label={t("status.watchedPercent", { percent: session.progress_percent })}
-                        />
                       </article>
                     );
                   })
@@ -1434,24 +1436,28 @@ export default function AdminPage() {
             {tab === "integrations" && (
               <ul className="group-list">
                 {Object.entries(integrations).map(([name, state]) => (
-                  <li key={name} className="row">
-                    <span
-                      className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-                        state.reachable ? "bg-positive" : "bg-danger"
-                      }`}
-                    />
-                    <p className="min-w-0 flex-1 truncate text-body capitalize text-label">{name}</p>
-                    <span className={`tag ${state.configured ? "tag-gray" : "tag-amber"}`}>
-                      {t("admin.configured")}: {state.configured ? "✓" : "—"}
-                    </span>
-                    <span className={`tag ${state.reachable ? "tag-green" : "tag-red"}`}>
-                      {state.reachable ? (
-                        <CheckIcon className="h-3.5 w-3.5 [stroke-width:2.6]" />
-                      ) : (
-                        <XIcon className="h-3.5 w-3.5 [stroke-width:2.6]" />
-                      )}
-                      {t("admin.reachable")}
-                    </span>
+                  <li key={name} className="row flex-wrap items-center justify-between gap-y-2">
+                    <div className="flex min-w-[120px] flex-1 items-center gap-3">
+                      <span
+                        className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                          state.reachable ? "bg-positive" : "bg-danger"
+                        }`}
+                      />
+                      <p className="min-w-0 flex-1 break-words text-body capitalize text-label">{name}</p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className={`tag tag-wrap ${state.configured ? "tag-gray" : "tag-amber"}`}>
+                        {t("admin.configured")}: {state.configured ? "✓" : "—"}
+                      </span>
+                      <span className={`tag tag-wrap ${state.reachable ? "tag-green" : "tag-red"}`}>
+                        {state.reachable ? (
+                          <CheckIcon className="h-3.5 w-3.5 shrink-0 [stroke-width:2.6]" />
+                        ) : (
+                          <XIcon className="h-3.5 w-3.5 shrink-0 [stroke-width:2.6]" />
+                        )}
+                        {t("admin.reachable")}
+                      </span>
+                    </div>
                   </li>
                 ))}
               </ul>

@@ -880,6 +880,8 @@ const en = {
       failed: "Failed",
     },
     filterEmpty: "No subtitle requests match this filter.",
+    showAllEpisodes: "Show all {{count}} episodes",
+    showLessEpisodes: "Show fewer episodes",
   },
   common: {
     loading: "Loading…",
@@ -889,6 +891,8 @@ const en = {
     offline: "Can't reach the hub right now — showing the last thing it said.",
     notifications: "Notifications",
     dialog: "Dialog",
+    moreActions: "More actions",
+    actionsSheetTitle: "{{title}} · Actions",
   },
   errorBoundary: {
     title: "Something broke on this screen",
@@ -1759,6 +1763,8 @@ const el: typeof en = {
       failed: "Απέτυχαν",
     },
     filterEmpty: "Κανένα αίτημα υποτίτλων δεν ταιριάζει με αυτό το φίλτρο.",
+    showAllEpisodes: "Εμφάνιση όλων ({{count}} επεισόδια)",
+    showLessEpisodes: "Εμφάνιση λιγότερων",
   },
   common: {
     loading: "Φόρτωση…",
@@ -1768,6 +1774,8 @@ const el: typeof en = {
     offline: "Δεν βλέπω τον server αυτή τη στιγμή — δείχνω ό,τι είχε πει τελευταία.",
     notifications: "Ειδοποιήσεις",
     dialog: "Παράθυρο διαλόγου",
+    moreActions: "Περισσότερα",
+    actionsSheetTitle: "{{title}} · Ενέργειες",
   },
   errorBoundary: {
     title: "Κάτι χάλασε σε αυτή την οθόνη",

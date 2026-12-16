@@ -133,6 +133,7 @@ export function StuckReasonBlock({
   detail,
   summary,
   lang,
+  hideActions = false,
 }: {
   reason: StuckReason | null | undefined;
   message?: string | null;
@@ -140,6 +141,7 @@ export function StuckReasonBlock({
   detail?: string | null;
   summary: string;
   lang: "el" | "en";
+  hideActions?: boolean;
 }) {
   const { t } = useTranslation();
   const copy = useStuckCopy()(reason, message);
@@ -175,9 +177,11 @@ export function StuckReasonBlock({
       </div>
 
       {/* Full block width, not the text column: the Greek labels need it. */}
-      <div className="mt-4">
-        <ContactOwnerActions summary={summary} compact />
-      </div>
+      {!hideActions && (
+        <div className="mt-4">
+          <ContactOwnerActions summary={summary} compact />
+        </div>
+      )}
     </div>
   );
 }
