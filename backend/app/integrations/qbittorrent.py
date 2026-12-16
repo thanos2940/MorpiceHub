@@ -304,6 +304,7 @@ class QBittorrentClient(ServiceClient):
         await self._ensure_auth()
 
         url = f"{base}{path}"
+        used_sid = self._sid
         headers = self._auth_headers()
 
         try:
@@ -323,10 +324,11 @@ class QBittorrentClient(ServiceClient):
 
         # If session expired or unauthorized, attempt re-login once
         if response.status_code in {401, 403} and self.username:
-            log.info("qBittorrent session expired or unauthorized, re-authenticating...")
             async with self._get_auth_lock():
-                self._sid = None
-                await self._login()
+                if self._sid is None or self._sid == used_sid:
+                    log.info("qBittorrent session expired or unauthorized, re-authenticating...")
+                    self._sid = None
+                    await self._login()
             headers = self._auth_headers()
             try:
                 response = await self._send(
@@ -535,26 +537,22 @@ class QBittorrentClient(ServiceClient):
 
     async def delete_torrent(self, torrent_hash: str, delete_files: bool = True) -> bool:
         """Delete a torrent from qBittorrent by hash, optionally deleting downloaded data."""
-        base = self._require()
-        await self._ensure_auth()
-        url = f"{base}/api/v2/torrents/delete"
+        clean_hash = (torrent_hash or "").strip()
+        if not clean_hash:
+            return False
         data = {
-            "hashes": torrent_hash,
+            "hashes": clean_hash,
             "deleteFiles": "true" if delete_files else "false",
         }
         try:
-            await self._send(
-                "POST",
-                url,
-                data=data,
-                headers={"Content-Type": "application/x-www-form-urlencoded", **self._auth_headers()},
-            )
+            await self.request_qb("POST", "/api/v2/torrents/delete", data=data)
+            self._clear_torrent_caches()
             return True
         except Exception as exc:
             log.warning(
                 "[%s] Failed to delete torrent %s: %s",
                 self.name,
-                torrent_hash,
+                clean_hash,
                 redact_secrets(str(exc)),
             )
             return False

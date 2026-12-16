@@ -1966,7 +1966,12 @@ async def cancel_request(
                 user_dls = dl_telemetry.get("downloads", [])
                 matching_dl = next((d for d in user_dls if str(d.get("hash", "")).strip().lower() == dl_hash), None)
                 if matching_dl:
-                    await qbittorrent.delete_torrent(dl_hash, delete_files=True)
+                    deleted = await qbittorrent.delete_torrent(dl_hash, delete_files=True)
+                    if not deleted:
+                        raise HTTPException(
+                            status_code=status.HTTP_502_BAD_GATEWAY,
+                            detail="Failed to delete torrent from qBittorrent.",
+                        )
                     cancelled_something = True
                     t_name = matching_dl.get("clean_title") or matching_dl.get("name") or ""
                     _cancel_matching_audits(session, user.id, t_name)
