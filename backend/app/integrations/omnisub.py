@@ -15,14 +15,19 @@ text, which Omnisub is free to reword.
 
 from __future__ import annotations
 
-import asyncio
+import asyncio  # noqa: F401 - kept for test monkeypatching of omnisub.asyncio.sleep
 import logging
 from typing import Any
 
 import httpx
 
 from app.config import settings
-from app.integrations.base import IntegrationError, ServiceClient, get_http_client
+from app.integrations.base import (
+    IntegrationError,
+    ServiceClient,
+    build_timeout,
+    get_http_client,
+)
 
 log = logging.getLogger(__name__)
 
@@ -31,10 +36,6 @@ log = logging.getLogger(__name__)
 # while. Lookups probe too. Status reads are cheap.
 CREATE_TIMEOUT = 120.0
 LOOKUP_TIMEOUT = 60.0
-
-# Only failures where the request provably never left are retried.
-_NEVER_SENT = (httpx.ConnectError, httpx.ConnectTimeout)
-_ATTEMPTS = 3
 
 
 class OmnisubError(IntegrationError):
@@ -75,33 +76,32 @@ class OmnisubClient(ServiceClient):
             headers["X-Api-Key"] = key
         return headers
 
+    async def _get_http_client(self) -> httpx.AsyncClient:
+        return await get_http_client()
+
     async def _call(
         self,
         method: str,
         path: str,
         *,
         json: Any = None,
-        timeout: float | None = None,
+        timeout: float | httpx.Timeout | None = None,
     ) -> Any:
         url = f"{self._require().strip().rstrip('/')}{path}"
-        response: httpx.Response | None = None
-        for attempt in range(_ATTEMPTS):
-            try:
-                client = await get_http_client()
-                response = await client.request(
-                    method, url, json=json, headers=self._headers(),
-                    timeout=timeout or self.timeout,
-                )
-                break
-            except _NEVER_SENT as exc:
-                if attempt + 1 == _ATTEMPTS:
-                    raise OmnisubError("unreachable", f"unreachable: {exc}") from exc
-                await asyncio.sleep(0.3 * 2**attempt)
-            except (httpx.TransportError, httpx.TimeoutException) as exc:
-                # Past the connect, the server may have acted on it. Creating a
-                # request is not idempotent, so this is reported, never retried.
-                raise OmnisubError("unreachable", f"unreachable: {exc}") from exc
-        assert response is not None
+        effective_timeout = build_timeout(self.timeout if timeout is None else timeout)
+        try:
+            response = await self._send(
+                method,
+                url,
+                json=json,
+                headers=self._headers(),
+                timeout=effective_timeout,
+                connect_only_retries=True,
+            )
+        except (httpx.TransportError, httpx.TimeoutException) as exc:
+            # Past the connect, the server may have acted on it. Creating a
+            # request is not idempotent, so this is reported, never retried.
+            raise OmnisubError("unreachable", f"unreachable: {exc}") from exc
 
         if response.status_code >= 400:
             body: Any = None

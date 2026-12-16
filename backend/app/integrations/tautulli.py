@@ -21,6 +21,7 @@ from app.integrations.base import (
     IntegrationError,
     ServiceClient,
     async_ttl_cache,
+    build_timeout,
     get_http_client,
 )
 
@@ -187,7 +188,11 @@ class TautulliClient(ServiceClient):
             return False
         client = await get_http_client()
         try:
-            resp = await client.get(self.base_url, timeout=self.timeout, follow_redirects=False)
+            resp = await client.get(
+                self.base_url,
+                timeout=build_timeout(self.timeout),
+                follow_redirects=False,
+            )
             if resp.status_code in (301, 302, 303, 307, 308) and "location" in resp.headers:
                 target = urljoin(f"{self.base_url}/", resp.headers["location"]).rstrip("/")
                 if target and target != self.base_url:
