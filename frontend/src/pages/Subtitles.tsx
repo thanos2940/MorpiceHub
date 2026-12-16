@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 
@@ -103,16 +103,25 @@ function refusalMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
+const clockTimeFormatters = new Map<string, Intl.DateTimeFormat>();
+
 /** "14:00", or "Tue 14:00" when it is not today, in the device's own time. */
-function clockTime(iso: string, language: string): string {
+export function clockTime(iso: string, language: string): string {
   const when = new Date(iso);
   const today = new Date().toDateString() === when.toDateString();
-  return new Intl.DateTimeFormat(language.startsWith("el") ? "el-GR" : "en-GB", {
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-    ...(today ? {} : { weekday: "short" }),
-  }).format(when);
+  const locale = language.startsWith("el") ? "el-GR" : "en-GB";
+  const key = `${locale}:${today ? "today" : "weekday"}`;
+  let fmt = clockTimeFormatters.get(key);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(locale, {
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+      ...(today ? {} : { weekday: "short" }),
+    });
+    clockTimeFormatters.set(key, fmt);
+  }
+  return fmt.format(when);
 }
 
 function StateBadge({ state, group = "state" }: { state: string; group?: "state" | "status" }) {
@@ -498,13 +507,14 @@ export default function SubtitlesPage() {
   // Tapping the Subtitles tab again returns to the list.
   useTabReselect("/subtitles", closeSelection);
 
-  const togglePick = (episode: number) =>
+  const togglePick = useCallback((episode: number) => {
     setPicked((current) => {
       const next = new Set(current);
       if (next.has(episode)) next.delete(episode);
       else next.add(episode);
       return next;
     });
+  }, []);
 
   const toggleSeason = (season: number) =>
     setPickedSeasons((current) => {
@@ -577,11 +587,11 @@ export default function SubtitlesPage() {
     }
   };
 
-  const openDiscordModal = (req: SubtitleRequestItem) => {
+  const openDiscordModal = useCallback((req: SubtitleRequestItem) => {
     setDiscordTarget(req);
     setDiscordMessage("");
     setDiscordError(null);
-  };
+  }, []);
 
   const sendDiscordMessage = async () => {
     if (!discordTarget) return;
@@ -609,99 +619,128 @@ export default function SubtitlesPage() {
     }
   };
 
-  const askAi = (req: SubtitleRequestItem) => {
-    navigate("/", {
-      state: {
-        prompt: t("subtitles.askAiPrompt", { title: req.title }),
-        subtitleRequestId: req.id,
-        subtitleContext: {
-          request_id: req.id,
-          title: req.title,
-          media_type: req.media_type,
-          status: req.status,
-          stage: req.stage ?? null,
-          error: req.error ?? null,
-          logs: (req.logs ?? []).slice(-15),
+  const askAi = useCallback(
+    (req: SubtitleRequestItem) => {
+      navigate("/", {
+        state: {
+          prompt: t("subtitles.askAiPrompt", { title: req.title }),
+          subtitleRequestId: req.id,
+          subtitleContext: {
+            request_id: req.id,
+            title: req.title,
+            media_type: req.media_type,
+            status: req.status,
+            stage: req.stage ?? null,
+            error: req.error ?? null,
+            logs: (req.logs ?? []).slice(-15),
+          },
         },
-      },
-    });
-  };
+      });
+    },
+    [navigate, t],
+  );
 
-  const retryFailedRequest = async (req: SubtitleRequestItem) => {
-    if (retryingId !== null) return;
-    setRetryingId(req.id);
-    setToast(null);
-    try {
-      const searchRes = await api.searchSubtitleTitles(req.title);
-      const match = pickBestSubtitleCandidate(
-        searchRes.candidates,
-        req.title,
-        req.media_type,
-        req.year,
-      );
-      if (!match) {
-        throw new Error(t("subtitles.lookupFailed"));
+  const retryingIdRef = useRef(retryingId);
+  retryingIdRef.current = retryingId;
+
+  const retryFailedRequest = useCallback(
+    async (req: SubtitleRequestItem) => {
+      if (retryingIdRef.current !== null) return;
+      setRetryingId(req.id);
+      setToast(null);
+      try {
+        const searchRes = await api.searchSubtitleTitles(req.title);
+        const match = pickBestSubtitleCandidate(
+          searchRes.candidates,
+          req.title,
+          req.media_type,
+          req.year,
+        );
+        if (!match) {
+          throw new Error(t("subtitles.lookupFailed"));
+        }
+        const retryEps =
+          !req.whole_show && req.season != null
+            ? req.episodes
+                .filter(
+                  (e) =>
+                    e.episode != null &&
+                    ["failed", "errored", "unavailable", "requestable"].includes(e.state),
+                )
+                .map((e) => e.episode as number)
+            : null;
+        const res = await api.requestSubtitles({
+          media_type: match.media_type,
+          title: match.title,
+          year: match.year,
+          tmdb_id: match.tmdb_id,
+          tvdb_id: match.tvdb_id,
+          poster: match.poster ?? req.poster,
+          season: req.whole_show ? null : req.season,
+          seasons: req.whole_show && req.seasons.length > 0 ? req.seasons : null,
+          episodes: retryEps && retryEps.length > 0 ? retryEps : null,
+          retranslate: req.retranslate,
+        });
+        setToast({
+          id: `sub-retry-${Date.now()}-${req.id}`,
+          type: "success",
+          title: t("subtitles.requestedToast"),
+          message: res.message,
+        });
+        setLookupNonce((n) => n + 1);
+        void fetchMine();
+      } catch (err) {
+        setToast({
+          id: `sub-retry-err-${Date.now()}-${req.id}`,
+          type: "error",
+          title: t("subtitles.failedToast"),
+          message: refusalMessage(err, t("subtitles.lookupFailed")),
+        });
+      } finally {
+        setRetryingId(null);
       }
-      const retryEps =
-        !req.whole_show && req.season != null
-          ? req.episodes
-              .filter(
-                (e) =>
-                  e.episode != null &&
-                  ["failed", "errored", "unavailable", "requestable"].includes(e.state),
-              )
-              .map((e) => e.episode as number)
-          : null;
-      const res = await api.requestSubtitles({
-        media_type: match.media_type,
-        title: match.title,
-        year: match.year,
-        tmdb_id: match.tmdb_id,
-        tvdb_id: match.tvdb_id,
-        poster: match.poster ?? req.poster,
-        season: req.whole_show ? null : req.season,
-        seasons: req.whole_show && req.seasons.length > 0 ? req.seasons : null,
-        episodes: retryEps && retryEps.length > 0 ? retryEps : null,
-        retranslate: req.retranslate,
-      });
-      setToast({
-        id: `sub-retry-${Date.now()}-${req.id}`,
-        type: "success",
-        title: t("subtitles.requestedToast"),
-        message: res.message,
-      });
-      setLookupNonce((n) => n + 1);
-      void fetchMine();
-    } catch (err) {
-      setToast({
-        id: `sub-retry-err-${Date.now()}-${req.id}`,
-        type: "error",
-        title: t("subtitles.failedToast"),
-        message: refusalMessage(err, t("subtitles.lookupFailed")),
-      });
-    } finally {
-      setRetryingId(null);
-    }
-  };
+    },
+    [t, fetchMine],
+  );
 
-  const allRequests = mine?.requests ?? [];
-  const countInProgress = allRequests.filter((r) => ACTIVE_STATUSES.has(r.status)).length;
-  const countCompleted = allRequests.filter(
-    (r) => r.status === "completed" || r.status === "complete" || r.status === "partial",
-  ).length;
-  const countFailed = allRequests.filter(
-    (r) => r.status === "failed" || r.status === "errored" || r.status === "unavailable",
-  ).length;
-  const filteredRequests = allRequests.filter((r) => {
-    if (requestFilter === "in_progress") return ACTIVE_STATUSES.has(r.status);
-    if (requestFilter === "completed") {
-      return r.status === "completed" || r.status === "complete" || r.status === "partial";
+  const handleRetryRequest = useCallback(
+    (req: SubtitleRequestItem) => {
+      void retryFailedRequest(req);
+    },
+    [retryFailedRequest],
+  );
+
+  const handleCancelRequest = useCallback((req: SubtitleRequestItem) => {
+    setCancelError(null);
+    setCancelTarget(req);
+  }, []);
+
+  const allRequests = useMemo(() => mine?.requests ?? [], [mine]);
+  const { countInProgress, countCompleted, countFailed } = useMemo(() => {
+    let inProgress = 0;
+    let completed = 0;
+    let failed = 0;
+    for (const r of allRequests) {
+      if (ACTIVE_STATUSES.has(r.status)) inProgress++;
+      else if (r.status === "completed" || r.status === "complete" || r.status === "partial") completed++;
+      else if (r.status === "failed" || r.status === "errored" || r.status === "unavailable") failed++;
     }
-    if (requestFilter === "failed") {
-      return r.status === "failed" || r.status === "errored" || r.status === "unavailable";
-    }
-    return true;
-  });
+    return { countInProgress: inProgress, countCompleted: completed, countFailed: failed };
+  }, [allRequests]);
+
+  const filteredRequests = useMemo(() => {
+    if (requestFilter === "all") return allRequests;
+    return allRequests.filter((r) => {
+      if (requestFilter === "in_progress") return ACTIVE_STATUSES.has(r.status);
+      if (requestFilter === "completed") {
+        return r.status === "completed" || r.status === "complete" || r.status === "partial";
+      }
+      if (requestFilter === "failed") {
+        return r.status === "failed" || r.status === "errored" || r.status === "unavailable";
+      }
+      return true;
+    });
+  }, [allRequests, requestFilter]);
 
   const downloadedSeasons = selected?.seasons.filter((s) => s.episode_file_count > 0) ?? [];
   const submitLabel = isWhole
@@ -1014,7 +1053,7 @@ export default function SubtitlesPage() {
                               isShow && e.episode != null && (redo ? redoable(e) : e.state === "requestable")
                             }
                             checked={e.episode != null && picked.has(e.episode)}
-                            onToggle={() => e.episode != null && togglePick(e.episode)}
+                            onToggle={togglePick}
                           />
                         ))}
                       </ul>
@@ -1222,11 +1261,8 @@ export default function SubtitlesPage() {
                   <RequestCard
                     request={r}
                     retrying={retryingId === r.id}
-                    onRetry={(req) => void retryFailedRequest(req)}
-                    onCancel={(req) => {
-                      setCancelError(null);
-                      setCancelTarget(req);
-                    }}
+                    onRetry={handleRetryRequest}
+                    onCancel={handleCancelRequest}
                     onAskAi={askAi}
                     onDiscord={openDiscordModal}
                   />
@@ -1392,7 +1428,7 @@ function SeasonRow({
   );
 }
 
-function EpisodeRow({
+const EpisodeRow = memo(function EpisodeRow({
   episode,
   redoMode,
   selectable,
@@ -1403,7 +1439,7 @@ function EpisodeRow({
   redoMode: boolean;
   selectable: boolean;
   checked: boolean;
-  onToggle: () => void;
+  onToggle: (episodeNumber: number) => void;
 }) {
   const { t } = useTranslation();
   const label = episodeLabel(episode);
@@ -1455,7 +1491,9 @@ function EpisodeRow({
           type="button"
           role="checkbox"
           aria-checked={checked}
-          onClick={onToggle}
+          onClick={() => {
+            if (episode.episode != null) onToggle(episode.episode);
+          }}
           className="row row-press"
         >
           {body}
@@ -1465,7 +1503,7 @@ function EpisodeRow({
       )}
     </li>
   );
-}
+});
 
 /** Why the queued episodes of a request are not moving, if they are not. */
 function WaitNote({ throughput }: { throughput: SubtitleThroughput }) {
@@ -1488,7 +1526,7 @@ function WaitNote({ throughput }: { throughput: SubtitleThroughput }) {
   );
 }
 
-function RequestCard({
+const RequestCard = memo(function RequestCard({
   request,
   retrying = false,
   onRetry,
@@ -1791,4 +1829,4 @@ function RequestCard({
       )}
     </article>
   );
-}
+});

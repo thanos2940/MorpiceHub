@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
@@ -100,23 +100,38 @@ function RefreshGlyph({ className = "h-5 w-5" }: { className?: string }) {
   );
 }
 
-function formatDateTime(iso: string | null | undefined, lang: "el" | "en"): string {
+const dateTimeFormatters = new Map<string, Intl.DateTimeFormat>();
+const dateOnlyFormatters = new Map<string, Intl.DateTimeFormat>();
+
+export function formatDateTime(iso: string | null | undefined, lang: "el" | "en"): string {
   if (!iso) return "—";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
-  return new Intl.DateTimeFormat(lang === "el" ? "el-GR" : "en-US", {
-    dateStyle: "medium",
-    timeStyle: "short",
-  }).format(d);
+  const locale = lang === "el" ? "el-GR" : "en-US";
+  let fmt = dateTimeFormatters.get(locale);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(locale, {
+      dateStyle: "medium",
+      timeStyle: "short",
+    });
+    dateTimeFormatters.set(locale, fmt);
+  }
+  return fmt.format(d);
 }
 
-function formatDateOnly(iso: string | null | undefined, lang: "el" | "en"): string {
+export function formatDateOnly(iso: string | null | undefined, lang: "el" | "en"): string {
   if (!iso) return "—";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
-  return new Intl.DateTimeFormat(lang === "el" ? "el-GR" : "en-US", {
-    dateStyle: "medium",
-  }).format(d);
+  const locale = lang === "el" ? "el-GR" : "en-US";
+  let fmt = dateOnlyFormatters.get(locale);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(locale, {
+      dateStyle: "medium",
+    });
+    dateOnlyFormatters.set(locale, fmt);
+  }
+  return fmt.format(d);
 }
 
 function errorMessage(err: unknown, fallback: string): string {
@@ -471,9 +486,16 @@ export default function AdminPage() {
     }
   };
 
+  const repliesRef = useRef(replies);
+  repliesRef.current = replies;
+
+  const handleReplyChange = useCallback((id: number, value: string) => {
+    setReplies((prev) => ({ ...prev, [id]: value }));
+  }, []);
+
   const updateEscalation = useCallback(
     async (id: number, status: string) => {
-      const replyText = (replies[id] ?? "").trim();
+      const replyText = (repliesRef.current[id] ?? "").trim();
       setSavingId(id);
       setToast(null);
       try {
@@ -518,7 +540,14 @@ export default function AdminPage() {
         setSavingId((cur) => (cur === id ? null : cur));
       }
     },
-    [replies, t, loadOverview],
+    [t, loadOverview],
+  );
+
+  const handleUpdateEscalation = useCallback(
+    (id: number, status: string) => {
+      void updateEscalation(id, status);
+    },
+    [updateEscalation],
   );
 
   const handleApprovalDecision = async (
@@ -724,13 +753,21 @@ export default function AdminPage() {
     }
   };
 
-  const openEscalationsCount = escalations.filter((e) => e.status !== "resolved").length;
-  const resolvedEscalationsCount = escalations.filter((e) => e.status === "resolved").length;
-  const filteredEscalations = escalations.filter((e) => {
-    if (escalationFilter === "open") return e.status !== "resolved";
-    if (escalationFilter === "resolved") return e.status === "resolved";
-    return true;
-  });
+  const { openEscalationsCount, resolvedEscalationsCount } = useMemo(() => {
+    let open = 0;
+    let resolved = 0;
+    for (const e of escalations) {
+      if (e.status === "resolved") resolved++;
+      else open++;
+    }
+    return { openEscalationsCount: open, resolvedEscalationsCount: resolved };
+  }, [escalations]);
+
+  const filteredEscalations = useMemo(() => {
+    if (escalationFilter === "all") return escalations;
+    if (escalationFilter === "open") return escalations.filter((e) => e.status !== "resolved");
+    return escalations.filter((e) => e.status === "resolved");
+  }, [escalations, escalationFilter]);
 
   const tabs: { key: Tab; label: string; count?: number }[] = [
     { key: "escalations", label: t("admin.escalations"), count: overview?.open_escalations },
@@ -956,103 +993,15 @@ export default function AdminPage() {
                 ) : (
                   <div className="stagger space-y-3">
                     {filteredEscalations.map((item) => (
-                      <article key={item.id} className="rounded-card bg-surface p-4 sm:p-5">
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="min-w-0">
-                            <p className="truncate text-body font-semibold text-label">{item.user}</p>
-                            <p className="text-footnote text-label-2">
-                              {formatDateTime(item.created_at, lang)}
-                            </p>
-                          </div>
-                          <span
-                            className={`tag ${
-                              item.status === "open"
-                                ? "tag-amber"
-                                : item.status === "resolved"
-                                  ? "tag-green"
-                                  : "tag-gray"
-                            }`}
-                          >
-                            {t(`admin.escalationStatus.${item.status}`, {
-                              defaultValue: item.status,
-                            })}
-                          </span>
-                        </div>
-
-                        <p className="mt-3 text-body text-label">{item.summary}</p>
-
-                        {item.context.sessions?.map((session) => (
-                          <div key={session.session_key} className="mt-3 rounded-[14px] bg-surface-2 p-3.5">
-                            <p className="text-subhead font-semibold text-label">
-                              {session.title} · {session.player}
-                            </p>
-                            <p className="mt-1 font-mono text-footnote text-label-2">
-                              {session.diagnosis.decision} · {session.source_resolution ?? "?"} →{" "}
-                              {session.stream_resolution ?? "?"} ·{" "}
-                              {(session.bandwidth_kbps / 1000).toFixed(1)} Mbps
-                            </p>
-                            {session.diagnosis.reasons.map((reason) => (
-                              <p key={reason} className="mt-1 text-footnote text-label-2">
-                                • {reason}
-                              </p>
-                            ))}
-                          </div>
-                        ))}
-
-                        {item.admin_reply && (
-                          <div className="mt-3 rounded-[14px] bg-accent/[0.1] p-3.5">
-                            <p className="text-footnote font-semibold text-accent-text">
-                              {t("admin.ownerReplyLabel")}
-                            </p>
-                            <p className="mt-1 text-subhead text-label">{item.admin_reply}</p>
-                          </div>
-                        )}
-
-                        {item.status !== "resolved" && (
-                          <div className="mt-4 space-y-2.5 border-t border-sep pt-3">
-                            <textarea
-                              rows={2}
-                              maxLength={1500}
-                              value={replies[item.id] ?? ""}
-                              onChange={(e) =>
-                                setReplies((prev) => ({ ...prev, [item.id]: e.target.value }))
-                              }
-                              placeholder={t("admin.replyPlaceholder")}
-                              aria-label={t("admin.replyPlaceholder")}
-                              className="field resize-none"
-                            />
-                            <div className="flex flex-wrap gap-2">
-                              <button
-                                type="button"
-                                disabled={savingId === item.id}
-                                onClick={() => void updateEscalation(item.id, "resolved")}
-                                className="btn btn-sm btn-filled"
-                              >
-                                {savingId === item.id ? (
-                                  <Spinner className="h-4 w-4" />
-                                ) : (
-                                  <CheckIcon className="h-4 w-4 [stroke-width:2.4]" />
-                                )}
-                                <span>
-                                  {(replies[item.id] ?? "").trim()
-                                    ? t("admin.sendReplyAndResolve")
-                                    : t("admin.markResolved")}
-                                </span>
-                              </button>
-                              {item.status === "open" && (
-                                <button
-                                  type="button"
-                                  disabled={savingId === item.id}
-                                  onClick={() => void updateEscalation(item.id, "acknowledged")}
-                                  className="btn btn-sm btn-gray"
-                                >
-                                  {t("admin.acknowledge")}
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        )}
-                      </article>
+                      <EscalationCard
+                        key={item.id}
+                        item={item}
+                        lang={lang}
+                        reply={replies[item.id] ?? ""}
+                        saving={savingId === item.id}
+                        onReplyChange={handleReplyChange}
+                        onUpdateStatus={handleUpdateEscalation}
+                      />
                     ))}
                   </div>
                 )}
@@ -1951,3 +1900,118 @@ function QuotaMeterRow({
     </div>
   );
 }
+
+const EscalationCard = memo(function EscalationCard({
+  item,
+  lang,
+  reply,
+  saving,
+  onReplyChange,
+  onUpdateStatus,
+}: {
+  item: AdminEscalation;
+  lang: "el" | "en";
+  reply: string;
+  saving: boolean;
+  onReplyChange: (id: number, value: string) => void;
+  onUpdateStatus: (id: number, status: string) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <article className="rounded-card bg-surface p-4 sm:p-5">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <p className="truncate text-body font-semibold text-label">{item.user}</p>
+          <p className="text-footnote text-label-2">
+            {formatDateTime(item.created_at, lang)}
+          </p>
+        </div>
+        <span
+          className={`tag ${
+            item.status === "open"
+              ? "tag-amber"
+              : item.status === "resolved"
+                ? "tag-green"
+                : "tag-gray"
+          }`}
+        >
+          {t(`admin.escalationStatus.${item.status}`, {
+            defaultValue: item.status,
+          })}
+        </span>
+      </div>
+
+      <p className="mt-3 text-body text-label">{item.summary}</p>
+
+      {item.context.sessions?.map((session) => (
+        <div key={session.session_key} className="mt-3 rounded-[14px] bg-surface-2 p-3.5">
+          <p className="text-subhead font-semibold text-label">
+            {session.title} · {session.player}
+          </p>
+          <p className="mt-1 font-mono text-footnote text-label-2">
+            {session.diagnosis.decision} · {session.source_resolution ?? "?"} →{" "}
+            {session.stream_resolution ?? "?"} ·{" "}
+            {(session.bandwidth_kbps / 1000).toFixed(1)} Mbps
+          </p>
+          {session.diagnosis.reasons.map((reason) => (
+            <p key={reason} className="mt-1 text-footnote text-label-2">
+              • {reason}
+            </p>
+          ))}
+        </div>
+      ))}
+
+      {item.admin_reply && (
+        <div className="mt-3 rounded-[14px] bg-accent/[0.1] p-3.5">
+          <p className="text-footnote font-semibold text-accent-text">
+            {t("admin.ownerReplyLabel")}
+          </p>
+          <p className="mt-1 text-subhead text-label">{item.admin_reply}</p>
+        </div>
+      )}
+
+      {item.status !== "resolved" && (
+        <div className="mt-4 space-y-2.5 border-t border-sep pt-3">
+          <textarea
+            rows={2}
+            maxLength={1500}
+            value={reply}
+            onChange={(e) => onReplyChange(item.id, e.target.value)}
+            placeholder={t("admin.replyPlaceholder")}
+            aria-label={t("admin.replyPlaceholder")}
+            className="field resize-none"
+          />
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => onUpdateStatus(item.id, "resolved")}
+              className="btn btn-sm btn-filled"
+            >
+              {saving ? (
+                <Spinner className="h-4 w-4" />
+              ) : (
+                <CheckIcon className="h-4 w-4 [stroke-width:2.4]" />
+              )}
+              <span>
+                {reply.trim()
+                  ? t("admin.sendReplyAndResolve")
+                  : t("admin.markResolved")}
+              </span>
+            </button>
+            {item.status === "open" && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => onUpdateStatus(item.id, "acknowledged")}
+                className="btn btn-sm btn-gray"
+              >
+                {t("admin.acknowledge")}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </article>
+  );
+});
