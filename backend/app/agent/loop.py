@@ -852,6 +852,7 @@ def _public_confirmation(confirmation: dict) -> dict:
                 "send_plex_invite": bool(confirmation.get("send_plex_invite", True)),
                 "send_welcome_email": bool(confirmation.get("send_welcome_email", True)),
                 "libraries": confirmation.get("libraries") or [],
+                "locale": confirmation.get("locale"),
             }
         }
     if kind == "admin_revert_subtitle_timing":

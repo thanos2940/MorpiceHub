@@ -3850,14 +3850,11 @@ async def execute_contact_owner(ctx: ToolContext, payload: dict) -> dict:
 
     try:
         await push.notify_admins(
-            title=(
-                f"Νέα αναφορά από {ctx.user.username}"
-                if ctx.locale == "el"
-                else f"New issue report from {ctx.user.username}"
-            ),
+            template_key="admin_escalation",
             body=summary[:180],
             url="/admin",
             tag=f"escalation-{escalation.id or 'new'}",
+            username=ctx.user.username,
         )
     except Exception as exc:  # noqa: BLE001 - best-effort admin push
         log.warning("Admin push notification failed for escalation: %s", exc)
@@ -4708,6 +4705,7 @@ async def prepare_admin_invite_plex_user(
     email: str | None = None,
     send_plex_invite: bool = True,
     send_welcome_email: bool = True,
+    locale: str | None = None,
 ) -> dict:
     """Prepare a confirmation card to invite a Plex user and/or send welcome email."""
     if ctx.user.role != Role.ADMIN:
@@ -4738,6 +4736,12 @@ async def prepare_admin_invite_plex_user(
         except Exception as exc:  # noqa: BLE001
             log.debug("Could not fetch Plex libraries for invite preview: %s", exc)
 
+    norm_locale: str | None = None
+    if locale is not None:
+        clean_loc = str(locale).strip().lower()
+        if clean_loc in {"el", "en"}:
+            norm_locale = clean_loc
+
     el = ctx.locale == "el"
     confirm_label = "Αποστολή πρόσκλησης" if el else "Send invite"
     return {
@@ -4749,6 +4753,7 @@ async def prepare_admin_invite_plex_user(
             "send_welcome_email": bool(send_welcome_email),
             "libraries": library_names,
             "library_section_ids": library_ids,
+            "locale": norm_locale,
         },
         "confirm_button_label": confirm_label,
         "note": _confirm_note(
@@ -4773,6 +4778,7 @@ async def execute_admin_invite_plex_user(
     explicit_email = str(payload.get("email") or "").strip() or None
     do_plex = bool(payload.get("send_plex_invite", True))
     do_email = bool(payload.get("send_welcome_email", True))
+    email_locale = str(payload.get("locale") or "").strip().lower() or None
 
     plex_invited = False
     plex_status: str | None = None
@@ -4803,7 +4809,10 @@ async def execute_admin_invite_plex_user(
                 }
         else:
             try:
-                await onboarding.send_welcome_email(resolved_email)
+                if email_locale:
+                    await onboarding.send_welcome_email(resolved_email, locale=email_locale)
+                else:
+                    await onboarding.send_welcome_email(resolved_email)
                 email_sent = True
             except IntegrationError as exc:
                 email_note = str(exc)
