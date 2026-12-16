@@ -165,7 +165,8 @@ TOOL_DECLARATIONS: list[dict] = [
         "name": "search_guides",
         "description": (
             "Fetch or search server tutorials for 'how do I…' questions. Pass `guide_id` "
-            "when a listed tutorial clearly matches; otherwise pass `query`."
+            "when a listed tutorial clearly matches; pass `query` or `section` to fetch "
+            "only the matching section verbatim (omit both to get the full guide)."
         ),
         "parameters": {
             "type": "object",
@@ -174,7 +175,14 @@ TOOL_DECLARATIONS: list[dict] = [
                     "type": "string",
                     "description": "Exact id from 'Tutorials available' (e.g. 'subtitles').",
                 },
-                "query": {"type": "string", "description": "User goal (when no guide_id)."},
+                "query": {
+                    "type": "string",
+                    "description": "User goal or keywords to match a guide or specific section.",
+                },
+                "section": {
+                    "type": "string",
+                    "description": "Optional section heading or slug (e.g. from `available_sections`) to fetch verbatim.",
+                },
             },
         },
     },
