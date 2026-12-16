@@ -5,6 +5,7 @@ import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import {
   api,
   ApiError,
+  isAbortError,
   peekApiCache,
   subscribeApiCache,
   type SubtitleCandidate,
@@ -238,6 +239,8 @@ export default function SubtitlesPage() {
 
   const searchSeqRef = useRef(0);
   const lookupSeqRef = useRef(0);
+  const searchAbortRef = useRef<AbortController | null>(null);
+  const lookupAbortRef = useRef<AbortController | null>(null);
   const handledParamRef = useRef<string | null>(null);
   const skipNextDebounceRef = useRef<string | null>(null);
   const selectionRef = useRef<HTMLElement>(null);
@@ -262,12 +265,16 @@ export default function SubtitlesPage() {
     };
   }, []);
 
-  const fetchMine = useCallback(async (force = false) => {
+  const fetchMine = useCallback(async (forceOrSignal?: boolean | AbortSignal) => {
+    const force = forceOrSignal === true;
+    const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
     try {
-      const res = await api.mySubtitles(force ? { force: true } : undefined);
+      const res = await api.mySubtitles(force || signal ? { force, signal } : undefined);
+      if (signal?.aborted) return;
       setMine(res);
       setMineError(false);
-    } catch {
+    } catch (err) {
+      if (isAbortError(err)) return;
       setMineError(true);
     }
   }, []);
@@ -314,12 +321,15 @@ export default function SubtitlesPage() {
     setSelected(null);
     setSearchError(false);
     setSearching(true);
+    searchAbortRef.current?.abort();
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
     const seq = ++searchSeqRef.current;
 
     void api
-      .searchSubtitleTitles(titleParam)
+      .searchSubtitleTitles(titleParam, controller.signal)
       .then((res) => {
-        if (seq !== searchSeqRef.current) return;
+        if (seq !== searchSeqRef.current || controller.signal.aborted) return;
         setCandidates(res.candidates);
         setHasSearched(true);
         const match = pickBestSubtitleCandidate(
@@ -332,31 +342,40 @@ export default function SubtitlesPage() {
           choose(match);
         }
       })
-      .catch(() => {
-        if (seq !== searchSeqRef.current) return;
+      .catch((err) => {
+        if (isAbortError(err) || seq !== searchSeqRef.current) return;
         setCandidates([]);
         setSearchError(true);
         setHasSearched(true);
       })
       .finally(() => {
-        if (seq === searchSeqRef.current) setSearching(false);
+        if (searchAbortRef.current === controller) {
+          searchAbortRef.current = null;
+        }
+        if (seq === searchSeqRef.current && !controller.signal.aborted) setSearching(false);
         setSearchParams({}, { replace: true });
       });
+    return () => {
+      controller.abort();
+      if (searchAbortRef.current === controller) {
+        searchAbortRef.current = null;
+      }
+    };
   }, [searchParams, location.key, choose, setSearchParams]);
 
   useEffect(() => {
     if (!configured) return;
-    let active = true;
+    const controller = new AbortController();
     void api
-      .recentSubtitles()
+      .recentSubtitles({ signal: controller.signal })
       .then((res) => {
-        if (active) setRecentItems(res.items ?? []);
+        if (!controller.signal.aborted) setRecentItems(res.items ?? []);
       })
       .catch(() => {
         /* Recent watched quick-pick is supplementary. */
       });
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [configured]);
 
@@ -365,35 +384,51 @@ export default function SubtitlesPage() {
     const trimmed = query.trim();
     if (!trimmed || !configured) {
       skipNextDebounceRef.current = null;
+      searchAbortRef.current?.abort();
+      searchAbortRef.current = null;
+      searchSeqRef.current++;
       setCandidates([]);
       setHasSearched(false);
       setSearchError(false);
+      setSearching(false);
       return;
     }
     if (skipNextDebounceRef.current === trimmed) {
       skipNextDebounceRef.current = null;
       return;
     }
+    const controller = new AbortController();
     const timer = window.setTimeout(async () => {
+      searchAbortRef.current?.abort();
+      searchAbortRef.current = controller;
       const seq = ++searchSeqRef.current;
       setSearching(true);
       setSearchError(false);
       try {
-        const res = await api.searchSubtitleTitles(trimmed);
-        if (seq !== searchSeqRef.current) return;
+        const res = await api.searchSubtitleTitles(trimmed, controller.signal);
+        if (seq !== searchSeqRef.current || controller.signal.aborted) return;
         setCandidates(res.candidates);
-      } catch {
-        if (seq !== searchSeqRef.current) return;
+      } catch (err) {
+        if (isAbortError(err) || seq !== searchSeqRef.current) return;
         setCandidates([]);
         setSearchError(true);
       } finally {
-        if (seq === searchSeqRef.current) {
+        if (searchAbortRef.current === controller) {
+          searchAbortRef.current = null;
+        }
+        if (seq === searchSeqRef.current && !controller.signal.aborted) {
           setHasSearched(true);
           setSearching(false);
         }
       }
     }, 400);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+      if (searchAbortRef.current === controller) {
+        searchAbortRef.current = null;
+      }
+    };
   }, [query, configured, searchNonce]);
 
   const isShow = selected?.media_type === "show";
@@ -403,29 +438,44 @@ export default function SubtitlesPage() {
   // or the per-season overview for "Whole series".
   useEffect(() => {
     if (!selected || (selected.media_type === "show" && scope == null)) return;
+    lookupAbortRef.current?.abort();
+    const controller = new AbortController();
+    lookupAbortRef.current = controller;
     const seq = ++lookupSeqRef.current;
     setLookupLoading(true);
     setLookupError(null);
     setLookup(null);
     api
-      .lookupSubtitles({
-        media_type: selected.media_type,
-        title: selected.title,
-        year: selected.year,
-        tmdb_id: selected.tmdb_id,
-        tvdb_id: selected.tvdb_id,
-        season: selected.media_type === "show" && scope !== "all" ? scope : null,
-      })
+      .lookupSubtitles(
+        {
+          media_type: selected.media_type,
+          title: selected.title,
+          year: selected.year,
+          tmdb_id: selected.tmdb_id,
+          tvdb_id: selected.tvdb_id,
+          season: selected.media_type === "show" && scope !== "all" ? scope : null,
+        },
+        controller.signal,
+      )
       .then((res) => {
-        if (seq === lookupSeqRef.current) setLookup(res);
+        if (seq === lookupSeqRef.current && !controller.signal.aborted) setLookup(res);
       })
       .catch((err) => {
-        if (seq !== lookupSeqRef.current) return;
+        if (isAbortError(err) || seq !== lookupSeqRef.current) return;
         setLookupError(refusalMessage(err, t("subtitles.lookupFailed")));
       })
       .finally(() => {
-        if (seq === lookupSeqRef.current) setLookupLoading(false);
+        if (lookupAbortRef.current === controller) {
+          lookupAbortRef.current = null;
+        }
+        if (seq === lookupSeqRef.current && !controller.signal.aborted) setLookupLoading(false);
       });
+    return () => {
+      controller.abort();
+      if (lookupAbortRef.current === controller) {
+        lookupAbortRef.current = null;
+      }
+    };
   }, [selected, scope, lookupNonce, t]);
 
   const episodes = useMemo(() => lookup?.episodes ?? [], [lookup]);
@@ -479,6 +529,8 @@ export default function SubtitlesPage() {
   );
 
   const closeSelection = () => {
+    lookupAbortRef.current?.abort();
+    lookupAbortRef.current = null;
     lookupSeqRef.current++;
     setSelected(null);
     setLookup(null);

@@ -508,6 +508,27 @@ export class NetworkError extends Error {
   }
 }
 
+/**
+ * The caller cancelled the request via its `AbortSignal` (for example, a newer
+ * search superseded an older one, a season changed, or the component unmounted).
+ *
+ * Kept distinct from `NetworkError` so callers can silently ignore expected
+ * cancellations without surfacing offline banners or error states.
+ */
+export class RequestAbortedError extends Error {
+  constructor(message = "request_aborted") {
+    super(message);
+    this.name = "RequestAbortedError";
+  }
+}
+
+export function isAbortError(error: unknown): boolean {
+  return (
+    error instanceof RequestAbortedError ||
+    (error instanceof Error && error.name === "AbortError")
+  );
+}
+
 /** No API call should hang a spinner forever; the hub is on the LAN. */
 const DEFAULT_TIMEOUT_MS = 15_000;
 
@@ -517,6 +538,8 @@ const API_PREFIX = `${BASE_PATH}/api`;
 export interface GetRequestOptions {
   /** Bypass the in-memory response cache and fetch fresh data from the server. */
   force?: boolean;
+  /** Optional AbortSignal to cancel the request when superseded or unmounted. */
+  signal?: AbortSignal;
 }
 
 interface CachePolicy {
@@ -578,8 +601,15 @@ const EXACT_CACHE_POLICIES: Record<string, CachePolicy> = {
   "/push/key": STATIC,
 };
 
+interface InFlightEntry<T = unknown> {
+  promise: Promise<T>;
+  controller: AbortController;
+  /** Active callers that have not aborted (including callers without a signal). */
+  activeCallers: number;
+}
+
 const responseCache = new Map<string, CacheEntry>();
-const inFlight = new Map<string, Promise<unknown>>();
+const inFlight = new Map<string, InFlightEntry>();
 const cacheListeners = new Map<string, Set<CacheListener>>();
 let cacheEpoch = 0;
 
@@ -802,16 +832,23 @@ async function rawRequest<T>(
   init?: RequestInit,
   timeoutMs: number = DEFAULT_TIMEOUT_MS,
 ): Promise<T> {
-  const controller = new AbortController();
-  const externalSignal = init?.signal;
-  const onExternalAbort = () => controller.abort(externalSignal?.reason);
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      controller.abort(externalSignal.reason);
-    } else {
-      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
-    }
+  const callerSignal = init?.signal;
+  if (callerSignal?.aborted) {
+    throw new RequestAbortedError();
   }
+
+  const controller = new AbortController();
+  let abortedByCaller = false;
+
+  const onCallerAbort = () => {
+    abortedByCaller = true;
+    controller.abort();
+  };
+
+  if (callerSignal) {
+    callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+  }
+
   const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
 
   let response: Response;
@@ -820,17 +857,19 @@ async function rawRequest<T>(
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
       ...init,
-      // Last so a caller's spread can never drop the timeout.
+      // Composed signal carries both the internal timeout and any caller AbortSignal.
       signal: controller.signal,
     });
-  } catch (err) {
-    if (externalSignal?.aborted) {
-      throw err;
+  } catch {
+    if (abortedByCaller || callerSignal?.aborted) {
+      throw new RequestAbortedError();
     }
     throw new NetworkError();
   } finally {
     globalThis.clearTimeout(timer);
-    externalSignal?.removeEventListener("abort", onExternalAbort);
+    if (callerSignal) {
+      callerSignal.removeEventListener("abort", onCallerAbort);
+    }
   }
 
   if (!response.ok) {
@@ -859,29 +898,93 @@ async function rawRequest<T>(
   return (await response.json()) as T;
 }
 
+function attachCallerToInFlight<T>(
+  path: string,
+  entry: InFlightEntry<T>,
+  callerSignal?: AbortSignal,
+): Promise<T> {
+  entry.activeCallers += 1;
+  if (!callerSignal) {
+    return entry.promise;
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      entry.activeCallers -= 1;
+      if (entry.activeCallers <= 0) {
+        if (inFlight.get(path) === entry) {
+          inFlight.delete(path);
+        }
+        entry.controller.abort();
+      }
+      reject(new RequestAbortedError());
+    };
+
+    if (callerSignal.aborted) {
+      onAbort();
+      return;
+    }
+
+    callerSignal.addEventListener("abort", onAbort, { once: true });
+
+    entry.promise.then(
+      (data) => {
+        callerSignal.removeEventListener("abort", onAbort);
+        if (!settled) {
+          settled = true;
+          resolve(data);
+        }
+      },
+      (err) => {
+        callerSignal.removeEventListener("abort", onAbort);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      },
+    );
+  });
+}
+
 function fetchAndCacheGet<T>(
   path: string,
   init: RequestInit | undefined,
   timeoutMs: number,
   policy: CachePolicy | null,
+  callerSignal?: AbortSignal,
 ): Promise<T> {
   const startedEpoch = cacheEpoch;
-  let promise!: Promise<T>;
-  promise = rawRequest<T>(path, init, timeoutMs)
+  const controller = new AbortController();
+  const entry: InFlightEntry<T> = {
+    promise: null as unknown as Promise<T>,
+    controller,
+    activeCallers: 0,
+  };
+
+  const fetchInit: RequestInit = {
+    ...init,
+    signal: controller.signal,
+  };
+
+  entry.promise = rawRequest<T>(path, fetchInit, timeoutMs)
     .then((data) => {
-      if (policy && startedEpoch === cacheEpoch && inFlight.get(path) === promise) {
+      if (policy && startedEpoch === cacheEpoch && inFlight.get(path) === entry) {
         writeCacheEntry(path, data, policy);
       }
       return data;
     })
     .finally(() => {
-      if (inFlight.get(path) === promise) {
+      if (inFlight.get(path) === entry) {
         inFlight.delete(path);
       }
     });
 
-  inFlight.set(path, promise);
-  return promise;
+  inFlight.set(path, entry);
+  return attachCallerToInFlight(path, entry, callerSignal);
 }
 
 async function request<T>(
@@ -891,6 +994,11 @@ async function request<T>(
   options?: GetRequestOptions,
 ): Promise<T> {
   const method = (init?.method ?? "GET").toUpperCase();
+  const callerSignal = options?.signal ?? init?.signal ?? undefined;
+
+  if (callerSignal?.aborted) {
+    throw new RequestAbortedError();
+  }
 
   if (method === "GET") {
     const force = Boolean(options?.force);
@@ -922,14 +1030,15 @@ async function request<T>(
     if (!force) {
       const existing = inFlight.get(path);
       if (existing) {
-        return existing as Promise<T>;
+        return attachCallerToInFlight(path, existing as InFlightEntry<T>, callerSignal);
       }
     }
 
-    return fetchAndCacheGet<T>(path, init, timeoutMs, policy);
+    return fetchAndCacheGet<T>(path, init, timeoutMs, policy, callerSignal);
   }
 
-  const result = await rawRequest<T>(path, init, timeoutMs);
+  const effectiveInit = callerSignal ? { ...init, signal: callerSignal } : init;
+  const result = await rawRequest<T>(path, effectiveInit, timeoutMs);
   const targets = invalidationTargetsForMutation(path, method);
   if (targets === "clear_all") {
     clearApiCache();
@@ -996,7 +1105,7 @@ export const api = {
   // --- auth ---------------------------------------------------------------
   startLogin: () => request<{ auth_url: string }>("/auth/pin", { method: "POST" }),
   claimLogin: claimLogin,
-  me: () => request<User>("/auth/me"),
+  me: (signal?: AbortSignal) => request<User>("/auth/me", signal ? { signal } : undefined),
   setLocale: (locale: string) =>
     request<User>("/auth/me", { method: "PATCH", body: JSON.stringify({ locale }) }),
   logout: () => request<{ status: string }>("/auth/logout", { method: "POST" }),
@@ -1028,7 +1137,7 @@ export const api = {
   downloads: (options?: GetRequestOptions) =>
     request<DownloadTelemetry>("/status/downloads", undefined, DEFAULT_TIMEOUT_MS, options),
   /** `force` re-probes every upstream server-side and bypasses the client cache. */
-  integrations: (force = false) => {
+  integrations: (force = false, signal?: AbortSignal) => {
     // A forced re-probe answers on its own URL; drop the plain entry too so
     // the next unforced read cannot hand back the pre-probe answer.
     if (force) invalidateApiCache(["/status/integrations"]);
@@ -1036,7 +1145,7 @@ export const api = {
       force ? "/status/integrations?force=true" : "/status/integrations",
       undefined,
       DEFAULT_TIMEOUT_MS,
-      force ? { force: true } : undefined,
+      force || signal ? { force: force || undefined, signal } : undefined,
     );
   },
 
@@ -1149,10 +1258,11 @@ export const api = {
       "/requests/leaving-soon/rescue",
       { method: "POST", body: JSON.stringify(payload) },
     ),
-  searchMedia: (query: string, media_type?: string) =>
+  searchMedia: (query: string, media_type?: string, signal?: AbortSignal) =>
     request<{ candidates: RequestSearchCandidate[] }>("/requests/search", {
       method: "POST",
       body: JSON.stringify({ query, media_type: media_type ?? null }),
+      signal,
     }),
   createRequest: (payload: {
     rating_key: string;
@@ -1203,16 +1313,17 @@ export const api = {
   /** Finished requests not yet looked at — the Subtitles tab badge. */
   unseenSubtitles: (options?: GetRequestOptions) =>
     request<{ unseen: number }>("/subtitles/unseen", undefined, DEFAULT_TIMEOUT_MS, options),
-  searchSubtitleTitles: (query: string) =>
+  searchSubtitleTitles: (query: string, signal?: AbortSignal) =>
     request<{ candidates: SubtitleCandidate[] }>("/subtitles/search", {
       method: "POST",
       body: JSON.stringify({ query }),
+      signal,
     }),
   // Omnisub may probe the video files over the network before answering.
-  lookupSubtitles: (target: SubtitleTarget) =>
+  lookupSubtitles: (target: SubtitleTarget, signal?: AbortSignal) =>
     request<SubtitleLookup>(
       "/subtitles/lookup",
-      { method: "POST", body: JSON.stringify(target) },
+      { method: "POST", body: JSON.stringify(target), signal },
       60_000,
     ),
   // Syncs and probes the requested episodes before answering.

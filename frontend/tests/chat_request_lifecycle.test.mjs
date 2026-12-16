@@ -475,7 +475,7 @@ describe("api.prepareEscalation abort propagation", () => {
 
     controller.abort();
     assert.equal(seenSignal.aborted, true, "caller abort must propagate to fetch signal");
-    await assert.rejects(promise, (err) => err.name === "AbortError");
+    await assert.rejects(promise, (err) => err.name === "AbortError" || err.name === "RequestAbortedError");
   });
 });
 

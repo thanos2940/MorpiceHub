@@ -405,9 +405,9 @@ export function useUnseenSubtitles(signedIn: boolean, section: string): number {
     });
   }, [signedIn, onSubtitles]);
 
-  const poll = useCallback(async () => {
-    const res = await api.unseenSubtitles();
-    setCount(res.unseen);
+  const poll = useCallback(async (signal: AbortSignal) => {
+    const res = await api.unseenSubtitles({ signal });
+    if (!signal.aborted) setCount(res.unseen);
   }, []);
 
   usePolling(poll, {
@@ -444,9 +444,11 @@ export function useAdminAttentionCount(enabled: boolean): number {
     });
   }, [enabled]);
 
-  const poll = useCallback(async () => {
-    const res = await api.adminOverview();
-    setCount((res.open_escalations ?? 0) + (res.pending_approvals ?? 0));
+  const poll = useCallback(async (signal: AbortSignal) => {
+    const res = await api.adminOverview({ signal });
+    if (!signal.aborted) {
+      setCount((res.open_escalations ?? 0) + (res.pending_approvals ?? 0));
+    }
   }, []);
 
   usePolling(poll, {
