@@ -830,15 +830,38 @@ async def check_media(
         elif payload.get("downloading") and qbittorrent.configured:
             try:
                 if qb_match := await find_user_download(ctx.user, best.get("title") or title):
-                    if isinstance(payload["downloading"], dict):
-                        payload["downloading"]["download_speed"] = qb_match["download_speed_human"]
-                        if qb_match["eta_human"] != "unknown":
-                            payload["downloading"]["eta"] = qb_match["eta_human"]
-                        payload["downloading"]["name"] = clean_name or qb_match.get("title") or qb_match["name"]
+                    def _apply_qb_enrichment(target: dict[str, Any]) -> None:
+                        target["download_speed"] = qb_match["download_speed_human"]
+                        if qb_match.get("eta_human") and qb_match["eta_human"] != "unknown":
+                            target["eta"] = qb_match["eta_human"]
+                        target["name"] = clean_name or qb_match.get("title") or qb_match["name"]
                         # Without this a stuck item reads as "downloading, 100%",
                         # which is the single most misleading thing the agent
                         # could say about a request that has actually failed.
-                        payload["downloading"].update(_stuck_fields(qb_match))
+                        target.update(_stuck_fields(qb_match))
+
+                    if isinstance(payload["downloading"], dict):
+                        _apply_qb_enrichment(payload["downloading"])
+                    elif isinstance(payload["downloading"], list):
+                        dict_items = [
+                            entry for entry in payload["downloading"] if isinstance(entry, dict)
+                        ]
+                        if dict_items:
+                            qb_label = str(qb_match.get("title") or qb_match.get("name") or "")
+                            ep_match = re.search(r"\bS(\d{1,2})E(\d{1,2})\b", qb_label, re.IGNORECASE)
+                            season_match = re.search(r"\bS(\d{1,2})\b", qb_label, re.IGNORECASE)
+                            targets: list[dict[str, Any]] = []
+                            if ep_match:
+                                s_num, e_num = int(ep_match.group(1)), int(ep_match.group(2))
+                                targets = [
+                                    d for d in dict_items
+                                    if d.get("season") == s_num and d.get("episode") == e_num
+                                ]
+                            elif season_match:
+                                s_num = int(season_match.group(1))
+                                targets = [d for d in dict_items if d.get("season") == s_num]
+                            for entry in (targets or dict_items):
+                                _apply_qb_enrichment(entry)
             except IntegrationError:
                 pass
 
@@ -891,16 +914,22 @@ async def check_media(
             "needs_owner": bool(raw_dl.get("needs_owner")),
         }
     elif isinstance(raw_dl, list) and raw_dl:
-        first_dl = raw_dl[0]
-        dl_widget = {
-            "status": str(first_dl.get("status") or "downloading"),
-            "progress_percent": float(first_dl.get("progress_percent") or 0),
-            "speed": first_dl.get("speed") or first_dl.get("download_speed"),
-            "eta": first_dl.get("eta"),
-            "stuck": bool(first_dl.get("stuck")),
-            "stuck_explanation": first_dl.get("stuck_explanation"),
-            "needs_owner": bool(first_dl.get("needs_owner")),
-        }
+        dict_entries = [entry for entry in raw_dl if isinstance(entry, dict)]
+        if dict_entries:
+            primary_dl = (
+                next((d for d in dict_entries if d.get("stuck")), None)
+                or next((d for d in dict_entries if d.get("download_speed") or d.get("speed")), None)
+                or dict_entries[0]
+            )
+            dl_widget = {
+                "status": str(primary_dl.get("status") or "downloading"),
+                "progress_percent": float(primary_dl.get("progress_percent") or 0),
+                "speed": primary_dl.get("speed") or primary_dl.get("download_speed"),
+                "eta": primary_dl.get("eta") or primary_dl.get("time_left"),
+                "stuck": bool(primary_dl.get("stuck")),
+                "stuck_explanation": primary_dl.get("stuck_explanation"),
+                "needs_owner": bool(primary_dl.get("needs_owner")),
+            }
 
     resolved_title = str(payload.get("title") or title)
     if held_by_limit:

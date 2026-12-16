@@ -194,7 +194,7 @@ export interface UserRequestItem {
   download_speed: string | null;
   eta: string | null;
   monitored?: boolean | null;
-  created_at: string;
+  created_at: string | null;
   plex_url?: string | null;
   stuck_reason?: StuckReason | null;
   stuck_message?: string | null;

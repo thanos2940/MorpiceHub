@@ -26,7 +26,6 @@ from app.integrations.qbittorrent import (
     format_eta,
     format_size,
     format_speed,
-    normalize_progress,
     qbittorrent,
 )
 from app.models import Role, User
@@ -337,7 +336,11 @@ def _item_from_record(record: dict) -> dict[str, Any]:
     size = int(float(record.get("size") or 0))
     left = int(float(record.get("sizeleft") or 0))
     downloaded = max(0, size - left)
-    progress = normalize_progress((downloaded / size * 100) if size > 0 else 0)
+    progress = (
+        round(max(0.0, min(100.0, downloaded / size * 100.0)), 1)
+        if size > 0
+        else 0.0
+    )
 
     return {
         "hash": str(record.get("downloadId") or "").strip().lower(),

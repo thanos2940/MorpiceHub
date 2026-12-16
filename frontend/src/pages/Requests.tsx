@@ -624,7 +624,7 @@ export default function RequestsPage() {
         progress: isCompleted ? 100 : 0,
         download_speed: null,
         eta: null,
-        created_at: new Date().toISOString(),
+        created_at: null,
         held_reason: heldReason,
       });
     }
@@ -1207,12 +1207,14 @@ function RequestCard({
             {item.held_reason && (
               <span className="tag tag-amber">{t("requests.heldTag")}</span>
             )}
-            <span className="ml-1 text-footnote text-label-3">
-              {new Date(item.created_at).toLocaleDateString(lang === "el" ? "el-GR" : "en-US", {
-                month: "short",
-                day: "numeric",
-              })}
-            </span>
+            {item.created_at && (
+              <span className="ml-1 text-footnote text-label-3">
+                {new Date(item.created_at).toLocaleDateString(lang === "el" ? "el-GR" : "en-US", {
+                  month: "short",
+                  day: "numeric",
+                })}
+              </span>
+            )}
           </div>
         </div>
       </div>

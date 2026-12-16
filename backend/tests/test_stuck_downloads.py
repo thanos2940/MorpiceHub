@@ -455,3 +455,31 @@ def test_public_config_exposes_the_discord_link(client: TestClient, monkeypatch)
 
     assert data["discord_invite_url"] == "https://discord.gg/example"
     assert data["owner_name"] == "Thanos"
+
+
+@pytest.mark.parametrize(
+    ("size", "sizeleft", "expected"),
+    [
+        (1000, 995, 0.5),
+        (1000, 990, 1.0),
+        (1000, 500, 50.0),
+        (0, 0, 0.0),
+        (1000, 1500, 0.0),
+        (1000, -50, 100.0),
+    ],
+)
+def test_item_from_record_computes_exact_percentage_without_double_scaling(
+    size: int, sizeleft: int, expected: float
+):
+    from app.integrations.downloads import _item_from_record
+
+    item = _item_from_record(
+        {
+            "title": "Dune.Part.Two.2024.1080p",
+            "downloadId": "HASH-TEST",
+            "size": size,
+            "sizeleft": sizeleft,
+            "status": "downloading",
+        }
+    )
+    assert item["progress"] == expected
