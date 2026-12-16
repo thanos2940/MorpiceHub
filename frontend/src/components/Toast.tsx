@@ -46,7 +46,21 @@ export function Toast({ toast, onClose }: ToastProps) {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
-  const durationMs = toast?.durationMs ?? 5000;
+  const diagnosticText =
+    toast &&
+    (typeof toast.diagnostic === "string"
+      ? toast.diagnostic.trim() || undefined
+      : toast.diagnostic?.detail || (toast.diagnostic?.code ? `Error ${toast.diagnostic.code}` : undefined));
+
+  const isPersistent = Boolean(
+    toast &&
+      (toast.durationMs === 0 ||
+        toast.durationMs === Infinity ||
+        (toast.durationMs === undefined && toast.type === "error" && Boolean(diagnosticText))),
+  );
+  const durationMs = isPersistent
+    ? 0
+    : (toast?.durationMs ?? (toast?.type === "error" ? 12_000 : 5000));
   const remainingRef = useRef(durationMs);
   const startedAtRef = useRef(0);
   const lastToastIdRef = useRef<string | null>(null);
@@ -73,7 +87,7 @@ export function Toast({ toast, onClose }: ToastProps) {
   }, [toast?.id, durationMs]);
 
   useEffect(() => {
-    if (!toast) return;
+    if (!toast || isPersistent) return;
     if (isPaused) {
       setProgressScale(durationMs > 0 ? remainingRef.current / durationMs : 0);
       return;
@@ -107,13 +121,7 @@ export function Toast({ toast, onClose }: ToastProps) {
         }
       }
     };
-  }, [toast, isPaused, durationMs]);
-
-  const diagnosticText =
-    toast &&
-    (typeof toast.diagnostic === "string"
-      ? toast.diagnostic
-      : toast.diagnostic?.detail || (toast.diagnostic?.code ? `Error ${toast.diagnostic.code}` : undefined));
+  }, [toast, isPaused, durationMs, isPersistent]);
 
   const tone =
     toast?.type === "success"
@@ -196,7 +204,7 @@ export function Toast({ toast, onClose }: ToastProps) {
                   <span className="font-mono">{item.diagnostic.code}</span>
                 )}
               </div>
-              <p className="mt-0.5 break-all font-mono text-footnote text-label-2">
+              <p className="mt-0.5 break-words font-mono text-footnote text-label-2">
                 {diagnosticText}
               </p>
             </div>
@@ -212,22 +220,23 @@ export function Toast({ toast, onClose }: ToastProps) {
           <XIcon className="h-[18px] w-[18px] [stroke-width:2.2]" />
         </button>
       </div>
-      {canPortal && !isPaused ? (
-        <motion.span
-          key={`bar-${item.id}-${activeDurationSec}`}
-          aria-hidden="true"
-          initial={{ scaleX: progressScale }}
-          animate={{ scaleX: 0 }}
-          transition={{ duration: activeDurationSec, ease: "linear" }}
-          className={`absolute bottom-0 left-5 right-5 h-[2px] origin-left rounded-full ${tone.bar}`}
-        />
-      ) : (
-        <span
-          aria-hidden="true"
-          style={{ transform: `scaleX(${progressScale})` }}
-          className={`absolute bottom-0 left-5 right-5 h-[2px] origin-left rounded-full ${tone.bar}`}
-        />
-      )}
+      {!isPersistent &&
+        (canPortal && !isPaused ? (
+          <motion.span
+            key={`bar-${item.id}-${activeDurationSec}`}
+            aria-hidden="true"
+            initial={{ scaleX: progressScale }}
+            animate={{ scaleX: 0 }}
+            transition={{ duration: activeDurationSec, ease: "linear" }}
+            className={`absolute bottom-0 left-5 right-5 h-[2px] origin-left rounded-full ${tone.bar}`}
+          />
+        ) : (
+          <span
+            aria-hidden="true"
+            style={{ transform: `scaleX(${progressScale})` }}
+            className={`absolute bottom-0 left-5 right-5 h-[2px] origin-left rounded-full ${tone.bar}`}
+          />
+        ))}
     </>
   );
 

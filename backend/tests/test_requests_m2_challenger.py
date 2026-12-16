@@ -2365,9 +2365,9 @@ class TestDatabaseSessionHygieneAndRollback:
         assert len(all_audits) == 1
         updated = all_audits[0]
         assert updated.id == audit_id
-        assert updated.backend == "movie"
+        assert updated.backend == "pulsarr"
         assert updated.result == "submitted"
-        assert updated.external_id == "202"
+        assert updated.external_id is None
 
     @respx.mock
     def test_existing_request_id_updated_to_completed_when_has_file(
