@@ -689,16 +689,22 @@ async def admin_remediate_download(
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "qBittorrent is not configured")
         torrent_hash = (payload.torrent_hash or "").strip().lower()
         if not torrent_hash and payload.title:
-            found = await qbittorrent.find_download(payload.title)
+            try:
+                found = await qbittorrent.find_download(payload.title)
+            except IntegrationError as exc:
+                raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
             torrent_hash = str((found or {}).get("hash") or "").strip().lower()
         if not torrent_hash:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "torrent_hash or matching title is required")
 
-        ok = (
-            await qbittorrent.resume_torrent(torrent_hash)
-            if payload.action == "resume_torrent"
-            else await qbittorrent.reannounce_torrent(torrent_hash)
-        )
+        try:
+            ok = (
+                await qbittorrent.resume_torrent(torrent_hash)
+                if payload.action == "resume_torrent"
+                else await qbittorrent.reannounce_torrent(torrent_hash)
+            )
+        except IntegrationError as exc:
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
         if not ok:
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"qBittorrent {payload.action} failed")
         return {"ok": True, "action": payload.action, "hash": torrent_hash}
@@ -730,13 +736,32 @@ async def admin_remediate_download(
     target_hash = (payload.torrent_hash or "").strip().lower()
     target_title = (payload.title or "").strip()
 
-    candidates: list[tuple[Any, str, dict[str, Any]]] = []
+    arr_queries: list[tuple[Any, str]] = []
     if radarr.configured and payload.media_type in {None, "movie"}:
-        for rec in await radarr.get_queue():
-            candidates.append((radarr, "movie", rec))
+        arr_queries.append((radarr, "movie"))
     if sonarr.configured and payload.media_type in {None, "show"}:
-        for rec in await sonarr.get_queue():
-            candidates.append((sonarr, "show", rec))
+        arr_queries.append((sonarr, "show"))
+
+    candidates: list[tuple[Any, str, dict[str, Any]]] = []
+    arr_errors: list[IntegrationError] = []
+    if arr_queries:
+        queue_results = await asyncio.gather(
+            *(client.get_queue() for client, _ in arr_queries),
+            return_exceptions=True,
+        )
+        for (client, mtype), result in zip(arr_queries, queue_results):
+            if isinstance(result, IntegrationError):
+                log.warning("Failed to fetch %s queue during remediation: %s", client.name, result)
+                arr_errors.append(result)
+                continue
+            if isinstance(result, Exception):
+                raise result
+            for rec in result or []:
+                candidates.append((client, mtype, rec))
+
+    if arr_queries and len(arr_errors) == len(arr_queries):
+        detail = "; ".join(str(exc) for exc in arr_errors)
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, detail) from arr_errors[0]
 
     matched: list[tuple[Any, str, dict[str, Any]]] = []
     for client, mtype, rec in candidates:

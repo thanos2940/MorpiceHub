@@ -112,11 +112,24 @@ async def claim_login(
         # Still waiting on the user to approve in the Plex tab.
         raise HTTPException(status.HTTP_202_ACCEPTED, "Waiting for Plex approval")
 
-    account = await plex_tv.get_account(token)
+    try:
+        account = await plex_tv.get_account(token)
+    except IntegrationError as exc:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"Plex unavailable: {exc}") from exc
     if not account.get("plex_uuid"):
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Plex returned no account")
 
     decision = await authorise(account, token)
+    if decision.get("upstream_error"):
+        log.warning(
+            "Authorisation backends unavailable for %s: %s",
+            account.get("username"),
+            decision["upstream_error"],
+        )
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            f"Unable to verify server access right now: {decision['upstream_error']}",
+        )
     if not decision["allowed"]:
         log.info("Rejected login for %s: %s", account.get("username"), decision["reason"])
         raise HTTPException(

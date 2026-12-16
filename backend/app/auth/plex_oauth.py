@@ -105,9 +105,13 @@ async def authorise(account: dict, token: str) -> dict:
             "reason": "server owner",
         }
 
+    checks_attempted = 0
+    errors: list[str] = []
+
     # Primary check: Tautulli knows every account that has streamed here, and
     # gives us the id needed for per-user session lookups in one step.
     if tautulli.configured:
+        checks_attempted += 1
         try:
             if user := await tautulli.find_user(plex_user_id):
                 return {
@@ -115,13 +119,16 @@ async def authorise(account: dict, token: str) -> dict:
                     "is_admin": False,
                     "tautulli_user_id": str(user.get("user_id")),
                     "reason": "known to Tautulli",
+                    "upstream_error": None,
                 }
         except Exception as exc:  # noqa: BLE001 - fall through to the backup check
             log.warning("Tautulli authorisation check failed: %s", exc)
+            errors.append(str(exc))
 
     # Fallback: a user with access who has never streamed won't be in Tautulli
     # yet, but the server will appear among their Plex resources.
     if settings.plex_machine_id:
+        checks_attempted += 1
         try:
             for resource in await plex_tv.get_resources(token):
                 if resource.get("clientIdentifier") == settings.plex_machine_id:
@@ -130,13 +137,25 @@ async def authorise(account: dict, token: str) -> dict:
                         "is_admin": False,
                         "tautulli_user_id": None,
                         "reason": "shared server access",
+                        "upstream_error": None,
                     }
         except Exception as exc:  # noqa: BLE001
             log.warning("Plex resources authorisation check failed: %s", exc)
+            errors.append(str(exc))
+
+    if checks_attempted > 0 and len(errors) == checks_attempted:
+        return {
+            "allowed": False,
+            "is_admin": False,
+            "tautulli_user_id": None,
+            "reason": "authorisation backends unavailable",
+            "upstream_error": "; ".join(errors),
+        }
 
     return {
         "allowed": False,
         "is_admin": False,
         "tautulli_user_id": None,
         "reason": "no access to this server",
+        "upstream_error": None,
     }

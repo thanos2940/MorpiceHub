@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from functools import lru_cache
 from typing import Any
 
@@ -335,23 +336,61 @@ class _AvailabilityIndex:
         return len(self._rows)
 
 
-@async_ttl_cache(ttl=TTL_QUERY)
+_availability_index_cache: dict[str, tuple[float, _AvailabilityIndex]] = {}
+
+
 async def build_availability_index() -> _AvailabilityIndex:
     """Build the index from both *arr libraries.
 
-    Cached across callers, not per request: the library is the same for
-    everyone, and rebuilding it per poll was the waste worth removing. Raises
-    if a configured library cannot be read, so a transient outage is retried
-    on the next call instead of being cached as "nothing is available".
+    Cached across callers when every configured *arr library responds. When one
+    configured library fails, the healthy library's data is preserved and
+    returned without caching the degraded composite result so the failing
+    service is retried on the next call (while the healthy client still hits
+    its own per-method TTL cache). Raises only if every configured library
+    fails.
     """
-    index = _AvailabilityIndex()
+    now = time.monotonic()
+    hit = _availability_index_cache.get("index")
+    if hit is not None and now - hit[0] < TTL_QUERY:
+        return hit[1]
 
-    movies, series = await asyncio.gather(
-        radarr.get_library_movies() if radarr.configured else _empty_list(),
-        sonarr.get_library_series() if sonarr.configured else _empty_list(),
+    radarr_configured = radarr.configured
+    sonarr_configured = sonarr.configured
+
+    movies_res, series_res = await asyncio.gather(
+        radarr.get_library_movies() if radarr_configured else _empty_list(),
+        sonarr.get_library_series() if sonarr_configured else _empty_list(),
+        return_exceptions=True,
     )
 
-    for movie in movies or []:
+    degraded = False
+    failures: list[Exception] = []
+    movies: list[dict] = []
+    series: list[dict] = []
+
+    if isinstance(movies_res, Exception):
+        if radarr_configured:
+            degraded = True
+            failures.append(movies_res)
+            log.warning("Radarr library unavailable for availability index: %s", movies_res)
+    elif isinstance(movies_res, list):
+        movies = movies_res
+
+    if isinstance(series_res, Exception):
+        if sonarr_configured:
+            degraded = True
+            failures.append(series_res)
+            log.warning("Sonarr library unavailable for availability index: %s", series_res)
+    elif isinstance(series_res, list):
+        series = series_res
+
+    configured_count = int(radarr_configured) + int(sonarr_configured)
+    if configured_count > 0 and len(failures) == configured_count:
+        raise failures[0]
+
+    index = _AvailabilityIndex()
+
+    for movie in movies:
         index.add(
             movie.get("title") or "",
             movie.get("year"),
@@ -362,7 +401,7 @@ async def build_availability_index() -> _AvailabilityIndex:
             poster=_arr_poster(movie),
         )
 
-    for show in series or []:
+    for show in series:
         stats = show.get("statistics") or {}
         has_file = (stats.get("episodeFileCount") or 0) > 0 or bool(show.get("hasFile"))
         index.add(
@@ -375,7 +414,13 @@ async def build_availability_index() -> _AvailabilityIndex:
             poster=_arr_poster(show),
         )
 
+    if not degraded:
+        _availability_index_cache["index"] = (time.monotonic(), index)
+
     return index
+
+
+build_availability_index.cache_clear = _availability_index_cache.clear  # type: ignore[attr-defined]
 
 
 async def _plex_has_title(title: str, year: int | None, media_type: str | None) -> bool:
