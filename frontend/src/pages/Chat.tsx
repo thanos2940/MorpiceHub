@@ -75,6 +75,7 @@ import { Sheet } from "../components/Sheet";
 import { ChatThreadSkeleton } from "../components/Skeleton";
 import { SwipeRow } from "../components/SwipeRow";
 import { SidebarSlot } from "../components/SidebarSlot";
+import { useChatRequestLifecycle } from "../hooks/useChatRequestLifecycle";
 import { usePolling } from "../hooks/usePolling";
 import { useTabReselect } from "../hooks/useTabReselect";
 import { getCleanMediaTitle, humanTimeLeft, parseOptions } from "../utils/media";
@@ -410,7 +411,14 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadingConversation, setLoadingConversation] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const {
+    busy,
+    isBusy,
+    begin: beginRequest,
+    abort: abortRequest,
+    isCurrent: isCurrentRequest,
+    finish: finishRequest,
+  } = useChatRequestLifecycle();
   const [conversationId, setConversationId] = useState<number | null>(null);
   const [history, setHistory] = useState<ChatHistoryItem[]>([]);
   const [showHistory, setShowHistory] = useState(false);
@@ -434,8 +442,6 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const landingComposerRef = useRef<ChatComposerHandle>(null);
   const threadComposerRef = useRef<ChatComposerHandle>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const abortRef = useRef<AbortController | null>(null);
-  const openConversationSeqRef = useRef(0);
   const loadingConversationRef = useRef(false);
   loadingConversationRef.current = loadingConversation;
   const lastHandledKeyRef = useRef<string | null>(null);
@@ -456,8 +462,6 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   messagesRef.current = messages;
   const pendingImageRef = useRef<PendingImage | null>(pendingImage);
   pendingImageRef.current = pendingImage;
-  const busyRef = useRef(busy);
-  busyRef.current = busy;
   const conversationIdRef = useRef(conversationId);
   conversationIdRef.current = conversationId;
   const attachedStreamRef = useRef<PlaybackSession | null>(attachedStream);
@@ -742,7 +746,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         el.scrollTo({ top: scrollHeight, behavior: "smooth" });
         setShowJumpToLatest((prev) => (prev ? false : prev));
       } else if (isNearBottom) {
-        if (busyRef.current) {
+        if (isBusy()) {
           el.scrollTop = scrollHeight;
         } else {
           el.scrollTo({
@@ -782,14 +786,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   }, []);
 
   const resetChatLocal = useCallback(() => {
-    openConversationSeqRef.current += 1;
-    abortRef.current?.abort();
-    abortRef.current = null;
+    abortRequest();
     cancelScheduledTextFlush();
     pendingTextRef.current = null;
-    busyRef.current = false;
     conversationIdRef.current = null;
-    setBusy(false);
     setLoadingConversation(false);
     setMessages([]);
     setConversationId(null);
@@ -798,7 +798,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     setShowHistory(false);
     setShowJumpToLatest(false);
     scrollRef.current?.scrollTo({ top: 0 });
-  }, [cancelScheduledTextFlush]);
+  }, [abortRequest, cancelScheduledTextFlush]);
 
   const ensureChatHistoryEntry = useCallback(() => {
     if (
@@ -979,14 +979,13 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       const hasImage = Boolean(
         imageToUse?.base64 || (chatOptions?.imageBase64 && chatOptions?.imageMimeType),
       );
-      if ((!trimmed && !hasImage) || busyRef.current) return;
+      const forceNew = Boolean(extra?.forceNewConversation);
+      if ((!trimmed && !hasImage) || (isBusy() && !forceNew)) return;
 
-      openConversationSeqRef.current += 1;
+      const { epoch, signal } = beginRequest();
       setLoadingConversation(false);
 
-      const forceNew = Boolean(extra?.forceNewConversation);
       if (forceNew) {
-        abortRef.current?.abort();
         cancelScheduledTextFlush();
         pendingTextRef.current = null;
         conversationIdRef.current = null;
@@ -1025,8 +1024,6 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         setPendingImage(null);
         setImageError(null);
       }
-      busyRef.current = true;
-      setBusy(true);
       setShowHistory(false);
       followRef.current = true;
       warmMarkdown();
@@ -1069,19 +1066,19 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         );
       }
 
-      const controller = new AbortController();
-      abortRef.current = controller;
-
       try {
         await streamChat({
           message: trimmed,
           conversationId: forceNew ? null : conversationIdRef.current,
-          onEvent: (ev) => handleEventFor(assistantId, ev),
-          signal: controller.signal,
+          onEvent: (ev) => {
+            if (!isCurrentRequest(epoch) || signal.aborted) return;
+            handleEventFor(assistantId, ev);
+          },
+          signal,
           ...effectiveOptions,
         });
       } catch (err) {
-        if (!controller.signal.aborted) {
+        if (isCurrentRequest(epoch) && !signal.aborted) {
           flushPendingText(assistantId);
           patchMessageById(assistantId, (m) => ({
             ...m,
@@ -1090,18 +1087,22 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           }));
         }
       } finally {
-        flushPendingText(assistantId);
-        patchMessageById(assistantId, (m) => ({
-          ...m,
-          isThinking: false,
-          tools: m.tools.map((tool) => ({ ...tool, status: "done" as const })),
-        }));
-        busyRef.current = false;
-        setBusy(false);
-        abortRef.current = null;
+        if (isCurrentRequest(epoch)) {
+          flushPendingText(assistantId);
+          patchMessageById(assistantId, (m) => ({
+            ...m,
+            isThinking: false,
+            tools: m.tools.map((tool) => ({ ...tool, status: "done" as const })),
+          }));
+          finishRequest(epoch);
+        }
       }
     },
     [
+      isBusy,
+      beginRequest,
+      isCurrentRequest,
+      finishRequest,
       handleEventFor,
       patchMessageById,
       ensureChatHistoryEntry,
@@ -1111,24 +1112,17 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   );
 
   const stopGenerating = useCallback(() => {
-    abortRef.current?.abort();
-    abortRef.current = null;
+    abortRequest();
     flushPendingText();
     patchLast((m) => ({
       ...m,
       isThinking: false,
       tools: m.tools.map((tool) => ({ ...tool, status: "done" as const })),
     }));
-    busyRef.current = false;
-    setBusy(false);
-  }, [flushPendingText, patchLast]);
+  }, [abortRequest, flushPendingText, patchLast]);
 
   const openConversation = useCallback(async (id: number) => {
-    const requestSeq = ++openConversationSeqRef.current;
-    abortRef.current?.abort();
-    abortRef.current = null;
-    busyRef.current = false;
-    setBusy(false);
+    const { epoch } = beginRequest({ busy: false });
     cancelScheduledTextFlush();
     pendingTextRef.current = null;
     setShowHistory(false);
@@ -1139,7 +1133,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     warmMarkdown();
     try {
       const conversation = await api.conversation(id);
-      if (openConversationSeqRef.current !== requestSeq) return;
+      if (!isCurrentRequest(epoch)) return;
       conversationIdRef.current = id;
       setConversationId(id);
       setMessages(
@@ -1163,7 +1157,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         })),
       );
     } catch {
-      if (openConversationSeqRef.current !== requestSeq) return;
+      if (!isCurrentRequest(epoch)) return;
       // Tapping a conversation and having nothing at all happen reads as the
       // app being broken. Show the thread as failed rather than staying put.
       setMessages([
@@ -1177,11 +1171,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         },
       ]);
     } finally {
-      if (openConversationSeqRef.current === requestSeq) {
+      if (isCurrentRequest(epoch)) {
         setLoadingConversation(false);
       }
     }
-  }, [cancelScheduledTextFlush, ensureChatHistoryEntry]);
+  }, [beginRequest, isCurrentRequest, cancelScheduledTextFlush, ensureChatHistoryEntry]);
 
   const removeConversation = useCallback(
     async (id: number) => {
@@ -1314,16 +1308,15 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   const triggerDiscordEscalation = useCallback(
     async (summary?: string, forceNew = false, retryMessageId?: string) => {
-      if (busyRef.current && !forceNew) return;
+      if (isBusy() && !forceNew) return;
+      const { epoch, signal } = beginRequest();
+      setLoadingConversation(false);
       if (forceNew) {
-        abortRef.current?.abort();
         cancelScheduledTextFlush();
         pendingTextRef.current = null;
         conversationIdRef.current = null;
         setConversationId(null);
       }
-      busyRef.current = true;
-      setBusy(true);
       setShowHistory(false);
       ensureChatHistoryEntry();
       if (retryMessageId) {
@@ -1337,7 +1330,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         const resp = await api.prepareEscalation(
           summary,
           forceNew ? null : conversationIdRef.current,
+          signal,
         );
+        if (!isCurrentRequest(epoch) || signal.aborted) return;
         conversationIdRef.current = resp.conversation_id;
         setConversationId(resp.conversation_id);
         followRef.current = true;
@@ -1367,6 +1362,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           setMessages((current) => (forceNew ? [escalationMsg] : [...current, escalationMsg]));
         }
       } catch {
+        if (!isCurrentRequest(epoch) || signal.aborted) return;
         followRef.current = true;
         const retryEscalation: RetryEscalationPayload = { summary, forceNew };
         if (retryMessageId) {
@@ -1387,11 +1383,18 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           setMessages((current) => (forceNew ? [errorMsg] : [...current, errorMsg]));
         }
       } finally {
-        busyRef.current = false;
-        setBusy(false);
+        finishRequest(epoch);
       }
     },
-    [ensureChatHistoryEntry, patchMessageById, cancelScheduledTextFlush],
+    [
+      isBusy,
+      beginRequest,
+      isCurrentRequest,
+      finishRequest,
+      ensureChatHistoryEntry,
+      patchMessageById,
+      cancelScheduledTextFlush,
+    ],
   );
 
   // Handle incoming contextual navigation state (prompt, escalate, subtitleContext, attachedStream).
@@ -1488,7 +1491,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   const handleRetryMessage = useCallback(
     (message: ChatMessage) => {
-      if (busyRef.current) return;
+      if (isBusy()) return;
       if (message.retryOpenConversationId != null) {
         void openConversation(message.retryOpenConversationId);
         return;
@@ -1509,7 +1512,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         });
       }
     },
-    [openConversation, send, triggerDiscordEscalation],
+    [isBusy, openConversation, send, triggerDiscordEscalation],
   );
 
   const openHistory = useCallback(() => setShowHistory(true), []);
