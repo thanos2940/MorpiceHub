@@ -986,3 +986,49 @@ async def test_stopped_v5_states_in_telemetry():
     assert telemetry["downloads"][0]["name"] == "Gladiator.II.2024.1080p"
     assert telemetry["downloads"][0]["state"] == "paused"
 
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_all_torrents_summary_memoizes_parsed_output_and_invalidates_on_cache_clear(
+    monkeypatch,
+):
+    """Consecutive calls within TTL_LIVE parse once; get_torrents.cache_clear() forces a fresh parse."""
+    respx.post(f"{MOCK_QB_URL}/api/v2/auth/login").respond(
+        status_code=200,
+        text="Ok.",
+        headers={"set-cookie": "SID=sid-1; HttpOnly; path=/"},
+    )
+    torrents_route = respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").respond(
+        status_code=200,
+        json=TORRENTS_DATA,
+    )
+
+    parse_calls = 0
+    orig_parse = qbittorrent._parse_torrent
+
+    def spy_parse(torrent: dict):
+        nonlocal parse_calls
+        parse_calls += 1
+        return orig_parse(torrent)
+
+    monkeypatch.setattr(qbittorrent, "_parse_torrent", spy_parse)
+
+    first = await qbittorrent.get_all_torrents_summary()
+    second = await qbittorrent.get_all_torrents_summary()
+
+    assert first is second
+    assert len(first) == len(TORRENTS_DATA)
+    assert torrents_route.call_count == 1
+    # Regression guard: must only parse once on cached get_torrents hits.
+    assert parse_calls == len(TORRENTS_DATA)
+
+    # Clearing get_torrents cache directly must invalidate the memoized summary automatically.
+    qbittorrent.get_torrents.cache_clear()
+    third = await qbittorrent.get_all_torrents_summary()
+
+    assert third is not first
+    assert third == first
+    assert torrents_route.call_count == 2
+    assert parse_calls == 2 * len(TORRENTS_DATA)
+
+
