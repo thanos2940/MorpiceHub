@@ -164,7 +164,7 @@ export function StuckReasonBlock({
 
           {detail && (
             <details className="mt-2.5 text-footnote text-label-2">
-              <summary className="cursor-pointer select-none py-1">
+              <summary className="hit-44 cursor-pointer select-none py-2">
                 {t("status.stuck.technicalDetail")}
               </summary>
               <p className="mt-1 break-words font-mono text-caption text-label-3">{detail}</p>

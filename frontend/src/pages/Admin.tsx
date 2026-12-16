@@ -1325,12 +1325,12 @@ export default function AdminPage() {
                     )}
 
                     {emailConfigured && (
-                      <label className="flex cursor-pointer items-center gap-2.5 pt-0.5 text-subhead text-label-2">
+                      <label className="flex min-h-[44px] cursor-pointer items-center gap-2.5 py-2 text-subhead text-label-2">
                         <input
                           type="checkbox"
                           checked={sendWelcome}
                           onChange={(e) => setSendWelcome(e.target.checked)}
-                          className="h-4 w-4 accent-[#d88c5a]"
+                          className="hit-44 h-4 w-4 shrink-0 accent-[#d88c5a]"
                         />
                         <span>{t("admin.invite.sendWelcomeToggle")}</span>
                       </label>

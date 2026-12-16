@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState, type PointerEvent } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, motion, type PanInfo } from "framer-motion";
 
+import { haptic } from "../utils/haptics";
 import { SPRING_SNAPPY } from "./Motion";
 
 import {
@@ -42,7 +43,7 @@ export function Toast({ toast, onClose }: ToastProps) {
   const { t, i18n } = useTranslation();
   const [isPaused, setIsPaused] = useState(false);
   const timerRef = useRef<number | null>(null);
-  const dragRef = useRef<number | null>(null);
+  const hapticFiredRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -124,30 +125,31 @@ export function Toast({ toast, onClose }: ToastProps) {
           ? { tile: "tile-blue", bar: "bg-info/70", badge: "tag-blue", Icon: InfoIcon }
           : { tile: "tile-red", bar: "bg-danger/70", badge: "tag-red", Icon: AlertIcon };
 
-  // Flick the banner up to dismiss it, as with an iOS notification.
-  const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
-    if ((event.target as HTMLElement).closest("button")) return;
-    dragRef.current = event.clientY;
-    event.currentTarget.setPointerCapture(event.pointerId);
-    event.currentTarget.style.transition = "none";
+  const DISMISS_OFFSET = -36;
+  const DISMISS_VELOCITY = -300;
+
+  const handleDragStart = () => {
+    hapticFiredRef.current = false;
+    setIsPaused(true);
   };
-  const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
-    if (dragRef.current === null) return;
-    const dy = Math.min(0, event.clientY - dragRef.current);
-    event.currentTarget.style.transform = `translateY(${dy}px)`;
+
+  const handleDrag = (_event: MouseEvent | TouchEvent | PointerEvent, info: PanInfo) => {
+    if (info.offset.y < DISMISS_OFFSET && !hapticFiredRef.current) {
+      hapticFiredRef.current = true;
+      haptic();
+    } else if (info.offset.y >= DISMISS_OFFSET) {
+      hapticFiredRef.current = false;
+    }
   };
-  const onPointerUp = (event: PointerEvent<HTMLDivElement>) => {
-    if (dragRef.current === null) return;
-    const dy = event.clientY - dragRef.current;
-    dragRef.current = null;
-    const el = event.currentTarget;
-    el.style.transition = "transform 0.35s cubic-bezier(0.32, 0.72, 0, 1), opacity 0.35s";
-    if (dy < -36) {
-      el.style.transform = "translateY(-140%)";
-      el.style.opacity = "0";
-      window.setTimeout(() => onCloseRef.current(), 250);
-    } else {
-      el.style.transform = "";
+
+  const handleDragEnd = (_event: MouseEvent | TouchEvent | PointerEvent, info: PanInfo) => {
+    setIsPaused(false);
+    if (info.offset.y < DISMISS_OFFSET || info.velocity.y < DISMISS_VELOCITY) {
+      if (!hapticFiredRef.current) {
+        hapticFiredRef.current = true;
+        haptic();
+      }
+      onCloseRef.current();
     }
   };
 
@@ -205,6 +207,7 @@ export function Toast({ toast, onClose }: ToastProps) {
 
         <button
           type="button"
+          onPointerDown={(e) => e.stopPropagation()}
           onClick={onClose}
           aria-label={tr("common.close", "Close")}
           className="-mr-1.5 -mt-1.5 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-transform active:scale-90"
@@ -246,14 +249,17 @@ export function Toast({ toast, onClose }: ToastProps) {
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: -48, scale: 0.95 }}
               transition={SPRING_SNAPPY}
+              drag="y"
+              dragConstraints={{ top: -160, bottom: 0 }}
+              dragElastic={{ top: 0.35, bottom: 0.08 }}
+              dragSnapToOrigin
+              onDragStart={handleDragStart}
+              onDrag={handleDrag}
+              onDragEnd={handleDragEnd}
               onMouseEnter={() => setIsPaused(true)}
               onMouseLeave={() => setIsPaused(false)}
               onFocus={() => setIsPaused(true)}
               onBlur={() => setIsPaused(false)}
-              onPointerDown={onPointerDown}
-              onPointerMove={onPointerMove}
-              onPointerUp={onPointerUp}
-              onPointerCancel={onPointerUp}
               className={cardClassName}
               role={isError ? "alert" : "status"}
               aria-live={isError ? "assertive" : "polite"}

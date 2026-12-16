@@ -60,6 +60,11 @@ export function Sheet({
   const drag = useRef<{ startY: number; lastY: number; lastT: number; velocity: number } | null>(
     null,
   );
+  const springCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => {
+    springCleanupRef.current?.();
+  }, []);
 
   // Keep the sheet mounted through its exit animation.
   useEffect(() => {
@@ -147,6 +152,8 @@ export function Sheet({
     if ((event.target as HTMLElement).closest("button, a, input")) return;
     const panel = panelRef.current;
     if (!panel) return;
+    springCleanupRef.current?.();
+    springCleanupRef.current = null;
     event.currentTarget.setPointerCapture(event.pointerId);
     drag.current = {
       startY: event.clientY,
@@ -187,6 +194,27 @@ export function Sheet({
       onClose();
       return;
     }
+    if (!panel.style.transform) {
+      panel.style.transition = "";
+      return;
+    }
+    const clearSpringStyles = () => {
+      springCleanupRef.current = null;
+      panel.removeEventListener("transitionend", onTransitionEnd);
+      window.clearTimeout(fallbackTimer);
+      panel.style.transform = "";
+      panel.style.transition = "";
+    };
+    const onTransitionEnd = (ev: TransitionEvent) => {
+      if (ev.target !== panel || ev.propertyName !== "transform") return;
+      clearSpringStyles();
+    };
+    const fallbackTimer = window.setTimeout(clearSpringStyles, 500);
+    springCleanupRef.current = () => {
+      panel.removeEventListener("transitionend", onTransitionEnd);
+      window.clearTimeout(fallbackTimer);
+    };
+    panel.addEventListener("transitionend", onTransitionEnd);
     panel.style.transition = "transform 0.45s cubic-bezier(0.32, 0.72, 0, 1)";
     panel.style.transform = "translateY(0)";
   };

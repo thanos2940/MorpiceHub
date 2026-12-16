@@ -123,9 +123,9 @@ export default function DeviceFrame({
               <button
                 type="button"
                 onClick={() => setZoomed(true)}
-                className="inline-flex items-center gap-1 rounded-full bg-white/[0.06] px-2 py-0.5 text-[10px] font-semibold text-[#C8CDD5] hover:bg-white/[0.12] transition-colors"
+                className="hit-44 inline-flex items-center gap-1.5 rounded-full bg-white/[0.06] px-3 py-1 text-[11px] font-semibold text-[#C8CDD5] hover:bg-white/[0.12] transition-colors"
               >
-                <SearchIcon className="h-2.5 w-2.5" />
+                <SearchIcon className="h-3 w-3 text-accent-text" />
                 <span>{lang === "el" ? "Μεγέθυνση" : "Expand"}</span>
               </button>
             </div>
@@ -180,9 +180,9 @@ export default function DeviceFrame({
          ================================================================ */}
       {deviceType === "web" && (
         <div className="w-full max-w-xl">
-          <div className="overflow-hidden rounded-2xl sm:rounded-3xl border border-white/[0.1] bg-[#0D0F12] shadow-2xl shadow-black/60">
+          <div className="rounded-2xl sm:rounded-3xl border border-white/[0.1] bg-[#0D0F12] shadow-2xl shadow-black/60">
             {/* Desktop Window Chrome */}
-            <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] bg-[#16181B] px-3 py-2">
+            <div className="flex items-center justify-between gap-2 rounded-t-2xl sm:rounded-t-3xl border-b border-white/[0.08] bg-[#16181B] px-3 py-2">
               <div className="flex items-center gap-1.5">
                 <span className="h-2.5 w-2.5 rounded-full bg-[#FF5F56]/80" />
                 <span className="h-2.5 w-2.5 rounded-full bg-[#FFBD2E]/80" />
@@ -194,16 +194,16 @@ export default function DeviceFrame({
               <button
                 type="button"
                 onClick={() => setZoomed(true)}
-                className="inline-flex items-center gap-1 rounded-full bg-white/[0.06] px-2 py-0.5 text-[10px] font-semibold text-[#C8CDD5] hover:bg-white/[0.12] transition-colors"
+                className="hit-44 inline-flex items-center gap-1 rounded-full bg-white/[0.06] px-2.5 py-1 text-[10px] font-semibold text-[#C8CDD5] hover:bg-white/[0.12] transition-colors"
                 aria-label={lang === "el" ? "Μεγέθυνση" : "Expand"}
               >
-                <SearchIcon className="h-2.5 w-2.5" />
+                <SearchIcon className="h-3 w-3 text-accent-text" />
                 <span className="hidden sm:inline">{lang === "el" ? "Μεγέθυνση" : "Expand"}</span>
               </button>
             </div>
 
             {/* Viewport */}
-            <div className="relative w-full overflow-hidden bg-[#181A1C]">
+            <div className="relative w-full overflow-hidden rounded-b-2xl sm:rounded-b-3xl bg-[#181A1C]">
               {renderScreenContent()}
             </div>
           </div>
@@ -227,10 +227,12 @@ export default function DeviceFrame({
             <button
               type="button"
               onClick={() => setZoomed(false)}
-              className="absolute -top-3 -right-2 z-20 flex h-9 w-9 items-center justify-center rounded-full bg-[#232629] text-white border border-white/20 shadow-2xl hover:bg-[#E5A00D] hover:text-[#181A1C] transition-colors"
+              className="absolute -top-4 -right-2 z-20 flex h-11 w-11 items-center justify-center rounded-full active:scale-90"
               aria-label={lang === "el" ? "Κλείσιμο" : "Close"}
             >
-              <XIcon className="h-4 w-4" />
+              <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[#232629] text-white border border-white/20 shadow-2xl hover:bg-[#E5A00D] hover:text-[#181A1C] transition-colors">
+                <XIcon className="h-4 w-4" />
+              </span>
             </button>
             <div className="overflow-hidden rounded-2xl border border-white/15 bg-[#181A1C] shadow-2xl">
               {renderScreenContent(true)}

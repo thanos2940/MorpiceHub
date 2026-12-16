@@ -283,10 +283,10 @@ export default function StatusPage() {
             </p>
 
             {overview && (
-              <div className="mt-4 flex flex-wrap gap-2 border-t border-sep pt-3.5">
+              <div className="mt-4 flex flex-wrap gap-2 gap-y-2.5 border-t border-sep pt-3.5">
                 <Link
                   to="/admin?tab=escalations"
-                  className={`tag h-7 px-3 ${
+                  className={`tag hit-44 h-7 px-3 ${
                     overview.open_escalations > 0 ? "tag-amber" : "tag-gray"
                   }`}
                 >
@@ -294,7 +294,7 @@ export default function StatusPage() {
                 </Link>
                 <Link
                   to="/admin?tab=approvals"
-                  className={`tag h-7 px-3 ${
+                  className={`tag hit-44 h-7 px-3 ${
                     overview.pending_approvals > 0 ? "tag-orange" : "tag-gray"
                   }`}
                 >

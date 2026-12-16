@@ -52,7 +52,7 @@ export function Segmented<T extends string>({
     <div
       role="radiogroup"
       aria-label={label}
-      className={`relative grid h-11 auto-cols-fr grid-flow-col rounded-full bg-fill-2 p-[3px] ring-1 ring-inset ring-white/[0.05] ${className}`}
+      className={`relative grid min-h-[44px] auto-cols-fr grid-flow-col rounded-full bg-fill-2 p-[3px] ring-1 ring-inset ring-white/[0.05] ${className}`}
     >
       {options.map((option, index) => {
         const selected = option.value === value;
@@ -69,7 +69,7 @@ export function Segmented<T extends string>({
             whileTap={{ scale: 0.97 }}
             onClick={() => onChange(option.value)}
             onKeyDown={handleKeyDown(index)}
-            className={`relative z-10 flex min-w-0 items-center justify-center truncate rounded-full px-3 text-subhead transition-colors duration-200 ${
+            className={`relative z-10 flex min-h-[44px] min-w-0 items-center justify-center truncate rounded-full px-3 py-1.5 text-subhead transition-colors duration-200 ${
               selected ? "font-semibold text-label" : "font-medium text-label-2 hover:text-label"
             }`}
           >

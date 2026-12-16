@@ -22,7 +22,7 @@ export function Switch({
       aria-label={label}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className={`relative h-[31px] w-[51px] shrink-0 rounded-full transition-colors duration-300 ease-smooth disabled:opacity-40 ${
+      className={`hit-44 h-[31px] w-[51px] shrink-0 rounded-full transition-colors duration-300 ease-smooth disabled:opacity-40 ${
         checked ? "bg-positive" : "bg-fill-3"
       }`}
     >

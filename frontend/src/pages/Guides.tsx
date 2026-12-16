@@ -255,7 +255,11 @@ export default function GuidesPage() {
 
 function GuestBrand() {
   return (
-    <Link to="/" className="flex items-center gap-2" aria-label="MorpiceHub">
+    <Link
+      to="/"
+      className="hit-44 -ml-1.5 flex h-11 w-11 items-center justify-center rounded-full"
+      aria-label="MorpiceHub"
+    >
       <BrandMark size={32} />
     </Link>
   );
@@ -445,7 +449,7 @@ function InteractiveGuideViewer({
               </span>
               <span className="truncate text-label-2">{activePlatform.name[lang]}</span>
             </div>
-            <div className="-my-1.5 mt-1 flex gap-1.5">
+            <div className="-my-2.5 mt-0.5 flex gap-2">
               {activePlatform.steps.map((_, idx) => (
                 <button
                   key={idx}
@@ -453,11 +457,11 @@ function InteractiveGuideViewer({
                   onClick={() => setActiveStepIndex(idx)}
                   aria-label={t("guides.stepOf", { current: idx + 1, total: totalSteps })}
                   aria-current={idx === safeStepIndex ? "step" : undefined}
-                  className="flex-1 py-2.5"
+                  className="flex min-h-[44px] flex-1 items-center"
                 >
                   <span
                     className={[
-                      "block h-1.5 rounded-full transition-colors duration-500",
+                      "block h-[5px] w-full rounded-full transition-colors duration-500",
                       idx <= safeStepIndex ? "bg-accent" : "bg-fill-2",
                       idx < safeStepIndex ? "opacity-60" : "",
                     ].join(" ")}

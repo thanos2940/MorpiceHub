@@ -18,3 +18,11 @@ export function isStandalone(): boolean {
 export function isTouchDevice(): boolean {
   return typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
 }
+
+const MODAL_SELECTOR = '[role="dialog"], [role="alertdialog"], [aria-modal="true"]';
+
+/** True while a modal sheet, alert dialog, or lightbox owns the screen. */
+export function isModalOpen(): boolean {
+  if (typeof document === "undefined") return false;
+  return Boolean(document.querySelector(MODAL_SELECTOR));
+}
