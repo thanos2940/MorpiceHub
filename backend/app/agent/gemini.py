@@ -14,7 +14,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -342,13 +342,15 @@ class GeminiClient:
         tools: list[dict] | None = None,
         previous_interaction_id: str | None = None,
         thinking_level: str | None = None,
+        fallback_input_builder: Callable[[], str | list[dict]] | None = None,
     ) -> AsyncIterator[Event]:
         """Run one interaction, yielding text/thinking events as they arrive.
 
         Tries each configured model in turn on HTTP 429, 500, 503, or
         model-not-found 404 before any ``text`` token is emitted. Drops
         ``previous_interaction_id`` when switching to a fallback model so
-        cross-model state cannot reject the retry.
+        cross-model state cannot reject the retry; if ``fallback_input_builder``
+        is supplied, invokes it lazily on that failover to rebuild context.
 
         Always finishes with exactly one ``complete`` or ``error`` event.
         """
@@ -368,15 +370,25 @@ class GeminiClient:
             effective_thinking = thinking_level or settings.gemini_thinking_level
             last_error: Event | None = None
             last_fallback_reason: str | None = None
+            fallback_input: str | list[dict] | None = None
 
             for position, model in enumerate(self.models):
                 emitted = False
                 should_fallback = False
                 active_prev_id = previous_interaction_id if position == 0 else None
+                active_input = user_input
+                if (
+                    position > 0
+                    and previous_interaction_id
+                    and fallback_input_builder is not None
+                ):
+                    if fallback_input is None:
+                        fallback_input = fallback_input_builder()
+                    active_input = fallback_input
 
                 async for event in self._stream_once(
                     model=model,
-                    user_input=user_input,
+                    user_input=active_input,
                     system_instruction=system_instruction,
                     tools=tools,
                     previous_interaction_id=active_prev_id,

@@ -185,6 +185,623 @@ async def test_gemini_model_fallback_drops_previous_interaction_id(status_code: 
 
 @pytest.mark.asyncio
 @respx.mock
+@pytest.mark.parametrize("status_code", [429, 500, 503, 404])
+async def test_gemini_fallback_input_builder_invoked_lazily_only_on_failover(status_code: int):
+    client = GeminiClient()
+    client.api_key = "test-key"
+    client.models = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+
+    # 1. Primary success: builder must NOT be invoked.
+    primary_calls = 0
+
+    def primary_builder():
+        nonlocal primary_calls
+        primary_calls += 1
+        return [{"type": "user_input", "content": [{"type": "text", "text": "rebuilt"}]}]
+
+    respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(
+            200,
+            content=sse(
+                {"event_type": "interaction.created", "id": "int_primary_ok"},
+                {"event_type": "step.delta", "index": 0, "delta": {"text": "Primary OK"}},
+                {
+                    "event_type": "interaction.completed",
+                    "interaction": {"id": "int_primary_ok", "status": "completed", "steps": []},
+                },
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+    ok_events = [
+        ev
+        async for ev in client.stream(
+            user_input="hello",
+            previous_interaction_id="prev_ok",
+            fallback_input_builder=primary_builder,
+        )
+    ]
+    assert primary_calls == 0
+    assert ok_events[-1].kind == "complete"
+    respx.clear()
+
+    # 2. Failover dropping previous_interaction_id: builder invoked once and rebuilt payload sent.
+    rebuilt_payload = [
+        {"type": "user_input", "content": [{"type": "text", "text": "Earlier"}]},
+        {"type": "model_output", "content": [{"type": "text", "text": "Reply"}]},
+        {"type": "user_input", "content": [{"type": "text", "text": "hello"}]},
+    ]
+    fb_calls = 0
+
+    def fb_builder():
+        nonlocal fb_calls
+        fb_calls += 1
+        return rebuilt_payload
+
+    err_body = (
+        {"error": {"message": "Model gemini-3.5-flash-lite not found"}}
+        if status_code == 404
+        else {"error": {"message": "overloaded"}}
+    )
+    route = respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(status_code, json=err_body),
+            httpx.Response(
+                200,
+                content=sse(
+                    {"event_type": "interaction.created", "id": "int_fb_built"},
+                    {"event_type": "step.delta", "index": 0, "delta": {"text": "Built OK"}},
+                    {
+                        "event_type": "interaction.completed",
+                        "interaction": {"id": "int_fb_built", "status": "completed", "steps": []},
+                    },
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    fb_events = [
+        ev
+        async for ev in client.stream(
+            user_input="hello",
+            previous_interaction_id="prev_int_drop",
+            fallback_input_builder=fb_builder,
+        )
+    ]
+    assert fb_calls == 1
+    assert route.call_count == 2
+    first_req = json.loads(route.calls[0].request.content)
+    second_req = json.loads(route.calls[1].request.content)
+    assert first_req["input"] == "hello"
+    assert first_req["previous_interaction_id"] == "prev_int_drop"
+    assert second_req["input"] == rebuilt_payload
+    assert "previous_interaction_id" not in second_req
+    assert fb_events[-1].kind == "complete"
+    assert fb_events[-1].result.interaction_id == "int_fb_built"
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize("status_code", [429, 500, 503, 404])
+async def test_run_turn_multi_turn_failover_rebuilds_history(
+    monkeypatch, viewer: User, db: Session, status_code: int
+):
+    monkeypatch.setattr(
+        loop_module.gemini,
+        "models",
+        ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+    )
+
+    conv = Conversation(
+        user_id=viewer.id or 1,
+        title="Multi-turn Failover",
+        gemini_interaction_id="prev_turn_1",
+    )
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+
+    db.add(Message(conversation_id=conv.id or 1, role=MessageRole.USER, content="Do you have Severance?"))
+    db.add(Message(conversation_id=conv.id or 1, role=MessageRole.ASSISTANT, content="Yes, Season 1 is available."))
+    db.commit()
+
+    err_body = (
+        {"error": {"message": "Model gemini-3.5-flash-lite not found"}}
+        if status_code == 404
+        else {"error": {"message": "rate limited"}}
+    )
+    route = respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(status_code, json=err_body),
+            httpx.Response(
+                200,
+                content=sse(
+                    {"event_type": "interaction.created", "id": f"int_fb_{status_code}"},
+                    {"event_type": "step.delta", "index": 0, "delta": {"text": "Season 2 is also available."}},
+                    {
+                        "event_type": "interaction.completed",
+                        "interaction": {"id": f"int_fb_{status_code}", "status": "completed", "steps": []},
+                    },
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    ctx = ToolContext(user=viewer, session=db, conversation_id=conv.id)
+    events = [ev async for ev in loop_module.run_turn(ctx, conv, "What about Season 2?")]
+
+    assert route.call_count == 2
+    first_req = json.loads(route.calls[0].request.content)
+    second_req = json.loads(route.calls[1].request.content)
+    assert first_req["previous_interaction_id"] == "prev_turn_1"
+    assert first_req["input"] == "What about Season 2?"
+    assert "previous_interaction_id" not in second_req
+    assert second_req["input"] == [
+        {"type": "user_input", "content": [{"type": "text", "text": "Do you have Severance?"}]},
+        {"type": "model_output", "content": [{"type": "text", "text": "Yes, Season 1 is available."}]},
+        {"type": "user_input", "content": [{"type": "text", "text": "What about Season 2?"}]},
+    ]
+    assert any(e.get("type") == "text" and "Season 2" in e.get("text", "") for e in events)
+    db.refresh(conv)
+    assert conv.gemini_interaction_id == f"int_fb_{status_code}"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_run_turn_primary_success_skips_transcript_rebuild(
+    monkeypatch, viewer: User, db: Session
+):
+    monkeypatch.setattr(
+        loop_module.gemini,
+        "models",
+        ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+    )
+    rebuild_calls = 0
+    orig_rebuild = loop_module._build_stale_retry_input
+
+    def spy_rebuild(*args, **kwargs):
+        nonlocal rebuild_calls
+        rebuild_calls += 1
+        return orig_rebuild(*args, **kwargs)
+
+    monkeypatch.setattr(loop_module, "_build_stale_retry_input", spy_rebuild)
+
+    conv = Conversation(
+        user_id=viewer.id or 1,
+        title="Normal Turn",
+        gemini_interaction_id="prev_normal_1",
+    )
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+    db.add(Message(conversation_id=conv.id or 1, role=MessageRole.USER, content="Hi"))
+    db.add(Message(conversation_id=conv.id or 1, role=MessageRole.ASSISTANT, content="Hello!"))
+    db.commit()
+
+    respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(
+            200,
+            content=sse(
+                {"event_type": "interaction.created", "id": "int_normal_2"},
+                {"event_type": "step.delta", "index": 0, "delta": {"text": "All good."}},
+                {
+                    "event_type": "interaction.completed",
+                    "interaction": {"id": "int_normal_2", "status": "completed", "steps": []},
+                },
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+
+    ctx = ToolContext(user=viewer, session=db, conversation_id=conv.id)
+    events = [ev async for ev in loop_module.run_turn(ctx, conv, "Still good?")]
+    assert rebuild_calls == 0
+    assert any(e.get("type") == "text" and e.get("text") == "All good." for e in events)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_run_turn_mid_turn_tool_failover_wraps_all_tool_results(
+    monkeypatch, viewer: User, db: Session
+):
+    monkeypatch.setattr(
+        loop_module.gemini,
+        "models",
+        ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+    )
+
+    async def fake_check_media(ctx, **kwargs):
+        return {"found": True, "title": kwargs.get("title", "Dune")}
+
+    async def fake_playback(ctx, **kwargs):
+        return {"streams": [{"title": "Dune", "state": "playing"}]}
+
+    monkeypatch.setitem(READ_HANDLERS, "check_media", fake_check_media)
+    monkeypatch.setitem(READ_HANDLERS, "get_my_playback", fake_playback)
+
+    conv = Conversation(
+        user_id=viewer.id or 1,
+        title="Tool Failover",
+        gemini_interaction_id="prev_tool_0",
+    )
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+    db.add(Message(conversation_id=conv.id or 1, role=MessageRole.USER, content="Earlier question"))
+    db.add(Message(conversation_id=conv.id or 1, role=MessageRole.ASSISTANT, content="Earlier reply"))
+    db.commit()
+
+    route = respx.post(ENDPOINT).mock(
+        side_effect=[
+            # Round 0: primary requests check_media
+            httpx.Response(
+                200,
+                content=sse(
+                    {"event_type": "interaction.created", "id": "int_tool_r0"},
+                    {
+                        "event_type": "interaction.completed",
+                        "interaction": {
+                            "id": "int_tool_r0",
+                            "status": "requires_action",
+                            "steps": [
+                                {
+                                    "type": "function_call",
+                                    "id": "c_r0",
+                                    "name": "check_media",
+                                    "arguments": {"title": "Dune"},
+                                }
+                            ],
+                        },
+                    },
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            # Round 1: primary requests get_my_playback
+            httpx.Response(
+                200,
+                content=sse(
+                    {"event_type": "interaction.created", "id": "int_tool_r1"},
+                    {
+                        "event_type": "interaction.completed",
+                        "interaction": {
+                            "id": "int_tool_r1",
+                            "status": "requires_action",
+                            "steps": [
+                                {
+                                    "type": "function_call",
+                                    "id": "c_r1",
+                                    "name": "get_my_playback",
+                                    "arguments": {},
+                                }
+                            ],
+                        },
+                    },
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            # Round 2: primary returns 503 -> fallback synthesizes answer
+            httpx.Response(503, json={"error": {"message": "service unavailable"}}),
+            httpx.Response(
+                200,
+                content=sse(
+                    {"event_type": "interaction.created", "id": "int_tool_fb"},
+                    {"event_type": "step.delta", "index": 0, "delta": {"text": "Dune is available and playing."}},
+                    {
+                        "event_type": "interaction.completed",
+                        "interaction": {"id": "int_tool_fb", "status": "completed", "steps": []},
+                    },
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    ctx = ToolContext(user=viewer, session=db, conversation_id=conv.id)
+    events = [ev async for ev in loop_module.run_turn(ctx, conv, "Check Dune status and playback")]
+
+    assert route.call_count == 4
+    failed_primary = json.loads(route.calls[2].request.content)
+    fallback_req = json.loads(route.calls[3].request.content)
+
+    # Primary on round 2 tried bare function_result with previous_interaction_id
+    assert failed_primary["previous_interaction_id"] == "int_tool_r1"
+    assert isinstance(failed_primary["input"], list)
+    assert failed_primary["input"][0]["type"] == "function_result"
+
+    # Fallback dropped previous_interaction_id and sent wrapped steps (no bare function_result)
+    assert "previous_interaction_id" not in fallback_req
+    fb_steps = fallback_req["input"]
+    assert isinstance(fb_steps, list)
+    assert all(step.get("type") in {"user_input", "model_output"} for step in fb_steps)
+    assert fb_steps[0] == {"type": "user_input", "content": [{"type": "text", "text": "Earlier question"}]}
+    assert fb_steps[1] == {"type": "model_output", "content": [{"type": "text", "text": "Earlier reply"}]}
+    last_step = fb_steps[2]
+    assert last_step["type"] == "user_input"
+    texts = [part["text"] for part in last_step["content"] if part.get("type") == "text"]
+    assert "Check Dune status and playback" in texts
+    tool_summary = next(t for t in texts if t.startswith("[Tool results from this turn]"))
+    assert "check_media" in tool_summary
+    assert "get_my_playback" in tool_summary
+
+    assert any(e.get("type") == "text" and "Dune is available" in e.get("text", "") for e in events)
+    db.refresh(conv)
+    assert conv.gemini_interaction_id == "int_tool_fb"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_run_turn_multimodal_image_failover_round_0_and_round_1(
+    monkeypatch, viewer: User, db: Session
+):
+    monkeypatch.setattr(
+        loop_module.gemini,
+        "models",
+        ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+    )
+    img_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfailover-img").decode("ascii")
+    image = {"data": img_b64, "mime_type": "image/png"}
+
+    # Round 0 failover with attached image
+    conv0 = Conversation(user_id=viewer.id or 1, title="Img R0", gemini_interaction_id="prev_img_0")
+    db.add(conv0)
+    db.commit()
+    db.refresh(conv0)
+    db.add(Message(conversation_id=conv0.id or 1, role=MessageRole.USER, content="My TV shows an error"))
+    db.add(Message(conversation_id=conv0.id or 1, role=MessageRole.ASSISTANT, content="Send a screenshot."))
+    db.commit()
+
+    route0 = respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(429, json={"error": {"message": "quota"}}),
+            httpx.Response(
+                200,
+                content=sse(
+                    {"event_type": "interaction.created", "id": "int_img_r0_fb"},
+                    {"event_type": "step.delta", "index": 0, "delta": {"text": "I see the error code."}},
+                    {
+                        "event_type": "interaction.completed",
+                        "interaction": {"id": "int_img_r0_fb", "status": "completed", "steps": []},
+                    },
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    ctx0 = ToolContext(user=viewer, session=db, conversation_id=conv0.id)
+    events0 = [ev async for ev in loop_module.run_turn(ctx0, conv0, "Here it is", image=image)]
+    assert route0.call_count == 2
+    fb0 = json.loads(route0.calls[1].request.content)
+    assert "previous_interaction_id" not in fb0
+    assert fb0["input"][-1]["type"] == "user_input"
+    img_parts_0 = [p for p in fb0["input"][-1]["content"] if p.get("type") == "image"]
+    assert len(img_parts_0) == 1
+    assert img_parts_0[0]["data"] == img_b64
+    assert any(e.get("type") == "text" and "error code" in e.get("text", "") for e in events0)
+    respx.clear()
+
+    # Round 1 failover after tool execution with attached image
+    async def fake_check_media(ctx, **kwargs):
+        return {"found": True, "title": "Matrix"}
+
+    monkeypatch.setitem(READ_HANDLERS, "check_media", fake_check_media)
+
+    conv1 = Conversation(user_id=viewer.id or 1, title="Img R1", gemini_interaction_id="prev_img_1")
+    db.add(conv1)
+    db.commit()
+    db.refresh(conv1)
+
+    route1 = respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                content=sse(
+                    {"event_type": "interaction.created", "id": "int_img_r1_call"},
+                    {
+                        "event_type": "interaction.completed",
+                        "interaction": {
+                            "id": "int_img_r1_call",
+                            "status": "requires_action",
+                            "steps": [
+                                {
+                                    "type": "function_call",
+                                    "id": "c_img",
+                                    "name": "check_media",
+                                    "arguments": {"title": "Matrix"},
+                                }
+                            ],
+                        },
+                    },
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            httpx.Response(503, json={"error": {"message": "overloaded"}}),
+            httpx.Response(
+                200,
+                content=sse(
+                    {"event_type": "interaction.created", "id": "int_img_r1_fb"},
+                    {"event_type": "step.delta", "index": 0, "delta": {"text": "Matrix matches your screenshot."}},
+                    {
+                        "event_type": "interaction.completed",
+                        "interaction": {"id": "int_img_r1_fb", "status": "completed", "steps": []},
+                    },
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    ctx1 = ToolContext(user=viewer, session=db, conversation_id=conv1.id)
+    events1 = [ev async for ev in loop_module.run_turn(ctx1, conv1, "Find this movie", image=image)]
+    assert route1.call_count == 3
+    fb1 = json.loads(route1.calls[2].request.content)
+    assert "previous_interaction_id" not in fb1
+    last_step_1 = fb1["input"][-1]
+    assert last_step_1["type"] == "user_input"
+    img_parts_1 = [p for p in last_step_1["content"] if p.get("type") == "image"]
+    text_parts_1 = [p["text"] for p in last_step_1["content"] if p.get("type") == "text"]
+    assert len(img_parts_1) == 1
+    assert img_parts_1[0]["data"] == img_b64
+    assert "Find this movie" in text_parts_1
+    assert any("[Tool results from this turn]" in t and "Matrix" in t for t in text_parts_1)
+    assert any(e.get("type") == "text" and "Matrix matches" in e.get("text", "") for e in events1)
+
+    # Image data must never be persisted in SQLite
+    all_msgs = db.exec(select(Message).where(Message.conversation_id.in_([conv0.id, conv1.id]))).all()
+    assert all(img_b64 not in (m.content or "") for m in all_msgs)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_run_turn_max_rounds_wrapup_failover_and_stale_interaction_recovery(
+    monkeypatch, viewer: User, db: Session
+):
+    monkeypatch.setattr(loop_module, "MAX_TOOL_ROUNDS", 2)
+    monkeypatch.setattr(
+        loop_module.gemini,
+        "models",
+        ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+    )
+
+    async def fake_check_media(ctx, **kwargs):
+        return {"found": True, "title": kwargs.get("title")}
+
+    monkeypatch.setitem(READ_HANDLERS, "check_media", fake_check_media)
+
+    def _tool_round_response(int_id: str, call_id: str, title: str) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=sse(
+                {"event_type": "interaction.created", "id": int_id},
+                {
+                    "event_type": "interaction.completed",
+                    "interaction": {
+                        "id": int_id,
+                        "status": "requires_action",
+                        "steps": [
+                            {
+                                "type": "function_call",
+                                "id": call_id,
+                                "name": "check_media",
+                                "arguments": {"title": title},
+                            }
+                        ],
+                    },
+                },
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    # 1. Model failover during max-rounds wrap-up
+    conv_fb = Conversation(user_id=viewer.id or 1, title="Wrapup Failover")
+    db.add(conv_fb)
+    db.commit()
+    db.refresh(conv_fb)
+
+    route_fb = respx.post(ENDPOINT).mock(
+        side_effect=[
+            _tool_round_response("int_w_r0", "c_w0", "Dune"),
+            _tool_round_response("int_w_r1", "c_w1", "Arrival"),
+            # Wrap-up call hits 503 on primary -> fails over with rebuilt transcript
+            httpx.Response(503, json={"error": {"message": "overloaded"}}),
+            httpx.Response(
+                200,
+                content=sse(
+                    {"event_type": "interaction.created", "id": "int_w_fb"},
+                    {"event_type": "step.delta", "index": 0, "delta": {"text": "Both Dune and Arrival are available."}},
+                    {
+                        "event_type": "interaction.completed",
+                        "interaction": {"id": "int_w_fb", "status": "completed", "steps": []},
+                    },
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    viewer.locale = "en"
+    ctx_fb = ToolContext(user=viewer, session=db, conversation_id=conv_fb.id)
+    events_fb = [ev async for ev in loop_module.run_turn(ctx_fb, conv_fb, "Check Dune and Arrival")]
+    assert route_fb.call_count == 4
+    wrap_fb_req = json.loads(route_fb.calls[3].request.content)
+    assert "previous_interaction_id" not in wrap_fb_req
+    assert "tools" not in wrap_fb_req
+    wrap_fb_texts = [p["text"] for p in wrap_fb_req["input"][-1]["content"] if p.get("type") == "text"]
+    assert "Check Dune and Arrival" in wrap_fb_texts
+    assert any("Dune" in t and "Arrival" in t for t in wrap_fb_texts if "[Tool results from this turn]" in t)
+    assert "".join(e["text"] for e in events_fb if e.get("type") == "text") == "Both Dune and Arrival are available."
+    db.refresh(conv_fb)
+    assert conv_fb.gemini_interaction_id == "int_w_fb"
+    respx.clear()
+
+    # 2. stale_interaction during max-rounds wrap-up retries once and synthesizes answer
+    conv_stale = Conversation(user_id=viewer.id or 1, title="Wrapup Stale")
+    db.add(conv_stale)
+    db.commit()
+    db.refresh(conv_stale)
+
+    route_stale = respx.post(ENDPOINT).mock(
+        side_effect=[
+            _tool_round_response("int_s_r0", "c_s0", "Alien"),
+            _tool_round_response("int_s_r1", "c_s1", "Aliens"),
+            # Wrap-up call gets stale_interaction (404 interaction not found)
+            httpx.Response(404, text="Interaction not found"),
+            # Retry without previous_interaction_id succeeds
+            httpx.Response(
+                200,
+                content=sse(
+                    {"event_type": "interaction.created", "id": "int_s_recovered"},
+                    {"event_type": "step.delta", "index": 0, "delta": {"text": "Alien and Aliens are both on Plex."}},
+                    {
+                        "event_type": "interaction.completed",
+                        "interaction": {"id": "int_s_recovered", "status": "completed", "steps": []},
+                    },
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    ctx_stale = ToolContext(user=viewer, session=db, conversation_id=conv_stale.id)
+    events_stale = [ev async for ev in loop_module.run_turn(ctx_stale, conv_stale, "Check Alien and Aliens")]
+    assert route_stale.call_count == 4
+    wrap_retry_req = json.loads(route_stale.calls[3].request.content)
+    assert "previous_interaction_id" not in wrap_retry_req
+    assert "tools" not in wrap_retry_req
+    wrap_retry_texts = [p["text"] for p in wrap_retry_req["input"][-1]["content"] if p.get("type") == "text"]
+    assert "Check Alien and Aliens" in wrap_retry_texts
+    assert any("Alien" in t and "Aliens" in t for t in wrap_retry_texts if "[Tool results from this turn]" in t)
+    assert "".join(e["text"] for e in events_stale if e.get("type") == "text") == "Alien and Aliens are both on Plex."
+    db.refresh(conv_stale)
+    assert conv_stale.gemini_interaction_id == "int_s_recovered"
+    respx.clear()
+
+    # 3. Double stale_interaction during wrap-up falls back cleanly to localized text (no infinite loop)
+    conv_dbl = Conversation(user_id=viewer.id or 1, title="Wrapup Double Stale")
+    db.add(conv_dbl)
+    db.commit()
+    db.refresh(conv_dbl)
+
+    respx.post(ENDPOINT).mock(
+        side_effect=[
+            _tool_round_response("int_d_r0", "c_d0", "Heat"),
+            _tool_round_response("int_d_r1", "c_d1", "Thief"),
+            httpx.Response(404, text="Interaction not found"),
+            httpx.Response(404, text="Interaction not found"),
+        ]
+    )
+    ctx_dbl = ToolContext(user=viewer, session=db, conversation_id=conv_dbl.id)
+    events_dbl = [ev async for ev in loop_module.run_turn(ctx_dbl, conv_dbl, "Check Heat and Thief")]
+    full_text_dbl = "".join(e["text"] for e in events_dbl if e.get("type") == "text")
+    assert "couldn't get to a clear answer" in full_text_dbl
+    db.refresh(conv_dbl)
+    assert conv_dbl.gemini_interaction_id is None
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_gemini_emits_thinking_events_without_leaking_into_text():
     client = GeminiClient()
     client.api_key = "test-key"

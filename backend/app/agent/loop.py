@@ -222,14 +222,29 @@ def _normalize_call_args(value: Any) -> Any:
     return value
 
 
+def _append_user_parts(steps: list[dict], parts: list[dict]) -> None:
+    """Append content parts to the trailing ``user_input`` step or start a new one."""
+    if not parts:
+        return
+    if steps and steps[-1]["type"] == "user_input":
+        steps[-1]["content"].extend(parts)
+    else:
+        steps.append({"type": "user_input", "content": list(parts)})
+
+
 def _build_stale_retry_input(
     session: Session,
     conversation_id: int | None,
     current_input: str | list[dict],
     *,
     exclude_message_id: int | None = None,
+    fallback_prompt: str | None = None,
+    image: dict[str, str] | None = None,
 ) -> list[dict]:
-    """Rebuild May 2026 ``steps`` (user_input / model_output) from up to 12 DB messages."""
+    """Rebuild May 2026 ``steps`` (user_input / model_output) from up to 12 DB messages.
+
+    Shared by both ``stale_interaction`` retries and model-failover context rebuilds.
+    """
     steps: list[dict] = []
     if conversation_id:
         stmt = select(Message).where(Message.conversation_id == conversation_id)
@@ -249,15 +264,23 @@ def _build_stale_retry_input(
             else:
                 steps.append({"type": step_type, "content": [part]})
 
+    if fallback_prompt:
+        _append_user_parts(steps, [{"type": "text", "text": fallback_prompt}])
+
+    if image:
+        _append_user_parts(
+            steps,
+            [
+                {
+                    "type": "image",
+                    "data": image["data"],
+                    "mime_type": image["mime_type"],
+                }
+            ],
+        )
+
     if isinstance(current_input, str):
-        tail_step = {
-            "type": "user_input",
-            "content": [{"type": "text", "text": current_input}],
-        }
-        if steps and steps[-1]["type"] == "user_input":
-            steps[-1]["content"].extend(tail_step["content"])
-        else:
-            steps.append(tail_step)
+        _append_user_parts(steps, [{"type": "text", "text": current_input}])
     elif isinstance(current_input, list):
         has_user_steps = any(
             isinstance(item, dict) and item.get("type") == "user_input"
@@ -267,27 +290,17 @@ def _build_stale_retry_input(
             for item in current_input:
                 if not isinstance(item, dict):
                     continue
-                if (
-                    item.get("type") == "user_input"
-                    and steps
-                    and steps[-1]["type"] == "user_input"
-                    and isinstance(item.get("content"), list)
+                if item.get("type") == "user_input" and isinstance(
+                    item.get("content"), list
                 ):
-                    steps[-1]["content"].extend(item["content"])
+                    _append_user_parts(steps, list(item["content"]))
                 else:
-                    steps.append(item)
+                    steps.append(dict(item))
         else:
             summary = "[Tool results from this turn]\n" + json.dumps(
                 current_input, ensure_ascii=False
             )
-            tail_step = {
-                "type": "user_input",
-                "content": [{"type": "text", "text": summary}],
-            }
-            if steps and steps[-1]["type"] == "user_input":
-                steps[-1]["content"].extend(tail_step["content"])
-            else:
-                steps.append(tail_step)
+            _append_user_parts(steps, [{"type": "text", "text": summary}])
 
     return steps
 
@@ -413,6 +426,7 @@ async def run_turn(
     seen_options: set[str] = set()
     confirmations_summary: list[dict[str, Any]] = []
     tool_trace: list[dict] = []
+    turn_tool_results: list[dict] = []
     seen_calls: set[tuple[str, str]] = set()
     confirmation_emitted = False
     last_confirm_button_label: str | None = None
@@ -421,8 +435,30 @@ async def run_turn(
     awaiting_function_results = False
     turn_finished = False
 
+    round_index = 0
+
+    def _build_fallback_input() -> list[dict]:
+        if round_index == 0:
+            return _build_stale_retry_input(
+                session,
+                conversation.id,
+                current_input,
+                exclude_message_id=persisted_user_msg_id,
+            )
+        return _build_stale_retry_input(
+            session,
+            conversation.id,
+            turn_tool_results or current_input,
+            exclude_message_id=None,
+            fallback_prompt=(
+                prompt_text
+                if (persisted_user_msg_id is None or not conversation.id)
+                else None
+            ),
+            image=image,
+        )
+
     try:
-        round_index = 0
         while round_index < MAX_TOOL_ROUNDS:
             result = None
             retry_stale = False
@@ -432,6 +468,7 @@ async def run_turn(
                 system_instruction=system_instruction,
                 tools=tools,
                 previous_interaction_id=conversation.gemini_interaction_id,
+                fallback_input_builder=_build_fallback_input,
             ):
                 if event.kind == "text":
                     collected_text.append(event.text)
@@ -452,12 +489,7 @@ async def run_turn(
                             conversation.id,
                         )
                         conversation.gemini_interaction_id = None
-                        current_input = _build_stale_retry_input(
-                            session,
-                            conversation.id,
-                            current_input,
-                            exclude_message_id=persisted_user_msg_id,
-                        )
+                        current_input = _build_fallback_input()
                         break
                     err_code = (
                         "assistant_error"
@@ -601,7 +633,9 @@ async def run_turn(
                     }
 
                 yield {"type": "tool", "name": call.name, "status": "done"}
-                outputs.append(function_result_payload(call, output))
+                result_item = function_result_payload(call, output)
+                outputs.append(result_item)
+                turn_tool_results.append(result_item)
 
             current_input = outputs
             round_index += 1
@@ -610,24 +644,47 @@ async def run_turn(
             # Give the model one final tool-less turn to synthesize an answer from
             # the tool results already gathered instead of throwing them away.
             wrap_result = None
-            async for event in gemini.stream(
-                user_input=current_input,
-                system_instruction=system_instruction,
-                tools=None,
-                previous_interaction_id=conversation.gemini_interaction_id,
-            ):
-                if event.kind == "text":
-                    collected_text.append(event.text)
-                    yield {"type": "text", "text": event.text}
-                elif event.kind == "thinking":
-                    yield {"type": "thinking"}
-                elif event.kind == "error":
-                    if event.text == "stale_interaction":
-                        conversation.gemini_interaction_id = None
-                    wrap_result = None
+            wrap_input: str | list[dict] = current_input
+            wrap_stale_retried = False
+            while True:
+                retry_wrap_stale = False
+                async for event in gemini.stream(
+                    user_input=wrap_input,
+                    system_instruction=system_instruction,
+                    tools=None,
+                    previous_interaction_id=conversation.gemini_interaction_id,
+                    fallback_input_builder=_build_fallback_input,
+                ):
+                    if event.kind == "text":
+                        collected_text.append(event.text)
+                        yield {"type": "text", "text": event.text}
+                    elif event.kind == "thinking":
+                        yield {"type": "thinking"}
+                    elif event.kind == "error":
+                        if (
+                            event.text == "stale_interaction"
+                            and conversation.gemini_interaction_id
+                            and not wrap_stale_retried
+                        ):
+                            wrap_stale_retried = True
+                            retry_wrap_stale = True
+                            log.info(
+                                "Clearing stale interaction_id %s for conversation %s during wrap-up and retrying from DB transcript",
+                                conversation.gemini_interaction_id,
+                                conversation.id,
+                            )
+                            conversation.gemini_interaction_id = None
+                            wrap_input = _build_fallback_input()
+                            break
+                        if event.text == "stale_interaction":
+                            conversation.gemini_interaction_id = None
+                        wrap_result = None
+                        break
+                    elif event.kind == "complete":
+                        wrap_result = event.result
+
+                if not retry_wrap_stale:
                     break
-                elif event.kind == "complete":
-                    wrap_result = event.result
 
             awaiting_function_results = False
             if wrap_result is not None and wrap_result.interaction_id:
