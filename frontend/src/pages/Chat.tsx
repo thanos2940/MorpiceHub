@@ -12,7 +12,7 @@ import {
   useState,
   type ClipboardEvent,
 } from "react";
-import { motion } from "framer-motion";
+import { m } from "framer-motion";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useNavigationType } from "react-router-dom";
 
@@ -1030,8 +1030,6 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       setShowHistory(false);
       followRef.current = true;
       warmMarkdown();
-    warmChatWidgets();
-    warmConfirmationCards();
       warmChatWidgets();
       warmConfirmationCards();
 
@@ -1137,6 +1135,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     setLoadingConversation(true);
     ensureChatHistoryEntry();
     warmMarkdown();
+    warmChatWidgets();
+    warmConfirmationCards();
     try {
       const conversation = await api.conversation(id);
       if (openConversationSeqRef.current !== requestSeq) return;
@@ -2582,7 +2582,7 @@ export const MessageBubble = memo(function MessageBubble({
 
   if (message.role === "user") {
     return (
-      <motion.div
+      <m.div
         initial={{ opacity: 0, y: 10, scale: 0.96 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={SPRING_SNAPPY}
@@ -2612,7 +2612,7 @@ export const MessageBubble = memo(function MessageBubble({
             {message.content}
           </div>
         )}
-      </motion.div>
+      </m.div>
     );
   }
 
@@ -2637,7 +2637,7 @@ export const MessageBubble = memo(function MessageBubble({
   const showCopy = Boolean(cleanContent) && !(isLatestAssistant && isBusy);
 
   return (
-    <motion.div
+    <m.div
       initial={{ opacity: 0, y: 8 }}
       animate={{ opacity: 1, y: 0 }}
       transition={SPRING_SNAPPY}
@@ -2792,7 +2792,7 @@ export const MessageBubble = memo(function MessageBubble({
           />
         </Suspense>
       ))}
-    </motion.div>
+    </m.div>
   );
 });
 

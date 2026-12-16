@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { motion } from "framer-motion";
+import { m } from "framer-motion";
 
 export const SPRING_SNAPPY = {
   type: "spring" as const,
@@ -55,14 +55,14 @@ export function StaggerItem({
   className?: string;
 }) {
   return (
-    <motion.div
+    <m.div
       initial={{ opacity: 0, y: 10 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.32, delay: staggerDelay(index), ease: EASE_OUT }}
       className={className}
     >
       {children}
-    </motion.div>
+    </m.div>
   );
 }
 
@@ -90,7 +90,7 @@ export function AnimatedProgress({
       aria-label={ariaLabel}
       className={`progress relative ${className}`}
     >
-      <motion.div
+      <m.div
         initial={{ scaleX: 0 }}
         animate={{ scaleX: clamped / 100 }}
         transition={SPRING_GENTLE}
@@ -102,7 +102,7 @@ export function AnimatedProgress({
             className="pointer-events-none absolute inset-0 animate-shimmer bg-gradient-to-r from-transparent via-white/25 to-transparent"
           />
         )}
-      </motion.div>
+      </m.div>
     </div>
   );
 }

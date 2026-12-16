@@ -256,13 +256,9 @@ async def _async_true():
 
 
 def test_greek_i18n_disambiguates_queued_held_stalled_and_has_new_item_statuses():
-    i18n_path = Path(__file__).resolve().parents[2] / "frontend" / "src" / "i18n.ts"
-    content = i18n_path.read_text(encoding="utf-8")
-
-    # Split into EN and EL sections
-    el_idx = content.index("const el: typeof en = {")
-    en_part = content[:el_idx]
-    el_part = content[el_idx:]
+    frontend_src = Path(__file__).resolve().parents[2] / "frontend" / "src"
+    en_part = (frontend_src / "locales" / "en.ts").read_text(encoding="utf-8")
+    el_part = (frontend_src / "i18n.ts").read_text(encoding="utf-8")
 
     # Queued, held, and stalled keys in Greek must never reuse "Σε αναμονή"
     assert 'stateStalled: "Σε αναμονή"' not in el_part

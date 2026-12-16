@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
-import { AnimatePresence, motion, type PanInfo } from "framer-motion";
+import { AnimatePresence, m, type PanInfo } from "framer-motion";
 
 import { haptic } from "../utils/haptics";
 import { SPRING_SNAPPY } from "./Motion";
@@ -252,7 +252,7 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
       </div>
       {!isPersistent &&
         (canPortal && !isPaused ? (
-          <motion.span
+          <m.span
             key={`bar-${item.id}-${activeDurationSec}`}
             aria-hidden="true"
             initial={{ scaleX: progressScale }}
@@ -279,7 +279,7 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
       {canPortal ? (
         <AnimatePresence mode="wait">
           {toast && (
-            <motion.div
+            <m.div
               key={toast.id}
               initial={{ opacity: 0, y: -48, scale: 0.95 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -301,7 +301,7 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
               aria-live={isError ? "assertive" : "polite"}
             >
               {renderToastBody(toast)}
-            </motion.div>
+            </m.div>
           )}
         </AnimatePresence>
       ) : (

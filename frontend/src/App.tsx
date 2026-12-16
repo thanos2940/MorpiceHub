@@ -1,6 +1,8 @@
 import { Suspense, lazy } from "react";
-import { MotionConfig } from "framer-motion";
+import { LazyMotion, MotionConfig } from "framer-motion";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
+
+const loadMotionFeatures = () => import("./motionFeatures").then((mod) => mod.default);
 
 import { useAuth } from "./auth";
 import { Ambient } from "./components/Ambient";
@@ -31,23 +33,21 @@ export default function App() {
   const { user, loading } = useAuth();
   const location = useLocation();
 
+  let content: JSX.Element;
+
   if (loading) {
     // Same mark, size and place as the launch image and the boot screen in
     // index.html, so starting the app reads as one continuous picture. The
     // spinner hangs below it without moving it off centre.
-    return (
-      <MotionConfig reducedMotion="user">
-        <div className="relative flex h-full items-center justify-center bg-canvas">
-          <BrandMark size={72} />
-          <Spinner className="absolute left-1/2 top-[calc(50%+68px)] h-5 w-5 -translate-x-1/2 text-label-3" />
-        </div>
-      </MotionConfig>
+    content = (
+      <div className="relative flex h-full items-center justify-center bg-canvas">
+        <BrandMark size={72} />
+        <Spinner className="absolute left-1/2 top-[calc(50%+68px)] h-5 w-5 -translate-x-1/2 text-label-3" />
+      </div>
     );
-  }
-
-  if (!user) {
-    return (
-      <MotionConfig reducedMotion="user">
+  } else if (!user) {
+    content = (
+      <>
         {/* Signed-out screens have no shell, so they bring their own scroller
             (the document itself never scrolls — see index.css). */}
         <div className="relative h-full overflow-hidden bg-canvas">
@@ -66,18 +66,16 @@ export default function App() {
           </ErrorBoundary>
           </div>
         </div>
-      </MotionConfig>
+      </>
     );
-  }
+  } else {
+    // The chat stays mounted while other tabs are open, as a native tab bar
+    // keeps each tab's state: glancing at Requests mid-conversation used to
+    // throw the conversation away, and an answer still streaming was lost.
+    const onChat = location.pathname === "/";
+    const section = location.pathname.split("/")[1] ?? "";
 
-  // The chat stays mounted while other tabs are open, as a native tab bar
-  // keeps each tab's state: glancing at Requests mid-conversation used to
-  // throw the conversation away, and an answer still streaming was lost.
-  const onChat = location.pathname === "/";
-  const section = location.pathname.split("/")[1] ?? "";
-
-  return (
-    <MotionConfig reducedMotion="user">
+    content = (
       <Layout>
       <div className={onChat ? "flex min-h-0 flex-1 flex-col animate-page-in" : "hidden"}>
         <ErrorBoundary resetKey={location.pathname}>
@@ -120,6 +118,12 @@ export default function App() {
         </ErrorBoundary>
       )}
       </Layout>
-    </MotionConfig>
+    );
+  }
+
+  return (
+    <LazyMotion features={loadMotionFeatures} strict>
+      <MotionConfig reducedMotion="user">{content}</MotionConfig>
+    </LazyMotion>
   );
 }

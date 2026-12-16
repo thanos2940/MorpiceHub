@@ -1,5 +1,5 @@
 import { useId, useRef, type KeyboardEvent, type ReactNode } from "react";
-import { motion } from "framer-motion";
+import { m } from "framer-motion";
 
 import { SPRING_SNAPPY } from "./Motion";
 
@@ -57,7 +57,7 @@ export function Segmented<T extends string>({
       {options.map((option, index) => {
         const selected = option.value === value;
         return (
-          <motion.button
+          <m.button
             key={option.value}
             ref={(el) => {
               buttonRefs.current[index] = el;
@@ -74,7 +74,7 @@ export function Segmented<T extends string>({
             }`}
           >
             {selected && (
-              <motion.span
+              <m.span
                 layoutId={thumbId}
                 transition={SPRING_SNAPPY}
                 aria-hidden="true"
@@ -82,7 +82,7 @@ export function Segmented<T extends string>({
               />
             )}
             <span className="truncate">{option.label}</span>
-          </motion.button>
+          </m.button>
         );
       })}
     </div>

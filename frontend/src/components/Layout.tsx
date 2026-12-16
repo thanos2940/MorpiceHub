@@ -8,7 +8,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { motion } from "framer-motion";
+import { m } from "framer-motion";
 import { useTranslation } from "react-i18next";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 
@@ -189,7 +189,7 @@ export default function Layout({ children }: { children: ReactNode }) {
                   {({ isActive }) => (
                     <>
                       {isActive && (
-                        <motion.span
+                        <m.span
                           layoutId="sidebar-active-pill"
                           transition={SPRING_SNAPPY}
                           aria-hidden="true"
@@ -295,7 +295,7 @@ export default function Layout({ children }: { children: ReactNode }) {
                   data-active={active}
                 >
                   {active && (
-                    <motion.span
+                    <m.span
                       layoutId="mobile-tab-pill"
                       transition={SPRING_SNAPPY}
                       aria-hidden="true"
@@ -324,7 +324,7 @@ export default function Layout({ children }: { children: ReactNode }) {
               data-active={accountActive}
             >
               {accountActive && (
-                <motion.span
+                <m.span
                   layoutId="mobile-tab-pill"
                   transition={SPRING_SNAPPY}
                   aria-hidden="true"
