@@ -138,10 +138,13 @@ self.addEventListener("fetch", (event) => {
             (await caches.match("/index.html", { ignoreSearch: true })) ||
             (await caches.match("/", { ignoreSearch: true }));
           if (fallback) return fallback;
-          return new Response("MorpiceHub is currently offline.", {
-            status: 503,
-            headers: { "Content-Type": "text/plain; charset=utf-8" },
-          });
+          return new Response(
+            "Το MorpiceHub δεν είναι διαθέσιμο εκτός σύνδεσης αυτή τη στιγμή.\nMorpiceHub is currently offline.",
+            {
+              status: 503,
+              headers: { "Content-Type": "text/plain; charset=utf-8" },
+            },
+          );
         })
     );
     return;

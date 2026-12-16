@@ -322,6 +322,7 @@ export interface AutoSearchResult {
   status: string;
   reason_code?: string | null;
   error_code?: string | null;
+  message_key?: string | null;
   action: string;
   already_existed: boolean;
   has_file?: boolean;
@@ -1285,6 +1286,7 @@ export const api = {
       ok: boolean;
       status?: string;
       reason_code?: string | null;
+      message_key?: string | null;
       message?: string;
       request_id?: number;
       request?: UserRequestItem;
@@ -1302,7 +1304,13 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   cancelRequest: (requestId: string | number) =>
-    request<{ ok: boolean; id?: string; status: string }>(`/requests/${requestId}/cancel`, {
+    request<{
+      ok: boolean;
+      id?: string;
+      status: string;
+      message_key?: string | null;
+      message?: string;
+    }>(`/requests/${requestId}/cancel`, {
       method: "POST",
     }),
 

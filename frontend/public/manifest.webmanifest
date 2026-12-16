@@ -1,7 +1,7 @@
 {
   "name": "MorpiceHub",
   "short_name": "Morpice",
-  "description": "Your Plex server's companion — ask questions, request media, monitor downloads.",
+  "description": "Ο βοηθός του Plex server σου — κάνε ερωτήσεις, ζήτησε ταινίες και σειρές, παρακολούθησε λήψεις.",
   "id": "/hub/",
   "start_url": "/hub/",
   "scope": "/hub/",

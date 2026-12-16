@@ -542,6 +542,27 @@ export default function RequestsPage() {
     };
   }, [query, searchType, searchNonce]);
 
+  const resolveApiMessage = useCallback(
+    (
+      messageKey: string | null | undefined,
+      fallbackKey: string | null | undefined,
+      fallbackDefault: string,
+      rawMessage?: string | null,
+    ): string => {
+      if (messageKey && i18n.exists(messageKey)) {
+        return t(messageKey, { defaultValue: fallbackDefault });
+      }
+      if (fallbackKey && i18n.exists(fallbackKey)) {
+        return t(fallbackKey, { defaultValue: fallbackDefault });
+      }
+      if (fallbackDefault) {
+        return fallbackDefault;
+      }
+      return rawMessage || "";
+    },
+    [i18n, t],
+  );
+
   const autoSearchingKeysRef = useRef(autoSearchingKeys);
   autoSearchingKeysRef.current = autoSearchingKeys;
   const kickstartCooldownKeysRef = useRef(kickstartCooldownKeys);
@@ -590,7 +611,12 @@ export default function RequestsPage() {
           const fallbackMsg = isCreatedNew
             ? t("requests.kickstartCreated")
             : t("requests.kickstartDispatched");
-          const localizedMsg = reasonKey ? t(reasonKey, { defaultValue: fallbackMsg }) : fallbackMsg;
+          const localizedMsg = resolveApiMessage(
+            res.message_key,
+            reasonKey,
+            fallbackMsg,
+            res.message,
+          );
           const isMonitored = res.monitored !== false;
 
           if (!isMonitored || res.warning) {
@@ -631,20 +657,33 @@ export default function RequestsPage() {
             id: `${Date.now()}-${id}`,
             type: "warning",
             title: t("requests.quotaBannerTitle"),
-            message: t("requests.quotaBannerBody"),
+            message: resolveApiMessage(
+              res.message_key,
+              "requests.quotaBannerBody",
+              t("requests.quotaBannerBody"),
+              res.message,
+            ),
           });
         } else if (res.status === "watchlist_only" || res.reason_code === "watchlist_only") {
           setToast({
             id: `${Date.now()}-${id}`,
             type: "info",
             title: t("requests.watchlistOnlyTitle"),
-            message: t("requests.reasons.watchlist_only"),
+            message: resolveApiMessage(
+              res.message_key,
+              "requests.reasons.watchlist_only",
+              t("requests.reasons.watchlist_only"),
+              res.message,
+            ),
           });
         } else {
           const code = res.error_code || res.reason_code || undefined;
-          const localizedErr = code
-            ? t(`requests.errors.${code}`, { defaultValue: t("requests.errors.auto_search_failed") })
-            : t("requests.errors.auto_search_failed");
+          const localizedErr = resolveApiMessage(
+            res.message_key,
+            code ? `requests.errors.${code}` : null,
+            t("requests.errors.auto_search_failed"),
+            res.message,
+          );
           setToast({
             id: `${Date.now()}-${id}`,
             type: "error",
@@ -683,7 +722,7 @@ export default function RequestsPage() {
         setAutoSearchingKeys((prev) => ({ ...prev, [id]: false }));
       }
     },
-    [t, startKickstartCooldown, activatePostKickstartFastPoll, fetchMyRequests],
+    [t, resolveApiMessage, startKickstartCooldown, activatePostKickstartFastPoll, fetchMyRequests],
   );
 
   const handleCreateRequest = async (candidate: RequestSearchCandidate) => {
@@ -706,13 +745,24 @@ export default function RequestsPage() {
           id: `${Date.now()}-${candidate.rating_key}`,
           type: "warning",
           title: t("requests.requestQuotaTitle"),
-          message: t("requests.reasons.quota_exceeded"),
+          message: resolveApiMessage(
+            res.message_key,
+            "requests.reasons.quota_exceeded",
+            t("requests.reasons.quota_exceeded"),
+            res.message,
+          ),
         });
       } else {
-        const successMsg =
+        const fallbackKey =
           res.reason_code === "already_available"
-            ? t("requests.reasons.already_available")
-            : t("requests.requestSuccess");
+            ? "requests.reasons.already_available"
+            : "requests.requestSuccess";
+        const successMsg = resolveApiMessage(
+          res.message_key,
+          fallbackKey,
+          t("requests.requestSuccess"),
+          res.message,
+        );
         setToast({
           id: `${Date.now()}-${candidate.rating_key}`,
           type: "success",
@@ -757,12 +807,17 @@ export default function RequestsPage() {
     setCancelling(true);
     setCancelError(null);
     try {
-      await api.cancelRequest(itemToCancel.id);
+      const res = await api.cancelRequest(itemToCancel.id);
       setItemToCancel(null);
       setToast({
         id: `cancel-${Date.now()}`,
         type: "success",
-        title: t("requests.cancelSuccess"),
+        title: resolveApiMessage(
+          res.message_key,
+          "requests.cancelSuccess",
+          t("requests.cancelSuccess"),
+          res.message,
+        ),
         message: cancelledTitle,
       });
       void fetchMyRequests();
