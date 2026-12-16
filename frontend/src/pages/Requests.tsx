@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
+import { useAuth } from "../auth";
 import { usePolling } from "../hooks/usePolling";
 import { humanEtaLabel } from "../utils/media";
 
@@ -140,6 +141,8 @@ function RefreshGlyph({ className = "h-5 w-5" }: { className?: string }) {
 
 export default function RequestsPage() {
   const { t, i18n } = useTranslation();
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin";
   const navigate = useNavigate();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
   const [searchParams, setSearchParams] = useSearchParams();
@@ -200,6 +203,8 @@ export default function RequestsPage() {
   const [mySubtitles, setMySubtitles] = useState<SubtitleRequestItem[]>([]);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const tabsScrollRef = useRef<HTMLDivElement>(null);
+  const [tabScrollEdges, setTabScrollEdges] = useState({ left: false, right: false });
   // Only the newest search may write results. Without this a slower earlier
   // response could land last and replace the results for the query the user
   // is actually looking at.
@@ -381,7 +386,7 @@ export default function RequestsPage() {
           badge: isCreatedNew
             ? t("requests.createdNewBadge")
             : t("requests.existingBadge"),
-          commandName: cmd,
+          ...(isAdmin ? { commandName: cmd } : {}),
           createdNew: isCreatedNew,
           monitored: true,
         });
@@ -405,8 +410,10 @@ export default function RequestsPage() {
           id: `${Date.now()}-${id}`,
           type: "error",
           title: t("requests.kickstartFailedTitle"),
-          message: res.message || t("requests.autoSearchFailed", { title, error: res.status }),
-          diagnostic: `Status: ${res.status}`,
+          message: isAdmin
+            ? res.message || t("requests.autoSearchFailed", { title, error: res.status })
+            : res.message || t("requests.autoSearchFailedPlain", { title }),
+          ...(isAdmin ? { diagnostic: `Status: ${res.status}` } : {}),
         });
       }
     } catch (err: unknown) {
@@ -428,11 +435,19 @@ export default function RequestsPage() {
         id: `${Date.now()}-${id}`,
         type: "error",
         title: t("requests.kickstartFailedTitle"),
-        message: t("requests.autoSearchFailed", { title, error: diagnosticDetail || t("common.error") }),
-        diagnostic: {
-          code: diagnosticCode,
-          detail: diagnosticDetail,
-        },
+        message: isAdmin
+          ? t("requests.autoSearchFailed", { title, error: diagnosticDetail || t("common.error") })
+          : err instanceof NetworkError
+            ? t("common.offline")
+            : t("requests.autoSearchFailedPlain", { title }),
+        ...(isAdmin
+          ? {
+              diagnostic: {
+                code: diagnosticCode,
+                detail: diagnosticDetail,
+              },
+            }
+          : {}),
       });
     } finally {
       setAutoSearchingKeys((prev) => ({ ...prev, [id]: false }));
@@ -474,19 +489,21 @@ export default function RequestsPage() {
     } catch (err: unknown) {
       console.error("Create request failed:", err);
       let diagnosticDetail = "";
-      if (err instanceof ApiError) {
-        diagnosticDetail = typeof err.detail === "string" ? err.detail : JSON.stringify(err.detail);
-      } else if (err instanceof NetworkError) {
-        diagnosticDetail = t("common.offline");
-      } else {
-        diagnosticDetail = err instanceof Error ? err.message : String(err);
+      if (isAdmin) {
+        if (err instanceof ApiError) {
+          diagnosticDetail = typeof err.detail === "string" ? err.detail : JSON.stringify(err.detail);
+        } else if (err instanceof NetworkError) {
+          diagnosticDetail = t("common.offline");
+        } else {
+          diagnosticDetail = err instanceof Error ? err.message : String(err);
+        }
       }
       setToast({
         id: `${Date.now()}-${candidate.rating_key}`,
         type: "error",
         title: t("requests.requestFailedTitle"),
-        message: t("requests.failedToRequest"),
-        diagnostic: diagnosticDetail,
+        message: err instanceof NetworkError ? t("common.offline") : t("requests.failedToRequest"),
+        ...(isAdmin ? { diagnostic: diagnosticDetail } : {}),
       });
     } finally {
       setRequestingKeys((prev) => ({ ...prev, [candidate.rating_key]: false }));
@@ -702,6 +719,43 @@ export default function RequestsPage() {
 
   const searchActive = query.trim().length > 0;
 
+  const showFilters =
+    !loading &&
+    (requests.length > 0 ||
+      watchlistHeldItems.length > 0 ||
+      (leavingConfigured && leavingItems.length > 0) ||
+      activeTab !== "all");
+
+  const updateTabScrollEdges = useCallback(() => {
+    const el = tabsScrollRef.current;
+    if (!el) return;
+    const left = el.scrollLeft > 2;
+    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+    setTabScrollEdges((prev) =>
+      prev.left === left && prev.right === right ? prev : { left, right },
+    );
+  }, []);
+
+  useEffect(() => {
+    if (!showFilters || searchActive) return;
+    const el = tabsScrollRef.current;
+    if (!el) return;
+    updateTabScrollEdges();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(updateTabScrollEdges);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [showFilters, searchActive, tabs.length, updateTabScrollEdges]);
+
+  const tabMaskImage =
+    tabScrollEdges.left && tabScrollEdges.right
+      ? "linear-gradient(to right, transparent 0, black 20px, black calc(100% - 28px), transparent 100%)"
+      : tabScrollEdges.right
+        ? "linear-gradient(to right, black calc(100% - 28px), transparent 100%)"
+        : tabScrollEdges.left
+          ? "linear-gradient(to right, transparent 0, black 20px, black 100%)"
+          : undefined;
+
   const askAssistantForRequest = (item: UserRequestItem) => {
     const prompt = item.held_reason
       ? t("requests.askAssistantHeldPrompt", { title: item.title })
@@ -870,26 +924,39 @@ export default function RequestsPage() {
         ) : (
           <>
             {/* Filters */}
-            <div className="-mx-5 flex gap-2 overflow-x-auto px-5 pb-1 scrollbar-none sm:-mx-6 sm:px-6 lg:-mx-8 lg:px-8">
-              {tabs.map((tab) => (
-                <button
-                  key={tab.key}
-                  type="button"
-                  aria-pressed={activeTab === tab.key}
-                  onClick={() => selectTab(tab.key)}
-                  className="pill"
+            {showFilters && (
+              <div className="relative -mx-5 sm:-mx-6 lg:-mx-8">
+                <div
+                  ref={tabsScrollRef}
+                  onScroll={updateTabScrollEdges}
+                  style={
+                    tabMaskImage
+                      ? { maskImage: tabMaskImage, WebkitMaskImage: tabMaskImage }
+                      : undefined
+                  }
+                  className="flex gap-2 overflow-x-auto px-5 pb-1 scrollbar-none sm:px-6 lg:px-8"
                 >
-                  {tab.live && (
-                    <span className="relative flex h-2 w-2">
-                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-accent opacity-70" />
-                      <span className="relative inline-flex h-2 w-2 rounded-full bg-accent" />
-                    </span>
-                  )}
-                  <span>{tab.label}</span>
-                  <span className="tabular-nums opacity-60">{tab.count}</span>
-                </button>
-              ))}
-            </div>
+                  {tabs.map((tab) => (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      aria-pressed={activeTab === tab.key}
+                      onClick={() => selectTab(tab.key)}
+                      className="pill"
+                    >
+                      {tab.live && (
+                        <span className="relative flex h-2 w-2">
+                          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-accent opacity-70" />
+                          <span className="relative inline-flex h-2 w-2 rounded-full bg-accent" />
+                        </span>
+                      )}
+                      <span>{tab.label}</span>
+                      <span className="tabular-nums opacity-60">{tab.count}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             <div className="mt-5">
               {activeTab !== "leaving" && hasQuotaLimits && quota && (
@@ -1073,7 +1140,7 @@ export default function RequestsPage() {
       />
 
       {/* Floating Viewport-Sticky Toast Notification */}
-      <Toast toast={toast} onClose={() => setToast(null)} />
+      <Toast toast={toast} showDiagnostics={isAdmin} onClose={() => setToast(null)} />
     </div>
   );
 }

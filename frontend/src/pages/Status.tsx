@@ -540,7 +540,7 @@ export default function StatusPage() {
         </section>
       </div>
 
-      <Toast toast={toast} onClose={() => setToast(null)} />
+      <Toast toast={toast} showDiagnostics onClose={() => setToast(null)} />
     </div>
   );
 }

@@ -36,9 +36,10 @@ export interface ToastData {
 interface ToastProps {
   toast: ToastData | null;
   onClose: () => void;
+  showDiagnostics?: boolean;
 }
 
-export function Toast({ toast, onClose }: ToastProps) {
+export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
   const { t, i18n } = useTranslation();
   const [isPaused, setIsPaused] = useState(false);
   const timerRef = useRef<number | null>(null);
@@ -110,6 +111,7 @@ export function Toast({ toast, onClose }: ToastProps) {
   }, [toast, isPaused, durationMs]);
 
   const diagnosticText =
+    showDiagnostics &&
     toast &&
     (typeof toast.diagnostic === "string"
       ? toast.diagnostic
@@ -181,14 +183,14 @@ export function Toast({ toast, onClose }: ToastProps) {
                 {item.badge}
               </span>
             )}
-            {item.commandName && (
+            {showDiagnostics && item.commandName && (
               <span className="tag tag-gray h-5 px-2 font-mono">{item.commandName}</span>
             )}
           </div>
 
           <p className="mt-0.5 break-words text-subhead text-label-2">{item.message}</p>
 
-          {diagnosticText && (
+          {showDiagnostics && diagnosticText && (
             <div className="mt-2.5 rounded-[12px] bg-danger/[0.1] px-3 py-2">
               <div className="flex items-center justify-between gap-2 text-caption font-semibold text-danger">
                 <span>{tr("requests.diagnosticLabel", "Diagnostics")}</span>
