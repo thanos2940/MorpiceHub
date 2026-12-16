@@ -342,6 +342,22 @@ export default {
           from: { opacity: "0", transform: "translateY(-120%) scale(0.96)" },
           to: { opacity: "1", transform: "none" },
         },
+        "stagger-in": {
+          from: { opacity: "0", transform: "translateY(10px)" },
+          to: { opacity: "1", transform: "none" },
+        },
+        "toast-in": {
+          from: { opacity: "0", transform: "translateY(-48px) scale(0.95)" },
+          to: { opacity: "1", transform: "none" },
+        },
+        "toast-out": {
+          from: { opacity: "1", transform: "translateY(var(--toast-drag, 0px)) scale(1)" },
+          to: { opacity: "0", transform: "translateY(-48px) scale(0.95)" },
+        },
+        "toast-progress": {
+          from: { transform: "scaleX(1)" },
+          to: { transform: "scaleX(0)" },
+        },
       },
       animation: {
         "fade-up": "fade-up 0.45s cubic-bezier(0.16, 1, 0.3, 1) both",
@@ -369,6 +385,10 @@ export default {
         "dialog-out": "dialog-out 0.2s cubic-bezier(0.32, 0.72, 0, 1) both",
         "fade-out": "fade-out 0.25s cubic-bezier(0.32, 0.72, 0, 1) both",
         "banner-in": "banner-in 0.5s cubic-bezier(0.32, 0.72, 0, 1) both",
+        "stagger-in": "stagger-in 0.32s cubic-bezier(0.22, 1, 0.36, 1) backwards",
+        "toast-in": "toast-in 0.32s cubic-bezier(0.16, 1, 0.3, 1) backwards",
+        "toast-out": "toast-out 0.24s cubic-bezier(0.32, 0.72, 0, 1) both",
+        "toast-progress": "toast-progress 5s linear forwards",
       },
     },
   },

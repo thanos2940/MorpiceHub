@@ -1,5 +1,4 @@
 import { Suspense, lazy, useEffect, useState } from "react";
-import { MotionConfig } from "framer-motion";
 import { useTranslation } from "react-i18next";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 
@@ -119,19 +118,16 @@ export default function App() {
     // index.html, so starting the app reads as one continuous picture. The
     // spinner hangs below it without moving it off centre.
     return (
-      <MotionConfig reducedMotion="user">
         <div role="status" aria-live="polite" className="relative flex h-full items-center justify-center bg-canvas">
           <BrandMark size={72} />
           <Spinner className="absolute left-1/2 top-[calc(50%+68px)] h-5 w-5 -translate-x-1/2 text-label-3" />
           <span className="sr-only">{t("common.loading", { defaultValue: "Loading…" })}</span>
         </div>
-      </MotionConfig>
     );
   }
 
   if (!user) {
     return (
-      <MotionConfig reducedMotion="user">
         {/* Signed-out screens have no shell, so they bring their own scroller
             (the document itself never scrolls — see index.css). */}
         <div className="relative h-full overflow-hidden bg-canvas">
@@ -153,7 +149,6 @@ export default function App() {
           </ErrorBoundary>
           </main>
         </div>
-      </MotionConfig>
     );
   }
 
@@ -165,7 +160,6 @@ export default function App() {
   const section = location.pathname.split("/")[1] ?? "";
 
   return (
-    <MotionConfig reducedMotion="user">
       <Layout>
       {shouldMountChat && (
         <div className={onChat ? "flex min-h-0 flex-1 flex-col animate-page-in" : "hidden"}>
@@ -210,6 +204,5 @@ export default function App() {
         </ErrorBoundary>
       )}
       </Layout>
-    </MotionConfig>
   );
 }

@@ -1,47 +1,8 @@
 import type { ReactNode } from "react";
-import { motion } from "framer-motion";
-
-export const SPRING_SNAPPY = {
-  type: "spring" as const,
-  stiffness: 420,
-  damping: 32,
-  mass: 0.8,
-};
-
-export const SPRING_GENTLE = {
-  type: "spring" as const,
-  stiffness: 300,
-  damping: 28,
-  mass: 0.9,
-};
-
-export const EASE_OUT = [0.22, 1, 0.36, 1] as const;
 
 /** Cap stagger delays so long episode or request lists stay snappy on mobile. */
 export function staggerDelay(index: number, step = 0.035, max = 0.22): number {
   return Math.min(index * step, max);
-}
-
-/** Smooth collapse/expand transition using CSS grid rows + opacity. */
-export function AnimatedCollapse({
-  open,
-  children,
-  className = "",
-}: {
-  open: boolean;
-  children: ReactNode;
-  className?: string;
-}) {
-  return (
-    <div
-      aria-hidden={!open}
-      className={`grid transition-[grid-template-rows,opacity,visibility] duration-300 ease-smooth ${
-        open ? "visible grid-rows-[1fr] opacity-100" : "pointer-events-none invisible grid-rows-[0fr] opacity-0"
-      } ${className}`}
-    >
-      <div className="overflow-hidden">{children}</div>
-    </div>
-  );
 }
 
 /** GPU-composited staggered list/card entrance. */
@@ -54,19 +15,18 @@ export function StaggerItem({
   children: ReactNode;
   className?: string;
 }) {
+  const delay = staggerDelay(index);
   return (
-    <motion.div
-      initial={{ opacity: 0, y: 10 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.32, delay: staggerDelay(index), ease: EASE_OUT }}
-      className={className}
+    <div
+      className={className ? `animate-stagger-in ${className}` : "animate-stagger-in"}
+      style={delay > 0 ? { animationDelay: `${delay}s` } : undefined}
     >
       {children}
-    </motion.div>
+    </div>
   );
 }
 
-/** Spring-animated progress bar with optional active shimmer. */
+/** Smooth CSS-animated progress bar with optional active shimmer. */
 export function AnimatedProgress({
   value,
   toneClass = "bg-accent",
@@ -90,11 +50,9 @@ export function AnimatedProgress({
       aria-label={ariaLabel}
       className={`progress relative ${className}`}
     >
-      <motion.div
-        initial={{ scaleX: 0 }}
-        animate={{ scaleX: clamped / 100 }}
-        transition={SPRING_GENTLE}
-        className={`relative h-full w-full origin-left overflow-hidden rounded-full ${toneClass}`}
+      <span
+        style={{ width: `${clamped}%` }}
+        className={`relative overflow-hidden ${toneClass}`}
       >
         {active && clamped > 0 && clamped < 100 && (
           <span
@@ -102,7 +60,7 @@ export function AnimatedProgress({
             className="pointer-events-none absolute inset-0 animate-shimmer bg-gradient-to-r from-transparent via-white/25 to-transparent"
           />
         )}
-      </motion.div>
+      </span>
     </div>
   );
 }

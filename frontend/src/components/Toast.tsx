@@ -1,10 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type PointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
-import { AnimatePresence, motion, type PanInfo } from "framer-motion";
 
 import { haptic } from "../utils/haptics";
-import { SPRING_SNAPPY } from "./Motion";
 
 import {
   AlertIcon,
@@ -41,13 +39,61 @@ interface ToastProps {
   showDiagnostics?: boolean;
 }
 
+const EXIT_MS = 240;
+const SNAP_BACK_FALLBACK_MS = 400;
+const DISMISS_OFFSET = -36;
+const DISMISS_VELOCITY = -0.3; // px per ms (-300 px/s)
+
 export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
   const { t, i18n } = useTranslation();
+  const canPortal = typeof document !== "undefined";
+  const [renderedToast, setRenderedToast] = useState<ToastData | null>(toast);
+  const [exiting, setExiting] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const timerRef = useRef<number | null>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
   const hapticFiredRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const dragRef = useRef<{
+    pointerId: number;
+    startY: number;
+    lastY: number;
+    lastT: number;
+    velocity: number;
+    moved: boolean;
+  } | null>(null);
+  const snapBackCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      snapBackCleanupRef.current?.();
+      snapBackCleanupRef.current = null;
+    };
+  }, []);
+
+  // Keep the last toast mounted briefly so its CSS exit animation can finish.
+  useEffect(() => {
+    if (!canPortal) {
+      setRenderedToast(toast);
+      setExiting(false);
+      return;
+    }
+    if (toast) {
+      setRenderedToast(toast);
+      setExiting(false);
+      return;
+    }
+    if (!renderedToast) return;
+    setExiting(true);
+    const timer = window.setTimeout(() => {
+      setRenderedToast(null);
+      setExiting(false);
+    }, EXIT_MS);
+    return () => window.clearTimeout(timer);
+  }, [toast, canPortal, renderedToast]);
+
+  const activeToast = toast ?? renderedToast;
 
   // Safely fall back in SSR / isolated test environments where i18next is uninitialized.
   const tr = (key: string, fallback: string, vars?: Record<string, unknown>) => {
@@ -59,36 +105,35 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
   // Raw diagnostics are for the owner; everyone else gets the plain message.
   const diagnosticText =
     showDiagnostics &&
-    toast &&
-    (typeof toast.diagnostic === "string"
-      ? toast.diagnostic.trim() || undefined
-      : toast.diagnostic?.detail ||
-        (toast.diagnostic?.code
-          ? tr("requests.diagnosticCodeFallback", `Error ${toast.diagnostic.code}`, {
-              code: toast.diagnostic.code,
+    activeToast &&
+    (typeof activeToast.diagnostic === "string"
+      ? activeToast.diagnostic.trim() || undefined
+      : activeToast.diagnostic?.detail ||
+        (activeToast.diagnostic?.code
+          ? tr("requests.diagnosticCodeFallback", `Error ${activeToast.diagnostic.code}`, {
+              code: activeToast.diagnostic.code,
             })
           : undefined));
 
   const isPersistent = Boolean(
-    toast &&
-      (toast.durationMs === 0 ||
-        toast.durationMs === Infinity ||
-        (toast.durationMs === undefined && toast.type === "error" && Boolean(diagnosticText))),
+    activeToast &&
+      (activeToast.durationMs === 0 ||
+        activeToast.durationMs === Infinity ||
+        (activeToast.durationMs === undefined &&
+          activeToast.type === "error" &&
+          Boolean(diagnosticText))),
   );
   const durationMs = isPersistent
     ? 0
-    : (toast?.durationMs ?? (toast?.type === "error" ? 12_000 : 5000));
+    : (activeToast?.durationMs ?? (activeToast?.type === "error" ? 12_000 : 5000));
   const remainingRef = useRef(durationMs);
   const startedAtRef = useRef(0);
   const lastToastIdRef = useRef<string | null>(null);
-  const [progressScale, setProgressScale] = useState(1);
-  const [activeDurationSec, setActiveDurationSec] = useState(durationMs / 1000);
 
   if ((toast?.id ?? null) !== lastToastIdRef.current) {
     lastToastIdRef.current = toast?.id ?? null;
     remainingRef.current = durationMs;
   }
-
 
   const resolveActionLabel = (item: ToastData): string | undefined => {
     if (item.actionLabel) return item.actionLabel;
@@ -110,16 +155,11 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
   useEffect(() => {
     setIsPaused(false);
     remainingRef.current = durationMs;
-    setProgressScale(1);
-    setActiveDurationSec(durationMs / 1000);
   }, [toast?.id, durationMs]);
 
   useEffect(() => {
     if (!toast || isPersistent) return;
-    if (isPaused) {
-      setProgressScale(durationMs > 0 ? remainingRef.current / durationMs : 0);
-      return;
-    }
+    if (isPaused) return;
 
     const remaining = remainingRef.current;
     if (remaining <= 0) {
@@ -128,8 +168,6 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
     }
 
     startedAtRef.current = Date.now();
-    setProgressScale(durationMs > 0 ? remaining / durationMs : 0);
-    setActiveDurationSec(remaining / 1000);
 
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
@@ -152,48 +190,127 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
   }, [toast, isPaused, durationMs, isPersistent]);
 
   const tone =
-    toast?.type === "success"
+    activeToast?.type === "success"
       ? { tile: "tile-green", bar: "bg-positive/70", badge: "tag-green", Icon: CheckCircleIcon }
-      : toast?.type === "warning"
+      : activeToast?.type === "warning"
         ? { tile: "tile-amber", bar: "bg-warning/70", badge: "tag-amber", Icon: AlertIcon }
-        : toast?.type === "info"
+        : activeToast?.type === "info"
           ? { tile: "tile-blue", bar: "bg-info/70", badge: "tag-blue", Icon: InfoIcon }
           : { tile: "tile-red", bar: "bg-danger/70", badge: "tag-red", Icon: AlertIcon };
 
-  const DISMISS_OFFSET = -36;
-  const DISMISS_VELOCITY = -300;
-
-  const handleDragStart = () => {
+  const handlePointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    if ((event.target as HTMLElement).closest("button, a")) return;
+    const card = cardRef.current;
+    if (!card) return;
+    snapBackCleanupRef.current?.();
+    snapBackCleanupRef.current = null;
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Synthetic pointer events in tests may not have an active pointerId.
+    }
     hapticFiredRef.current = false;
     setIsPaused(true);
+    dragRef.current = {
+      pointerId: event.pointerId,
+      startY: event.clientY,
+      lastY: event.clientY,
+      lastT: performance.now(),
+      velocity: 0,
+      moved: false,
+    };
+    card.style.transition = "none";
   };
 
-  const handleDrag = (_event: MouseEvent | TouchEvent | PointerEvent, info: PanInfo) => {
-    if (info.offset.y < DISMISS_OFFSET && !hapticFiredRef.current) {
+  const handlePointerMove = (event: PointerEvent<HTMLDivElement>) => {
+    const state = dragRef.current;
+    const card = cardRef.current;
+    if (!state || !card || event.pointerId !== state.pointerId) return;
+    const now = performance.now();
+    const dy = event.clientY - state.startY;
+    state.velocity = (event.clientY - state.lastY) / Math.max(1, now - state.lastT);
+    state.lastY = event.clientY;
+    state.lastT = now;
+    if (Math.abs(dy) > 2) state.moved = true;
+
+    // Free upward drag up to -160px; elastic resistance downward.
+    const offset = dy < 0 ? Math.max(-160, dy) : Math.sqrt(dy) * 1.5;
+    card.style.transform = `translateY(${offset}px)`;
+
+    if (offset < DISMISS_OFFSET && !hapticFiredRef.current) {
       hapticFiredRef.current = true;
       haptic();
-    } else if (info.offset.y >= DISMISS_OFFSET) {
+    } else if (offset >= DISMISS_OFFSET) {
       hapticFiredRef.current = false;
     }
   };
 
-  const handleDragEnd = (_event: MouseEvent | TouchEvent | PointerEvent, info: PanInfo) => {
+  const handlePointerEnd = (event: PointerEvent<HTMLDivElement>) => {
+    const state = dragRef.current;
+    const card = cardRef.current;
+    if (!state || event.pointerId !== state.pointerId) return;
+    dragRef.current = null;
     setIsPaused(false);
-    if (info.offset.y < DISMISS_OFFSET || info.velocity.y < DISMISS_VELOCITY) {
+    try {
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore if capture was already released.
+    }
+    if (!card) return;
+    snapBackCleanupRef.current?.();
+    snapBackCleanupRef.current = null;
+
+    const dy = event.clientY - state.startY;
+    if (dy < DISMISS_OFFSET || (dy < -8 && state.velocity < DISMISS_VELOCITY)) {
       if (!hapticFiredRef.current) {
         hapticFiredRef.current = true;
         haptic();
       }
+      card.style.setProperty("--toast-drag", `${Math.max(-160, Math.min(0, dy))}px`);
+      card.style.transition = "";
+      card.style.transform = "";
       onCloseRef.current();
+      return;
     }
+
+    if (!state.moved || !card.style.transform) {
+      card.style.transition = "";
+      card.style.transform = "";
+      return;
+    }
+
+    const clearInlineStyles = () => {
+      cleanup();
+      card.style.transform = "";
+      card.style.transition = "";
+    };
+    const onTransitionEnd = (ev: TransitionEvent) => {
+      if (ev.target === card && ev.propertyName === "transform") {
+        clearInlineStyles();
+      }
+    };
+    const fallbackTimer = window.setTimeout(clearInlineStyles, SNAP_BACK_FALLBACK_MS);
+    const cleanup = () => {
+      card.removeEventListener("transitionend", onTransitionEnd);
+      window.clearTimeout(fallbackTimer);
+      if (snapBackCleanupRef.current === cleanup) {
+        snapBackCleanupRef.current = null;
+      }
+    };
+    snapBackCleanupRef.current = cleanup;
+    card.addEventListener("transitionend", onTransitionEnd);
+    card.style.transition = "transform 0.35s cubic-bezier(0.16, 1, 0.3, 1)";
+    card.style.transform = "translateY(0)";
   };
 
-  const canPortal = typeof document !== "undefined";
-  if (!toast && !canPortal) {
+  if (!activeToast && !canPortal) {
     return null;
   }
 
-  const isError = toast?.type === "error";
+  const isError = activeToast?.type === "error";
   const cardClassName =
     "material-thick pointer-events-auto relative w-full max-w-md touch-none select-none overflow-hidden rounded-card p-3.5 shadow-[0_16px_40px_-12px_rgb(0_0_0/0.75)] ring-1 ring-inset ring-white/[0.1]";
 
@@ -250,23 +367,18 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
           <XIcon className="h-[18px] w-[18px] [stroke-width:2.2]" />
         </button>
       </div>
-      {!isPersistent &&
-        (canPortal && !isPaused ? (
-          <motion.span
-            key={`bar-${item.id}-${activeDurationSec}`}
-            aria-hidden="true"
-            initial={{ scaleX: progressScale }}
-            animate={{ scaleX: 0 }}
-            transition={{ duration: activeDurationSec, ease: "linear" }}
-            className={`absolute bottom-0 left-5 right-5 h-[2px] origin-left rounded-full ${tone.bar}`}
-          />
-        ) : (
-          <span
-            aria-hidden="true"
-            style={{ transform: `scaleX(${progressScale})` }}
-            className={`absolute bottom-0 left-5 right-5 h-[2px] origin-left rounded-full ${tone.bar}`}
-          />
-        ))}
+      {!isPersistent && (
+        <span
+          key={`bar-${item.id}-${durationMs}`}
+          data-toast-progress=""
+          aria-hidden="true"
+          style={{
+            animationDuration: `${durationMs}ms`,
+            animationPlayState: isPaused || exiting || !canPortal ? "paused" : "running",
+          }}
+          className={`absolute bottom-0 left-5 right-5 h-[2px] origin-left rounded-full animate-toast-progress ${tone.bar}`}
+        />
+      )}
     </>
   );
 
@@ -276,45 +388,35 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
       role="region"
       aria-label={tr("common.notifications", "Notifications")}
     >
-      {canPortal ? (
-        <AnimatePresence mode="wait">
-          {toast && (
-            <motion.div
-              key={toast.id}
-              initial={{ opacity: 0, y: -48, scale: 0.95 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: -48, scale: 0.95 }}
-              transition={SPRING_SNAPPY}
-              drag="y"
-              dragConstraints={{ top: -160, bottom: 0 }}
-              dragElastic={{ top: 0.35, bottom: 0.08 }}
-              dragSnapToOrigin
-              onDragStart={handleDragStart}
-              onDrag={handleDrag}
-              onDragEnd={handleDragEnd}
+      {canPortal
+        ? activeToast && (
+            <div
+              key={activeToast.id}
+              ref={cardRef}
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={handlePointerEnd}
+              onPointerCancel={handlePointerEnd}
               onMouseEnter={() => setIsPaused(true)}
               onMouseLeave={() => setIsPaused(false)}
               onFocus={() => setIsPaused(true)}
               onBlur={() => setIsPaused(false)}
+              className={`${cardClassName} ${exiting ? "animate-toast-out" : "animate-toast-in"}`}
+              role={isError ? "alert" : "status"}
+              aria-live={isError ? "assertive" : "polite"}
+            >
+              {renderToastBody(activeToast)}
+            </div>
+          )
+        : toast && (
+            <div
               className={cardClassName}
               role={isError ? "alert" : "status"}
               aria-live={isError ? "assertive" : "polite"}
             >
               {renderToastBody(toast)}
-            </motion.div>
+            </div>
           )}
-        </AnimatePresence>
-      ) : (
-        toast && (
-          <div
-            className={cardClassName}
-            role={isError ? "alert" : "status"}
-            aria-live={isError ? "assertive" : "polite"}
-          >
-            {renderToastBody(toast)}
-          </div>
-        )
-      )}
     </div>
   );
 
