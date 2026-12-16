@@ -30,7 +30,6 @@ import {
   type AdminRevertTimingConfirmation,
   type ChatEvent,
   type ChatOption,
-  type ChatOptionObject,
   type ChatWidget,
   type ConfirmationKind,
   type ConfirmationPayload,
@@ -92,6 +91,11 @@ import { SidebarSlot } from "../components/SidebarSlot";
 import { usePolling } from "../hooks/usePolling";
 import { useTabReselect } from "../hooks/useTabReselect";
 import { getCleanMediaTitle, humanTimeLeft, parseOptions } from "../utils/media";
+import {
+  classifyOptionIntent,
+  resolveEscalationPrompt,
+  type ResolvedChipIntent,
+} from "../utils/chatOptions";
 
 interface Confirmation {
   token: string;
@@ -301,41 +305,6 @@ function toConfirmation(
     state,
     outcome: raw.outcome ?? undefined,
   };
-}
-
-// --- Option-chip classification -------------------------------------------
-// Shared by the chip renderer and the tap handler, which used to carry their
-// own copies of the owner pattern.
-//
-// These deliberately avoid `\b`. JavaScript's word boundary is ASCII-only, so
-// `/\bάλλο\b/` can never match — every character of "άλλο" is a non-`\w`, so
-// the boundary assertion fails on both sides. That silently broke the "Άλλο"
-// ("Other") chip for the Greek-speaking majority of this hub: instead of
-// focusing the text box so they could describe the problem, it fired the bare
-// word "Άλλο" at the assistant as a message.
-const SOLVED_OPTION_RE = /(?:λύθηκε|ευχαριστώ|fixed|thanks|solved)/i;
-const FAILED_OPTION_RE = /(?:δεν δούλεψε|did not work|failed)/i;
-
-// "άλλο" unaccented too: models and users both drop the tonos.
-const OTHER_OPTION_WORDS = new Set(["other", "type", "άλλο", "αλλο"]);
-
-/** Unicode-aware word split, so Greek options classify like English ones. */
-function isOtherOption(option: string): boolean {
-  if (option.includes("...") || option.includes("…")) return true;
-  return option
-    .toLowerCase()
-    .split(/[^\p{L}\p{N}]+/u)
-    .some((word) => OTHER_OPTION_WORDS.has(word));
-}
-
-function matchesOwnerOption(label: string, ownerName: string): boolean {
-  if (/(?:discord|ιδιοκτήτ|owner)/i.test(label)) return true;
-  const clean = ownerName.trim().toLocaleLowerCase();
-  if (!clean) return false;
-  const lower = label.toLocaleLowerCase();
-  if (lower.includes(clean)) return true;
-  if (clean.length >= 4 && lower.includes(clean.slice(0, -1))) return true;
-  return false;
 }
 
 const ImageAttachIcon = ({ className = "h-5 w-5" }: { className?: string }) => (
@@ -1523,16 +1492,15 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   ]);
 
   const handleSelectOption = useCallback(
-    (option: ChatOption, isOther: boolean, isDiscord: boolean) => {
-      const label = typeof option === "string" ? option : option.label;
+    (option: ChatOption, resolvedIntent: ResolvedChipIntent) => {
       const prompt = typeof option === "string" ? option : option.prompt || option.label;
-      if (isOther) {
+      if (resolvedIntent === "other") {
         threadComposerRef.current?.focus();
-      } else if (isDiscord) {
+      } else if (resolvedIntent === "escalate") {
         const lastUserMsg = [...messagesRef.current]
           .reverse()
           .find((m) => m.role === "user");
-        const issueSummary = lastUserMsg?.content || label;
+        const issueSummary = resolveEscalationPrompt(option, lastUserMsg?.content);
         void triggerDiscordEscalation(issueSummary);
       } else {
         void send(prompt);
@@ -1614,6 +1582,22 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       break;
     }
   }
+
+  const resolvedApprovalIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const msg of messages) {
+      for (const conf of msg.confirmations ?? []) {
+        if (
+          conf.kind === "admin_review_pulsarr_approval" &&
+          conf.state === "resolved" &&
+          conf.approval?.request_id
+        ) {
+          ids.add(String(conf.approval.request_id));
+        }
+      }
+    }
+    return ids;
+  }, [messages]);
 
   // Three quick starts under the question. Everything else the person says
   // in their own words: the old four-row menu asked them to read and choose
@@ -1895,6 +1879,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   onActionPrompt={handleWidgetActionPrompt}
                   onEscalate={handleWidgetEscalate}
                   onRetry={handleRetryMessage}
+                  resolvedApprovalIds={
+                    message.widgets?.some((w) => w.kind === "admin_approvals")
+                      ? resolvedApprovalIds
+                      : undefined
+                  }
                   isBusy={
                     busy &&
                     (idx === lastAssistantIdx ||
@@ -2597,6 +2586,7 @@ export const MessageBubble = memo(function MessageBubble({
   onActionPrompt,
   onEscalate,
   onRetry,
+  resolvedApprovalIds,
   isBusy,
 }: {
   message: ChatMessage;
@@ -2606,10 +2596,11 @@ export const MessageBubble = memo(function MessageBubble({
   isLatestAssistant?: boolean;
   onConfirm: (id: string, token: string, ratingKey?: string) => void;
   onCancel: (id: string, token: string) => void;
-  onSelectOption?: (option: ChatOption, isOther: boolean, isDiscord: boolean) => void;
+  onSelectOption?: (option: ChatOption, resolvedIntent: ResolvedChipIntent) => void;
   onActionPrompt?: (prompt: string) => void;
   onEscalate?: (summary: string) => void;
   onRetry?: (message: ChatMessage) => void;
+  resolvedApprovalIds?: ReadonlySet<string>;
   isBusy?: boolean;
 }) {
   const { t } = useTranslation();
@@ -2766,6 +2757,7 @@ export const MessageBubble = memo(function MessageBubble({
           widgets={message.widgets}
           onActionPrompt={onActionPrompt}
           onEscalate={onEscalate}
+          resolvedApprovalIds={resolvedApprovalIds}
           disabled={isBusy}
         />
       )}
@@ -2774,33 +2766,35 @@ export const MessageBubble = memo(function MessageBubble({
         <div className="flex flex-wrap gap-2.5 pt-1.5 animate-fade-up">
           {effectiveOptions.map((option, i) => {
             const label = typeof option === "string" ? option : option.label;
-            const intent: ChatOptionObject["intent"] =
-              typeof option === "string" ? undefined : option.intent;
-            const isOther = intent === "other" || (!intent && isOtherOption(label));
-            const isDiscord =
-              intent === "escalate" || (!intent && matchesOwnerOption(label, ownerName));
-            const isSolved = intent === "solved" || (!intent && SOLVED_OPTION_RE.test(label));
-            const isFailed = intent === "failed" || (!intent && FAILED_OPTION_RE.test(label));
+            const resolvedIntent = classifyOptionIntent(option, ownerName);
+            const chipToneClass =
+              resolvedIntent === "escalate"
+                ? "bg-violet/[0.14] text-violet hover:bg-violet/20"
+                : resolvedIntent === "solved"
+                  ? "bg-positive/[0.12] text-positive hover:bg-positive/20"
+                  : resolvedIntent === "failed"
+                    ? "bg-warning/[0.14] text-warning hover:bg-warning/20"
+                    : "btn-gray";
+            const chipIcon =
+              resolvedIntent === "escalate" ? (
+                <DiscordIcon className="h-4 w-4 shrink-0" />
+              ) : resolvedIntent === "solved" ? (
+                <CheckIcon className="h-4 w-4 shrink-0 [stroke-width:2.4]" />
+              ) : resolvedIntent === "failed" ? (
+                <AlertIcon className="h-4 w-4 shrink-0" />
+              ) : null;
             return (
               <button
                 key={`${label}-${i}`}
                 type="button"
                 disabled={isBusy}
-                onClick={() => onSelectOption?.(option, isOther, isDiscord)}
+                onClick={() => onSelectOption?.(option, resolvedIntent)}
                 className={[
                   "btn h-auto min-h-[44px] whitespace-normal px-4 py-2.5 text-left shadow-[inset_0_0_0_1px_rgb(255_255_255/0.07)]",
-                  isDiscord
-                    ? "bg-violet/[0.14] text-violet hover:bg-violet/20"
-                    : isSolved
-                      ? "bg-positive/[0.12] text-positive hover:bg-positive/20"
-                      : isFailed
-                        ? "bg-warning/[0.14] text-warning hover:bg-warning/20"
-                        : "btn-gray",
+                  chipToneClass,
                 ].join(" ")}
               >
-                {isDiscord && <DiscordIcon className="h-4 w-4 shrink-0" />}
-                {isSolved && <CheckIcon className="h-4 w-4 shrink-0 [stroke-width:2.4]" />}
-                {isFailed && <AlertIcon className="h-4 w-4 shrink-0" />}
+                {chipIcon}
                 <span>{label}</span>
               </button>
             );

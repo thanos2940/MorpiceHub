@@ -537,6 +537,14 @@ async def get_my_playback_history(ctx: ToolContext, limit: int = 8) -> dict:
             "history": [],
             "checkup": None,
             "note": "This user has no recorded Plex viewing history yet.",
+            "_widgets": [
+                {
+                    "kind": "playback_history",
+                    "items": [],
+                    "checkup": None,
+                    "had_transcode": False,
+                }
+            ],
             "_options": [_escalate_option(ctx.locale)],
         }
 
@@ -609,6 +617,14 @@ async def get_my_playback_history(ctx: ToolContext, limit: int = 8) -> dict:
         "history": history,
         "count": len(history),
         "checkup": checkup_issue,
+        "_widgets": [
+            {
+                "kind": "playback_history",
+                "items": history,
+                "checkup": checkup_issue,
+                "had_transcode": had_transcode,
+            }
+        ],
     }
     if not history:
         out["note"] = "No recent stopped or past streams were found for this user."
@@ -1420,6 +1436,15 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
     if errors:
         out["partial"] = f"Could not load {', '.join(errors)}."
         out["_options"] = [_escalate_option(ctx.locale)]
+    out["_widgets"] = [
+        {
+            "kind": "whats_new",
+            "filter": clean_kind,
+            "recently_added": recently_added if want_recent else [],
+            "upcoming": upcoming if want_upcoming else [],
+            "partial": out.get("partial"),
+        }
+    ]
     return out
 
 
@@ -4245,6 +4270,20 @@ async def admin_get_all_quotas(ctx: ToolContext) -> dict:
     }
     if unmetered_count > 0:
         out_quotas["unmetered_users_count"] = unmetered_count
+    # The card gets full rows: `_widgets` is popped before the model sees the
+    # result, so it does not cost context the way `users` above would.
+    widget_keys = ("user_id", "username", "role", "pulsarr_user_id", "can_request", "pending_held", "quota")
+    out_quotas["_widgets"] = [
+        {
+            "kind": "admin_quotas",
+            "title": "Όρια αιτημάτων χρηστών" if ctx.locale == "el" else "User request quotas",
+            "configured": configured,
+            "users": [
+                {k: entry.get(k) for k in widget_keys if k in entry}
+                for entry in raw_users[:_max_quota_users]
+            ],
+        }
+    ]
     if truncated:
         out_quotas["truncated"] = True
     return out_quotas
@@ -4540,7 +4579,18 @@ async def admin_get_escalations(
         if esc.replied_at:
             item["replied_at"] = ensure_utc(esc.replied_at).isoformat(timespec="seconds")
         items.append(item)
-    out_esc: dict[str, Any] = {"count": len(items), "escalations": items}
+    out_esc: dict[str, Any] = {
+        "count": len(items),
+        "escalations": items,
+        "_widgets": [
+            {
+                "kind": "admin_escalations",
+                "title": "Αναφορές χρηστών" if ctx.locale == "el" else "User escalations",
+                "status_filter": status.strip().lower() if status else None,
+                "items": items,
+            }
+        ],
+    }
     if truncated:
         out_esc["truncated"] = True
     return out_esc

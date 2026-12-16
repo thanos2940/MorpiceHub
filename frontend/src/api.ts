@@ -1835,6 +1835,88 @@ export type ChatWidget =
       kind: "admin_approvals";
       title?: string;
       items: AdminApprovalItem[];
+    }
+  | {
+      kind: "whats_new";
+      filter?: "recent" | "upcoming" | "both" | string;
+      recently_added?: {
+        title?: string | null;
+        media_type?: "movie" | "show" | string | null;
+        year?: number | null;
+        added_at?: string | null;
+      }[];
+      upcoming?: {
+        title?: string | null;
+        episode_title?: string | null;
+        season?: number | null;
+        episode?: number | null;
+        year?: number | null;
+        media_type?: "movie" | "show" | string | null;
+        release_date?: string | null;
+        has_file?: boolean;
+      }[];
+      partial?: string | null;
+    }
+  | {
+      kind: "playback_history";
+      items: {
+        title: string;
+        media_type?: string | null;
+        player?: string | null;
+        is_transcoding?: boolean;
+        transcode_decision?: string | null;
+        video_decision?: string | null;
+        audio_decision?: string | null;
+        subtitle_decision?: string | null;
+        percent_complete?: number | null;
+        watched_at?: string | null;
+      }[];
+      checkup?: {
+        kind: string;
+        count?: number;
+        device?: string | null;
+        from_res?: string | null;
+        to_res?: string | null;
+        codec?: string | null;
+        guide_id?: string | null;
+      } | null;
+      had_transcode?: boolean;
+    }
+  | {
+      kind: "admin_escalations";
+      title?: string;
+      status_filter?: string | null;
+      items: {
+        id: number;
+        user: string;
+        summary: string;
+        status: string;
+        admin_reply?: string | null;
+        replied_at?: string | null;
+        created_at: string;
+        conversation_id?: number | null;
+      }[];
+    }
+  | {
+      kind: "admin_quotas";
+      title?: string;
+      configured: boolean;
+      users: {
+        user_id?: number | null;
+        username: string;
+        role?: string | null;
+        pulsarr_user_id?: string | null;
+        can_request?: boolean;
+        pending_held?: { movie?: number; show?: number } | null;
+        quota?: {
+          movie?: QuotaMeter | null;
+          show?: QuotaMeter | null;
+          any_exceeded?: boolean;
+          movie_exceeded?: boolean;
+          show_exceeded?: boolean;
+          note?: string | null;
+        } | null;
+      }[];
     };
 
 // ---------------------------------------------------------------------------

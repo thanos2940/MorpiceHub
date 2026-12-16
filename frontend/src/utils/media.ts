@@ -52,6 +52,45 @@ export function getCleanMediaTitle(download: DownloadItem): string {
   return cleanReleaseName(download.name);
 }
 
+const GREEK_SUBTITLE_CODES = new Set(["el", "ell", "gre"]);
+
+/**
+ * Inspect `language_code` and `language` separately so a missing `language`
+ * field never introduces leading whitespace that breaks exact ISO-639 checks.
+ */
+export function isGreekSubtitleTrack(sub: {
+  language?: string | null;
+  language_code?: string | null;
+}): boolean {
+  const code = (sub.language_code ?? "").trim().toLowerCase();
+  if (code && GREEK_SUBTITLE_CODES.has(code)) return true;
+  const lang = stripDiacritics((sub.language ?? "").trim()).toLowerCase();
+  return lang.includes("greek") || lang.includes("ελλην");
+}
+
+/**
+ * Strip combining diacritical marks (e.g. Greek tonos) via Unicode NFD
+ * decomposition so accented and unaccented text match identically.
+ */
+export function stripDiacritics(value: string): string {
+  return value.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+}
+
+const OPTION_BLOCK_HEADERS = new Set([
+  "option",
+  "options",
+  "choice",
+  "choices",
+  "action",
+  "actions",
+  "επιλογες",
+  "επιλογη",
+]);
+
+function isOptionBlockHeader(header: string): boolean {
+  return OPTION_BLOCK_HEADERS.has(stripDiacritics(header).trim().toLowerCase());
+}
+
 /**
  * Parses options out of assistant responses formatted as:
  * [Options: Item 1 | Item 2 | Item 3]
@@ -65,23 +104,22 @@ export function parseOptions(content: string): {
   if (!content) return { cleanContent: "", options: [] };
 
   const options: string[] = [];
-  const optionRegex = /\[(?:Options?|options?|Choices?|choices?|Actions?|actions?|Επιλογές|επιλογές|Επιλογή|επιλογή):\s*([^\]]+)\]/gi;
 
-  let match: RegExpExecArray | null;
-  while ((match = optionRegex.exec(content)) !== null) {
-    const rawList = match[1];
+  // Strip completed [Options: ...] / [Επιλογές: ...] / [Επιλογες: ...] blocks
+  let cleanContent = content.replace(/\[([^:\]]+):\s*([^\]]+)\]/g, (full, header: string, rawList: string) => {
+    if (!isOptionBlockHeader(header)) return full;
     const items = rawList
       .split("|")
       .map((s) => s.trim().replace(/^\*+|\*+$/g, "").trim())
       .filter(Boolean);
     options.push(...items);
-  }
-
-  // Strip completed [Options: ...] blocks
-  let cleanContent = content.replace(/\[(?:Options?|options?|Choices?|choices?|Actions?|actions?|Επιλογές|επιλογές|Επιλογή|επιλογή):\s*[^\]]+\]/gi, "");
+    return "";
+  });
 
   // Also strip any partial trailing [Options: ... that is still streaming
-  cleanContent = cleanContent.replace(/\[(?:Options?|options?|Choices?|choices?|Actions?|actions?|Επιλογές|επιλογές|Επιλογή|επιλογή):[^\]]*$/gi, "");
+  cleanContent = cleanContent.replace(/\[([^:\]]+):[^\]]*$/, (full, header: string) =>
+    isOptionBlockHeader(header) ? "" : full,
+  );
 
   // Models sometimes wrap the block ("[[Options: ...]]" or "**[Options: ...]**"),
   // which leaves stray brackets or bold markers behind once the inner match is

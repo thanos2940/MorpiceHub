@@ -11,10 +11,11 @@ import {
   type StuckReason,
 } from "../api";
 import { useAppConfig } from "../appConfig";
-import { humanEtaLabel } from "../utils/media";
+import { humanEtaLabel, isGreekSubtitleTrack } from "../utils/media";
 import { useStuckCopy } from "./StuckNotice";
 import {
   AlertIcon,
+  BellIcon,
   BookmarkIcon,
   CheckIcon,
   ChevronRight,
@@ -22,16 +23,21 @@ import {
   DownloadIcon,
   ExternalLinkIcon,
   FilmIcon,
+  HistoryIcon,
+  LightbulbIcon,
   PlayIcon,
   PlusIcon,
   SearchIcon,
   ServerIcon,
   ShieldIcon,
   SlidersIcon,
+  SparklesIcon,
   Spinner,
   SubtitlesIcon,
   TrashIcon,
   TvIcon,
+  UserIcon,
+  WrenchIcon,
   XIcon,
 } from "./Icons";
 import { FadeImage } from "./Skeleton";
@@ -45,6 +51,12 @@ type MediaTracksData = Extract<ChatWidget, { kind: "media_tracks" }>;
 type AdminSessionsData = Extract<ChatWidget, { kind: "admin_sessions" }>;
 type AdminHealthData = Extract<ChatWidget, { kind: "admin_health" }>;
 type AdminApprovalsData = Extract<ChatWidget, { kind: "admin_approvals" }>;
+type WhatsNewData = Extract<ChatWidget, { kind: "whats_new" }>;
+type PlaybackHistoryData = Extract<ChatWidget, { kind: "playback_history" }>;
+type AdminEscalationsData = Extract<ChatWidget, { kind: "admin_escalations" }>;
+type AdminQuotasData = Extract<ChatWidget, { kind: "admin_quotas" }>;
+
+export { isGreekSubtitleTrack };
 
 function formatResetDate(raw: string | null | undefined, lang: "el" | "en"): string | null {
   if (!raw) return null;
@@ -117,11 +129,13 @@ export const ChatWidgets = memo(function ChatWidgets({
   widgets,
   onActionPrompt,
   onEscalate,
+  resolvedApprovalIds,
   disabled = false,
 }: {
   widgets?: ChatWidget[];
   onActionPrompt?: (prompt: string) => void;
   onEscalate?: (summary: string) => void;
+  resolvedApprovalIds?: ReadonlySet<string>;
   disabled?: boolean;
 }) {
   if (!widgets || widgets.length === 0) return null;
@@ -189,9 +203,39 @@ export const ChatWidgets = memo(function ChatWidgets({
                 key={key}
                 widget={widget}
                 onActionPrompt={onActionPrompt}
+                resolvedApprovalIds={resolvedApprovalIds}
                 disabled={disabled}
               />
             );
+          case "whats_new":
+            return (
+              <WhatsNewWidget
+                key={key}
+                widget={widget}
+                onActionPrompt={onActionPrompt}
+                disabled={disabled}
+              />
+            );
+          case "playback_history":
+            return (
+              <PlaybackHistoryWidget
+                key={key}
+                widget={widget}
+                onActionPrompt={onActionPrompt}
+                disabled={disabled}
+              />
+            );
+          case "admin_escalations":
+            return (
+              <AdminEscalationsWidget
+                key={key}
+                widget={widget}
+                onActionPrompt={onActionPrompt}
+                disabled={disabled}
+              />
+            );
+          case "admin_quotas":
+            return <AdminQuotasWidget key={key} widget={widget} />;
           default:
             return null;
         }
@@ -985,10 +1029,7 @@ function MediaTracksWidget({
         ? t("subtitles.season", { season: widget.season })
         : null;
 
-  const hasGreekSub = subtitleTracks.some((sub) => {
-    const langStr = `${sub.language ?? ""} ${sub.language_code ?? ""}`.toLowerCase();
-    return langStr.includes("greek") || langStr.includes("ελλην") || langStr === "ell" || langStr === "el";
-  });
+  const hasGreekSub = subtitleTracks.some((sub) => isGreekSubtitleTrack(sub));
 
   const bitrateMbps =
     video?.bitrate && video.bitrate > 0 ? `${(video.bitrate / 1000).toFixed(1)} Mbps` : null;
@@ -1448,15 +1489,16 @@ function AdminHealthWidget({ widget }: { widget: AdminHealthData }) {
 function AdminApprovalsWidget({
   widget,
   onActionPrompt,
+  resolvedApprovalIds,
   disabled,
 }: {
   widget: AdminApprovalsData;
   onActionPrompt?: (prompt: string) => void;
+  resolvedApprovalIds?: ReadonlySet<string>;
   disabled: boolean;
 }) {
   const { t } = useTranslation();
   const items = widget.items ?? [];
-  const [actedIds, setActedIds] = useState<Record<string, "approve" | "reject">>({});
   const [announcement, setAnnouncement] = useState("");
 
   const handleDecision = (
@@ -1470,7 +1512,6 @@ function AdminApprovalsWidget({
       decision === "approve"
         ? t("chat.widgets.approve", { defaultValue: "Approve" })
         : t("chat.widgets.reject", { defaultValue: "Reject" });
-    setActedIds((prev) => ({ ...prev, [item.id]: decision }));
     setAnnouncement(
       t("chat.widgets.approvalActionSent", {
         action: actionLabel,
@@ -1524,7 +1565,9 @@ function AdminApprovalsWidget({
           {items.map((item, idx) => {
             const itemKey = item.id || `${item.title}-${idx}`;
             const requester = item.username || item.requester;
-            const acted = actedIds[item.id];
+            const isResolved = Boolean(
+              item.id != null && resolvedApprovalIds?.has(String(item.id)),
+            );
             const approveText = t("chat.widgets.approve", { defaultValue: "Approve" });
             const rejectText = t("chat.widgets.reject", { defaultValue: "Reject" });
 
@@ -1549,6 +1592,11 @@ function AdminApprovalsWidget({
                       </span>
                       {requester && <span className="text-footnote text-label-2">{requester}</span>}
                       {item.reason && <span className="tag tag-amber">{item.reason}</span>}
+                      {isResolved && (
+                        <span className="tag tag-green">
+                          {t("chat.widgets.approvalResolved", { defaultValue: "Handled" })}
+                        </span>
+                      )}
                     </div>
                     {item.notes && (
                       <p className="mt-1 text-footnote text-label-3">{item.notes}</p>
@@ -1560,25 +1608,592 @@ function AdminApprovalsWidget({
                   <div className="mt-2.5 flex flex-wrap gap-2">
                     <button
                       type="button"
-                      disabled={disabled || Boolean(acted)}
+                      disabled={disabled || isResolved}
                       onClick={() => handleDecision(item, "approve")}
                       aria-label={`${approveText} — ${item.title}`}
-                      className="btn btn-sm btn-filled gap-1.5"
+                      className="btn min-h-[44px] btn-filled gap-1.5 px-3.5 text-footnote"
                     >
                       <CheckIcon className="h-3.5 w-3.5 [stroke-width:2.5]" />
                       <span>{approveText}</span>
                     </button>
                     <button
                       type="button"
-                      disabled={disabled || Boolean(acted)}
+                      disabled={disabled || isResolved}
                       onClick={() => handleDecision(item, "reject")}
                       aria-label={`${rejectText} — ${item.title}`}
-                      className="btn btn-sm btn-destructive-tinted gap-1.5"
+                      className="btn min-h-[44px] btn-destructive-tinted gap-1.5 px-3.5 text-footnote"
                     >
                       <XIcon className="h-3.5 w-3.5" />
                       <span>{rejectText}</span>
                     </button>
                   </div>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function formatShortDate(raw: string | null | undefined, lang: "el" | "en"): string | null {
+  if (!raw) return null;
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return raw;
+  return parsed.toLocaleDateString(lang === "el" ? "el-GR" : "en-US", {
+    month: "short",
+    day: "numeric",
+  });
+}
+
+function WhatsNewWidget({
+  widget,
+  onActionPrompt,
+  disabled,
+}: {
+  widget: WhatsNewData;
+  onActionPrompt?: (prompt: string) => void;
+  disabled: boolean;
+}) {
+  const { t, i18n } = useTranslation();
+  const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
+  const recent = widget.recently_added ?? [];
+  const upcoming = widget.upcoming ?? [];
+  const totalCount = recent.length + upcoming.length;
+
+  return (
+    <section className="rounded-card bg-surface p-4 animate-fade-up">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5">
+          <span className="icon-tile tile-orange">
+            <SparklesIcon className="h-[18px] w-[18px]" />
+          </span>
+          <h4 className="text-body font-semibold text-label">
+            {t("chat.widgets.whatsNewTitle", { defaultValue: "New & coming soon" })}
+          </h4>
+        </div>
+        {totalCount > 0 && <span className="tag tag-orange tabular-nums">{totalCount}</span>}
+      </div>
+
+      {widget.partial && (
+        <p className="mt-2.5 text-footnote text-warning">{widget.partial}</p>
+      )}
+
+      {totalCount === 0 ? (
+        <p className="mt-3 text-footnote text-label-3">
+          {t("chat.widgets.whatsNewEmpty", {
+            defaultValue: "Nothing new or upcoming right now.",
+          })}
+        </p>
+      ) : (
+        <div className="mt-3 space-y-3">
+          {recent.length > 0 && (
+            <div className="space-y-1.5">
+              <p className="text-caption1 font-medium uppercase tracking-[0.04em] text-label-3">
+                {t("chat.widgets.recentlyAddedLabel", { defaultValue: "Recently added on Plex" })}
+              </p>
+              <ul className="group-list bg-surface-2">
+                {recent.slice(0, 8).map((item, idx) => {
+                  const title = item.title || "Unknown";
+                  const addedText = formatShortDate(item.added_at, lang);
+                  return (
+                    <li
+                      key={`recent-${title}-${idx}`}
+                      className="flex items-center justify-between gap-3 px-3.5 py-2.5"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-subhead font-semibold text-label" title={title}>
+                          {title}
+                          {item.year ? (
+                            <span className="ml-1.5 font-normal text-label-3">({item.year})</span>
+                          ) : null}
+                        </p>
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                          <span className="tag tag-gray">
+                            {item.media_type === "movie"
+                              ? t("chat.widgets.movie")
+                              : t("chat.widgets.show")}
+                          </span>
+                          {addedText && (
+                            <span className="text-caption1 text-label-3">{addedText}</span>
+                          )}
+                        </div>
+                      </div>
+                      {onActionPrompt && (
+                        <button
+                          type="button"
+                          disabled={disabled}
+                          onClick={() =>
+                            onActionPrompt(
+                              t("chat.widgets.checkItemPrompt", {
+                                title,
+                                defaultValue: `Check status and Greek subtitles for ${title}`,
+                              }),
+                            )
+                          }
+                          aria-label={`${t("chat.widgets.checkItem", { defaultValue: "Check" })} — ${title}`}
+                          className="btn min-h-[44px] shrink-0 btn-tinted gap-1.5 px-3 text-footnote"
+                        >
+                          <SearchIcon className="h-3.5 w-3.5" />
+                          <span>{t("chat.widgets.checkItem", { defaultValue: "Check" })}</span>
+                        </button>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
+
+          {upcoming.length > 0 && (
+            <div className="space-y-1.5">
+              <p className="text-caption1 font-medium uppercase tracking-[0.04em] text-label-3">
+                {t("chat.widgets.upcomingLabel", { defaultValue: "Coming soon" })}
+              </p>
+              <ul className="group-list bg-surface-2">
+                {upcoming.slice(0, 8).map((item, idx) => {
+                  const title = item.title || "Unknown";
+                  const dateText = formatShortDate(item.release_date, lang);
+                  const epCode =
+                    item.season != null && item.episode != null
+                      ? `S${String(item.season).padStart(2, "0")}E${String(item.episode).padStart(2, "0")}`
+                      : null;
+                  return (
+                    <li
+                      key={`upcoming-${title}-${epCode ?? idx}-${idx}`}
+                      className="flex items-center justify-between gap-3 px-3.5 py-2.5"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-subhead font-semibold text-label" title={title}>
+                          {title}
+                          {epCode ? (
+                            <span className="ml-1.5 font-mono text-footnote font-normal text-label-2">
+                              {epCode}
+                            </span>
+                          ) : item.year ? (
+                            <span className="ml-1.5 font-normal text-label-3">({item.year})</span>
+                          ) : null}
+                        </p>
+                        {item.episode_title && (
+                          <p className="truncate text-footnote text-label-2">
+                            {item.episode_title}
+                          </p>
+                        )}
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                          <span className="tag tag-gray">
+                            {item.media_type === "movie"
+                              ? t("chat.widgets.movie")
+                              : t("chat.widgets.show")}
+                          </span>
+                          {item.has_file && (
+                            <span className="tag tag-green">
+                              {t("chat.widgets.releaseReady", { defaultValue: "Ready" })}
+                            </span>
+                          )}
+                          {dateText && (
+                            <span className="text-caption1 text-label-3">{dateText}</span>
+                          )}
+                        </div>
+                      </div>
+                      {onActionPrompt && (
+                        <button
+                          type="button"
+                          disabled={disabled}
+                          onClick={() =>
+                            onActionPrompt(
+                              item.has_file
+                                ? t("chat.widgets.checkItemPrompt", {
+                                    title,
+                                    defaultValue: `Check status and Greek subtitles for ${title}`,
+                                  })
+                                : t("chat.widgets.requestPrompt", {
+                                    title,
+                                    defaultValue: `Request ${title}`,
+                                  }),
+                            )
+                          }
+                          aria-label={`${
+                            item.has_file
+                              ? t("chat.widgets.checkItem", { defaultValue: "Check" })
+                              : t("chat.widgets.requestTitle", { defaultValue: "Request" })
+                          } — ${title}`}
+                          className={`btn min-h-[44px] shrink-0 gap-1.5 px-3 text-footnote ${
+                            item.has_file ? "btn-tinted" : "btn-filled"
+                          }`}
+                        >
+                          {item.has_file ? (
+                            <>
+                              <SearchIcon className="h-3.5 w-3.5" />
+                              <span>{t("chat.widgets.checkItem", { defaultValue: "Check" })}</span>
+                            </>
+                          ) : (
+                            <>
+                              <PlusIcon className="h-3.5 w-3.5" />
+                              <span>{t("chat.widgets.requestTitle", { defaultValue: "Request" })}</span>
+                            </>
+                          )}
+                        </button>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function PlaybackHistoryWidget({
+  widget,
+  onActionPrompt,
+  disabled,
+}: {
+  widget: PlaybackHistoryData;
+  onActionPrompt?: (prompt: string) => void;
+  disabled: boolean;
+}) {
+  const { t, i18n } = useTranslation();
+  const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
+  const items = widget.items ?? [];
+  const checkup = widget.checkup;
+  const showTroubleshoot = Boolean((checkup || widget.had_transcode) && onActionPrompt);
+
+  return (
+    <section className="rounded-card bg-surface p-4 animate-fade-up">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5">
+          <span className="icon-tile tile-blue">
+            <HistoryIcon className="h-[18px] w-[18px]" />
+          </span>
+          <h4 className="text-body font-semibold text-label">
+            {t("chat.widgets.playbackHistoryTitle", { defaultValue: "Recent playback history" })}
+          </h4>
+        </div>
+        {items.length > 0 && <span className="tag tag-blue tabular-nums">{items.length}</span>}
+      </div>
+
+      {checkup && (
+        <div className="mt-3 rounded-[14px] bg-warning/[0.11] p-3">
+          <div className="flex items-start gap-2.5">
+            <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-warning/[0.18] text-warning">
+              <LightbulbIcon className="h-4 w-4" />
+            </span>
+            <div className="min-w-0 flex-1">
+              <p className="text-subhead font-semibold text-label">
+                {t(`home.checkup.${checkup.kind}Title`, {
+                  device: checkup.device ?? "Plex",
+                  count: checkup.count ?? 1,
+                  from_res: checkup.from_res ?? "",
+                  to_res: checkup.to_res ?? "",
+                  codec: checkup.codec ?? "DTS",
+                  defaultValue: t("chat.widgets.checkupFallbackTitle", {
+                    defaultValue: "Recurring playback issue detected",
+                  }),
+                })}
+              </p>
+              <p className="mt-0.5 text-footnote text-label-2">
+                {t(`home.checkup.${checkup.kind}Blurb`, {
+                  device: checkup.device ?? "Plex",
+                  count: checkup.count ?? 1,
+                  from_res: checkup.from_res ?? "",
+                  to_res: checkup.to_res ?? "",
+                  codec: checkup.codec ?? "DTS",
+                  defaultValue: t("chat.widgets.checkupFallbackBlurb", {
+                    defaultValue:
+                      "Some of your recent streams were transcoded. Check your Plex player settings.",
+                  }),
+                })}
+              </p>
+              {checkup.guide_id && (
+                <Link
+                  to={`/guides/${checkup.guide_id}`}
+                  className="btn mt-2 inline-flex min-h-[44px] btn-tinted gap-1 px-3 text-footnote"
+                >
+                  <span>{t("chat.widgets.openGuide", { defaultValue: "View fix guide" })}</span>
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </Link>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {items.length === 0 ? (
+        <p className="mt-3 text-footnote text-label-3">
+          {t("chat.widgets.playbackHistoryEmpty", {
+            defaultValue: "No recent playback history found.",
+          })}
+        </p>
+      ) : (
+        <ul className="group-list mt-3 bg-surface-2">
+          {items.slice(0, 8).map((item, idx) => {
+            const watchedText = formatShortDate(item.watched_at, lang);
+            const pct =
+              item.percent_complete != null && Number.isFinite(Number(item.percent_complete))
+                ? Math.round(Number(item.percent_complete))
+                : null;
+            return (
+              <li key={`${item.title}-${idx}`} className="px-3.5 py-2.5">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <p className="min-w-0 flex-1 truncate text-subhead font-semibold text-label" title={item.title}>
+                    {item.title}
+                  </p>
+                  <span className={`tag shrink-0 ${item.is_transcoding ? "tag-amber" : "tag-green"}`}>
+                    {item.is_transcoding
+                      ? t("chat.widgets.transcoding")
+                      : t("chat.widgets.directPlay")}
+                  </span>
+                </div>
+                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-caption1 text-label-3">
+                  {item.player && <span className="text-label-2">{item.player}</span>}
+                  {pct != null && (
+                    <span>
+                      {t("chat.widgets.watchedProgress", {
+                        percent: pct,
+                        defaultValue: `${pct}% watched`,
+                      })}
+                    </span>
+                  )}
+                  {watchedText && <span>{watchedText}</span>}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      {showTroubleshoot && (
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() =>
+              onActionPrompt?.(
+                t("chat.widgets.troubleshootPlaybackPrompt", {
+                  defaultValue:
+                    "Help me fix the transcoding or quality issues in my recent playback history.",
+                }),
+              )
+            }
+            className="btn min-h-[44px] btn-tinted gap-1.5 px-3.5 text-footnote"
+          >
+            <WrenchIcon className="h-3.5 w-3.5" />
+            <span>
+              {t("chat.widgets.troubleshootPlayback", { defaultValue: "Troubleshoot playback" })}
+            </span>
+          </button>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function AdminEscalationsWidget({
+  widget,
+  onActionPrompt,
+  disabled,
+}: {
+  widget: AdminEscalationsData;
+  onActionPrompt?: (prompt: string) => void;
+  disabled: boolean;
+}) {
+  const { t, i18n } = useTranslation();
+  const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
+  const items = widget.items ?? [];
+
+  const statusTagClass = (status: string) => {
+    const s = status.toLowerCase();
+    if (s === "resolved") return "tag-green";
+    if (s === "acknowledged") return "tag-blue";
+    return "tag-amber";
+  };
+
+  return (
+    <section className="rounded-card bg-surface p-4 animate-fade-up">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5">
+          <span className="icon-tile tile-violet">
+            <BellIcon className="h-[18px] w-[18px]" />
+          </span>
+          <h4 className="text-body font-semibold text-label">
+            {widget.title ||
+              t("chat.widgets.adminEscalationsTitle", { defaultValue: "User escalations" })}
+          </h4>
+        </div>
+        <span className="tag bg-violet/[0.16] text-violet tabular-nums">{items.length}</span>
+      </div>
+
+      {items.length === 0 ? (
+        <p className="mt-3 text-footnote text-label-3">
+          {t("chat.widgets.noEscalations", { defaultValue: "No user escalations found." })}
+        </p>
+      ) : (
+        <ul className="group-list mt-3 bg-surface-2">
+          {items.map((item) => {
+            const isResolved = item.status.toLowerCase() === "resolved";
+            const createdText = formatShortDate(item.created_at, lang);
+            const statusLabel = t(`chat.widgets.escalationStatus.${item.status.toLowerCase()}`, {
+              defaultValue: item.status,
+            });
+            return (
+              <li key={item.id} className="px-3.5 py-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="font-mono text-caption1 text-label-3">#{item.id}</span>
+                    <span className="truncate text-subhead font-semibold text-label">
+                      {item.user}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {createdText && <span className="text-caption1 text-label-3">{createdText}</span>}
+                    <span className={`tag ${statusTagClass(item.status)}`}>{statusLabel}</span>
+                  </div>
+                </div>
+
+                <p className="mt-1.5 text-footnote text-label-2">{item.summary}</p>
+
+                {item.admin_reply && (
+                  <p className="mt-1.5 rounded-lg bg-fill px-2.5 py-1.5 text-caption1 text-label-2">
+                    {item.admin_reply}
+                  </p>
+                )}
+
+                {onActionPrompt && !isResolved && (
+                  <div className="mt-2.5 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      onClick={() =>
+                        onActionPrompt(
+                          t("chat.widgets.replyEscalationPrompt", {
+                            id: item.id,
+                            user: item.user,
+                            defaultValue: `Draft a reply to escalation #${item.id} from ${item.user}.`,
+                          }),
+                        )
+                      }
+                      className="btn min-h-[44px] btn-tinted gap-1.5 px-3.5 text-footnote"
+                    >
+                      <span>{t("chat.widgets.replyEscalation", { defaultValue: "Reply" })}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      onClick={() =>
+                        onActionPrompt(
+                          t("chat.widgets.resolveEscalationPrompt", {
+                            id: item.id,
+                            user: item.user,
+                            defaultValue: `Resolve escalation #${item.id} from ${item.user} and notify them.`,
+                          }),
+                        )
+                      }
+                      className="btn min-h-[44px] btn-filled gap-1.5 px-3.5 text-footnote"
+                    >
+                      <CheckIcon className="h-3.5 w-3.5 [stroke-width:2.5]" />
+                      <span>{t("chat.widgets.resolveEscalation", { defaultValue: "Resolve" })}</span>
+                    </button>
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function AdminQuotasWidget({ widget }: { widget: AdminQuotasData }) {
+  const { t, i18n } = useTranslation();
+  const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
+  const users = widget.users ?? [];
+
+  return (
+    <section className="rounded-card bg-surface p-4 animate-fade-up">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5">
+          <span className="icon-tile tile-blue">
+            <UserIcon className="h-[18px] w-[18px]" />
+          </span>
+          <h4 className="text-body font-semibold text-label">
+            {widget.title ||
+              t("chat.widgets.adminQuotasTitle", { defaultValue: "User request quotas" })}
+          </h4>
+        </div>
+        <span className="tag tag-blue tabular-nums">{users.length}</span>
+      </div>
+
+      {!widget.configured ? (
+        <p className="mt-3 text-footnote text-label-3">
+          {t("chat.widgets.quotasNotConfigured", {
+            defaultValue: "Pulsarr is not configured on this server.",
+          })}
+        </p>
+      ) : users.length === 0 ? (
+        <p className="mt-3 text-footnote text-label-3">
+          {t("chat.widgets.noQuotaUsers", { defaultValue: "No users found." })}
+        </p>
+      ) : (
+        <ul className="group-list mt-3 bg-surface-2">
+          {users.map((entry, idx) => {
+            const movieMeter = entry.quota?.movie ?? null;
+            const showMeter = entry.quota?.show ?? null;
+            const heldMovies = Number(entry.pending_held?.movie ?? movieMeter?.pending_held ?? 0);
+            const heldShows = Number(entry.pending_held?.show ?? showMeter?.pending_held ?? 0);
+            const totalHeld = heldMovies + heldShows;
+            const hasMeters = Boolean(movieMeter || showMeter);
+
+            return (
+              <li key={entry.user_id ?? `${entry.username}-${idx}`} className="px-3.5 py-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="truncate text-subhead font-semibold text-label">
+                    {entry.username}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {entry.can_request === false && (
+                      <span className="tag tag-red">
+                        {t("chat.widgets.requestsDisabled", { defaultValue: "Requests off" })}
+                      </span>
+                    )}
+                    {totalHeld > 0 && (
+                      <span className="tag tag-amber tabular-nums">
+                        {t("chat.widgets.heldRequestsCount", {
+                          count: totalHeld,
+                          defaultValue: `${totalHeld} held`,
+                        })}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {hasMeters ? (
+                  <div className="mt-2.5 space-y-2.5">
+                    {movieMeter && (
+                      <QuotaMeterRow
+                        label={t("chat.widgets.moviesQuota")}
+                        meter={movieMeter}
+                        lang={lang}
+                      />
+                    )}
+                    {showMeter && (
+                      <QuotaMeterRow
+                        label={t("chat.widgets.showsQuota")}
+                        meter={showMeter}
+                        lang={lang}
+                      />
+                    )}
+                  </div>
+                ) : (
+                  <p className="mt-1.5 text-footnote text-label-3">
+                    {t("chat.widgets.noQuotaLimit", {
+                      defaultValue: "No request limit configured.",
+                    })}
+                  </p>
                 )}
               </li>
             );
