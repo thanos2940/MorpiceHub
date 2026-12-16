@@ -172,11 +172,12 @@ def check_rate_limit(session: Session, user: User) -> int | None:
     return None
 
 
-def record_usage(session: Session, user: User) -> None:
+def record_usage(session: Session, user: User, *, commit: bool = True) -> None:
     if settings.rate_limit_messages_per_hour <= 0:
         return
     session.add(RateLimitEvent(user_id=user.id or 0))
-    session.commit()
+    if commit:
+        session.commit()
 
 
 async def _dispatch(ctx: ToolContext, name: str, arguments: dict) -> dict:
@@ -327,16 +328,19 @@ def _confirmation_fallback_text(locale: str, button_label: str | None) -> str:
 
 async def run_turn(
     ctx: ToolContext,
-    conversation: Conversation,
+    conversation: Conversation | None,
     user_input: str,
     *,
     persist_user_message: bool = True,
+    record_rate_limit: bool = False,
     model_context: str | None = None,
     context_label: str | None = None,
     image: dict[str, str] | None = None,
 ) -> AsyncIterator[dict]:
     """Drive one user turn to completion, yielding SSE-shaped events."""
     session = ctx.session
+    if conversation is None:
+        conversation = Conversation(user_id=ctx.user.id or 0)
     system_instruction = build_system_instruction(ctx.user)
     tools = get_tools_for_user(ctx.user)
 
@@ -350,18 +354,47 @@ async def run_turn(
     else:
         persisted_content = user_input
 
+    user_msg_created_at = utcnow()
     persisted_user_msg_id: int | None = None
-    if persist_user_message:
-        user_msg = Message(
-            conversation_id=conversation.id or 0,
-            role=MessageRole.USER,
-            content=persisted_content,
-        )
-        session.add(user_msg)
-        if conversation.title == "New conversation":
+    conversation_committed = conversation.id is not None
+    user_msg_added = False
+    rate_limit_added = False
+
+    def _materialize_turn_state(
+        *, commit: bool = False, include_rate_limit: bool = False
+    ) -> None:
+        nonlocal persisted_user_msg_id, conversation_committed, user_msg_added, rate_limit_added
+        if conversation.id is None:
+            if persist_user_message and conversation.title == "New conversation":
+                conversation.title = persisted_content[:60]
+            session.add(conversation)
+            session.flush()
+            ctx.conversation_id = conversation.id
+        elif persist_user_message and conversation.title == "New conversation":
             conversation.title = persisted_content[:60]
-        session.commit()
-        persisted_user_msg_id = user_msg.id
+            session.add(conversation)
+
+        if persist_user_message and not user_msg_added:
+            user_msg = Message(
+                conversation_id=conversation.id or 0,
+                role=MessageRole.USER,
+                content=persisted_content,
+                created_at=user_msg_created_at,
+            )
+            session.add(user_msg)
+            session.flush()
+            persisted_user_msg_id = user_msg.id
+            user_msg_added = True
+
+        if include_rate_limit and record_rate_limit and not rate_limit_added:
+            record_usage(session, ctx.user, commit=False)
+            rate_limit_added = True
+
+        if commit:
+            conversation.updated_at = utcnow()
+            session.add(conversation)
+            session.commit()
+            conversation_committed = True
 
     prompt_text = clean_user_text or (
         "Δες το επισυναπτόμενο στιγμιότυπο."
@@ -464,6 +497,8 @@ async def run_turn(
                         if event.text == "stale_interaction"
                         else event.text
                     )
+                    if not confirmation_emitted:
+                        session.rollback()
                     turn_finished = True
                     yield {"type": "error", "code": err_code}
                     return
@@ -474,6 +509,8 @@ async def run_turn(
                 continue
 
             if result is None:
+                if not confirmation_emitted:
+                    session.rollback()
                 turn_finished = True
                 yield {"type": "error", "code": "assistant_error"}
                 return
@@ -529,6 +566,9 @@ async def run_turn(
                     ctx, calls[idx].name, calls[idx].arguments
                 )
 
+            if serial_indices:
+                _materialize_turn_state(commit=False)
+
             for idx in serial_indices:
                 call_outputs[idx] = await _dispatch(
                     ctx, calls[idx].name, calls[idx].arguments
@@ -578,6 +618,7 @@ async def run_turn(
 
                 # A prepared write becomes a card the user must click.
                 if confirmation := output.pop("confirmation", None):
+                    _materialize_turn_state(commit=True, include_rate_limit=True)
                     confirmation_emitted = True
                     if isinstance(output.get("confirm_button_label"), str):
                         last_confirm_button_label = output["confirm_button_label"]
@@ -669,6 +710,8 @@ async def run_turn(
         if emitted_options:
             yield {"type": "options", "options": emitted_options}
 
+        _materialize_turn_state(commit=False, include_rate_limit=True)
+
         text = "".join(collected_text).strip()
         if text or collected_widgets or confirmations_summary or emitted_options:
             session.add(
@@ -696,6 +739,7 @@ async def run_turn(
         conversation.updated_at = utcnow()
         session.add(conversation)
         session.commit()
+        conversation_committed = True
         turn_finished = True
 
         yield {"type": "done", "conversation_id": conversation.id}
@@ -704,6 +748,7 @@ async def run_turn(
             not turn_finished
             and awaiting_function_results
             and conversation.gemini_interaction_id
+            and conversation_committed
         ):
             log.info(
                 "Turn aborted while paused in requires_action; clearing interaction_id %s for conversation %s",
@@ -714,6 +759,11 @@ async def run_turn(
             try:
                 session.add(conversation)
                 session.commit()
+            except Exception:
+                pass
+        elif not turn_finished and not conversation_committed:
+            try:
+                session.rollback()
             except Exception:
                 pass
 

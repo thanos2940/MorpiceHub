@@ -1017,5 +1017,255 @@ def test_stream_classifies_unexpected_exception_as_assistant_error(as_viewer, mo
     assert events[-1] == {"type": "error", "code": "assistant_error"}
 
 
+@respx.mock
+def test_failed_stream_writes_no_conversation_message_or_rate_limit_event(
+    as_viewer, viewer, db, monkeypatch
+):
+    """A failed /chat/stream (429 exhaustion or open breaker) must leave zero DB rows."""
+    from sqlmodel import select
+
+    from app.agent.gemini import breaker, gemini
+    from app.config import settings
+    from app.models import Conversation, Message, RateLimitEvent
+
+    monkeypatch.setattr(settings, "rate_limit_messages_per_hour", 10)
+    monkeypatch.setattr(gemini, "models", ["gemini-primary", "gemini-fallback"])
+    monkeypatch.setattr(breaker, "threshold", 1)
+    monkeypatch.setattr(breaker, "cooldown", 120)
+    breaker.reset()
+
+    route = respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(429, json={"error": "quota"})
+    )
+
+    # First call exhausts all models with 429 and trips the breaker.
+    r1 = as_viewer.post("/api/chat/stream", json={"message": "hello during outage"})
+    assert r1.status_code == 200
+    ev1 = parse_sse(r1.text)
+    assert ev1[-1] == {"type": "error", "code": "assistant_rate_limited"}
+    assert route.call_count == 2
+    assert breaker.is_open is True
+
+    # Second call fails fast at stream_chat() because the breaker is open.
+    r2 = as_viewer.post("/api/chat/stream", json={"message": "retry while open"})
+    assert r2.status_code == 200
+    ev2 = parse_sse(r2.text)
+    assert ev2[-1]["type"] == "error"
+    assert ev2[-1]["code"].startswith("assistant_unavailable:")
+    assert route.call_count == 2  # did not hit Gemini again
+
+    db.expire_all()
+    assert db.exec(select(Conversation)).all() == []
+    assert db.exec(select(Message)).all() == []
+    assert db.exec(select(RateLimitEvent)).all() == []
+
+
+@respx.mock
+def test_retry_failed_first_turn_and_followup_turn_produce_single_rows(
+    as_viewer, viewer, db, monkeypatch
+):
+    """Retrying a failed first turn and a failed follow-up turn produces no orphans or duplicates."""
+    from sqlmodel import col, select
+
+    from app.agent.gemini import breaker, gemini
+    from app.config import settings
+    from app.models import Conversation, Message, MessageRole, RateLimitEvent
+
+    monkeypatch.setattr(settings, "rate_limit_messages_per_hour", 10)
+    monkeypatch.setattr(gemini, "models", ["gemini-primary"])
+    monkeypatch.setattr(breaker, "threshold", 5)
+    breaker.reset()
+
+    respx.post(ENDPOINT).mock(
+        side_effect=[
+            # 1) First turn fails with 429
+            httpx.Response(429, json={"error": "quota"}),
+            # 2) Retry of first turn succeeds
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_1"}',
+                    '{"event_type":"step.delta","index":0,"delta":{"text":"First answer"}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_1","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            # 3) Follow-up turn fails with 429
+            httpx.Response(429, json={"error": "quota"}),
+            # 4) Retry of follow-up turn succeeds
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_2"}',
+                    '{"event_type":"step.delta","index":0,"delta":{"text":"Second answer"}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_2","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    # Failed first turn -> zero DB writes
+    r_fail1 = as_viewer.post("/api/chat/stream", json={"message": "First question"})
+    assert parse_sse(r_fail1.text)[-1] == {"type": "error", "code": "assistant_rate_limited"}
+
+    db.expire_all()
+    assert db.exec(select(Conversation)).all() == []
+    assert db.exec(select(Message)).all() == []
+    assert db.exec(select(RateLimitEvent)).all() == []
+
+    # Retry first turn -> 1 conversation, 1 user msg, 1 assistant msg, 1 rate limit event
+    r_ok1 = as_viewer.post("/api/chat/stream", json={"message": "First question"})
+    ev_ok1 = parse_sse(r_ok1.text)
+    assert ev_ok1[-1]["type"] == "done"
+    conv_id = ev_ok1[-1]["conversation_id"]
+    assert isinstance(conv_id, int)
+
+    db.expire_all()
+    convs = db.exec(select(Conversation)).all()
+    msgs = db.exec(select(Message).order_by(col(Message.id).asc())).all()
+    events_rl = db.exec(select(RateLimitEvent)).all()
+    assert len(convs) == 1
+    assert [(m.role, m.content) for m in msgs] == [
+        (MessageRole.USER, "First question"),
+        (MessageRole.ASSISTANT, "First answer"),
+    ]
+    assert len(events_rl) == 1
+
+    # Failed follow-up turn -> still only the original 2 messages and 1 rate limit event
+    r_fail2 = as_viewer.post(
+        "/api/chat/stream",
+        json={"message": "Second question", "conversation_id": conv_id},
+    )
+    assert parse_sse(r_fail2.text)[-1] == {"type": "error", "code": "assistant_rate_limited"}
+
+    db.expire_all()
+    assert len(db.exec(select(Conversation)).all()) == 1
+    assert len(db.exec(select(Message)).all()) == 2
+    assert len(db.exec(select(RateLimitEvent)).all()) == 1
+
+    # Retry follow-up turn -> 1 conversation, 2 user msgs, 2 assistant msgs, 2 rate limit events
+    r_ok2 = as_viewer.post(
+        "/api/chat/stream",
+        json={"message": "Second question", "conversation_id": conv_id},
+    )
+    ev_ok2 = parse_sse(r_ok2.text)
+    assert ev_ok2[-1] == {"type": "done", "conversation_id": conv_id}
+
+    db.expire_all()
+    msgs2 = db.exec(select(Message).order_by(col(Message.id).asc())).all()
+    assert [(m.role, m.content) for m in msgs2] == [
+        (MessageRole.USER, "First question"),
+        (MessageRole.ASSISTANT, "First answer"),
+        (MessageRole.USER, "Second question"),
+        (MessageRole.ASSISTANT, "Second answer"),
+    ]
+    assert len(db.exec(select(RateLimitEvent)).all()) == 2
+
+
+@respx.mock
+def test_tool_confirmation_in_new_conversation_persists_valid_conversation_id(
+    as_viewer, viewer, db, monkeypatch
+):
+    """A tool confirmation in a brand-new conversation materializes and persists a valid conversation_id."""
+    from sqlmodel import col, select
+
+    from app.config import settings
+    from app.integrations.plex_discover import plex_discover
+    from app.models import Conversation, Message, MessageRole, RateLimitEvent
+    from app.security import encrypt_token
+
+    monkeypatch.setattr(settings, "rate_limit_messages_per_hour", 10)
+    viewer.plex_token_encrypted = encrypt_token("token-confirm-test")
+    db.add(viewer)
+    db.commit()
+
+    async def fake_search(query, token, *, media_type=None, limit=6):
+        return [
+            {
+                "title": "Arrival",
+                "year": 2016,
+                "media_type": "movie",
+                "rating_key": "rk-arrival",
+                "guid": "plex://movie/arrival",
+                "summary": "",
+                "thumb": None,
+            }
+        ]
+
+    async def fake_add(rating_key, token):
+        return True
+
+    plex_discover.search = fake_search  # type: ignore[method-assign]
+    plex_discover.add_to_watchlist = fake_add  # type: ignore[method-assign]
+
+    respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_c1"}',
+                    '{"event_type":"interaction.completed","interaction":{"id":"int_c1",'
+                    '"status":"requires_action","steps":[{"type":"function_call",'
+                    '"id":"call_c1","name":"request_media","arguments":{"title":"Arrival"}}]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"step.delta","index":0,"delta":{"text":"Confirm Arrival below."}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_c2","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    response = as_viewer.post("/api/chat/stream", json={"message": "Request Arrival"})
+    assert response.status_code == 200
+    events = parse_sse(response.text)
+
+    confirm_event = next(e for e in events if e["type"] == "confirmation")
+    done_event = events[-1]
+    assert done_event["type"] == "done"
+    conv_id = done_event["conversation_id"]
+    assert isinstance(conv_id, int) and conv_id > 0
+
+    db.expire_all()
+    convs = db.exec(select(Conversation)).all()
+    assert len(convs) == 1
+    assert convs[0].id == conv_id
+    assert len(db.exec(select(RateLimitEvent)).all()) == 1
+
+    # Confirming the token must find the persisted conversation and append the outcome message.
+    confirm_resp = as_viewer.post(
+        "/api/chat/confirm",
+        json={"token": confirm_event["token"], "rating_key": "rk-arrival"},
+    )
+    assert confirm_resp.status_code == 200
+    assert confirm_resp.json()["ok"] is True
+
+    db.expire_all()
+    msgs = db.exec(
+        select(Message)
+        .where(Message.conversation_id == conv_id)
+        .order_by(col(Message.id).asc())
+    ).all()
+    assert msgs[0].role == MessageRole.USER
+    assert msgs[0].content == "Request Arrival"
+    assert msgs[1].role == MessageRole.ASSISTANT
+    assert "Confirm Arrival below." in msgs[1].content
+    # Confirmation card state in assistant message was synced to "resolved"
+    stored_confirmations = json.loads(msgs[1].confirmations_json or "[]")
+    assert stored_confirmations[0]["state"] == "resolved"
+    assert len(msgs) == 3
+    assert msgs[2].role == MessageRole.ASSISTANT
+
+
+
 
 

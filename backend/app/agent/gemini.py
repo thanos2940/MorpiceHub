@@ -406,8 +406,7 @@ class GeminiClient:
                                     self.models[position + 1],
                                 )
                                 break
-                            if event.text != "assistant_rate_limited":
-                                breaker.record_failure()
+                            breaker.record_failure()
                             yield last_error
                             return
 
@@ -422,7 +421,10 @@ class GeminiClient:
                 if not should_fallback:
                     break
 
-            if last_fallback_reason == "assistant_retryable_model_error":
+            if last_fallback_reason in {
+                "assistant_rate_limited",
+                "assistant_retryable_model_error",
+            }:
                 breaker.record_failure()
             yield last_error or Event(kind="error", text="assistant_error")
         finally:
