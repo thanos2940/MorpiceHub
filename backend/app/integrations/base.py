@@ -21,12 +21,6 @@ from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
 
 import httpx
-from tenacity import (
-    retry,
-    retry_if_exception_type,
-    stop_after_attempt,
-    wait_exponential,
-)
 
 log = logging.getLogger(__name__)
 
@@ -34,6 +28,39 @@ log = logging.getLogger(__name__)
 TTL_LIVE = 10       # active sessions — must feel current
 TTL_QUERY = 30      # library/queue lookups
 TTL_METADATA = 300  # TMDB/TVDB metadata, user lists
+
+# Structured timeout defaults and bounded retry settings.
+# Defaults are sized so worst-case retries stay strictly under the frontend's
+# 15s DEFAULT_TIMEOUT_MS window (e.g. 2x 6.0s + 0.3s = 12.3s for safe reads;
+# 3x 3.0s + 0.9s = 9.9s for connect failures; 2x 3.0s + 0.9s + 6.0s = 12.9s).
+DEFAULT_TIMEOUT = 6.0
+DEFAULT_CONNECT_TIMEOUT = 3.0
+
+SAFE_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+CONNECT_RETRY_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout)
+TRANSPORT_RETRY_ERRORS = (httpx.TransportError, httpx.TimeoutException)
+SAFE_RETRY_ATTEMPTS = 2
+CONNECT_RETRY_ATTEMPTS = 3
+RETRY_BACKOFF_BASE = 0.3
+
+
+def build_timeout(
+    timeout: float | httpx.Timeout | None = None,
+    *,
+    connect: float = DEFAULT_CONNECT_TIMEOUT,
+) -> httpx.Timeout:
+    """Build a structured httpx.Timeout that preserves a bounded connect timeout.
+
+    Passing a bare float to httpx overrides all timeout phases (including
+    connect) with that value. This helper keeps connect bounded even when a
+    caller requests a longer read timeout.
+    """
+    if isinstance(timeout, httpx.Timeout):
+        return timeout
+    effective = DEFAULT_TIMEOUT if timeout is None else float(timeout)
+    effective_connect = min(float(connect), effective)
+    return httpx.Timeout(effective, connect=effective_connect)
+
 
 _client: httpx.AsyncClient | None = None
 _client_lock = asyncio.Lock()
@@ -46,7 +73,7 @@ async def get_http_client() -> httpx.AsyncClient:
         async with _client_lock:
             if _client is None or _client.is_closed:
                 _client = httpx.AsyncClient(
-                    timeout=httpx.Timeout(10.0, connect=5.0),
+                    timeout=build_timeout(),
                     limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
                     follow_redirects=True,
                 )
@@ -141,7 +168,7 @@ class ServiceClient:
 
     name: str = "service"
 
-    def __init__(self, base_url: str | None, timeout: float = 10.0):
+    def __init__(self, base_url: str | None, timeout: float = DEFAULT_TIMEOUT):
         self.base_url = base_url.rstrip("/") if base_url else None
         self.timeout = timeout
 
@@ -157,15 +184,38 @@ class ServiceClient:
             raise NotConfigured(self.name)
         return self.base_url
 
-    @retry(
-        retry=retry_if_exception_type((httpx.TransportError, httpx.TimeoutException)),
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=0.3, max=2),
-        reraise=True,
-    )
-    async def _send(self, method: str, url: str, **kwargs) -> httpx.Response:
-        client = await get_http_client()
-        return await client.request(method, url, timeout=self.timeout, **kwargs)
+    async def _get_http_client(self) -> httpx.AsyncClient:
+        return await get_http_client()
+
+    async def _send(
+        self,
+        method: str,
+        url: str,
+        *,
+        timeout: float | httpx.Timeout | None = None,
+        connect_only_retries: bool = False,
+        **kwargs,
+    ) -> httpx.Response:
+        is_safe = (not connect_only_retries) and method.upper() in SAFE_HTTP_METHODS
+        retry_errors = TRANSPORT_RETRY_ERRORS if is_safe else CONNECT_RETRY_ERRORS
+        max_attempts = SAFE_RETRY_ATTEMPTS if is_safe else CONNECT_RETRY_ATTEMPTS
+        structured_timeout = build_timeout(self.timeout if timeout is None else timeout)
+
+        for attempt in range(max_attempts):
+            client = await self._get_http_client()
+            try:
+                return await client.request(
+                    method,
+                    url,
+                    timeout=structured_timeout,
+                    **kwargs,
+                )
+            except retry_errors:
+                if attempt + 1 >= max_attempts:
+                    raise
+                await asyncio.sleep(RETRY_BACKOFF_BASE * (2**attempt))
+
+        raise RuntimeError("unreachable")  # pragma: no cover
 
     async def request(
         self,

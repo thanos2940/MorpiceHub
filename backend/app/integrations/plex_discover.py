@@ -16,7 +16,12 @@ from typing import Any
 
 import httpx
 
-from app.integrations.base import IntegrationError, ServiceClient, get_http_client
+from app.integrations.base import (
+    IntegrationError,
+    ServiceClient,
+    build_timeout,
+    get_http_client,
+)
 from app.integrations.plex import PLEX_DISCOVER, plex_client_headers
 
 log = logging.getLogger(__name__)
@@ -128,7 +133,7 @@ class PlexDiscoverClient(ServiceClient):
                 f"{PLEX_DISCOVER}/actions/addToWatchlist",
                 params={"ratingKey": rating_key},
                 headers=plex_client_headers(user_token),
-                timeout=10.0,
+                timeout=build_timeout(10.0),
             )
         except (httpx.TransportError, httpx.TimeoutException) as exc:
             raise IntegrationError(self.name, f"unreachable: {exc}") from exc
@@ -153,7 +158,7 @@ class PlexDiscoverClient(ServiceClient):
                 f"{PLEX_DISCOVER}/actions/removeFromWatchlist",
                 params={"ratingKey": rating_key},
                 headers=plex_client_headers(user_token),
-                timeout=10.0,
+                timeout=build_timeout(10.0),
             )
         except (httpx.TransportError, httpx.TimeoutException) as exc:
             raise IntegrationError(self.name, f"unreachable: {exc}") from exc

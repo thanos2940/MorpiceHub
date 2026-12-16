@@ -16,7 +16,7 @@ from typing import Any
 import httpx
 
 from app.config import settings
-from app.integrations.base import IntegrationError
+from app.integrations.base import IntegrationError, build_timeout
 from app.integrations.plex import PLEX_TV, plex_client_headers
 
 log = logging.getLogger(__name__)
@@ -51,7 +51,7 @@ async def get_plex_libraries() -> list[dict[str, Any]]:
 
     url = f"{PLEX_TV}/api/v2/servers/{settings.plex_machine_id}"
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with httpx.AsyncClient(timeout=build_timeout(15.0)) as client:
             resp = await client.get(url, headers=plex_client_headers(settings.plex_token))
     except httpx.HTTPError as exc:
         raise IntegrationError("plex", f"Could not reach plex.tv: {exc}") from exc
@@ -160,7 +160,7 @@ async def invite_plex_user(
     }
 
     try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        async with httpx.AsyncClient(timeout=build_timeout(20.0)) as client:
             resp = await client.post(url, headers=headers, json=payload)
             if resp.status_code in {200, 201}:
                 resolved = {"username": None, "email": None}
