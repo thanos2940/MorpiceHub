@@ -8,6 +8,7 @@ history renders instantly and the UI doesn't depend on Google retaining it.
 from datetime import datetime, timezone
 from enum import Enum
 
+from sqlalchemy import Index
 from sqlmodel import Field, SQLModel
 
 
@@ -133,6 +134,9 @@ class RequestAudit(SQLModel, table=True):
     """
 
     __tablename__ = "request_audit"
+    __table_args__ = (
+        Index("ix_request_audit_user_id_created_at", "user_id", "created_at"),
+    )
 
     id: int | None = Field(default=None, primary_key=True)
     user_id: int = Field(foreign_key="users.id", index=True)
@@ -144,7 +148,7 @@ class RequestAudit(SQLModel, table=True):
     result: str  # "submitted" | "approved" | "rejected" | "error"
     detail: str | None = None
 
-    created_at: datetime = Field(default_factory=utcnow)
+    created_at: datetime = Field(default_factory=utcnow, index=True)
 
 
 class RateLimitEvent(SQLModel, table=True):
