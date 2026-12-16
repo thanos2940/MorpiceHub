@@ -1760,23 +1760,23 @@ export function PlexMockup({ scene, lang }: PlexMockupProps) {
                 </span>
                 <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[9.5px] font-bold text-emerald-300">
                   <PlexGlyph name="check" className="h-3 w-3" />
-                  Pinned
+                  {isEl ? "Καρφιτσωμένο" : "Pinned"}
                 </span>
               </div>
               <div className="mt-2 grid grid-cols-3 gap-2">
                 <MiniPoster
                   title="Dune 2"
-                  meta="Ταινίες"
+                  meta={isEl ? "Ταινίες" : "Movies"}
                   gradient="bg-gradient-to-br from-[#7c4b21] to-[#181A1C]"
                 />
                 <MiniPoster
                   title="Severance"
-                  meta="Σειρές"
+                  meta={isEl ? "Σειρές" : "Series"}
                   gradient="bg-gradient-to-br from-[#1f4d57] to-[#181A1C]"
                 />
                 <MiniPoster
                   title="The Last of Us"
-                  meta="Σειρές"
+                  meta={isEl ? "Σειρές" : "Series"}
                   gradient="bg-gradient-to-br from-[#37522f] to-[#181A1C]"
                 />
               </div>

@@ -1746,11 +1746,13 @@ async def create_request(
         if quota_exceeded
         else ("already_available" if is_available else "watchlist_submitted")
     )
+    message_key = f"requests.reasons.{reason_code}"
 
     return {
         "ok": True,
         "status": "ok",
         "reason_code": reason_code,
+        "message_key": message_key,
         "message": "Request submitted to Plex Watchlist",
         "request_id": audit.id,
         "request": {
@@ -2050,11 +2052,13 @@ async def trigger_auto_search(
                 )
                 status_str = "watchlist_only"
 
+            blocked_reason = "quota_exceeded" if blocked_by_limit else "watchlist_only"
             return {
                 "ok": False,
                 "status": status_str,
-                "reason_code": "quota_exceeded" if blocked_by_limit else "watchlist_only",
-                "error_code": "quota_exceeded" if blocked_by_limit else "watchlist_only",
+                "reason_code": blocked_reason,
+                "error_code": blocked_reason,
+                "message_key": f"requests.reasons.{blocked_reason}",
                 "blocked_by_limit": blocked_by_limit,
                 "quota": limit_summary,
                 "created_new": False,
@@ -2148,6 +2152,25 @@ async def trigger_auto_search(
             if is_ok
             else "auto_search_failed"
         )
+        known_reason_keys = {
+            "watchlist_submitted",
+            "already_available",
+            "quota_exceeded",
+            "watchlist_only",
+            "added_and_searched",
+            "added_to_library",
+            "search_dispatched",
+            "already_in_library",
+        }
+        if is_ok:
+            if reason_code in known_reason_keys:
+                message_key = f"requests.reasons.{reason_code}"
+            else:
+                message_key = (
+                    "requests.kickstartCreated" if created_new else "requests.kickstartDispatched"
+                )
+        else:
+            message_key = "requests.errors.auto_search_failed"
         monitored_val = bool(res["monitored"]) if "monitored" in res else is_ok
 
         if hasattr(build_availability_index, "cache_clear"):
@@ -2162,6 +2185,7 @@ async def trigger_auto_search(
             "status": "success" if is_ok else "error",
             "reason_code": reason_code,
             "error_code": None if is_ok else "auto_search_failed",
+            "message_key": message_key,
             "created_new": created_new,
             "command_sent": command_sent,
             "command_name": cmd_name if is_ok else None,
@@ -2271,7 +2295,12 @@ async def cancel_request(
             )
 
         if audit.result == "cancelled":
-            return {"ok": True, "status": "cancelled", "message": "Already cancelled"}
+            return {
+                "ok": True,
+                "status": "cancelled",
+                "message_key": "requests.alreadyCancelled",
+                "message": "Already cancelled",
+            }
 
         # Check if already completed/available on the server
         is_avail = await is_media_available_on_server(
@@ -2329,7 +2358,13 @@ async def cancel_request(
         session.add(audit)
         session.commit()
 
-        return {"ok": True, "id": str(audit.id), "status": "cancelled"}
+        return {
+            "ok": True,
+            "id": str(audit.id),
+            "status": "cancelled",
+            "message_key": "requests.cancelSuccess",
+            "message": "Request cancelled.",
+        }
 
     # If the request was a direct download item (dl-<hash>)
     if request_id.startswith("dl-"):
@@ -2414,7 +2449,13 @@ async def cancel_request(
 
         if cancelled_something:
             session.commit()
-            return {"ok": True, "id": request_id, "status": "cancelled"}
+            return {
+                "ok": True,
+                "id": request_id,
+                "status": "cancelled",
+                "message_key": "requests.cancelSuccess",
+                "message": "Request cancelled.",
+            }
 
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Download not found.")
 
@@ -2439,7 +2480,13 @@ async def cancel_request(
                 a.result = "cancelled"
                 session.add(a)
             session.commit()
-            return {"ok": True, "id": request_id, "status": "cancelled"}
+            return {
+                "ok": True,
+                "id": request_id,
+                "status": "cancelled",
+                "message_key": "requests.cancelSuccess",
+                "message": "Request cancelled.",
+            }
         except Exception as exc:
             log.error(
                 "Failed to remove rating_key=%s from Plex watchlist during cancel for user %s: %s",

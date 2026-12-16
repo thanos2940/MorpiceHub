@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build && node scripts/verify-chunks.mjs",
     "check:chunks": "node scripts/verify-chunks.mjs",
+    "check:i18n": "node scripts/verify-i18n.mjs",
     "preview": "vite preview",
     "test": "node --test tests/*.test.mjs"
   },

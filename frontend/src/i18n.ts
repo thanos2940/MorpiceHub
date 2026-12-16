@@ -3,9 +3,24 @@ import { initReactI18next } from "react-i18next";
 
 const DEFAULT_OWNER = "Thanos";
 
-function syncDocumentLang(lng?: string): void {
+const META_DESCRIPTION = {
+  el: "Ο κόμβος του Plex server σου — κάνε ερωτήσεις, ζήτησε ταινίες και σειρές, βρες βοήθεια.",
+  en: "Your Plex server's hub — ask questions, request content, find help.",
+} as const;
+
+export function syncDocumentLang(lng?: string): void {
   if (typeof document === "undefined") return;
-  document.documentElement.lang = lng?.startsWith("en") ? "en" : "el";
+  const normalized = lng?.startsWith("en") ? "en" : "el";
+  if (document.documentElement) {
+    document.documentElement.lang = normalized;
+  }
+  const meta =
+    typeof document.querySelector === "function"
+      ? document.querySelector('meta[name="description"]')
+      : null;
+  if (meta) {
+    meta.setAttribute("content", META_DESCRIPTION[normalized]);
+  }
 }
 
 export function setOwnerNameVariable(owner?: string): void {
@@ -137,6 +152,7 @@ const en = {
       check_subtitles: "Checking subtitles",
       request_subtitles: "Preparing subtitles",
       fix_subtitle_timing: "Adjusting subtitle timing",
+      rescue_leaving_soon: "Saving title from cleanup",
       generic: "Working",
       get_media_tracks: "Checking audio & subtitle tracks",
       get_my_playback_history: "Checking your watch history",
@@ -160,6 +176,9 @@ const en = {
       removeWatchlistTitle: "Remove from Watchlist?",
       removeWatchlistBlurb: "This removes the title from your Plex Watchlist to free up space.",
       removeWatchlistConfirm: "Remove from Watchlist",
+      rescueTitle: "Save from deletion?",
+      rescueBlurb: "It will be excluded from automatic cleanup and kept on Plex.",
+      rescueConfirm: "Yes, keep it",
       quotaWarningTitle: "Request limit reached",
       quotaWarningBlurb: "Watch your existing watchlisted items or remove items you no longer want so new requests can start.",
       quotaWarningUsage: "Used {{used}} of {{limit}}.",
@@ -721,6 +740,7 @@ const en = {
     loadFailed: "Couldn't load your requests",
     loadFailedBlurb: "The hub couldn't be reached, so this list may be out of date. Nothing you requested has been lost.",
     cancelSuccess: "Request cancelled.",
+    alreadyCancelled: "Already cancelled.",
     tabs: {
       all: "All",
       downloading: "Downloading",
@@ -734,6 +754,7 @@ const en = {
     leavingSoonBlurb: "Unwatched titles scheduled for cleanup. Tap “Keep it” on anything you still plan to watch.",
     leavingEmpty: "Nothing is leaving soon",
     leavingEmptyBlurb: "Nothing is currently scheduled for automatic cleanup on the server.",
+    leavingToday: "Leaves today",
     daysLeftToday: "Leaves today",
     daysLeftOne: "1 day left",
     daysLeft: "{{days}} days left",
@@ -802,6 +823,7 @@ const en = {
       quota_exceeded: "You have reached your request limit. This item was added to your Plex Watchlist and will start once you watch your existing watchlisted items or remove items from your watchlist (or when your limit resets).",
       watchlist_only: "This item is not in the server library yet. New requests must be added via your Plex Watchlist.",
       added_and_searched: "Added to library and search dispatched.",
+      added_to_library: "Added to library.",
       search_dispatched: "Search command dispatched.",
       already_in_library: "This title is already in the library.",
     },
@@ -1140,6 +1162,7 @@ const el: typeof en = {
       check_subtitles: "Ελέγχω τους υπότιτλους",
       request_subtitles: "Ετοιμάζω υπότιτλους",
       fix_subtitle_timing: "Ρυθμίζω τον συγχρονισμό",
+      rescue_leaving_soon: "Διατήρηση τίτλου από εκκαθάριση",
       generic: "Δουλεύω",
       get_media_tracks: "Έλεγχος κομματιών ήχου & υποτίτλων",
       get_my_playback_history: "Έλεγχος ιστορικού αναπαραγωγής",
@@ -1163,6 +1186,9 @@ const el: typeof en = {
       removeWatchlistTitle: "Αφαίρεση από το Watchlist;",
       removeWatchlistBlurb: "Αφαιρεί τον τίτλο από το Plex Watchlist σου για να ελευθερωθεί χώρος.",
       removeWatchlistConfirm: "Αφαίρεση από Watchlist",
+      rescueTitle: "Να σωθεί από διαγραφή;",
+      rescueBlurb: "Θα εξαιρεθεί από την αυτόματη διαγραφή και θα παραμείνει στο Plex.",
+      rescueConfirm: "Ναι, σώσε το",
       quotaWarningTitle: "Έφτασες το όριο αιτημάτων",
       quotaWarningBlurb: "Δες όσα έχεις ήδη στο Watchlist ή αφαίρεσε όσα δεν θες, ώστε να ξεκινήσουν νέα αιτήματα.",
       quotaWarningUsage: "Χρησιμοποίησες {{used}} από {{limit}}.",
@@ -1724,6 +1750,7 @@ const el: typeof en = {
     loadFailed: "Δεν φόρτωσαν τα αιτήματά σου",
     loadFailedBlurb: "Δεν μπόρεσα να επικοινωνήσω με τον server, οπότε η λίστα μπορεί να μην είναι ενημερωμένη. Δεν χάθηκε τίποτα από όσα ζήτησες.",
     cancelSuccess: "Το αίτημα ακυρώθηκε.",
+    alreadyCancelled: "Έχει ήδη ακυρωθεί.",
     tabs: {
       all: "Όλα",
       downloading: "Σε λήψη",
@@ -1737,6 +1764,7 @@ const el: typeof en = {
     leavingSoonBlurb: "Τίτλοι που προγραμματίστηκαν για εκκαθάριση. Πάτα «Κράτησέ το» αν θέλεις να μείνει στον server.",
     leavingEmpty: "Τίποτα δεν φεύγει σύντομα",
     leavingEmptyBlurb: "Δεν υπάρχει κάποιος τίτλος προγραμματισμένος για αυτόματη αφαίρεση αυτή τη στιγμή.",
+    leavingToday: "Διαγράφεται σήμερα",
     daysLeftToday: "Φεύγει σήμερα",
     daysLeftOne: "Μένει 1 μέρα",
     daysLeft: "Μένουν {{days}} μέρες",
@@ -1805,6 +1833,7 @@ const el: typeof en = {
       quota_exceeded: "Έχεις φτάσει το όριο αιτημάτων σου. Το αίτημα μπήκε στη Watchlist σου, αλλά θα ξεκινήσει αφού δεις κάτι από όσα έχεις ήδη ή αφαιρέσεις τίτλους από τη Watchlist σου (ή όταν ανανεωθεί το όριο).",
       watchlist_only: "Ο τίτλος δεν υπάρχει ακόμα στη βιβλιοθήκη του server. Τα νέα αιτήματα γίνονται μόνο μέσω της Plex Watchlist σου.",
       added_and_searched: "Προστέθηκε στη βιβλιοθήκη και στάλθηκε εντολή αναζήτησης.",
+      added_to_library: "Προστέθηκε στη βιβλιοθήκη.",
       search_dispatched: "Στάλθηκε εντολή αναζήτησης.",
       already_in_library: "Αυτός ο τίτλος υπάρχει ήδη στη βιβλιοθήκη.",
     },
