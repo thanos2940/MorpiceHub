@@ -153,7 +153,7 @@ class PlexClient(ServiceClient):
 
     @property
     def configured(self) -> bool:
-        return bool(self.base_url)
+        return bool(self.base_url and self.token)
 
     def _headers(self) -> dict[str, str]:
         headers = {"Accept": "application/json"}

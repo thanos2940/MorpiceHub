@@ -94,8 +94,14 @@ class MaintainerrClient(ServiceClient):
             return []
 
         if plex.configured:
+            sem = asyncio.Semaphore(8)
+
+            async def _fetch_metadata(rating_key: str) -> dict | None:
+                async with sem:
+                    return await plex.get_metadata(rating_key)
+
             metas = await asyncio.gather(
-                *(plex.get_metadata(entry["media_server_id"]) for entry in pending),
+                *(_fetch_metadata(entry["media_server_id"]) for entry in pending),
                 return_exceptions=True,
             )
             for entry, meta in zip(pending, metas, strict=True):

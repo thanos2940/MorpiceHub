@@ -10,6 +10,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+import httpx
+
 from app.config import settings
 from app.integrations.base import IntegrationError, ServiceClient
 
@@ -43,11 +45,25 @@ class DiscordClient(ServiceClient):
     def configured(self) -> bool:
         return bool(self.webhook_url)
 
-    async def healthcheck(self) -> Any:
+    async def _request_webhook(self, method: str, **kwargs: Any) -> httpx.Response:
         if not self.webhook_url:
             raise IntegrationError(self.name, "not configured")
+        try:
+            response = await self._send(method, self.webhook_url, **kwargs)
+        except (httpx.TransportError, httpx.TimeoutException) as exc:
+            raise IntegrationError(self.name, f"unreachable: {exc}") from exc
+
+        if response.status_code >= 400:
+            raise IntegrationError(
+                self.name,
+                f"HTTP {response.status_code}: {response.text[:200]}",
+                status_code=response.status_code,
+            )
+        return response
+
+    async def healthcheck(self) -> Any:
         # GET on a webhook URL returns its metadata without posting anything.
-        return await self._send("GET", self.webhook_url)
+        return await self._request_webhook("GET")
 
     async def send_escalation(
         self,
@@ -153,16 +169,11 @@ class DiscordClient(ServiceClient):
             "footer": {"text": settings.app_name},
         }
 
-        response = await self._send(
+        response = await self._request_webhook(
             "POST",
-            self.webhook_url,
             params={"wait": "true"},
             json={"embeds": [embed], "username": settings.app_name},
         )
-        if response.status_code >= 400:
-            raise IntegrationError(
-                self.name, f"HTTP {response.status_code}: {response.text[:200]}"
-            )
 
         try:
             return (response.json() or {}).get("id")
@@ -193,15 +204,10 @@ class DiscordClient(ServiceClient):
             "fields": (fields or [])[:25],
             "footer": {"text": f"{settings.app_name} Watchdog"},
         }
-        response = await self._send(
+        await self._request_webhook(
             "POST",
-            self.webhook_url,
             json={"embeds": [embed], "username": settings.app_name},
         )
-        if response.status_code >= 400:
-            raise IntegrationError(
-                self.name, f"HTTP {response.status_code}: {response.text[:200]}"
-            )
 
 
 discord = DiscordClient()
