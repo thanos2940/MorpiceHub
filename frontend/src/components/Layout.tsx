@@ -14,9 +14,16 @@ import { NavLink, useLocation, useNavigate } from "react-router-dom";
 
 import { SPRING_SNAPPY } from "./Motion";
 
-import { api } from "../api";
+import {
+  api,
+  peekApiCache,
+  setApiCache,
+  subscribeApiCache,
+  type AdminOverview,
+} from "../api";
 import { useAppConfig } from "../appConfig";
 import { useAuth } from "../auth";
+import { usePolling } from "../hooks/usePolling";
 import { announceTabReselect } from "../hooks/useTabReselect";
 import { setOwnerNameVariable } from "../i18n";
 import { syncPush } from "../utils/push";
@@ -61,7 +68,7 @@ export default function Layout({ children }: { children: ReactNode }) {
 
   const isAdmin = user?.role === "admin";
   const unseenSubtitles = useUnseenSubtitles(Boolean(user?.id), section);
-  const adminAttentionCount = useAdminAttentionCount(Boolean(user?.id) && isAdmin, section);
+  const adminAttentionCount = useAdminAttentionCount(Boolean(user?.id) && isAdmin);
   const badges: Record<string, number> = {
     "/subtitles": section === "subtitles" ? 0 : unseenSubtitles,
     "/admin": isAdmin ? adminAttentionCount : 0,
@@ -360,65 +367,94 @@ function CountBadge({ count, label, className = "" }: { count: number; label: st
   );
 }
 
+const BADGE_POLL_MS = 60_000;
+
 /**
  * Finished subtitle requests the user hasn't looked at yet — the in-app
- * signal for people who never turned notifications on. Re-read on every
- * section change (opening Subtitles clears it), when the app comes back to
- * the foreground, and once a minute while it is visible.
+ * signal for people who never turned notifications on. Polls via `usePolling`
+ * while signed in and away from `/subtitles`, pauses on `/subtitles` while
+ * clearing the cached count to zero, and stays synchronized via cache
+ * subscription without restarting on tab switches.
  */
-function useUnseenSubtitles(signedIn: boolean, section: string): number {
-  const [count, setCount] = useState(0);
+export function useUnseenSubtitles(signedIn: boolean, section: string): number {
+  const onSubtitles = section === "subtitles";
+  const [count, setCount] = useState(() => {
+    if (!signedIn || onSubtitles) return 0;
+    return peekApiCache<{ unseen: number }>("/subtitles/unseen")?.unseen ?? 0;
+  });
+
+  useEffect(() => {
+    if (!signedIn) {
+      setCount(0);
+      return;
+    }
+    if (onSubtitles) {
+      setCount(0);
+      setApiCache("/subtitles/unseen", { unseen: 0 });
+    }
+  }, [signedIn, onSubtitles]);
+
   useEffect(() => {
     if (!signedIn) return;
-    let alive = true;
-    const load = () => {
-      if (document.visibilityState !== "visible") return;
-      api
-        .unseenSubtitles()
-        .then((res) => alive && setCount(res.unseen))
-        .catch(() => undefined);
-    };
-    load();
-    const timer = window.setInterval(load, 60_000);
-    document.addEventListener("visibilitychange", load);
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", load);
-    };
-  }, [signedIn, section]);
-  return count;
+    return subscribeApiCache<{ unseen: number }>("/subtitles/unseen", (data) => {
+      if (data === undefined) {
+        setCount(0);
+      } else {
+        setCount(onSubtitles ? 0 : data.unseen);
+      }
+    });
+  }, [signedIn, onSubtitles]);
+
+  const poll = useCallback(async () => {
+    const res = await api.unseenSubtitles();
+    setCount(res.unseen);
+  }, []);
+
+  usePolling(poll, {
+    activeMs: BADGE_POLL_MS,
+    enabled: signedIn && !onSubtitles,
+  });
+
+  return onSubtitles ? 0 : count;
 }
 
-/** Open escalations and pending Pulsarr approvals needing owner action. */
-function useAdminAttentionCount(enabled: boolean, section: string): number {
-  const [count, setCount] = useState(0);
+/**
+ * Open escalations and pending Pulsarr approvals needing owner action.
+ * Polls via `usePolling` without restarting on `section` changes and stays
+ * synchronized whenever `api.adminOverview()` updates from any page.
+ */
+export function useAdminAttentionCount(enabled: boolean): number {
+  const [count, setCount] = useState(() => {
+    if (!enabled) return 0;
+    const cached = peekApiCache<AdminOverview>("/admin/overview");
+    return cached ? (cached.open_escalations ?? 0) + (cached.pending_approvals ?? 0) : 0;
+  });
+
   useEffect(() => {
     if (!enabled) {
       setCount(0);
       return;
     }
-    let alive = true;
-    const load = () => {
-      if (document.visibilityState !== "visible") return;
-      api
-        .adminOverview()
-        .then((res) => {
-          if (!alive) return;
-          setCount((res.open_escalations ?? 0) + (res.pending_approvals ?? 0));
-        })
-        .catch(() => undefined);
-    };
-    load();
-    const timer = window.setInterval(load, 60_000);
-    document.addEventListener("visibilitychange", load);
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", load);
-    };
-  }, [enabled, section]);
-  return count;
+    return subscribeApiCache<AdminOverview>("/admin/overview", (data) => {
+      if (data === undefined) {
+        setCount(0);
+      } else {
+        setCount((data.open_escalations ?? 0) + (data.pending_approvals ?? 0));
+      }
+    });
+  }, [enabled]);
+
+  const poll = useCallback(async () => {
+    const res = await api.adminOverview();
+    setCount((res.open_escalations ?? 0) + (res.pending_approvals ?? 0));
+  }, []);
+
+  usePolling(poll, {
+    activeMs: BADGE_POLL_MS,
+    enabled,
+  });
+
+  return enabled ? count : 0;
 }
 
 /** The brand glyph: a play triangle on a warm rounded tile. */

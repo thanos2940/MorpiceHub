@@ -9,7 +9,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 
-import { api, ApiError, NetworkError, type User } from "./api";
+import { api, ApiError, clearApiCache, NetworkError, type User } from "./api";
 
 interface AuthState {
   user: User | null;
@@ -70,6 +70,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // cookie may outlive this, but leaving someone stuck in a session they
       // asked to leave is the worse failure.
     } finally {
+      clearApiCache();
       setUser(null);
     }
   }, []);

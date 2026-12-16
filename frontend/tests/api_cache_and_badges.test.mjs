@@ -1,0 +1,614 @@
+import assert from "node:assert/strict";
+import { after, before, beforeEach, describe, it } from "node:test";
+import React from "react";
+import { createServer } from "vite";
+
+// ---------------------------------------------------------------------------
+// Minimal browser globals for Node test execution
+// ---------------------------------------------------------------------------
+const docListeners = new Map();
+const mockDocument = {
+  hidden: false,
+  visibilityState: "visible",
+  documentElement: { lang: "en" },
+  addEventListener(type, fn) {
+    let set = docListeners.get(type);
+    if (!set) {
+      set = new Set();
+      docListeners.set(type, set);
+    }
+    set.add(fn);
+  },
+  removeEventListener(type, fn) {
+    docListeners.get(type)?.delete(fn);
+  },
+  dispatchEvent(type) {
+    for (const fn of docListeners.get(type) ?? []) {
+      fn();
+    }
+  },
+};
+
+globalThis.window = globalThis;
+globalThis.document = mockDocument;
+
+// ---------------------------------------------------------------------------
+// Minimal React 18 hook test harness (zero external dependencies)
+// ---------------------------------------------------------------------------
+const ReactInternals = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED;
+
+function depsChanged(prev, next) {
+  if (!prev || !next) return true;
+  if (prev.length !== next.length) return true;
+  for (let i = 0; i < prev.length; i++) {
+    if (!Object.is(prev[i], next[i])) return true;
+  }
+  return false;
+}
+
+function renderHook(hookFn, initialProps) {
+  const states = [];
+  const effects = [];
+  let cursor = 0;
+  let currentProps = initialProps;
+  let result;
+  let pendingRerender = false;
+  let unmounted = false;
+
+  const scheduleRerender = () => {
+    if (unmounted || pendingRerender) return;
+    pendingRerender = true;
+    queueMicrotask(() => {
+      pendingRerender = false;
+      if (!unmounted) render();
+    });
+  };
+
+  const dispatcher = {
+    useState(initial) {
+      const idx = cursor++;
+      if (!(idx in states)) {
+        states[idx] = typeof initial === "function" ? initial() : initial;
+      }
+      const setState = (next) => {
+        const value = typeof next === "function" ? next(states[idx]) : next;
+        if (!Object.is(value, states[idx])) {
+          states[idx] = value;
+          scheduleRerender();
+        }
+      };
+      return [states[idx], setState];
+    },
+    useRef(initial) {
+      const idx = cursor++;
+      if (!(idx in states)) {
+        states[idx] = { current: initial };
+      }
+      return states[idx];
+    },
+    useCallback(fn, deps) {
+      const idx = cursor++;
+      const prev = states[idx];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        states[idx] = { fn, deps };
+      }
+      return states[idx].fn;
+    },
+    useMemo(factory, deps) {
+      const idx = cursor++;
+      const prev = states[idx];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        states[idx] = { value: factory(), deps };
+      }
+      return states[idx].value;
+    },
+    useEffect(create, deps) {
+      const idx = cursor++;
+      effects.push({ idx, create, deps });
+    },
+  };
+
+  const effectSlots = new Map();
+
+  function render() {
+    cursor = 0;
+    effects.length = 0;
+    const prevDispatcher = ReactInternals.ReactCurrentDispatcher.current;
+    ReactInternals.ReactCurrentDispatcher.current = dispatcher;
+    try {
+      result = hookFn(currentProps);
+    } finally {
+      ReactInternals.ReactCurrentDispatcher.current = prevDispatcher;
+    }
+
+    for (const eff of effects) {
+      const prev = effectSlots.get(eff.idx);
+      if (!prev || depsChanged(prev.deps, eff.deps)) {
+        if (prev?.cleanup) prev.cleanup();
+        const cleanup = eff.create();
+        effectSlots.set(eff.idx, {
+          deps: eff.deps,
+          cleanup: typeof cleanup === "function" ? cleanup : undefined,
+        });
+      }
+    }
+  }
+
+  render();
+
+  return {
+    get current() {
+      return result;
+    },
+    rerender(nextProps) {
+      currentProps = nextProps;
+      render();
+    },
+    unmount() {
+      unmounted = true;
+      for (const slot of effectSlots.values()) {
+        if (slot.cleanup) slot.cleanup();
+      }
+      effectSlots.clear();
+    },
+  };
+}
+
+const flushMicrotasks = async (rounds = 6) => {
+  for (let i = 0; i < rounds; i++) {
+    await new Promise((r) => queueMicrotask(r));
+  }
+};
+
+function jsonResponse(body, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    statusText: status === 200 ? "OK" : "Error",
+    async json() {
+      return body;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Load real TypeScript source modules via Vite SSR
+// ---------------------------------------------------------------------------
+let server;
+let apiMod;
+let layoutMod;
+
+before(async () => {
+  server = await createServer({
+    server: { middlewareMode: true },
+    appType: "custom",
+    logLevel: "error",
+  });
+  apiMod = await server.ssrLoadModule("./src/api.ts");
+  layoutMod = await server.ssrLoadModule("./src/components/Layout.tsx");
+});
+
+after(async () => {
+  await server?.close();
+});
+
+const REAL_DATE_NOW = Date.now;
+
+describe("api.ts in-flight deduplication and SWR cache", () => {
+  let fetchCalls;
+  let now;
+
+  beforeEach(() => {
+    apiMod.clearApiCache();
+    fetchCalls = [];
+    now = 1_700_000_000_000;
+    Date.now = () => now;
+    mockDocument.hidden = false;
+    mockDocument.visibilityState = "visible";
+  });
+
+  after(() => {
+    Date.now = REAL_DATE_NOW;
+  });
+
+  it("coalesces concurrent in-flight GET calls to the same path into one fetch", async () => {
+    let resolveFetch;
+    globalThis.fetch = (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      return new Promise((resolve) => {
+        resolveFetch = resolve;
+      });
+    };
+
+    const overviewPayload = {
+      open_escalations: 2,
+      unresolved_escalations: 2,
+      pending_approvals: 1,
+      stuck_downloads: 0,
+      active_streams: 1,
+      services: {},
+      disks: [],
+      arr_health: { radarr: [], sonarr: [] },
+    };
+
+    const p1 = apiMod.api.adminOverview();
+    const p2 = apiMod.api.adminOverview();
+    assert.equal(fetchCalls.length, 1, "concurrent GETs must share one fetch");
+
+    resolveFetch(jsonResponse(overviewPayload));
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.deepEqual(r1, overviewPayload);
+    assert.deepEqual(r2, overviewPayload);
+    assert.deepEqual(apiMod.peekApiCache("/admin/overview"), overviewPayload);
+  });
+
+  it("serves fresh cache within TTL, revalidates in background when stale, and refetches after stale expiry", async () => {
+    let callNum = 0;
+    globalThis.fetch = async (url, init) => {
+      callNum += 1;
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      return jsonResponse({
+        open_escalations: callNum,
+        unresolved_escalations: callNum,
+        pending_approvals: 0,
+        stuck_downloads: 0,
+        active_streams: 0,
+        services: {},
+        disks: [],
+        arr_health: { radarr: [], sonarr: [] },
+      });
+    };
+
+    const observedUpdates = [];
+    const unsub = apiMod.subscribeApiCache("/admin/overview", (data) => {
+      observedUpdates.push(data?.open_escalations);
+    });
+
+    // Cold fetch (t = 0)
+    const first = await apiMod.api.adminOverview();
+    assert.equal(first.open_escalations, 1);
+    assert.equal(fetchCalls.length, 1);
+
+    // Fresh hit (t = 3s < 4s TTL): zero network requests
+    now += 3_000;
+    const second = await apiMod.api.adminOverview();
+    assert.equal(second.open_escalations, 1);
+    assert.equal(fetchCalls.length, 1, "fresh cache hit must not call fetch");
+
+    // Stale hit (t = 13s: > 4s TTL, < 120s staleMs): returns stale immediately + revalidates in background
+    now += 10_000;
+    const third = await apiMod.api.adminOverview();
+    assert.equal(third.open_escalations, 1, "stale hit returns cached value immediately");
+    await flushMicrotasks();
+    assert.equal(fetchCalls.length, 2, "stale hit triggers one background revalidation");
+    assert.equal(apiMod.peekApiCache("/admin/overview")?.open_escalations, 2);
+    assert.deepEqual(observedUpdates, [1, 2]);
+
+    // Expired beyond staleMs (t += 130s): peek returns undefined and next call fetches synchronously
+    now += 130_000;
+    assert.equal(apiMod.peekApiCache("/admin/overview"), undefined);
+    const fourth = await apiMod.api.adminOverview();
+    assert.equal(fourth.open_escalations, 3);
+    assert.equal(fetchCalls.length, 3);
+
+    unsub();
+  });
+
+  it("only caches listed endpoints: chat conversations and unlisted GETs always hit the network", async () => {
+    globalThis.fetch = async (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      return jsonResponse({ id: 7, title: "t", messages: [], conversations: [] });
+    };
+
+    await apiMod.api.conversation(7);
+    await apiMod.api.conversation(7);
+    await apiMod.api.conversations();
+    await apiMod.api.conversations();
+    assert.equal(fetchCalls.length, 4, "chat reads must never be served from cache");
+    assert.equal(apiMod.peekApiCache("/chat/conversations"), undefined);
+    assert.equal(apiMod.peekApiCache("/chat/conversations/7"), undefined);
+  });
+
+  it("bypasses cache and updates cached value when { force: true } is passed", async () => {
+    let version = 0;
+    globalThis.fetch = async (url, init) => {
+      version += 1;
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      return jsonResponse({ requests: [{ id: String(version), title: `Movie ${version}` }] });
+    };
+
+    const initial = await apiMod.api.myRequests();
+    assert.equal(initial.requests[0].title, "Movie 1");
+    assert.equal(fetchCalls.length, 1);
+
+    // Normal call within TTL hits cache
+    const cached = await apiMod.api.myRequests();
+    assert.equal(cached.requests[0].title, "Movie 1");
+    assert.equal(fetchCalls.length, 1);
+
+    // Force call (e.g. pull-to-refresh) bypasses cache and updates it
+    const forced = await apiMod.api.myRequests({ force: true });
+    assert.equal(forced.requests[0].title, "Movie 2");
+    assert.equal(fetchCalls.length, 2);
+    assert.equal(apiMod.peekApiCache("/requests/me")?.requests[0].title, "Movie 2");
+  });
+
+  it("invalidates affected GET keys on POST/PATCH/DELETE mutations and never caches mutations or auth claim", async () => {
+    let escalationVersion = 0;
+    globalThis.fetch = async (url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      fetchCalls.push({ url, method });
+      if (url.endsWith("/admin/escalations") && method === "GET") {
+        escalationVersion += 1;
+        return jsonResponse({ escalations: [{ id: 1, status: escalationVersion === 1 ? "open" : "resolved" }] });
+      }
+      if (url.endsWith("/admin/overview") && method === "GET") {
+        return jsonResponse({
+          open_escalations: escalationVersion === 1 ? 1 : 0,
+          unresolved_escalations: 0,
+          pending_approvals: 0,
+          stuck_downloads: 0,
+          active_streams: 0,
+          services: {},
+          disks: [],
+          arr_health: { radarr: [], sonarr: [] },
+        });
+      }
+      if (url.endsWith("/admin/escalations/1") && method === "PATCH") {
+        return jsonResponse({ status: "resolved" });
+      }
+      if (url.endsWith("/auth/claim") && method === "POST") {
+        return jsonResponse({ pending: true }, 202);
+      }
+      return jsonResponse({ ok: true });
+    };
+
+    await apiMod.api.escalations();
+    await apiMod.api.adminOverview();
+    assert.ok(apiMod.peekApiCache("/admin/escalations"));
+    assert.ok(apiMod.peekApiCache("/admin/overview"));
+
+    // PATCH mutation invalidates both /admin/escalations and /admin/overview
+    await apiMod.api.updateEscalation(1, "resolved");
+    assert.equal(apiMod.peekApiCache("/admin/escalations"), undefined);
+    assert.equal(apiMod.peekApiCache("/admin/overview"), undefined);
+
+    // Next GET fetches fresh data from server
+    const refreshed = await apiMod.api.escalations();
+    assert.equal(refreshed.escalations[0].status, "resolved");
+
+    // Auth claim is never cached
+    const claimRes = await apiMod.api.claimLogin();
+    assert.equal(claimRes, apiMod.PIN_PENDING);
+    assert.equal(apiMod.peekApiCache("/auth/claim"), undefined);
+  });
+
+  it("clears all cached GET responses on logout and on 401 responses", async () => {
+    globalThis.fetch = async (url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      fetchCalls.push({ url, method });
+      if (url.endsWith("/requests/me")) {
+        return jsonResponse({ requests: [{ id: "1", title: "Private Request" }] });
+      }
+      if (url.endsWith("/subtitles/unseen")) {
+        return jsonResponse({ unseen: 3 });
+      }
+      if (url.endsWith("/auth/logout")) {
+        return jsonResponse({ status: "ok" });
+      }
+      if (url.endsWith("/status")) {
+        return jsonResponse({ detail: "Unauthorized" }, 401);
+      }
+      return jsonResponse({ ok: true });
+    };
+
+    await apiMod.api.myRequests();
+    await apiMod.api.unseenSubtitles();
+    assert.ok(apiMod.peekApiCache("/requests/me"));
+    assert.ok(apiMod.peekApiCache("/subtitles/unseen"));
+
+    // Logout clears all cached entries
+    await apiMod.api.logout();
+    assert.equal(apiMod.peekApiCache("/requests/me"), undefined);
+    assert.equal(apiMod.peekApiCache("/subtitles/unseen"), undefined);
+
+    // Repopulate then trigger 401
+    await apiMod.api.myRequests();
+    assert.ok(apiMod.peekApiCache("/requests/me"));
+    await assert.rejects(() => apiMod.api.serverStatus(), apiMod.ApiError);
+    assert.equal(apiMod.peekApiCache("/requests/me"), undefined);
+  });
+
+  it("enforces bounded LRU cache capacity", () => {
+    for (let i = 0; i < apiMod.MAX_CACHE_ENTRIES + 15; i++) {
+      apiMod.setApiCache(`/guides/item-${i}?locale=en`, { id: i });
+    }
+    // Oldest entries should be evicted, newest retained
+    assert.equal(apiMod.peekApiCache("/guides/item-0?locale=en"), undefined);
+    assert.equal(apiMod.peekApiCache("/guides/item-14?locale=en"), undefined);
+    assert.deepEqual(
+      apiMod.peekApiCache(`/guides/item-${apiMod.MAX_CACHE_ENTRIES + 14}?locale=en`),
+      { id: apiMod.MAX_CACHE_ENTRIES + 14 },
+    );
+  });
+});
+
+describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () => {
+  let fetchCalls;
+  let now;
+
+  beforeEach(() => {
+    apiMod.clearApiCache();
+    fetchCalls = [];
+    now = 1_700_000_000_000;
+    Date.now = () => now;
+    mockDocument.hidden = false;
+    mockDocument.visibilityState = "visible";
+  });
+
+  after(() => {
+    Date.now = REAL_DATE_NOW;
+  });
+
+  it("opening /admin or /status issues exactly one GET /api/admin/overview across Layout and page", async () => {
+    globalThis.fetch = async (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      return jsonResponse({
+        open_escalations: 2,
+        unresolved_escalations: 2,
+        pending_approvals: 3,
+        stuck_downloads: 0,
+        active_streams: 1,
+        services: {},
+        disks: [],
+        arr_health: { radarr: [], sonarr: [] },
+      });
+    };
+
+    // Mount Layout's admin badge hook and simulate StatusPage/AdminPage calling api.adminOverview() in the same cycle
+    const hook = renderHook(({ enabled }) => layoutMod.useAdminAttentionCount(enabled), {
+      enabled: true,
+    });
+    const pagePromise = apiMod.api.adminOverview();
+    await pagePromise;
+    await flushMicrotasks();
+
+    const overviewCalls = fetchCalls.filter((c) => c.url.endsWith("/admin/overview"));
+    assert.equal(overviewCalls.length, 1, "Layout + page mount must share one /admin/overview request");
+    assert.equal(hook.current, 5);
+
+    hook.unmount();
+  });
+
+  it("switching across four tabs in 15s triggers zero extra badge requests and pauses on /subtitles", async () => {
+    globalThis.fetch = async (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      if (url.endsWith("/subtitles/unseen")) {
+        return jsonResponse({ unseen: 4 });
+      }
+      if (url.endsWith("/admin/overview")) {
+        return jsonResponse({
+          open_escalations: 1,
+          unresolved_escalations: 1,
+          pending_approvals: 2,
+          stuck_downloads: 0,
+          active_streams: 0,
+          services: {},
+          disks: [],
+          arr_health: { radarr: [], sonarr: [] },
+        });
+      }
+      return jsonResponse({});
+    };
+
+    const subHook = renderHook(
+      ({ signedIn, section }) => layoutMod.useUnseenSubtitles(signedIn, section),
+      { signedIn: true, section: "" },
+    );
+    const adminHook = renderHook(({ enabled }) => layoutMod.useAdminAttentionCount(enabled), {
+      enabled: true,
+    });
+
+    await flushMicrotasks();
+    assert.equal(subHook.current, 4);
+    assert.equal(adminHook.current, 3);
+    assert.equal(fetchCalls.filter((c) => c.url.endsWith("/subtitles/unseen")).length, 1);
+    assert.equal(fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length, 1);
+
+    // Switch across 4 tabs within 15 seconds: requests -> subtitles -> status -> admin
+    now += 3_000;
+    subHook.rerender({ signedIn: true, section: "requests" });
+    adminHook.rerender({ enabled: true });
+    await flushMicrotasks();
+
+    now += 3_000;
+    subHook.rerender({ signedIn: true, section: "subtitles" });
+    await flushMicrotasks();
+    assert.equal(subHook.current, 0, "visiting /subtitles clears badge to 0");
+    assert.deepEqual(
+      apiMod.peekApiCache("/subtitles/unseen"),
+      { unseen: 0 },
+      "visiting /subtitles clears cached unseen count to 0",
+    );
+
+    now += 3_000;
+    subHook.rerender({ signedIn: true, section: "status" });
+    await flushMicrotasks();
+
+    now += 3_000;
+    subHook.rerender({ signedIn: true, section: "admin" });
+    await flushMicrotasks();
+
+    // Zero extra requests from Layout across all four tab switches
+    assert.equal(
+      fetchCalls.filter((c) => c.url.endsWith("/subtitles/unseen")).length,
+      1,
+      "zero extra /subtitles/unseen requests across tab switches",
+    );
+    assert.equal(
+      fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
+      1,
+      "zero extra /admin/overview requests across tab switches",
+    );
+
+    subHook.unmount();
+    adminHook.unmount();
+  });
+
+  it("stays silent on /subtitles when mounted directly on /subtitles", async () => {
+    globalThis.fetch = async (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      return jsonResponse({ unseen: 9 });
+    };
+
+    const subHook = renderHook(
+      ({ signedIn, section }) => layoutMod.useUnseenSubtitles(signedIn, section),
+      { signedIn: true, section: "subtitles" },
+    );
+    await flushMicrotasks();
+
+    assert.equal(subHook.current, 0);
+    assert.equal(
+      fetchCalls.filter((c) => c.url.endsWith("/subtitles/unseen")).length,
+      0,
+      "must make zero /subtitles/unseen requests while on /subtitles",
+    );
+
+    subHook.unmount();
+  });
+
+  it("synchronizes Layout badges via cache subscription when overview updates elsewhere", async () => {
+    let pending = 1;
+    globalThis.fetch = async (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      if (url.endsWith("/admin/overview")) {
+        return jsonResponse({
+          open_escalations: 1,
+          unresolved_escalations: 1,
+          pending_approvals: pending,
+          stuck_downloads: 0,
+          active_streams: 0,
+          services: {},
+          disks: [],
+          arr_health: { radarr: [], sonarr: [] },
+        });
+      }
+      return jsonResponse({ ok: true });
+    };
+
+    const adminHook = renderHook(({ enabled }) => layoutMod.useAdminAttentionCount(enabled), {
+      enabled: true,
+    });
+    await flushMicrotasks();
+    assert.equal(adminHook.current, 2);
+
+    // Simulate AdminPage approving a request and reloading overview
+    pending = 0;
+    await apiMod.api.approvePulsarrRequest("req-1");
+    await apiMod.api.adminOverview();
+    await flushMicrotasks();
+
+    assert.equal(adminHook.current, 1, "badge updates immediately via cache subscription");
+    adminHook.unmount();
+  });
+});

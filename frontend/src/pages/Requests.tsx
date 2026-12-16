@@ -10,6 +10,8 @@ import {
   api,
   ApiError,
   NetworkError,
+  peekApiCache,
+  subscribeApiCache,
   type LeavingSoonItem,
   type RequestSearchCandidate,
   type SubtitleRequestItem,
@@ -170,9 +172,26 @@ export default function RequestsPage() {
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
   const [searchParams, setSearchParams] = useSearchParams();
 
-  const [requests, setRequests] = useState<UserRequestItem[]>([]);
-  const [quota, setQuota] = useState<UserQuotaSummary | null>(null);
-  const [loading, setLoading] = useState(true);
+  const cachedRequests = peekApiCache<{
+    requests: UserRequestItem[];
+    quota?: UserQuotaSummary | null;
+  }>("/requests/me");
+  const cachedLeaving = peekApiCache<{ configured: boolean; items: LeavingSoonItem[] }>(
+    "/requests/leaving-soon",
+  );
+  const cachedSubtitles = peekApiCache<{
+    configured: boolean;
+    language: string;
+    requests: SubtitleRequestItem[];
+  }>("/subtitles/me");
+
+  const [requests, setRequests] = useState<UserRequestItem[]>(
+    () => cachedRequests?.requests ?? [],
+  );
+  const [quota, setQuota] = useState<UserQuotaSummary | null>(
+    () => cachedRequests?.quota ?? null,
+  );
+  const [loading, setLoading] = useState(() => !cachedRequests);
   const [refreshing, setRefreshing] = useState(false);
   const [activeTab, setActiveTab] = useState<TabKey>(() => {
     const param = searchParams.get("tab");
@@ -180,9 +199,13 @@ export default function RequestsPage() {
   });
 
   // Leaving Soon (Maintainerr) state
-  const [leavingConfigured, setLeavingConfigured] = useState(false);
-  const [leavingItems, setLeavingItems] = useState<LeavingSoonItem[]>([]);
-  const [leavingLoading, setLeavingLoading] = useState(true);
+  const [leavingConfigured, setLeavingConfigured] = useState(() =>
+    Boolean(cachedLeaving?.configured),
+  );
+  const [leavingItems, setLeavingItems] = useState<LeavingSoonItem[]>(
+    () => cachedLeaving?.items ?? [],
+  );
+  const [leavingLoading, setLeavingLoading] = useState(() => !cachedLeaving);
   const [rescuingIds, setRescuingIds] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
@@ -259,8 +282,47 @@ export default function RequestsPage() {
   const [loadFailed, setLoadFailed] = useState(false);
 
   // Subtitles badge state
-  const [subtitlesConfigured, setSubtitlesConfigured] = useState(true);
-  const [mySubtitles, setMySubtitles] = useState<SubtitleRequestItem[]>([]);
+  const [subtitlesConfigured, setSubtitlesConfigured] = useState(
+    () => cachedSubtitles?.configured ?? true,
+  );
+  const [mySubtitles, setMySubtitles] = useState<SubtitleRequestItem[]>(
+    () => cachedSubtitles?.requests ?? [],
+  );
+
+  useEffect(() => {
+    const unsubReq = subscribeApiCache<{
+      requests: UserRequestItem[];
+      quota?: UserQuotaSummary | null;
+    }>("/requests/me", (data) => {
+      if (!data) return;
+      setRequests(data.requests);
+      setQuota(data.quota ?? null);
+      setLoading(false);
+    });
+    const unsubLeaving = subscribeApiCache<{
+      configured: boolean;
+      items: LeavingSoonItem[];
+    }>("/requests/leaving-soon", (data) => {
+      if (!data) return;
+      setLeavingConfigured(Boolean(data.configured));
+      setLeavingItems(data.items ?? []);
+      setLeavingLoading(false);
+    });
+    const unsubSubs = subscribeApiCache<{
+      configured: boolean;
+      language: string;
+      requests: SubtitleRequestItem[];
+    }>("/subtitles/me", (data) => {
+      if (!data) return;
+      setSubtitlesConfigured(data.configured);
+      setMySubtitles(data.requests ?? []);
+    });
+    return () => {
+      unsubReq();
+      unsubLeaving();
+      unsubSubs();
+    };
+  }, []);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   // Only the newest search may write results. Without this a slower earlier
@@ -268,9 +330,9 @@ export default function RequestsPage() {
   // is actually looking at.
   const searchSeqRef = useRef(0);
 
-  const fetchMySubtitles = useCallback(async () => {
+  const fetchMySubtitles = useCallback(async (force = false) => {
     try {
-      const res = await api.mySubtitles();
+      const res = await api.mySubtitles(force ? { force: true } : undefined);
       setSubtitlesConfigured(res.configured);
       setMySubtitles(res.requests ?? []);
     } catch {
@@ -278,9 +340,9 @@ export default function RequestsPage() {
     }
   }, []);
 
-  const fetchLeavingSoon = useCallback(async () => {
+  const fetchLeavingSoon = useCallback(async (force = false) => {
     try {
-      const res = await api.leavingSoon();
+      const res = await api.leavingSoon(force ? { force: true } : undefined);
       setLeavingConfigured(Boolean(res.configured));
       setLeavingItems(res.items ?? []);
     } catch {
@@ -290,29 +352,32 @@ export default function RequestsPage() {
     }
   }, []);
 
-  const fetchRequests = useCallback(async () => {
-    try {
-      const res = await api.myRequests();
-      setRequests(res.requests);
-      setQuota(res.quota ?? null);
-      setRemovedWatchlistKeys({});
-      setLoadFailed(false);
-    } catch (err) {
-      console.warn("Could not fetch user requests:", err);
-      // Otherwise a failed load looks exactly like "you have no requests".
-      setLoadFailed(true);
-    } finally {
-      setLoading(false);
-    }
-    void fetchMySubtitles();
-    void fetchLeavingSoon();
-  }, [fetchMySubtitles, fetchLeavingSoon]);
+  const fetchRequests = useCallback(
+    async (force = false) => {
+      try {
+        const res = await api.myRequests(force ? { force: true } : undefined);
+        setRequests(res.requests);
+        setQuota(res.quota ?? null);
+        setRemovedWatchlistKeys({});
+        setLoadFailed(false);
+      } catch (err) {
+        console.warn("Could not fetch user requests:", err);
+        // Otherwise a failed load looks exactly like "you have no requests".
+        setLoadFailed(true);
+      } finally {
+        setLoading(false);
+      }
+      void fetchMySubtitles(force);
+      void fetchLeavingSoon(force);
+    },
+    [fetchMySubtitles, fetchLeavingSoon],
+  );
 
   const handleManualRefresh = async () => {
     if (refreshing) return;
     setRefreshing(true);
     try {
-      await fetchRequests();
+      await fetchRequests(true);
     } finally {
       setRefreshing(false);
     }
@@ -869,7 +934,7 @@ export default function RequestsPage() {
 
   return (
     <div className="pb-tabbar">
-      <PullToRefresh onRefresh={fetchRequests} />
+      <PullToRefresh onRefresh={() => fetchRequests(true)} />
       <NavBar
         title={t("requests.title")}
         large

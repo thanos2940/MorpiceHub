@@ -5,11 +5,16 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import {
   api,
   ApiError,
+  peekApiCache,
+  subscribeApiCache,
   type AdminApprovalItem,
+  type AdminApprovalsResponse,
   type AdminEscalation,
   type AdminOverview,
   type AdminQuotaUser,
+  type AdminQuotasResponse,
   type AdminRequest,
+  type AdminSessionsResponse,
   type AdminUser,
   type DownloadItem,
   type DownloadTelemetry,
@@ -149,40 +154,83 @@ export default function AdminPage() {
     }
   };
 
-  const [overview, setOverview] = useState<AdminOverview | null>(null);
-  const [escalations, setEscalations] = useState<AdminEscalation[]>([]);
+  const cachedOverview = peekApiCache<AdminOverview>("/admin/overview");
+  const cachedEscalations = peekApiCache<{ escalations: AdminEscalation[] }>("/admin/escalations");
+  const cachedApprovals = peekApiCache<AdminApprovalsResponse>("/admin/approvals");
+  const cachedDownloads = peekApiCache<DownloadTelemetry>("/admin/downloads");
+  const cachedSessions = peekApiCache<AdminSessionsResponse>("/admin/sessions");
+  const cachedQuotas = peekApiCache<AdminQuotasResponse>("/admin/quotas");
+  const cachedMutations = peekApiCache<{ mutations: SharedMutationItem[] }>(
+    "/admin/shared-mutations",
+  );
+  const cachedRequests = peekApiCache<{ requests: AdminRequest[] }>("/admin/requests");
+  const cachedUsers = peekApiCache<{ users: AdminUser[] }>("/admin/users");
+  const cachedLibraries = peekApiCache<{
+    libraries: PlexLibrarySection[];
+    email_configured: boolean;
+  }>("/admin/plex/libraries");
+  const cachedIntegrations = peekApiCache<
+    Record<string, IntegrationDiagnostic>
+  >("/status/integrations");
+
+  const [overview, setOverview] = useState<AdminOverview | null>(() => cachedOverview ?? null);
+  const [escalations, setEscalations] = useState<AdminEscalation[]>(
+    () => cachedEscalations?.escalations ?? [],
+  );
   const [escalationFilter, setEscalationFilter] = useState<EscalationFilter>("all");
-  const [approvals, setApprovals] = useState<AdminApprovalItem[]>([]);
-  const [approvalsConfigured, setApprovalsConfigured] = useState(true);
+  const [approvals, setApprovals] = useState<AdminApprovalItem[]>(
+    () => cachedApprovals?.approvals ?? [],
+  );
+  const [approvalsConfigured, setApprovalsConfigured] = useState(
+    () => cachedApprovals?.configured ?? true,
+  );
   const [approvalNotes, setApprovalNotes] = useState<Record<string, string>>({});
   const [decidingApprovalId, setDecidingApprovalId] = useState<string | null>(null);
 
-  const [downloads, setDownloads] = useState<DownloadTelemetry | null>(null);
+  const [downloads, setDownloads] = useState<DownloadTelemetry | null>(
+    () => cachedDownloads ?? null,
+  );
   const [busyDownloadAction, setBusyDownloadAction] = useState<string | null>(null);
   const [sessionsData, setSessionsData] = useState<{
     available: boolean;
     sessions: PlaybackSession[];
     server_load: ServerLoad | null;
-  } | null>(null);
+  } | null>(() => cachedSessions ?? null);
 
-  const [quotas, setQuotas] = useState<AdminQuotaUser[]>([]);
-  const [quotasConfigured, setQuotasConfigured] = useState(true);
+  const [quotas, setQuotas] = useState<AdminQuotaUser[]>(() => cachedQuotas?.users ?? []);
+  const [quotasConfigured, setQuotasConfigured] = useState(
+    () => cachedQuotas?.configured ?? true,
+  );
 
-  const [mutations, setMutations] = useState<SharedMutationItem[]>([]);
+  const [mutations, setMutations] = useState<SharedMutationItem[]>(
+    () => cachedMutations?.mutations ?? [],
+  );
   const [revertingId, setRevertingId] = useState<number | null>(null);
 
-  const [requests, setRequests] = useState<AdminRequest[]>([]);
-  const [users, setUsers] = useState<AdminUser[]>([]);
+  const [requests, setRequests] = useState<AdminRequest[]>(() => cachedRequests?.requests ?? []);
+  const [users, setUsers] = useState<AdminUser[]>(() => cachedUsers?.users ?? []);
   const [updatingUserId, setUpdatingUserId] = useState<number | null>(null);
 
   const [integrations, setIntegrations] = useState<
     Record<string, IntegrationDiagnostic>
-  >({});
+  >(() => cachedIntegrations ?? {});
   const [testingService, setTestingService] = useState<string | null>(null);
   const [togglingMaintenance, setTogglingMaintenance] = useState<string | null>(null);
   const [forceRefreshingIntegrations, setForceRefreshingIntegrations] = useState(false);
 
-  const [loadedTabs, setLoadedTabs] = useState<Set<Tab>>(new Set());
+  const [loadedTabs, setLoadedTabs] = useState<Set<Tab>>(() => {
+    const initial = new Set<Tab>();
+    if (cachedEscalations) initial.add("escalations");
+    if (cachedApprovals) initial.add("approvals");
+    if (cachedDownloads) initial.add("downloads");
+    if (cachedSessions) initial.add("streams");
+    if (cachedQuotas) initial.add("quotas");
+    if (cachedMutations) initial.add("mutations");
+    if (cachedRequests) initial.add("requests");
+    if (cachedUsers) initial.add("users");
+    if (cachedIntegrations) initial.add("integrations");
+    return initial;
+  });
   const [tabLoading, setTabLoading] = useState(false);
   const [tabErrors, setTabErrors] = useState<Partial<Record<Tab, string>>>({});
   const [refreshing, setRefreshing] = useState(false);
@@ -192,9 +240,20 @@ export default function AdminPage() {
   const [toast, setToast] = useState<ToastData | null>(null);
 
   // Invite & onboarding state
-  const [libraries, setLibraries] = useState<PlexLibrarySection[]>([]);
-  const [selectedLibs, setSelectedLibs] = useState<Set<number>>(new Set());
-  const [emailConfigured, setEmailConfigured] = useState(true);
+  const [libraries, setLibraries] = useState<PlexLibrarySection[]>(
+    () => cachedLibraries?.libraries ?? [],
+  );
+  const [selectedLibs, setSelectedLibs] = useState<Set<number>>(
+    () =>
+      new Set(
+        (cachedLibraries?.libraries ?? [])
+          .filter((lib) => lib.default_selected)
+          .map((lib) => lib.id),
+      ),
+  );
+  const [emailConfigured, setEmailConfigured] = useState(
+    () => cachedLibraries?.email_configured ?? true,
+  );
   const [inviteIdentifier, setInviteIdentifier] = useState("");
   const [inviteEmail, setInviteEmail] = useState("");
   const [sendWelcome, setSendWelcome] = useState(true);
@@ -204,9 +263,15 @@ export default function AdminPage() {
     text: string;
   } | null>(null);
 
-  const loadOverview = useCallback(async () => {
+  useEffect(() => {
+    return subscribeApiCache<AdminOverview>("/admin/overview", (ov) => {
+      if (ov) setOverview(ov);
+    });
+  }, []);
+
+  const loadOverview = useCallback(async (force = false) => {
     try {
-      const ov = await api.adminOverview();
+      const ov = await api.adminOverview(force ? { force: true } : undefined);
       setOverview(ov);
     } catch {
       /* Overview bar is supplementary; tab requests surface explicit errors. */
@@ -215,7 +280,7 @@ export default function AdminPage() {
 
   const loadTab = useCallback(
     async (targetTab: Tab, force = false) => {
-      if (!force && loadedTabs.has(targetTab)) return;
+      const opts = force ? { force: true } : undefined;
       setTabLoading(true);
       setTabErrors((prev) => {
         const next = { ...prev };
@@ -224,32 +289,32 @@ export default function AdminPage() {
       });
       try {
         if (targetTab === "escalations") {
-          const e = await api.escalations();
+          const e = await api.escalations(opts);
           setEscalations(e.escalations);
         } else if (targetTab === "approvals") {
-          const a = await api.adminApprovals();
+          const a = await api.adminApprovals(opts);
           setApprovalsConfigured(a.configured);
           setApprovals(a.approvals ?? []);
         } else if (targetTab === "downloads") {
-          const d = await api.adminDownloads();
+          const d = await api.adminDownloads(opts);
           setDownloads(d);
         } else if (targetTab === "streams") {
-          const s = await api.adminSessions();
+          const s = await api.adminSessions(opts);
           setSessionsData(s);
         } else if (targetTab === "quotas") {
-          const q = await api.adminQuotas();
+          const q = await api.adminQuotas(opts);
           setQuotasConfigured(q.configured);
           setQuotas(q.users ?? []);
         } else if (targetTab === "mutations") {
-          const m = await api.adminSharedMutations();
+          const m = await api.adminSharedMutations(opts);
           setMutations(m.mutations ?? []);
         } else if (targetTab === "requests") {
-          const r = await api.requestAudit();
+          const r = await api.requestAudit(opts);
           setRequests(r.requests);
         } else if (targetTab === "users") {
           const [uRes, lRes] = await Promise.allSettled([
-            api.adminUsers(),
-            api.plexLibraries(),
+            api.adminUsers(opts),
+            api.plexLibraries(opts),
           ]);
           if (uRes.status === "fulfilled") {
             setUsers(uRes.value.users);
@@ -273,7 +338,7 @@ export default function AdminPage() {
           const i = await api.integrations(force);
           setIntegrations(i);
         }
-        setLoadedTabs((prev) => new Set([...prev, targetTab]));
+        setLoadedTabs((prev) => (prev.has(targetTab) ? prev : new Set([...prev, targetTab])));
       } catch (err) {
         const msg = errorMessage(err, t("admin.loadError"));
         setTabErrors((prev) => ({ ...prev, [targetTab]: msg }));
@@ -289,7 +354,7 @@ export default function AdminPage() {
         setTabLoading(false);
       }
     },
-    [loadedTabs, t],
+    [t],
   );
 
   useEffect(() => {
@@ -304,7 +369,7 @@ export default function AdminPage() {
     if (refreshing) return;
     setRefreshing(true);
     try {
-      await Promise.all([loadOverview(), loadTab(tab, true)]);
+      await Promise.all([loadOverview(true), loadTab(tab, true)]);
     } finally {
       setRefreshing(false);
     }
@@ -683,7 +748,7 @@ export default function AdminPage() {
 
   return (
     <div className="pb-tabbar">
-      <PullToRefresh onRefresh={() => Promise.all([loadOverview(), loadTab(tab, true)])} />
+      <PullToRefresh onRefresh={() => Promise.all([loadOverview(true), loadTab(tab, true)])} />
       <NavBar
         title={t("admin.title")}
         large
