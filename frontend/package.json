@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "test": "node --test tests/api_cache_and_badges.test.mjs"
+    "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {
     "framer-motion": "^14.14.0",

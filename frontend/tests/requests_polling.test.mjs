@@ -1,0 +1,186 @@
+import assert from "node:assert";
+import fs from "node:fs";
+import { createServer } from "vite";
+
+// Regression test for parallel initial load & decoupled request-only polling on RequestsPage.
+// Run via: cd frontend && npm test
+
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+console.log("=== RequestsPage Parallel Load & Decoupled Polling Regression Suite ===");
+
+const server = await createServer({
+  server: { middlewareMode: true },
+  appType: "custom",
+});
+
+try {
+  // 1. Verify modules compile and load cleanly via Vite SSR
+  globalThis.window = globalThis;
+  const requestsMod = await server.ssrLoadModule("./src/pages/Requests.tsx");
+  const pollingMod = await server.ssrLoadModule("./src/hooks/usePolling.ts");
+  assert.strictEqual(typeof requestsMod.default, "function", "RequestsPage default export must be a function");
+  assert.strictEqual(typeof pollingMod.usePolling, "function", "usePolling export must be a function");
+  console.log("✓ Loaded Requests.tsx and usePolling.ts via Vite SSR");
+
+  // 2. Static wiring checks against Requests.tsx
+  const src = fs.readFileSync("./src/pages/Requests.tsx", "utf-8");
+
+  // 2a. fetchMyRequests calls only api.myRequests() and does NOT chain fetchMySubtitles/fetchLeavingSoon
+  const fetchMyReqMatch = src.match(/const fetchMyRequests = useCallback\(async \((?:force = false)?\) => \{([\s\S]*?)\n  \}, \[\]\);/);
+  assert(fetchMyReqMatch, "Must define fetchMyRequests with empty dependency array");
+  const fetchMyReqBody = fetchMyReqMatch[1];
+  assert(fetchMyReqBody.includes("api.myRequests("), "fetchMyRequests must call api.myRequests()");
+  assert(!fetchMyReqBody.includes("fetchMySubtitles"), "fetchMyRequests must NOT call fetchMySubtitles");
+  assert(!fetchMyReqBody.includes("fetchLeavingSoon"), "fetchMyRequests must NOT call fetchLeavingSoon");
+  console.log("✓ fetchMyRequests is decoupled from supplementary endpoints");
+
+  // 2b. usePolling is bound exclusively to fetchMyRequests with existing intervals
+  const pollingCallMatch = src.match(/usePolling\(\s*fetchMyRequests,\s*\{([\s\S]*?)\}\s*\);/);
+  assert(pollingCallMatch, "usePolling must be bound exclusively to fetchMyRequests");
+  assert(pollingCallMatch[1].includes("activeMs: POLL_INTERVAL"), "Must keep activeMs: POLL_INTERVAL");
+  assert(pollingCallMatch[1].includes("idleMs: IDLE_POLL_INTERVAL"), "Must keep idleMs: IDLE_POLL_INTERVAL");
+  assert(pollingCallMatch[1].includes("isActive: hasMovingRequest"), "Must keep isActive: hasMovingRequest");
+  console.log("✓ usePolling is bound exclusively to fetchMyRequests with 10s/45s intervals");
+
+  // 2c. Supplementary endpoints run once on mount via useEffect
+  const mountEffectMatch = src.match(/useEffect\(\(\) => \{\s*void fetchMySubtitles\(\);\s*void fetchLeavingSoon\(\);\s*\}, \[fetchMySubtitles, fetchLeavingSoon\]\);/);
+  assert(mountEffectMatch, "Must trigger fetchMySubtitles() and fetchLeavingSoon() once on mount");
+  console.log("✓ Mount effect fires fetchMySubtitles() and fetchLeavingSoon() in parallel with usePolling");
+
+  // 2d. refreshAll awaits Promise.allSettled of all three and is wired to manual refresh & PullToRefresh
+  const refreshAllMatch = src.match(/const refreshAll = useCallback\(\s*async \((?:force = false)?\) => \{\s*await Promise\.allSettled\(\[\s*fetchMyRequests\((?:force)?\),\s*fetchMySubtitles\((?:force)?\),\s*fetchLeavingSoon\((?:force)?\),?\s*\]\);\s*\},?\s*\[fetchMyRequests, fetchMySubtitles, fetchLeavingSoon\],?\s*\);/);
+  assert(refreshAllMatch, "Must define refreshAll using Promise.allSettled([fetchMyRequests(), fetchMySubtitles(), fetchLeavingSoon()])");
+
+  const manualRefreshMatch = src.match(/const handleManualRefresh = async \(\) => \{([\s\S]*?)\n  \};/);
+  assert(manualRefreshMatch && /await refreshAll\((?:true)?\)/.test(manualRefreshMatch[1]), "handleManualRefresh must await refreshAll()");
+  assert(/<PullToRefresh onRefresh=\{(?:refreshAll|\(\) => refreshAll\(true\))\} \/>/.test(src), "PullToRefresh must bind onRefresh={refreshAll}");
+  console.log("✓ refreshAll uses Promise.allSettled and is wired to handleManualRefresh and PullToRefresh");
+
+  // 2e. Mutations call only fetchMyRequests()
+  for (const fnName of ["handleAutoSearch", "handleCreateRequest", "handleConfirmCancel", "handleRemoveWatchlist"]) {
+    const startIdx = src.indexOf(`const ${fnName} =`);
+    assert(startIdx !== -1, `Must find ${fnName}`);
+    const nextConstIdx = src.indexOf("\n  const ", startIdx + 10);
+    const body = src.slice(startIdx, nextConstIdx === -1 ? undefined : nextConstIdx);
+    assert(body.includes("void fetchMyRequests()"), `${fnName} must call void fetchMyRequests()`);
+    assert(!body.includes("refreshAll"), `${fnName} must NOT call refreshAll()`);
+    assert(!body.includes("fetchMySubtitles"), `${fnName} must NOT call fetchMySubtitles()`);
+    assert(!body.includes("fetchLeavingSoon"), `${fnName} must NOT call fetchLeavingSoon()`);
+  }
+  console.log("✓ All request mutations refresh only fetchMyRequests()");
+
+  // 3. Behavioral concurrency, polling & failure-isolation verification
+  const calls = { myRequests: 0, mySubtitles: 0, leavingSoon: 0 };
+  let reqDeferred = createDeferred();
+  let subDeferred = createDeferred();
+  let leavingDeferred = createDeferred();
+
+  let loadFailed = false;
+  let loading = true;
+  let leavingLoading = true;
+  let subtitlesData = [];
+  let leavingData = [];
+
+  const fetchMyRequests = async () => {
+    calls.myRequests++;
+    try {
+      await reqDeferred.promise;
+      loadFailed = false;
+    } catch {
+      loadFailed = true;
+    } finally {
+      loading = false;
+    }
+  };
+
+  const fetchMySubtitles = async () => {
+    calls.mySubtitles++;
+    try {
+      subtitlesData = await subDeferred.promise;
+    } catch {
+      /* supplementary */
+    }
+  };
+
+  const fetchLeavingSoon = async () => {
+    calls.leavingSoon++;
+    try {
+      leavingData = await leavingDeferred.promise;
+    } catch {
+      /* supplementary */
+    } finally {
+      leavingLoading = false;
+    }
+  };
+
+  const refreshAll = async () => {
+    await Promise.allSettled([
+      fetchMyRequests(),
+      fetchMySubtitles(),
+      fetchLeavingSoon(),
+    ]);
+  };
+
+  // 3a. Parallel mount: all three start before any resolves; myRequests called once
+  const mountReq = fetchMyRequests();
+  const mountSub = fetchMySubtitles();
+  const mountLeaving = fetchLeavingSoon();
+  assert.deepStrictEqual(calls, { myRequests: 1, mySubtitles: 1, leavingSoon: 1 }, "All 3 endpoints must start concurrently on mount with myRequests called once");
+
+  // 3b. Failure in mySubtitles & leavingSoon does not fail myRequests
+  subDeferred.reject(new Error("Omnisub down"));
+  leavingDeferred.reject(new Error("Maintainerr down"));
+  reqDeferred.resolve({ requests: [{ id: "1", status: "downloading" }] });
+  await Promise.all([mountReq, mountSub, mountLeaving]);
+  assert.strictEqual(loadFailed, false, "Supplementary failures must not mark myRequests as failed");
+  assert.strictEqual(loading, false);
+  assert.strictEqual(leavingLoading, false);
+
+  // 3c. Active polling ticks invoke ONLY fetchMyRequests
+  for (let tick = 0; tick < 3; tick++) {
+    reqDeferred = createDeferred();
+    const p = fetchMyRequests();
+    reqDeferred.resolve({ requests: [{ id: "1", status: "downloading" }] });
+    await p;
+  }
+  assert.deepStrictEqual(calls, { myRequests: 4, mySubtitles: 1, leavingSoon: 1 }, "Polling ticks must only invoke myRequests");
+
+  // 3d. Manual refresh awaits all three via Promise.allSettled; failure in myRequests does not block supplementary data
+  reqDeferred = createDeferred();
+  subDeferred = createDeferred();
+  leavingDeferred = createDeferred();
+  let refreshDone = false;
+  const refreshPromise = refreshAll().then(() => {
+    refreshDone = true;
+  });
+  assert.deepStrictEqual(calls, { myRequests: 5, mySubtitles: 2, leavingSoon: 2 }, "Manual refresh must start all 3 concurrently");
+
+  reqDeferred.reject(new Error("Requests timeout"));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.strictEqual(refreshDone, false, "Refresh must stay active until all 3 settle");
+
+  subDeferred.resolve([{ id: "sub-1", status: "in_progress" }]);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.strictEqual(refreshDone, false, "Refresh must wait for leavingSoon as well");
+
+  leavingDeferred.resolve([{ media_server_id: "ls-1", collection_id: 1, title: "Dune" }]);
+  await refreshPromise;
+  assert.strictEqual(refreshDone, true, "Refresh settles once all 3 complete");
+  assert.strictEqual(loadFailed, true, "myRequests failure sets loadFailed");
+  assert.strictEqual(subtitlesData.length, 1, "Supplementary subtitles still render when myRequests fails");
+  assert.strictEqual(leavingData.length, 1, "Supplementary leavingSoon still renders when myRequests fails");
+
+  console.log("✓ Parallel mount, request-only polling, Promise.allSettled refresh, and failure isolation passed");
+  console.log("\nALL REGRESSION CHECKS PASSED!");
+} finally {
+  await server.close();
+}

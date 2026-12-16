@@ -352,32 +352,38 @@ export default function RequestsPage() {
     }
   }, []);
 
-  const fetchRequests = useCallback(
+  const fetchMyRequests = useCallback(async (force = false) => {
+    try {
+      const res = await api.myRequests(force ? { force: true } : undefined);
+      setRequests(res.requests);
+      setQuota(res.quota ?? null);
+      setRemovedWatchlistKeys({});
+      setLoadFailed(false);
+    } catch (err) {
+      console.warn("Could not fetch user requests:", err);
+      // Otherwise a failed load looks exactly like "you have no requests".
+      setLoadFailed(true);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const refreshAll = useCallback(
     async (force = false) => {
-      try {
-        const res = await api.myRequests(force ? { force: true } : undefined);
-        setRequests(res.requests);
-        setQuota(res.quota ?? null);
-        setRemovedWatchlistKeys({});
-        setLoadFailed(false);
-      } catch (err) {
-        console.warn("Could not fetch user requests:", err);
-        // Otherwise a failed load looks exactly like "you have no requests".
-        setLoadFailed(true);
-      } finally {
-        setLoading(false);
-      }
-      void fetchMySubtitles(force);
-      void fetchLeavingSoon(force);
+      await Promise.allSettled([
+        fetchMyRequests(force),
+        fetchMySubtitles(force),
+        fetchLeavingSoon(force),
+      ]);
     },
-    [fetchMySubtitles, fetchLeavingSoon],
+    [fetchMyRequests, fetchMySubtitles, fetchLeavingSoon],
   );
 
   const handleManualRefresh = async () => {
     if (refreshing) return;
     setRefreshing(true);
     try {
-      await fetchRequests(true);
+      await refreshAll(true);
     } finally {
       setRefreshing(false);
     }
@@ -434,11 +440,18 @@ export default function RequestsPage() {
   const hasMovingRequest = requests.some(
     (r) => r.status === "downloading" || r.status === "stuck",
   );
-  usePolling(fetchRequests, {
+  usePolling(fetchMyRequests, {
     activeMs: POLL_INTERVAL,
     idleMs: IDLE_POLL_INTERVAL,
     isActive: hasMovingRequest || postKickstartFastPoll,
   });
+
+  // Load supplementary subtitle badges and Leaving Soon items once on mount
+  // in parallel with usePolling's initial fetchMyRequests() run.
+  useEffect(() => {
+    void fetchMySubtitles();
+    void fetchLeavingSoon();
+  }, [fetchMySubtitles, fetchLeavingSoon]);
 
   // Debounced search on Discover
   useEffect(() => {
@@ -549,7 +562,7 @@ export default function RequestsPage() {
         }
         startKickstartCooldown(id);
         activatePostKickstartFastPoll();
-        void fetchRequests();
+        void fetchMyRequests();
       } else if (
         res.blocked_by_limit ||
         res.status === "quota_exceeded" ||
@@ -647,7 +660,7 @@ export default function RequestsPage() {
           badge: t("requests.watchlistBadge"),
         });
       }
-      void fetchRequests();
+      void fetchMyRequests();
     } catch (err: unknown) {
       console.error("Create request failed:", err);
       let localizedErr = t("requests.failedToRequest");
@@ -691,7 +704,7 @@ export default function RequestsPage() {
         title: t("requests.cancelSuccess"),
         message: cancelledTitle,
       });
-      void fetchRequests();
+      void fetchMyRequests();
     } catch (err) {
       console.error("Cancel request failed:", err);
       setCancelError(t("requests.failedToCancel"));
@@ -717,7 +730,7 @@ export default function RequestsPage() {
         title: t("requests.watchlistRemovedTitle"),
         message: t("requests.watchlistRemovedToast", { title: item.title }),
       });
-      void fetchRequests();
+      void fetchMyRequests();
     } catch (err) {
       const errorCode = err instanceof ApiError ? err.errorCode : undefined;
       const errMsg =
@@ -934,7 +947,7 @@ export default function RequestsPage() {
 
   return (
     <div className="pb-tabbar">
-      <PullToRefresh onRefresh={() => fetchRequests(true)} />
+      <PullToRefresh onRefresh={() => refreshAll(true)} />
       <NavBar
         title={t("requests.title")}
         large
@@ -1196,7 +1209,7 @@ export default function RequestsPage() {
                   {loadFailed && requests.length > 0 && (
                     <InlineErrorBanner
                       message={t("requests.loadFailed")}
-                      onRetry={() => void fetchRequests()}
+                      onRetry={() => void fetchMyRequests()}
                       className="mb-4"
                     />
                   )}
@@ -1260,7 +1273,7 @@ export default function RequestsPage() {
                       action={
                         <button
                           type="button"
-                          onClick={() => void fetchRequests()}
+                          onClick={() => void fetchMyRequests()}
                           className="btn btn-gray"
                         >
                           {t("common.retry")}
