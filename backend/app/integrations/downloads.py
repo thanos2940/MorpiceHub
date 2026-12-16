@@ -515,10 +515,12 @@ async def get_filtered_download_telemetry(
             total_upload_speed=telemetry.get("total_upload_speed", 0),
         )
 
-    # --- Torrent client: best effort ----------------------------------------
+    # --- Torrent client + *arr queues and per-user tags (parallel) ----------
     # A dead qBittorrent is precisely when things are stuck, so its absence
     # degrades the payload rather than emptying it — the *arr queue still knows
-    # what is wrong.
+    # what is wrong. Treat each *arr service's queue and user-tag lookup as a
+    # single fault unit: if tag resolution fails, discard that service's queue
+    # records so non-admin users never see untagged/unowned items.
     torrents: list[dict] = []
     connection_status = "unknown"
     degraded_reasons: list[str] = []
@@ -526,27 +528,16 @@ async def get_filtered_download_telemetry(
     configured_services = 0
     failed_services = 0
 
-    if qbittorrent.configured:
-        configured_services += 1
-        try:
-            torrents, transfer = await asyncio.gather(
-                qbittorrent.get_all_torrents_summary(),
-                qbittorrent.get_transfer_info(),
-            )
-            connection_status = str(transfer.get("connection_status") or "unknown")
-        except IntegrationError as exc:
-            log.warning("qBittorrent unavailable, falling back to *arr queues only: %s", exc)
-            degraded_reasons.append("qBittorrent is not responding")
-            degraded["qbittorrent"] = sanitize_error_message(exc)
-            failed_services += 1
+    async def _fetch_qb_unit() -> tuple[list[dict], dict[str, Any]]:
+        torrents_res, transfer_res = await asyncio.gather(
+            qbittorrent.get_all_torrents_summary(),
+            qbittorrent.get_transfer_info(),
+        )
+        return list(torrents_res or []), dict(transfer_res or {})
 
-    qb_unavailable = (not qbittorrent.configured) or ("qbittorrent" in degraded)
-    torrent_index = _TorrentIndex(torrents)
+    async def _empty_qb_unit() -> tuple[list[dict], dict[str, Any]]:
+        return [], {}
 
-    # --- Queues and per-user tags -------------------------------------------
-    # Treat each *arr service's queue and user-tag lookup as a single fault unit:
-    # if tag resolution fails, discard that service's queue records so non-admin
-    # users never see untagged/unowned items.
     async def _fetch_arr_unit(client: Any) -> tuple[list[dict], set[int]]:
         queue, tags = await asyncio.gather(
             client.get_queue(),
@@ -557,18 +548,37 @@ async def get_filtered_download_telemetry(
     async def _empty_arr_unit() -> tuple[list[dict], set[int]]:
         return [], set()
 
+    qb_configured = qbittorrent.configured
     radarr_configured = radarr.configured
     sonarr_configured = sonarr.configured
+    if qb_configured:
+        configured_services += 1
     if radarr_configured:
         configured_services += 1
     if sonarr_configured:
         configured_services += 1
 
-    radarr_res, sonarr_res = await asyncio.gather(
+    qb_res, radarr_res, sonarr_res = await asyncio.gather(
+        _fetch_qb_unit() if qb_configured else _empty_qb_unit(),
         _fetch_arr_unit(radarr) if radarr_configured else _empty_arr_unit(),
         _fetch_arr_unit(sonarr) if sonarr_configured else _empty_arr_unit(),
         return_exceptions=True,
     )
+
+    if isinstance(qb_res, IntegrationError):
+        log.warning("qBittorrent unavailable, falling back to *arr queues only: %s", qb_res)
+        degraded_reasons.append("qBittorrent is not responding")
+        degraded["qbittorrent"] = sanitize_error_message(qb_res)
+        failed_services += 1
+    elif isinstance(qb_res, Exception):
+        raise qb_res
+    else:
+        torrents, transfer = qb_res
+        if qb_configured:
+            connection_status = str(transfer.get("connection_status") or "unknown")
+
+    qb_unavailable = (not qb_configured) or ("qbittorrent" in degraded)
+    torrent_index = _TorrentIndex(torrents)
 
     radarr_queue: list[dict] = []
     radarr_user_tags: set[int] = set()
