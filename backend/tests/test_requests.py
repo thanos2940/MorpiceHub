@@ -653,4 +653,55 @@ def test_get_my_requests_includes_subtitle_metadata_for_completed_items(
     assert movie["has_file"] is True
 
 
+def test_cancel_dl_request_qbittorrent_failure_returns_502_and_preserves_audit(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch
+):
+    from app.integrations.qbittorrent import qbittorrent
+
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Dune: Part Two",
+        external_id="rk-dune-2",
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    async def fake_dl_telemetry(user):
+        return {
+            "available": True,
+            "downloads": [
+                {
+                    "hash": "hash-dune-2",
+                    "name": "Dune.Part.Two.2024.2160p.UHD.Remux",
+                    "clean_title": "Dune: Part Two",
+                }
+            ],
+        }
+
+    delete_calls: list[tuple[str, bool]] = []
+
+    async def fake_delete_torrent(torrent_hash: str, delete_files: bool = True) -> bool:
+        delete_calls.append((torrent_hash, delete_files))
+        return False
+
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qbittorrent-test:8080")
+    monkeypatch.setattr("app.routers.requests.get_filtered_download_telemetry", fake_dl_telemetry)
+    monkeypatch.setattr(qbittorrent, "delete_torrent", fake_delete_torrent)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post("/api/requests/dl-hash-dune-2/cancel")
+
+    assert resp.status_code == 502
+    assert delete_calls == [("hash-dune-2", True)]
+
+    db.refresh(audit)
+    assert audit.result == "submitted"
+
+
 

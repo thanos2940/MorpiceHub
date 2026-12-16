@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 import pytest
 import respx
@@ -715,4 +717,183 @@ async def test_check_media_paused_or_completed_note(db: Session, viewer: User, m
     assert result["downloading"]["status"] == "paused"
     assert "paused in qbittorrent" in result["note"].lower()
     assert result["downloading"]["download_speed"] == "0 B/s"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_delete_torrent_empty_hash_returns_false_without_request():
+    delete_route = respx.post(f"{MOCK_QB_URL}/api/v2/torrents/delete").respond(status_code=200)
+
+    assert await qbittorrent.delete_torrent("") is False
+    assert await qbittorrent.delete_torrent("   ") is False
+    assert delete_route.call_count == 0
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_delete_torrent_http_error_returns_false():
+    qbittorrent._sid = "valid-sid"
+    delete_route = respx.post(f"{MOCK_QB_URL}/api/v2/torrents/delete").respond(
+        status_code=500,
+        text="Internal Server Error",
+    )
+
+    ok = await qbittorrent.delete_torrent("hash-dune-2", delete_files=True)
+    assert ok is False
+    assert delete_route.call_count == 1
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_delete_torrent_403_relogin_retry_and_cache_invalidation():
+    login_route = respx.post(f"{MOCK_QB_URL}/api/v2/auth/login").respond(
+        status_code=200,
+        text="Ok.",
+        headers={"set-cookie": "SID=refreshed-sid; HttpOnly; path=/"},
+    )
+    transfer_route = respx.get(f"{MOCK_QB_URL}/api/v2/transfer/info").respond(
+        status_code=200,
+        json=TRANSFER_DATA,
+    )
+    torrents_route = respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").respond(
+        status_code=200,
+        json=TORRENTS_DATA,
+    )
+    delete_route = respx.post(f"{MOCK_QB_URL}/api/v2/torrents/delete")
+    delete_route.side_effect = [
+        httpx.Response(status_code=403, text="Forbidden"),
+        httpx.Response(status_code=200, text=""),
+    ]
+
+    qbittorrent._sid = "expired-sid"
+    # Populate both TTL caches before deletion
+    await qbittorrent.get_transfer_info()
+    await qbittorrent.get_torrents()
+    assert transfer_route.call_count == 1
+    assert torrents_route.call_count == 1
+
+    ok = await qbittorrent.delete_torrent("  hash-dune-2  ", delete_files=True)
+    assert ok is True
+    assert login_route.call_count == 1
+    assert delete_route.call_count == 2
+    assert qbittorrent._sid == "refreshed-sid"
+    retry_req = delete_route.calls[-1].request
+    assert retry_req.headers.get("cookie") == "SID=refreshed-sid"
+    assert b"hashes=hash-dune-2" in retry_req.content
+    assert b"deleteFiles=true" in retry_req.content
+
+    # Caches must have been cleared so subsequent reads hit the network
+    await qbittorrent.get_transfer_info()
+    await qbittorrent.get_torrents()
+    assert transfer_route.call_count == 2
+    assert torrents_route.call_count == 2
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_concurrent_session_expiry_deduplicates_relogin():
+    qbittorrent._sid = "expired-sid"
+    expired_seen = 0
+    both_expired = asyncio.Event()
+
+    async def handle_transfer(request: httpx.Request) -> httpx.Response:
+        nonlocal expired_seen
+        if request.headers.get("cookie") == "SID=expired-sid":
+            expired_seen += 1
+            if expired_seen == 2:
+                both_expired.set()
+            else:
+                await both_expired.wait()
+            return httpx.Response(status_code=401, text="Unauthorized")
+        assert request.headers.get("cookie") == "SID=refreshed-sid"
+        return httpx.Response(status_code=200, json=TRANSFER_DATA)
+
+    async def handle_torrents(request: httpx.Request) -> httpx.Response:
+        nonlocal expired_seen
+        if request.headers.get("cookie") == "SID=expired-sid":
+            expired_seen += 1
+            if expired_seen == 2:
+                both_expired.set()
+            else:
+                await both_expired.wait()
+            return httpx.Response(status_code=403, text="Forbidden")
+        assert request.headers.get("cookie") == "SID=refreshed-sid"
+        return httpx.Response(status_code=200, json=TORRENTS_DATA)
+
+    login_route = respx.post(f"{MOCK_QB_URL}/api/v2/auth/login").respond(
+        status_code=200,
+        text="Ok.",
+        headers={"set-cookie": "SID=refreshed-sid; HttpOnly; path=/"},
+    )
+    transfer_route = respx.get(f"{MOCK_QB_URL}/api/v2/transfer/info").mock(side_effect=handle_transfer)
+    torrents_route = respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").mock(side_effect=handle_torrents)
+
+    transfer, torrents = await asyncio.gather(
+        qbittorrent.get_transfer_info(),
+        qbittorrent.get_torrents(),
+    )
+
+    assert transfer["connection_status"] == "connected"
+    assert len(torrents) == len(TORRENTS_DATA)
+    assert login_route.call_count == 1
+    assert transfer_route.call_count == 2
+    assert torrents_route.call_count == 2
+    assert qbittorrent._sid == "refreshed-sid"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_concurrent_session_expiry_retries_login_if_first_fails():
+    qbittorrent._sid = "expired-sid"
+    expired_seen = 0
+    both_expired = asyncio.Event()
+
+    async def handle_transfer(request: httpx.Request) -> httpx.Response:
+        nonlocal expired_seen
+        if request.headers.get("cookie") == "SID=expired-sid":
+            expired_seen += 1
+            if expired_seen == 2:
+                both_expired.set()
+            else:
+                await both_expired.wait()
+            return httpx.Response(status_code=403, text="Forbidden")
+        assert request.headers.get("cookie") == "SID=recovered-sid"
+        return httpx.Response(status_code=200, json=TRANSFER_DATA)
+
+    async def handle_torrents(request: httpx.Request) -> httpx.Response:
+        nonlocal expired_seen
+        if request.headers.get("cookie") == "SID=expired-sid":
+            expired_seen += 1
+            if expired_seen == 2:
+                both_expired.set()
+            else:
+                await both_expired.wait()
+            return httpx.Response(status_code=403, text="Forbidden")
+        assert request.headers.get("cookie") == "SID=recovered-sid"
+        return httpx.Response(status_code=200, json=TORRENTS_DATA)
+
+    login_route = respx.post(f"{MOCK_QB_URL}/api/v2/auth/login")
+    login_route.side_effect = [
+        httpx.Response(status_code=500, text="Temporary failure"),
+        httpx.Response(
+            status_code=200,
+            text="Ok.",
+            headers={"set-cookie": "SID=recovered-sid; HttpOnly; path=/"},
+        ),
+    ]
+    respx.get(f"{MOCK_QB_URL}/api/v2/transfer/info").mock(side_effect=handle_transfer)
+    respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").mock(side_effect=handle_torrents)
+
+    results = await asyncio.gather(
+        qbittorrent.get_transfer_info(),
+        qbittorrent.get_torrents(),
+        return_exceptions=True,
+    )
+
+    errors = [r for r in results if isinstance(r, IntegrationError)]
+    successes = [r for r in results if not isinstance(r, Exception)]
+    assert len(errors) == 1
+    assert len(successes) == 1
+    assert login_route.call_count == 2
+    assert qbittorrent._sid == "recovered-sid"
 
