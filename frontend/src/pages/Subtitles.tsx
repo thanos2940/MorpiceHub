@@ -795,7 +795,7 @@ export default function SubtitlesPage() {
         <p className="mt-1.5 text-subhead text-label-2">{t("subtitles.blurb")}</p>
 
         {!configured ? (
-          <div className="mt-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4">
+          <div role="alert" className="mt-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4">
             <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
             <p className="text-subhead text-label">{t("subtitles.notConfigured")}</p>
           </div>
@@ -867,7 +867,7 @@ export default function SubtitlesPage() {
                 ))}
               </ul>
             ) : hasSearched && !searching && searchError ? (
-              <div className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
+              <div role="alert" className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
                 <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
                   <AlertIcon className="h-6 w-6" />
                 </span>
@@ -1378,7 +1378,7 @@ export default function SubtitlesPage() {
               className="w-full resize-none rounded-[14px] bg-fill px-3.5 py-3 text-body text-label placeholder:text-label-3 ring-1 ring-inset ring-control-border focus:outline-none focus:ring-2 focus:ring-focus-ring"
             />
             {discordError && (
-              <div className="flex items-start gap-2.5 rounded-[14px] bg-danger/[0.1] px-3.5 py-3 text-subhead text-label">
+              <div role="alert" className="flex items-start gap-2.5 rounded-[14px] bg-danger/[0.1] px-3.5 py-3 text-subhead text-label">
                 <AlertIcon className="mt-0.5 h-[18px] w-[18px] shrink-0 text-danger" />
                 <span>{discordError}</span>
               </div>

@@ -167,14 +167,14 @@ export default function LoginPage() {
       {/* Actions, within thumb reach */}
       <div className="mt-10 w-full animate-fade-up [animation-delay:80ms]">
         {phase === "denied" && (
-          <div className="mb-4 flex gap-3 rounded-[16px] bg-danger/[0.1] p-4 text-left animate-fade-down">
+          <div role="alert" className="mb-4 flex gap-3 rounded-[16px] bg-danger/[0.1] p-4 text-left animate-fade-down">
             <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-danger" />
             <p className="text-subhead text-label">{t("login.denied")}</p>
           </div>
         )}
 
         {phase === "failed" && (
-          <div className="mb-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4 text-left animate-fade-down">
+          <div role="alert" className="mb-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4 text-left animate-fade-down">
             <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
             <p className="text-subhead text-label">{t("login.failed")}</p>
           </div>
@@ -196,7 +196,7 @@ export default function LoginPage() {
             </button>
           </div>
         ) : phase === "waiting" ? (
-          <div className="flex flex-col items-center gap-3 text-center">
+          <div role="status" aria-live="polite" className="flex flex-col items-center gap-3 text-center">
             <div className="flex items-center gap-2.5 py-2 text-body font-semibold text-label">
               <Spinner className="h-5 w-5 text-accent-text" />
               <span>{t("login.connecting")}</span>

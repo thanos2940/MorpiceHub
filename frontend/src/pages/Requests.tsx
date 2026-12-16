@@ -1113,7 +1113,7 @@ export default function RequestsPage() {
               </ul>
             ) : hasSearched && !searching ? (
               searchError ? (
-                <div className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
+                <div role="alert" className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
                   <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
                     <AlertIcon className="h-6 w-6" />
                   </span>
