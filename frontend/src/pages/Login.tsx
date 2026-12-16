@@ -209,7 +209,7 @@ export default function LoginPage() {
                 rel="noopener noreferrer"
                 className="btn btn-lg btn-gray mt-2 w-full"
               >
-                {lang === "el" ? "Άνοιξε το Plex ξανά" : "Open Plex Sign-In"}
+                {t("login.openPlexAgain")}
               </a>
             )}
             <button
@@ -236,9 +236,7 @@ export default function LoginPage() {
               <span>{t("login.signIn")}</span>
             </button>
             <p className="mt-3 px-4 text-center text-footnote text-label-2">
-              {lang === "el"
-                ? "Συνδέσου με τον δωρεάν λογαριασμό Plex που έλαβε την πρόσκληση."
-                : "Sign in with the free Plex account that was invited to Morpice."}
+              {t("login.freeAccountNote")}
             </p>
           </>
         )}
@@ -252,7 +250,7 @@ export default function LoginPage() {
 
         <Segmented
           className="mx-auto mt-6 max-w-[260px]"
-          label={lang === "el" ? "Γλώσσα" : "Language"}
+          label={t("account.language")}
           value={lang}
           onChange={(code) => void i18n.changeLanguage(code)}
           options={[

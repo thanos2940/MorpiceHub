@@ -23,6 +23,10 @@ import {
   localizeWhatsNewPartial,
   resolvePlaybackReasons,
 } from "../utils/widgetI18n";
+import {
+  localizeDownloadState,
+  localizeTrackLabel,
+} from "../utils/statusMappers";
 import { useStuckCopy } from "./StuckNotice";
 import {
   AlertIcon,
@@ -79,35 +83,6 @@ function formatResetDate(raw: string | null | undefined, lang: "el" | "en"): str
     month: "short",
     day: "numeric",
   });
-}
-
-function localizeDownloadState(
-  rawState: string | null | undefined,
-  t: (key: string) => string,
-): string {
-  const normalized = (rawState || "").trim().toLowerCase();
-  switch (normalized) {
-    case "downloading":
-      return t("status.stateDownloading");
-    case "stalled":
-      return t("status.stateStalled");
-    case "paused":
-      return t("status.statePaused");
-    case "queued":
-    case "delay":
-      return t("status.stateQueued");
-    case "checking":
-      return t("status.stateChecking");
-    case "seeding":
-      return t("status.stateSeeding");
-    case "completed":
-      return t("status.stateCompleted");
-    case "error":
-    case "warning":
-      return t("status.stateError");
-    default:
-      return t("status.stateDownloading");
-  }
 }
 
 function progressToneClass(used: number, limit: number, exceeded: boolean): string {
@@ -1117,7 +1092,7 @@ function MediaTracksWidget({
                 return (
                   <li key={`${track.language ?? "aud"}-${idx}`}>
                     <span className={`tag ${track.selected ? "tag-green" : "tag-gray"}`}>
-                      <span>{track.language || track.title || "Audio"}</span>
+                      <span>{localizeTrackLabel(track, "audio", t)}</span>
                       {meta && <span className="font-mono opacity-85">{meta}</span>}
                       {track.selected && (
                         <span className="opacity-85">
@@ -1155,7 +1130,7 @@ function MediaTracksWidget({
                 return (
                   <li key={`${track.language ?? "sub"}-${idx}`}>
                     <span className={`tag ${track.selected ? "tag-green" : "tag-gray"}`}>
-                      <span>{track.language || track.title || "Subtitles"}</span>
+                      <span>{localizeTrackLabel(track, "subtitle", t)}</span>
                       {details && <span className="opacity-85">({details})</span>}
                     </span>
                   </li>

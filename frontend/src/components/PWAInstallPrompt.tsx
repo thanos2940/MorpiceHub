@@ -94,9 +94,8 @@ export function PWAInstallModal({
   isOpen: boolean;
   onClose: () => void;
 }) {
-  const { i18n } = useTranslation();
+  const { t } = useTranslation();
   const { isIOS, canInstall, installPWA } = usePWAInstall();
-  const isEl = i18n.language === "el";
 
   const step = (n: number, body: ReactNode) => (
     <li className="row items-start py-3.5">
@@ -111,7 +110,7 @@ export function PWAInstallModal({
     <Sheet
       open={isOpen}
       onClose={onClose}
-      title={isEl ? "Εγκατάσταση MorpiceHub" : "Install MorpiceHub"}
+      title={t("pwa.modalTitle")}
       footer={
         !isIOS && canInstall ? (
           <button
@@ -123,52 +122,31 @@ export function PWAInstallModal({
             className="btn btn-lg btn-filled w-full"
           >
             <PhoneIcon className="h-5 w-5" />
-            <span>{isEl ? "Εγκατάσταση τώρα" : "Install now"}</span>
+            <span>{t("pwa.installNow")}</span>
           </button>
         ) : undefined
       }
     >
       <p className="px-1 text-subhead text-label-2">
-        {isIOS
-          ? isEl
-            ? "Στο iPhone και το iPad γίνεται από το Safari, σε δύο βήματα:"
-            : "On iPhone and iPad it's done from Safari, in two steps:"
-          : isEl
-            ? "Άνοιξέ το σαν κανονική εφαρμογή, σε πλήρη οθόνη και χωρίς τις μπάρες του browser."
-            : "Open it like a regular app — full screen, without the browser bars."}
+        {isIOS ? t("pwa.iosSubtitle") : t("pwa.defaultSubtitle")}
       </p>
 
       {isIOS ? (
         <ol className="group-list mt-4">
           {step(
             1,
-            isEl ? (
-              <>
-                Πάτησε <strong>Κοινοποίηση</strong>{" "}
-                <ShareIcon className="inline h-5 w-5 align-[-4px] text-accent-text" /> στη μπάρα του
-                Safari.
-              </>
-            ) : (
-              <>
-                Tap <strong>Share</strong>{" "}
-                <ShareIcon className="inline h-5 w-5 align-[-4px] text-accent-text" /> in Safari's
-                toolbar.
-              </>
-            ),
+            <>
+              {t("pwa.iosStep1Before")} <strong>{t("pwa.iosStep1Action")}</strong>{" "}
+              <ShareIcon className="inline h-5 w-5 align-[-4px] text-accent-text" />{" "}
+              {t("pwa.iosStep1After")}
+            </>,
           )}
           {step(
             2,
-            isEl ? (
-              <>
-                Επίλεξε <strong>Προσθήκη στην οθόνη αφετηρίας</strong>{" "}
-                <PlusIcon className="inline h-5 w-5 align-[-4px] text-accent-text" />.
-              </>
-            ) : (
-              <>
-                Choose <strong>Add to Home Screen</strong>{" "}
-                <PlusIcon className="inline h-5 w-5 align-[-4px] text-accent-text" />.
-              </>
-            ),
+            <>
+              {t("pwa.iosStep2Before")} <strong>{t("pwa.iosStep2Action")}</strong>{" "}
+              <PlusIcon className="inline h-5 w-5 align-[-4px] text-accent-text" />.
+            </>,
           )}
         </ol>
       ) : (
@@ -176,27 +154,15 @@ export function PWAInstallModal({
           <ol className="group-list mt-4">
             {step(
               1,
-              isEl ? (
-                <>
-                  Άνοιξε το μενού <strong>⋮</strong> του Chrome (πάνω δεξιά).
-                </>
-              ) : (
-                <>
-                  Open Chrome's <strong>⋮</strong> menu (top right).
-                </>
-              ),
+              <>
+                {t("pwa.chromeStep1Before")} <strong>⋮</strong> {t("pwa.chromeStep1After")}
+              </>,
             )}
             {step(
               2,
-              isEl ? (
-                <>
-                  Επίλεξε <strong>Εγκατάσταση εφαρμογής</strong>.
-                </>
-              ) : (
-                <>
-                  Choose <strong>Install app</strong>.
-                </>
-              ),
+              <>
+                {t("pwa.chromeStep2Before")} <strong>{t("pwa.chromeStep2Action")}</strong>.
+              </>,
             )}
           </ol>
         )
@@ -229,7 +195,7 @@ function writeStore(key: string, value: string) {
  * clean screen; it appears from the second visit, and a dismissal is final.
  */
 export function PWAInstallBanner() {
-  const { i18n } = useTranslation();
+  const { t } = useTranslation();
   const { isStandalone } = usePWAInstall();
   const [visible, setVisible] = useState(false);
   const [showModal, setShowModal] = useState(false);
@@ -245,8 +211,6 @@ export function PWAInstallBanner() {
     setVisible(false);
   };
 
-  const isEl = i18n.language === "el";
-
   return (
     <>
       {!isStandalone && visible && (
@@ -256,10 +220,10 @@ export function PWAInstallBanner() {
           </span>
           <span className="min-w-0 flex-1">
             <span className="block text-subhead font-semibold text-label">
-              {isEl ? "Βάλ' το στην αρχική οθόνη" : "Add it to your Home Screen"}
+              {t("pwa.bannerTitle")}
             </span>
             <span className="block text-footnote text-label-2">
-              {isEl ? "Ανοίγει σαν εφαρμογή" : "Opens like an app"}
+              {t("pwa.bannerSub")}
             </span>
           </span>
           <button
@@ -267,13 +231,13 @@ export function PWAInstallBanner() {
             onClick={() => setShowModal(true)}
             className="btn btn-sm btn-tinted"
           >
-            {isEl ? "Πώς;" : "How"}
+            {t("pwa.bannerHow")}
           </button>
           <button
             type="button"
             onClick={dismiss}
             className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 active:opacity-50"
-            aria-label={isEl ? "Απόρριψη" : "Dismiss"}
+            aria-label={t("pwa.bannerDismiss")}
           >
             <XIcon className="h-[18px] w-[18px]" />
           </button>

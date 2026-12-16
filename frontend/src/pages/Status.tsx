@@ -31,6 +31,7 @@ import { StuckBadge, useStuckCopy } from "../components/StuckNotice";
 import { Toast, type ToastData } from "../components/Toast";
 import { usePolling } from "../hooks/usePolling";
 import { getCleanMediaTitle, humanTimeLeft } from "../utils/media";
+import { localizeDownloadState, localizeSessionState } from "../utils/statusMappers";
 
 const POLL_INTERVAL = 10_000;
 const IDLE_POLL_INTERVAL = 45_000;
@@ -312,7 +313,7 @@ export default function StatusPage() {
                 : !isOnline
                   ? t("status.unavailable")
                   : isDegraded
-                    ? `${loadLabel} · ${load?.transcode_count ?? 0} transcodes`
+                    ? `${loadLabel} · ${t("status.transcodesCount", { count: load?.transcode_count ?? 0 })}`
                     : t("status.serverOperationalSub")}
             </p>
 
@@ -364,7 +365,9 @@ export default function StatusPage() {
                 label={t("status.streams")}
                 value={String(load.stream_count)}
                 subtext={
-                  load.direct_play_count > 0 ? `${load.direct_play_count} Direct Play` : undefined
+                  load.direct_play_count > 0
+                    ? t("status.directPlayCount", { count: load.direct_play_count })
+                    : undefined
                 }
               />
               <StatCard
@@ -702,7 +705,7 @@ function SessionCard({
       <div className="mt-4">
         <div className="flex items-center justify-between text-footnote text-label-2">
           <span>{t("status.watchedPercent", { percent: session.progress_percent })}</span>
-          <span className="capitalize">{session.state}</span>
+          <span>{localizeSessionState(session.state, t)}</span>
         </div>
         <progress
           className={`hub-progress mt-1.5 ${isDirect ? "hub-progress-ok" : "hub-progress-warn"}`}
@@ -761,24 +764,7 @@ function AdminDownloadCard({
         ? "tag-red"
         : "tag-amber";
 
-  const stateLabel =
-    download.state === "downloading"
-      ? t("status.stateDownloading")
-      : download.state === "stalled"
-        ? t("status.stateStalled")
-        : download.state === "paused"
-          ? t("status.statePaused")
-          : download.state === "queued"
-            ? t("status.stateQueued")
-            : download.state === "checking"
-              ? t("status.stateChecking")
-              : download.state === "seeding"
-                ? t("status.stateSeeding")
-                : download.state === "completed"
-                  ? t("status.stateCompleted")
-                  : download.state === "error"
-                    ? t("status.stateError")
-                    : download.state;
+  const stateLabel = localizeDownloadState(download.state, t);
 
   const timeLeft = humanTimeLeft(download.eta, lang);
   const cleanTitle = getCleanMediaTitle(download);

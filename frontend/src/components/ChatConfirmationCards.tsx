@@ -34,6 +34,7 @@ import {
   XIcon,
   ZapIcon,
 } from "./Icons";
+import { formatDaysLeft } from "../utils/statusMappers";
 import { NotifyPrompt } from "./Notifications";
 import { FadeImage } from "./Skeleton";
 import { useStuckCopy } from "./StuckNotice";
@@ -349,13 +350,7 @@ export function ConfirmationCard({
           <p className="text-subhead text-label-2">
             {[
               r.media_type === "show" ? t("subtitles.show") : t("subtitles.movie"),
-              r.days_left != null
-                ? r.days_left <= 0
-                  ? t("requests.leavingToday")
-                  : r.days_left === 1
-                    ? t("requests.daysLeftOne")
-                    : t("requests.daysLeft", { days: r.days_left })
-                : null,
+              r.days_left != null ? formatDaysLeft(r.days_left, t) : null,
             ]
               .filter(Boolean)
               .join(" · ")}

@@ -1,14 +1,18 @@
 import type { PlaybackReasonCode } from "../api";
 
-type TranslateFn = (key: string, options?: Record<string, unknown>) => string;
+import type { TFunction } from "i18next";
+
+/** Helpers build some keys at runtime, so they call `t` through a loose signature. */
+type LooseTranslate = (key: string, options?: Record<string, unknown>) => string;
 
 /**
  * Localize raw Tautulli/Plex playback state enums (`playing`, `paused`, `buffering`, `stopped`).
  */
 export function localizePlaybackState(
   rawState: string | null | undefined,
-  t: TranslateFn,
+  tFn: TFunction,
 ): string | null {
+  const t = tFn as unknown as LooseTranslate;
   const normalized = (rawState || "").trim().toLowerCase();
   if (!normalized) return null;
   switch (normalized) {
@@ -30,8 +34,9 @@ export function localizePlaybackState(
  */
 export function localizePlaybackReason(
   reason: PlaybackReasonCode,
-  t: TranslateFn,
+  tFn: TFunction,
 ): string | null {
+  const t = tFn as unknown as LooseTranslate;
   switch (reason.code) {
     case "buffering":
       return t("chat.widgets.playbackReasons.buffering");
@@ -88,11 +93,11 @@ export function localizePlaybackReason(
 export function resolvePlaybackReasons(
   reasonCodes: PlaybackReasonCode[] | null | undefined,
   legacyReasons: string[] | null | undefined,
-  t: TranslateFn,
+  tFn: TFunction,
 ): string[] {
   if (reasonCodes && reasonCodes.length > 0) {
     const localized = reasonCodes
-      .map((rc) => localizePlaybackReason(rc, t))
+      .map((rc) => localizePlaybackReason(rc, tFn))
       .filter((line): line is string => Boolean(line));
     if (localized.length > 0) return localized;
   }
@@ -143,9 +148,10 @@ export function localizeSubtitleSummaryNote(
   code: string | null | undefined,
   params: Record<string, string | number | null | undefined> | null | undefined,
   fallbackNote: string | null | undefined,
-  t: TranslateFn,
+  tFn: TFunction,
   lang: "el" | "en",
 ): string | null {
+  const t = tFn as unknown as LooseTranslate;
   switch (code) {
     case "unavailable_image_subtitles_only":
       return t("chat.widgets.subtitleNotes.unavailable_image_subtitles_only");
@@ -188,8 +194,9 @@ export function localizeSubtitleSummaryNote(
 export function localizeWhatsNewPartial(
   partialSources: string[] | null | undefined,
   fallbackPartial: string | null | undefined,
-  t: TranslateFn,
+  tFn: TFunction,
 ): string | null {
+  const t = tFn as unknown as LooseTranslate;
   if (partialSources && partialSources.length > 0) {
     const labels = partialSources.map((src) => {
       switch (src) {
@@ -213,8 +220,9 @@ export function localizeWhatsNewPartial(
  */
 export function localizeEscalationStatus(
   rawStatus: string | null | undefined,
-  t: TranslateFn,
+  tFn: TFunction,
 ): string {
+  const t = tFn as unknown as LooseTranslate;
   const normalized = (rawStatus || "").trim().toLowerCase();
   switch (normalized) {
     case "open":

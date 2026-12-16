@@ -67,7 +67,7 @@ test("rescue confirmation card renders native EN and EL copy without Greek fallb
       onCancel: () => {},
     }),
   );
-  assert.match(enHtml, /Keep this on Plex\?/);
+  assert.match(enHtml, /Keep this title on the server\?/);
   assert.match(enHtml, /3 days left/);
   assert.match(enHtml, /Yes, keep it/);
   assert.doesNotMatch(enHtml, /Να σωθεί|3d/);

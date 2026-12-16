@@ -37,6 +37,7 @@ import {
 } from "../api";
 import { useAppConfig } from "../appConfig";
 import { useAuth } from "../auth";
+import { localizeStreamTitle } from "../utils/statusMappers";
 import {
   AlertIcon,
   ArrowDownIcon,
@@ -2784,7 +2785,7 @@ export const MessageBubble = memo(function MessageBubble({
           <div className="flex max-w-[85%] items-center gap-1.5 text-footnote text-label-2">
             <FilmIcon className="h-3.5 w-3.5 shrink-0 text-warning" />
             <span className="truncate">
-              {message.attachedStream.title || "Plex Stream"}
+              {localizeStreamTitle(message.attachedStream.title, t)}
               {" · "}
               {message.attachedStream.diagnosis.is_transcoding
                 ? t("chat.attachedStream.transcoding")
@@ -2843,7 +2844,7 @@ export const MessageBubble = memo(function MessageBubble({
           <FilmIcon className="h-3.5 w-3.5 shrink-0 text-warning" />
           <span className="truncate">
             {t("chat.attachedStream.analyzedForStream", {
-              title: attachedStreamContext.title || "Plex Stream",
+              title: localizeStreamTitle(attachedStreamContext.title, t),
             })}
           </span>
         </div>
