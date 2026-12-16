@@ -12,13 +12,20 @@ import {
 } from "../api";
 import { useAppConfig } from "../appConfig";
 import { humanEtaLabel, isGreekSubtitleTrack } from "../utils/media";
+import {
+  mergeEscalationState,
+  sliceWidgetItems,
+  type ResolvedEscalationState,
+} from "../utils/chatWidgets";
 import { useStuckCopy } from "./StuckNotice";
 import {
   AlertIcon,
   BellIcon,
   BookmarkIcon,
   CheckIcon,
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
   DiscordIcon,
   DownloadIcon,
   ExternalLinkIcon,
@@ -130,12 +137,14 @@ export const ChatWidgets = memo(function ChatWidgets({
   onActionPrompt,
   onEscalate,
   resolvedApprovalIds,
+  resolvedEscalations,
   disabled = false,
 }: {
   widgets?: ChatWidget[];
   onActionPrompt?: (prompt: string) => void;
   onEscalate?: (summary: string) => void;
   resolvedApprovalIds?: ReadonlySet<string>;
+  resolvedEscalations?: ReadonlyMap<string, ResolvedEscalationState>;
   disabled?: boolean;
 }) {
   if (!widgets || widgets.length === 0) return null;
@@ -231,6 +240,7 @@ export const ChatWidgets = memo(function ChatWidgets({
                 key={key}
                 widget={widget}
                 onActionPrompt={onActionPrompt}
+                resolvedEscalations={resolvedEscalations}
                 disabled={disabled}
               />
             );
@@ -1658,8 +1668,12 @@ function WhatsNewWidget({
 }) {
   const { t, i18n } = useTranslation();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
+  const [showAllRecent, setShowAllRecent] = useState(false);
+  const [showAllUpcoming, setShowAllUpcoming] = useState(false);
   const recent = widget.recently_added ?? [];
   const upcoming = widget.upcoming ?? [];
+  const recentSlice = sliceWidgetItems(recent, showAllRecent);
+  const upcomingSlice = sliceWidgetItems(upcoming, showAllUpcoming);
   const totalCount = recent.length + upcoming.length;
 
   return (
@@ -1694,7 +1708,7 @@ function WhatsNewWidget({
                 {t("chat.widgets.recentlyAddedLabel", { defaultValue: "Recently added on Plex" })}
               </p>
               <ul className="group-list bg-surface-2">
-                {recent.slice(0, 8).map((item, idx) => {
+                {recentSlice.visibleItems.map((item, idx) => {
                   const title = item.title || "Unknown";
                   const addedText = formatShortDate(item.added_at, lang);
                   return (
@@ -1743,6 +1757,31 @@ function WhatsNewWidget({
                   );
                 })}
               </ul>
+              {recentSlice.hasOverflow && (
+                <button
+                  type="button"
+                  aria-expanded={showAllRecent}
+                  onClick={() => setShowAllRecent((v) => !v)}
+                  className="btn min-h-[44px] w-full btn-gray justify-center gap-1.5 text-footnote"
+                >
+                  {showAllRecent ? (
+                    <>
+                      <ChevronUp className="h-3.5 w-3.5" />
+                      <span>{t("chat.widgets.showLessItems", { defaultValue: "Show less" })}</span>
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown className="h-3.5 w-3.5" />
+                      <span>
+                        {t("chat.widgets.showMoreItems", {
+                          count: recentSlice.hiddenCount,
+                          defaultValue: `Show ${recentSlice.hiddenCount} more`,
+                        })}
+                      </span>
+                    </>
+                  )}
+                </button>
+              )}
             </div>
           )}
 
@@ -1752,7 +1791,7 @@ function WhatsNewWidget({
                 {t("chat.widgets.upcomingLabel", { defaultValue: "Coming soon" })}
               </p>
               <ul className="group-list bg-surface-2">
-                {upcoming.slice(0, 8).map((item, idx) => {
+                {upcomingSlice.visibleItems.map((item, idx) => {
                   const title = item.title || "Unknown";
                   const dateText = formatShortDate(item.release_date, lang);
                   const epCode =
@@ -1839,6 +1878,31 @@ function WhatsNewWidget({
                   );
                 })}
               </ul>
+              {upcomingSlice.hasOverflow && (
+                <button
+                  type="button"
+                  aria-expanded={showAllUpcoming}
+                  onClick={() => setShowAllUpcoming((v) => !v)}
+                  className="btn min-h-[44px] w-full btn-gray justify-center gap-1.5 text-footnote"
+                >
+                  {showAllUpcoming ? (
+                    <>
+                      <ChevronUp className="h-3.5 w-3.5" />
+                      <span>{t("chat.widgets.showLessItems", { defaultValue: "Show less" })}</span>
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown className="h-3.5 w-3.5" />
+                      <span>
+                        {t("chat.widgets.showMoreItems", {
+                          count: upcomingSlice.hiddenCount,
+                          defaultValue: `Show ${upcomingSlice.hiddenCount} more`,
+                        })}
+                      </span>
+                    </>
+                  )}
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -1858,7 +1922,9 @@ function PlaybackHistoryWidget({
 }) {
   const { t, i18n } = useTranslation();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
+  const [showAllItems, setShowAllItems] = useState(false);
   const items = widget.items ?? [];
+  const itemsSlice = sliceWidgetItems(items, showAllItems);
   const checkup = widget.checkup;
   const showTroubleshoot = Boolean((checkup || widget.had_transcode) && onActionPrompt);
 
@@ -1929,41 +1995,68 @@ function PlaybackHistoryWidget({
           })}
         </p>
       ) : (
-        <ul className="group-list mt-3 bg-surface-2">
-          {items.slice(0, 8).map((item, idx) => {
-            const watchedText = formatShortDate(item.watched_at, lang);
-            const pct =
-              item.percent_complete != null && Number.isFinite(Number(item.percent_complete))
-                ? Math.round(Number(item.percent_complete))
-                : null;
-            return (
-              <li key={`${item.title}-${idx}`} className="px-3.5 py-2.5">
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <p className="min-w-0 flex-1 truncate text-subhead font-semibold text-label" title={item.title}>
-                    {item.title}
-                  </p>
-                  <span className={`tag shrink-0 ${item.is_transcoding ? "tag-amber" : "tag-green"}`}>
-                    {item.is_transcoding
-                      ? t("chat.widgets.transcoding")
-                      : t("chat.widgets.directPlay")}
-                  </span>
-                </div>
-                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-caption1 text-label-3">
-                  {item.player && <span className="text-label-2">{item.player}</span>}
-                  {pct != null && (
-                    <span>
-                      {t("chat.widgets.watchedProgress", {
-                        percent: pct,
-                        defaultValue: `${pct}% watched`,
-                      })}
+        <div className="mt-3 space-y-1.5">
+          <ul className="group-list bg-surface-2">
+            {itemsSlice.visibleItems.map((item, idx) => {
+              const watchedText = formatShortDate(item.watched_at, lang);
+              const pct =
+                item.percent_complete != null && Number.isFinite(Number(item.percent_complete))
+                  ? Math.round(Number(item.percent_complete))
+                  : null;
+              return (
+                <li key={`${item.title}-${idx}`} className="px-3.5 py-2.5">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <p className="min-w-0 flex-1 truncate text-subhead font-semibold text-label" title={item.title}>
+                      {item.title}
+                    </p>
+                    <span className={`tag shrink-0 ${item.is_transcoding ? "tag-amber" : "tag-green"}`}>
+                      {item.is_transcoding
+                        ? t("chat.widgets.transcoding")
+                        : t("chat.widgets.directPlay")}
                     </span>
-                  )}
-                  {watchedText && <span>{watchedText}</span>}
-                </div>
-              </li>
-            );
-          })}
-        </ul>
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-caption1 text-label-3">
+                    {item.player && <span className="text-label-2">{item.player}</span>}
+                    {pct != null && (
+                      <span>
+                        {t("chat.widgets.watchedProgress", {
+                          percent: pct,
+                          defaultValue: `${pct}% watched`,
+                        })}
+                      </span>
+                    )}
+                    {watchedText && <span>{watchedText}</span>}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+          {itemsSlice.hasOverflow && (
+            <button
+              type="button"
+              aria-expanded={showAllItems}
+              onClick={() => setShowAllItems((v) => !v)}
+              className="btn min-h-[44px] w-full btn-gray justify-center gap-1.5 text-footnote"
+            >
+              {showAllItems ? (
+                <>
+                  <ChevronUp className="h-3.5 w-3.5" />
+                  <span>{t("chat.widgets.showLessItems", { defaultValue: "Show less" })}</span>
+                </>
+              ) : (
+                <>
+                  <ChevronDown className="h-3.5 w-3.5" />
+                  <span>
+                    {t("chat.widgets.showMoreItems", {
+                      count: itemsSlice.hiddenCount,
+                      defaultValue: `Show ${itemsSlice.hiddenCount} more`,
+                    })}
+                  </span>
+                </>
+              )}
+            </button>
+          )}
+        </div>
       )}
 
       {showTroubleshoot && (
@@ -1995,10 +2088,12 @@ function PlaybackHistoryWidget({
 function AdminEscalationsWidget({
   widget,
   onActionPrompt,
+  resolvedEscalations,
   disabled,
 }: {
   widget: AdminEscalationsData;
   onActionPrompt?: (prompt: string) => void;
+  resolvedEscalations?: ReadonlyMap<string, ResolvedEscalationState>;
   disabled: boolean;
 }) {
   const { t, i18n } = useTranslation();
@@ -2034,10 +2129,13 @@ function AdminEscalationsWidget({
       ) : (
         <ul className="group-list mt-3 bg-surface-2">
           {items.map((item) => {
-            const isResolved = item.status.toLowerCase() === "resolved";
+            const { status: effectiveStatus, adminReply, isResolved } = mergeEscalationState(
+              item,
+              resolvedEscalations,
+            );
             const createdText = formatShortDate(item.created_at, lang);
-            const statusLabel = t(`chat.widgets.escalationStatus.${item.status.toLowerCase()}`, {
-              defaultValue: item.status,
+            const statusLabel = t(`chat.widgets.escalationStatus.${effectiveStatus.toLowerCase()}`, {
+              defaultValue: effectiveStatus,
             });
             return (
               <li key={item.id} className="px-3.5 py-3">
@@ -2050,15 +2148,15 @@ function AdminEscalationsWidget({
                   </div>
                   <div className="flex items-center gap-1.5">
                     {createdText && <span className="text-caption1 text-label-3">{createdText}</span>}
-                    <span className={`tag ${statusTagClass(item.status)}`}>{statusLabel}</span>
+                    <span className={`tag ${statusTagClass(effectiveStatus)}`}>{statusLabel}</span>
                   </div>
                 </div>
 
                 <p className="mt-1.5 text-footnote text-label-2">{item.summary}</p>
 
-                {item.admin_reply && (
+                {adminReply && (
                   <p className="mt-1.5 rounded-lg bg-fill px-2.5 py-1.5 text-caption1 text-label-2">
-                    {item.admin_reply}
+                    {adminReply}
                   </p>
                 )}
 

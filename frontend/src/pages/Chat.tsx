@@ -89,6 +89,10 @@ import {
   isCooldownErrorCode,
   parseCooldownSeconds,
 } from "../utils/chatErrors";
+import {
+  buildResolvedEscalationsMap,
+  type ResolvedEscalationState,
+} from "../utils/chatWidgets";
 
 interface PendingImage {
   base64: string;
@@ -1079,8 +1083,6 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       setShowHistory(false);
       followRef.current = true;
       warmMarkdown();
-    warmChatWidgets();
-    warmConfirmationCards();
       warmChatWidgets();
       warmConfirmationCards();
 
@@ -1196,6 +1198,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     setLoadingConversation(true);
     ensureChatHistoryEntry();
     warmMarkdown();
+    warmChatWidgets();
+    warmConfirmationCards();
     try {
       const conversation = await api.conversation(id);
       if (!isCurrentRequest(epoch)) return;
@@ -1399,6 +1403,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       }
       setShowHistory(false);
       ensureChatHistoryEntry();
+      warmConfirmationCards();
       if (retryMessageId) {
         patchMessageById(retryMessageId, (m) => ({
           ...m,
@@ -1646,6 +1651,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     }
     return ids;
   }, [messages]);
+
+  const resolvedEscalations = useMemo(
+    () => buildResolvedEscalationsMap(messages),
+    [messages],
+  );
 
   // Three quick starts under the question. Everything else the person says
   // in their own words: the old four-row menu asked them to read and choose
@@ -1930,6 +1940,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   resolvedApprovalIds={
                     message.widgets?.some((w) => w.kind === "admin_approvals")
                       ? resolvedApprovalIds
+                      : undefined
+                  }
+                  resolvedEscalations={
+                    message.widgets?.some((w) => w.kind === "admin_escalations")
+                      ? resolvedEscalations
                       : undefined
                   }
                   isBusy={
@@ -2635,6 +2650,7 @@ export const MessageBubble = memo(function MessageBubble({
   onEscalate,
   onRetry,
   resolvedApprovalIds,
+  resolvedEscalations,
   isBusy,
 }: {
   message: ChatMessage;
@@ -2649,6 +2665,7 @@ export const MessageBubble = memo(function MessageBubble({
   onEscalate?: (summary: string) => void;
   onRetry?: (message: ChatMessage) => void;
   resolvedApprovalIds?: ReadonlySet<string>;
+  resolvedEscalations?: ReadonlyMap<string, ResolvedEscalationState>;
   isBusy?: boolean;
 }) {
   const { t } = useTranslation();
@@ -2812,6 +2829,7 @@ export const MessageBubble = memo(function MessageBubble({
             onActionPrompt={onActionPrompt}
             onEscalate={onEscalate}
             resolvedApprovalIds={resolvedApprovalIds}
+            resolvedEscalations={resolvedEscalations}
             disabled={isBusy}
           />
         </Suspense>

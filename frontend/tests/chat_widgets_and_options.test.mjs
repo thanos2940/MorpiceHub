@@ -14,6 +14,12 @@ const { isGreekSubtitleTrack, parseOptions, stripDiacritics } = await server.ssr
 );
 const { classifyOptionIntent, isOtherOption, matchesOwnerOption, resolveEscalationPrompt } =
   await server.ssrLoadModule("./src/utils/chatOptions.ts");
+const {
+  WIDGET_LIST_PREVIEW_LIMIT,
+  buildResolvedEscalationsMap,
+  mergeEscalationState,
+  sliceWidgetItems,
+} = await server.ssrLoadModule("./src/utils/chatWidgets.ts");
 test.after(() => server.close());
 
 test("stripDiacritics removes Greek tonos and preserves base letters", () => {
@@ -113,4 +119,158 @@ test("isGreekSubtitleTrack detects el, ell, gre codes and Greek language names a
   assert.equal(isGreekSubtitleTrack({ language: "English", language_code: "eng" }), false);
   assert.equal(isGreekSubtitleTrack({ language: "Belarusian", language_code: "bel" }), false);
   assert.equal(isGreekSubtitleTrack({ language: null, language_code: null }), false);
+});
+
+test("buildResolvedEscalationsMap tracks only resolved admin_reply_escalation confirmations in chronological order", () => {
+  const messages = [
+    {
+      confirmations: [
+        {
+          kind: "admin_reply_escalation",
+          state: "pending",
+          escalation: { escalation_id: 10, status: "resolved", reply: "Pending reply" },
+        },
+        {
+          kind: "admin_reply_escalation",
+          state: "cancelled",
+          escalation: { escalation_id: 11, status: "resolved", reply: "Cancelled reply" },
+        },
+        {
+          kind: "admin_review_pulsarr_approval",
+          state: "resolved",
+        },
+        {
+          kind: "admin_reply_escalation",
+          state: "resolved",
+          escalation: { escalation_id: 12, status: "acknowledged", reply: "Looking into it now." },
+        },
+      ],
+    },
+    {
+      confirmations: [
+        {
+          kind: "admin_reply_escalation",
+          state: "resolved",
+          escalation: { escalation_id: 12, status: "resolved", reply: "Fixed and restarted." },
+        },
+        {
+          kind: "admin_reply_escalation",
+          state: "resolved",
+          escalation: { escalation_id: 13, status: "acknowledged", reply: "Investigating." },
+        },
+      ],
+    },
+    {
+      confirmations: [
+        {
+          kind: "admin_reply_escalation",
+          state: "resolved",
+          escalation: { escalation_id: 13, status: "resolved", reply: null },
+        },
+      ],
+    },
+  ];
+
+  const resolved = buildResolvedEscalationsMap(messages);
+  assert.equal(resolved.has("10"), false);
+  assert.equal(resolved.has("11"), false);
+  assert.deepEqual(resolved.get("12"), {
+    status: "resolved",
+    reply: "Fixed and restarted.",
+  });
+  assert.deepEqual(resolved.get("13"), {
+    status: "resolved",
+    reply: "Investigating.",
+  });
+});
+
+test("mergeEscalationState overlays tracked status and reply over static widget item fields", () => {
+  const resolved = buildResolvedEscalationsMap([
+    {
+      confirmations: [
+        {
+          kind: "admin_reply_escalation",
+          state: "resolved",
+          escalation: { escalation_id: 42, status: "acknowledged", reply: "Working on it." },
+        },
+        {
+          kind: "admin_reply_escalation",
+          state: "resolved",
+          escalation: { escalation_id: 43, status: "Resolved", reply: "All set!" },
+        },
+        {
+          kind: "admin_reply_escalation",
+          state: "resolved",
+          escalation: { escalation_id: 44, status: "resolved", reply: "" },
+        },
+      ],
+    },
+  ]);
+
+  // Untracked open escalation keeps static state
+  assert.deepEqual(
+    mergeEscalationState({ id: 41, status: "open", admin_reply: null }, resolved),
+    { status: "open", adminReply: null, isResolved: false },
+  );
+
+  // Tracked acknowledged escalation updates status and reply, remains actionable
+  assert.deepEqual(
+    mergeEscalationState({ id: 42, status: "open", admin_reply: null }, resolved),
+    { status: "acknowledged", adminReply: "Working on it.", isResolved: false },
+  );
+
+  // Tracked resolved escalation marks isResolved true (case-insensitive) and overrides reply
+  assert.deepEqual(
+    mergeEscalationState({ id: 43, status: "acknowledged", admin_reply: "Old note" }, resolved),
+    { status: "Resolved", adminReply: "All set!", isResolved: true },
+  );
+
+  // Empty tracked reply preserves existing static admin_reply
+  assert.deepEqual(
+    mergeEscalationState({ id: 44, status: "acknowledged", admin_reply: "Previous reply" }, resolved),
+    { status: "resolved", adminReply: "Previous reply", isResolved: true },
+  );
+
+  // Undefined map falls back cleanly to static item state
+  assert.deepEqual(
+    mergeEscalationState({ id: 45, status: "resolved", admin_reply: "Done" }, undefined),
+    { status: "resolved", adminReply: "Done", isResolved: true },
+  );
+});
+
+test("sliceWidgetItems previews up to 8 items and expands all items when toggled", () => {
+  assert.equal(WIDGET_LIST_PREVIEW_LIMIT, 8);
+
+  const empty = sliceWidgetItems([], false);
+  assert.deepEqual(empty, { visibleItems: [], hiddenCount: 0, hasOverflow: false });
+
+  const exact = Array.from({ length: 8 }, (_, i) => i + 1);
+  assert.deepEqual(sliceWidgetItems(exact, false), {
+    visibleItems: exact,
+    hiddenCount: 0,
+    hasOverflow: false,
+  });
+
+  const twelve = Array.from({ length: 12 }, (_, i) => i + 1);
+  assert.deepEqual(sliceWidgetItems(twelve, false), {
+    visibleItems: [1, 2, 3, 4, 5, 6, 7, 8],
+    hiddenCount: 4,
+    hasOverflow: true,
+  });
+  assert.deepEqual(sliceWidgetItems(twelve, true), {
+    visibleItems: twelve,
+    hiddenCount: 0,
+    hasOverflow: true,
+  });
+
+  const twentyFive = Array.from({ length: 25 }, (_, i) => i + 1);
+  const collapsed = sliceWidgetItems(twentyFive, false);
+  assert.equal(collapsed.visibleItems.length, 8);
+  assert.equal(collapsed.hiddenCount, 17);
+  assert.equal(collapsed.hasOverflow, true);
+
+  const expanded = sliceWidgetItems(twentyFive, true);
+  assert.equal(expanded.visibleItems.length, 25);
+  assert.equal(expanded.hiddenCount, 0);
+  assert.equal(expanded.hasOverflow, true);
 });
