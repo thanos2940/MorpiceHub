@@ -10,6 +10,7 @@ import logging
 import re
 from collections.abc import AsyncIterator
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -35,6 +36,26 @@ from app.models import (
     User,
     ensure_utc,
     utcnow,
+)
+
+# The SDK's connection/timeout errors live in a private module whose name has
+# moved between releases; fall back to the stdlib/httpx types if it is absent.
+try:  # pragma: no cover - depends on the installed google-genai version
+    from google.genai import _interactions_errors as _genai_errors
+
+    _GENAI_TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (
+        _genai_errors.APIConnectionError,
+        _genai_errors.APITimeoutError,
+    )
+except (ImportError, AttributeError):  # pragma: no cover
+    _GENAI_TRANSPORT_ERRORS = ()
+
+_UNREACHABLE_ERRORS: tuple[type[BaseException], ...] = (
+    TimeoutError,
+    ConnectionError,
+    httpx.TimeoutException,
+    httpx.TransportError,
+    *_GENAI_TRANSPORT_ERRORS,
 )
 
 log = logging.getLogger(__name__)
@@ -291,6 +312,11 @@ async def stream_chat(
                     next_task = asyncio.create_task(turn_iter.__anext__())
             except asyncio.CancelledError:
                 raise
+            except _UNREACHABLE_ERRORS:
+                log.warning(
+                    "Chat turn unreachable for %s", own_user.username, exc_info=True
+                )
+                yield _sse({"type": "error", "code": "assistant_unreachable"})
             except Exception:  # never break the stream contract
                 log.exception("Chat turn failed for %s", own_user.username)
                 yield _sse({"type": "error", "code": "assistant_error"})

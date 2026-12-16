@@ -353,7 +353,7 @@ class GeminiClient:
         Always finishes with exactly one ``complete`` or ``error`` event.
         """
         if not self.configured:
-            yield Event(kind="error", text="The assistant is not configured.")
+            yield Event(kind="error", text="assistant_not_configured")
             return
 
         allowed, is_probe = breaker.try_acquire()

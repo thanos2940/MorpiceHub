@@ -1956,11 +1956,9 @@ export async function streamChat(
       onEvent({ type: "error", code: `rate_limited:${retry}` });
       return;
     }
-    if (response.status === 503 && detail && typeof detail === "object" && "error" in detail) {
-      if ((detail as { error?: string }).error === "offline") {
-        onEvent({ type: "error", code: "assistant_unreachable" });
-        return;
-      }
+    if (response.status === 502 || response.status === 503 || response.status === 504) {
+      onEvent({ type: "error", code: "assistant_unreachable" });
+      return;
     }
     onEvent({ type: "error", code: "assistant_error" });
     return;
@@ -1968,7 +1966,7 @@ export async function streamChat(
 
   const reader = response.body?.getReader();
   if (!reader) {
-    onEvent({ type: "error", code: "assistant_error" });
+    onEvent({ type: "error", code: "assistant_unreachable" });
     return;
   }
 
