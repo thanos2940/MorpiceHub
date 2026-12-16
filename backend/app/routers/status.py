@@ -12,14 +12,20 @@ import logging
 
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlmodel import Session, col, desc, select
 
 from app.auth.deps import get_current_user, require_admin
 from app.config import settings
 from app.db import get_session
 from app.integrations.arr import radarr, sonarr
-from app.integrations.base import IntegrationError, TTL_METADATA, async_ttl_cache
+from app.integrations.base import (
+    IntegrationError,
+    ServiceClient,
+    TTL_METADATA,
+    async_ttl_cache,
+    sanitize_error_message,
+)
 from app.integrations.maintainerr import maintainerr
 from app.integrations.omnisub import omnisub
 from app.integrations.plex import plex
@@ -30,6 +36,17 @@ from app.models import Escalation, Role, User, ensure_utc
 
 log = logging.getLogger(__name__)
 router = APIRouter(tags=["status"])
+
+INTEGRATION_CLIENTS: dict[str, ServiceClient] = {
+    "plex": plex,
+    "tautulli": tautulli,
+    "radarr": radarr,
+    "sonarr": sonarr,
+    "pulsarr": pulsarr,
+    "qbittorrent": qbittorrent,
+    "omnisub": omnisub,
+    "maintainerr": maintainerr,
+}
 
 
 def get_disk_metrics() -> list[dict[str, Any]]:
@@ -57,13 +74,20 @@ def get_disk_metrics() -> list[dict[str, Any]]:
     return disks
 
 
-async def get_arr_health_summary() -> dict[str, list[dict[str, Any]]]:
-    """Fetch Radarr & Sonarr /health warnings safely."""
+async def get_arr_health_summary() -> dict[str, Any]:
+    """Fetch Radarr & Sonarr /health warnings safely and surface degraded sources."""
     rad_res, son_res = await asyncio.gather(
         radarr.get_health() if radarr.configured else _empty_list(),
         sonarr.get_health() if sonarr.configured else _empty_list(),
         return_exceptions=True,
     )
+
+    degraded: dict[str, str] = {}
+    for source_name, res in (("radarr", rad_res), ("sonarr", son_res)):
+        if isinstance(res, Exception):
+            sanitized = sanitize_error_message(res)
+            log.warning("Arr health check failed for %s: %s", source_name, sanitized)
+            degraded[source_name] = sanitized
 
     def _norm(items: Any) -> list[dict[str, Any]]:
         if not isinstance(items, list):
@@ -82,6 +106,7 @@ async def get_arr_health_summary() -> dict[str, list[dict[str, Any]]]:
     return {
         "radarr": _norm(rad_res),
         "sonarr": _norm(son_res),
+        "degraded": degraded,
     }
 
 
@@ -206,43 +231,50 @@ async def download_status(user: User = Depends(get_current_user)) -> dict:
 
 
 @async_ttl_cache(ttl=30)
-async def _probe_integrations() -> dict:
-    """Ping every upstream once, and hold the answer briefly.
+async def _probe_integrations() -> dict[str, dict[str, Any]]:
+    """Probe every upstream once, and hold the structured diagnostics briefly.
 
-    The admin dashboard polls this every ten seconds. Uncached that is six
-    round-trips per tick against services the page is there to reassure you
-    about — so a stuttering Plex got a health check on top of its actual load.
+    The admin dashboard polls this periodically. Caching avoids hammering
+    struggling services unless the admin explicitly forces a refresh or runs a
+    per-service test.
     """
-    clients = {
-        "plex": plex,
-        "tautulli": tautulli,
-        "radarr": radarr,
-        "sonarr": sonarr,
-        "pulsarr": pulsarr,
-        "qbittorrent": qbittorrent,
-        "omnisub": omnisub,
-        "maintainerr": maintainerr,
-    }
-    configured = {name: client.configured for name, client in clients.items()}
-
-    reachable = await asyncio.gather(
-        *(client.ping() if client.configured else _false() for client in clients.values())
+    results = await asyncio.gather(
+        *(client.probe() for client in INTEGRATION_CLIENTS.values())
     )
 
     return {
-        name: {"configured": configured[name], "reachable": ok}
-        for name, ok in zip(clients, reachable, strict=True)
+        name: result
+        for name, result in zip(INTEGRATION_CLIENTS, results, strict=True)
     }
 
 
+def _update_cached_integration(service: str, result: dict[str, Any]) -> None:
+    """Refresh one service's diagnostic entry inside `_probe_integrations`'s TTL cache."""
+    cached = _probe_integrations.cache_get()
+    if isinstance(cached, dict):
+        updated = dict(cached)
+        updated[service] = result
+        _probe_integrations.cache_set(updated)
+
+
+async def probe_single_integration(service: str) -> dict[str, Any]:
+    """Run a live diagnostic probe for one integration and refresh its cached state."""
+    key = service.strip().lower()
+    client = INTEGRATION_CLIENTS[key]
+    result = await client.probe()
+    _update_cached_integration(key, result)
+    return result
+
+
 @router.get("/integrations")
-async def integration_health(_: User = Depends(require_admin)) -> dict:
-    """Live reachability of every upstream. Owner-only."""
+async def integration_health(
+    force: bool = Query(default=False),
+    _: User = Depends(require_admin),
+) -> dict[str, dict[str, Any]]:
+    """Live reachability and diagnostics of every upstream. Owner-only."""
+    if force:
+        _probe_integrations.cache_clear()
     return await _probe_integrations()
-
-
-async def _false() -> bool:
-    return False
 
 
 _WEB_PLAYERS = {"chrome", "firefox", "edge", "safari", "opera", "plex web"}

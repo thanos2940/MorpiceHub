@@ -354,8 +354,9 @@ class QBittorrentClient(ServiceClient):
             return response.text
 
     async def healthcheck(self) -> Any:
-        """Check reachability by fetching global transfer info."""
-        return await self.get_transfer_info()
+        """Check reachability live by fetching global transfer info."""
+        data = await self.request_qb("GET", "/api/v2/transfer/info")
+        return data if isinstance(data, dict) else {}
 
     @async_ttl_cache(ttl=TTL_LIVE)
     async def get_transfer_info(self) -> dict:

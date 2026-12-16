@@ -22,7 +22,12 @@ from typing import Any
 import httpx
 
 from app.config import settings
-from app.integrations.base import IntegrationError, ServiceClient, get_http_client
+from app.integrations.base import (
+    IntegrationError,
+    ServiceClient,
+    ServiceMaintenanceError,
+    get_http_client,
+)
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +56,13 @@ class OmnisubError(IntegrationError):
         self.code = code
         self.detail = message
         self.extra = extra or {}
+
+
+class OmnisubMaintenanceError(OmnisubError, ServiceMaintenanceError):
+    """Raised when Omnisub is paused in maintenance mode."""
+
+    def __init__(self, message: str = "service is in maintenance mode"):
+        OmnisubError.__init__(self, "maintenance", message, status_code=503)
 
 
 class OmnisubClient(ServiceClient):
@@ -83,7 +95,11 @@ class OmnisubClient(ServiceClient):
         json: Any = None,
         timeout: float | None = None,
     ) -> Any:
-        url = f"{self._require().strip().rstrip('/')}{path}"
+        try:
+            base = self._require().strip().rstrip("/")
+        except ServiceMaintenanceError as exc:
+            raise OmnisubMaintenanceError("service is in maintenance mode") from exc
+        url = f"{base}{path}"
         response: httpx.Response | None = None
         for attempt in range(_ATTEMPTS):
             try:

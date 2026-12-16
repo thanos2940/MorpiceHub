@@ -276,3 +276,15 @@ class WatchdogStateEntry(SQLModel, table=True):
     key: str = Field(primary_key=True)
     value: str = Field(default="")
     updated_at: datetime = Field(default_factory=utcnow)
+
+
+class IntegrationStateEntry(SQLModel, table=True):
+    """Persisted runtime control state (e.g. maintenance mode) for each integration."""
+
+    __tablename__ = "integration_state"
+
+    service: str = Field(primary_key=True)
+    maintenance: bool = Field(default=False)
+    updated_at: datetime = Field(default_factory=utcnow)
+    updated_by_user_id: int | None = Field(default=None, foreign_key="users.id")
+

@@ -20,7 +20,7 @@ from starlette.types import Scope
 from app import __version__
 from app.config import REPO_ROOT, settings
 from app.db import init_db
-from app.integrations.base import close_http_client
+from app.integrations.base import close_http_client, load_maintenance_state
 from app.push import ready_poll_loop
 from app.routers import admin, auth, chat, guides, health, push, requests, status, subtitles
 from app.subtitles import poll_loop as subtitle_poll_loop
@@ -62,6 +62,7 @@ INSECURE_SECRETS = {"", "change-me", "insecure-development-secret"}
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
+    load_maintenance_state()
     configured = [name for name, ok in settings.integration_status().items() if ok]
     log.info("%s %s starting — integrations: %s", settings.app_name, __version__,
              ", ".join(configured) or "none configured")
