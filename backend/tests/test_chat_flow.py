@@ -402,6 +402,187 @@ def test_prepare_escalation_endpoint(as_viewer):
     assert "session_count" in data["payload"]
 
 
+def test_prepare_escalation_persists_message_and_sets_title(as_viewer, db):
+    from sqlmodel import select
+    from app.models import Conversation, Message, MessageRole
+
+    response = as_viewer.post(
+        "/api/chat/prepare-escalation",
+        json={"summary": "Buffering on Apple TV during 4K playback"},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    conv_id = data["conversation_id"]
+    token = data["token"]
+
+    # Persisted Message row in SQLite has confirmations_json with pending state.
+    msgs = db.exec(select(Message).where(Message.conversation_id == conv_id)).all()
+    assert len(msgs) == 1
+    assert msgs[0].role == MessageRole.ASSISTANT
+    assert msgs[0].confirmations_json is not None
+    stored_confirmations = json.loads(msgs[0].confirmations_json)
+    assert len(stored_confirmations) == 1
+    assert stored_confirmations[0]["token"] == token
+    assert stored_confirmations[0]["kind"] == "contact_owner"
+    assert stored_confirmations[0]["state"] == "pending"
+    assert stored_confirmations[0]["payload"]["summary"] == "Buffering on Apple TV during 4K playback"
+
+    conv = db.get(Conversation, conv_id)
+    assert conv is not None
+    assert conv.title != "New conversation"
+    assert conv.title == "Buffering on Apple TV during 4K playback"
+
+    # Reloading conversation via GET returns the confirmation card and title.
+    detail = as_viewer.get(f"/api/chat/conversations/{conv_id}")
+    assert detail.status_code == 200
+    detail_data = detail.json()
+    assert detail_data["title"] == "Buffering on Apple TV during 4K playback"
+    assert len(detail_data["messages"]) == 1
+    card = detail_data["messages"][0]["confirmations"][0]
+    assert card["token"] == token
+    assert card["kind"] == "contact_owner"
+    assert card["state"] == "pending"
+    assert card["payload"]["summary"] == "Buffering on Apple TV during 4K playback"
+
+
+def test_prepare_escalation_confirm_and_cancel_sync_persisted_state(as_viewer):
+    # Confirm flow -> persisted state becomes "resolved".
+    prep_confirm = as_viewer.post(
+        "/api/chat/prepare-escalation",
+        json={"summary": "Audio out of sync on Dune"},
+    )
+    assert prep_confirm.status_code == 200
+    confirm_data = prep_confirm.json()
+
+    confirmed = as_viewer.post(
+        "/api/chat/confirm",
+        json={"token": confirm_data["token"]},
+    )
+    assert confirmed.status_code == 200
+    assert confirmed.json()["ok"] is True
+
+    reloaded_confirmed = as_viewer.get(
+        f"/api/chat/conversations/{confirm_data['conversation_id']}"
+    ).json()
+    card_confirmed = reloaded_confirmed["messages"][0]["confirmations"][0]
+    assert card_confirmed["token"] == confirm_data["token"]
+    assert card_confirmed["state"] == "resolved"
+    assert card_confirmed.get("outcome")
+
+    # Cancel flow -> persisted state becomes "cancelled".
+    prep_cancel = as_viewer.post(
+        "/api/chat/prepare-escalation",
+        json={"summary": "Subtitles missing on Heat"},
+    )
+    assert prep_cancel.status_code == 200
+    cancel_data = prep_cancel.json()
+
+    cancelled = as_viewer.post(
+        "/api/chat/confirm/cancel",
+        json={"token": cancel_data["token"]},
+    )
+    assert cancelled.status_code == 200
+    assert cancelled.json()["ok"] is True
+
+    reloaded_cancelled = as_viewer.get(
+        f"/api/chat/conversations/{cancel_data['conversation_id']}"
+    ).json()
+    card_cancelled = reloaded_cancelled["messages"][0]["confirmations"][0]
+    assert card_cancelled["token"] == cancel_data["token"]
+    assert card_cancelled["state"] == "cancelled"
+    assert card_cancelled.get("outcome")
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "Notify Thanos about a playback issue with Dune: Part Two.",
+        "Ειδοποίησε τον Thanos για πρόβλημα αναπαραγωγής στο «Dune: Part Two».",
+        "Notify Thanos about a playback quality issue.",
+        "Ειδοποίησε τον Thanos για πρόβλημα ποιότητας/αναπαραγωγής.",
+    ],
+)
+def test_prepare_escalation_preserves_structured_playback_prompts(as_viewer, prompt):
+    response = as_viewer.post(
+        "/api/chat/prepare-escalation",
+        json={"summary": prompt},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["payload"]["summary"] == prompt
+
+    detail = as_viewer.get(f"/api/chat/conversations/{data['conversation_id']}").json()
+    assert detail["title"] == prompt[:60]
+    assert detail["messages"][0]["confirmations"][0]["payload"]["summary"] == prompt
+
+
+def test_prepare_escalation_generic_phrases_use_owner_display_name(
+    as_viewer, viewer, db, monkeypatch
+):
+    from app.config import settings
+    from app.models import Conversation, Message, MessageRole
+
+    monkeypatch.setattr(settings, "owner_display_name", "Κώστας")
+
+    # Empty thread + generic Greek prompt (with accusative inflection and without diacritics) -> localized EL fallback.
+    for generic_el in (
+        "Ειδοποίησε τον Κώστα για αυτό το πρόβλημα.",
+        "ειδοποιησε τον κωστα",
+        "Ειδοποίησε τον Κώστας",
+    ):
+        resp = as_viewer.post("/api/chat/prepare-escalation", json={"summary": generic_el})
+        assert resp.status_code == 200
+        assert resp.json()["payload"]["summary"] == "Αίτημα υποστήριξης από τον χρήστη"
+
+    # Switch viewer to EN and test custom ASCII owner name.
+    viewer.locale = "en"
+    db.add(viewer)
+    db.commit()
+    monkeypatch.setattr(settings, "owner_display_name", "Alice")
+
+    resp_en = as_viewer.post(
+        "/api/chat/prepare-escalation",
+        json={"summary": "Notify Alice about this issue."},
+    )
+    assert resp_en.status_code == 200
+    assert resp_en.json()["payload"]["summary"] == "User requested assistance"
+
+    # Structured prompt with custom owner name is preserved.
+    structured = "Notify Alice about a playback issue with Interstellar."
+    resp_structured = as_viewer.post(
+        "/api/chat/prepare-escalation",
+        json={"summary": structured},
+    )
+    assert resp_structured.status_code == 200
+    assert resp_structured.json()["payload"]["summary"] == structured
+
+    # Generic prompt inside an existing thread uses the latest user message and keeps existing title.
+    conv = Conversation(user_id=viewer.id or 0, title="Existing thread title")
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+    db.add(
+        Message(
+            conversation_id=conv.id or 0,
+            role=MessageRole.USER,
+            content="My 4K stream keeps pausing every 10 seconds",
+        )
+    )
+    db.commit()
+
+    resp_thread = as_viewer.post(
+        "/api/chat/prepare-escalation",
+        json={"summary": "Notify Alice", "conversation_id": conv.id},
+    )
+    assert resp_thread.status_code == 200
+    assert resp_thread.json()["payload"]["summary"] == "My 4K stream keeps pausing every 10 seconds"
+
+    detail = as_viewer.get(f"/api/chat/conversations/{conv.id}").json()
+    assert detail["title"] == "Existing thread title"
+    assert len(detail["messages"]) == 2
+    assert detail["messages"][1]["confirmations"][0]["state"] == "pending"
+
+
 def _stub_arr_for_download(monkeypatch, *, in_library: bool = True):
     """Radarr and Sonarr configured, returning one title (in library by default)."""
     from app.integrations.arr import radarr, sonarr

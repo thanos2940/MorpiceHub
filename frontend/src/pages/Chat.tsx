@@ -1400,6 +1400,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           };
           setMessages((current) => (forceNew ? [escalationMsg] : [...current, escalationMsg]));
         }
+        void loadHistory();
       } catch {
         followRef.current = true;
         const retryEscalation: RetryEscalationPayload = { summary, forceNew };
@@ -1425,7 +1426,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         setBusy(false);
       }
     },
-    [ensureChatHistoryEntry, patchMessageById, cancelScheduledTextFlush],
+    [ensureChatHistoryEntry, patchMessageById, cancelScheduledTextFlush, loadHistory],
   );
 
   // Handle incoming contextual navigation state (prompt, escalate, subtitleContext, attachedStream).

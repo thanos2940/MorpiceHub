@@ -8,6 +8,7 @@ import binascii
 import json
 import logging
 import re
+import unicodedata
 from collections.abc import AsyncIterator
 
 import httpx
@@ -28,6 +29,7 @@ from app.agent.loop import (
     run_turn,
 )
 from app.auth.deps import get_current_user
+from app.config import settings
 from app.db import engine, get_session
 from app.models import (
     Conversation,
@@ -492,6 +494,87 @@ async def cancel_confirm(
     return {"ok": True, "cancelled": True, "message": cancel_msg}
 
 
+def _normalize_escalation_text(text: str) -> str:
+    decomposed = unicodedata.normalize("NFD", text)
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    collapsed = re.sub(r"\s+", " ", stripped.casefold()).strip()
+    return collapsed.strip(".,!?;:…—–-\"'«»()[]")
+
+
+def _is_generic_escalation_summary(summary: str | None, owner_name: str) -> bool:
+    if not summary:
+        return True
+    normalized = _normalize_escalation_text(summary)
+    if not normalized:
+        return True
+
+    norm_owner = _normalize_escalation_text(owner_name)
+    owner_variants: list[str] = []
+    if norm_owner:
+        owner_variants.append(re.escape(norm_owner))
+        if len(norm_owner) >= 4 and norm_owner[-1] in ("s", "σ"):
+            owner_variants.append(re.escape(norm_owner[:-1]))
+
+    target_terms = [
+        *owner_variants,
+        r"owner",
+        r"admin",
+        r"ιδιοκτητη[σs]?",
+        r"διαχειριστη[σs]?",
+        r"discord",
+    ]
+    target_re = "(?:" + "|".join(target_terms) + ")"
+
+    en_generic = (
+        rf"^(?:(?:notify|contact|message|ping|tell|ask|report\s+to|escalate\s+to|reach\s+out\s+to)\s+"
+        rf"(?:the\s+)?{target_re}"
+        rf"(?:\s+(?:on|via)\s+discord)?"
+        rf"(?:\s+(?:about\s+(?:this|the)\s+(?:issue|problem)|about\s+this|for\s+help))?"
+        rf"|(?:notify|report|escalate)(?:\s+(?:on|via)\s+discord)?"
+        rf"(?:\s+(?:about\s+(?:this|the)\s+(?:issue|problem)|about\s+this|for\s+help))?"
+        rf"|discord)$"
+    )
+    el_generic = (
+        rf"^(?:(?:ειδοποιησε|ενημερωσε|αναφερε|επικοινωνησε(?:\s+με)?|στειλε(?:\s+μηνυμα)?|ζητησε(?:\s+απο)?)\s+"
+        rf"(?:(?:τον|την|το|στον|στην|στο)\s+)?{target_re}"
+        rf"(?:\s+στο\s+discord)?"
+        rf"(?:\s+(?:για\s+αυτο(?:\s+το\s+(?:προβλημα|θεμα))?|για\s+το\s+(?:προβλημα|θεμα)|για\s+βοηθεια))?"
+        rf"|(?:ειδοποιηση|αναφορα)(?:\s+στο\s+discord)?"
+        rf"(?:\s+(?:για\s+αυτο(?:\s+το\s+(?:προβλημα|θεμα))?|για\s+το\s+(?:προβλημα|θεμα)|για\s+βοηθεια))?)$"
+    )
+    return bool(re.match(en_generic, normalized) or re.match(el_generic, normalized))
+
+
+def _resolve_escalation_summary(
+    session: Session,
+    conversation_id: int | None,
+    raw_summary: str | None,
+    locale: str,
+) -> str:
+    cleaned = (raw_summary or "").strip()
+    if cleaned and not _is_generic_escalation_summary(cleaned, settings.owner_display_name):
+        return cleaned
+
+    if conversation_id is not None:
+        last_user_msg = session.exec(
+            select(Message)
+            .where(
+                Message.conversation_id == conversation_id,
+                Message.role == MessageRole.USER,
+            )
+            .order_by(col(Message.id).desc())
+            .limit(1)
+        ).first()
+        if last_user_msg and len(last_user_msg.content.strip()) > 3:
+            return last_user_msg.content.strip()
+
+    return (
+        "Αίτημα υποστήριξης από τον χρήστη"
+        if locale == "el"
+        else "User requested assistance"
+    )
+
+
 @router.post("/prepare-escalation")
 async def prepare_escalation(
     payload: PrepareEscalationRequest,
@@ -501,28 +584,40 @@ async def prepare_escalation(
     """Prepares an immediate 1-tap Discord escalation card for the user."""
     conversation = _resolve_conversation(session, user, payload.conversation_id)
     ctx = ToolContext(user=user, session=session, conversation_id=conversation.id)
-    summary = payload.summary
-    if not summary or any(w in summary.lower() for w in ("ειδοποίησε", "notify", "discord", "thanos", "θάνο")):
-        last_user_msg = session.exec(
-            select(Message)
-            .where(Message.conversation_id == conversation.id, Message.role == MessageRole.USER)
-            .order_by(col(Message.id).desc())
-            .limit(1)
-        ).first()
-        if last_user_msg and len(last_user_msg.content.strip()) > 3:
-            summary = last_user_msg.content.strip()
-        else:
-            summary = (
-                "Αίτημα υποστήριξης από τον χρήστη" if user.locale == "el" else "User requested assistance"
-            )
+    summary = _resolve_escalation_summary(
+        session, conversation.id, payload.summary, user.locale
+    )
 
     result = await prepare_contact_owner(ctx, summary)
     confirmation = result["confirmation"]
     token = pending.add(user.id or 0, conversation.id or 0, confirmation)
+    public_payload = _public_confirmation(confirmation)
+    confirmations_summary = [
+        {
+            "token": token,
+            "kind": confirmation["kind"],
+            "payload": public_payload,
+            "state": "pending",
+        }
+    ]
+    session.add(
+        Message(
+            conversation_id=conversation.id or 0,
+            role=MessageRole.ASSISTANT,
+            content="",
+            confirmations_json=json.dumps(confirmations_summary, ensure_ascii=False),
+        )
+    )
+    if conversation.title == "New conversation":
+        conversation.title = summary[:60]
+    conversation.updated_at = utcnow()
+    session.add(conversation)
+    session.commit()
+
     return {
         "token": token,
-        "kind": "contact_owner",
-        "payload": _public_confirmation(confirmation),
+        "kind": confirmation["kind"],
+        "payload": public_payload,
         "conversation_id": conversation.id,
     }
 
