@@ -36,7 +36,7 @@ import { AnimatedProgress } from "../components/Motion";
 import { BarButton, NavBar } from "../components/NavBar";
 import { NotifyPrompt } from "../components/Notifications";
 import { PullToRefresh } from "../components/PullToRefresh";
-import { CardSkeleton, FadeImage } from "../components/Skeleton";
+import { FadeImage, RequestCardSkeleton, SearchRowsSkeleton } from "../components/Skeleton";
 import { ConfirmSheet } from "../components/Sheet";
 import { StuckBanner, StuckReasonBlock } from "../components/StuckNotice";
 import { Toast, type ToastData } from "../components/Toast";
@@ -1016,7 +1016,9 @@ export default function RequestsPage() {
                   {t("requests.noCandidates", { query: query.trim() })}
                 </p>
               )
-            ) : null}
+            ) : (
+              <SearchRowsSkeleton count={4} />
+            )}
           </section>
         ) : (
           <>
@@ -1066,7 +1068,7 @@ export default function RequestsPage() {
               )}
               {activeTab === "leaving" ? (
                 leavingLoading && leavingItems.length === 0 ? (
-                  <CardSkeleton />
+                  <RequestCardSkeleton />
                 ) : leavingItems.length > 0 ? (
                   <div className="space-y-4">
                     <p className="text-subhead text-label-2">{t("requests.leavingSoonBlurb")}</p>
@@ -1101,7 +1103,7 @@ export default function RequestsPage() {
                   />
                 )
               ) : loading ? (
-                <CardSkeleton />
+                <RequestCardSkeleton />
               ) : filteredRequests.length > 0 ? (
                 <>
                   {activeTab !== "completed" && activeTab !== "watchlist" && (

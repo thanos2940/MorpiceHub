@@ -29,7 +29,12 @@ import {
 import { AnimatedProgress, StaggerItem } from "../components/Motion";
 import { BarButton, NavBar } from "../components/NavBar";
 import { NotifyPrompt } from "../components/Notifications";
-import { CardSkeleton, FadeImage } from "../components/Skeleton";
+import {
+  FadeImage,
+  RequestCardSkeleton,
+  RowsSkeleton,
+  SearchRowsSkeleton,
+} from "../components/Skeleton";
 import { PullToRefresh } from "../components/PullToRefresh";
 import { ConfirmSheet, Sheet } from "../components/Sheet";
 import { Toast, type ToastData } from "../components/Toast";
@@ -793,12 +798,12 @@ export default function SubtitlesPage() {
                   {t("common.retry")}
                 </button>
               </div>
-            ) : (
+            ) : hasSearched && !searching ? (
               <p className="px-4 py-12 text-center text-body text-label-2">
-                {hasSearched && !searching
-                  ? t("subtitles.noResults", { query: query.trim() })
-                  : t("subtitles.searching")}
+                {t("subtitles.noResults", { query: query.trim() })}
               </p>
+            ) : (
+              <SearchRowsSkeleton count={4} />
             )}
           </section>
         )}
@@ -864,10 +869,7 @@ export default function SubtitlesPage() {
 
             <div className="mt-5">
               {lookupLoading ? (
-                <div className="flex items-center justify-center gap-2.5 py-12 text-subhead text-label-2">
-                  <Spinner className="h-5 w-5" />
-                  {t("subtitles.checking")}
-                </div>
+                <RowsSkeleton count={4} />
               ) : lookupError ? (
                 <div className="flex gap-3 rounded-[16px] bg-warning/[0.1] p-4">
                   <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
@@ -1134,7 +1136,7 @@ export default function SubtitlesPage() {
                 </button>
               </div>
             ) : (
-              <CardSkeleton count={2} />
+              <RequestCardSkeleton count={2} />
             )
           ) : allRequests.length === 0 ? (
             <div className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
