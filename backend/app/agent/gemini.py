@@ -166,7 +166,11 @@ breaker = CircuitBreaker(
 
 def function_result_payload(call: FunctionCall, output: Any) -> dict:
     """Build one ``function_result`` input item matching May 2026 ``FunctionResultStepParam``."""
-    text = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
+    text = (
+        output
+        if isinstance(output, str)
+        else json.dumps(output, ensure_ascii=False, separators=(",", ":"))
+    )
     return {
         "type": "function_result",
         "call_id": call.id,

@@ -240,25 +240,35 @@ TOOL_DECLARATIONS: list[dict] = [
         "type": "function",
         "name": "search_guides",
         "description": (
-            "Search the server's tutorials and return their full text. Use this for "
-            "any 'how do I…' question — pinning libraries to the Plex home screen, "
-            "turning on or finding subtitles, requesting content with the "
-            "watchlist, changing playback quality, or first-time setup. Always "
+            "Fetch or search the server's tutorials and return their full text. Use "
+            "this for any 'how do I…' question — pinning libraries to the Plex home "
+            "screen, turning on or finding subtitles, requesting content with the "
+            "watchlist, changing playback quality, or first-time setup. When a "
+            "tutorial from 'Tutorials available' clearly matches, pass its exact "
+            "`guide_id` to fetch only that guide; otherwise pass `query`. Always "
             "prefer answering from a guide over answering from memory, and follow "
             "the guide's actual steps rather than inventing your own."
         ),
         "parameters": {
             "type": "object",
             "properties": {
+                "guide_id": {
+                    "type": "string",
+                    "description": (
+                        "Exact guide id from the 'Tutorials available' list (e.g. "
+                        "'subtitles', 'pin-libraries', 'request-content'). Preferred "
+                        "when you already know which tutorial applies."
+                    ),
+                },
                 "query": {
                     "type": "string",
                     "description": (
                         "What the user is trying to do, in their own words, e.g. "
-                        "'greek subtitles' or 'pin library on iphone'."
+                        "'greek subtitles' or 'pin library on iphone'. Used when "
+                        "guide_id is not provided."
                     ),
-                }
+                },
             },
-            "required": ["query"],
         },
     },
     {
