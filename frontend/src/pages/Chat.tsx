@@ -417,6 +417,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const [atTop, setAtTop] = useState(true);
   const [toast, setToast] = useState<ToastData | null>(null);
+  const [liveAnnouncement, setLiveAnnouncement] = useState("");
+  const pendingDoneAnnounceIdRef = useRef<string | null>(null);
 
   // Live Stream Telemetry & Active Downloads State
   const [activeSession, setActiveSession] = useState<PlaybackSession | null>(null);
@@ -787,9 +789,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     abortRef.current = null;
     cancelScheduledTextFlush();
     pendingTextRef.current = null;
+    pendingDoneAnnounceIdRef.current = null;
     busyRef.current = false;
     conversationIdRef.current = null;
     setBusy(false);
+    setLiveAnnouncement("");
     setLoadingConversation(false);
     setMessages([]);
     setConversationId(null);
@@ -860,6 +864,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         case "thinking":
           flushPendingText(assistantMessageId);
           targetPatch((m) => ({ ...m, isThinking: true }));
+          setLiveAnnouncement(
+            t("chat.thinking", { defaultValue: lang === "el" ? "Σκέφτομαι…" : "Thinking…" }),
+          );
           break;
 
         case "text": {
@@ -878,6 +885,15 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
         case "tool":
           flushPendingText(assistantMessageId);
+          if (event.status === "running") {
+            setLiveAnnouncement(
+              t(`chat.tools.${event.name}`, {
+                defaultValue: t("chat.tools.generic", {
+                  defaultValue: lang === "el" ? "Έλεγχος…" : "Checking…",
+                }),
+              }),
+            );
+          }
           targetPatch((m) => {
             const tools = [...m.tools];
             if (event.status === "running") {
@@ -934,6 +950,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
         case "done":
           flushPendingText(assistantMessageId);
+          pendingDoneAnnounceIdRef.current = assistantMessageId;
           targetPatch((m) => ({ ...m, isThinking: false }));
           conversationIdRef.current = event.conversation_id;
           setConversationId(event.conversation_id);
@@ -949,8 +966,40 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           break;
       }
     },
-    [patchMessageById, flushPendingText, scheduleTextFlush, loadHistory, refresh],
+    [patchMessageById, flushPendingText, scheduleTextFlush, loadHistory, refresh, t, lang],
   );
+
+  // Announce completed assistant replies once streaming finishes instead of
+  // flooding screen readers on every streamed token.
+  useEffect(() => {
+    if (busy || !pendingDoneAnnounceIdRef.current) return;
+    const targetId = pendingDoneAnnounceIdRef.current;
+    pendingDoneAnnounceIdRef.current = null;
+    const completed = messages.find((m) => m.id === targetId);
+    if (!completed || completed.error) return;
+    const { cleanContent } = parseOptions(completed.content);
+    const trimmedReply = cleanContent.trim();
+    if (trimmedReply) {
+      setLiveAnnouncement(
+        t("chat.assistantReplied", {
+          reply: trimmedReply,
+          defaultValue:
+            lang === "el"
+              ? `Απάντηση βοηθού: ${trimmedReply}`
+              : `Assistant replied: ${trimmedReply}`,
+        }),
+      );
+    } else if (completed.widgets?.length || completed.confirmations?.length) {
+      setLiveAnnouncement(
+        t("chat.assistantReplyReady", {
+          defaultValue:
+            lang === "el"
+              ? "Η απάντηση του βοηθού είναι έτοιμη."
+              : "Assistant reply ready.",
+        }),
+      );
+    }
+  }, [busy, messages, t, lang]);
 
   const send = useCallback(
     async (
@@ -982,6 +1031,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       if ((!trimmed && !hasImage) || busyRef.current) return;
 
       openConversationSeqRef.current += 1;
+      pendingDoneAnnounceIdRef.current = null;
+      setLiveAnnouncement("");
       setLoadingConversation(false);
 
       const forceNew = Boolean(extra?.forceNewConversation);
@@ -1111,6 +1162,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   );
 
   const stopGenerating = useCallback(() => {
+    pendingDoneAnnounceIdRef.current = null;
     abortRef.current?.abort();
     abortRef.current = null;
     flushPendingText();
@@ -1636,6 +1688,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         onRemoveConversation={removeConversation}
       />
 
+      <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+        {liveAnnouncement}
+      </div>
+
       <input
         ref={fileInputRef}
         type="file"
@@ -1823,7 +1879,14 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
               </div>
             </div>
           ) : (
-            <div className="space-y-6 pb-2 pt-3">
+            <div
+              role="log"
+              aria-live="off"
+              aria-label={t("chat.transcriptAria", {
+                defaultValue: lang === "el" ? "Μηνύματα συνομιλίας" : "Chat messages",
+              })}
+              className="space-y-6 pb-2 pt-3"
+            >
               {messages.map((message, idx) => (
                 <MessageBubble
                   key={message.id}
@@ -2298,7 +2361,7 @@ export const ChatHistorySheet = memo(function ChatHistorySheet({
                         onClose();
                         onOpenConversation(conversation.id);
                       }}
-                      className="row row-press min-w-0 flex-1 [@media(hover:hover)]:pr-1"
+                      className="row row-press min-w-0 flex-1 pr-1"
                     >
                       <span className="min-w-0 flex-1">
                         <span
@@ -2311,11 +2374,11 @@ export const ChatHistorySheet = memo(function ChatHistorySheet({
                         </span>
                       </span>
                     </button>
-                    {/* With a mouse there is no swipe, so the button stays. */}
+                    {/* Always visible so keyboard and screen reader users on touch devices can delete rows without swiping. */}
                     <button
                       type="button"
                       onClick={() => onRemoveConversation(conversation.id)}
-                      className="hidden h-12 w-12 shrink-0 items-center justify-center text-label-3 transition-colors hover:text-danger [@media(hover:hover)]:flex"
+                      className="flex h-12 w-12 shrink-0 items-center justify-center text-label-3 transition-colors hover:text-danger"
                       aria-label={`${t("chat.delete", { defaultValue: lang === "el" ? "Διαγραφή" : "Delete" })} ${conversation.title}`}
                     >
                       <TrashIcon className="h-[18px] w-[18px]" />
@@ -2330,8 +2393,8 @@ export const ChatHistorySheet = memo(function ChatHistorySheet({
               {t("chat.historySwipeHint", {
                 defaultValue:
                   lang === "el"
-                    ? "Σύρε μια συζήτηση αριστερά για να τη διαγράψεις."
-                    : "Swipe a conversation left to delete it.",
+                    ? "Πάτησε το κουμπί διαγραφής ή σύρε αριστερά για να διαγράψεις μια συζήτηση."
+                    : "Tap the delete button or swipe left to delete a conversation.",
               })}
             </p>
           )}
@@ -2654,7 +2717,7 @@ export const MessageBubble = memo(function MessageBubble({
         </div>
       )}
       {message.tools.length > 0 && (
-        <div className="flex flex-wrap gap-1.5">
+        <div role="status" aria-live="polite" className="flex flex-wrap gap-1.5">
           {message.tools.map((tool) => (
             <span
               key={tool.id}
@@ -2676,6 +2739,8 @@ export const MessageBubble = memo(function MessageBubble({
       {/* Typing / thinking indicator */}
       {thinking && running.length === 0 && (
         <div
+          role="status"
+          aria-live="polite"
           className="inline-flex items-center gap-2 rounded-full bg-surface px-4 py-3"
           aria-label={
             message.isThinking

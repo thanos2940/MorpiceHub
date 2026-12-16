@@ -715,7 +715,7 @@ function QuotaWatchlistWidget({
                     </div>
                   )}
                 </div>
-                {errMsg && <p className="mt-1.5 text-footnote text-danger">{errMsg}</p>}
+                {errMsg && <p role="alert" className="mt-1.5 text-footnote text-danger">{errMsg}</p>}
               </li>
             );
           })}

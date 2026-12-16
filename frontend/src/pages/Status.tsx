@@ -254,7 +254,10 @@ export default function StatusPage() {
       <div className="stagger mx-auto w-full max-w-3xl space-y-8 px-5 sm:px-6 lg:px-8">
         {/* 1. Owner Server Health Summary + Expanded Live Metrics */}
         <section className="space-y-4">
-          <div className="rounded-card bg-surface p-4 sm:p-5">
+          <div
+            role={unreachable || !isOnline ? "alert" : "status"}
+            className="rounded-card bg-surface p-4 sm:p-5"
+          >
             <div className="flex items-center gap-4">
               <span className={`icon-tile h-12 w-12 rounded-[14px] ${toneTile}`}>
                 {!isOnline || isDegraded ? (
