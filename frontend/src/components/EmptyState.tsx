@@ -1,0 +1,40 @@
+import type { ReactNode } from "react";
+
+export interface EmptyStateProps {
+  icon: ReactNode;
+  title: string;
+  blurb?: string;
+  action?: ReactNode;
+  tone?: "neutral" | "amber";
+  framed?: boolean;
+  className?: string;
+}
+
+export function EmptyState({
+  icon,
+  title,
+  blurb,
+  action,
+  tone = "neutral",
+  framed = false,
+  className = "",
+}: EmptyStateProps) {
+  return (
+    <div
+      className={`flex flex-col items-center text-center animate-fade-up ${
+        framed ? "card px-6 py-10" : "px-6 py-14"
+      }${className ? ` ${className}` : ""}`}
+    >
+      <span
+        className={`flex h-14 w-14 items-center justify-center rounded-full ${
+          tone === "amber" ? "bg-warning/[0.12] text-warning" : "bg-fill-2 text-label-2"
+        }`}
+      >
+        {icon}
+      </span>
+      <h3 className="mt-4 text-title3 font-semibold text-label">{title}</h3>
+      {blurb && <p className="mt-1.5 max-w-sm text-subhead text-label-2">{blurb}</p>}
+      {action && <div className="mt-6">{action}</div>}
+    </div>
+  );
+}

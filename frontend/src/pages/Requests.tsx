@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
@@ -32,6 +32,8 @@ import {
   TrashIcon,
   XIcon,
 } from "../components/Icons";
+import { EmptyState } from "../components/EmptyState";
+import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { AnimatedProgress } from "../components/Motion";
 import { BarButton, NavBar } from "../components/NavBar";
 import { NotifyPrompt } from "../components/Notifications";
@@ -861,9 +863,26 @@ export default function RequestsPage() {
                   </button>
                 </div>
               ) : (
-                <p className="px-4 py-12 text-center text-body text-label-2">
-                  {t("requests.noCandidates", { query: query.trim() })}
-                </p>
+                <EmptyState
+                  framed
+                  icon={<SearchIcon className="h-7 w-7" />}
+                  title={t("requests.noCandidatesTitle")}
+                  blurb={t("requests.noCandidates", { query: query.trim() })}
+                  action={
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQuery("");
+                        setCandidates([]);
+                        setHasSearched(false);
+                        setSearchError(false);
+                      }}
+                      className="btn btn-gray"
+                    >
+                      {t("requests.clearSearch")}
+                    </button>
+                  }
+                />
               )
             ) : null}
           </section>
@@ -933,122 +952,133 @@ export default function RequestsPage() {
                 )
               ) : loading ? (
                 <CardSkeleton />
-              ) : filteredRequests.length > 0 ? (
-                <>
-                  {activeTab !== "completed" && activeTab !== "watchlist" && (
-                    <StuckBanner count={stuckRequests.length} summary={stuckSummary} />
-                  )}
-                  {activeTab === "watchlist" && (
-                    <p className="mb-3 text-subhead text-label-2">{t("requests.watchlistTabBlurb")}</p>
-                  )}
-                  {/* After the stuck warning: that one needs acting on, this
-                      one is only an offer. */}
-                  <NotifyPrompt
-                    variant="requests"
-                    show={requests.some((r) => ["downloading", "queued", "stuck"].includes(r.status))}
-                  />
-                  <div className="stagger grid grid-cols-1 gap-3 md:grid-cols-2">
-                    {filteredRequests.map((item) => {
-                      const rk = resolveRatingKey(item);
-                      const subBadge = matchSubtitleStatusForCard(item, mySubtitles);
-                      return (
-                        <RequestCard
-                          key={item.id}
-                          item={{ ...item, rating_key: rk }}
-                          lang={lang}
-                          searchingNow={Boolean(autoSearchingKeys[item.id])}
-                          removingWatchlist={Boolean(rk && removingWatchlistKeys[rk])}
-                          subtitlesConfigured={subtitlesConfigured}
-                          subBadge={subBadge}
-                          onSearchNow={() =>
-                            void handleAutoSearch(
-                              item.title,
-                              item.media_type,
-                              item.year,
-                              undefined,
-                              item.season,
-                              item.episode,
-                              item.id,
-                              item.audit_id ? Number(item.audit_id) : (Number(item.id) || undefined),
-                            )
-                          }
-                          onRemoveWatchlist={
-                            rk ? () => void handleRemoveWatchlist({ ...item, rating_key: rk }) : undefined
-                          }
-                          onAskAssistant={() => askAssistantForRequest(item)}
-                          onCancel={() => setItemToCancel(item)}
-                        />
-                      );
-                    })}
-                  </div>
-                </>
-              ) : loadFailed && requests.length === 0 ? (
-                /* A failed load is not an empty list — say which one it is. */
-                <EmptyState
-                  tone="amber"
-                  icon={<AlertIcon className="h-7 w-7" />}
-                  title={t("requests.loadFailed")}
-                  blurb={t("requests.loadFailedBlurb")}
-                  action={
-                    <button
-                      type="button"
-                      onClick={() => void fetchRequests()}
-                      className="btn btn-gray"
-                    >
-                      {t("common.retry")}
-                    </button>
-                  }
-                />
               ) : (
-                <EmptyState
-                  icon={<BookmarkIcon className="h-7 w-7" />}
-                  title={
-                    activeTab === "all"
-                      ? t("requests.emptyAll")
-                      : activeTab === "downloading"
-                        ? t("requests.emptyDownloading")
-                        : activeTab === "queued"
-                          ? t("requests.emptyQueued")
-                          : activeTab === "watchlist"
-                            ? t("requests.emptyWatchlist")
-                            : activeTab === "stuck"
-                              ? t("requests.emptyStuck")
-                              : t("requests.emptyCompleted")
-                  }
-                  blurb={
-                    activeTab === "all"
-                      ? t("requests.emptyAllBlurb")
-                      : activeTab === "downloading"
-                        ? t("requests.emptyDownloadingBlurb")
-                        : activeTab === "queued"
-                          ? t("requests.emptyQueuedBlurb")
-                          : activeTab === "watchlist"
-                            ? t("requests.emptyWatchlistBlurb")
-                            : activeTab === "stuck"
-                              ? t("requests.emptyStuckBlurb")
-                              : t("requests.emptyCompletedBlurb")
-                  }
-                  action={
-                    activeTab !== "all" ? (
-                      <button
-                        type="button"
-                        onClick={() => selectTab("all")}
-                        className="btn btn-gray"
-                      >
-                        {t("requests.tabs.all")}
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => searchInputRef.current?.focus()}
-                        className="btn btn-filled"
-                      >
-                        <SearchIcon className="h-[18px] w-[18px]" />
-                        <span>{t("requests.searchBtn")}</span>
-                      </button>
-                    )
-                  }
-                />
+                <>
+                  {loadFailed && requests.length > 0 && (
+                    <InlineErrorBanner
+                      message={t("requests.loadFailed")}
+                      onRetry={() => void fetchRequests()}
+                      className="mb-4"
+                    />
+                  )}
+                  {filteredRequests.length > 0 ? (
+                    <>
+                      {activeTab !== "completed" && activeTab !== "watchlist" && (
+                        <StuckBanner count={stuckRequests.length} summary={stuckSummary} />
+                      )}
+                      {activeTab === "watchlist" && (
+                        <p className="mb-3 text-subhead text-label-2">{t("requests.watchlistTabBlurb")}</p>
+                      )}
+                      {/* After the stuck warning: that one needs acting on, this
+                          one is only an offer. */}
+                      <NotifyPrompt
+                        variant="requests"
+                        show={requests.some((r) => ["downloading", "queued", "stuck"].includes(r.status))}
+                      />
+                      <div className="stagger grid grid-cols-1 gap-3 md:grid-cols-2">
+                        {filteredRequests.map((item) => {
+                          const rk = resolveRatingKey(item);
+                          const subBadge = matchSubtitleStatusForCard(item, mySubtitles);
+                          return (
+                            <RequestCard
+                              key={item.id}
+                              item={{ ...item, rating_key: rk }}
+                              lang={lang}
+                              searchingNow={Boolean(autoSearchingKeys[item.id])}
+                              removingWatchlist={Boolean(rk && removingWatchlistKeys[rk])}
+                              subtitlesConfigured={subtitlesConfigured}
+                              subBadge={subBadge}
+                              onSearchNow={() =>
+                                void handleAutoSearch(
+                                  item.title,
+                                  item.media_type,
+                                  item.year,
+                                  undefined,
+                                  item.season,
+                                  item.episode,
+                                  item.id,
+                                  item.audit_id ? Number(item.audit_id) : (Number(item.id) || undefined),
+                                )
+                              }
+                              onRemoveWatchlist={
+                                rk ? () => void handleRemoveWatchlist({ ...item, rating_key: rk }) : undefined
+                              }
+                              onAskAssistant={() => askAssistantForRequest(item)}
+                              onCancel={() => setItemToCancel(item)}
+                            />
+                          );
+                        })}
+                      </div>
+                    </>
+                  ) : loadFailed && requests.length === 0 ? (
+                    /* A failed load is not an empty list — say which one it is. */
+                    <EmptyState
+                      tone="amber"
+                      icon={<AlertIcon className="h-7 w-7" />}
+                      title={t("requests.loadFailed")}
+                      blurb={t("requests.loadFailedBlurb")}
+                      action={
+                        <button
+                          type="button"
+                          onClick={() => void fetchRequests()}
+                          className="btn btn-gray"
+                        >
+                          {t("common.retry")}
+                        </button>
+                      }
+                    />
+                  ) : (
+                    <EmptyState
+                      icon={<BookmarkIcon className="h-7 w-7" />}
+                      title={
+                        activeTab === "all"
+                          ? t("requests.emptyAll")
+                          : activeTab === "downloading"
+                            ? t("requests.emptyDownloading")
+                            : activeTab === "queued"
+                              ? t("requests.emptyQueued")
+                              : activeTab === "watchlist"
+                                ? t("requests.emptyWatchlist")
+                                : activeTab === "stuck"
+                                  ? t("requests.emptyStuck")
+                                  : t("requests.emptyCompleted")
+                      }
+                      blurb={
+                        activeTab === "all"
+                          ? t("requests.emptyAllBlurb")
+                          : activeTab === "downloading"
+                            ? t("requests.emptyDownloadingBlurb")
+                            : activeTab === "queued"
+                              ? t("requests.emptyQueuedBlurb")
+                              : activeTab === "watchlist"
+                                ? t("requests.emptyWatchlistBlurb")
+                                : activeTab === "stuck"
+                                  ? t("requests.emptyStuckBlurb")
+                                  : t("requests.emptyCompletedBlurb")
+                      }
+                      action={
+                        activeTab !== "all" ? (
+                          <button
+                            type="button"
+                            onClick={() => selectTab("all")}
+                            className="btn btn-gray"
+                          >
+                            {t("requests.tabs.all")}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => searchInputRef.current?.focus()}
+                            className="btn btn-filled"
+                          >
+                            <SearchIcon className="h-[18px] w-[18px]" />
+                            <span>{t("requests.searchBtn")}</span>
+                          </button>
+                        )
+                      }
+                    />
+                  )}
+                </>
               )}
             </div>
           </>
@@ -1548,34 +1578,5 @@ function QuotaMeterBanner({
         </div>
       </div>
     </section>
-  );
-}
-
-function EmptyState({
-  icon,
-  title,
-  blurb,
-  action,
-  tone = "neutral",
-}: {
-  icon: ReactNode;
-  title: string;
-  blurb: string;
-  action?: ReactNode;
-  tone?: "neutral" | "amber";
-}) {
-  return (
-    <div className="flex flex-col items-center px-6 py-14 text-center animate-fade-up">
-      <span
-        className={`flex h-16 w-16 items-center justify-center rounded-full ${
-          tone === "amber" ? "bg-warning/[0.12] text-warning" : "bg-fill-2 text-label-2"
-        }`}
-      >
-        {icon}
-      </span>
-      <h3 className="mt-5 text-title3 font-semibold text-label">{title}</h3>
-      <p className="mt-1.5 max-w-sm text-subhead text-label-2">{blurb}</p>
-      {action && <div className="mt-6">{action}</div>}
-    </div>
   );
 }
