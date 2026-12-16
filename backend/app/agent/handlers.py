@@ -1797,7 +1797,8 @@ async def get_playback_logs(ctx: ToolContext) -> dict:
             "_options": [_escalate_option(ctx.locale)],
         }
 
-    report = extract_relevant_lines(
+    report = await asyncio.to_thread(
+        extract_relevant_lines,
         raw,
         own_markers=[m for m in own if len(m) > 2],
         foreign_markers=foreign_markers,
