@@ -24,6 +24,34 @@
     --tabbar-h: 64px;
     --tabbar-bottom: max(calc(var(--safe-bottom) - 12px), 12px);
     --tabbar-space: calc(var(--tabbar-h) + var(--tabbar-bottom) + 12px);
+
+    /* Semantic color tokens — kept in sync with tailwind.config.js & DESIGN.md. */
+    --color-canvas: #141211;
+    --color-surface: rgb(255 246 236 / 0.055);
+    --color-surface-2: rgb(255 246 236 / 0.085);
+    --color-surface-3: rgb(255 246 236 / 0.13);
+    --color-surface-solid: #1d1a18;
+    --color-surface-solid-2: #2a2623;
+    --color-label: #ebe5de;
+    --color-label-2: rgb(235 229 222 / 0.70);
+    --color-label-3: rgb(235 229 222 / 0.56);
+    --color-sep: rgb(255 248 240 / 0.08);
+    --color-fill: rgb(255 246 236 / 0.06);
+    --color-fill-2: rgb(255 246 236 / 0.10);
+    --color-fill-3: rgb(255 246 236 / 0.15);
+    --color-accent: #d88c5a;
+    --color-accent-hover: #e39a69;
+    --color-accent-active: #c97f50;
+    --color-accent-text: #eba676;
+    --color-accent-on: #24170f;
+    --color-positive: #92c7a4;
+    --color-warning: #dfbb77;
+    --color-danger: #e3958f;
+    --color-danger-on: #2a1614;
+    --color-info: #96b6dd;
+    --color-violet: #b1a7e3;
+    --color-control-thumb: #5a4c41;
+    --color-switch-knob: #f4efe9;
   }
 
   /* Phone on its side: the bar keeps its icons and drops its labels. */
@@ -48,7 +76,7 @@
   html {
     -webkit-text-size-adjust: 100%;
     text-size-adjust: 100%;
-    background-color: #141211;
+    background-color: var(--color-canvas);
   }
 
   html,
@@ -59,8 +87,8 @@
 
   body {
     margin: 0;
-    background-color: #141211;
-    color: #ebe5de;
+    background-color: var(--color-canvas);
+    color: var(--color-label);
     @apply font-sans antialiased;
     /* The shell scrolls its own panes. Letting the document itself scroll is
        what makes a home-screen web app rubber-band as a whole, header and
@@ -119,7 +147,7 @@
   }
   /* Keyboard users get a clear ring; touch and mouse never see it. */
   :focus-visible {
-    outline: 2px solid #eba676;
+    outline: 2px solid var(--color-accent-text);
     outline-offset: 2px;
   }
 
@@ -331,7 +359,7 @@
   }
 
   .btn-filled {
-    @apply bg-accent text-accent-on shadow-[0_6px_20px_-6px_rgb(216_140_90/0.45)] hover:bg-[#e39a69] hover:shadow-[0_10px_26px_-6px_rgb(216_140_90/0.6)] active:bg-[#c97f50];
+    @apply bg-accent text-accent-on shadow-[0_6px_20px_-6px_rgb(216_140_90/0.45)] hover:bg-accent-hover hover:shadow-[0_10px_26px_-6px_rgb(216_140_90/0.6)] active:bg-accent-active;
   }
   .btn-tinted {
     @apply bg-accent/[0.14] text-accent-text hover:bg-accent/[0.2] active:bg-accent/[0.26];
@@ -614,30 +642,30 @@
     border-radius: 9999px;
     height: 6px;
     width: 100%;
-    background: rgb(255 255 255 / 0.1);
+    background: var(--color-fill-2);
   }
   progress.hub-progress::-webkit-progress-bar {
-    background: rgb(255 255 255 / 0.1);
+    background: var(--color-fill-2);
     border-radius: 9999px;
   }
   progress.hub-progress::-webkit-progress-value {
-    background: var(--progress-fill, #d88c5a);
+    background: var(--progress-fill, var(--color-accent));
     border-radius: 9999px;
     transition: inline-size 0.3s ease;
   }
   progress.hub-progress::-moz-progress-bar {
-    background: var(--progress-fill, #d88c5a);
+    background: var(--progress-fill, var(--color-accent));
     border-radius: 9999px;
     transition: inline-size 0.3s ease;
   }
   .hub-progress-warn {
-    --progress-fill: #f0b45a;
+    --progress-fill: var(--color-warning);
   }
   .hub-progress-danger {
-    --progress-fill: #e86b6b;
+    --progress-fill: var(--color-danger);
   }
   .hub-progress-ok {
-    --progress-fill: #5ec985;
+    --progress-fill: var(--color-positive);
   }
 
   /* Placeholder shape while content loads: the layout arrives before the

@@ -770,7 +770,7 @@ export default function AdminPage() {
                               }
                               placeholder={t("admin.replyPlaceholder")}
                               aria-label={t("admin.replyPlaceholder")}
-                              className="w-full resize-none rounded-[12px] bg-surface-2 px-3 py-2 text-subhead text-label ring-1 ring-inset ring-white/[0.08] placeholder:text-label-3 focus:ring-accent/50"
+                              className="field resize-none"
                             />
                             <div className="flex flex-wrap gap-2">
                               <button
@@ -865,7 +865,7 @@ export default function AdminPage() {
                             }
                             placeholder={t("admin.ops.approvalNotesPlaceholder")}
                             aria-label={t("admin.ops.approvalNotesPlaceholder")}
-                            className="w-full rounded-[12px] bg-surface-2 px-3 py-2 text-subhead text-label ring-1 ring-inset ring-white/[0.08] placeholder:text-label-3 focus:ring-accent/50"
+                            className="field"
                           />
                           <div className="flex flex-wrap gap-2">
                             <button
@@ -1289,7 +1289,7 @@ export default function AdminPage() {
                       onChange={(e) => setInviteIdentifier(e.target.value)}
                       placeholder={t("admin.invite.identifierPlaceholder")}
                       aria-label={t("admin.invite.identifierPlaceholder")}
-                      className="w-full rounded-[12px] bg-surface-2 px-3.5 py-2.5 text-subhead text-label ring-1 ring-inset ring-white/[0.08] placeholder:text-label-3 focus:ring-accent/50"
+                      className="field"
                     />
                     <input
                       type="email"
@@ -1297,7 +1297,7 @@ export default function AdminPage() {
                       onChange={(e) => setInviteEmail(e.target.value)}
                       placeholder={t("admin.invite.emailPlaceholder")}
                       aria-label={t("admin.invite.emailPlaceholder")}
-                      className="w-full rounded-[12px] bg-surface-2 px-3.5 py-2.5 text-subhead text-label ring-1 ring-inset ring-white/[0.08] placeholder:text-label-3 focus:ring-accent/50"
+                      className="field"
                     />
 
                     {libraries.length > 0 && (
@@ -1330,7 +1330,7 @@ export default function AdminPage() {
                           type="checkbox"
                           checked={sendWelcome}
                           onChange={(e) => setSendWelcome(e.target.checked)}
-                          className="h-4 w-4 accent-[#d88c5a]"
+                          className="h-4 w-4 accent-accent"
                         />
                         <span>{t("admin.invite.sendWelcomeToggle")}</span>
                       </label>

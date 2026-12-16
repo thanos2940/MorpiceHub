@@ -28,7 +28,7 @@ export function Switch({
     >
       <span
         aria-hidden="true"
-        className={`absolute left-[2px] top-[2px] h-[27px] w-[27px] rounded-full bg-[#f4efe9] shadow-[0_3px_8px_rgb(0_0_0/0.25)] transition-transform duration-300 ease-spring ${
+        className={`absolute left-[2px] top-[2px] h-[27px] w-[27px] rounded-full bg-control-knob shadow-[0_3px_8px_rgb(0_0_0/0.25)] transition-transform duration-300 ease-spring ${
           checked ? "translate-x-5" : "translate-x-0"
         }`}
       />

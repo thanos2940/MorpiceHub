@@ -46,15 +46,25 @@ export default {
         },
         accent: {
           DEFAULT: "#d88c5a", // a softened brand orange, for primary actions
+          hover: "#e39a69", // pointer hover state for filled accent controls
+          active: "#c97f50", // active press state for filled accent controls
           text: "#eba676", // tinted text and glyphs on dark
           on: "#24170f", // text sitting on an accent fill (6.8:1)
         },
         // Status hues, desaturated so a screen full of them still rests the eye.
         positive: "#92c7a4",
         warning: "#dfbb77",
-        danger: "#e3958f",
+        danger: {
+          DEFAULT: "#e3958f",
+          on: "#2a1614", // text sitting on a danger fill
+        },
         info: "#96b6dd",
         violet: "#b1a7e3",
+        // Control surfaces for segmented thumbs and toggle switch knobs.
+        control: {
+          thumb: "#5a4c41",
+          knob: "#f4efe9",
+        },
 
         // Warm Roasted Espresso Palette
         cocoa: {

@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState, type PointerEvent } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, motion, type PanInfo } from "framer-motion";
 
 import { SPRING_SNAPPY } from "./Motion";
 
@@ -42,7 +42,6 @@ export function Toast({ toast, onClose }: ToastProps) {
   const { t, i18n } = useTranslation();
   const [isPaused, setIsPaused] = useState(false);
   const timerRef = useRef<number | null>(null);
-  const dragRef = useRef<number | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -124,30 +123,13 @@ export function Toast({ toast, onClose }: ToastProps) {
           ? { tile: "tile-blue", bar: "bg-info/70", badge: "tag-blue", Icon: InfoIcon }
           : { tile: "tile-red", bar: "bg-danger/70", badge: "tag-red", Icon: AlertIcon };
 
-  // Flick the banner up to dismiss it, as with an iOS notification.
-  const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
-    if ((event.target as HTMLElement).closest("button")) return;
-    dragRef.current = event.clientY;
-    event.currentTarget.setPointerCapture(event.pointerId);
-    event.currentTarget.style.transition = "none";
-  };
-  const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
-    if (dragRef.current === null) return;
-    const dy = Math.min(0, event.clientY - dragRef.current);
-    event.currentTarget.style.transform = `translateY(${dy}px)`;
-  };
-  const onPointerUp = (event: PointerEvent<HTMLDivElement>) => {
-    if (dragRef.current === null) return;
-    const dy = event.clientY - dragRef.current;
-    dragRef.current = null;
-    const el = event.currentTarget;
-    el.style.transition = "transform 0.35s cubic-bezier(0.32, 0.72, 0, 1), opacity 0.35s";
-    if (dy < -36) {
-      el.style.transform = "translateY(-140%)";
-      el.style.opacity = "0";
-      window.setTimeout(() => onCloseRef.current(), 250);
+  // Flick the banner up to dismiss it via Framer Motion drag so AnimatePresence
+  // owns all transforms without fighting imperative inline styles.
+  const handleDragEnd = (_event: MouseEvent | TouchEvent | PointerEvent, info: PanInfo) => {
+    if (info.offset.y < -36 || info.velocity.y < -300) {
+      onCloseRef.current();
     } else {
-      el.style.transform = "";
+      setIsPaused(false);
     }
   };
 
@@ -158,7 +140,7 @@ export function Toast({ toast, onClose }: ToastProps) {
 
   const isError = toast?.type === "error";
   const cardClassName =
-    "material-thick pointer-events-auto relative w-full max-w-md touch-none select-none overflow-hidden rounded-[24px] p-3.5 shadow-[0_16px_40px_-12px_rgb(0_0_0/0.75)] ring-1 ring-inset ring-white/[0.1]";
+    "material-thick pointer-events-auto relative w-full max-w-md touch-none select-none overflow-hidden rounded-card p-3.5 shadow-[0_16px_40px_-12px_rgb(0_0_0/0.75)] ring-1 ring-inset ring-white/[0.1]";
 
   const renderToastBody = (item: ToastData) => (
     <>
@@ -174,7 +156,7 @@ export function Toast({ toast, onClose }: ToastProps) {
               <span
                 className={`tag h-5 px-2 ${
                   item.createdNew
-                    ? "bg-tangerine-500/20 text-tangerine-300 ring-1 ring-inset ring-tangerine-500/30"
+                    ? "bg-accent/[0.16] text-accent-text ring-1 ring-inset ring-accent/30"
                     : tone.badge
                 }`}
               >
@@ -205,6 +187,7 @@ export function Toast({ toast, onClose }: ToastProps) {
 
         <button
           type="button"
+          onPointerDown={(e) => e.stopPropagation()}
           onClick={onClose}
           aria-label={tr("common.close", "Close")}
           className="-mr-1.5 -mt-1.5 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-transform active:scale-90"
@@ -246,14 +229,16 @@ export function Toast({ toast, onClose }: ToastProps) {
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: -48, scale: 0.95 }}
               transition={SPRING_SNAPPY}
+              drag="y"
+              dragConstraints={{ top: -160, bottom: 0 }}
+              dragElastic={{ top: 0.2, bottom: 0.05 }}
+              dragSnapToOrigin
+              onDragStart={() => setIsPaused(true)}
+              onDragEnd={handleDragEnd}
               onMouseEnter={() => setIsPaused(true)}
               onMouseLeave={() => setIsPaused(false)}
               onFocus={() => setIsPaused(true)}
               onBlur={() => setIsPaused(false)}
-              onPointerDown={onPointerDown}
-              onPointerMove={onPointerMove}
-              onPointerUp={onPointerUp}
-              onPointerCancel={onPointerUp}
               className={cardClassName}
               role={isError ? "alert" : "status"}
               aria-live={isError ? "assertive" : "polite"}

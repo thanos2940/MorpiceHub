@@ -104,7 +104,7 @@ export function SwipeRow({
         }}
         tabIndex={open ? 0 : -1}
         aria-hidden={!open}
-        className="absolute inset-y-0 right-0 flex items-center justify-center bg-danger text-subhead font-semibold text-[#2a1614]"
+        className="absolute inset-y-0 right-0 flex items-center justify-center bg-danger text-subhead font-semibold text-danger-on"
         style={{ width: ACTION_WIDTH }}
       >
         {actionLabel}

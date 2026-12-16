@@ -279,7 +279,7 @@ function GuestActions({
       >
         {lang === "el" ? "EN" : "ΕΛ"}
       </button>
-      <Link to="/" className="bar-btn bg-accent px-4 text-subhead text-accent-on hover:bg-[#e39a69]">
+      <Link to="/" className="bar-btn bg-accent px-4 text-subhead text-accent-on hover:bg-accent-hover">
         {lang === "el" ? "Σύνδεση" : "Sign in"}
       </Link>
     </>

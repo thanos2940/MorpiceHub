@@ -78,7 +78,7 @@ export function Segmented<T extends string>({
                 layoutId={thumbId}
                 transition={SPRING_SNAPPY}
                 aria-hidden="true"
-                className="absolute inset-0 -z-10 rounded-full bg-[#5a4c41] shadow-thumb ring-1 ring-inset ring-white/[0.1]"
+                className="absolute inset-0 -z-10 rounded-full bg-control-thumb shadow-thumb ring-1 ring-inset ring-white/[0.1]"
               />
             )}
             <span className="truncate">{option.label}</span>
