@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
@@ -732,6 +732,7 @@ export default function AdminPage() {
     return true;
   });
 
+  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const tabs: { key: Tab; label: string; count?: number }[] = [
     { key: "escalations", label: t("admin.escalations"), count: overview?.open_escalations },
     { key: "approvals", label: t("admin.ops.approvalsTab"), count: overview?.pending_approvals },
@@ -743,6 +744,30 @@ export default function AdminPage() {
     { key: "requests", label: t("admin.requests") },
     { key: "integrations", label: t("admin.integrations") },
   ];
+
+  const moveTabFocusAndSelect = (targetIndex: number) => {
+    const nextTab = tabs[targetIndex];
+    if (!nextTab) return;
+    selectTab(nextTab.key);
+    tabRefs.current[targetIndex]?.focus();
+  };
+
+  const handleTabKeyDown = (index: number) => (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (tabs.length === 0) return;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      event.preventDefault();
+      moveTabFocusAndSelect((index + 1) % tabs.length);
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      event.preventDefault();
+      moveTabFocusAndSelect((index - 1 + tabs.length) % tabs.length);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      moveTabFocusAndSelect(0);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      moveTabFocusAndSelect(tabs.length - 1);
+    }
+  };
 
   const currentTabError = tabErrors[tab];
 
@@ -881,25 +906,45 @@ export default function AdminPage() {
           );
         })()}
 
-        <div className="-mx-5 mt-4 flex gap-2 overflow-x-auto px-5 scrollbar-none sm:-mx-6 sm:px-6 lg:-mx-8 lg:px-8">
-          {tabs.map(({ key, label, count }) => (
-            <button
-              key={key}
-              type="button"
-              aria-pressed={tab === key}
-              onClick={() => selectTab(key)}
-              className="pill"
-            >
-              <span>{label}</span>
-              {count != null && count > 0 && (
-                <span className="tabular-nums opacity-75">{count}</span>
-              )}
-            </button>
-          ))}
+        <div
+          role="tablist"
+          aria-label={t("admin.tabsAria")}
+          className="-mx-5 mt-4 flex gap-2 overflow-x-auto px-5 scrollbar-none sm:-mx-6 sm:px-6 lg:-mx-8 lg:px-8"
+        >
+          {tabs.map(({ key, label, count }, index) => {
+            const selected = tab === key;
+            return (
+              <button
+                key={key}
+                ref={(el) => {
+                  tabRefs.current[index] = el;
+                }}
+                id={`admin-tab-${key}`}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                aria-controls={`admin-panel-${key}`}
+                tabIndex={selected ? 0 : -1}
+                onClick={() => selectTab(key)}
+                onKeyDown={handleTabKeyDown(index)}
+                className="pill"
+              >
+                <span>{label}</span>
+                {count != null && count > 0 && (
+                  <span className="tabular-nums opacity-75">{count}</span>
+                )}
+              </button>
+            );
+          })}
         </div>
       </NavBar>
 
-      <div className="mx-auto w-full max-w-3xl px-5 sm:px-6 lg:px-8">
+      <div
+        role="tabpanel"
+        id={`admin-panel-${tab}`}
+        aria-labelledby={`admin-tab-${tab}`}
+        className="mx-auto w-full max-w-3xl px-5 sm:px-6 lg:px-8"
+      >
         {tabLoading && !loadedTabs.has(tab) ? (
           CARD_TABS.has(tab) ? <AdminCardSkeleton /> : <RowsSkeleton />
         ) : currentTabError && !loadedTabs.has(tab) ? (
@@ -1095,7 +1140,7 @@ export default function AdminPage() {
                             </span>
                           )}
                           <div className="min-w-0 flex-1">
-                            <h3 className="text-body font-semibold text-label">{item.title}</h3>
+                            <h2 className="text-body font-semibold text-label">{item.title}</h2>
                             <p className="mt-0.5 text-subhead text-label-2">
                               {requester} ·{" "}
                               {item.media_type === "movie"
@@ -1188,9 +1233,9 @@ export default function AdminPage() {
                       >
                         <div className="flex items-start justify-between gap-3">
                           <div className="min-w-0 flex-1">
-                            <h3 className="truncate text-body font-semibold text-label">
+                            <h2 className="truncate text-body font-semibold text-label">
                               {cleanTitle}
-                            </h3>
+                            </h2>
                             <p className="mt-0.5 text-footnote text-label-2">
                               {[
                                 item.download_speed_human,
@@ -1411,9 +1456,9 @@ export default function AdminPage() {
                       <article key={qUser.user_id} className="rounded-card bg-surface p-4 sm:p-5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex min-w-0 items-center gap-2">
-                            <h3 className="truncate text-body font-semibold text-label">
+                            <h2 className="truncate text-body font-semibold text-label">
                               {qUser.username}
-                            </h3>
+                            </h2>
                             {qUser.role === "admin" && (
                               <span className="tag tag-orange">{t("account.owner")}</span>
                             )}
@@ -1479,7 +1524,7 @@ export default function AdminPage() {
                       <article key={item.id} className="rounded-card bg-surface p-4 sm:p-5">
                         <div className="flex items-start justify-between gap-3">
                           <div className="min-w-0 flex-1">
-                            <h3 className="text-body font-semibold text-label">{item.title}</h3>
+                            <h2 className="text-body font-semibold text-label">{item.title}</h2>
                             <p className="mt-0.5 text-footnote text-label-2">
                               {item.username} · {formatDateTime(item.created_at, lang)}
                             </p>
@@ -1702,14 +1747,27 @@ export default function AdminPage() {
                               { key: "pulsarr", label: "Pulsarr" },
                               { key: "plex_token", label: "Plex" },
                             ] as const
-                          ).map(({ key, label }) => (
-                            <span
-                              key={key}
-                              className={`tag px-2 ${item.linked[key] ? "tag-green" : "tag-gray"}`}
-                            >
-                              {label}
-                            </span>
-                          ))}
+                          ).map(({ key, label }) => {
+                            const isLinked = Boolean(item.linked[key]);
+                            const linkedStatus = isLinked
+                              ? t("admin.linkedState.linked")
+                              : t("admin.linkedState.unlinked");
+                            return (
+                              <span
+                                key={key}
+                                title={`${label} — ${linkedStatus}`}
+                                className={`tag px-2 ${isLinked ? "tag-green" : "tag-gray"}`}
+                              >
+                                {isLinked ? (
+                                  <CheckIcon className="h-3 w-3 shrink-0 [stroke-width:2.6]" />
+                                ) : (
+                                  <XIcon className="h-3 w-3 shrink-0 opacity-70 [stroke-width:2.2]" />
+                                )}
+                                <span>{label}</span>
+                                <span className="sr-only"> — {linkedStatus}</span>
+                              </span>
+                            );
+                          })}
                         </div>
                       </div>
 

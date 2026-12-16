@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import type {
@@ -160,6 +160,35 @@ export function ConfirmationCard({
   const [selected, setSelected] = useState<string | undefined>(
     candidates.length === 1 ? candidates[0].rating_key : undefined,
   );
+  const radioRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const activeCandidateIndex = Math.max(
+    0,
+    candidates.findIndex((c) => c.rating_key === selected),
+  );
+
+  const moveFocusAndSelectCandidate = (targetIndex: number) => {
+    const nextCandidate = candidates[targetIndex];
+    if (!nextCandidate) return;
+    setSelected(nextCandidate.rating_key);
+    radioRefs.current[targetIndex]?.focus();
+  };
+
+  const handleCandidateKeyDown = (index: number) => (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (candidates.length === 0) return;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      event.preventDefault();
+      moveFocusAndSelectCandidate((index + 1) % candidates.length);
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      event.preventDefault();
+      moveFocusAndSelectCandidate((index - 1 + candidates.length) % candidates.length);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      moveFocusAndSelectCandidate(0);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      moveFocusAndSelectCandidate(candidates.length - 1);
+    }
+  };
 
   if (confirmation.state === "cancelled") {
     return (
@@ -630,17 +659,23 @@ export function ConfirmationCard({
       )}
       <div
         role="radiogroup"
+        aria-label={t("chat.confirm.pick")}
         className={`group-list bg-surface-2 ${candidates.length > 1 ? "" : "mt-4"}`}
       >
-        {candidates.map((candidate) => {
+        {candidates.map((candidate, index) => {
           const active = selected === candidate.rating_key;
           return (
             <button
               key={candidate.rating_key}
+              ref={(el) => {
+                radioRefs.current[index] = el;
+              }}
               type="button"
               role="radio"
               aria-checked={active}
+              tabIndex={index === activeCandidateIndex ? 0 : -1}
               onClick={() => setSelected(candidate.rating_key)}
+              onKeyDown={handleCandidateKeyDown(index)}
               className="row row-press gap-3.5 py-3"
             >
               {candidate.thumb ? (

@@ -2516,8 +2516,21 @@ function StatusCard({
                 : (leadTime ?? `${lead.progress}%`)}
             </span>
           </span>
-          <span className="block h-[3px] w-full overflow-hidden rounded-full bg-fill-2">
+          <span
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(lead.progress)}
+            aria-label={t("chat.widgets.progressLabel", {
+              title:
+                downloads.length === 1
+                  ? getCleanMediaTitle(lead)
+                  : t("now.downloadingMany", { count: downloads.length }),
+            })}
+            className="block h-[3px] w-full overflow-hidden rounded-full bg-fill-2"
+          >
             <span
+              aria-hidden="true"
               className={`block h-full rounded-full transition-[width] duration-1000 ease-smooth ${
                 lead.stuck
                   ? "bg-warning/70"

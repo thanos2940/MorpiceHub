@@ -32,7 +32,7 @@ export function EmptyState({
       >
         {icon}
       </span>
-      <h3 className="mt-4 text-title3 font-semibold text-label">{title}</h3>
+      <h2 className="mt-4 text-title3 font-semibold text-label">{title}</h2>
       {blurb && <p className="mt-1.5 max-w-sm text-subhead text-label-2">{blurb}</p>}
       {action && <div className="mt-6">{action}</div>}
     </div>

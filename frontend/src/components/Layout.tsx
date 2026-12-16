@@ -154,6 +154,16 @@ export default function Layout({ children }: { children: ReactNode }) {
       style={{ paddingLeft: "var(--safe-left)", paddingRight: "var(--safe-right)" }}
     >
       <Ambient />
+      <a
+        href="#main-content"
+        onClick={(event) => {
+          event.preventDefault();
+          mainRef.current?.focus();
+        }}
+        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-[80] focus:rounded-full focus:bg-accent focus:px-4 focus:py-2.5 focus:text-subhead focus:font-semibold focus:text-accent-on focus:shadow-lg"
+      >
+        {t("nav.skipToContent")}
+      </a>
       {/* ---------------------------------------------------------------
           Desktop sidebar. Replaces the tab bar from `lg` up: a bottom bar is
           a thumb pattern, and on a mouse-driven screen it puts navigation as
@@ -247,8 +257,10 @@ export default function Layout({ children }: { children: ReactNode }) {
 
       <div className="relative z-[1] flex min-w-0 flex-1 flex-col">
         <main
+          id="main-content"
           ref={mainRef}
-          className="relative flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden overscroll-contain"
+          tabIndex={-1}
+          className="relative flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden overscroll-contain focus:outline-none"
         >
           <SidebarSlotProvider value={slotNode}>{children}</SidebarSlotProvider>
         </main>
@@ -322,6 +334,7 @@ export default function Layout({ children }: { children: ReactNode }) {
               onClick={onTabClick("/account")}
               className="tab-item relative"
               data-active={accountActive}
+              aria-current={accountActive ? "page" : undefined}
             >
               {accountActive && (
                 <motion.span

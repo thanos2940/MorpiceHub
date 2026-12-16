@@ -52,7 +52,10 @@ export default function App() {
             (the document itself never scrolls — see index.css). */}
         <div className="relative h-full overflow-hidden bg-canvas">
           <Ambient />
-          <div className="relative z-[1] h-full overflow-y-auto overflow-x-hidden overscroll-contain">
+          <main
+            id="main-content"
+            className="relative z-[1] h-full overflow-y-auto overflow-x-hidden overscroll-contain"
+          >
           <ErrorBoundary resetKey={location.pathname}>
             <Suspense fallback={<RouteFallback />}>
               <Routes>
@@ -64,7 +67,7 @@ export default function App() {
               </Routes>
             </Suspense>
           </ErrorBoundary>
-          </div>
+          </main>
         </div>
       </MotionConfig>
     );

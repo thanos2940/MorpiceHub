@@ -31,6 +31,7 @@ const en = {
     signOut: "Sign out",
     primaryAria: "Primary",
     tabBarAria: "Tabs",
+    skipToContent: "Skip to main content",
   },
   account: {
     member: "Plex member",
@@ -506,6 +507,11 @@ const en = {
     opsSubtitle: "Live telemetry, disk capacity, all active streams and download fixes",
     opsDownloadsSubtitle: "Active and stopped transfers across Radarr, Sonarr and qBittorrent",
     servicesTitle: "Services",
+    integrationState: {
+      reachable: "Reachable",
+      unreachable: "Unreachable",
+      unconfigured: "Not configured",
+    },
     disksTitle: "Storage",
     diskFree: "{{free}} GB free of {{total}} GB",
     diskUsageAria: "Disk {{path}} {{pct}}% used",
@@ -571,6 +577,7 @@ const en = {
   },
   admin: {
     title: "Admin",
+    tabsAria: "Admin sections",
     escalations: "Escalations",
     requests: "Requests",
     users: "Users",
@@ -610,6 +617,10 @@ const en = {
       maintenanceError: "Could not update maintenance mode for {{service}}.",
     },
     lastSeen: "Last seen",
+    linkedState: {
+      linked: "Linked",
+      unlinked: "Not linked",
+    },
     invite: {
       title: "Invite user to Plex",
       subtitle: "Send a Plex friend & server invite and the Greek welcome guide in one step.",
@@ -923,6 +934,7 @@ const en = {
     messageDiscord: "Message Admin on Discord",
     discordTitle: "Message Admin on Discord",
     discordSubtitle: "Send a note about “{{title}}” to {{owner}}. The request status and error details are included automatically.",
+    discordMessageLabel: "Message to admin",
     discordPlaceholder: "Describe what went wrong or what you'd like checked…",
     discordSend: "Send to Discord",
     discordSending: "Sending…",
@@ -940,6 +952,7 @@ const en = {
     emptyBlurb: "Search the server above to pick a movie or show and request Greek subtitles.",
     empty: "No subtitle requests yet. Search above to find something.",
     progress: "{{done}} of {{total}} ready",
+    progressAria: "Subtitle progress for {{title}}",
     back: "Back",
     nothingMissing: "Everything here already has Greek subtitles, or can't be made.",
     requestedToast: "Subtitles requested",
@@ -1034,6 +1047,7 @@ const el: typeof en = {
     signOut: "Αποσύνδεση",
     primaryAria: "Κύρια πλοήγηση",
     tabBarAria: "Καρτέλες",
+    skipToContent: "Μετάβαση στο κύριο περιεχόμενο",
   },
   account: {
     member: "Μέλος Plex",
@@ -1509,6 +1523,11 @@ const el: typeof en = {
     opsSubtitle: "Ζωντανή τηλεμετρία, χώρος δίσκων, όλες οι προβολές και διορθώσεις λήψεων",
     opsDownloadsSubtitle: "Ενεργές και σταματημένες μεταφορές σε Radarr, Sonarr και qBittorrent",
     servicesTitle: "Υπηρεσίες",
+    integrationState: {
+      reachable: "Προσβάσιμο",
+      unreachable: "Μη προσβάσιμο",
+      unconfigured: "Μη ρυθμισμένο",
+    },
     disksTitle: "Δίσκοι",
     diskFree: "{{free}} GB ελεύθερα από {{total}} GB",
     diskUsageAria: "Δίσκος {{path}} {{pct}}% σε χρήση",
@@ -1574,6 +1593,7 @@ const el: typeof en = {
   },
   admin: {
     title: "Διαχείριση",
+    tabsAria: "Ενότητες διαχείρισης",
     escalations: "Αναφορές",
     requests: "Αιτήματα",
     users: "Χρήστες",
@@ -1613,6 +1633,10 @@ const el: typeof en = {
       maintenanceError: "Αποτυχία αλλαγής συντήρησης για {{service}}.",
     },
     lastSeen: "Τελευταία είσοδος",
+    linkedState: {
+      linked: "Συνδεδεμένο",
+      unlinked: "Μη συνδεδεμένο",
+    },
     invite: {
       title: "Πρόσκληση χρήστη στο Plex",
       subtitle: "Στείλε αίτημα φιλίας, πρόσβαση στον server και τον οδηγό καλωσορίσματος με ένα κλικ.",
@@ -1926,6 +1950,7 @@ const el: typeof en = {
     messageDiscord: "Μήνυμα στον Admin στο Discord",
     discordTitle: "Μήνυμα στον Admin στο Discord",
     discordSubtitle: "Στείλε ένα μήνυμα για το «{{title}}» στον {{owner}}. Η κατάσταση και οι λεπτομέρειες σφάλματος στέλνονται αυτόματα.",
+    discordMessageLabel: "Μήνυμα προς τον διαχειριστή",
     discordPlaceholder: "Γράψε τι πήγε στραβά ή τι θέλεις να ελεγχθεί…",
     discordSend: "Αποστολή στο Discord",
     discordSending: "Αποστολή…",
@@ -1943,6 +1968,7 @@ const el: typeof en = {
     emptyBlurb: "Αναζήτησε παραπάνω για να επιλέξεις μια ταινία ή σειρά και να ζητήσεις ελληνικούς υπότιτλους.",
     empty: "Δεν έχεις ζητήσει υπότιτλους ακόμα. Ψάξε κάτι παραπάνω.",
     progress: "{{done}} από {{total}} έτοιμα",
+    progressAria: "Πρόοδος υποτίτλων για {{title}}",
     back: "Πίσω",
     nothingMissing: "Όλα εδώ έχουν ήδη ελληνικούς υπότιτλους ή δεν γίνεται να φτιαχτούν.",
     requestedToast: "Οι υπότιτλοι ζητήθηκαν",

@@ -302,9 +302,9 @@ function MediaStatusWidget({
         <PosterThumb src={widget.poster} alt={widget.title} />
 
         <div className="min-w-0 flex-1">
-          <h4 className="line-clamp-2 text-body font-semibold text-label" title={widget.title}>
+          <h2 className="line-clamp-2 text-body font-semibold text-label" title={widget.title}>
             {widget.title}
-          </h4>
+          </h2>
           <p className="mt-0.5 text-subhead text-label-2">
             {[
               widget.year,
@@ -580,7 +580,7 @@ function QuotaWatchlistWidget({
         <span className={`icon-tile ${quotaState.limited ? "tile-amber" : "tile-orange"}`}>
           <BookmarkIcon className="h-[18px] w-[18px]" />
         </span>
-        <h4 className="text-body font-semibold text-label">{t("chat.widgets.quotaTitle")}</h4>
+        <h2 className="text-body font-semibold text-label">{t("chat.widgets.quotaTitle")}</h2>
       </div>
 
       {quotaState.limited && (
@@ -748,7 +748,7 @@ function DownloadsWidget({
           <span className="icon-tile tile-orange">
             <DownloadIcon className="h-[18px] w-[18px]" />
           </span>
-          <h4 className="text-body font-semibold text-label">{t("chat.widgets.downloadsTitle")}</h4>
+          <h2 className="text-body font-semibold text-label">{t("chat.widgets.downloadsTitle")}</h2>
         </div>
         {widget.total_download_speed && (
           <span className="tag tag-gray tabular-nums">
@@ -856,9 +856,9 @@ function PlaybackWidget({ widget }: { widget: PlaybackData }) {
             <TvIcon className="h-[18px] w-[18px]" />
           </span>
           <div className="min-w-0">
-            <h4 className="truncate text-body font-semibold text-label" title={widget.title}>
+            <h2 className="truncate text-body font-semibold text-label" title={widget.title}>
               {widget.title}
-            </h4>
+            </h2>
             <p className="mt-0.5 text-footnote text-label-2">
               {[widget.player, widget.state].filter(Boolean).join(" · ")}
             </p>
@@ -922,9 +922,9 @@ function SubtitlesStatusWidget({
         <PosterThumb src={widget.poster} alt={widget.title} />
 
         <div className="min-w-0 flex-1">
-          <h4 className="line-clamp-2 text-body font-semibold text-label" title={widget.title}>
+          <h2 className="line-clamp-2 text-body font-semibold text-label" title={widget.title}>
             {widget.title}
-          </h4>
+          </h2>
           <p className="mt-0.5 text-subhead text-label-2">
             {[
               widget.year,
@@ -1045,9 +1045,9 @@ function MediaTracksWidget({
           </span>
         )}
         <div className="min-w-0 flex-1">
-          <h4 className="line-clamp-2 text-body font-semibold text-label" title={widget.title}>
+          <h2 className="line-clamp-2 text-body font-semibold text-label" title={widget.title}>
             {widget.title}
-          </h4>
+          </h2>
           <p className="mt-0.5 text-subhead text-label-2">
             {[
               widget.year,
@@ -1198,9 +1198,9 @@ function AdminSessionsWidget({
           <span className="icon-tile tile-blue">
             <TvIcon className="h-[18px] w-[18px]" />
           </span>
-          <h4 className="text-body font-semibold text-label">
+          <h2 className="text-body font-semibold text-label">
             {widget.title || t("chat.widgets.adminSessionsTitle", { defaultValue: "Live server streams" })}
-          </h4>
+          </h2>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="tag tag-gray tabular-nums">
@@ -1352,9 +1352,9 @@ function AdminHealthWidget({ widget }: { widget: AdminHealthData }) {
           <span className={`icon-tile ${hasAlerts ? "tile-amber" : "tile-green"}`}>
             <ServerIcon className="h-[18px] w-[18px]" />
           </span>
-          <h4 className="text-body font-semibold text-label">
+          <h2 className="text-body font-semibold text-label">
             {widget.title || t("chat.widgets.adminHealthTitle", { defaultValue: "Server health" })}
-          </h4>
+          </h2>
         </div>
         {counts && (
           <div className="flex flex-wrap gap-1.5">
@@ -1538,10 +1538,10 @@ function AdminApprovalsWidget({
           <span className="icon-tile tile-amber">
             <ShieldIcon className="h-[18px] w-[18px]" />
           </span>
-          <h4 className="text-body font-semibold text-label">
+          <h2 className="text-body font-semibold text-label">
             {widget.title ||
               t("chat.widgets.adminApprovalsTitle", { defaultValue: "Pending approvals" })}
-          </h4>
+          </h2>
         </div>
         <span className="tag tag-amber tabular-nums">{items.length}</span>
       </div>
@@ -1669,9 +1669,9 @@ function WhatsNewWidget({
           <span className="icon-tile tile-orange">
             <SparklesIcon className="h-[18px] w-[18px]" />
           </span>
-          <h4 className="text-body font-semibold text-label">
+          <h2 className="text-body font-semibold text-label">
             {t("chat.widgets.whatsNewTitle", { defaultValue: "New & coming soon" })}
-          </h4>
+          </h2>
         </div>
         {totalCount > 0 && <span className="tag tag-orange tabular-nums">{totalCount}</span>}
       </div>
@@ -1869,9 +1869,9 @@ function PlaybackHistoryWidget({
           <span className="icon-tile tile-blue">
             <HistoryIcon className="h-[18px] w-[18px]" />
           </span>
-          <h4 className="text-body font-semibold text-label">
+          <h2 className="text-body font-semibold text-label">
             {t("chat.widgets.playbackHistoryTitle", { defaultValue: "Recent playback history" })}
-          </h4>
+          </h2>
         </div>
         {items.length > 0 && <span className="tag tag-blue tabular-nums">{items.length}</span>}
       </div>
@@ -2019,10 +2019,10 @@ function AdminEscalationsWidget({
           <span className="icon-tile tile-violet">
             <BellIcon className="h-[18px] w-[18px]" />
           </span>
-          <h4 className="text-body font-semibold text-label">
+          <h2 className="text-body font-semibold text-label">
             {widget.title ||
               t("chat.widgets.adminEscalationsTitle", { defaultValue: "User escalations" })}
-          </h4>
+          </h2>
         </div>
         <span className="tag bg-violet/[0.16] text-violet tabular-nums">{items.length}</span>
       </div>
@@ -2120,10 +2120,10 @@ function AdminQuotasWidget({ widget }: { widget: AdminQuotasData }) {
           <span className="icon-tile tile-blue">
             <UserIcon className="h-[18px] w-[18px]" />
           </span>
-          <h4 className="text-body font-semibold text-label">
+          <h2 className="text-body font-semibold text-label">
             {widget.title ||
               t("chat.widgets.adminQuotasTitle", { defaultValue: "User request quotas" })}
-          </h4>
+          </h2>
         </div>
         <span className="tag tag-blue tabular-nums">{users.length}</span>
       </div>

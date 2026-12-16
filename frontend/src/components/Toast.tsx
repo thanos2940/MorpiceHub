@@ -206,7 +206,7 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
 
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <h4 className="text-subhead font-semibold text-label">{item.title}</h4>
+            <p className="text-subhead font-semibold text-label">{item.title}</p>
             {item.badge && (
               <span
                 className={`tag h-5 px-2 ${

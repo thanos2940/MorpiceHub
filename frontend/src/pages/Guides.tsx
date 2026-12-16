@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
@@ -331,6 +331,7 @@ function InteractiveGuideViewer({
 
   // Collapsible explanation toggle
   const [showWhy, setShowWhy] = useState(false);
+  const whyPanelId = useId();
 
   // Sync state if device query param changes
   useEffect(() => {
@@ -557,6 +558,7 @@ function InteractiveGuideViewer({
             type="button"
             onClick={() => setShowWhy((v) => !v)}
             aria-expanded={showWhy}
+            aria-controls={whyPanelId}
             className="row row-press"
           >
             <InfoIcon className="h-5 w-5 shrink-0 text-accent-text" />
@@ -568,7 +570,7 @@ function InteractiveGuideViewer({
             />
           </button>
           {showWhy && (
-            <p className="px-4 pb-4 text-subhead text-label-2 animate-fade-down">
+            <p id={whyPanelId} className="px-4 pb-4 text-subhead text-label-2 animate-fade-down">
               {guide.whyItHappens[lang]}
             </p>
           )}
