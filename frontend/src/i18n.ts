@@ -953,6 +953,8 @@ const en = {
     offline: "Can't reach the hub right now — showing the last thing it said.",
     notifications: "Notifications",
     dialog: "Dialog",
+    pullReleaseToRefresh: "Release to refresh",
+    pullRefreshing: "Refreshing…",
   },
   errorBoundary: {
     title: "Something broke on this screen",
@@ -1896,6 +1898,8 @@ const el: typeof en = {
     offline: "Δεν βλέπω τον server αυτή τη στιγμή — δείχνω ό,τι είχε πει τελευταία.",
     notifications: "Ειδοποιήσεις",
     dialog: "Παράθυρο διαλόγου",
+    pullReleaseToRefresh: "Άφησε για ανανέωση",
+    pullRefreshing: "Ανανέωση…",
   },
   errorBoundary: {
     title: "Κάτι χάλασε σε αυτή την οθόνη",

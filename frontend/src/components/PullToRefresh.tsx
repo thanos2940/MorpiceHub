@@ -1,13 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useTranslation } from "react-i18next";
 
 import { haptic } from "../utils/haptics";
-import { isTouchDevice } from "../utils/platform";
+import { isModalOpen, isTouchDevice } from "../utils/platform";
 import { ArrowDownIcon, Spinner } from "./Icons";
 
 const THRESHOLD = 64; // px of (damped) pull that arms a refresh
 const MAX_PULL = 110;
 const MIN_SPIN_MS = 600; // long enough to register as "it did something"
+
+type PullPhase = "idle" | "armed" | "refreshing";
 
 /**
  * Pull down at the top of a list to refresh it.
@@ -18,11 +21,13 @@ const MIN_SPIN_MS = 600; // long enough to register as "it did something"
  * the pane that page scrolls in and listens there. Touch screens only.
  */
 export function PullToRefresh({ onRefresh }: { onRefresh: () => Promise<unknown> }) {
+  const { t } = useTranslation();
   const anchorRef = useRef<HTMLSpanElement>(null);
+  const indicatorRef = useRef<HTMLDivElement>(null);
+  const arrowRef = useRef<HTMLSpanElement>(null);
   const onRefreshRef = useRef(onRefresh);
   onRefreshRef.current = onRefresh;
-  const [pull, setPull] = useState(0);
-  const [refreshing, setRefreshing] = useState(false);
+  const [phase, setPhase] = useState<PullPhase>("idle");
 
   useEffect(() => {
     if (!isTouchDevice()) return;
@@ -33,11 +38,35 @@ export function PullToRefresh({ onRefresh }: { onRefresh: () => Promise<unknown>
     let armed = false;
     let current = 0;
     let busy = false;
+    let rafId: number | null = null;
+
+    const applyVisual = (pullPx: number, isRefreshing: boolean) => {
+      const el = indicatorRef.current;
+      if (!el) return;
+      const visible = isRefreshing || pullPx > 4;
+      const progress = isRefreshing ? 1 : Math.min(1, pullPx / THRESHOLD);
+      el.style.opacity = visible ? String(progress) : "0";
+      el.style.transform = visible
+        ? `translateY(${isRefreshing ? 0 : (progress - 1) * 16}px) scale(${0.7 + progress * 0.3})`
+        : "translateY(-16px) scale(0.7)";
+      el.style.transition = isRefreshing || !visible ? "transform 0.3s, opacity 0.3s" : "none";
+      if (arrowRef.current) {
+        arrowRef.current.style.transform = progress >= 1 ? "rotate(180deg)" : "none";
+      }
+    };
+
+    const scheduleVisual = (isRefreshing: boolean) => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        applyVisual(current, isRefreshing);
+      });
+    };
 
     const onStart = (event: TouchEvent) => {
       startY = null;
       if (busy || event.touches.length !== 1 || scroller.scrollTop > 0) return;
-      if (document.querySelector('[role="dialog"]')) return;
+      if (isModalOpen()) return;
       startY = event.touches[0].clientY;
       armed = false;
     };
@@ -48,17 +77,23 @@ export function PullToRefresh({ onRefresh }: { onRefresh: () => Promise<unknown>
       if (scroller.scrollTop > 0 || dy <= 0) {
         if (current) {
           current = 0;
-          setPull(0);
+          scheduleVisual(false);
+        }
+        if (armed) {
+          armed = false;
+          setPhase("idle");
         }
         return;
       }
       current = Math.min(MAX_PULL, dy * 0.5);
-      setPull(current);
+      scheduleVisual(false);
       if (current >= THRESHOLD && !armed) {
         armed = true;
+        setPhase("armed");
         haptic();
-      } else if (current < THRESHOLD) {
+      } else if (current < THRESHOLD && armed) {
         armed = false;
+        setPhase("idle");
       }
     };
 
@@ -68,7 +103,8 @@ export function PullToRefresh({ onRefresh }: { onRefresh: () => Promise<unknown>
       if (armed) {
         armed = false;
         busy = true;
-        setRefreshing(true);
+        setPhase("refreshing");
+        applyVisual(THRESHOLD, true);
         const started = performance.now();
         try {
           await onRefreshRef.current();
@@ -77,11 +113,15 @@ export function PullToRefresh({ onRefresh }: { onRefresh: () => Promise<unknown>
         }
         const remaining = MIN_SPIN_MS - (performance.now() - started);
         if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining));
-        setRefreshing(false);
         busy = false;
       }
       current = 0;
-      setPull(0);
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      applyVisual(0, false);
+      setPhase("idle");
     };
 
     scroller.addEventListener("touchstart", onStart, { passive: true });
@@ -89,6 +129,7 @@ export function PullToRefresh({ onRefresh }: { onRefresh: () => Promise<unknown>
     scroller.addEventListener("touchend", onEnd, { passive: true });
     scroller.addEventListener("touchcancel", onEnd, { passive: true });
     return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
       scroller.removeEventListener("touchstart", onStart);
       scroller.removeEventListener("touchmove", onMove);
       scroller.removeEventListener("touchend", onEnd);
@@ -96,13 +137,18 @@ export function PullToRefresh({ onRefresh }: { onRefresh: () => Promise<unknown>
     };
   }, []);
 
-  const visible = refreshing || pull > 4;
-  const progress = refreshing ? 1 : Math.min(1, pull / THRESHOLD);
+  const refreshing = phase === "refreshing";
+  const statusText =
+    phase === "refreshing"
+      ? t("common.pullRefreshing")
+      : phase === "armed"
+        ? t("common.pullReleaseToRefresh")
+        : "";
 
   return (
     <>
       <span ref={anchorRef} aria-hidden="true" className="hidden" />
-      {visible &&
+      {typeof document !== "undefined" &&
         createPortal(
           <div
             role="status"
@@ -110,21 +156,20 @@ export function PullToRefresh({ onRefresh }: { onRefresh: () => Promise<unknown>
             className="pointer-events-none fixed inset-x-0 z-50 flex justify-center"
             style={{ top: "calc(var(--safe-top) + 58px)" }}
           >
+            <span className="sr-only">{statusText}</span>
             <div
+              ref={indicatorRef}
+              aria-hidden="true"
               className="glass flex h-10 w-10 items-center justify-center rounded-full text-label-2"
               style={{
-                opacity: progress,
-                transform: `translateY(${refreshing ? 0 : (progress - 1) * 16}px) scale(${0.7 + progress * 0.3})`,
-                transition: refreshing ? "transform 0.3s, opacity 0.3s" : "none",
+                opacity: 0,
+                transform: "translateY(-16px) scale(0.7)",
               }}
             >
               {refreshing ? (
                 <Spinner className="h-5 w-5 text-accent-text" />
               ) : (
-                <span
-                  className="transition-transform duration-300"
-                  style={{ transform: progress >= 1 ? "rotate(180deg)" : "none" }}
-                >
+                <span ref={arrowRef} className="transition-transform duration-300">
                   <ArrowDownIcon className="h-5 w-5 [stroke-width:2.2]" />
                 </span>
               )}

@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { AnimatePresence, motion, type PanInfo } from "framer-motion";
 
+import { haptic } from "../utils/haptics";
 import { SPRING_SNAPPY } from "./Motion";
 
 import {
@@ -43,6 +44,7 @@ export function Toast({ toast, onClose }: ToastProps) {
   const { t, i18n } = useTranslation();
   const [isPaused, setIsPaused] = useState(false);
   const timerRef = useRef<number | null>(null);
+  const hapticFiredRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -155,13 +157,31 @@ export function Toast({ toast, onClose }: ToastProps) {
           ? { tile: "tile-blue", bar: "bg-info/70", badge: "tag-blue", Icon: InfoIcon }
           : { tile: "tile-red", bar: "bg-danger/70", badge: "tag-red", Icon: AlertIcon };
 
-  // Flick the banner up to dismiss it via Framer Motion drag so AnimatePresence
-  // owns all transforms without fighting imperative inline styles.
+  const DISMISS_OFFSET = -36;
+  const DISMISS_VELOCITY = -300;
+
+  const handleDragStart = () => {
+    hapticFiredRef.current = false;
+    setIsPaused(true);
+  };
+
+  const handleDrag = (_event: MouseEvent | TouchEvent | PointerEvent, info: PanInfo) => {
+    if (info.offset.y < DISMISS_OFFSET && !hapticFiredRef.current) {
+      hapticFiredRef.current = true;
+      haptic();
+    } else if (info.offset.y >= DISMISS_OFFSET) {
+      hapticFiredRef.current = false;
+    }
+  };
+
   const handleDragEnd = (_event: MouseEvent | TouchEvent | PointerEvent, info: PanInfo) => {
-    if (info.offset.y < -36 || info.velocity.y < -300) {
+    setIsPaused(false);
+    if (info.offset.y < DISMISS_OFFSET || info.velocity.y < DISMISS_VELOCITY) {
+      if (!hapticFiredRef.current) {
+        hapticFiredRef.current = true;
+        haptic();
+      }
       onCloseRef.current();
-    } else {
-      setIsPaused(false);
     }
   };
 
@@ -264,9 +284,10 @@ export function Toast({ toast, onClose }: ToastProps) {
               transition={SPRING_SNAPPY}
               drag="y"
               dragConstraints={{ top: -160, bottom: 0 }}
-              dragElastic={{ top: 0.2, bottom: 0.05 }}
+              dragElastic={{ top: 0.35, bottom: 0.08 }}
               dragSnapToOrigin
-              onDragStart={() => setIsPaused(true)}
+              onDragStart={handleDragStart}
+              onDrag={handleDrag}
               onDragEnd={handleDragEnd}
               onMouseEnter={() => setIsPaused(true)}
               onMouseLeave={() => setIsPaused(false)}
