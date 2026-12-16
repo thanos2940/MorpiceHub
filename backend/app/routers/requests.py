@@ -42,6 +42,7 @@ from app.integrations.plex_discover import plex_discover
 from app.integrations.pulsarr import ensure_pulsarr_user_id, is_limited_for, pulsarr
 from app.integrations.qbittorrent import qbittorrent
 from app.models import RequestAudit, Role, SharedMutationAudit, User, ensure_utc
+from app.redaction import redact_secrets
 from app.security import decrypt_token
 
 log = logging.getLogger(__name__)
@@ -504,9 +505,10 @@ async def rescue_leaving_soon(
     try:
         res = await maintainerr.rescue_item(payload.media_server_id, payload.collection_id)
     except IntegrationError as exc:
+        log.warning("Failed to rescue item in Maintainerr: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to rescue item in Maintainerr: {exc}",
+            detail=f"Failed to rescue item in Maintainerr: {exc.public_message}",
         ) from exc
 
     resolved_title = (payload.title or "").strip() or None
@@ -658,10 +660,22 @@ async def remove_watchlist_item(
 
     try:
         await plex_discover.remove_from_watchlist(rk, plex_token)
-    except Exception as exc:
+    except IntegrationError as exc:
+        log.warning("Failed to remove watchlist item %s for %s: %s", rk, user.username, exc)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to remove from watchlist: {exc}",
+            detail=f"Failed to remove from watchlist: {exc.public_message}",
+        ) from exc
+    except Exception as exc:
+        log.warning(
+            "Failed to remove watchlist item %s for %s: %s",
+            rk,
+            user.username,
+            redact_secrets(str(exc)),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to remove from watchlist",
         ) from exc
 
     audits = list(
@@ -1242,12 +1256,22 @@ async def create_request(
 
     try:
         await plex_discover.add_to_watchlist(payload.rating_key, plex_token)
-    except Exception as exc:
+    except IntegrationError as exc:
         log.error("Failed to add to Plex watchlist for user %s: %s", user.username, exc)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to add to Plex watchlist: {exc}",
+            detail=f"Failed to add to Plex watchlist: {exc.public_message}",
+        ) from exc
+    except Exception as exc:
+        log.error(
+            "Failed to add to Plex watchlist for user %s: %s",
+            user.username,
+            redact_secrets(str(exc)),
         )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to add to Plex watchlist",
+        ) from exc
 
     detail_obj = {"note": "Added to Plex Watchlist"}
     if payload.year is not None:
@@ -1725,18 +1749,22 @@ async def trigger_auto_search(
             ) from exc
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Auto search failed: {exc}",
+            detail=f"Auto search failed: {exc.public_message}",
         ) from exc
     except Exception as exc:
-        log.exception("Unexpected error during auto search for %s: %s", payload.title, exc)
+        log.exception(
+            "Unexpected error during auto search for %s: %s",
+            payload.title,
+            redact_secrets(str(exc)),
+        )
         if "not configured" in str(exc).lower():
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"Auto search failed: {exc}",
+                detail="Auto search failed: service is not configured on this server.",
             ) from exc
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Auto search failed: {exc}",
+            detail="Auto search failed: upstream service error",
         ) from exc
 
 
@@ -1936,11 +1964,22 @@ async def cancel_request(
                 session.add(a)
             session.commit()
             return {"ok": True, "id": request_id, "status": "cancelled"}
-        except Exception as exc:
+        except IntegrationError as exc:
+            log.warning("Failed to remove watchlist item %s on cancel: %s", rating_key, exc)
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Failed to remove from watchlist: {exc}",
+                detail=f"Failed to remove from watchlist: {exc.public_message}",
+            ) from exc
+        except Exception as exc:
+            log.warning(
+                "Failed to remove watchlist item %s on cancel: %s",
+                rating_key,
+                redact_secrets(str(exc)),
             )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Failed to remove from watchlist",
+            ) from exc
 
     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Request not found.")
 

@@ -16,6 +16,7 @@ import functools
 import hashlib
 import json
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
@@ -23,6 +24,8 @@ from typing import Any, TypeVar
 import httpx
 
 from app.config import settings
+
+from app.redaction import redact_secrets, sanitize_error_message
 
 log = logging.getLogger(__name__)
 
@@ -92,15 +95,62 @@ async def close_http_client() -> None:
     _client = None
 
 
+_HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b", re.IGNORECASE)
+
+
+def _build_public_message(
+    service: str,
+    sanitized_message: str,
+    status_code: int | None,
+) -> str:
+    """Derive a safe client-facing error message with no upstream body or URL."""
+    if status_code is not None:
+        return f"[{service}] HTTP {status_code}"
+    lowered = sanitized_message.lower()
+    if "not configured" in lowered:
+        return f"[{service}] not configured"
+    if "timed out" in lowered or "timeout" in lowered:
+        return f"[{service}] timed out"
+    if any(tok in lowered for tok in ("unreachable", "connection", "connect", "refused")):
+        return f"[{service}] unreachable"
+    match = _HTTP_STATUS_RE.search(sanitized_message)
+    if match:
+        return f"[{service}] HTTP {match.group(1)}"
+    if "not valid json" in lowered or "invalid json" in lowered:
+        return f"[{service}] invalid response"
+    return f"[{service}] request failed"
+
+
+def format_transport_error(exc: BaseException, *, prefix: str | None = None) -> str:
+    """Format a transport/timeout exception with redacted detail."""
+    category = "timed out" if isinstance(exc, httpx.TimeoutException) else "unreachable"
+    detail = redact_secrets(str(exc)).strip()
+    label = f"{prefix} ({category})" if prefix else category
+    return f"{label}: {detail}" if detail else label
+
+
 class IntegrationError(RuntimeError):
     """An upstream service failed. Carries the service name so the agent can
     tell the user *which* part of the server is unreachable rather than
     emitting a generic apology."""
 
-    def __init__(self, service: str, message: str, status_code: int | None = None):
+    def __init__(
+        self,
+        service: str,
+        message: str,
+        status_code: int | None = None,
+        *,
+        public_message: str | None = None,
+    ):
         self.service = service
         self.status_code = status_code
-        super().__init__(f"[{service}] {message}")
+        sanitized = sanitize_error_message(message)
+        self.public_message = (
+            sanitize_error_message(public_message)
+            if public_message
+            else _build_public_message(service, sanitized, status_code)
+        )
+        super().__init__(f"[{service}] {sanitized}" if sanitized else f"[{service}] request failed")
 
 
 class NotConfigured(IntegrationError):
@@ -372,14 +422,15 @@ class ServiceClient:
             response = await self._send(
                 method, url, params=params, json=body, headers=merged
             )
-        except (httpx.TransportError, httpx.TimeoutException) as exc:
-            raise IntegrationError(self.name, f"unreachable: {exc}") from exc
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            raise IntegrationError(self.name, format_transport_error(exc)) from exc
 
         if response.status_code >= 400:
-            detail = response.text[:300]
+            detail = sanitize_error_message(response.text[:4000])
+            msg = f"HTTP {response.status_code}: {detail}" if detail else f"HTTP {response.status_code}"
             raise IntegrationError(
                 self.name,
-                f"HTTP {response.status_code}: {detail}",
+                msg,
                 status_code=response.status_code,
             )
 
@@ -405,7 +456,7 @@ class ServiceClient:
             await self.healthcheck()
             return True
         except Exception as exc:  # noqa: BLE001 - status reporting must not fail
-            log.debug("%s ping failed: %s", self.name, exc)
+            log.debug("%s ping failed: %s", self.name, redact_secrets(str(exc)))
             return False
 
     async def healthcheck(self) -> Any:

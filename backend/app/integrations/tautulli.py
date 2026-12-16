@@ -25,6 +25,7 @@ from app.integrations.base import (
     build_timeout,
     get_http_client,
 )
+from app.redaction import redact_secrets
 
 log = logging.getLogger(__name__)
 
@@ -205,7 +206,7 @@ class TautulliClient(ServiceClient):
                         self.base_url = target
                         return True
             except Exception as exc:
-                log.debug("HTTP root discovery for Tautulli failed: %s", exc)
+                log.debug("HTTP root discovery for Tautulli failed: %s", redact_secrets(str(exc)))
             return False
 
     async def command(self, cmd: str, **params: Any) -> Any:

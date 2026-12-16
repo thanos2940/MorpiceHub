@@ -26,6 +26,7 @@ from app.integrations.base import (
     IntegrationError,
     ServiceClient,
     build_timeout,
+    format_transport_error,
     get_http_client,
 )
 
@@ -107,7 +108,7 @@ class OmnisubClient(ServiceClient):
         except (httpx.TransportError, httpx.TimeoutException) as exc:
             # Past the connect, the server may have acted on it. Creating a
             # request is not idempotent, so this is reported, never retried.
-            raise OmnisubError("unreachable", f"unreachable: {exc}") from exc
+            raise OmnisubError("unreachable", format_transport_error(exc)) from exc
 
         if response.status_code >= 400:
             body: Any = None

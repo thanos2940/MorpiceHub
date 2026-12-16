@@ -31,6 +31,7 @@ from app.models import (
     ensure_utc,
     utcnow,
 )
+from app.redaction import redact_secrets
 from app.routers.requests import _matches_title
 from app.routers.status import _probe_integrations, get_arr_health_summary, get_disk_metrics
 
@@ -249,7 +250,8 @@ async def pulsarr_spec(_: User = Depends(require_admin)) -> dict:
     try:
         spec = await pulsarr.fetch_openapi()
     except IntegrationError as exc:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
+        log.warning("Pulsarr OpenAPI lookup failed: %s", exc)
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, exc.public_message) from exc
 
     return {"paths": sorted(spec.get("paths", {}).keys())}
 
@@ -260,7 +262,8 @@ async def plex_libraries(_: User = Depends(require_admin)) -> dict:
     try:
         libraries = await onboarding.get_plex_libraries()
     except IntegrationError as exc:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
+        log.warning("Plex library listing failed: %s", exc)
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, exc.public_message) from exc
     return {
         "libraries": libraries,
         "email_configured": onboarding.welcome_email_configured(),
@@ -299,6 +302,7 @@ async def invite_user(
                 library_section_ids=payload.library_section_ids,
             )
         except IntegrationError as exc:
+            log.warning("Plex invite failed for %s: %s", identifier, exc)
             code = (
                 status.HTTP_404_NOT_FOUND
                 if exc.status_code == 404
@@ -306,7 +310,7 @@ async def invite_user(
                 if exc.status_code == 422
                 else status.HTTP_502_BAD_GATEWAY
             )
-            raise HTTPException(code, str(exc)) from exc
+            raise HTTPException(code, exc.public_message) from exc
 
         plex_invited = True
         plex_status = invite_res.get("status")
@@ -330,9 +334,10 @@ async def invite_user(
                 await onboarding.send_welcome_email(resolved_email)
                 email_sent = True
             except IntegrationError as exc:
+                log.warning("Welcome email send failed for %s: %s", resolved_email, exc)
                 email_reason = "send_failed"
                 if not payload.send_plex_invite:
-                    raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
+                    raise HTTPException(status.HTTP_502_BAD_GATEWAY, exc.public_message) from exc
 
     return {
         "ok": True,
@@ -424,7 +429,8 @@ async def admin_sessions(_: User = Depends(require_admin)) -> dict[str, Any]:
             tautulli.get_server_load(),
         )
     except IntegrationError as exc:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
+        log.warning("Admin sessions lookup failed: %s", exc)
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, exc.public_message) from exc
 
     sessions = [
         normalise_session(s, include_identity=True)
@@ -445,9 +451,17 @@ async def admin_approvals(_: User = Depends(require_admin)) -> dict[str, Any]:
         return_exceptions=True,
     )
     if isinstance(approvals_res, IntegrationError):
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(approvals_res)) from approvals_res
+        log.warning("Admin approvals lookup failed: %s", approvals_res)
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY, approvals_res.public_message
+        ) from approvals_res
     if isinstance(approvals_res, Exception):
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(approvals_res)) from approvals_res
+        log.warning(
+            "Admin approvals lookup failed: %s", redact_secrets(str(approvals_res))
+        )
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY, "[pulsarr] request failed"
+        ) from approvals_res
 
     stats = stats_res if isinstance(stats_res, dict) else {}
     return {"configured": True, "approvals": approvals_res, "stats": stats}
@@ -466,8 +480,9 @@ async def admin_approve_request(
     try:
         res = await pulsarr.approve_request(request_id, notes=notes)
     except IntegrationError as exc:
+        log.warning("Admin approve request %s failed: %s", request_id, exc)
         code = status.HTTP_404_NOT_FOUND if exc.status_code == 404 else status.HTTP_502_BAD_GATEWAY
-        raise HTTPException(code, str(exc)) from exc
+        raise HTTPException(code, exc.public_message) from exc
     return {"ok": True, "request_id": request_id, "decision": "approved", "result": res}
 
 
@@ -484,8 +499,9 @@ async def admin_reject_request(
     try:
         res = await pulsarr.reject_request(request_id, notes=notes)
     except IntegrationError as exc:
+        log.warning("Admin reject request %s failed: %s", request_id, exc)
         code = status.HTTP_404_NOT_FOUND if exc.status_code == 404 else status.HTTP_502_BAD_GATEWAY
-        raise HTTPException(code, str(exc)) from exc
+        raise HTTPException(code, exc.public_message) from exc
     return {"ok": True, "request_id": request_id, "decision": "rejected", "result": res}
 
 
@@ -628,9 +644,17 @@ async def admin_downloads(admin: User = Depends(require_admin)) -> dict[str, Any
         return_exceptions=True,
     )
     if isinstance(telemetry, IntegrationError):
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(telemetry)) from telemetry
+        log.warning("Admin downloads lookup failed: %s", telemetry)
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY, telemetry.public_message
+        ) from telemetry
     if isinstance(telemetry, Exception):
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(telemetry)) from telemetry
+        log.warning(
+            "Admin downloads lookup failed: %s", redact_secrets(str(telemetry))
+        )
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY, "[downloads] request failed"
+        ) from telemetry
 
     rad_records = rad_queue if isinstance(rad_queue, list) else []
     son_records = son_queue if isinstance(son_queue, list) else []
@@ -721,7 +745,8 @@ async def admin_remediate_download(
                 episode_ids=payload.episode_ids,
             )
         except IntegrationError as exc:
-            raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
+            log.warning("Admin blocklist_and_research failed: %s", exc)
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, exc.public_message) from exc
         if not res.get("ok"):
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Failed to blocklist queue item")
         return {"ok": True, "action": payload.action, "service": client.name, **res}
@@ -785,7 +810,8 @@ async def admin_remediate_download(
             episode_ids=ep_ids or None,
         )
     except IntegrationError as exc:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
+        log.warning("Admin queue remediation failed: %s", exc)
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, exc.public_message) from exc
 
     if not res.get("ok"):
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Failed to blocklist queue item")
@@ -918,7 +944,8 @@ async def admin_revert_shared_mutation(
     try:
         result = await subtitles.shift_timing(item, season, episode, revert_offset)
     except OmnisubError as exc:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
+        log.warning("Admin revert shared mutation %s failed: %s", audit_id, exc)
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, exc.public_message) from exc
 
     audit.reverted_at = utcnow()
     audit.reverted_by_user_id = admin.id
