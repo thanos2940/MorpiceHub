@@ -146,6 +146,7 @@ def pushes(monkeypatch):
 def fake_plex(monkeypatch):
     refreshed: list[str] = []
     monkeypatch.setattr(plex, "base_url", "http://plex:32400")
+    monkeypatch.setattr(plex, "token", "test-token")
 
     async def search(query, limit=8):
         return [{"title": "Severance", "year": 2022, "media_type": "show", "rating_key": "show-rk"}]

@@ -10,6 +10,7 @@ into the causes a user can actually act on, which is what the agent narrates.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 from urllib.parse import urljoin
@@ -175,38 +176,45 @@ class TautulliClient(ServiceClient):
     def __init__(self) -> None:
         super().__init__(settings.tautulli_url)
         self.api_key = settings.tautulli_api_key
+        self._root_lock = asyncio.Lock()
 
     @property
     def configured(self) -> bool:
         return bool(self.base_url and self.api_key)
 
-    async def _try_discover_http_root(self) -> bool:
+    async def _try_discover_http_root(self, failed_base_url: str | None = None) -> bool:
         """If Tautulli has an HTTP Root (e.g. /tautulli) omitted from TAUTULLI_URL,
         a GET to the base URL will redirect to it."""
-        if not self.base_url:
+        async with self._root_lock:
+            if not self.base_url:
+                return False
+            if failed_base_url is not None and self.base_url != failed_base_url:
+                return True
+            client = await get_http_client()
+            try:
+                resp = await client.get(
+                    self.base_url, timeout=self.timeout, follow_redirects=False
+                )
+                if resp.status_code in (301, 302, 303, 307, 308) and "location" in resp.headers:
+                    target = urljoin(f"{self.base_url}/", resp.headers["location"]).rstrip("/")
+                    if target and target != self.base_url:
+                        log.info("Discovered Tautulli HTTP root: %s -> %s", self.base_url, target)
+                        self.base_url = target
+                        return True
+            except Exception as exc:
+                log.debug("HTTP root discovery for Tautulli failed: %s", exc)
             return False
-        client = await get_http_client()
-        try:
-            resp = await client.get(self.base_url, timeout=self.timeout, follow_redirects=False)
-            if resp.status_code in (301, 302, 303, 307, 308) and "location" in resp.headers:
-                target = urljoin(f"{self.base_url}/", resp.headers["location"]).rstrip("/")
-                if target and target != self.base_url:
-                    log.info("Discovered Tautulli HTTP root: %s -> %s", self.base_url, target)
-                    self.base_url = target
-                    return True
-        except Exception as exc:
-            log.debug("HTTP root discovery for Tautulli failed: %s", exc)
-        return False
 
     async def command(self, cmd: str, **params: Any) -> Any:
         """Call a Tautulli API v2 command and unwrap its envelope."""
+        failed_base_url = self.base_url
         try:
             payload = await self.get(
                 "/api/v2",
                 params={"apikey": self.api_key, "cmd": cmd, **params},
             )
         except IntegrationError as exc:
-            if exc.status_code == 404 and await self._try_discover_http_root():
+            if exc.status_code == 404 and await self._try_discover_http_root(failed_base_url):
                 payload = await self.get(
                     "/api/v2",
                     params={"apikey": self.api_key, "cmd": cmd, **params},

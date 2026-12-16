@@ -50,6 +50,7 @@ async def test_plex_aware_qbit_throttler_toggles_only_on_transitions(monkeypatch
     mode_calls: list[int] = []
 
     monkeypatch.setattr(plex, "base_url", "http://plex.test:32400")
+    monkeypatch.setattr(plex, "token", "test-token")
     monkeypatch.setattr(qbittorrent, "base_url", "http://qbit.test:8080")
 
     async def fake_remote():
@@ -96,6 +97,7 @@ async def test_plex_aware_qbit_throttler_toggles_only_on_transitions(monkeypatch
 @pytest.mark.asyncio
 async def test_plex_aware_qbit_throttler_survives_unreachable_qbit(monkeypatch):
     monkeypatch.setattr(plex, "base_url", "http://plex.test:32400")
+    monkeypatch.setattr(plex, "token", "test-token")
     monkeypatch.setattr(qbittorrent, "base_url", "http://qbit.test:8080")
 
     async def fake_remote():

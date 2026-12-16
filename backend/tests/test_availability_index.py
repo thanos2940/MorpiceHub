@@ -107,6 +107,7 @@ async def test_empty_index_falls_through_to_plex(monkeypatch):
     from app.integrations.plex import plex
 
     monkeypatch.setattr(plex, "base_url", "http://plex-test:32400")
+    monkeypatch.setattr(plex, "token", "test-token")
     monkeypatch.setattr(plex, "search", fake_search)
 
     found = await is_media_available_on_server(
@@ -128,6 +129,7 @@ async def test_index_hit_never_touches_plex(monkeypatch):
     from app.integrations.plex import plex
 
     monkeypatch.setattr(plex, "base_url", "http://plex-test:32400")
+    monkeypatch.setattr(plex, "token", "test-token")
     monkeypatch.setattr(plex, "search", explode)
 
     assert await is_media_available_on_server(
