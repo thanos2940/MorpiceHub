@@ -1108,7 +1108,7 @@ export default function SubtitlesPage() {
                         ) : (
                           <>
                             <SubtitlesIcon className="h-5 w-5 shrink-0" />
-                            <span className="truncate">{submitLabel}</span>
+                            <span>{submitLabel}</span>
                           </>
                         )}
                       </button>
@@ -1759,7 +1759,7 @@ function RequestCard({
                   disabled={retrying}
                   onClick={() => onRetry(request)}
                   aria-label={`${t("common.retry")} — ${request.title}`}
-                  className="btn btn-filled btn-wrap flex-1 gap-1.5 px-4"
+                  className="btn btn-filled btn-wrap min-w-0 flex-1 gap-1.5 px-4"
                 >
                   {retrying ? (
                     <Spinner className="h-4 w-4 shrink-0" />
@@ -1772,7 +1772,7 @@ function RequestCard({
                 <button
                   type="button"
                   onClick={() => onAskAi(request)}
-                  className="btn btn-tinted btn-wrap flex-1 gap-1.5 px-4"
+                  className="btn btn-tinted btn-wrap min-w-0 flex-1 gap-1.5 px-4"
                 >
                   <ChatIcon className="h-4 w-4 shrink-0" />
                   <span>{t("subtitles.askAi")}</span>
@@ -1784,7 +1784,7 @@ function RequestCard({
                 aria-haspopup="dialog"
                 aria-expanded={actionsOpen}
                 aria-label={`${t("common.moreActions")} — ${request.title}`}
-                className="btn btn-gray btn-wrap shrink-0 gap-1.5 px-4"
+                className="btn btn-gray btn-wrap min-w-0 max-w-full gap-1.5 px-4"
               >
                 <MoreHorizontalIcon className="h-4 w-4 shrink-0" />
                 <span>{t("common.moreActions")}</span>

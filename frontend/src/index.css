@@ -342,7 +342,7 @@
 
   /* --- Buttons ----------------------------------------------------------- */
   .btn {
-    @apply relative inline-flex min-h-[44px] select-none items-center justify-center gap-2 whitespace-nowrap rounded-full px-5 text-subhead font-semibold
+    @apply relative inline-flex min-h-[44px] max-w-full select-none items-center justify-center gap-2 whitespace-normal rounded-full px-5 py-2 text-center text-subhead font-semibold leading-snug
            transition-[transform,background-color,color,opacity,box-shadow] duration-300 ease-spring
            active:scale-[0.97] disabled:pointer-events-none disabled:opacity-40;
   }
@@ -369,7 +369,7 @@
   /* Compact (App Store "Get" style). The visual pill is 34px; the pseudo-
      element extends the touch target to 44px without taking layout space. */
   .btn-sm {
-    @apply relative min-h-[34px] px-4 text-subhead font-semibold;
+    @apply relative min-h-[34px] px-4 py-1.5 text-subhead font-semibold;
   }
   .btn-sm::after {
     content: "";
@@ -639,7 +639,7 @@
 
   /* Status tag. Sentence case, not shouty uppercase micro-type. */
   .tag {
-    @apply inline-flex min-h-[24px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-0.5 text-caption font-semibold;
+    @apply inline-flex min-h-[24px] max-w-full items-center gap-1 whitespace-normal rounded-full px-2.5 py-1 text-caption font-semibold leading-snug;
   }
   /* Opt-in wrapping for longer status labels on narrow cards. */
   .tag-wrap {

@@ -426,8 +426,8 @@ export default function StatusPage() {
                       : 0;
                   return (
                     <div key={disk.path} className="space-y-1.5 rounded-[14px] bg-surface-2 p-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-subhead font-semibold text-label">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="min-w-0 break-all font-mono text-subhead font-semibold text-label">
                           {disk.path}
                         </span>
                         <span className={`tag ${disk.low ? "tag-red" : "tag-gray"} tabular-nums`}>
@@ -478,12 +478,12 @@ export default function StatusPage() {
 
         {/* 2. All Active User Streams */}
         <section>
-          <div className="flex items-center justify-between gap-3 pb-3">
-            <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 pb-3">
+            <div className="flex min-w-0 items-center gap-2">
               <h2 className="section-title pb-0">{t("status.allStreamsTitle")}</h2>
-              {sessions.length > 0 && <span className="tag tag-orange">{sessions.length}</span>}
+              {sessions.length > 0 && <span className="tag tag-orange shrink-0">{sessions.length}</span>}
             </div>
-            <Link to="/guides/playback-quality" className="btn btn-plain -mr-2 shrink-0 text-subhead">
+            <Link to="/guides/playback-quality" className="btn btn-plain text-subhead">
               {t("status.qualityGuide")}
             </Link>
           </div>

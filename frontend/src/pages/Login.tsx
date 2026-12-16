@@ -244,8 +244,8 @@ export default function LoginPage() {
         )}
 
         <div className="mt-6 flex justify-center">
-          <Link to="/guides" className="btn btn-plain">
-            <BookIcon className="h-5 w-5" />
+          <Link to="/guides" className="btn btn-plain max-w-full">
+            <BookIcon className="h-5 w-5 shrink-0" />
             <span className="text-body">{t("login.guestGuides")}</span>
           </Link>
         </div>
