@@ -15,6 +15,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Query
 from sqlmodel import Session, col, desc, select
 
+from app.async_utils import empty_dict, empty_list
 from app.auth.deps import get_current_user, require_admin
 from app.config import settings
 from app.db import get_session
@@ -78,8 +79,8 @@ def get_disk_metrics() -> list[dict[str, Any]]:
 async def get_arr_health_summary() -> dict[str, Any]:
     """Fetch Radarr & Sonarr /health warnings safely and surface degraded sources."""
     rad_res, son_res = await asyncio.gather(
-        radarr.get_health() if radarr.configured else _empty_list(),
-        sonarr.get_health() if sonarr.configured else _empty_list(),
+        radarr.get_health() if radarr.configured else empty_list(),
+        sonarr.get_health() if sonarr.configured else empty_list(),
         return_exceptions=True,
     )
 
@@ -109,10 +110,6 @@ async def get_arr_health_summary() -> dict[str, Any]:
         "sonarr": _norm(son_res),
         "degraded": degraded,
     }
-
-
-async def _empty_list() -> list:
-    return []
 
 
 @router.get("")
@@ -298,7 +295,7 @@ async def _compute_playback_checkup(tautulli_user_id: str) -> dict | None:
 
     row_ids = [r.get("row_id") or r.get("id") for r in transcode_rows[:8]]
     stream_infos = await asyncio.gather(
-        *(tautulli.get_stream_data(rid) if rid else _empty_dict() for rid in row_ids),
+        *(tautulli.get_stream_data(rid) if rid else empty_dict() for rid in row_ids),
         return_exceptions=True,
     )
 
@@ -363,10 +360,6 @@ async def _compute_playback_checkup(tautulli_user_id: str) -> dict | None:
             "guide_id": "playback-quality",
         }
     return None
-
-
-async def _empty_dict() -> dict:
-    return {}
 
 
 @router.get("/playback-checkup")

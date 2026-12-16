@@ -18,6 +18,7 @@ import logging
 import re
 from typing import Any
 
+from app.async_utils import empty_dict
 from app.integrations.arr import queue_status, radarr, sonarr
 from app.integrations.base import IntegrationError, sanitize_error_message
 from app.integrations.download_health import (
@@ -550,9 +551,6 @@ async def get_filtered_download_telemetry(
     async def _empty_arr_unit() -> tuple[list[dict], set[int]]:
         return [], set()
 
-    async def _empty_dict() -> dict:
-        return {}
-
     qb_configured = qbittorrent.configured
     radarr_configured = radarr.configured
     sonarr_configured = sonarr.configured
@@ -564,7 +562,7 @@ async def get_filtered_download_telemetry(
         configured_services += 1
 
     transfer_res, radarr_res, sonarr_res = await asyncio.gather(
-        qbittorrent.get_transfer_info() if qb_configured else _empty_dict(),
+        qbittorrent.get_transfer_info() if qb_configured else empty_dict(),
         _fetch_arr_unit(radarr) if radarr_configured else _empty_arr_unit(),
         _fetch_arr_unit(sonarr) if sonarr_configured else _empty_arr_unit(),
         return_exceptions=True,
@@ -801,10 +799,6 @@ async def find_user_download(
 
     scored.sort(key=lambda s: s[0], reverse=True)
     return scored[0][1]
-
-
-async def _empty_list() -> list:
-    return []
 
 
 async def _empty_set() -> set[int]:

@@ -22,6 +22,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlmodel import Session, col, desc, select
 
+from app.async_utils import empty_list
 from app.auth.deps import get_current_user
 from app.config import settings
 from app.db import get_session
@@ -650,8 +651,8 @@ async def build_availability_index() -> _AvailabilityIndex:
     sonarr_configured = sonarr.configured
 
     movies_res, series_res = await asyncio.gather(
-        radarr.get_library_movies() if radarr_configured else _empty_list(),
-        sonarr.get_library_series() if sonarr_configured else _empty_list(),
+        radarr.get_library_movies() if radarr_configured else empty_list(),
+        sonarr.get_library_series() if sonarr_configured else empty_list(),
         return_exceptions=True,
     )
 
@@ -920,9 +921,9 @@ async def upcoming_and_recent(
     safe_limit = max(1, min(int(limit), 50))
 
     recent_res, radarr_res, sonarr_res = await asyncio.gather(
-        plex.get_recently_added(limit=safe_limit) if plex.configured else _empty_list(),
-        radarr.get_calendar(days=safe_days) if radarr.configured else _empty_list(),
-        sonarr.get_calendar(days=safe_days) if sonarr.configured else _empty_list(),
+        plex.get_recently_added(limit=safe_limit) if plex.configured else empty_list(),
+        radarr.get_calendar(days=safe_days) if radarr.configured else empty_list(),
+        sonarr.get_calendar(days=safe_days) if sonarr.configured else empty_list(),
         return_exceptions=True,
     )
 
@@ -2583,10 +2584,6 @@ def _cancel_matching_audits(session: Session, user_id: int, title: str) -> None:
         if a.result not in {"cancelled", "rejected"} and _matches_title(a.title, title):
             a.result = "cancelled"
             session.add(a)
-
-
-async def _empty_list() -> list:
-    return []
 
 
 async def _none() -> None:

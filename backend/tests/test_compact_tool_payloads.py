@@ -569,10 +569,10 @@ async def test_admin_get_all_quotas_filters_unmetered_and_caps_users(
             }
         )
 
-    async def fake_admin_quotas(_user, _session):
+    async def fake_admin_quotas(_session):
         return {"configured": True, "users": fake_users}
 
-    monkeypatch.setattr("app.routers.admin.admin_quotas", fake_admin_quotas)
+    monkeypatch.setattr("app.services.admin_ops.get_quotas", fake_admin_quotas)
 
     ctx = ToolContext(user=owner, session=db)
     result = await handlers.admin_get_all_quotas(ctx)
