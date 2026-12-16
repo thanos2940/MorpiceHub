@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import re
+import json
 from pathlib import Path
 
 import pytest
@@ -255,33 +255,48 @@ async def _async_true():
     return True
 
 
-def test_greek_i18n_disambiguates_queued_held_stalled_and_has_new_item_statuses():
-    i18n_path = Path(__file__).resolve().parents[2] / "frontend" / "src" / "i18n.ts"
-    content = i18n_path.read_text(encoding="utf-8")
+def _load_locale_bundle(locales_root: Path, lang: str) -> dict:
+    def _deep_merge(dst: dict, src: dict) -> dict:
+        for key, value in src.items():
+            if isinstance(value, dict) and isinstance(dst.get(key), dict):
+                _deep_merge(dst[key], value)
+            else:
+                dst[key] = value
+        return dst
 
-    # Split into EN and EL sections
-    el_idx = content.index("const el: typeof en = {")
-    en_part = content[:el_idx]
-    el_part = content[el_idx:]
+    lang_dir = locales_root / lang
+    json_files = sorted(lang_dir.glob("*.json"))
+    assert json_files, f"No locale JSON files found in {lang_dir}"
+    merged: dict = {}
+    for path in json_files:
+        _deep_merge(merged, json.loads(path.read_text(encoding="utf-8")))
+    return merged
+
+
+def test_greek_i18n_disambiguates_queued_held_stalled_and_has_new_item_statuses():
+    locales_root = Path(__file__).resolve().parents[2] / "frontend" / "src" / "locales"
+    en = _load_locale_bundle(locales_root, "en")
+    el = _load_locale_bundle(locales_root, "el")
 
     # Queued, held, and stalled keys in Greek must never reuse "Σε αναμονή"
-    assert 'stateStalled: "Σε αναμονή"' not in el_part
-    assert 'statusHeld: "Σε αναμονή' not in el_part
-    assert 'heldTag: "Σε αναμονή' not in el_part
-    assert 'watchlist: "Watchlist / Σε αναμονή"' not in el_part
-    assert 'queued: "Στην ουρά"' in el_part
+    assert el["status"]["stateStalled"] != "Σε αναμονή"
+    assert not el["chat"]["widgets"]["statusHeld"].startswith("Σε αναμονή")
+    assert not el["requests"]["heldTag"].startswith("Σε αναμονή")
+    assert el["requests"]["tabs"]["watchlist"] != "Watchlist / Σε αναμονή"
+    assert el["chat"]["widgets"]["itemStatus"]["queued"] == "Στην ουρά"
+    assert el["requests"]["tabs"]["queued"] == "Στην ουρά"
+    assert el["requests"]["status"]["queued"] == "Στην ουρά"
 
     # Pending/held/stalled/queued must be distinct
-    stalled_match = re.search(r'stateStalled:\s*"([^"]+)"', el_part)
-    held_match = re.search(r'heldTag:\s*"([^"]+)"', el_part)
-    queued_match = re.search(r'stateQueued:\s*"([^"]+)"', el_part)
-    assert stalled_match and held_match and queued_match
-    assert len({stalled_match.group(1), held_match.group(1), queued_match.group(1)}) == 3
+    stalled = el["status"]["stateStalled"]
+    held = el["requests"]["heldTag"]
+    queued = el["status"]["stateQueued"]
+    assert stalled and held and queued
+    assert len({stalled, held, queued}) == 3
 
     # Both EN and EL must include stuck and watchlist_cap in chat.widgets.itemStatus
-    for section_name, section in (("en", en_part), ("el", el_part)):
-        m = re.search(r"itemStatus:\s*\{([^}]+)\}", section)
-        assert m, f"Missing itemStatus block in {section_name}"
-        block = m.group(1)
-        assert "stuck:" in block, f"Missing stuck in {section_name}.chat.widgets.itemStatus"
-        assert "watchlist_cap:" in block, f"Missing watchlist_cap in {section_name}.chat.widgets.itemStatus"
+    for section_name, section in (("en", en), ("el", el)):
+        item_status = section.get("chat", {}).get("widgets", {}).get("itemStatus")
+        assert isinstance(item_status, dict), f"Missing itemStatus block in {section_name}"
+        assert "stuck" in item_status, f"Missing stuck in {section_name}.chat.widgets.itemStatus"
+        assert "watchlist_cap" in item_status, f"Missing watchlist_cap in {section_name}.chat.widgets.itemStatus"
