@@ -322,7 +322,7 @@
   /* Compact (App Store "Get" style). The visual pill is 34px; the pseudo-
      element extends the touch target to 44px without taking layout space. */
   .btn-sm {
-    @apply min-h-[34px] px-4 text-subhead font-semibold;
+    @apply relative min-h-[34px] px-4 text-subhead font-semibold;
   }
   .btn-sm::after {
     content: "";

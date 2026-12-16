@@ -451,6 +451,8 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const lastHandledKeyRef = useRef<string | null>(null);
+  const pendingTextRef = useRef<{ messageId: string; text: string } | null>(null);
+  const textFlushRafRef = useRef<number | null>(null);
 
   // The page stays mounted (hidden) while another tab is open. A hidden pane
   // reports a zero scroll height, so these remember where the reader was.
@@ -631,21 +633,34 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
     // The landing screen is read from the top; only a conversation follows
     // its newest message.
     if (!el || !activeRef.current || messages.length === 0) return;
-    const isNearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 220;
     if (followRef.current) {
       followRef.current = false;
+      nearBottomRef.current = true;
       el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
       setShowJumpToLatest(false);
-    } else if (isNearBottom) {
-      if (busy) {
-        el.scrollTop = el.scrollHeight;
-      } else {
-        el.scrollTo({
-          top: el.scrollHeight,
-          behavior: "smooth",
-        });
+      return;
+    }
+    if (busy) {
+      if (!nearBottomRef.current) {
+        setShowJumpToLatest(true);
+        return;
       }
-    } else if (messages.length > 0) {
+      const rafId = requestAnimationFrame(() => {
+        if (!activeRef.current || !nearBottomRef.current) return;
+        el.scrollTop = el.scrollHeight;
+      });
+      return () => {
+        cancelAnimationFrame(rafId);
+      };
+    }
+    const isNearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 220;
+    nearBottomRef.current = isNearBottom;
+    if (isNearBottom) {
+      el.scrollTo({
+        top: el.scrollHeight,
+        behavior: "smooth",
+      });
+    } else {
       setShowJumpToLatest(true);
     }
   }, [messages, busy]);
@@ -661,9 +676,53 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
     setShowJumpToLatest(distance > 220 && messages.length > 0);
   }, [messages.length]);
 
+  const patchMessageById = useCallback(
+    (messageId: string, update: (m: ChatMessage) => ChatMessage) => {
+      setMessages((current) =>
+        current.map((m) => (m.id === messageId ? update(m) : m)),
+      );
+    },
+    [],
+  );
+
+  const discardPendingText = useCallback(() => {
+    if (textFlushRafRef.current !== null) {
+      cancelAnimationFrame(textFlushRafRef.current);
+      textFlushRafRef.current = null;
+    }
+    pendingTextRef.current = null;
+  }, []);
+
+  const flushPendingText = useCallback(() => {
+    if (textFlushRafRef.current !== null) {
+      cancelAnimationFrame(textFlushRafRef.current);
+      textFlushRafRef.current = null;
+    }
+    const pending = pendingTextRef.current;
+    if (!pending || !pending.text) {
+      pendingTextRef.current = null;
+      return;
+    }
+    pendingTextRef.current = null;
+    const { messageId, text } = pending;
+    patchMessageById(messageId, (m) => ({
+      ...m,
+      isThinking: false,
+      content: m.content + text,
+    }));
+  }, [patchMessageById]);
+
+  useEffect(() => {
+    return () => {
+      discardPendingText();
+    };
+  }, [discardPendingText]);
+
   const resetChatLocal = useCallback(() => {
     abortRef.current?.abort();
     abortRef.current = null;
+    discardPendingText();
+    nearBottomRef.current = true;
     setBusy(false);
     setMessages([]);
     setConversationId(null);
@@ -672,7 +731,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
     setShowHistory(false);
     setShowJumpToLatest(false);
     scrollRef.current?.scrollTo({ top: 0 });
-  }, []);
+  }, [discardPendingText]);
 
   const ensureChatHistoryEntry = useCallback(() => {
     if (location.pathname === "/" && !location.search.includes("chat=")) {
@@ -715,6 +774,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
   const jumpToLatest = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
+    nearBottomRef.current = true;
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     setShowJumpToLatest(false);
   }, []);
@@ -729,15 +789,6 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
     autosizeEl(textareaRef.current);
     autosizeEl(landingTextareaRef.current);
   }, [autosizeEl]);
-
-  const patchMessageById = useCallback(
-    (messageId: string, update: (m: ChatMessage) => ChatMessage) => {
-      setMessages((current) =>
-        current.map((m) => (m.id === messageId ? update(m) : m)),
-      );
-    },
-    [],
-  );
 
   const patchLast = useCallback((update: (m: ChatMessage) => ChatMessage) => {
     setMessages((current) => {
@@ -755,14 +806,29 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
 
       switch (event.type) {
         case "thinking":
+          flushPendingText();
           targetPatch((m) => ({ ...m, isThinking: true }));
           break;
 
         case "text":
-          targetPatch((m) => ({ ...m, isThinking: false, content: m.content + event.text }));
+          if (pendingTextRef.current && pendingTextRef.current.messageId !== assistantMessageId) {
+            flushPendingText();
+          }
+          if (pendingTextRef.current) {
+            pendingTextRef.current.text += event.text;
+          } else {
+            pendingTextRef.current = { messageId: assistantMessageId, text: event.text };
+          }
+          if (textFlushRafRef.current === null) {
+            textFlushRafRef.current = requestAnimationFrame(() => {
+              textFlushRafRef.current = null;
+              flushPendingText();
+            });
+          }
           break;
 
         case "tool":
+          flushPendingText();
           targetPatch((m) => {
             const tools = [...m.tools];
             if (event.status === "running") {
@@ -782,6 +848,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
           break;
 
         case "widget":
+          flushPendingText();
           targetPatch((m) => {
             const existing = m.widgets ?? [];
             const incomingTitle = "title" in event.widget ? event.widget.title : "";
@@ -796,6 +863,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
           break;
 
         case "options":
+          flushPendingText();
           targetPatch((m) => ({
             ...m,
             options: Array.isArray(event.options) ? event.options : [],
@@ -803,6 +871,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
           break;
 
         case "confirmation":
+          flushPendingText();
           targetPatch((m) => {
             const existing = m.confirmations ?? [];
             if (existing.some((c) => c.token === event.token)) return m;
@@ -815,12 +884,14 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
           break;
 
         case "done":
+          flushPendingText();
           targetPatch((m) => ({ ...m, isThinking: false }));
           setConversationId(event.conversation_id);
           void loadHistory();
           break;
 
         case "error":
+          flushPendingText();
           targetPatch((m) => ({ ...m, isThinking: false, error: event.code }));
           if (event.code === "unauthorized") {
             void refresh();
@@ -828,7 +899,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
           break;
       }
     },
-    [patchMessageById, loadHistory, refresh],
+    [patchMessageById, flushPendingText, loadHistory, refresh],
   );
 
   const send = useCallback(
@@ -863,6 +934,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
       const forceNew = Boolean(extra?.forceNewConversation);
       if (forceNew) {
         abortRef.current?.abort();
+        discardPendingText();
         setConversationId(null);
       }
 
@@ -949,6 +1021,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
         });
       } catch {
         if (!controller.signal.aborted) {
+          flushPendingText();
           patchMessageById(assistantId, (m) => ({
             ...m,
             isThinking: false,
@@ -956,6 +1029,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
           }));
         }
       } finally {
+        flushPendingText();
         patchMessageById(assistantId, (m) => ({
           ...m,
           isThinking: false,
@@ -968,6 +1042,8 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
     [
       busy,
       conversationId,
+      discardPendingText,
+      flushPendingText,
       handleEventFor,
       patchMessageById,
       autosize,
@@ -979,16 +1055,18 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
   const stopGenerating = useCallback(() => {
     abortRef.current?.abort();
     abortRef.current = null;
+    flushPendingText();
     patchLast((m) => ({
       ...m,
       isThinking: false,
       tools: m.tools.map((tool) => ({ ...tool, status: "done" as const })),
     }));
     setBusy(false);
-  }, [patchLast]);
+  }, [flushPendingText, patchLast]);
 
   const openConversation = useCallback(async (id: number) => {
     abortRef.current?.abort();
+    discardPendingText();
     setShowHistory(false);
     setPendingImage(null);
     setImageError(null);
@@ -1031,7 +1109,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
         },
       ]);
     }
-  }, [ensureChatHistoryEntry]);
+  }, [discardPendingText, ensureChatHistoryEntry]);
 
   const removeConversation = useCallback(
     async (id: number) => {
@@ -1162,6 +1240,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
       if (busy && !forceNew) return;
       if (forceNew) {
         abortRef.current?.abort();
+        discardPendingText();
         setConversationId(null);
       }
       setBusy(true);
@@ -1199,7 +1278,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
         if (!delegated) setBusy(false);
       }
     },
-    [busy, conversationId, send, t, ensureChatHistoryEntry],
+    [busy, conversationId, discardPendingText, send, t, ensureChatHistoryEntry],
   );
 
   // Handle incoming contextual navigation state (prompt, escalate, subtitleContext, attachedStream).
@@ -1770,7 +1849,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
                   onSelectOption={handleSelectOption}
                   onActionPrompt={handleWidgetActionPrompt}
                   onEscalate={handleWidgetEscalate}
-                  onRetry={() => handleRetryMessage(message)}
+                  onRetry={handleRetryMessage}
                   isBusy={busy}
                 />
               ))}
@@ -2138,7 +2217,7 @@ const MessageBubble = memo(function MessageBubble({
   onSelectOption?: (option: ChatOption, isOther: boolean, isDiscord: boolean) => void;
   onActionPrompt?: (prompt: string) => void;
   onEscalate?: (summary: string) => void;
-  onRetry?: () => void;
+  onRetry?: (message: ChatMessage) => void;
   isBusy?: boolean;
 }) {
   const { t } = useTranslation();
@@ -2326,7 +2405,7 @@ const MessageBubble = memo(function MessageBubble({
       {message.error && (
         <ErrorNotice
           code={message.error}
-          onRetry={canRetry ? onRetry : undefined}
+          onRetry={canRetry && onRetry ? () => onRetry(message) : undefined}
           disabled={Boolean(isBusy)}
         />
       )}
@@ -2415,7 +2494,7 @@ function CopyMessageButton({ text }: { text: string }) {
         type="button"
         onClick={() => void handleCopy()}
         aria-label={t("chat.copyMessage", { defaultValue: "Copy reply" })}
-        className="btn-sm inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-fill px-3 text-footnote font-medium text-label-2 transition-colors hover:bg-fill-2 hover:text-label"
+        className="btn-sm relative inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-fill px-3 text-footnote font-medium text-label-2 transition-colors hover:bg-fill-2 hover:text-label"
       >
         {status === "copied" ? (
           <CheckIcon className="h-3.5 w-3.5 text-positive [stroke-width:2.5]" />
