@@ -20,6 +20,7 @@ from starlette.types import Scope
 from app import __version__
 from app.config import REPO_ROOT, settings
 from app.db import init_db
+from app.errors import StructuredHTTPException
 from app.integrations.base import IntegrationError, close_http_client, load_maintenance_state
 from app.push import ready_poll_loop
 from app.routers import admin, auth, chat, guides, health, push, requests, status, subtitles
@@ -213,6 +214,17 @@ async def integration_error_handler(request: Request, exc: IntegrationError):
     return JSONResponse(
         {"detail": f"Upstream service unavailable: {exc.public_message}"},
         status_code=502,
+    )
+
+
+@app.exception_handler(StructuredHTTPException)
+async def structured_http_exception_handler(
+    _request: Request, exc: StructuredHTTPException
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail, "error_code": exc.error_code},
+        headers=exc.headers,
     )
 
 

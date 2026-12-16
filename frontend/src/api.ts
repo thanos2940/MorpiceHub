@@ -308,6 +308,8 @@ export interface AutoSearchPayload {
 export interface AutoSearchResult {
   ok: boolean;
   status: string;
+  reason_code?: string | null;
+  error_code?: string | null;
   action: string;
   already_existed: boolean;
   has_file?: boolean;
@@ -463,12 +465,28 @@ export interface SubtitleTarget {
 export class ApiError extends Error {
   status: number;
   detail: unknown;
+  errorCode?: string;
 
-  constructor(status: number, detail: unknown) {
+  constructor(status: number, detail: unknown, errorCode?: string) {
     super(typeof detail === "string" ? detail : `Request failed (${status})`);
     this.status = status;
     this.detail = detail;
+    this.errorCode = errorCode;
   }
+}
+
+function extractErrorCode(body: unknown): string | undefined {
+  if (!body || typeof body !== "object") return undefined;
+  const rec = body as Record<string, unknown>;
+  if (typeof rec.error_code === "string" && rec.error_code) return rec.error_code;
+  if (typeof rec.code === "string" && rec.code) return rec.code;
+  const detail = rec.detail;
+  if (detail && typeof detail === "object") {
+    const dRec = detail as Record<string, unknown>;
+    if (typeof dRec.error_code === "string" && dRec.error_code) return dRec.error_code;
+    if (typeof dRec.code === "string" && dRec.code) return dRec.code;
+  }
+  return undefined;
 }
 
 /**
@@ -517,6 +535,7 @@ async function request<T>(
 
   if (!response.ok) {
     let detail: unknown = response.statusText;
+    let errorCode: string | undefined;
     try {
       const body = await response.json();
       // The service worker answers a failed /api call with this shape rather
@@ -524,12 +543,13 @@ async function request<T>(
       if (response.status === 503 && body?.error === "offline") {
         throw new NetworkError();
       }
+      errorCode = extractErrorCode(body);
       detail = body.detail ?? body;
     } catch (error) {
       if (error instanceof NetworkError) throw error;
       /* non-JSON error body */
     }
-    throw new ApiError(response.status, detail);
+    throw new ApiError(response.status, detail, errorCode);
   }
 
   if (response.status === 204) return undefined as T;
@@ -567,17 +587,19 @@ async function claimLogin(): Promise<User | typeof PIN_PENDING> {
 
   if (!response.ok) {
     let detail: unknown = response.statusText;
+    let errorCode: string | undefined;
     try {
       const body = await response.json();
       if (response.status === 503 && body?.error === "offline") {
         throw new NetworkError();
       }
+      errorCode = extractErrorCode(body);
       detail = body.detail ?? body;
     } catch (error) {
       if (error instanceof NetworkError) throw error;
       /* non-JSON error body */
     }
-    throw new ApiError(response.status, detail);
+    throw new ApiError(response.status, detail, errorCode);
   }
 
   return (await response.json()) as User;
@@ -706,6 +728,7 @@ export const api = {
     request<{
       ok: boolean;
       status?: string;
+      reason_code?: string | null;
       message?: string;
       request_id?: number;
       request?: UserRequestItem;
@@ -1267,6 +1290,7 @@ export type ChatWidget =
         speed?: string | null;
         eta?: string | null;
         stuck?: boolean;
+        stuck_reason?: StuckReason | string | null;
         stuck_explanation?: string | null;
         needs_owner?: boolean;
       } | null;

@@ -434,17 +434,17 @@ def test_requests_502_endpoints_return_public_message(
         )
 
     assert r_create.status_code == 502
-    assert "[plex-discover] HTTP 500" in r_create.json()["detail"]
+    assert r_create.json()["error_code"] == "watchlist_add_failed"
     assert "USER_PLEX_SECRET" not in r_create.text
     assert "<html>" not in r_create.text
 
     assert r_remove.status_code == 502
-    assert "[plex-discover] timed out" in r_remove.json()["detail"]
+    assert r_remove.json()["error_code"] == "watchlist_remove_failed"
     assert "USER_PLEX_SECRET" not in r_remove.text
     assert "discover.provider.plex.tv" not in r_remove.text
 
     assert r_rescue.status_code == 502
-    assert "[maintainerr] HTTP 502" in r_rescue.json()["detail"]
+    assert r_rescue.json()["error_code"] == "rescue_failed"
     assert "MAINT_SECRET" not in r_rescue.text
     assert "<html>" not in r_rescue.text
 

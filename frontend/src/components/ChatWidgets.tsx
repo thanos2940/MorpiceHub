@@ -8,9 +8,11 @@ import {
   NetworkError,
   type ChatWidget,
   type QuotaMeter,
+  type StuckReason,
 } from "../api";
 import { useAppConfig } from "../appConfig";
 import { humanEtaLabel } from "../utils/media";
+import { useStuckCopy } from "./StuckNotice";
 import {
   AlertIcon,
   BookmarkIcon,
@@ -52,6 +54,35 @@ function formatResetDate(raw: string | null | undefined, lang: "el" | "en"): str
     month: "short",
     day: "numeric",
   });
+}
+
+function localizeDownloadState(
+  rawState: string | null | undefined,
+  t: (key: string) => string,
+): string {
+  const normalized = (rawState || "").trim().toLowerCase();
+  switch (normalized) {
+    case "downloading":
+      return t("status.stateDownloading");
+    case "stalled":
+      return t("status.stateStalled");
+    case "paused":
+      return t("status.statePaused");
+    case "queued":
+    case "delay":
+      return t("status.stateQueued");
+    case "checking":
+      return t("status.stateChecking");
+    case "seeding":
+      return t("status.stateSeeding");
+    case "completed":
+      return t("status.stateCompleted");
+    case "error":
+    case "warning":
+      return t("status.stateError");
+    default:
+      return t("status.stateDownloading");
+  }
 }
 
 function progressToneClass(used: number, limit: number, exceeded: boolean): string {
@@ -182,6 +213,7 @@ function MediaStatusWidget({
 }) {
   const { t, i18n } = useTranslation();
   const { owner_name: ownerName } = useAppConfig();
+  const getStuckCopy = useStuckCopy();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
 
   const dl = widget.downloading;
@@ -196,7 +228,12 @@ function MediaStatusWidget({
   );
   const hasActions = canWatch || canCheckSubs || canRequest || canSearchAgain;
 
-  const eta = dl?.eta ? humanEtaLabel(dl.eta, lang) ?? dl.eta : null;
+  const eta = dl?.eta ? humanEtaLabel(dl.eta, lang) : null;
+  const dlStateLabel = dl ? localizeDownloadState(dl.status, t) : "";
+  const stuckBlurb =
+    dl && (dl.stuck || dl.stuck_reason || dl.stuck_explanation)
+      ? getStuckCopy(dl.stuck_reason as StuckReason | null | undefined, dl.stuck_explanation).blurb
+      : null;
   const pct = dl ? Math.max(0, Math.min(100, Number(dl.progress_percent || 0))) : 0;
 
   let statusTagClass = "tag-gray";
@@ -254,7 +291,7 @@ function MediaStatusWidget({
         <div className="mt-3.5">
           <div className="flex items-baseline justify-between gap-3 text-footnote">
             <span className="min-w-0 truncate text-label-2">
-              {eta ? t("now.timeLeft", { time: eta }) : dl.status}
+              {eta ? t("now.timeLeft", { time: eta }) : dlStateLabel}
               {dl.speed && <span className="tabular-nums text-label-3"> · {dl.speed}</span>}
             </span>
             <span className="shrink-0 font-semibold tabular-nums text-label">
@@ -267,8 +304,8 @@ function MediaStatusWidget({
             max={100}
             aria-label={t("chat.widgets.progressLabel", { title: widget.title })}
           />
-          {dl.stuck_explanation && (
-            <p className="mt-2 text-footnote text-warning">{dl.stuck_explanation}</p>
+          {stuckBlurb && (
+            <p className="mt-2 text-footnote text-warning">{stuckBlurb}</p>
           )}
           {dl.needs_owner && onEscalate && (
             <button
@@ -480,8 +517,8 @@ function QuotaWatchlistWidget({
       setAnnouncement(t("chat.widgets.removedAnnouncement", { title: item.title }));
     } catch (err) {
       let msg = t("chat.widgets.removeFailed", { title: item.title });
-      if (err instanceof ApiError && typeof err.detail === "string" && err.detail) {
-        msg = err.detail;
+      if (err instanceof ApiError && err.errorCode) {
+        msg = t(`requests.errors.${err.errorCode}`, { defaultValue: msg });
       } else if (err instanceof NetworkError) {
         msg = t("common.offline");
       }
@@ -549,14 +586,16 @@ function QuotaWatchlistWidget({
             const isHeldStatus =
               item.status === "pending_approval" ||
               item.status === "held" ||
-              item.status === "quota_exceeded";
-            const statusTone = isHeldStatus
-              ? "tag-amber"
-              : item.on_server || item.status === "available"
-                ? "tag-green"
-                : item.status === "downloading"
-                  ? "tag-orange"
-                  : "tag-gray";
+              item.status === "quota_exceeded" ||
+              item.status === "watchlist_cap";
+            const statusTone =
+              isHeldStatus || item.status === "stuck"
+                ? "tag-amber"
+                : item.on_server || item.status === "available"
+                  ? "tag-green"
+                  : item.status === "downloading"
+                    ? "tag-orange"
+                    : "tag-gray";
 
             return (
               <li key={itemKey} className="px-3.5 py-2.5">
@@ -653,6 +692,7 @@ function DownloadsWidget({
 }) {
   const { t, i18n } = useTranslation();
   const { owner_name: ownerName } = useAppConfig();
+  const getStuckCopy = useStuckCopy();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
 
   return (
@@ -674,7 +714,15 @@ function DownloadsWidget({
       <ul className="mt-3 space-y-3">
         {widget.items.map((item, idx) => {
           const pct = Math.max(0, Math.min(100, Number(item.progress_percent || 0)));
-          const eta = item.eta ? humanEtaLabel(item.eta, lang) ?? item.eta : null;
+          const eta = item.eta ? humanEtaLabel(item.eta, lang) : null;
+          const stateLabel = localizeDownloadState(item.state, t);
+          const stuckBlurb =
+            item.stuck || item.stuck_reason || item.stuck_explanation
+              ? getStuckCopy(
+                  item.stuck_reason as StuckReason | null | undefined,
+                  item.stuck_explanation,
+                ).blurb
+              : null;
           return (
             <li
               key={`${item.title}-${idx}`}
@@ -685,7 +733,7 @@ function DownloadsWidget({
                   {item.title}
                 </p>
                 <span className={`tag shrink-0 ${item.stuck ? "tag-amber" : "tag-orange"}`}>
-                  {item.stuck ? t("chat.widgets.stuckLabel") : item.state}
+                  {item.stuck ? t("chat.widgets.stuckLabel") : stateLabel}
                 </span>
               </div>
 
@@ -693,7 +741,7 @@ function DownloadsWidget({
                 <span className="min-w-0 truncate text-label-2">
                   {[eta ? t("now.timeLeft", { time: eta }) : null, item.speed]
                     .filter(Boolean)
-                    .join(" · ") || item.state}
+                    .join(" · ") || stateLabel}
                 </span>
                 <span className="shrink-0 font-semibold tabular-nums text-label">
                   {Math.round(pct)}%
@@ -707,8 +755,8 @@ function DownloadsWidget({
                 aria-label={`${item.title} ${Math.round(pct)}%`}
               />
 
-              {item.stuck_explanation && (
-                <p className="mt-2 text-footnote text-warning">{item.stuck_explanation}</p>
+              {stuckBlurb && (
+                <p className="mt-2 text-footnote text-warning">{stuckBlurb}</p>
               )}
 
               {item.needs_owner && onEscalate && (

@@ -277,12 +277,24 @@ export default function RequestsPage() {
         title: t("requests.rescuedTitle"),
         message: t("requests.rescuedToast", { title: item.title }),
       });
-    } catch {
+    } catch (err: unknown) {
+      const errorCode = err instanceof ApiError ? err.errorCode : undefined;
+      const errMsg =
+        err instanceof NetworkError
+          ? t("common.offline")
+          : errorCode
+            ? t(`requests.errors.${errorCode}`, { defaultValue: t("requests.rescueFailedToast") })
+            : t("requests.rescueFailedToast");
       setToast({
         id: `rescue-err-${Date.now()}-${item.media_server_id}`,
         type: "error",
         title: t("common.error"),
-        message: t("requests.rescueFailedToast"),
+        message: errMsg,
+        diagnostic: errorCode
+          ? { code: errorCode }
+          : err instanceof ApiError
+            ? { code: err.status }
+            : undefined,
       });
     } finally {
       setRescuingIds((prev) => ({ ...prev, [key]: false }));
@@ -365,7 +377,18 @@ export default function RequestsPage() {
       }
       if (res.ok || res.status === "success") {
         const isCreatedNew = Boolean(res.created_new || (!res.already_existed && res.action?.includes("added")));
-        const cmd = res.command_name || (res.media_type === "movie" ? "MoviesSearch" : "SeriesSearch");
+        const actionLabel =
+          res.command_name === "EpisodeSearch" || episode != null
+            ? t("requests.actions.episodeSearch")
+            : res.command_name === "SeasonSearch" || season != null
+              ? t("requests.actions.seasonSearch")
+              : (res.media_type ?? mediaType) === "movie" || res.command_name === "MoviesSearch"
+                ? t("requests.actions.movieSearch")
+                : t("requests.actions.seriesSearch");
+        const reasonKey = res.reason_code ? `requests.reasons.${res.reason_code}` : null;
+        const fallbackMsg = isCreatedNew
+          ? t("requests.kickstartCreated")
+          : t("requests.kickstartDispatched");
 
         setToast({
           id: `${Date.now()}-${id}`,
@@ -373,66 +396,71 @@ export default function RequestsPage() {
           title: isCreatedNew
             ? t("requests.kickstartCreatedTitle")
             : t("requests.kickstartExistingTitle"),
-          message:
-            res.message ||
-            (isCreatedNew
-              ? t("requests.kickstartCreated")
-              : t("requests.kickstartDispatched")),
+          message: reasonKey ? t(reasonKey, { defaultValue: fallbackMsg }) : fallbackMsg,
           badge: isCreatedNew
             ? t("requests.createdNewBadge")
             : t("requests.existingBadge"),
-          commandName: cmd,
+          actionLabel,
           createdNew: isCreatedNew,
           monitored: true,
         });
         void fetchRequests();
-      } else if (res.blocked_by_limit || res.status === "quota_exceeded") {
+      } else if (
+        res.blocked_by_limit ||
+        res.status === "quota_exceeded" ||
+        res.reason_code === "quota_exceeded"
+      ) {
         setToast({
           id: `${Date.now()}-${id}`,
           type: "warning",
           title: t("requests.quotaBannerTitle"),
-          message: res.message || t("requests.quotaBannerBody"),
+          message: t("requests.quotaBannerBody"),
         });
-      } else if (res.status === "watchlist_only") {
+      } else if (res.status === "watchlist_only" || res.reason_code === "watchlist_only") {
         setToast({
           id: `${Date.now()}-${id}`,
           type: "info",
           title: t("requests.watchlistOnlyTitle"),
-          message: res.message,
+          message: t("requests.reasons.watchlist_only"),
         });
       } else {
+        const code = res.error_code || res.reason_code || undefined;
+        const localizedErr = code
+          ? t(`requests.errors.${code}`, { defaultValue: t("requests.errors.auto_search_failed") })
+          : t("requests.errors.auto_search_failed");
         setToast({
           id: `${Date.now()}-${id}`,
           type: "error",
           title: t("requests.kickstartFailedTitle"),
-          message: res.message || t("requests.autoSearchFailed", { title, error: res.status }),
-          diagnostic: `Status: ${res.status}`,
+          message: t("requests.autoSearchFailed", { title, error: localizedErr }),
+          diagnostic: code ? { code } : undefined,
         });
       }
     } catch (err: unknown) {
       console.error("Auto-search error:", err);
-      let diagnosticDetail = "";
-      let diagnosticCode: string | number | undefined;
+      let localizedErr = t("requests.errors.auto_search_failed");
+      let diagnostic: { code?: string | number; detail?: string } | undefined;
 
       if (err instanceof ApiError) {
-        diagnosticCode = err.status;
-        diagnosticDetail = typeof err.detail === "string" ? err.detail : JSON.stringify(err.detail);
+        if (err.errorCode) {
+          localizedErr = t(`requests.errors.${err.errorCode}`, {
+            defaultValue: t("requests.errors.auto_search_failed"),
+          });
+          diagnostic = { code: err.errorCode };
+        } else {
+          diagnostic = { code: err.status };
+        }
       } else if (err instanceof NetworkError) {
-        diagnosticCode = "OFFLINE";
-        diagnosticDetail = t("common.offline");
-      } else {
-        diagnosticDetail = err instanceof Error ? err.message : String(err);
+        localizedErr = t("common.offline");
+        diagnostic = { detail: t("common.offline") };
       }
 
       setToast({
         id: `${Date.now()}-${id}`,
         type: "error",
         title: t("requests.kickstartFailedTitle"),
-        message: t("requests.autoSearchFailed", { title, error: diagnosticDetail || t("common.error") }),
-        diagnostic: {
-          code: diagnosticCode,
-          detail: diagnosticDetail,
-        },
+        message: t("requests.autoSearchFailed", { title, error: localizedErr }),
+        diagnostic,
       });
     } finally {
       setAutoSearchingKeys((prev) => ({ ...prev, [id]: false }));
@@ -454,39 +482,50 @@ export default function RequestsPage() {
         setQuota(res.quota);
       }
       setRequestedKeys((prev) => ({ ...prev, [candidate.rating_key]: true }));
-      if (res.quota_exceeded && res.limit_message) {
+      if (res.quota_exceeded || res.reason_code === "quota_exceeded") {
         setToast({
           id: `${Date.now()}-${candidate.rating_key}`,
           type: "warning",
           title: t("requests.requestQuotaTitle"),
-          message: res.limit_message,
+          message: t("requests.reasons.quota_exceeded"),
         });
       } else {
+        const successMsg =
+          res.reason_code === "already_available"
+            ? t("requests.reasons.already_available")
+            : t("requests.requestSuccess");
         setToast({
           id: `${Date.now()}-${candidate.rating_key}`,
           type: "success",
           title: t("requests.requestCreatedTitle"),
-          message: res.message || t("requests.requestSuccess"),
+          message: successMsg,
           badge: t("requests.watchlistBadge"),
         });
       }
       void fetchRequests();
     } catch (err: unknown) {
       console.error("Create request failed:", err);
-      let diagnosticDetail = "";
+      let localizedErr = t("requests.failedToRequest");
+      let diagnostic: { code?: string | number; detail?: string } | undefined;
       if (err instanceof ApiError) {
-        diagnosticDetail = typeof err.detail === "string" ? err.detail : JSON.stringify(err.detail);
+        if (err.errorCode) {
+          localizedErr = t(`requests.errors.${err.errorCode}`, {
+            defaultValue: t("requests.failedToRequest"),
+          });
+          diagnostic = { code: err.errorCode };
+        } else {
+          diagnostic = { code: err.status };
+        }
       } else if (err instanceof NetworkError) {
-        diagnosticDetail = t("common.offline");
-      } else {
-        diagnosticDetail = err instanceof Error ? err.message : String(err);
+        localizedErr = t("common.offline");
+        diagnostic = { detail: t("common.offline") };
       }
       setToast({
         id: `${Date.now()}-${candidate.rating_key}`,
         type: "error",
         title: t("requests.requestFailedTitle"),
-        message: t("requests.failedToRequest"),
-        diagnostic: diagnosticDetail,
+        message: localizedErr,
+        diagnostic,
       });
     } finally {
       setRequestingKeys((prev) => ({ ...prev, [candidate.rating_key]: false }));
@@ -535,14 +574,25 @@ export default function RequestsPage() {
       });
       void fetchRequests();
     } catch (err) {
+      const errorCode = err instanceof ApiError ? err.errorCode : undefined;
+      const errMsg =
+        err instanceof NetworkError
+          ? t("common.offline")
+          : errorCode
+            ? t(`requests.errors.${errorCode}`, {
+                defaultValue: t("requests.watchlistRemoveFailed"),
+              })
+            : t("requests.watchlistRemoveFailed");
       setToast({
         id: `wl-rm-err-${Date.now()}-${ratingKey}`,
         type: "error",
         title: t("common.error"),
-        message:
-          err instanceof ApiError && typeof err.detail === "string" && err.detail
-            ? err.detail
-            : t("requests.watchlistRemoveFailed"),
+        message: errMsg,
+        diagnostic: errorCode
+          ? { code: errorCode }
+          : err instanceof ApiError
+            ? { code: err.status }
+            : undefined,
       });
     } finally {
       setRemovingWatchlistKeys((prev) => ({ ...prev, [ratingKey]: false }));

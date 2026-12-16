@@ -447,7 +447,7 @@ class RadarrClient(ArrClient):
     ) -> dict[str, Any]:
         """Trigger auto search for an existing movie, or add only when allow_add=True."""
         if not self.configured:
-            raise IntegrationError(self.name, "Radarr is not configured on this server.")
+            raise IntegrationError(self.name, "Media search service is not configured on this server.")
 
         library_movie = None
         candidate = None
@@ -518,6 +518,7 @@ class RadarrClient(ArrClient):
             return {
                 "ok": True,
                 "status": "searched_existing",
+                "reason_code": "search_dispatched" if search_now else "already_in_library",
                 "action": "searched_existing",
                 "already_existed": True,
                 "movie_id": movie_id,
@@ -528,20 +529,21 @@ class RadarrClient(ArrClient):
                 "search_initiated": search_now,
                 "command": cmd,
                 "message": (
-                    f"Movie '{library_movie.get('title')}' already exists in Radarr. Initiated search."
+                    f"Movie '{library_movie.get('title')}' is already in the library. Initiated search."
                     if search_now
-                    else f"Movie '{library_movie.get('title')}' already exists in Radarr."
+                    else f"Movie '{library_movie.get('title')}' is already in the library."
                 ),
             }
 
         if not candidate:
-            msg = f"Movie not found on Radarr lookup for {term or tmdb_id}"
+            msg = f"Movie not found on lookup for {term or tmdb_id}"
             raise IntegrationError(self.name, msg, public_message=msg)
 
         if not allow_add:
             return {
                 "ok": False,
                 "not_in_library": True,
+                "reason_code": "watchlist_only",
                 "already_existed": False,
                 "search_initiated": False,
                 "title": (candidate or {}).get("title") or term,
@@ -552,13 +554,13 @@ class RadarrClient(ArrClient):
         if not quality_profile_id:
             profiles = await self.get_quality_profiles()
             if not profiles:
-                raise IntegrationError(self.name, "No quality profile configured in Radarr.")
+                raise IntegrationError(self.name, "No quality profile configured.")
             quality_profile_id = profiles[0]["id"]
 
         if not root_folder_path:
             root_folders = await self.get_root_folders()
             if not root_folders:
-                raise IntegrationError(self.name, "No root folder configured in Radarr.")
+                raise IntegrationError(self.name, "No root folder configured.")
             root_folder_path = root_folders[0]["path"]
 
         tag_ids = await self._category_tags_for_candidate(candidate, media_type="movie")
@@ -588,6 +590,7 @@ class RadarrClient(ArrClient):
         return {
             "ok": True,
             "status": "added_and_searched" if search_now else "added",
+            "reason_code": "added_and_searched" if search_now else "added_to_library",
             "action": "added_and_searched" if search_now else "added",
             "already_existed": False,
             "movie_id": movie_id,
@@ -598,9 +601,9 @@ class RadarrClient(ArrClient):
             "search_initiated": search_now,
             "command": cmd,
             "message": (
-                f"Added '{title_str}' to Radarr and initiated search."
+                f"Added '{title_str}' to the library and initiated search."
                 if search_now
-                else f"Added '{title_str}' to Radarr."
+                else f"Added '{title_str}' to the library."
             ),
         }
 
@@ -757,7 +760,7 @@ class SonarrClient(ArrClient):
     ) -> dict[str, Any]:
         """Trigger auto search for an existing series, or add only when allow_add=True."""
         if not self.configured:
-            raise IntegrationError(self.name, "Sonarr is not configured on this server.")
+            raise IntegrationError(self.name, "Media search service is not configured on this server.")
 
         library_series = None
         candidate = None
@@ -829,7 +832,7 @@ class SonarrClient(ArrClient):
 
             cmd = None
             action = "searched_existing"
-            msg = f"Series '{library_series.get('title')}' already exists in Sonarr."
+            msg = f"Series '{library_series.get('title')}' is already in the library."
             if search_now:
                 if episode is not None:
                     episodes = await self.get_episodes(series_id, season_number=season)
@@ -844,28 +847,29 @@ class SonarrClient(ArrClient):
                                 pass
                         cmd = await self.search_episodes([target_ep["id"]])
                         action = "searched_existing_episode"
-                        msg = f"Initiated search for S{ep_season:02d}E{episode:02d} of '{library_series.get('title')}' on Sonarr."
+                        msg = f"Initiated search for S{ep_season:02d}E{episode:02d} of '{library_series.get('title')}'."
                     elif season is not None:
                         cmd = await self.search_season(series_id, season)
                         action = "searched_existing_season"
-                        msg = f"Episode {episode} not found; initiated season {season} search for '{library_series.get('title')}' on Sonarr."
+                        msg = f"Episode {episode} not found; initiated season {season} search for '{library_series.get('title')}'."
                     else:
                         cmd = await self.search_series(series_id)
                         action = "searched_existing_series"
-                        msg = f"Episode {episode} not found; initiated series search for '{library_series.get('title')}' on Sonarr."
+                        msg = f"Episode {episode} not found; initiated series search for '{library_series.get('title')}'."
                 elif season is not None:
                     cmd = await self.search_season(series_id, season)
                     action = "searched_existing_season"
-                    msg = f"Initiated search for season {season} of '{library_series.get('title')}' on Sonarr."
+                    msg = f"Initiated search for season {season} of '{library_series.get('title')}'."
                 else:
                     cmd = await self.search_series(series_id)
                     action = "searched_existing_series"
-                    msg = f"Initiated search for series '{library_series.get('title')}' on Sonarr."
+                    msg = f"Initiated search for series '{library_series.get('title')}'."
 
             has_file = bool((library_series.get("statistics") or {}).get("episodeFileCount", 0) > 0)
             return {
                 "ok": True,
                 "status": "searched_existing",
+                "reason_code": "search_dispatched" if search_now else "already_in_library",
                 "action": action,
                 "already_existed": True,
                 "series_id": series_id,
@@ -881,13 +885,14 @@ class SonarrClient(ArrClient):
             }
 
         if not candidate:
-            msg = f"Series not found on Sonarr lookup for {term or tvdb_id}"
+            msg = f"Series not found on lookup for {term or tvdb_id}"
             raise IntegrationError(self.name, msg, public_message=msg)
 
         if not allow_add:
             return {
                 "ok": False,
                 "not_in_library": True,
+                "reason_code": "watchlist_only",
                 "already_existed": False,
                 "search_initiated": False,
                 "title": (candidate or {}).get("title") or term,
@@ -898,13 +903,13 @@ class SonarrClient(ArrClient):
         if not quality_profile_id:
             profiles = await self.get_quality_profiles()
             if not profiles:
-                raise IntegrationError(self.name, "No quality profile configured in Sonarr.")
+                raise IntegrationError(self.name, "No quality profile configured.")
             quality_profile_id = profiles[0]["id"]
 
         if not root_folder_path:
             root_folders = await self.get_root_folders()
             if not root_folders:
-                raise IntegrationError(self.name, "No root folder configured in Sonarr.")
+                raise IntegrationError(self.name, "No root folder configured.")
             root_folder_path = root_folders[0]["path"]
 
         tag_ids = await self._category_tags_for_candidate(candidate, media_type="show")
@@ -940,7 +945,7 @@ class SonarrClient(ArrClient):
         action = "added_and_searched" if search_now else "added"
 
         title_str = (new_series.get("title") if isinstance(new_series, dict) else None) or candidate.get("title")
-        msg = f"Added '{title_str}' to Sonarr and initiated search." if search_now else f"Added '{title_str}' to Sonarr."
+        msg = f"Added '{title_str}' to the library and initiated search." if search_now else f"Added '{title_str}' to the library."
 
         if search_now and series_id:
             if episode is not None:
@@ -950,23 +955,24 @@ class SonarrClient(ArrClient):
                     ep_season = target_ep.get("seasonNumber", season or 1)
                     cmd = await self.search_episodes([target_ep["id"]])
                     action = "added_and_searched_episode"
-                    msg = f"Added '{title_str}' (S{ep_season:02d}E{episode:02d}) to Sonarr and initiated search."
+                    msg = f"Added '{title_str}' (S{ep_season:02d}E{episode:02d}) to the library and initiated search."
                 elif season is not None:
                     cmd = await self.search_season(series_id, season)
                     action = "added_and_searched_season"
-                    msg = f"Added '{title_str}' (Season {season}) to Sonarr and initiated search."
+                    msg = f"Added '{title_str}' (Season {season}) to the library and initiated search."
                 else:
                     cmd = {"name": "SeriesSearch", "trigger": "addOptions"}
             elif season is not None:
                 cmd = await self.search_season(series_id, season)
                 action = "added_and_searched_season"
-                msg = f"Added '{title_str}' (Season {season}) to Sonarr and initiated search."
+                msg = f"Added '{title_str}' (Season {season}) to the library and initiated search."
             else:
                 cmd = {"name": "SeriesSearch", "trigger": "addOptions"}
 
         return {
             "ok": True,
             "status": "added_and_searched" if search_now else "added",
+            "reason_code": "added_and_searched" if search_now else "added_to_library",
             "action": action,
             "already_existed": False,
             "series_id": series_id,

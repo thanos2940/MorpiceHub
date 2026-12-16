@@ -25,6 +25,7 @@ from sqlmodel import Session, col, desc, select
 from app.auth.deps import get_current_user
 from app.config import settings
 from app.db import get_session
+from app.errors import StructuredHTTPException
 from app.integrations.arr import arr_poster as _arr_poster
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
@@ -825,17 +826,25 @@ async def rescue_leaving_soon(
 ) -> dict[str, Any]:
     """Save an item from Maintainerr's upcoming deletion list."""
     if not maintainerr.configured:
-        raise HTTPException(
+        raise StructuredHTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Maintainerr is not configured on this server.",
+            error_code="cleanup_service_not_configured",
+            detail="Cleanup protection is not configured on this server.",
         )
     try:
         res = await maintainerr.rescue_item(payload.media_server_id, payload.collection_id)
     except IntegrationError as exc:
-        log.warning("Failed to rescue item in Maintainerr: %s", exc)
-        raise HTTPException(
+        log.warning(
+            "Maintainerr rescue failed for user %s (media=%s, collection=%s): %s",
+            user.username,
+            payload.media_server_id,
+            payload.collection_id,
+            exc,
+        )
+        raise StructuredHTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to rescue item in Maintainerr: {exc.public_message}",
+            error_code="rescue_failed",
+            detail="Could not save this title right now.",
         ) from exc
 
     resolved_title = (payload.title or "").strip() or None
@@ -974,35 +983,32 @@ async def remove_watchlist_item(
     """Remove an item from the caller's Plex Watchlist (including completed items) to free slots."""
     rk = (payload.rating_key or "").strip()
     if not rk:
-        raise HTTPException(
+        raise StructuredHTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="invalid_rating_key",
             detail="Missing or invalid rating_key",
         )
     plex_token = decrypt_token(user.plex_token_encrypted)
     if not plex_token:
-        raise HTTPException(
+        raise StructuredHTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="plex_token_missing",
             detail="Plex auth token is missing or rotated. Please re-login.",
         )
 
     try:
         await plex_discover.remove_from_watchlist(rk, plex_token)
-    except IntegrationError as exc:
-        log.warning("Failed to remove watchlist item %s for %s: %s", rk, user.username, exc)
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to remove from watchlist: {exc.public_message}",
-        ) from exc
     except Exception as exc:
-        log.warning(
-            "Failed to remove watchlist item %s for %s: %s",
+        log.error(
+            "Failed to remove rating_key=%s from Plex watchlist for user %s: %s",
             rk,
             user.username,
             redact_secrets(str(exc)),
         )
-        raise HTTPException(
+        raise StructuredHTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Failed to remove from watchlist",
+            error_code="watchlist_remove_failed",
+            detail="Failed to remove from watchlist.",
         ) from exc
 
     audits = list(
@@ -1625,8 +1631,9 @@ async def create_request(
 ) -> dict[str, Any]:
     """Submit a media request by adding it to user's Plex Watchlist and audit trail."""
     if not getattr(user, "can_request", True):
-        raise HTTPException(
+        raise StructuredHTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
+            error_code="requests_disabled",
             detail=(
                 "Τα αιτήματα έχουν απενεργοποιηθεί για τον λογαριασμό σου."
                 if user.locale == "el"
@@ -1635,14 +1642,16 @@ async def create_request(
         )
     plex_token = decrypt_token(user.plex_token_encrypted)
     if not plex_token:
-        raise HTTPException(
+        raise StructuredHTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="plex_token_missing",
             detail="Plex auth token is missing or rotated. Please re-login.",
         )
 
     if not payload.rating_key or not payload.rating_key.strip():
-        raise HTTPException(
+        raise StructuredHTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="invalid_rating_key",
             detail="Missing or invalid rating_key",
         )
 
@@ -1650,9 +1659,10 @@ async def create_request(
         await plex_discover.add_to_watchlist(payload.rating_key, plex_token)
     except IntegrationError as exc:
         log.error("Failed to add to Plex watchlist for user %s: %s", user.username, exc)
-        raise HTTPException(
+        raise StructuredHTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to add to Plex watchlist: {exc.public_message}",
+            error_code="watchlist_add_failed",
+            detail="Failed to add to Plex watchlist.",
         ) from exc
     except Exception as exc:
         log.error(
@@ -1660,9 +1670,10 @@ async def create_request(
             user.username,
             redact_secrets(str(exc)),
         )
-        raise HTTPException(
+        raise StructuredHTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Failed to add to Plex watchlist",
+            error_code="watchlist_add_failed",
+            detail="Failed to add to Plex watchlist.",
         ) from exc
 
     detail_obj = {"note": "Added to Plex Watchlist"}
@@ -1718,9 +1729,16 @@ async def create_request(
                 "from your watchlist (or when your limit resets)."
             )
 
+    reason_code = (
+        "quota_exceeded"
+        if quota_exceeded
+        else ("already_available" if is_available else "watchlist_submitted")
+    )
+
     return {
         "ok": True,
         "status": "ok",
+        "reason_code": reason_code,
         "message": "Request submitted to Plex Watchlist",
         "request_id": audit.id,
         "request": {
@@ -1887,8 +1905,9 @@ async def _check_auto_search_allowed(
         except Exception:  # noqa: BLE001
             pass
 
-    raise HTTPException(
+    raise StructuredHTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
+        error_code="not_owner_request",
         detail=(
             "Αυτός ο τίτλος δεν ανήκει στα αιτήματά σου. Πρόσθεσέ τον μέσω της Plex Watchlist σου."
             if user.locale == "el"
@@ -1917,8 +1936,9 @@ async def trigger_auto_search(
 ) -> dict[str, Any]:
     """Trigger auto-search in Radarr/Sonarr for items already in the library."""
     if not getattr(user, "can_request", True):
-        raise HTTPException(
+        raise StructuredHTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
+            error_code="requests_disabled",
             detail=(
                 "Τα αιτήματα έχουν απενεργοποιηθεί για τον λογαριασμό σου."
                 if user.locale == "el"
@@ -1940,9 +1960,10 @@ async def trigger_auto_search(
     try:
         if resolved_type == "movie":
             if not radarr.configured:
-                raise HTTPException(
+                raise StructuredHTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="Radarr is not configured on this server.",
+                    error_code="search_service_not_configured",
+                    detail="Media search service is not configured on this server.",
                 )
             await _check_auto_search_allowed(
                 user, session, radarr, "movie", payload, plex_token
@@ -1963,9 +1984,10 @@ async def trigger_auto_search(
             audit_ext_id = str(res.get("movie_id") or payload.rating_key or "")
         else:
             if not sonarr.configured:
-                raise HTTPException(
+                raise StructuredHTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="Sonarr is not configured on this server.",
+                    error_code="search_service_not_configured",
+                    detail="Media search service is not configured on this server.",
                 )
             await _check_auto_search_allowed(
                 user, session, sonarr, "show", payload, plex_token
@@ -2019,6 +2041,8 @@ async def trigger_auto_search(
             return {
                 "ok": False,
                 "status": status_str,
+                "reason_code": "quota_exceeded" if blocked_by_limit else "watchlist_only",
+                "error_code": "quota_exceeded" if blocked_by_limit else "watchlist_only",
                 "blocked_by_limit": blocked_by_limit,
                 "quota": limit_summary,
                 "created_new": False,
@@ -2073,8 +2097,9 @@ async def trigger_auto_search(
         except Exception as db_exc:
             session.rollback()
             log.error("Failed to commit RequestAudit during auto-search: %s", db_exc)
-            raise HTTPException(
+            raise StructuredHTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
+                error_code="audit_save_failed",
                 detail="Auto search failed: database error during request logging",
             ) from db_exc
 
@@ -2093,6 +2118,11 @@ async def trigger_auto_search(
         already_existed = bool(res.get("already_existed"))
         created_new = (not already_existed) if is_ok else False
         command_sent = bool(res.get("search_initiated")) if is_ok else False
+        reason_code = res.get("reason_code") or (
+            ("added_and_searched" if created_new else "search_dispatched")
+            if is_ok
+            else "auto_search_failed"
+        )
 
         if hasattr(build_availability_index, "cache_clear"):
             build_availability_index.cache_clear()
@@ -2100,6 +2130,8 @@ async def trigger_auto_search(
         return {
             # PROJECT.md contract fields
             "status": "success" if is_ok else "error",
+            "reason_code": reason_code,
+            "error_code": None if is_ok else "auto_search_failed",
             "created_new": created_new,
             "command_sent": command_sent,
             "command_name": cmd_name if is_ok else None,
@@ -2110,7 +2142,7 @@ async def trigger_auto_search(
             "already_existed": already_existed,
             "has_file": has_file,
             "search_initiated": command_sent,
-            "message": res.get("message") or res.get("error") or (
+            "message": res.get("message") or (
                 "Movie is monitored and auto-search dispatched."
                 if media_kind == "movie"
                 else "Series is monitored and auto-search dispatched."
@@ -2126,22 +2158,31 @@ async def trigger_auto_search(
     except HTTPException:
         raise
     except NotConfigured as exc:
-        svc = getattr(exc, "service", "Service").capitalize()
-        raise HTTPException(
+        log.warning(
+            "Auto-search service not configured (%s) for %s: %s",
+            getattr(exc, "service", "unknown"),
+            payload.title,
+            exc,
+        )
+        raise StructuredHTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"{svc} is not configured on this server.",
+            error_code="search_service_not_configured",
+            detail="Media search service is not configured on this server.",
         ) from exc
     except IntegrationError as exc:
         log.warning("Integration error during auto-search for %s: %s", payload.title, exc)
-        if "not configured" in str(exc).lower():
-            svc = getattr(exc, "service", "Service").capitalize()
-            raise HTTPException(
+        exc_lower = str(exc).lower()
+        if "not configured" in exc_lower:
+            raise StructuredHTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"{svc} is not configured on this server.",
+                error_code="search_service_not_configured",
+                detail="Media search service is not configured on this server.",
             ) from exc
-        raise HTTPException(
+        err_code = "title_not_found" if "not found" in exc_lower else "auto_search_failed"
+        raise StructuredHTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Auto search failed: {exc.public_message}",
+            error_code=err_code,
+            detail="Auto search failed.",
         ) from exc
     except Exception as exc:
         log.exception(
@@ -2150,13 +2191,15 @@ async def trigger_auto_search(
             redact_secrets(str(exc)),
         )
         if "not configured" in str(exc).lower():
-            raise HTTPException(
+            raise StructuredHTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Auto search failed: service is not configured on this server.",
+                error_code="search_service_not_configured",
+                detail="Media search service is not configured on this server.",
             ) from exc
-        raise HTTPException(
+        raise StructuredHTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Auto search failed: upstream service error",
+            error_code="auto_search_failed",
+            detail="Auto search failed.",
         ) from exc
 
 
@@ -2343,8 +2386,9 @@ async def cancel_request(
     # If the request was a direct watchlist item (wl-<rating_key>)
     if request_id.startswith("wl-"):
         if not plex_token:
-            raise HTTPException(
+            raise StructuredHTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
+                error_code="plex_token_missing",
                 detail="Plex auth token is missing or rotated. Please re-login.",
             )
         rating_key = request_id.removeprefix("wl-")
@@ -2361,21 +2405,17 @@ async def cancel_request(
                 session.add(a)
             session.commit()
             return {"ok": True, "id": request_id, "status": "cancelled"}
-        except IntegrationError as exc:
-            log.warning("Failed to remove watchlist item %s on cancel: %s", rating_key, exc)
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Failed to remove from watchlist: {exc.public_message}",
-            ) from exc
         except Exception as exc:
-            log.warning(
-                "Failed to remove watchlist item %s on cancel: %s",
+            log.error(
+                "Failed to remove rating_key=%s from Plex watchlist during cancel for user %s: %s",
                 rating_key,
+                user.username,
                 redact_secrets(str(exc)),
             )
-            raise HTTPException(
+            raise StructuredHTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Failed to remove from watchlist",
+                error_code="watchlist_remove_failed",
+                detail="Failed to remove from watchlist.",
             ) from exc
 
     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Request not found.")
