@@ -6,6 +6,7 @@ import { haptic } from "../utils/haptics";
 import { AlertIcon, Spinner, XIcon } from "./Icons";
 
 const EXIT_MS = 300;
+const SNAP_BACK_FALLBACK_MS = 500;
 const DISMISS_DISTANCE = 110;
 const DISMISS_VELOCITY = 0.55; // px per ms
 let activeSheetCount = 0;
@@ -60,6 +61,14 @@ export function Sheet({
   const drag = useRef<{ startY: number; lastY: number; lastT: number; velocity: number } | null>(
     null,
   );
+  const snapBackCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      snapBackCleanupRef.current?.();
+      snapBackCleanupRef.current = null;
+    };
+  }, []);
 
   // Keep the sheet mounted through its exit animation.
   useEffect(() => {
@@ -147,6 +156,8 @@ export function Sheet({
     if ((event.target as HTMLElement).closest("button, a, input")) return;
     const panel = panelRef.current;
     if (!panel) return;
+    snapBackCleanupRef.current?.();
+    snapBackCleanupRef.current = null;
     event.currentTarget.setPointerCapture(event.pointerId);
     drag.current = {
       startY: event.clientY,
@@ -176,6 +187,8 @@ export function Sheet({
     const panel = panelRef.current;
     drag.current = null;
     if (!state || !panel) return;
+    snapBackCleanupRef.current?.();
+    snapBackCleanupRef.current = null;
     const dy = event.clientY - state.startY;
     if (dy > DISMISS_DISTANCE || (dy > 20 && state.velocity > DISMISS_VELOCITY)) {
       // Hand the current offset to the exit animation so it continues from
@@ -187,6 +200,31 @@ export function Sheet({
       onClose();
       return;
     }
+    if (dy === 0 || !panel.style.transform) {
+      panel.style.transition = "";
+      panel.style.transform = "";
+      return;
+    }
+    const clearInlineStyles = () => {
+      cleanup();
+      panel.style.transform = "";
+      panel.style.transition = "";
+    };
+    const onTransitionEnd = (ev: TransitionEvent) => {
+      if (ev.target === panel && ev.propertyName === "transform") {
+        clearInlineStyles();
+      }
+    };
+    const fallbackTimer = window.setTimeout(clearInlineStyles, SNAP_BACK_FALLBACK_MS);
+    const cleanup = () => {
+      panel.removeEventListener("transitionend", onTransitionEnd);
+      window.clearTimeout(fallbackTimer);
+      if (snapBackCleanupRef.current === cleanup) {
+        snapBackCleanupRef.current = null;
+      }
+    };
+    snapBackCleanupRef.current = cleanup;
+    panel.addEventListener("transitionend", onTransitionEnd);
     panel.style.transition = "transform 0.45s cubic-bezier(0.32, 0.72, 0, 1)";
     panel.style.transform = "translateY(0)";
   };
