@@ -15,6 +15,7 @@ import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useNavigationType } from "react-router-dom";
 
 import { SPRING_SNAPPY } from "../components/Motion";
+import { Toast, type ToastData } from "../components/Toast";
 
 import {
   api,
@@ -444,6 +445,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
   const [attachedStream, setAttachedStream] = useState<PlaybackSession | null>(null);
   const [pendingImage, setPendingImage] = useState<PendingImage | null>(null);
   const [imageError, setImageError] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastData | null>(null);
   const userDetachedRef = useRef(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -1060,10 +1062,15 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
         if (id === conversationId) startNewChat();
         await loadHistory();
       } catch {
-        /* ignore */
+        setToast({
+          id: `delete-chat-${id}-${Date.now()}`,
+          type: "error",
+          title: t("chat.deleteFailedTitle"),
+          message: t("chat.deleteFailedMessage"),
+        });
       }
     },
-    [conversationId, loadHistory, startNewChat],
+    [conversationId, loadHistory, startNewChat, t],
   );
 
   const resolveConfirmation = useCallback(
@@ -1946,6 +1953,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
           )}
         </form>
       </div>
+      <Toast toast={toast} onClose={() => setToast(null)} />
     </div>
   );
 }

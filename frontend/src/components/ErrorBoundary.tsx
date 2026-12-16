@@ -97,7 +97,7 @@ export default class ErrorBoundary extends Component<Props, State> {
       : copy.reload;
 
     return (
-      <div className="flex min-h-0 flex-1 items-center justify-center p-6 pt-[calc(var(--safe-top)+24px)]">
+      <div className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-6 pt-[calc(var(--safe-top)+24px)] pb-[calc(max(var(--tabbar-space),var(--safe-bottom))_+_24px)]">
         <div className="flex w-full max-w-sm flex-col items-center text-center">
           <span className="flex h-16 w-16 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
             <AlertIcon className="h-8 w-8" />

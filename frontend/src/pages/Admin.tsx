@@ -22,15 +22,20 @@ import {
 } from "../api";
 import {
   AlertIcon,
+  BookmarkIcon,
   ChatIcon,
   CheckIcon,
+  DownloadIcon,
   FilmIcon,
   FlameIcon,
+  HistoryIcon,
   PlayIcon,
   SendIcon,
+  SlidersIcon,
   Spinner,
   XIcon,
 } from "../components/Icons";
+import { EmptyState } from "../components/EmptyState";
 import { BarButton, NavBar } from "../components/NavBar";
 import { PullToRefresh } from "../components/PullToRefresh";
 import { AdminCardSkeleton, RowsSkeleton } from "../components/Skeleton";
@@ -877,7 +882,12 @@ export default function AdminPage() {
                 </div>
 
                 {filteredEscalations.length === 0 ? (
-                  <Empty text={t("admin.noEscalations")} />
+                  <EmptyState
+                    framed
+                    icon={<ChatIcon className="h-7 w-7" />}
+                    title={t("admin.noEscalations")}
+                    blurb={t("admin.noEscalationsBlurb")}
+                  />
                 ) : (
                   <div className="stagger space-y-3">
                     {filteredEscalations.map((item) => (
@@ -987,9 +997,20 @@ export default function AdminPage() {
             {tab === "approvals" && (
               <div className="stagger space-y-3">
                 {!approvalsConfigured ? (
-                  <Empty text={t("admin.ops.pulsarrNotConfigured")} />
+                  <EmptyState
+                    framed
+                    tone="amber"
+                    icon={<AlertIcon className="h-7 w-7" />}
+                    title={t("admin.ops.pulsarrNotConfigured")}
+                    blurb={t("admin.ops.pulsarrNotConfiguredBlurb")}
+                  />
                 ) : approvals.length === 0 ? (
-                  <Empty text={t("admin.ops.noApprovals")} />
+                  <EmptyState
+                    framed
+                    icon={<CheckIcon className="h-7 w-7" />}
+                    title={t("admin.ops.noApprovals")}
+                    blurb={t("admin.ops.noApprovalsBlurb")}
+                  />
                 ) : (
                   approvals.map((item) => {
                     const busy = decidingApprovalId === item.id;
@@ -1074,7 +1095,12 @@ export default function AdminPage() {
             {tab === "downloads" && (
               <div className="stagger space-y-3">
                 {!downloads || !downloads.available || downloads.downloads.length === 0 ? (
-                  <Empty text={t("status.noDownloads")} />
+                  <EmptyState
+                    framed
+                    icon={<DownloadIcon className="h-7 w-7" />}
+                    title={t("status.noDownloads")}
+                    blurb={t("admin.ops.noDownloadsBlurb")}
+                  />
                 ) : (
                   downloads.downloads.map((item) => {
                     const cleanTitle = getCleanMediaTitle(item);
@@ -1183,9 +1209,20 @@ export default function AdminPage() {
                 </div>
 
                 {!sessionsData?.available ? (
-                  <Empty text={t("status.unavailable")} />
+                  <EmptyState
+                    framed
+                    tone="amber"
+                    icon={<AlertIcon className="h-7 w-7" />}
+                    title={t("status.unavailable")}
+                    blurb={t("admin.ops.streamsUnavailableBlurb")}
+                  />
                 ) : sessionsData.sessions.length === 0 ? (
-                  <Empty text={t("status.noActiveStreams")} />
+                  <EmptyState
+                    framed
+                    icon={<PlayIcon className="h-7 w-7" />}
+                    title={t("status.noActiveStreams")}
+                    blurb={t("admin.ops.noActiveStreamsBlurb")}
+                  />
                 ) : (
                   sessionsData.sessions.map((session) => {
                     const isDirect = !session.diagnosis.is_transcoding;
@@ -1283,9 +1320,20 @@ export default function AdminPage() {
             {tab === "quotas" && (
               <div className="stagger space-y-3">
                 {!quotasConfigured ? (
-                  <Empty text={t("admin.ops.pulsarrNotConfigured")} />
+                  <EmptyState
+                    framed
+                    tone="amber"
+                    icon={<AlertIcon className="h-7 w-7" />}
+                    title={t("admin.ops.pulsarrNotConfigured")}
+                    blurb={t("admin.ops.pulsarrNotConfiguredBlurb")}
+                  />
                 ) : quotas.length === 0 ? (
-                  <Empty text={t("admin.ops.noQuotas")} />
+                  <EmptyState
+                    framed
+                    icon={<SlidersIcon className="h-7 w-7" />}
+                    title={t("admin.ops.noQuotas")}
+                    blurb={t("admin.ops.noQuotasBlurb")}
+                  />
                 ) : (
                   quotas.map((qUser) => {
                     const movieMeter = qUser.quota?.movie ?? extractFallbackMeter(qUser.quota, "movie");
@@ -1341,7 +1389,12 @@ export default function AdminPage() {
             {tab === "mutations" && (
               <div className="stagger space-y-3">
                 {mutations.length === 0 ? (
-                  <Empty text={t("admin.ops.noMutations")} />
+                  <EmptyState
+                    framed
+                    icon={<HistoryIcon className="h-7 w-7" />}
+                    title={t("admin.ops.noMutations")}
+                    blurb={t("admin.ops.noMutationsBlurb")}
+                  />
                 ) : (
                   mutations.map((item) => {
                     const isTiming = item.kind === "subtitle_timing";
@@ -1417,7 +1470,12 @@ export default function AdminPage() {
 
             {tab === "requests" &&
               (requests.length === 0 ? (
-                <Empty text={t("admin.noRequests")} />
+                <EmptyState
+                  framed
+                  icon={<BookmarkIcon className="h-7 w-7" />}
+                  title={t("admin.noRequests")}
+                  blurb={t("admin.noRequestsBlurb")}
+                />
               ) : (
                 <ul className="group-list">
                   {requests.map((item) => (
@@ -1823,14 +1881,6 @@ function QuotaMeterRow({
           })}
         </p>
       )}
-    </div>
-  );
-}
-
-function Empty({ text }: { text: string }) {
-  return (
-    <div className="rounded-card bg-surface px-6 py-10 text-center">
-      <p className="text-body text-label-2">{text}</p>
     </div>
   );
 }

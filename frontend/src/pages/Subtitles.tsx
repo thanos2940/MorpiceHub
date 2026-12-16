@@ -27,6 +27,8 @@ import {
   XIcon,
 } from "../components/Icons";
 import { AnimatedProgress, StaggerItem } from "../components/Motion";
+import { EmptyState } from "../components/EmptyState";
+import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { BarButton, NavBar } from "../components/NavBar";
 import { NotifyPrompt } from "../components/Notifications";
 import {
@@ -232,6 +234,7 @@ export default function SubtitlesPage() {
   const handledParamRef = useRef<string | null>(null);
   const skipNextDebounceRef = useRef<string | null>(null);
   const selectionRef = useRef<HTMLElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   const fetchMine = useCallback(async () => {
     try {
@@ -722,6 +725,7 @@ export default function SubtitlesPage() {
           <div className="relative mt-4 flex items-center">
             <SearchIcon className="pointer-events-none absolute left-3.5 h-5 w-5 text-label-3" />
             <input
+              ref={searchInputRef}
               type="text"
               inputMode="search"
               enterKeyHint="search"
@@ -799,9 +803,24 @@ export default function SubtitlesPage() {
                 </button>
               </div>
             ) : hasSearched && !searching ? (
-              <p className="px-4 py-12 text-center text-body text-label-2">
-                {t("subtitles.noResults", { query: query.trim() })}
-              </p>
+              <EmptyState
+                framed
+                icon={<SearchIcon className="h-7 w-7" />}
+                title={t("subtitles.noResultsTitle")}
+                blurb={t("subtitles.noResults", { query: query.trim() })}
+                action={
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuery("");
+                      closeSelection();
+                    }}
+                    className="btn btn-gray"
+                  >
+                    {t("subtitles.clearSearch")}
+                  </button>
+                }
+              />
             ) : (
               <SearchRowsSkeleton count={4} />
             )}
@@ -871,10 +890,10 @@ export default function SubtitlesPage() {
               {lookupLoading ? (
                 <RowsSkeleton count={4} />
               ) : lookupError ? (
-                <div className="flex gap-3 rounded-[16px] bg-warning/[0.1] p-4">
-                  <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
-                  <p className="text-subhead text-label">{lookupError}</p>
-                </div>
+                <InlineErrorBanner
+                  message={lookupError}
+                  onRetry={() => setLookupNonce((n) => n + 1)}
+                />
               ) : lookup ? (
                 <>
                   {redo && (
@@ -1080,19 +1099,11 @@ export default function SubtitlesPage() {
           <NotifyPrompt variant="subtitles" show={hasActive} />
 
           {mine !== null && mineError && (
-            <div className="mb-4 flex items-center justify-between gap-3 rounded-card bg-warning/[0.1] px-4 py-3">
-              <div className="flex items-center gap-2.5 text-subhead text-label">
-                <AlertIcon className="h-5 w-5 shrink-0 text-warning" />
-                <span>{t("subtitles.loadFailed")}</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => void fetchMine()}
-                className="btn btn-sm btn-gray shrink-0"
-              >
-                {t("common.retry")}
-              </button>
-            </div>
+            <InlineErrorBanner
+              message={t("subtitles.loadFailed")}
+              onRetry={() => void fetchMine()}
+              className="mb-4"
+            />
           )}
 
           {mine !== null && allRequests.length > 0 && (
@@ -1121,41 +1132,63 @@ export default function SubtitlesPage() {
 
           {mine === null ? (
             mineError ? (
-              <div className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
-                <span className="flex h-14 w-14 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
-                  <AlertIcon className="h-7 w-7" />
-                </span>
-                <h3 className="mt-4 text-body font-semibold text-label">{t("subtitles.loadFailed")}</h3>
-                <p className="mt-1 max-w-xs text-subhead text-label-2">{t("subtitles.loadFailedBlurb")}</p>
-                <button
-                  type="button"
-                  onClick={() => void fetchMine()}
-                  className="btn btn-sm btn-gray mt-5"
-                >
-                  {t("common.retry")}
-                </button>
-              </div>
+              <EmptyState
+                framed
+                tone="amber"
+                icon={<AlertIcon className="h-7 w-7" />}
+                title={t("subtitles.loadFailed")}
+                blurb={t("subtitles.loadFailedBlurb")}
+                action={
+                  <button
+                    type="button"
+                    onClick={() => void fetchMine()}
+                    className="btn btn-sm btn-gray"
+                  >
+                    {t("common.retry")}
+                  </button>
+                }
+              />
             ) : (
               <RequestCardSkeleton count={2} />
             )
           ) : allRequests.length === 0 ? (
-            <div className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
-              <span className="flex h-14 w-14 items-center justify-center rounded-full bg-fill-2 text-label-2">
-                <SubtitlesIcon className="h-7 w-7" />
-              </span>
-              <p className="mt-4 max-w-xs text-subhead text-label-2">{t("subtitles.empty")}</p>
-            </div>
+            <EmptyState
+              framed
+              icon={<SubtitlesIcon className="h-7 w-7 text-accent-text" />}
+              title={t("subtitles.emptyTitle")}
+              blurb={t("subtitles.emptyBlurb")}
+              action={
+                configured ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      searchInputRef.current?.focus();
+                      searchInputRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+                    }}
+                    className="btn btn-filled"
+                  >
+                    <SearchIcon className="h-[18px] w-[18px]" />
+                    <span>{t("subtitles.searchPlaceholder")}</span>
+                  </button>
+                ) : undefined
+              }
+            />
           ) : filteredRequests.length === 0 ? (
-            <div className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
-              <p className="max-w-xs text-subhead text-label-2">{t("subtitles.filterEmpty")}</p>
-              <button
-                type="button"
-                onClick={() => setRequestFilter("all")}
-                className="btn btn-sm btn-gray mt-4"
-              >
-                {t("subtitles.filters.all")}
-              </button>
-            </div>
+            <EmptyState
+              framed
+              icon={<SubtitlesIcon className="h-7 w-7" />}
+              title={t("subtitles.filterEmptyTitle")}
+              blurb={t("subtitles.filterEmpty")}
+              action={
+                <button
+                  type="button"
+                  onClick={() => setRequestFilter("all")}
+                  className="btn btn-sm btn-gray"
+                >
+                  {t("subtitles.filters.all")}
+                </button>
+              }
+            />
           ) : (
             <div className="grid grid-cols-1 gap-3.5 sm:gap-4 md:grid-cols-2">
               {filteredRequests.map((r, index) => (
