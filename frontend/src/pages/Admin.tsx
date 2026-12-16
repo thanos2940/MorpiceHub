@@ -32,7 +32,7 @@ import {
 } from "../components/Icons";
 import { BarButton, NavBar } from "../components/NavBar";
 import { PullToRefresh } from "../components/PullToRefresh";
-import { RowsSkeleton } from "../components/Skeleton";
+import { AdminCardSkeleton, RowsSkeleton } from "../components/Skeleton";
 import { Switch } from "../components/Switch";
 import { Toast, type ToastData } from "../components/Toast";
 import { getCleanMediaTitle } from "../utils/media";
@@ -61,6 +61,15 @@ const VALID_TABS: Tab[] = [
   "requests",
   "integrations",
 ];
+
+const CARD_TABS = new Set<Tab>([
+  "escalations",
+  "approvals",
+  "downloads",
+  "streams",
+  "quotas",
+  "mutations",
+]);
 
 function RefreshGlyph({ className = "h-5 w-5" }: { className?: string }) {
   return (
@@ -657,7 +666,7 @@ export default function AdminPage() {
 
       <div className="mx-auto w-full max-w-3xl px-5 sm:px-6 lg:px-8">
         {tabLoading && !loadedTabs.has(tab) ? (
-          <RowsSkeleton />
+          CARD_TABS.has(tab) ? <AdminCardSkeleton /> : <RowsSkeleton />
         ) : currentTabError && !loadedTabs.has(tab) ? (
           <div className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
             <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">

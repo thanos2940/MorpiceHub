@@ -23,7 +23,7 @@ import {
 } from "../components/Icons";
 import { BarButton, NavBar } from "../components/NavBar";
 import { PullToRefresh } from "../components/PullToRefresh";
-import { CardSkeleton } from "../components/Skeleton";
+import { StatusGridSkeleton } from "../components/Skeleton";
 import { StuckBadge, useStuckCopy } from "../components/StuckNotice";
 import { Toast, type ToastData } from "../components/Toast";
 import { usePolling } from "../hooks/usePolling";
@@ -172,16 +172,6 @@ export default function StatusPage() {
     }
   };
 
-  if (loading) {
-    return (
-      <div className="mx-auto w-full max-w-3xl space-y-4 px-5 pt-[calc(var(--safe-top)+72px)] sm:px-6 lg:px-8">
-        <div className="skeleton h-9 w-2/3" />
-        <div className="skeleton h-36 w-full rounded-card" />
-        <CardSkeleton count={2} />
-      </div>
-    );
-  }
-
   const loadLabel =
     load?.load === "heavy"
       ? t("status.loadHeavy")
@@ -230,6 +220,11 @@ export default function StatusPage() {
         <p className="mt-1 text-subhead text-label-2">{t("status.opsSubtitle")}</p>
       </NavBar>
 
+      {loading ? (
+        <div className="mx-auto w-full max-w-3xl px-5 sm:px-6 lg:px-8">
+          <StatusGridSkeleton />
+        </div>
+      ) : (
       <div className="stagger mx-auto w-full max-w-3xl space-y-8 px-5 sm:px-6 lg:px-8">
         {/* 1. Owner Server Health Summary + Expanded Live Metrics */}
         <section className="space-y-4">
@@ -539,6 +534,7 @@ export default function StatusPage() {
           )}
         </section>
       </div>
+      )}
 
       <Toast toast={toast} onClose={() => setToast(null)} />
     </div>

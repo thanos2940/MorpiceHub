@@ -82,7 +82,7 @@ import { BarButton, NavBar } from "../components/NavBar";
 import { NotifyPrompt } from "../components/Notifications";
 import { PWAInstallBanner } from "../components/PWAInstallPrompt";
 import { Sheet } from "../components/Sheet";
-import { FadeImage } from "../components/Skeleton";
+import { ChatThreadSkeleton, FadeImage } from "../components/Skeleton";
 import { SwipeRow } from "../components/SwipeRow";
 import { SidebarSlot } from "../components/SidebarSlot";
 import { usePolling } from "../hooks/usePolling";
@@ -423,6 +423,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
   }, [navigate, location.pathname, location.search]);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [loadingConversation, setLoadingConversation] = useState(false);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [conversationId, setConversationId] = useState<number | null>(null);
@@ -450,6 +451,9 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const openConversationSeqRef = useRef(0);
+  const loadingConversationRef = useRef(false);
+  loadingConversationRef.current = loadingConversation;
   const lastHandledKeyRef = useRef<string | null>(null);
 
   // The page stays mounted (hidden) while another tab is open. A hidden pane
@@ -662,9 +666,11 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
   }, [messages.length]);
 
   const resetChatLocal = useCallback(() => {
+    openConversationSeqRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
     setBusy(false);
+    setLoadingConversation(false);
     setMessages([]);
     setConversationId(null);
     setPendingImage(null);
@@ -695,9 +701,10 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
   useEffect(() => {
     if (!active) return;
     const hasChatParam = location.search.includes("chat=");
-    if (navigationType === "POP" && !hasChatParam && messagesRef.current.length > 0) {
+    const hasOpenThread = messagesRef.current.length > 0 || loadingConversationRef.current;
+    if (navigationType === "POP" && !hasChatParam && hasOpenThread) {
       resetChatLocal();
-    } else if (navigationType !== "POP" && !hasChatParam && messagesRef.current.length > 0) {
+    } else if (navigationType !== "POP" && !hasChatParam && hasOpenThread) {
       navigate({ pathname: "/", search: "?chat=1" }, { replace: true });
     }
   }, [active, navigationType, location.search, navigate, resetChatLocal]);
@@ -705,7 +712,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
   // Tapping the Assistant tab icon closes an active chat and returns home,
   // or scrolls to the top when already on the landing screen.
   useTabReselect("/", () => {
-    if (messagesRef.current.length > 0) {
+    if (messagesRef.current.length > 0 || loadingConversationRef.current) {
       startNewChat();
     } else {
       scrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
@@ -860,6 +867,9 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
       );
       if ((!trimmed && !hasImage) || busy) return;
 
+      openConversationSeqRef.current += 1;
+      setLoadingConversation(false);
+
       const forceNew = Boolean(extra?.forceNewConversation);
       if (forceNew) {
         abortRef.current?.abort();
@@ -988,14 +998,19 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
   }, [patchLast]);
 
   const openConversation = useCallback(async (id: number) => {
+    const requestSeq = ++openConversationSeqRef.current;
     abortRef.current?.abort();
+    abortRef.current = null;
+    setBusy(false);
     setShowHistory(false);
     setPendingImage(null);
     setImageError(null);
+    setLoadingConversation(true);
     ensureChatHistoryEntry();
     warmMarkdown();
     try {
       const conversation = await api.conversation(id);
+      if (openConversationSeqRef.current !== requestSeq) return;
       setConversationId(id);
       setMessages(
         conversation.messages.map((m) => ({
@@ -1018,6 +1033,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
         })),
       );
     } catch {
+      if (openConversationSeqRef.current !== requestSeq) return;
       // Tapping a conversation and having nothing at all happen reads as the
       // app being broken. Show the thread as failed rather than staying put.
       setMessages([
@@ -1030,6 +1046,10 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
           retryOpenConversationId: id,
         },
       ]);
+    } finally {
+      if (openConversationSeqRef.current === requestSeq) {
+        setLoadingConversation(false);
+      }
     }
   }, [ensureChatHistoryEntry]);
 
@@ -1365,7 +1385,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
             >
               <DiscordIcon className="h-[21px] w-[21px]" />
             </BarButton>
-            {messages.length > 0 && (
+            {(messages.length > 0 || loadingConversation) && (
               <BarButton
                 label={t("chat.newChat")}
                 onClick={startNewChat}
@@ -1547,10 +1567,16 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
         ref={scrollRef}
         onScroll={handleScroll}
         className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain"
-        style={messages.length === 0 ? { paddingBottom: "var(--tabbar-space)" } : undefined}
+        style={
+          !loadingConversation && messages.length === 0
+            ? { paddingBottom: "var(--tabbar-space)" }
+            : undefined
+        }
       >
         <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col px-5 pb-6 pt-2 sm:px-6 lg:px-8">
-          {messages.length === 0 ? (
+          {loadingConversation ? (
+            <ChatThreadSkeleton />
+          ) : messages.length === 0 ? (
             <div className="stagger flex flex-1 flex-col justify-center gap-7 pb-6 pt-4">
               <div>
                 <p className="text-body text-label-2">{greeting}</p>
@@ -1784,7 +1810,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
           home screen the question field above takes its place. */}
       <div
         className={`relative z-10 shrink-0 bg-gradient-to-t from-canvas via-canvas/90 to-transparent px-5 pt-3 sm:px-6 lg:px-8 ${
-          messages.length === 0 ? "hidden" : "animate-rise"
+          !loadingConversation && messages.length === 0 ? "hidden" : "animate-rise"
         }`}
         style={{ paddingBottom: "max(var(--tabbar-space), 16px)" }}
       >
