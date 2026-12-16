@@ -461,6 +461,14 @@ async def get_my_playback_history(ctx: ToolContext, limit: int = 8) -> dict:
             "history": [],
             "checkup": None,
             "note": "This user has no recorded Plex viewing history yet.",
+            "_widgets": [
+                {
+                    "kind": "playback_history",
+                    "items": [],
+                    "checkup": None,
+                    "had_transcode": False,
+                }
+            ],
             "_options": [_escalate_option(ctx.locale)],
         }
 
@@ -533,6 +541,14 @@ async def get_my_playback_history(ctx: ToolContext, limit: int = 8) -> dict:
         "history": history,
         "count": len(history),
         "checkup": checkup_issue,
+        "_widgets": [
+            {
+                "kind": "playback_history",
+                "items": history,
+                "checkup": checkup_issue,
+                "had_transcode": had_transcode,
+            }
+        ],
     }
     if not history:
         out["note"] = "No recent stopped or past streams were found for this user."
@@ -1313,6 +1329,15 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
     if errors:
         out["partial"] = f"Could not load {', '.join(errors)}."
         out["_options"] = [_escalate_option(ctx.locale)]
+    out["_widgets"] = [
+        {
+            "kind": "whats_new",
+            "filter": clean_kind,
+            "recently_added": recently_added if want_recent else [],
+            "upcoming": upcoming if want_upcoming else [],
+            "partial": out.get("partial"),
+        }
+    ]
     return out
 
 
@@ -3996,10 +4021,20 @@ async def admin_get_all_quotas(ctx: ToolContext) -> dict:
                 else entry.get("quota"),
             }
         )
+    widget_title = "Όρια αιτημάτων χρηστών" if ctx.locale == "el" else "User request quotas"
+    configured = bool(res.get("configured"))
     return {
-        "configured": bool(res.get("configured")),
+        "configured": configured,
         "count": len(compact_users),
         "users": compact_users,
+        "_widgets": [
+            {
+                "kind": "admin_quotas",
+                "title": widget_title,
+                "configured": configured,
+                "users": compact_users,
+            }
+        ],
     }
 
 
@@ -4289,7 +4324,20 @@ async def admin_get_escalations(
         }
         for esc, user in rows
     ]
-    return {"count": len(items), "escalations": items}
+    widget_title = "Αναφορές χρηστών" if ctx.locale == "el" else "User escalations"
+    clean_filter = status.strip().lower() if status else None
+    return {
+        "count": len(items),
+        "escalations": items,
+        "_widgets": [
+            {
+                "kind": "admin_escalations",
+                "title": widget_title,
+                "status_filter": clean_filter,
+                "items": items[:15],
+            }
+        ],
+    }
 
 
 async def prepare_admin_reply_escalation(
