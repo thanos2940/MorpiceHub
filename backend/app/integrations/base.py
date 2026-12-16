@@ -28,6 +28,8 @@ from tenacity import (
     wait_exponential,
 )
 
+from app.config import settings
+
 log = logging.getLogger(__name__)
 
 # Cache TTLs in seconds, by data volatility.
@@ -79,6 +81,106 @@ class NotConfigured(IntegrationError):
 
     def __init__(self, service: str):
         super().__init__(service, "not configured")
+
+
+class CircuitBreaker:
+    """Three-state (closed / open / half-open) circuit breaker with single-probe gating.
+
+    Prevents failing upstream services from repeatedly consuming retries and shared
+    HTTP pool capacity. After ``threshold`` consecutive failures, the breaker opens
+    for ``cooldown`` seconds and rejects callers immediately. Once ``cooldown``
+    elapses, exactly one half-open probe is permitted while concurrent callers
+    continue to fail fast; if the probe fails, the breaker immediately re-opens.
+    """
+
+    def __init__(self, threshold: int, cooldown: int, name: str = "service"):
+        self.threshold = threshold
+        self.cooldown = cooldown
+        self.name = name
+        self.failures = 0
+        self.opened_at: float | None = None
+        self._state: str = "closed"
+
+    @property
+    def state(self) -> str:
+        if self._state == "open" and self.opened_at is None:
+            return "closed"
+        return self._state
+
+    @property
+    def is_open(self) -> bool:
+        if self._state == "closed":
+            return False
+        if self._state == "half_open":
+            return True
+        if self.opened_at is None:
+            return False
+        if time.monotonic() - self.opened_at >= self.cooldown:
+            return False
+        return True
+
+    def try_acquire(self) -> tuple[bool, bool]:
+        """Attempt to start a call through the breaker.
+
+        Returns ``(allowed, is_probe)``:
+        - ``(True, False)`` when closed.
+        - ``(True, True)`` when open and cooldown has elapsed (enters half-open,
+          reserving the single in-flight probe slot).
+        - ``(False, False)`` when open within cooldown or half-open with a probe
+          already in flight.
+        """
+        if self._state == "closed":
+            return True, False
+        if self._state == "open":
+            if self.opened_at is None:
+                self._state = "closed"
+                return True, False
+            if time.monotonic() - self.opened_at >= self.cooldown:
+                self._state = "half_open"
+                return True, True
+            return False, False
+        return False, False
+
+    def record_success(self) -> None:
+        if self._state != "closed":
+            log.info("[%s] circuit breaker closed after recovery", self.name)
+        self.failures = 0
+        self.opened_at = None
+        self._state = "closed"
+
+    def record_failure(self) -> None:
+        self.failures += 1
+        if self._state == "half_open":
+            self._state = "open"
+            self.opened_at = time.monotonic()
+            log.warning(
+                "[%s] circuit breaker re-opened after half-open probe failure",
+                self.name,
+            )
+            return
+        if self.failures >= self.threshold and self._state != "open":
+            self._state = "open"
+            self.opened_at = time.monotonic()
+            log.error(
+                "[%s] circuit breaker opened after %d failures",
+                self.name,
+                self.failures,
+            )
+
+    def cancel_probe(self) -> None:
+        """Release an in-flight half-open probe that exited without recording an outcome."""
+        if self._state == "half_open":
+            self._state = "open"
+
+    def reset(self) -> None:
+        self.failures = 0
+        self.opened_at = None
+        self._state = "closed"
+
+    def retry_after(self) -> int:
+        if self.opened_at is None:
+            return 0
+        return max(0, int(self.cooldown - (time.monotonic() - self.opened_at)))
 
 
 T = TypeVar("T")
@@ -144,6 +246,11 @@ class ServiceClient:
     def __init__(self, base_url: str | None, timeout: float = 10.0):
         self.base_url = base_url.rstrip("/") if base_url else None
         self.timeout = timeout
+        self.breaker = CircuitBreaker(
+            settings.lan_circuit_breaker_threshold,
+            settings.lan_circuit_breaker_cooldown,
+            name=self.name,
+        )
 
     @property
     def configured(self) -> bool:
@@ -157,15 +264,60 @@ class ServiceClient:
             raise NotConfigured(self.name)
         return self.base_url
 
+    async def _send_once(
+        self, method: str, url: str, *, timeout: httpx.Timeout, **kwargs
+    ) -> httpx.Response:
+        client = await get_http_client()
+        return await client.request(method, url, timeout=timeout, **kwargs)
+
     @retry(
         retry=retry_if_exception_type((httpx.TransportError, httpx.TimeoutException)),
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=0.3, max=2),
         reraise=True,
     )
+    async def _send_with_retry(
+        self, method: str, url: str, *, timeout: httpx.Timeout, **kwargs
+    ) -> httpx.Response:
+        return await self._send_once(method, url, timeout=timeout, **kwargs)
+
     async def _send(self, method: str, url: str, **kwargs) -> httpx.Response:
-        client = await get_http_client()
-        return await client.request(method, url, timeout=self.timeout, **kwargs)
+        allowed, is_probe = self.breaker.try_acquire()
+        if not allowed:
+            retry_after = self.breaker.retry_after()
+            raise IntegrationError(
+                self.name,
+                f"circuit breaker open (retry in {retry_after}s)",
+            )
+
+        raw_timeout = kwargs.pop("timeout", self.timeout)
+        if isinstance(raw_timeout, httpx.Timeout):
+            req_timeout = raw_timeout
+        else:
+            timeout_val = float(raw_timeout)
+            req_timeout = httpx.Timeout(timeout_val, connect=min(5.0, timeout_val))
+
+        try:
+            if is_probe:
+                response = await self._send_once(
+                    method, url, timeout=req_timeout, **kwargs
+                )
+            else:
+                response = await self._send_with_retry(
+                    method, url, timeout=req_timeout, **kwargs
+                )
+
+            if response.status_code >= 500:
+                self.breaker.record_failure()
+            else:
+                self.breaker.record_success()
+            return response
+        except (httpx.TransportError, httpx.TimeoutException):
+            self.breaker.record_failure()
+            raise
+        finally:
+            if is_probe:
+                self.breaker.cancel_probe()
 
     async def request(
         self,

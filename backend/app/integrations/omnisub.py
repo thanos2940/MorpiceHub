@@ -84,24 +84,50 @@ class OmnisubClient(ServiceClient):
         timeout: float | None = None,
     ) -> Any:
         url = f"{self._require().strip().rstrip('/')}{path}"
+        allowed, is_probe = self.breaker.try_acquire()
+        if not allowed:
+            retry_after = self.breaker.retry_after()
+            raise OmnisubError(
+                "unreachable",
+                f"circuit breaker open (retry in {retry_after}s)",
+            )
+
+        effective_timeout = timeout or self.timeout
+        req_timeout = httpx.Timeout(effective_timeout, connect=min(5.0, effective_timeout))
+        attempts = 1 if is_probe else _ATTEMPTS
+
         response: httpx.Response | None = None
-        for attempt in range(_ATTEMPTS):
-            try:
-                client = await get_http_client()
-                response = await client.request(
-                    method, url, json=json, headers=self._headers(),
-                    timeout=timeout or self.timeout,
-                )
-                break
-            except _NEVER_SENT as exc:
-                if attempt + 1 == _ATTEMPTS:
+        try:
+            for attempt in range(attempts):
+                try:
+                    client = await get_http_client()
+                    response = await client.request(
+                        method,
+                        url,
+                        json=json,
+                        headers=self._headers(),
+                        timeout=req_timeout,
+                    )
+                    break
+                except _NEVER_SENT as exc:
+                    if attempt + 1 == attempts:
+                        self.breaker.record_failure()
+                        raise OmnisubError("unreachable", f"unreachable: {exc}") from exc
+                    await asyncio.sleep(0.3 * 2**attempt)
+                except (httpx.TransportError, httpx.TimeoutException) as exc:
+                    # Past the connect, the server may have acted on it. Creating a
+                    # request is not idempotent, so this is reported, never retried.
+                    self.breaker.record_failure()
                     raise OmnisubError("unreachable", f"unreachable: {exc}") from exc
-                await asyncio.sleep(0.3 * 2**attempt)
-            except (httpx.TransportError, httpx.TimeoutException) as exc:
-                # Past the connect, the server may have acted on it. Creating a
-                # request is not idempotent, so this is reported, never retried.
-                raise OmnisubError("unreachable", f"unreachable: {exc}") from exc
-        assert response is not None
+            assert response is not None
+
+            if response.status_code >= 500:
+                self.breaker.record_failure()
+            else:
+                self.breaker.record_success()
+        finally:
+            if is_probe:
+                self.breaker.cancel_probe()
 
         if response.status_code >= 400:
             body: Any = None
