@@ -1264,6 +1264,9 @@ def test_tool_confirmation_in_new_conversation_persists_valid_conversation_id(
     assert stored_confirmations[0]["state"] == "resolved"
     assert len(msgs) == 3
     assert msgs[2].role == MessageRole.ASSISTANT
+
+
+@respx.mock
 @pytest.mark.parametrize(
     ("locale", "expected_fragment"),
     [
