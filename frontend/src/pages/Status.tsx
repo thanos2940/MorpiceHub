@@ -70,40 +70,26 @@ export default function StatusPage() {
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
 
   const poll = useCallback(async () => {
-    const [statusRes, overviewRes, sessionsRes, dlRes, integRes] = await Promise.allSettled([
+    const [statusRes, overviewRes, dlRes] = await Promise.allSettled([
       api.serverStatus(),
       api.adminOverview(),
-      api.adminSessions(),
       api.adminDownloads(),
-      api.integrations(),
     ]);
 
     setUnreachable(
-      [statusRes, overviewRes, sessionsRes, dlRes].every((r) => r.status === "rejected"),
+      [statusRes, overviewRes, dlRes].every((r) => r.status === "rejected"),
     );
 
     if (statusRes.status === "fulfilled") {
       setLoad(statusRes.value);
+      setSessions(statusRes.value.sessions ?? []);
     }
     if (overviewRes.status === "fulfilled") {
       setOverview(overviewRes.value);
-      if (overviewRes.value.services && Object.keys(overviewRes.value.services).length > 0) {
-        setIntegrations(overviewRes.value.services);
-      }
-    }
-    if (sessionsRes.status === "fulfilled") {
-      setSessions(sessionsRes.value.sessions ?? []);
-      if (sessionsRes.value.server_load) {
-        setLoad((prev) => ({ ...(prev ?? {}), ...sessionsRes.value.server_load! }));
-      }
-    } else if (statusRes.status === "fulfilled" && statusRes.value.sessions) {
-      setSessions(statusRes.value.sessions);
+      setIntegrations(overviewRes.value.services ?? {});
     }
     if (dlRes.status === "fulfilled") {
       setDownloads(dlRes.value);
-    }
-    if (integRes.status === "fulfilled") {
-      setIntegrations(integRes.value);
     }
     setLoading(false);
   }, []);
