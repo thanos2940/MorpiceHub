@@ -19,7 +19,8 @@ Run these before opening or finalizing any PR:
 ```bash
 cd frontend
 npm ci
-npm run build   # runs `tsc -b && vite build`
+npm run build   # runs `tsc -b && vite build` plus the lazy-chunk check
+npm test        # node:test suites in frontend/tests/*.test.mjs
 ```
 
 ### Backend
