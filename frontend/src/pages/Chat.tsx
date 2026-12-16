@@ -1,10 +1,13 @@
 import {
   Suspense,
+  forwardRef,
   lazy,
   memo,
   useCallback,
   useEffect,
+  useImperativeHandle,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ClipboardEvent,
@@ -403,7 +406,33 @@ function dismissReplyStorage(esc: UserEscalation): void {
   }
 }
 
-export default function ChatPage({ active = true }: { active?: boolean }) {
+interface ChatHistoryItem {
+  id: number;
+  title: string;
+  updated_at: string;
+}
+
+export interface ChatComposerHandle {
+  focus: () => void;
+  clear: () => void;
+}
+
+function formatWhen(iso: string, lang: "el" | "en"): string {
+  return new Date(iso).toLocaleDateString(lang === "el" ? "el-GR" : "en-US", {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function autosizeTextarea(el: HTMLTextAreaElement | null): void {
+  if (!el) return;
+  el.style.height = "auto";
+  el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+}
+
+const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean }) {
   const { t, i18n } = useTranslation();
   const { user, refresh } = useAuth();
   const { owner_name: ownerName } = useAppConfig();
@@ -425,12 +454,9 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadingConversation, setLoadingConversation] = useState(false);
-  const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [conversationId, setConversationId] = useState<number | null>(null);
-  const [history, setHistory] = useState<
-    { id: number; title: string; updated_at: string }[]
-  >([]);
+  const [history, setHistory] = useState<ChatHistoryItem[]>([]);
   const [showHistory, setShowHistory] = useState(false);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const [atTop, setAtTop] = useState(true);
@@ -449,8 +475,8 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
   const userDetachedRef = useRef(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
-  const landingTextareaRef = useRef<HTMLTextAreaElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const landingComposerRef = useRef<ChatComposerHandle>(null);
+  const threadComposerRef = useRef<ChatComposerHandle>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const openConversationSeqRef = useRef(0);
@@ -468,14 +494,29 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
   // option, escalating): the view follows them down even from far up.
   const followRef = useRef(false);
 
-  // Read by callbacks that need the current transcript but must not change
-  // identity when it does. Listing `messages` as a dependency gave every
-  // handler a new identity on every streamed token, which defeated the
-  // memoisation on `MessageBubble` and re-rendered the whole thread each time.
+  // Read by callbacks that need the current state without changing identity
+  // when it updates, preserving React.memo bail-out on MessageBubble and history views.
   const messagesRef = useRef<ChatMessage[]>(messages);
   messagesRef.current = messages;
   const pendingImageRef = useRef<PendingImage | null>(pendingImage);
   pendingImageRef.current = pendingImage;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  const conversationIdRef = useRef(conversationId);
+  conversationIdRef.current = conversationId;
+  const attachedStreamRef = useRef<PlaybackSession | null>(attachedStream);
+  attachedStreamRef.current = attachedStream;
+  const activeSessionRef = useRef<PlaybackSession | null>(activeSession);
+  activeSessionRef.current = activeSession;
+  const locationRef = useRef(location);
+  locationRef.current = location;
+
+  // rAF-batched SSE text buffer and scroll/auto-scroll frame handles.
+  const pendingTextRef = useRef<{ messageId: string; text: string } | null>(null);
+  const textFlushRafRef = useRef<number | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const autoScrollRafRef = useRef<number | null>(null);
+  const pendingScrollRestoreRef = useRef(false);
 
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
 
@@ -616,61 +657,182 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
     };
   }, []);
 
-  // Coming back to the tab: pick up where the reader left off, or at the
-  // newest message if they were following along (an answer may have finished
-  // streaming in the meantime). Only on a return — never on first mount.
+  const patchMessageById = useCallback(
+    (messageId: string, update: (m: ChatMessage) => ChatMessage) => {
+      setMessages((current) =>
+        current.map((m) => (m.id === messageId ? update(m) : m)),
+      );
+    },
+    [],
+  );
+
+  const patchLast = useCallback((update: (m: ChatMessage) => ChatMessage) => {
+    setMessages((current) => {
+      if (current.length === 0) return current;
+      const copy = [...current];
+      copy[copy.length - 1] = update(copy[copy.length - 1]);
+      return copy;
+    });
+  }, []);
+
+  const cancelScheduledTextFlush = useCallback(() => {
+    if (textFlushRafRef.current !== null) {
+      cancelAnimationFrame(textFlushRafRef.current);
+      textFlushRafRef.current = null;
+    }
+  }, []);
+
+  const flushPendingText = useCallback(
+    (expectedMessageId?: string): boolean => {
+      cancelScheduledTextFlush();
+      const pending = pendingTextRef.current;
+      if (!pending || !pending.text) {
+        if (!expectedMessageId || pending?.messageId === expectedMessageId) {
+          pendingTextRef.current = null;
+        }
+        return false;
+      }
+      if (expectedMessageId && pending.messageId !== expectedMessageId) {
+        return false;
+      }
+      const { messageId, text } = pending;
+      pendingTextRef.current = null;
+      patchMessageById(messageId, (m) => ({
+        ...m,
+        isThinking: false,
+        content: m.content + text,
+      }));
+      return true;
+    },
+    [cancelScheduledTextFlush, patchMessageById],
+  );
+
+  const scheduleTextFlush = useCallback(() => {
+    if (!activeRef.current || textFlushRafRef.current !== null) return;
+    textFlushRafRef.current = requestAnimationFrame(() => {
+      textFlushRafRef.current = null;
+      if (!activeRef.current) return;
+      flushPendingText();
+    });
+  }, [flushPendingText]);
+
+  // Cancel any pending rAF handles on unmount.
+  useEffect(() => {
+    return () => {
+      cancelScheduledTextFlush();
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+      if (autoScrollRafRef.current !== null) {
+        cancelAnimationFrame(autoScrollRafRef.current);
+        autoScrollRafRef.current = null;
+      }
+    };
+  }, [cancelScheduledTextFlush]);
+
+  // Coming back to the tab: flush any tokens buffered while hidden and pick up
+  // where the reader left off, or at the newest message if they were following
+  // along. While hidden, pause visual rAF flushes so background streams cause
+  // zero hidden ChatPage renders.
   const wasActiveRef = useRef(active);
   useLayoutEffect(() => {
     const el = scrollRef.current;
     const returned = active && !wasActiveRef.current;
     wasActiveRef.current = active;
-    if (!returned || !el) return;
+    if (!active) {
+      cancelScheduledTextFlush();
+      return;
+    }
+    if (!returned) return;
+    const flushed = flushPendingText();
+    if (flushed) {
+      pendingScrollRestoreRef.current = true;
+      return;
+    }
+    if (!el) return;
     el.scrollTop =
       messagesRef.current.length > 0 && nearBottomRef.current
         ? el.scrollHeight
         : savedScrollRef.current;
-  }, [active]);
+  }, [active, cancelScheduledTextFlush, flushPendingText]);
 
-  // Keep the newest message in view as tokens stream in if already near the bottom.
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (!pendingScrollRestoreRef.current || !activeRef.current) return;
+    pendingScrollRestoreRef.current = false;
     const el = scrollRef.current;
-    // The landing screen is read from the top; only a conversation follows
-    // its newest message.
-    if (!el || !activeRef.current || messages.length === 0) return;
-    const isNearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 220;
-    if (followRef.current) {
-      followRef.current = false;
-      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-      setShowJumpToLatest(false);
-    } else if (isNearBottom) {
-      if (busy) {
-        el.scrollTop = el.scrollHeight;
-      } else {
-        el.scrollTo({
-          top: el.scrollHeight,
-          behavior: "smooth",
-        });
-      }
-    } else if (messages.length > 0) {
-      setShowJumpToLatest(true);
+    if (!el) return;
+    el.scrollTop =
+      messagesRef.current.length > 0 && nearBottomRef.current
+        ? el.scrollHeight
+        : savedScrollRef.current;
+  }, [messages]);
+
+  // Keep the newest message in view as tokens stream in if already near the
+  // bottom. Layout reads and writes are batched into one rAF per commit.
+  useEffect(() => {
+    if (!activeRef.current || messages.length === 0) return;
+    if (autoScrollRafRef.current !== null) {
+      cancelAnimationFrame(autoScrollRafRef.current);
     }
+    autoScrollRafRef.current = requestAnimationFrame(() => {
+      autoScrollRafRef.current = null;
+      const el = scrollRef.current;
+      if (!el || !activeRef.current || messagesRef.current.length === 0) return;
+      const { scrollHeight, scrollTop, clientHeight } = el;
+      const isNearBottom = scrollHeight - scrollTop - clientHeight < 220;
+      if (followRef.current) {
+        followRef.current = false;
+        el.scrollTo({ top: scrollHeight, behavior: "smooth" });
+        setShowJumpToLatest((prev) => (prev ? false : prev));
+      } else if (isNearBottom) {
+        if (busyRef.current) {
+          el.scrollTop = scrollHeight;
+        } else {
+          el.scrollTo({
+            top: scrollHeight,
+            behavior: "smooth",
+          });
+        }
+      } else {
+        setShowJumpToLatest((prev) => (prev ? prev : true));
+      }
+    });
+    return () => {
+      if (autoScrollRafRef.current !== null) {
+        cancelAnimationFrame(autoScrollRafRef.current);
+        autoScrollRafRef.current = null;
+      }
+    };
   }, [messages, busy]);
 
   // Scrolling back up during a long answer shouldn't strand the reader.
+  // Coalesced per animation frame and only triggers state updates on boolean flips.
   const handleScroll = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el || !activeRef.current) return;
-    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    savedScrollRef.current = el.scrollTop;
-    nearBottomRef.current = distance < 220;
-    setAtTop(el.scrollTop < 4);
-    setShowJumpToLatest(distance > 220 && messages.length > 0);
-  }, [messages.length]);
+    if (!activeRef.current || scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const el = scrollRef.current;
+      if (!el || !activeRef.current) return;
+      const scrollTop = el.scrollTop;
+      const distance = el.scrollHeight - scrollTop - el.clientHeight;
+      savedScrollRef.current = scrollTop;
+      nearBottomRef.current = distance < 220;
+      const nextAtTop = scrollTop < 4;
+      const nextShowJump = distance > 220 && messagesRef.current.length > 0;
+      setAtTop((prev) => (prev === nextAtTop ? prev : nextAtTop));
+      setShowJumpToLatest((prev) => (prev === nextShowJump ? prev : nextShowJump));
+    });
+  }, []);
 
   const resetChatLocal = useCallback(() => {
     openConversationSeqRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
+    cancelScheduledTextFlush();
+    pendingTextRef.current = null;
+    busyRef.current = false;
+    conversationIdRef.current = null;
     setBusy(false);
     setLoadingConversation(false);
     setMessages([]);
@@ -680,21 +842,26 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
     setShowHistory(false);
     setShowJumpToLatest(false);
     scrollRef.current?.scrollTo({ top: 0 });
-  }, []);
+  }, [cancelScheduledTextFlush]);
 
   const ensureChatHistoryEntry = useCallback(() => {
-    if (location.pathname === "/" && !location.search.includes("chat=")) {
+    if (
+      locationRef.current.pathname === "/" &&
+      !locationRef.current.search.includes("chat=")
+    ) {
       navigate({ pathname: "/", search: "?chat=1" });
     }
-  }, [location.pathname, location.search, navigate]);
+  }, [navigate]);
 
   const startNewChat = useCallback(() => {
-    const hadChatEntry = location.pathname === "/" && location.search.includes("chat=");
+    const hadChatEntry =
+      locationRef.current.pathname === "/" &&
+      locationRef.current.search.includes("chat=");
     resetChatLocal();
     if (hadChatEntry) {
       navigate(-1);
     }
-  }, [location.pathname, location.search, navigate, resetChatLocal]);
+  }, [navigate, resetChatLocal]);
 
   // Mobile Back button closes an open chat and returns to the landing screen
   // instead of exiting the app. Switching to another tab and back preserves
@@ -728,35 +895,6 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
     setShowJumpToLatest(false);
   }, []);
 
-  const autosizeEl = useCallback((el: HTMLTextAreaElement | null) => {
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
-  }, []);
-
-  const autosize = useCallback(() => {
-    autosizeEl(textareaRef.current);
-    autosizeEl(landingTextareaRef.current);
-  }, [autosizeEl]);
-
-  const patchMessageById = useCallback(
-    (messageId: string, update: (m: ChatMessage) => ChatMessage) => {
-      setMessages((current) =>
-        current.map((m) => (m.id === messageId ? update(m) : m)),
-      );
-    },
-    [],
-  );
-
-  const patchLast = useCallback((update: (m: ChatMessage) => ChatMessage) => {
-    setMessages((current) => {
-      if (current.length === 0) return current;
-      const copy = [...current];
-      copy[copy.length - 1] = update(copy[copy.length - 1]);
-      return copy;
-    });
-  }, []);
-
   const handleEventFor = useCallback(
     (assistantMessageId: string, event: ChatEvent) => {
       const targetPatch = (fn: (m: ChatMessage) => ChatMessage) =>
@@ -764,14 +902,26 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
 
       switch (event.type) {
         case "thinking":
+          flushPendingText(assistantMessageId);
           targetPatch((m) => ({ ...m, isThinking: true }));
           break;
 
-        case "text":
-          targetPatch((m) => ({ ...m, isThinking: false, content: m.content + event.text }));
+        case "text": {
+          const current = pendingTextRef.current;
+          if (current && current.messageId === assistantMessageId) {
+            current.text += event.text;
+          } else {
+            if (current && current.text) {
+              flushPendingText();
+            }
+            pendingTextRef.current = { messageId: assistantMessageId, text: event.text };
+          }
+          scheduleTextFlush();
           break;
+        }
 
         case "tool":
+          flushPendingText(assistantMessageId);
           targetPatch((m) => {
             const tools = [...m.tools];
             if (event.status === "running") {
@@ -791,6 +941,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
           break;
 
         case "widget":
+          flushPendingText(assistantMessageId);
           targetPatch((m) => {
             const existing = m.widgets ?? [];
             const incomingTitle = "title" in event.widget ? event.widget.title : "";
@@ -805,6 +956,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
           break;
 
         case "options":
+          flushPendingText(assistantMessageId);
           targetPatch((m) => ({
             ...m,
             options: Array.isArray(event.options) ? event.options : [],
@@ -812,6 +964,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
           break;
 
         case "confirmation":
+          flushPendingText(assistantMessageId);
           targetPatch((m) => {
             const existing = m.confirmations ?? [];
             if (existing.some((c) => c.token === event.token)) return m;
@@ -824,12 +977,15 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
           break;
 
         case "done":
+          flushPendingText(assistantMessageId);
           targetPatch((m) => ({ ...m, isThinking: false }));
+          conversationIdRef.current = event.conversation_id;
           setConversationId(event.conversation_id);
           void loadHistory();
           break;
 
         case "error":
+          flushPendingText(assistantMessageId);
           targetPatch((m) => ({ ...m, isThinking: false, error: event.code }));
           if (event.code === "unauthorized") {
             void refresh();
@@ -837,7 +993,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
           break;
       }
     },
-    [patchMessageById, loadHistory, refresh],
+    [patchMessageById, flushPendingText, scheduleTextFlush, loadHistory, refresh],
   );
 
   const send = useCallback(
@@ -867,7 +1023,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
       const hasImage = Boolean(
         imageToUse?.base64 || (chatOptions?.imageBase64 && chatOptions?.imageMimeType),
       );
-      if ((!trimmed && !hasImage) || busy) return;
+      if ((!trimmed && !hasImage) || busyRef.current) return;
 
       openConversationSeqRef.current += 1;
       setLoadingConversation(false);
@@ -875,10 +1031,14 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
       const forceNew = Boolean(extra?.forceNewConversation);
       if (forceNew) {
         abortRef.current?.abort();
+        cancelScheduledTextFlush();
+        pendingTextRef.current = null;
+        conversationIdRef.current = null;
         setConversationId(null);
       }
 
-      const streamToAttach = streamOverride !== undefined ? streamOverride : attachedStream;
+      const streamToAttach =
+        streamOverride !== undefined ? streamOverride : attachedStreamRef.current;
       const mergedContext: Record<string, unknown> | null =
         chatOptions?.context || streamToAttach
           ? {
@@ -904,15 +1064,16 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
 
       ensureChatHistoryEntry();
       if (!extra?.retryMessageId) {
-        setInput("");
+        landingComposerRef.current?.clear();
+        threadComposerRef.current?.clear();
         setPendingImage(null);
         setImageError(null);
       }
+      busyRef.current = true;
       setBusy(true);
       setShowHistory(false);
       followRef.current = true;
       warmMarkdown();
-      requestAnimationFrame(autosize);
 
       const assistantId = extra?.retryMessageId ?? nextId();
       if (extra?.retryMessageId) {
@@ -954,13 +1115,14 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
       try {
         await streamChat({
           message: trimmed,
-          conversationId: forceNew ? null : conversationId,
+          conversationId: forceNew ? null : conversationIdRef.current,
           onEvent: (ev) => handleEventFor(assistantId, ev),
           signal: controller.signal,
           ...effectiveOptions,
         });
       } catch {
         if (!controller.signal.aborted) {
+          flushPendingText(assistantId);
           patchMessageById(assistantId, (m) => ({
             ...m,
             isThinking: false,
@@ -968,42 +1130,47 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
           }));
         }
       } finally {
+        flushPendingText(assistantId);
         patchMessageById(assistantId, (m) => ({
           ...m,
           isThinking: false,
           tools: m.tools.map((tool) => ({ ...tool, status: "done" as const })),
         }));
+        busyRef.current = false;
         setBusy(false);
         abortRef.current = null;
       }
     },
     [
-      busy,
-      conversationId,
       handleEventFor,
       patchMessageById,
-      autosize,
-      attachedStream,
       ensureChatHistoryEntry,
+      flushPendingText,
+      cancelScheduledTextFlush,
     ],
   );
 
   const stopGenerating = useCallback(() => {
     abortRef.current?.abort();
     abortRef.current = null;
+    flushPendingText();
     patchLast((m) => ({
       ...m,
       isThinking: false,
       tools: m.tools.map((tool) => ({ ...tool, status: "done" as const })),
     }));
+    busyRef.current = false;
     setBusy(false);
-  }, [patchLast]);
+  }, [flushPendingText, patchLast]);
 
   const openConversation = useCallback(async (id: number) => {
     const requestSeq = ++openConversationSeqRef.current;
     abortRef.current?.abort();
     abortRef.current = null;
+    busyRef.current = false;
     setBusy(false);
+    cancelScheduledTextFlush();
+    pendingTextRef.current = null;
     setShowHistory(false);
     setPendingImage(null);
     setImageError(null);
@@ -1013,6 +1180,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
     try {
       const conversation = await api.conversation(id);
       if (openConversationSeqRef.current !== requestSeq) return;
+      conversationIdRef.current = id;
       setConversationId(id);
       setMessages(
         conversation.messages.map((m) => ({
@@ -1053,13 +1221,13 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
         setLoadingConversation(false);
       }
     }
-  }, [ensureChatHistoryEntry]);
+  }, [cancelScheduledTextFlush, ensureChatHistoryEntry]);
 
   const removeConversation = useCallback(
     async (id: number) => {
       try {
         await api.deleteConversation(id);
-        if (id === conversationId) startNewChat();
+        if (id === conversationIdRef.current) startNewChat();
         await loadHistory();
       } catch {
         setToast({
@@ -1070,7 +1238,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
         });
       }
     },
-    [conversationId, loadHistory, startNewChat, t],
+    [loadHistory, startNewChat, t],
   );
 
   const resolveConfirmation = useCallback(
@@ -1186,17 +1354,25 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
 
   const triggerDiscordEscalation = useCallback(
     async (summary?: string, forceNew = false) => {
-      if (busy && !forceNew) return;
+      if (busyRef.current && !forceNew) return;
       if (forceNew) {
         abortRef.current?.abort();
+        cancelScheduledTextFlush();
+        pendingTextRef.current = null;
+        conversationIdRef.current = null;
         setConversationId(null);
       }
+      busyRef.current = true;
       setBusy(true);
       setShowHistory(false);
       ensureChatHistoryEntry();
       let delegated = false;
       try {
-        const resp = await api.prepareEscalation(summary, forceNew ? null : conversationId);
+        const resp = await api.prepareEscalation(
+          summary,
+          forceNew ? null : conversationIdRef.current,
+        );
+        conversationIdRef.current = resp.conversation_id;
         setConversationId(resp.conversation_id);
         followRef.current = true;
         const escalationMsg: ChatMessage = {
@@ -1218,15 +1394,19 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
         setMessages((current) => (forceNew ? [escalationMsg] : [...current, escalationMsg]));
       } catch {
         delegated = true;
+        busyRef.current = false;
         setBusy(false);
         void send(t("triage.discordEscalatePrompt"), undefined, undefined, {
           forceNewConversation: forceNew,
         });
       } finally {
-        if (!delegated) setBusy(false);
+        if (!delegated) {
+          busyRef.current = false;
+          setBusy(false);
+        }
       }
     },
-    [busy, conversationId, send, t, ensureChatHistoryEntry],
+    [send, t, ensureChatHistoryEntry, cancelScheduledTextFlush],
   );
 
   // Handle incoming contextual navigation state (prompt, escalate, subtitleContext, attachedStream).
@@ -1294,7 +1474,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
       const label = typeof option === "string" ? option : option.label;
       const prompt = typeof option === "string" ? option : option.prompt || option.label;
       if (isOther) {
-        textareaRef.current?.focus();
+        threadComposerRef.current?.focus();
       } else if (isDiscord) {
         const lastUserMsg = [...messagesRef.current]
           .reverse()
@@ -1324,7 +1504,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
 
   const handleRetryMessage = useCallback(
     (message: ChatMessage) => {
-      if (busy) return;
+      if (busyRef.current) return;
       if (message.retryOpenConversationId != null) {
         void openConversation(message.retryOpenConversationId);
         return;
@@ -1337,8 +1517,34 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
         });
       }
     },
-    [busy, openConversation, send],
+    [openConversation, send],
   );
+
+  const openHistory = useCallback(() => setShowHistory(true), []);
+  const closeHistory = useCallback(() => setShowHistory(false), []);
+  const handleAttachImageClick = useCallback(() => {
+    fileInputRef.current?.click();
+  }, []);
+  const handleToggleStream = useCallback(() => {
+    if (attachedStreamRef.current) {
+      userDetachedRef.current = true;
+      setAttachedStream(null);
+    } else if (activeSessionRef.current) {
+      userDetachedRef.current = false;
+      setAttachedStream(activeSessionRef.current);
+    }
+  }, []);
+  const handleLandingBlur = useCallback(() => {
+    scrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+  }, []);
+  const handleComposerSubmit = useCallback(
+    (text: string) => {
+      void send(text);
+    },
+    [send],
+  );
+  const handleRemovePendingImage = useCallback(() => setPendingImage(null), []);
+  const handleDismissImageError = useCallback(() => setImageError(null), []);
 
   let lastAssistantIdx = -1;
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -1362,14 +1568,6 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
     name: user?.username || "",
   });
 
-  const formatWhen = (iso: string) =>
-    new Date(iso).toLocaleDateString(lang === "el" ? "el-GR" : "en-US", {
-      month: "short",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
       <NavBar
@@ -1378,7 +1576,7 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
         leading={
           <BarButton
             label={t("chat.history")}
-            onClick={() => setShowHistory(true)}
+            onClick={openHistory}
             className="lg:hidden"
           >
             <HistoryIcon className="h-[22px] w-[22px]" />
@@ -1408,151 +1606,27 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
       {/* Conversation history lives in the desktop sidebar rather than behind
           a button — on a wide screen there is room for it to simply be there. */}
       {active && (
-        <SidebarSlot>
-          <div className="flex min-h-0 flex-1 flex-col">
-            <div className="flex items-center justify-between px-5 pb-2 pt-2">
-              <span className="text-footnote font-medium uppercase tracking-[0.04em] text-label-2">
-                {t("chat.history")}
-              </span>
-              <button
-                type="button"
-                onClick={startNewChat}
-                className="flex h-8 items-center gap-1.5 rounded-full px-2.5 text-subhead font-semibold text-accent-text transition-colors hover:bg-fill"
-              >
-                <ComposeIcon className="h-4 w-4" />
-                <span>{t("chat.newChat")}</span>
-              </button>
-            </div>
-
-            <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-3 pb-3">
-              {history.length === 0 ? (
-                <p className="px-2 py-3 text-subhead text-label-3">
-                  {t("chat.historyEmpty", {
-                    defaultValue:
-                      lang === "el"
-                        ? "Οι συζητήσεις σου θα εμφανίζονται εδώ."
-                        : "Your conversations will show up here.",
-                  })}
-                </p>
-              ) : (
-                history.map((conversation) => (
-                  <div
-                    key={conversation.id}
-                    className={[
-                      "group flex items-center gap-1 rounded-xl pr-1 transition-colors",
-                      conversationId === conversation.id
-                        ? "bg-fill-2 text-label"
-                        : "text-label-2 hover:bg-fill hover:text-label",
-                    ].join(" ")}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => void openConversation(conversation.id)}
-                      className="min-w-0 flex-1 truncate px-3 py-2.5 text-left text-subhead"
-                      title={conversation.title}
-                    >
-                      {conversation.title}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void removeConversation(conversation.id)}
-                      className="shrink-0 rounded-lg p-2 text-label-3 opacity-0 transition-all hover:text-danger focus-visible:opacity-100 group-hover:opacity-100"
-                      aria-label={`${t("chat.delete", { defaultValue: lang === "el" ? "Διαγραφή" : "Delete" })} ${conversation.title}`}
-                    >
-                      <TrashIcon className="h-4 w-4" />
-                    </button>
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-        </SidebarSlot>
+        <ChatHistorySidebar
+          history={history}
+          conversationId={conversationId}
+          lang={lang}
+          onNewChat={startNewChat}
+          onOpenConversation={openConversation}
+          onRemoveConversation={removeConversation}
+        />
       )}
 
       {/* History sheet (phones and tablets) */}
-      <Sheet
+      <ChatHistorySheet
         open={showHistory}
-        onClose={() => setShowHistory(false)}
-        title={t("chat.history")}
-      >
-        <div className="group-list">
-          <button
-            type="button"
-            onClick={() => {
-              setShowHistory(false);
-              startNewChat();
-            }}
-            className="row row-press text-accent-text"
-          >
-            <ComposeIcon className="h-[22px] w-[22px] shrink-0" />
-            <span className="text-body font-medium">{t("chat.newChat")}</span>
-          </button>
-        </div>
-
-        {history.length === 0 ? (
-          <p className="px-4 py-10 text-center text-subhead text-label-2">
-            {t("chat.historyEmptySheet", {
-              defaultValue:
-                lang === "el"
-                  ? "Δεν υπάρχουν προηγούμενες συνομιλίες"
-                  : "No previous conversations",
-            })}
-          </p>
-        ) : (
-          <div className="group-list mt-5">
-            {history.map((conversation) => {
-              const current = conversationId === conversation.id;
-              return (
-                <SwipeRow
-                  key={conversation.id}
-                  actionLabel={t("chat.delete", { defaultValue: lang === "el" ? "Διαγραφή" : "Delete" })}
-                  onAction={() => void removeConversation(conversation.id)}
-                  contentClassName="flex items-center bg-surface-solid-2"
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowHistory(false);
-                      void openConversation(conversation.id);
-                    }}
-                    className="row row-press min-w-0 flex-1 [@media(hover:hover)]:pr-1"
-                  >
-                    <span className="min-w-0 flex-1">
-                      <span
-                        className={`block truncate text-body ${current ? "font-semibold text-accent-text" : "text-label"}`}
-                      >
-                        {conversation.title}
-                      </span>
-                      <span className="block text-footnote text-label-2">
-                        {formatWhen(conversation.updated_at)}
-                      </span>
-                    </span>
-                  </button>
-                  {/* With a mouse there is no swipe, so the button stays. */}
-                  <button
-                    type="button"
-                    onClick={() => void removeConversation(conversation.id)}
-                    className="hidden h-12 w-12 shrink-0 items-center justify-center text-label-3 transition-colors hover:text-danger [@media(hover:hover)]:flex"
-                    aria-label={`${t("chat.delete", { defaultValue: lang === "el" ? "Διαγραφή" : "Delete" })} ${conversation.title}`}
-                  >
-                    <TrashIcon className="h-[18px] w-[18px]" />
-                  </button>
-                </SwipeRow>
-              );
-            })}
-          </div>
-        )}
-        {history.length > 0 && (
-          <p className="group-footer [@media(hover:hover)]:hidden">
-            {t("chat.historySwipeHint", {
-              defaultValue:
-                lang === "el"
-                  ? "Σύρε μια συζήτηση αριστερά για να τη διαγράψεις."
-                  : "Swipe a conversation left to delete it.",
-            })}
-          </p>
-        )}
-      </Sheet>
+        onClose={closeHistory}
+        history={history}
+        conversationId={conversationId}
+        lang={lang}
+        onNewChat={startNewChat}
+        onOpenConversation={openConversation}
+        onRemoveConversation={removeConversation}
+      />
 
       <input
         ref={fileInputRef}
@@ -1711,64 +1785,20 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
                 <ImageAttachmentPreview
                   image={pendingImage}
                   error={imageError}
-                  onRemove={() => setPendingImage(null)}
-                  onDismissError={() => setImageError(null)}
+                  onRemove={handleRemovePendingImage}
+                  onDismissError={handleDismissImageError}
                   lang={lang}
                 />
-                <form
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    void send(input);
-                  }}
-                  className="glow-field"
-                >
-                  <div className="flex min-h-[60px] items-end gap-1.5 rounded-[29px] bg-[rgb(26_22_20/0.78)] py-2 pl-2 pr-2 backdrop-blur-xl">
-                    <button
-                      type="button"
-                      onClick={() => fileInputRef.current?.click()}
-                      aria-label={t("chat.attachImage", {
-                        defaultValue: lang === "el" ? "Επισύναψη εικόνας" : "Attach screenshot",
-                      })}
-                      title={t("chat.attachImage", {
-                        defaultValue: lang === "el" ? "Επισύναψη εικόνας" : "Attach screenshot",
-                      })}
-                      className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-colors duration-200 active:scale-90 ${
-                        pendingImage ? "bg-accent/[0.16] text-accent-text" : "text-label-3 hover:text-label"
-                      }`}
-                    >
-                      <ImageAttachIcon className="h-5 w-5" />
-                    </button>
-                    <textarea
-                      ref={landingTextareaRef}
-                      value={input}
-                      rows={1}
-                      onChange={(event) => {
-                        setInput(event.target.value);
-                        autosizeEl(event.target);
-                      }}
-                      onPaste={handlePaste}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-                          event.preventDefault();
-                          void send(input);
-                        }
-                      }}
-                      onBlur={() => scrollRef.current?.scrollTo({ top: 0, behavior: "smooth" })}
-                      placeholder={t("home.placeholder")}
-                      enterKeyHint="send"
-                      aria-label={t("home.question")}
-                      className="max-h-[160px] min-h-[44px] min-w-0 flex-1 resize-none bg-transparent py-2.5 text-body text-label outline-none placeholder:text-label-3"
-                    />
-                    <button
-                      type="submit"
-                      disabled={input.trim().length === 0 && !pendingImage}
-                      aria-label={t("chat.send")}
-                      className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#f0b58a] to-[#c9763f] text-accent-on shadow-[0_6px_18px_-6px_rgb(216_140_90/0.8)] transition-[transform,opacity,filter] duration-500 ease-spring active:scale-90 disabled:opacity-40 disabled:saturate-50"
-                    >
-                      <ArrowUpIcon className="h-5 w-5 [stroke-width:2.4]" />
-                    </button>
-                  </div>
-                </form>
+                <ChatComposer
+                  ref={landingComposerRef}
+                  variant="landing"
+                  hasPendingImage={Boolean(pendingImage)}
+                  onAttachImageClick={handleAttachImageClick}
+                  onPaste={handlePaste}
+                  onSubmit={handleComposerSubmit}
+                  onBlur={handleLandingBlur}
+                  lang={lang}
+                />
                 <div className="flex flex-wrap gap-2.5">
                   {quickAsks.map(({ key, label, prompt, stream }) => (
                     <button
@@ -1803,8 +1833,13 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
                   onSelectOption={handleSelectOption}
                   onActionPrompt={handleWidgetActionPrompt}
                   onEscalate={handleWidgetEscalate}
-                  onRetry={() => handleRetryMessage(message)}
-                  isBusy={busy}
+                  onRetry={handleRetryMessage}
+                  isBusy={
+                    busy &&
+                    (idx === lastAssistantIdx ||
+                      Boolean(message.error) ||
+                      Boolean(message.widgets?.length))
+                  }
                 />
               ))}
             </div>
@@ -1837,8 +1872,8 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
           <ImageAttachmentPreview
             image={pendingImage}
             error={imageError}
-            onRemove={() => setPendingImage(null)}
-            onDismissError={() => setImageError(null)}
+            onRemove={handleRemovePendingImage}
+            onDismissError={handleDismissImageError}
             lang={lang}
           />
         </div>
@@ -1856,107 +1891,442 @@ export default function ChatPage({ active = true }: { active?: boolean }) {
             </span>
           </p>
         )}
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            void send(input);
-          }}
-          className="mx-auto flex w-full max-w-3xl items-end gap-1.5 rounded-[28px] bg-surface-solid/90 py-1.5 pl-1.5 pr-1.5 shadow-[inset_0_0.5px_0_rgb(255_255_255/0.1),inset_0_0_0_1px_rgb(255_255_255/0.07),0_12px_32px_-12px_rgb(0_0_0/0.6)] backdrop-blur-xl transition-shadow duration-300 focus-within:ring-1 focus-within:ring-accent/45"
-        >
-          {(attachedStream || activeSession) && (
-            <button
-              type="button"
-              onClick={() => {
-                if (attachedStream) {
-                  userDetachedRef.current = true;
-                  setAttachedStream(null);
-                } else if (activeSession) {
-                  userDetachedRef.current = false;
-                  setAttachedStream(activeSession);
-                }
-              }}
-              aria-pressed={Boolean(attachedStream)}
-              aria-label={
-                attachedStream
-                  ? `${t("chat.attachedStream.detach")}: ${attachedStream.title || "Plex"}`
-                  : t("chat.attachedStream.attachActive")
-              }
-              title={
-                attachedStream
-                  ? `${t("now.askingAbout")} ${attachedStream.title || "Plex"}`
-                  : t("chat.attachedStream.attachActive")
-              }
-              className={`relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-colors duration-300 active:scale-90 ${
-                attachedStream ? "bg-warning/[0.14] text-warning" : "text-label-3 active:bg-fill-2"
-              }`}
-            >
-              <FilmIcon className="h-[19px] w-[19px]" />
-              {attachedStream && (
-                <span className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-warning ring-2 ring-surface-solid" />
-              )}
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            aria-label={t("chat.attachImage", {
-              defaultValue: lang === "el" ? "Επισύναψη εικόνας" : "Attach screenshot",
-            })}
-            title={t("chat.attachImage", {
-              defaultValue: lang === "el" ? "Επισύναψη εικόνας" : "Attach screenshot",
-            })}
-            className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-colors duration-200 active:scale-90 ${
-              pendingImage ? "bg-accent/[0.16] text-accent-text" : "text-label-3 hover:text-label"
-            }`}
-          >
-            <ImageAttachIcon className="h-[19px] w-[19px]" />
-          </button>
-          <textarea
-            ref={textareaRef}
-            value={input}
-            rows={1}
-            onChange={(event) => {
-              setInput(event.target.value);
-              autosizeEl(event.target);
-            }}
-            onPaste={handlePaste}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-                event.preventDefault();
-                void send(input);
-              }
-            }}
-            placeholder={t("chat.placeholder")}
-            enterKeyHint="send"
-            aria-label={t("chat.placeholder")}
-            className="max-h-[160px] min-h-[44px] min-w-0 flex-1 resize-none bg-transparent py-2.5 text-body text-label outline-none placeholder:text-label-3"
-          />
-          {busy ? (
-            <button
-              type="button"
-              onClick={stopGenerating}
-              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-label text-canvas transition-transform duration-300 active:scale-90"
-              aria-label={t("chat.stop")}
-              title={t("chat.stop")}
-            >
-              <StopIcon className="h-4 w-4" />
-            </button>
-          ) : (
-            <button
-              type="submit"
-              disabled={input.trim().length === 0 && !pendingImage}
-              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-accent text-accent-on transition-[transform,background-color,color] duration-300 active:scale-90 disabled:bg-fill-2 disabled:text-label-3"
-              aria-label={t("chat.send")}
-            >
-              <ArrowUpIcon className="h-5 w-5 [stroke-width:2.4]" />
-            </button>
-          )}
-        </form>
+        <ChatComposer
+          ref={threadComposerRef}
+          variant="thread"
+          busy={busy}
+          hasPendingImage={Boolean(pendingImage)}
+          attachedStream={attachedStream}
+          activeSession={activeSession}
+          onToggleStream={handleToggleStream}
+          onAttachImageClick={handleAttachImageClick}
+          onPaste={handlePaste}
+          onSubmit={handleComposerSubmit}
+          onStop={stopGenerating}
+          lang={lang}
+        />
       </div>
       <Toast toast={toast} onClose={() => setToast(null)} />
     </div>
   );
+});
+
+export default ChatPage;
+
+interface ChatComposerProps {
+  variant: "landing" | "thread";
+  busy?: boolean;
+  hasPendingImage: boolean;
+  attachedStream?: PlaybackSession | null;
+  activeSession?: PlaybackSession | null;
+  onToggleStream?: () => void;
+  onAttachImageClick: () => void;
+  onPaste: (event: ClipboardEvent<HTMLTextAreaElement>) => void;
+  onSubmit: (text: string) => void;
+  onStop?: () => void;
+  onBlur?: () => void;
+  lang: "el" | "en";
 }
+
+export const ChatComposer = memo(
+  forwardRef<ChatComposerHandle, ChatComposerProps>(function ChatComposer(
+    {
+      variant,
+      busy = false,
+      hasPendingImage,
+      attachedStream = null,
+      activeSession = null,
+      onToggleStream,
+      onAttachImageClick,
+      onPaste,
+      onSubmit,
+      onStop,
+      onBlur,
+      lang,
+    },
+    ref,
+  ) {
+    const { t } = useTranslation();
+    const [input, setInput] = useState("");
+    const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+    const clear = useCallback(() => {
+      setInput("");
+      requestAnimationFrame(() => autosizeTextarea(textareaRef.current));
+    }, []);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        focus: () => {
+          textareaRef.current?.focus();
+        },
+        clear,
+      }),
+      [clear],
+    );
+
+    const submitCurrent = useCallback(() => {
+      const trimmed = input.trim();
+      if ((!trimmed && !hasPendingImage) || busy) return;
+      onSubmit(input);
+      clear();
+    }, [input, hasPendingImage, busy, onSubmit, clear]);
+
+    const attachLabel = t("chat.attachImage", {
+      defaultValue: lang === "el" ? "Επισύναψη εικόνας" : "Attach screenshot",
+    });
+
+    if (variant === "landing") {
+      return (
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            submitCurrent();
+          }}
+          className="glow-field"
+        >
+          <div className="flex min-h-[60px] items-end gap-1.5 rounded-[29px] bg-[rgb(26_22_20/0.78)] py-2 pl-2 pr-2 backdrop-blur-xl">
+            <button
+              type="button"
+              onClick={onAttachImageClick}
+              aria-label={attachLabel}
+              title={attachLabel}
+              className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-colors duration-200 active:scale-90 ${
+                hasPendingImage ? "bg-accent/[0.16] text-accent-text" : "text-label-3 hover:text-label"
+              }`}
+            >
+              <ImageAttachIcon className="h-5 w-5" />
+            </button>
+            <textarea
+              ref={textareaRef}
+              value={input}
+              rows={1}
+              onChange={(event) => {
+                setInput(event.target.value);
+                autosizeTextarea(event.target);
+              }}
+              onPaste={onPaste}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  submitCurrent();
+                }
+              }}
+              onBlur={onBlur}
+              placeholder={t("home.placeholder")}
+              enterKeyHint="send"
+              aria-label={t("home.question")}
+              className="max-h-[160px] min-h-[44px] min-w-0 flex-1 resize-none bg-transparent py-2.5 text-body text-label outline-none placeholder:text-label-3"
+            />
+            <button
+              type="submit"
+              disabled={input.trim().length === 0 && !hasPendingImage}
+              aria-label={t("chat.send")}
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#f0b58a] to-[#c9763f] text-accent-on shadow-[0_6px_18px_-6px_rgb(216_140_90/0.8)] transition-[transform,opacity,filter] duration-500 ease-spring active:scale-90 disabled:opacity-40 disabled:saturate-50"
+            >
+              <ArrowUpIcon className="h-5 w-5 [stroke-width:2.4]" />
+            </button>
+          </div>
+        </form>
+      );
+    }
+
+    return (
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          submitCurrent();
+        }}
+        className="mx-auto flex w-full max-w-3xl items-end gap-1.5 rounded-[28px] bg-surface-solid/90 py-1.5 pl-1.5 pr-1.5 shadow-[inset_0_0.5px_0_rgb(255_255_255/0.1),inset_0_0_0_1px_rgb(255_255_255/0.07),0_12px_32px_-12px_rgb(0_0_0/0.6)] backdrop-blur-xl transition-shadow duration-300 focus-within:ring-1 focus-within:ring-accent/45"
+      >
+        {(attachedStream || activeSession) && (
+          <button
+            type="button"
+            onClick={onToggleStream}
+            aria-pressed={Boolean(attachedStream)}
+            aria-label={
+              attachedStream
+                ? `${t("chat.attachedStream.detach")}: ${attachedStream.title || "Plex"}`
+                : t("chat.attachedStream.attachActive")
+            }
+            title={
+              attachedStream
+                ? `${t("now.askingAbout")} ${attachedStream.title || "Plex"}`
+                : t("chat.attachedStream.attachActive")
+            }
+            className={`relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-colors duration-300 active:scale-90 ${
+              attachedStream ? "bg-warning/[0.14] text-warning" : "text-label-3 active:bg-fill-2"
+            }`}
+          >
+            <FilmIcon className="h-[19px] w-[19px]" />
+            {attachedStream && (
+              <span className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-warning ring-2 ring-surface-solid" />
+            )}
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={onAttachImageClick}
+          aria-label={attachLabel}
+          title={attachLabel}
+          className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-colors duration-200 active:scale-90 ${
+            hasPendingImage ? "bg-accent/[0.16] text-accent-text" : "text-label-3 hover:text-label"
+          }`}
+        >
+          <ImageAttachIcon className="h-[19px] w-[19px]" />
+        </button>
+        <textarea
+          ref={textareaRef}
+          value={input}
+          rows={1}
+          onChange={(event) => {
+            setInput(event.target.value);
+            autosizeTextarea(event.target);
+          }}
+          onPaste={onPaste}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              submitCurrent();
+            }
+          }}
+          placeholder={t("chat.placeholder")}
+          enterKeyHint="send"
+          aria-label={t("chat.placeholder")}
+          className="max-h-[160px] min-h-[44px] min-w-0 flex-1 resize-none bg-transparent py-2.5 text-body text-label outline-none placeholder:text-label-3"
+        />
+        {busy ? (
+          <button
+            type="button"
+            onClick={onStop}
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-label text-canvas transition-transform duration-300 active:scale-90"
+            aria-label={t("chat.stop")}
+            title={t("chat.stop")}
+          >
+            <StopIcon className="h-4 w-4" />
+          </button>
+        ) : (
+          <button
+            type="submit"
+            disabled={input.trim().length === 0 && !hasPendingImage}
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-accent text-accent-on transition-[transform,background-color,color] duration-300 active:scale-90 disabled:bg-fill-2 disabled:text-label-3"
+            aria-label={t("chat.send")}
+          >
+            <ArrowUpIcon className="h-5 w-5 [stroke-width:2.4]" />
+          </button>
+        )}
+      </form>
+    );
+  }),
+);
+
+export const ChatHistorySidebar = memo(function ChatHistorySidebar({
+  history,
+  conversationId,
+  lang,
+  onNewChat,
+  onOpenConversation,
+  onRemoveConversation,
+}: {
+  history: ChatHistoryItem[];
+  conversationId: number | null;
+  lang: "el" | "en";
+  onNewChat: () => void;
+  onOpenConversation: (id: number) => void;
+  onRemoveConversation: (id: number) => void;
+}) {
+  const { t } = useTranslation();
+
+  return (
+    <SidebarSlot>
+      <div className="flex min-h-0 flex-1 flex-col">
+        <div className="flex items-center justify-between px-5 pb-2 pt-2">
+          <span className="text-footnote font-medium uppercase tracking-[0.04em] text-label-2">
+            {t("chat.history")}
+          </span>
+          <button
+            type="button"
+            onClick={onNewChat}
+            className="flex h-8 items-center gap-1.5 rounded-full px-2.5 text-subhead font-semibold text-accent-text transition-colors hover:bg-fill"
+          >
+            <ComposeIcon className="h-4 w-4" />
+            <span>{t("chat.newChat")}</span>
+          </button>
+        </div>
+
+        <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-3 pb-3">
+          {history.length === 0 ? (
+            <p className="px-2 py-3 text-subhead text-label-3">
+              {t("chat.historyEmpty", {
+                defaultValue:
+                  lang === "el"
+                    ? "Οι συζητήσεις σου θα εμφανίζονται εδώ."
+                    : "Your conversations will show up here.",
+              })}
+            </p>
+          ) : (
+            history.map((conversation) => (
+              <div
+                key={conversation.id}
+                className={[
+                  "group flex items-center gap-1 rounded-xl pr-1 transition-colors",
+                  conversationId === conversation.id
+                    ? "bg-fill-2 text-label"
+                    : "text-label-2 hover:bg-fill hover:text-label",
+                ].join(" ")}
+              >
+                <button
+                  type="button"
+                  onClick={() => onOpenConversation(conversation.id)}
+                  className="min-w-0 flex-1 truncate px-3 py-2.5 text-left text-subhead"
+                  title={conversation.title}
+                >
+                  {conversation.title}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onRemoveConversation(conversation.id)}
+                  className="shrink-0 rounded-lg p-2 text-label-3 opacity-0 transition-all hover:text-danger focus-visible:opacity-100 group-hover:opacity-100"
+                  aria-label={`${t("chat.delete", { defaultValue: lang === "el" ? "Διαγραφή" : "Delete" })} ${conversation.title}`}
+                >
+                  <TrashIcon className="h-4 w-4" />
+                </button>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+    </SidebarSlot>
+  );
+});
+
+const SHEET_EXIT_MS = 300;
+
+export const ChatHistorySheet = memo(function ChatHistorySheet({
+  open,
+  onClose,
+  history,
+  conversationId,
+  lang,
+  onNewChat,
+  onOpenConversation,
+  onRemoveConversation,
+}: {
+  open: boolean;
+  onClose: () => void;
+  history: ChatHistoryItem[];
+  conversationId: number | null;
+  lang: "el" | "en";
+  onNewChat: () => void;
+  onOpenConversation: (id: number) => void;
+  onRemoveConversation: (id: number) => void;
+}) {
+  const { t } = useTranslation();
+  // Keep children mounted only while open or during Sheet's 300 ms exit
+  // animation so closed sheets never run history.map or formatWhen.
+  const [keepContent, setKeepContent] = useState(open);
+
+  useEffect(() => {
+    if (open) {
+      setKeepContent(true);
+      return;
+    }
+    if (!keepContent) return;
+    const timer = window.setTimeout(() => setKeepContent(false), SHEET_EXIT_MS);
+    return () => window.clearTimeout(timer);
+  }, [open, keepContent]);
+
+  const showContent = open || keepContent;
+
+  return (
+    <Sheet open={open} onClose={onClose} title={t("chat.history")}>
+      {showContent ? (
+        <>
+          <div className="group-list">
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onNewChat();
+              }}
+              className="row row-press text-accent-text"
+            >
+              <ComposeIcon className="h-[22px] w-[22px] shrink-0" />
+              <span className="text-body font-medium">{t("chat.newChat")}</span>
+            </button>
+          </div>
+
+          {history.length === 0 ? (
+            <p className="px-4 py-10 text-center text-subhead text-label-2">
+              {t("chat.historyEmptySheet", {
+                defaultValue:
+                  lang === "el"
+                    ? "Δεν υπάρχουν προηγούμενες συνομιλίες"
+                    : "No previous conversations",
+              })}
+            </p>
+          ) : (
+            <div className="group-list mt-5">
+              {history.map((conversation) => {
+                const current = conversationId === conversation.id;
+                return (
+                  <SwipeRow
+                    key={conversation.id}
+                    actionLabel={t("chat.delete", {
+                      defaultValue: lang === "el" ? "Διαγραφή" : "Delete",
+                    })}
+                    onAction={() => onRemoveConversation(conversation.id)}
+                    contentClassName="flex items-center bg-surface-solid-2"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenConversation(conversation.id);
+                      }}
+                      className="row row-press min-w-0 flex-1 [@media(hover:hover)]:pr-1"
+                    >
+                      <span className="min-w-0 flex-1">
+                        <span
+                          className={`block truncate text-body ${current ? "font-semibold text-accent-text" : "text-label"}`}
+                        >
+                          {conversation.title}
+                        </span>
+                        <span className="block text-footnote text-label-2">
+                          {formatWhen(conversation.updated_at, lang)}
+                        </span>
+                      </span>
+                    </button>
+                    {/* With a mouse there is no swipe, so the button stays. */}
+                    <button
+                      type="button"
+                      onClick={() => onRemoveConversation(conversation.id)}
+                      className="hidden h-12 w-12 shrink-0 items-center justify-center text-label-3 transition-colors hover:text-danger [@media(hover:hover)]:flex"
+                      aria-label={`${t("chat.delete", { defaultValue: lang === "el" ? "Διαγραφή" : "Delete" })} ${conversation.title}`}
+                    >
+                      <TrashIcon className="h-[18px] w-[18px]" />
+                    </button>
+                  </SwipeRow>
+                );
+              })}
+            </div>
+          )}
+          {history.length > 0 && (
+            <p className="group-footer [@media(hover:hover)]:hidden">
+              {t("chat.historySwipeHint", {
+                defaultValue:
+                  lang === "el"
+                    ? "Σύρε μια συζήτηση αριστερά για να τη διαγράψεις."
+                    : "Swipe a conversation left to delete it.",
+              })}
+            </p>
+          )}
+        </>
+      ) : null}
+    </Sheet>
+  );
+});
 
 function ImageAttachmentPreview({
   image,
@@ -2154,7 +2524,7 @@ function StatusCard({
  * without a bail-out each token re-parsed the Markdown and re-ran the option
  * regexes for every message already on screen.
  */
-const MessageBubble = memo(function MessageBubble({
+export const MessageBubble = memo(function MessageBubble({
   message,
   username,
   ownerName,
@@ -2178,10 +2548,22 @@ const MessageBubble = memo(function MessageBubble({
   onSelectOption?: (option: ChatOption, isOther: boolean, isDiscord: boolean) => void;
   onActionPrompt?: (prompt: string) => void;
   onEscalate?: (summary: string) => void;
-  onRetry?: () => void;
+  onRetry?: (message: ChatMessage) => void;
   isBusy?: boolean;
 }) {
   const { t } = useTranslation();
+
+  const { cleanContent, options: parsedOptions } = useMemo(
+    () =>
+      message.role === "assistant"
+        ? parseOptions(message.content)
+        : { cleanContent: "", options: [] },
+    [message.role, message.content],
+  );
+
+  const handleRetry = useCallback(() => {
+    onRetry?.(message);
+  }, [onRetry, message]);
 
   if (message.role === "user") {
     return (
@@ -2220,7 +2602,6 @@ const MessageBubble = memo(function MessageBubble({
   }
 
   const running = message.tools.filter((tool) => tool.status === "running");
-  const { cleanContent, options: parsedOptions } = parseOptions(message.content);
   const effectiveOptions: ChatOption[] =
     message.options && message.options.length > 0 ? message.options : parsedOptions;
   const confirmations = message.confirmations ?? [];
@@ -2366,7 +2747,7 @@ const MessageBubble = memo(function MessageBubble({
       {message.error && (
         <ErrorNotice
           code={message.error}
-          onRetry={canRetry ? onRetry : undefined}
+          onRetry={canRetry ? handleRetry : undefined}
           disabled={Boolean(isBusy)}
         />
       )}
