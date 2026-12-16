@@ -443,11 +443,13 @@ function InteractiveGuideViewer({
         ) : (
           <div className="rounded-card bg-surface p-4 sm:p-6">
             {/* Step progress */}
-            <div className="flex items-center justify-between gap-3 text-footnote">
-              <span className="font-semibold text-accent-text">
+            <div className="flex items-baseline justify-between gap-3 text-footnote">
+              <span className="shrink-0 font-semibold text-accent-text">
                 {t("guides.stepOf", { current: safeStepIndex + 1, total: totalSteps })}
               </span>
-              <span className="truncate text-label-2">{activePlatform.name[lang]}</span>
+              <span className="min-w-0 break-words text-right text-label-2">
+                {activePlatform.name[lang]}
+              </span>
             </div>
             <div className="-my-2.5 mt-0.5 flex gap-2">
               {activePlatform.steps.map((_, idx) => (
