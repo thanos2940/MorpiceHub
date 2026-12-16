@@ -466,6 +466,7 @@ def test_public_confirmation_all_five_admin_builders_and_unknown():
             "send_plex_invite": True,
             "send_welcome_email": False,
             "libraries": ["Movies"],
+            "locale": None,
         }
     }
 

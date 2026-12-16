@@ -586,6 +586,7 @@ async def run_turn(
         while round_index < MAX_TOOL_ROUNDS:
             result = None
             retry_stale = False
+            synthesis_failed = False
             round_tools = None if confirmation_emitted else tools
 
             async for event in gemini.stream(
@@ -617,13 +618,24 @@ async def run_turn(
                         clear_pending_confirmation_deltas(conversation)
                         current_input = _build_fallback_input()
                         break
+                    if confirmation_emitted:
+                        # The card is already on screen and its token is live:
+                        # finish the turn normally so the card is persisted with
+                        # the fallback "tap the button" text instead of an error.
+                        log.warning(
+                            "Post-confirmation synthesis failed (%s) for conversation %s; keeping the confirmation",
+                            event.text,
+                            conversation.id,
+                        )
+                        conversation.gemini_interaction_id = None
+                        synthesis_failed = True
+                        break
                     err_code = (
                         "assistant_error"
                         if event.text == "stale_interaction"
                         else event.text
                     )
-                    if not confirmation_emitted:
-                        session.rollback()
+                    session.rollback()
                     turn_finished = True
                     yield {"type": "error", "code": err_code}
                     return
@@ -633,9 +645,16 @@ async def run_turn(
             if retry_stale:
                 continue
 
+            if result is None and confirmation_emitted:
+                conversation.gemini_interaction_id = None
+                synthesis_failed = True
+
+            if synthesis_failed:
+                awaiting_function_results = False
+                break
+
             if result is None:
-                if not confirmation_emitted:
-                    session.rollback()
+                session.rollback()
                 turn_finished = True
                 yield {"type": "error", "code": "assistant_error"}
                 return
