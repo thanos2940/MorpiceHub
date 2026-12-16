@@ -83,6 +83,11 @@ import {
   resolveEscalationPrompt,
   type ResolvedChipIntent,
 } from "../utils/chatOptions";
+import {
+  formatCooldownDuration,
+  isCooldownErrorCode,
+  parseCooldownSeconds,
+} from "../utils/chatErrors";
 
 interface PendingImage {
   base64: string;
@@ -113,6 +118,7 @@ interface ChatMessage {
   confirmations?: Confirmation[];
   isThinking?: boolean;
   error?: string;
+  errorText?: string;
   attachedStream?: PlaybackSession;
   imagePreviewUrl?: string;
   retryPayload?: RetryPayload;
@@ -942,7 +948,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
         case "error":
           flushPendingText(assistantMessageId);
-          targetPatch((m) => ({ ...m, isThinking: false, error: event.code }));
+          targetPatch((m) => ({ ...m, isThinking: false, error: event.code, errorText: undefined }));
           if (event.code === "unauthorized") {
             void refresh();
           }
@@ -1046,6 +1052,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           confirmations: undefined,
           isThinking: false,
           error: undefined,
+          errorText: undefined,
           retryPayload,
         }));
       } else {
@@ -1087,6 +1094,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
             ...m,
             isThinking: false,
             error: isStreamConnectivityError(err) ? "assistant_unreachable" : "assistant_error",
+            errorText: undefined,
           }));
         }
       } finally {
@@ -1114,11 +1122,22 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     abortRef.current?.abort();
     abortRef.current = null;
     flushPendingText();
-    patchLast((m) => ({
-      ...m,
-      isThinking: false,
-      tools: m.tools.map((tool) => ({ ...tool, status: "done" as const })),
-    }));
+    patchLast((m) => {
+      const isEmptyAssistant =
+        m.role === "assistant" &&
+        m.content.trim().length === 0 &&
+        !m.error &&
+        !m.errorText &&
+        (!m.confirmations || m.confirmations.length === 0) &&
+        (!m.widgets || m.widgets.length === 0) &&
+        (!m.options || m.options.length === 0);
+      return {
+        ...m,
+        isThinking: false,
+        tools: m.tools.map((tool) => ({ ...tool, status: "done" as const })),
+        ...(isEmptyAssistant ? { error: "generation_stopped", errorText: undefined } : {}),
+      };
+    });
     busyRef.current = false;
     setBusy(false);
   }, [flushPendingText, patchLast]);
@@ -1212,6 +1231,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           m.id === messageId
             ? {
                 ...m,
+                error: undefined,
+                errorText: undefined,
                 confirmations: (m.confirmations ?? []).map((c) =>
                   c.token === token ? { ...c, state: "sending" as const } : c,
                 ),
@@ -1228,6 +1249,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
               m.id === messageId
                 ? {
                     ...m,
+                    error: undefined,
+                    errorText: undefined,
                     confirmations: (m.confirmations ?? []).map((c) =>
                       c.token === token
                         ? {
@@ -1243,15 +1266,25 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
             ),
           );
         } else {
+          const retryable = result.retryable !== false;
           setMessages((current) =>
             current.map((m) =>
               m.id === messageId
                 ? {
                     ...m,
                     confirmations: (m.confirmations ?? []).map((c) =>
-                      c.token === token ? { ...c, state: "pending" as const } : c,
+                      c.token === token
+                        ? retryable
+                          ? { ...c, state: "pending" as const }
+                          : {
+                              ...c,
+                              state: "cancelled" as const,
+                              outcome: t("chat.confirm.closed"),
+                            }
+                        : c,
                     ),
-                    error: result.message,
+                    error: result.message ? undefined : "assistant_error",
+                    errorText: result.message || undefined,
                   }
                 : m,
             ),
@@ -1266,7 +1299,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   confirmations: (m.confirmations ?? []).map((c) =>
                     c.token === token ? { ...c, state: "pending" as const } : c,
                   ),
-                  error: t("common.error"),
+                  error: undefined,
+                  errorText: t("common.error"),
                 }
               : m,
           ),
@@ -2623,9 +2657,11 @@ export const MessageBubble = memo(function MessageBubble({
   const hasPendingConfirmation = confirmations.some(
     (c) => c.state === "pending" || c.state === "sending",
   );
+  const hasError = Boolean(message.error || message.errorText);
   const thinking =
+    Boolean(isLatestAssistant && isBusy) &&
     message.content.length === 0 &&
-    !message.error &&
+    !hasError &&
     confirmations.length === 0 &&
     (!message.widgets || message.widgets.length === 0);
   const canRetry = Boolean(
@@ -2767,9 +2803,10 @@ export const MessageBubble = memo(function MessageBubble({
         </div>
       )}
 
-      {message.error && (
+      {hasError && (
         <ErrorNotice
           code={message.error}
+          rawMessage={message.errorText}
           onRetry={canRetry ? handleRetry : undefined}
           disabled={Boolean(isBusy)}
         />
@@ -2894,23 +2931,54 @@ function CopyMessageButton({ text }: { text: string }) {
 
 function ErrorNotice({
   code,
+  rawMessage,
   onRetry,
   disabled = false,
 }: {
-  code: string;
+  code?: string;
+  rawMessage?: string;
   onRetry?: () => void;
   disabled?: boolean;
 }) {
-  const { t } = useTranslation();
-  const [base, argument] = code.split(":");
+  const { t, i18n } = useTranslation();
+  const base = code ? code.split(":")[0] : "";
+  const isCooldown = !rawMessage && isCooldownErrorCode(code);
+  const initialSeconds = useMemo(
+    () => (isCooldown ? parseCooldownSeconds(code) : 0),
+    [code, isCooldown],
+  );
+  const [remainingSeconds, setRemainingSeconds] = useState(initialSeconds);
+
+  useEffect(() => {
+    setRemainingSeconds(initialSeconds);
+    if (initialSeconds <= 0) return;
+    const deadline = Date.now() + initialSeconds * 1000;
+    const timer = window.setInterval(() => {
+      const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      setRemainingSeconds(left);
+      if (left <= 0) {
+        window.clearInterval(timer);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [code, initialSeconds]);
+
+  const countdownLabel = formatCooldownDuration(remainingSeconds, i18n.language || "en");
+  const isCoolingDown = isCooldown && remainingSeconds > 0;
 
   let text: string;
-  if (base === "rate_limited") {
-    text = t("chat.errors.rate_limited", {
-      minutes: Math.max(1, Math.ceil(Number(argument ?? 0) / 60)),
-    });
+  if (rawMessage) {
+    text = rawMessage;
+  } else if (base === "rate_limited") {
+    text =
+      remainingSeconds > 0
+        ? t("chat.errors.rate_limited_countdown", { time: countdownLabel })
+        : t("chat.errors.cooldown_ready");
   } else if (base === "assistant_unavailable") {
-    text = t("chat.errors.assistant_unavailable", { seconds: Number(argument ?? 60) });
+    text =
+      remainingSeconds > 0
+        ? t("chat.errors.assistant_unavailable", { seconds: remainingSeconds })
+        : t("chat.errors.cooldown_ready");
   } else if (base === "unauthorized") {
     text = t("chat.errors.unauthorized", {
       defaultValue: "Your session expired. Sign in again to continue.",
@@ -2920,17 +2988,21 @@ function ErrorNotice({
   }
 
   const showHelp =
-    base === "assistant_unreachable" ||
-    base === "assistant_not_configured" ||
-    base === "assistant_rate_limited" ||
-    base === "assistant_unavailable" ||
-    base === "assistant_error" ||
-    base === "escalation_failed" ||
-    base === "rate_limited";
+    !rawMessage &&
+    (base === "assistant_unreachable" ||
+      base === "assistant_not_configured" ||
+      base === "assistant_rate_limited" ||
+      base === "assistant_unavailable" ||
+      base === "assistant_error" ||
+      base === "escalation_failed" ||
+      base === "rate_limited");
   const showRetry =
     Boolean(onRetry) && base !== "assistant_not_configured" && base !== "unauthorized";
-  const retryLabel =
-    base === "escalation_failed" ? t("chat.errors.retryEscalation") : t("common.retry");
+  const retryLabel = isCoolingDown
+    ? t("chat.errors.retryIn", { time: countdownLabel })
+    : base === "escalation_failed"
+      ? t("chat.errors.retryEscalation")
+      : t("common.retry");
 
   return (
     <div
@@ -2955,7 +3027,7 @@ function ErrorNotice({
             <button
               type="button"
               onClick={onRetry}
-              disabled={disabled}
+              disabled={disabled || isCoolingDown}
               className="btn btn-sm btn-tinted shrink-0 gap-1.5"
             >
               <RefreshIcon className="h-3.5 w-3.5" />

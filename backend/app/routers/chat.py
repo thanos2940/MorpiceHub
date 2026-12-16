@@ -378,6 +378,14 @@ async def confirm(
                 # Reset interaction chain so next turn replays DB history
                 # including the confirmation outcome.
                 conversation.gemini_interaction_id = None
+            elif result.get("retryable") is False:
+                _sync_confirmation_state(
+                    session,
+                    conversation.id or 0,
+                    payload.token,
+                    state="cancelled",
+                    outcome=result.get("message"),
+                )
             if result.get("message"):
                 session.add(
                     Message(

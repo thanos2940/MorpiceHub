@@ -1065,10 +1065,13 @@ export const api = {
   confirm: (token: string, ratingKey?: string) =>
     // offer_push: a subtitle request went through and this account has no device
     // set up for notifications yet.
-    request<{ ok: boolean; message: string; offer_push?: boolean }>("/chat/confirm", {
-      method: "POST",
-      body: JSON.stringify({ token, rating_key: ratingKey ?? null }),
-    }),
+    request<{ ok: boolean; message: string; offer_push?: boolean; retryable?: boolean }>(
+      "/chat/confirm",
+      {
+        method: "POST",
+        body: JSON.stringify({ token, rating_key: ratingKey ?? null }),
+      },
+    ),
   cancelChatConfirmation: (token: string) =>
     request<{ ok: boolean; cancelled?: boolean; message: string }>("/chat/confirm/cancel", {
       method: "POST",
@@ -2054,10 +2057,34 @@ export async function streamChat(
 
   const decoder = new TextDecoder();
   let buffer = "";
+  let sawTerminalEvent = false;
+
+  const processFrame = (frame: string) => {
+    const data = frame
+      .split("\n")
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trimStart())
+      .join("\n");
+
+    if (data) {
+      try {
+        const parsed = JSON.parse(data) as ChatEvent;
+        if (parsed.type === "done" || parsed.type === "error") {
+          sawTerminalEvent = true;
+        }
+        onEvent(parsed);
+      } catch {
+        /* skip malformed frame rather than killing the stream */
+      }
+    }
+  };
 
   while (true) {
     const { done, value } = await reader.read();
-    if (done) break;
+    if (done) {
+      buffer += decoder.decode().replace(/\r\n/g, "\n");
+      break;
+    }
 
     buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
 
@@ -2066,21 +2093,16 @@ export async function streamChat(
     while (boundary !== -1) {
       const frame = buffer.slice(0, boundary);
       buffer = buffer.slice(boundary + 2);
-
-      const data = frame
-        .split("\n")
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).trimStart())
-        .join("\n");
-
-      if (data) {
-        try {
-          onEvent(JSON.parse(data) as ChatEvent);
-        } catch {
-          /* skip malformed frame rather than killing the stream */
-        }
-      }
+      processFrame(frame);
       boundary = buffer.indexOf("\n\n");
     }
+  }
+
+  if (buffer.trim()) {
+    processFrame(buffer);
+  }
+
+  if (!sawTerminalEvent && !signal?.aborted) {
+    onEvent({ type: "error", code: "assistant_unreachable" });
   }
 }

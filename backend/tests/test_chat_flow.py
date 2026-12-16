@@ -1017,5 +1017,52 @@ def test_stream_classifies_unexpected_exception_as_assistant_error(as_viewer, mo
     assert events[-1] == {"type": "error", "code": "assistant_error"}
 
 
+@respx.mock
+@pytest.mark.parametrize(
+    ("locale", "expected_fragment"),
+    [
+        ("en", "couldn't produce a reply"),
+        ("el", "Δεν κατάφερα να ετοιμάσω απάντηση"),
+    ],
+)
+def test_empty_model_turn_emits_localized_fallback_before_done(
+    as_viewer, viewer, db, locale, expected_fragment
+):
+    """When Gemini completes with no text, widgets, confirmations, or options,
+    run_turn emits and persists a localized fallback message before done."""
+    viewer.locale = locale
+    db.add(viewer)
+    db.commit()
+
+    respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(
+            200,
+            content=sse(
+                '{"event_type":"interaction.created","id":"int_empty"}',
+                '{"event_type":"interaction.completed","interaction":'
+                '{"id":"int_empty","status":"completed","steps":[]}}',
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+
+    response = as_viewer.post("/api/chat/stream", json={"message": "hello"})
+    assert response.status_code == 200
+    events = parse_sse(response.text)
+
+    text_events = [e for e in events if e.get("type") == "text"]
+    assert len(text_events) == 1
+    assert expected_fragment in text_events[0]["text"]
+    assert events[-1]["type"] == "done"
+
+    conv_id = events[-1]["conversation_id"]
+    detail = as_viewer.get(f"/api/chat/conversations/{conv_id}")
+    assert detail.status_code == 200
+    assistant_msgs = [m for m in detail.json()["messages"] if m["role"] == "assistant"]
+    assert len(assistant_msgs) == 1
+    assert expected_fragment in assistant_msgs[0]["content"]
+
+
+
 
 

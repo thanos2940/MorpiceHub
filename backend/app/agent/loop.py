@@ -670,6 +670,21 @@ async def run_turn(
             yield {"type": "options", "options": emitted_options}
 
         text = "".join(collected_text).strip()
+        if not (text or collected_widgets or confirmations_summary or emitted_options):
+            log.warning(
+                "Model returned an empty turn for user %s (conversation %s)",
+                ctx.user.username,
+                conversation.id,
+            )
+            fallback = (
+                "Δεν κατάφερα να ετοιμάσω απάντηση αυτή τη στιγμή. Δοκίμασε ξανά."
+                if ctx.locale == "el"
+                else "I couldn't produce a reply just now. Please try again."
+            )
+            collected_text.append(fallback)
+            text = fallback
+            yield {"type": "text", "text": fallback}
+
         if text or collected_widgets or confirmations_summary or emitted_options:
             session.add(
                 Message(
@@ -889,6 +904,7 @@ async def execute_confirmation(
     if entry is None:
         return {
             "ok": False,
+            "retryable": False,
             "conversation_id": None,
             "message": (
                 "Αυτή η επιβεβαίωση έληξε. Ζήτησέ το ξανά."
@@ -905,6 +921,7 @@ async def execute_confirmation(
         pending.consume(token)
         return {
             "ok": False,
+            "retryable": False,
             "conversation_id": conversation_id,
             "message": (
                 "Απαιτούνται δικαιώματα διαχειριστή."
@@ -918,6 +935,7 @@ async def execute_confirmation(
         pending.consume(token)
         return {
             "ok": False,
+            "retryable": False,
             "conversation_id": conversation_id,
             "message": (
                 "Αυτή η ενέργεια δεν είναι πλέον διαθέσιμη."
@@ -943,6 +961,7 @@ async def execute_confirmation(
             pending.release(token)
             return {
                 "ok": False,
+                "retryable": True,
                 "conversation_id": conversation_id,
                 "message": (
                     "Διάλεξε ποιον τίτλο εννοούσες."
@@ -959,6 +978,7 @@ async def execute_confirmation(
         pending.release(token)
         return {
             "ok": False,
+            "retryable": True,
             "conversation_id": conversation_id,
             "message": (
                 "Κάτι πήγε στραβά. Δοκίμασε ξανά."
@@ -969,8 +989,11 @@ async def execute_confirmation(
 
     if result.get("ok"):
         pending.consume(token)
+    elif result.get("retryable") is False:
+        pending.consume(token)
     else:
         pending.release(token)
+        result.setdefault("retryable", True)
 
     result["conversation_id"] = conversation_id
     return result
