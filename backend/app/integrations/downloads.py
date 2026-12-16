@@ -494,10 +494,13 @@ async def get_filtered_download_telemetry(
     # what is wrong.
     torrents: list[dict] = []
     connection_status = "unknown"
-    qb_reason: str | None = None
-    qb_error: str | None = None
+    degraded_reasons: list[str] = []
+    degraded: dict[str, str] = {}
+    configured_services = 0
+    failed_services = 0
 
     if qbittorrent.configured:
+        configured_services += 1
         try:
             torrents, transfer = await asyncio.gather(
                 qbittorrent.get_all_torrents_summary(),
@@ -506,24 +509,73 @@ async def get_filtered_download_telemetry(
             connection_status = str(transfer.get("connection_status") or "unknown")
         except IntegrationError as exc:
             log.warning("qBittorrent unavailable, falling back to *arr queues only: %s", exc)
-            qb_reason = "qBittorrent is not responding"
-            qb_error = sanitize_error_message(exc)
+            degraded_reasons.append("qBittorrent is not responding")
+            degraded["qbittorrent"] = sanitize_error_message(exc)
+            failed_services += 1
 
     torrent_index = _TorrentIndex(torrents)
 
     # --- Queues and per-user tags -------------------------------------------
-    tasks: list[Any] = []
-    tasks.extend(
-        [radarr.get_queue(), radarr.get_user_tag_ids(username)]
-        if radarr.configured
-        else [_empty_list(), _empty_set()]
+    # Treat each *arr service's queue and user-tag lookup as a single fault unit:
+    # if tag resolution fails, discard that service's queue records so non-admin
+    # users never see untagged/unowned items.
+    async def _fetch_arr_unit(client: Any) -> tuple[list[dict], set[int]]:
+        queue, tags = await asyncio.gather(
+            client.get_queue(),
+            client.get_user_tag_ids(username),
+        )
+        return list(queue or []), set(tags or set())
+
+    async def _empty_arr_unit() -> tuple[list[dict], set[int]]:
+        return [], set()
+
+    radarr_configured = radarr.configured
+    sonarr_configured = sonarr.configured
+    if radarr_configured:
+        configured_services += 1
+    if sonarr_configured:
+        configured_services += 1
+
+    radarr_res, sonarr_res = await asyncio.gather(
+        _fetch_arr_unit(radarr) if radarr_configured else _empty_arr_unit(),
+        _fetch_arr_unit(sonarr) if sonarr_configured else _empty_arr_unit(),
+        return_exceptions=True,
     )
-    tasks.extend(
-        [sonarr.get_queue(), sonarr.get_user_tag_ids(username)]
-        if sonarr.configured
-        else [_empty_list(), _empty_set()]
-    )
-    radarr_queue, radarr_user_tags, sonarr_queue, sonarr_user_tags = await asyncio.gather(*tasks)
+
+    radarr_queue: list[dict] = []
+    radarr_user_tags: set[int] = set()
+    if isinstance(radarr_res, IntegrationError):
+        log.warning("Radarr unavailable during download telemetry: %s", radarr_res)
+        degraded_reasons.append("Radarr is not responding")
+        degraded["radarr"] = sanitize_error_message(radarr_res)
+        failed_services += 1
+    elif isinstance(radarr_res, Exception):
+        raise radarr_res
+    else:
+        radarr_queue, radarr_user_tags = radarr_res
+
+    sonarr_queue: list[dict] = []
+    sonarr_user_tags: set[int] = set()
+    if isinstance(sonarr_res, IntegrationError):
+        log.warning("Sonarr unavailable during download telemetry: %s", sonarr_res)
+        degraded_reasons.append("Sonarr is not responding")
+        degraded["sonarr"] = sanitize_error_message(sonarr_res)
+        failed_services += 1
+    elif isinstance(sonarr_res, Exception):
+        raise sonarr_res
+    else:
+        sonarr_queue, sonarr_user_tags = sonarr_res
+
+    combined_reason = "; ".join(degraded_reasons) if degraded_reasons else None
+    if configured_services > 0 and failed_services == configured_services:
+        result = _telemetry(
+            [],
+            available=False,
+            connection_status=connection_status,
+            reason=combined_reason,
+        )
+        result["degraded"] = degraded
+        return result
 
     # --- Group the caller's queue records by the torrent behind them ---------
     groups: dict[str, dict[str, Any]] = {}
@@ -590,9 +642,9 @@ async def get_filtered_download_telemetry(
 
     visible.sort(key=_sort_key, reverse=True)
 
-    result = _telemetry(visible, connection_status=connection_status, reason=qb_reason)
-    if qb_error:
-        result["degraded"] = {"qbittorrent": qb_error}
+    result = _telemetry(visible, connection_status=connection_status, reason=combined_reason)
+    if degraded:
+        result["degraded"] = degraded
     return result
 
 

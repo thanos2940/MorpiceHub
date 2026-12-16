@@ -123,6 +123,17 @@ async def claim_login(
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Plex returned no account")
 
     decision = await authorise(account, token)
+    if decision.get("upstream_error"):
+        log.warning(
+            "Authorisation backends unavailable for %s: %s",
+            account.get("username"),
+            decision["upstream_error"],
+        )
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            # upstream_error is built from IntegrationError.public_message only.
+            f"Unable to verify server access right now: {decision['upstream_error']}",
+        )
     if not decision["allowed"]:
         log.info("Rejected login for %s: %s", account.get("username"), decision["reason"])
         raise HTTPException(
