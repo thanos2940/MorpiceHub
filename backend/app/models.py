@@ -80,6 +80,8 @@ class Conversation(SQLModel, table=True):
 
     # Last interaction id returned by Gemini; chains the next turn's context.
     gemini_interaction_id: str | None = None
+    # Bounded JSON list of compact confirmation/cancellation outcomes since the last turn.
+    pending_deltas_json: str | None = None
 
     title: str = Field(default="New conversation")
     created_at: datetime = Field(default_factory=utcnow)

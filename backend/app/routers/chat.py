@@ -20,6 +20,7 @@ from app import subtitles
 from app.agent.handlers import ToolContext, prepare_contact_owner
 from app.agent.loop import (
     _public_confirmation,
+    append_confirmation_delta,
     check_rate_limit,
     execute_confirmation,
     pending,
@@ -361,9 +362,10 @@ async def confirm(
     choice = {"rating_key": payload.rating_key} if payload.rating_key else None
     result = await execute_confirmation(ctx, payload.token, choice)
 
-    # Record the outcome so it survives a page reload and so Gemini sees it
-    # from DB transcript history on the following turn.
+    # Record the outcome so it survives a page reload and queue a compact delta
+    # so the next model turn knows what happened without dropping interaction cache.
     conversation_id = result.pop("conversation_id", None)
+    confirmation_kind = result.pop("_confirmation_kind", None)
     if conversation_id is not None:
         conversation = session.get(Conversation, conversation_id)
         if conversation is not None and conversation.user_id == user.id:
@@ -375,9 +377,12 @@ async def confirm(
                     state="resolved",
                     outcome=result.get("message"),
                 )
-                # Reset interaction chain so next turn replays DB history
-                # including the confirmation outcome.
-                conversation.gemini_interaction_id = None
+                append_confirmation_delta(
+                    conversation,
+                    status="confirmed",
+                    kind=confirmation_kind,
+                    outcome=result.get("message"),
+                )
             if result.get("message"):
                 session.add(
                     Message(
@@ -435,7 +440,13 @@ async def cancel_confirm(
                     content=cancel_msg,
                 )
             )
-            conversation.gemini_interaction_id = None
+            confirmation_kind = (entry.get("payload") or {}).get("kind")
+            append_confirmation_delta(
+                conversation,
+                status="cancelled",
+                kind=confirmation_kind if isinstance(confirmation_kind, str) else None,
+                outcome=cancel_msg,
+            )
             conversation.updated_at = utcnow()
             session.add(conversation)
             session.commit()
