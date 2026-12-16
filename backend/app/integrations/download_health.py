@@ -23,8 +23,10 @@ Two kinds of failure are treated differently on purpose:
 
 from __future__ import annotations
 
+import math
 import re
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 # --- Reason codes -----------------------------------------------------------
@@ -114,6 +116,30 @@ NEEDS_OWNER = {
     PAUSED,
     UNKNOWN,
 }
+
+#: Severity order from worst (lowest rank) to mildest. Immediate hard failures
+#: always outrank grace-buffered soft failures so a hard failure on one episode
+#: of a season pack is never hidden behind a grace-suppressed soft reason.
+REASON_SEVERITY: dict[str, int] = {
+    NO_SPACE: 0,
+    PERMISSIONS: 1,
+    CLIENT_OFFLINE: 2,
+    IMPORT_FAILED: 3,
+    DOWNLOAD_ERROR: 4,
+    UNKNOWN: 5,
+    NO_SEEDS: 6,
+    STALLED: 7,
+    NO_METADATA: 8,
+    PAUSED: 9,
+    IMPORT_STUCK: 10,
+}
+
+
+def reason_severity(reason: str | None) -> int:
+    """Return a numeric severity rank for `reason` (lower is more severe)."""
+    if reason is None:
+        return len(REASON_SEVERITY) + 1
+    return REASON_SEVERITY.get(reason, REASON_SEVERITY[UNKNOWN])
 
 # --- *arr message classification --------------------------------------------
 # Ordered most-specific first: "not enough free space to import" must match
@@ -207,7 +233,7 @@ def diagnose_arr_record(record: dict | None) -> tuple[str, str | None] | None:
         return classified
 
     # No message we recognize — fall back to the state fields.
-    if status in {"downloadclientunavailable", "delay"}:
+    if status == "downloadclientunavailable":
         return CLIENT_OFFLINE, messages[0] if messages else None
     if tracked_state in _FAILED_STATES:
         return IMPORT_FAILED, messages[0] if messages else None
@@ -224,6 +250,14 @@ def diagnose_arr_record(record: dict | None) -> tuple[str, str | None] | None:
         return IMPORT_STUCK, messages[0] if messages else None
 
     return None
+
+
+def select_worst_arr_record(records: list[dict]) -> dict:
+    """Pick the queue record with the most severe Arr diagnosis, or `records[0]`."""
+    return min(
+        records,
+        key=lambda r: reason_severity((diagnose_arr_record(r) or (None, None))[0]),
+    )
 
 
 def diagnose_torrent(torrent: dict | None) -> tuple[str, str | None] | None:
@@ -255,6 +289,68 @@ def diagnose_torrent(torrent: dict | None) -> tuple[str, str | None] | None:
 # --- Grace-period tracking --------------------------------------------------
 
 
+def _parse_timestamp(value: Any) -> float | None:
+    """Parse a positive Unix epoch or ISO-8601 timestamp into UTC epoch seconds."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        ts = float(value)
+        return ts if math.isfinite(ts) and ts > 0 else None
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            ts = dt.timestamp()
+            return ts if math.isfinite(ts) and ts > 0 else None
+        except ValueError:
+            pass
+        try:
+            ts = float(raw)
+            return ts if math.isfinite(ts) and ts > 0 else None
+        except ValueError:
+            return None
+    return None
+
+
+def _anchor_timestamp(
+    reason: str,
+    torrent: dict | None,
+    arr_record: dict | None,
+) -> float | None:
+    """Pick the upstream wall-clock timestamp marking when `reason` began."""
+    if reason in {STALLED, NO_SEEDS, PAUSED}:
+        return _parse_timestamp((torrent or {}).get("last_activity"))
+    if reason == NO_METADATA:
+        return _parse_timestamp((torrent or {}).get("added_on"))
+    if reason == IMPORT_STUCK:
+        return (
+            _parse_timestamp((torrent or {}).get("completion_on"))
+            or _parse_timestamp((arr_record or {}).get("added"))
+        )
+    return None
+
+
+def _initial_elapsed_seconds(
+    reason: str,
+    torrent: dict | None,
+    arr_record: dict | None,
+    *,
+    wall_now: float | None = None,
+) -> float:
+    """Derive initial elapsed seconds from upstream timestamps, clamping skew to 0."""
+    anchor = _anchor_timestamp(reason, torrent, arr_record)
+    if anchor is None:
+        return 0.0
+    now_wall = time.time() if wall_now is None else wall_now
+    if anchor > now_wall:
+        return 0.0
+    return max(0.0, now_wall - anchor)
+
+
 class _StuckTracker:
     """Remembers when each item was first seen in its current failing state.
 
@@ -279,7 +375,14 @@ class _StuckTracker:
         self._seen: dict[str, tuple[str, float, float]] = {}
         self._last_prune = time.monotonic()
 
-    def observe(self, identity: str, reason: str, *, now: float | None = None) -> float:
+    def observe(
+        self,
+        identity: str,
+        reason: str,
+        *,
+        now: float | None = None,
+        initial_elapsed: float = 0.0,
+    ) -> float:
         """Record this identity as failing for `reason`; return seconds elapsed."""
         moment = time.monotonic() if now is None else now
         # Nothing used to call `prune`, so `_seen` grew for the life of the
@@ -290,8 +393,14 @@ class _StuckTracker:
             self.prune(now=moment)
         previous = self._seen.get(identity)
         if previous is None or previous[0] != reason:
-            self._seen[identity] = (reason, moment, moment)
-            return 0.0
+            seed = (
+                max(0.0, float(initial_elapsed))
+                if initial_elapsed and math.isfinite(float(initial_elapsed))
+                else 0.0
+            )
+            first_seen = moment - seed
+            self._seen[identity] = (reason, first_seen, moment)
+            return seed
         self._seen[identity] = (previous[0], previous[1], moment)
         return max(0.0, moment - previous[1])
 
@@ -332,7 +441,8 @@ def diagnose(
         return None
 
     reason, detail = verdict
-    elapsed = _tracker.observe(identity, reason)
+    initial_elapsed = _initial_elapsed_seconds(reason, torrent, arr_record)
+    elapsed = _tracker.observe(identity, reason, initial_elapsed=initial_elapsed)
 
     grace = GRACE_SECONDS.get(reason, 0)
     if elapsed < grace:
