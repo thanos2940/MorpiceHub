@@ -14,6 +14,7 @@ import json
 import logging
 import re
 import time
+from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Any
 
@@ -36,7 +37,12 @@ from app.integrations.downloads import (
     get_filtered_download_telemetry,
     is_arr_record_downloading,
 )
-from app.integrations.download_health import diagnose_arr_record
+from app.integrations.download_health import (
+    NEEDS_OWNER,
+    REASON_TEXT,
+    UNKNOWN,
+    diagnose_arr_record,
+)
 from app.integrations.maintainerr import maintainerr
 from app.integrations.plex import plex
 from app.integrations.plex_discover import plex_discover
@@ -184,6 +190,74 @@ def _progress(record: dict) -> float:
     if size <= 0:
         return 0.0
     return round(max(0.0, min(100.0, (size - left) / size * 100)), 1)
+
+
+def _queue_stuck_info(record: dict | None) -> dict[str, Any] | None:
+    """Turn a *arr queue record diagnosis into a `_stuck_fields`-compatible dict."""
+    verdict = diagnose_arr_record(record)
+    if not verdict:
+        return None
+    reason, _detail = verdict
+    return {
+        "stuck": True,
+        "stuck_reason": reason,
+        "stuck_message": REASON_TEXT.get(reason, REASON_TEXT[UNKNOWN]),
+        "needs_owner": reason in NEEDS_OWNER,
+    }
+
+
+def _match_queue_record(
+    title: str,
+    media_type: str | None,
+    user_radarr_queue: list[dict],
+    user_sonarr_queue: list[dict],
+) -> dict | None:
+    """Find the most relevant Radarr/Sonarr queue record for a title.
+
+    Prefers stuck records over healthy downloading ones, and downloading ones
+    over queued ones, so a failing episode in a multi-episode queue is surfaced.
+    """
+    is_movie = (media_type or "movie").strip().lower() == "movie"
+    matches: list[dict] = []
+    if is_movie:
+        for r in user_radarr_queue:
+            m_title = (r.get("movie") or {}).get("title") or r.get("title") or ""
+            if _matches_title(title, m_title):
+                matches.append(r)
+    else:
+        for s in user_sonarr_queue:
+            s_title = (s.get("series") or {}).get("title") or s.get("title") or ""
+            if _matches_title(title, s_title):
+                matches.append(s)
+
+    if not matches:
+        return None
+    return (
+        next((m for m in matches if diagnose_arr_record(m)), None)
+        or next((m for m in matches if is_arr_record_downloading(m)), None)
+        or matches[0]
+    )
+
+
+def _extract_timestamp(item: dict | None, *keys: str) -> str | None:
+    """Return an ISO-8601 UTC timestamp from `item` if one of `keys` is present."""
+    if not item:
+        return None
+    for key in keys:
+        val = item.get(key)
+        if val is None or isinstance(val, bool):
+            continue
+        if isinstance(val, datetime):
+            return ensure_utc(val).isoformat()
+        if isinstance(val, (int, float)):
+            if val > 0:
+                return datetime.fromtimestamp(val, tz=timezone.utc).isoformat()
+            continue
+        if isinstance(val, str):
+            text = val.strip()
+            if text:
+                return text
+    return None
 
 
 def _type_matches(requested: str | None, candidate: str | None) -> bool:
@@ -974,7 +1048,9 @@ async def get_my_requests(
         speed_val: str | None = None
         eta_val: str | None = None
         matched_dl: dict | None = None
+        stuck_source: dict | None = None
         is_available = False
+        is_show = (audit.media_type or "").strip().lower() in {"show", "series"}
 
         if audit.result == "cancelled":
             status_val = "cancelled"
@@ -988,7 +1064,7 @@ async def get_my_requests(
                 media_type=audit.media_type,
                 index=availability,
             )
-            if is_available or audit.result in {"approved", "completed"}:
+            if not is_show and (is_available or audit.result == "completed"):
                 status_val = "completed"
                 progress_val = 100.0
                 if audit.result != "completed":
@@ -996,7 +1072,7 @@ async def get_my_requests(
                     session.add(audit)
                     session.commit()
             else:
-                # Check active downloads
+                # Check active downloads first (especially for partial TV shows)
                 for dl in unmatched_dls:
                     dl_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or ""
                     if _matches_title(audit.title, dl_name):
@@ -1008,31 +1084,36 @@ async def get_my_requests(
                     progress_val = float(matched_dl.get("progress", 0.0))
                     speed_val = matched_dl.get("download_speed_human")
                     eta_val = matched_dl.get("eta_human")
+                    stuck_source = matched_dl
                     if matched_dl in unmatched_dls:
                         unmatched_dls.remove(matched_dl)
                 else:
                     # Check Radarr / Sonarr queue
-                    matched_queue = None
-                    if audit.media_type == "movie":
-                        for r in user_radarr_queue:
-                            m_title = (r.get("movie") or {}).get("title") or r.get("title") or ""
-                            if _matches_title(audit.title, m_title):
-                                matched_queue = r
-                                break
-                    else:
-                        for s in user_sonarr_queue:
-                            s_title = (s.get("series") or {}).get("title") or s.get("title") or ""
-                            if _matches_title(audit.title, s_title):
-                                matched_queue = s
-                                break
+                    matched_queue = _match_queue_record(
+                        audit.title,
+                        audit.media_type,
+                        user_radarr_queue,
+                        user_sonarr_queue,
+                    )
 
                     if matched_queue:
-                        if is_arr_record_downloading(matched_queue):
+                        queue_stuck = _queue_stuck_info(matched_queue)
+                        if queue_stuck:
+                            status_val = "stuck"
+                            stuck_source = queue_stuck
+                        elif is_arr_record_downloading(matched_queue):
                             status_val = "downloading"
                         else:
                             status_val = "queued"
                         progress_val = _progress(matched_queue)
                         eta_val = matched_queue.get("timeleft")
+                    elif is_available or audit.result == "completed":
+                        status_val = "completed"
+                        progress_val = 100.0
+                        if audit.result != "completed":
+                            audit.result = "completed"
+                            session.add(audit)
+                            session.commit()
                     else:
                         status_val = "queued"
 
@@ -1093,7 +1174,7 @@ async def get_my_requests(
                 "eta": eta_val,
                 "monitored": monitored_val,
                 "created_at": ensure_utc(audit.created_at).isoformat(),
-                **_stuck_fields(matched_dl),
+                **_stuck_fields(stuck_source),
             }
         )
 
@@ -1150,7 +1231,7 @@ async def get_my_requests(
                 "download_speed": dl.get("download_speed_human"),
                 "eta": dl.get("eta_human"),
                 "monitored": monitored_val,
-                "created_at": ensure_utc(user.created_at).isoformat(),
+                "created_at": _extract_timestamp(dl, "created_at", "added_at", "added", "added_on"),
                 **_stuck_fields(dl),
             }
         )
@@ -1187,7 +1268,34 @@ async def get_my_requests(
             year=wl_year,
             media_type=wl_type,
         )
-        wl_status = "completed" if is_wl_available else "queued"
+        wl_is_show = (wl_type or "").strip().lower() in {"show", "series"}
+        wl_queue = _match_queue_record(
+            wl_title,
+            wl_type,
+            user_radarr_queue,
+            user_sonarr_queue,
+        )
+        wl_stuck_info: dict[str, Any] | None = None
+        wl_eta: str | None = None
+        wl_progress = 0.0
+        if not wl_is_show and is_wl_available:
+            wl_status = "completed"
+            wl_progress = 100.0
+        elif wl_queue:
+            wl_stuck_info = _queue_stuck_info(wl_queue)
+            if wl_stuck_info:
+                wl_status = "stuck"
+            elif is_arr_record_downloading(wl_queue):
+                wl_status = "downloading"
+            else:
+                wl_status = "queued"
+            wl_progress = _progress(wl_queue)
+            wl_eta = wl_queue.get("timeleft")
+        elif is_wl_available:
+            wl_status = "completed"
+            wl_progress = 100.0
+        else:
+            wl_status = "queued"
         wl_held_reason = _resolve_held_reason(
             status_val=wl_status,
             in_library=wl_in_library,
@@ -1215,11 +1323,12 @@ async def get_my_requests(
                 "in_library": wl_in_library,
                 "held_reason": wl_held_reason,
                 "status": wl_status,
-                "progress": 100.0 if is_wl_available else 0.0,
+                "progress": wl_progress,
                 "download_speed": None,
-                "eta": None,
+                "eta": wl_eta,
                 "monitored": monitored_val,
-                "created_at": ensure_utc(user.created_at).isoformat(),
+                "created_at": _extract_timestamp(wl, "created_at", "added_at", "addedAt", "watchlisted_at"),
+                **_stuck_fields(wl_stuck_info),
             }
         )
 

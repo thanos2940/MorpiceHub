@@ -843,4 +843,125 @@ def test_chat_flow_duplicate_tool_call_short_circuits(as_viewer, monkeypatch):
     assert "already run in this turn" in dup_payload["error"]
 
 
+@pytest.mark.asyncio
+async def test_check_media_enriches_list_shaped_tv_downloads_with_speed_eta_and_stuck_options(
+    viewer, db, monkeypatch
+):
+    from app.agent.handlers import ToolContext, check_media
+    from app.integrations.arr import radarr, sonarr
+    from app.integrations.plex import plex
+    from app.integrations.qbittorrent import qbittorrent
+
+    async def fake_sonarr_describe(title, year=None, season=None):
+        return {
+            "title": "Severance",
+            "year": 2022,
+            "media_type": "show",
+            "in_library": True,
+            "available": True,
+            "episode_file_count": 3,
+            "episode_count": 9,
+            "tags": [3],
+            "seasons": [
+                {"season": 2, "episode_file_count": 3, "episode_count": 9},
+            ],
+            "downloads": [
+                {
+                    "season": 2,
+                    "episode": 4,
+                    "status": "downloading",
+                    "progress_percent": 55.0,
+                    "time_left": "00:12:00",
+                    "error": None,
+                }
+            ],
+        }
+
+    async def fake_find_user_download(user, query, telemetry=None):
+        return {
+            "title": "Severance - S02E04",
+            "name": "Severance.S02E04.1080p",
+            "state": "stalled",
+            "progress": 55.0,
+            "download_speed_human": "0 B/s",
+            "eta_human": "12m",
+            "stuck": True,
+            "stuck_reason": "no_seeds",
+            "stuck_message": "Nobody is sharing this file right now.",
+            "needs_owner": True,
+        }
+
+    async def fake_user_tags(username):
+        return {3}
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(plex), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(qbittorrent), "configured", property(lambda self: True))
+    monkeypatch.setattr(sonarr, "describe", fake_sonarr_describe)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_user_tags)
+    monkeypatch.setattr("app.integrations.downloads.find_user_download", fake_find_user_download)
+
+    viewer.locale = "en"
+    ctx = ToolContext(user=viewer, session=db)
+    payload = await check_media(ctx, title="Severance", media_type="show")
+
+    assert isinstance(payload["downloading"], list)
+    ep = payload["downloading"][0]
+    assert ep["download_speed"] == "0 B/s"
+    assert ep["eta"] == "12m"
+    assert ep["stuck"] is True
+    assert ep["stuck_reason"] == "no_seeds"
+    assert ep["needs_owner"] is True
+
+    widget = payload["_widgets"][0]
+    assert widget["kind"] == "media_status"
+    assert widget["downloading"]["speed"] == "0 B/s"
+    assert widget["downloading"]["eta"] == "12m"
+    assert widget["downloading"]["stuck"] is True
+    assert widget["downloading"]["needs_owner"] is True
+
+    options = payload.get("_options") or []
+    assert any("stuck" in (opt.get("prompt") or "").lower() for opt in options)
+
+
+@pytest.mark.asyncio
+async def test_check_media_handles_empty_tv_downloads_list(viewer, db, monkeypatch):
+    from app.agent.handlers import ToolContext, check_media
+    from app.integrations.arr import radarr, sonarr
+    from app.integrations.plex import plex
+    from app.integrations.qbittorrent import qbittorrent
+
+    async def fake_sonarr_describe(title, year=None, season=None):
+        return {
+            "title": "Severance",
+            "year": 2022,
+            "media_type": "show",
+            "in_library": True,
+            "available": False,
+            "tags": [3],
+            "downloads": [],
+        }
+
+    async def fake_find_user_download(user, query, telemetry=None):
+        return None
+
+    async def fake_user_tags(username):
+        return {3}
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(plex), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(qbittorrent), "configured", property(lambda self: True))
+    monkeypatch.setattr(sonarr, "describe", fake_sonarr_describe)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_user_tags)
+    monkeypatch.setattr("app.integrations.downloads.find_user_download", fake_find_user_download)
+
+    ctx = ToolContext(user=viewer, session=db)
+    payload = await check_media(ctx, title="Severance", media_type="show")
+
+    assert payload.get("downloading") is None
+    assert payload["_widgets"][0]["downloading"] is None
+
+
 

@@ -704,4 +704,302 @@ def test_cancel_dl_request_qbittorrent_failure_returns_502_and_preserves_audit(
     assert audit.result == "submitted"
 
 
+def test_partial_tv_show_with_active_download_stays_downloading_and_does_not_mutate_audit(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch
+):
+    from app.integrations.arr import radarr, sonarr
+    from app.routers.requests import build_availability_index
 
+    build_availability_index.cache_clear()
+
+    async def fake_movies():
+        return []
+
+    async def fake_series():
+        return [
+            {
+                "title": "Severance",
+                "year": 2022,
+                "tvdbId": 371980,
+                "monitored": True,
+                "statistics": {"episodeFileCount": 3, "episodeCount": 9},
+            }
+        ]
+
+    async def fake_dl(user):
+        return {
+            "available": True,
+            "downloads": [
+                {
+                    "hash": "hash-sev-s02e04",
+                    "title": "Severance - S02E04",
+                    "clean_title": "Severance - S02E04",
+                    "name": "Severance - S02E04",
+                    "media_type": "show",
+                    "progress": 42.5,
+                    "download_speed_human": "5.2 MB/s",
+                    "eta_human": "4m",
+                    "stuck": False,
+                }
+            ],
+        }
+
+    async def fake_watchlist(token, *, limit=50):
+        return []
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_library_movies", fake_movies)
+    monkeypatch.setattr(sonarr, "get_library_series", fake_series)
+    monkeypatch.setattr(radarr, "get_queue", lambda: asyncio.sleep(0, result=[]))
+    monkeypatch.setattr(sonarr, "get_queue", lambda: asyncio.sleep(0, result=[]))
+    monkeypatch.setattr(radarr, "get_user_tag_ids", lambda u: asyncio.sleep(0, result=set()))
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", lambda u: asyncio.sleep(0, result=set()))
+    monkeypatch.setattr("app.routers.requests.get_filtered_download_telemetry", fake_dl)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="show",
+        title="Severance",
+        external_id="rk-sev",
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.get("/api/requests/me")
+    assert resp.status_code == 200
+    items = {item["title"]: item for item in resp.json()["requests"]}
+    sev = items["Severance"]
+    assert sev["status"] == "downloading"
+    assert sev["progress"] == 42.5
+    assert sev["download_speed"] == "5.2 MB/s"
+    assert sev["eta"] == "4m"
+
+    db.refresh(audit)
+    assert audit.result == "submitted"
+
+
+def test_approved_audit_without_files_is_not_marked_completed(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch
+):
+    from app.integrations.arr import radarr, sonarr
+    from app.routers.requests import build_availability_index
+
+    build_availability_index.cache_clear()
+
+    async def fake_empty():
+        return []
+
+    async def fake_watchlist(token, *, limit=50):
+        return []
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_library_movies", fake_empty)
+    monkeypatch.setattr(sonarr, "get_library_series", fake_empty)
+    monkeypatch.setattr(radarr, "get_queue", fake_empty)
+    monkeypatch.setattr(sonarr, "get_queue", fake_empty)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", lambda u: asyncio.sleep(0, result=set()))
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", lambda u: asyncio.sleep(0, result=set()))
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Anora",
+        external_id="rk-anora",
+        backend="pulsarr",
+        result="approved",
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.get("/api/requests/me")
+    assert resp.status_code == 200
+    row = next(r for r in resp.json()["requests"] if r["title"] == "Anora")
+    assert row["status"] == "queued"
+    assert row["progress"] == 0.0
+
+    db.refresh(audit)
+    assert audit.result == "approved"
+
+
+def test_queue_fallback_audit_and_watchlist_rows_surface_stuck_diagnostics(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch
+):
+    from app.integrations import download_health as health
+    from app.integrations.arr import radarr, sonarr
+    from app.routers.requests import build_availability_index
+
+    build_availability_index.cache_clear()
+
+    async def fake_empty():
+        return []
+
+    async def fake_radarr_queue():
+        return [
+            {
+                "id": 101,
+                "title": "The.Brutalist.2024.1080p",
+                "size": 1000,
+                "sizeleft": 0,
+                "status": "completed",
+                "trackedDownloadStatus": "warning",
+                "trackedDownloadState": "importBlocked",
+                "statusMessages": [
+                    {"title": "The Brutalist", "messages": ["Not enough free space to import"]}
+                ],
+                "movie": {"id": 1, "title": "The Brutalist", "year": 2024, "tags": [7]},
+            },
+            {
+                "id": 102,
+                "title": "Conclave.2024.1080p",
+                "size": 1000,
+                "sizeleft": 0,
+                "status": "completed",
+                "trackedDownloadStatus": "warning",
+                "trackedDownloadState": "importFailed",
+                "statusMessages": [
+                    {"title": "Conclave", "messages": ["No files found are eligible for import"]}
+                ],
+                "movie": {"id": 2, "title": "Conclave", "year": 2024, "tags": [7]},
+            },
+        ]
+
+    async def fake_watchlist(token, *, limit=50):
+        return [
+            {
+                "title": "Conclave",
+                "year": 2024,
+                "media_type": "movie",
+                "rating_key": "rk-conclave",
+                "thumb": None,
+            }
+        ]
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_library_movies", fake_empty)
+    monkeypatch.setattr(sonarr, "get_library_series", fake_empty)
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(sonarr, "get_queue", fake_empty)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", lambda u: asyncio.sleep(0, result={7}))
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", lambda u: asyncio.sleep(0, result=set()))
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+
+    db.add(
+        RequestAudit(
+            user_id=linked_viewer.id,
+            media_type="movie",
+            title="The Brutalist",
+            external_id="rk-brutalist",
+            backend="pulsarr",
+            result="submitted",
+        )
+    )
+    db.commit()
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.get("/api/requests/me")
+    assert resp.status_code == 200
+    items = {item["title"]: item for item in resp.json()["requests"]}
+
+    audit_row = items["The Brutalist"]
+    assert audit_row["status"] == "stuck"
+    assert audit_row["stuck_reason"] == health.NO_SPACE
+    assert audit_row["stuck_message"] is not None
+    assert audit_row["needs_owner"] is True
+
+    wl_row = items["Conclave"]
+    assert wl_row["id"] == "wl-rk-conclave"
+    assert wl_row["status"] == "stuck"
+    assert wl_row["stuck_reason"] == health.IMPORT_FAILED
+    assert wl_row["stuck_message"] is not None
+    assert wl_row["needs_owner"] is True
+
+
+def test_dl_and_wl_rows_use_actual_or_null_created_at_not_user_created_at(
+    client: TestClient, linked_viewer: User, monkeypatch
+):
+    from app.integrations.arr import radarr, sonarr
+    from app.routers.requests import build_availability_index
+
+    build_availability_index.cache_clear()
+
+    async def fake_empty():
+        return []
+
+    async def fake_dl(user):
+        return {
+            "available": True,
+            "downloads": [
+                {
+                    "hash": "hash-no-ts",
+                    "title": "Nosferatu",
+                    "clean_title": "Nosferatu",
+                    "media_type": "movie",
+                    "progress": 15.0,
+                    "download_speed_human": "2.0 MB/s",
+                    "eta_human": "10m",
+                    "stuck": False,
+                },
+                {
+                    "hash": "hash-with-ts",
+                    "title": "Flow",
+                    "clean_title": "Flow",
+                    "media_type": "movie",
+                    "progress": 50.0,
+                    "download_speed_human": "3.0 MB/s",
+                    "eta_human": "5m",
+                    "stuck": False,
+                    "added_on": 1700000000,
+                },
+            ],
+        }
+
+    async def fake_watchlist(token, *, limit=50):
+        return [
+            {
+                "title": "Challengers",
+                "year": 2024,
+                "media_type": "movie",
+                "rating_key": "rk-challengers",
+                "thumb": None,
+            },
+            {
+                "title": "Past Lives",
+                "year": 2023,
+                "media_type": "movie",
+                "rating_key": "rk-past-lives",
+                "thumb": None,
+                "added_at": "2026-01-15T10:30:00+00:00",
+            },
+        ]
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_library_movies", fake_empty)
+    monkeypatch.setattr(sonarr, "get_library_series", fake_empty)
+    monkeypatch.setattr(radarr, "get_queue", fake_empty)
+    monkeypatch.setattr(sonarr, "get_queue", fake_empty)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", lambda u: asyncio.sleep(0, result=set()))
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", lambda u: asyncio.sleep(0, result=set()))
+    monkeypatch.setattr("app.routers.requests.get_filtered_download_telemetry", fake_dl)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.get("/api/requests/me")
+    assert resp.status_code == 200
+    items = {item["title"]: item for item in resp.json()["requests"]}
+
+    assert items["Nosferatu"]["created_at"] is None
+    assert items["Flow"]["created_at"] == "2023-11-14T22:13:20+00:00"
+    assert items["Challengers"]["created_at"] is None
+    assert items["Past Lives"]["created_at"] == "2026-01-15T10:30:00+00:00"
