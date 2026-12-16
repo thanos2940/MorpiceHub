@@ -5,6 +5,7 @@ object and the SQLite engine are both created at import time.
 """
 
 import os
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -21,6 +22,40 @@ os.environ["SONARR_URL"] = ""
 os.environ["SONARR_API_KEY"] = ""
 os.environ["MAINTAINERR_URL"] = ""
 os.environ["AUTO_UPDATE_ENABLED"] = "false"
+
+
+def _ensure_static_dir() -> None:
+    """Provide a fallback static directory when frontend/dist has not been built.
+
+    CI runs the backend pytest job on a clean checkout without running Vite, so
+    `frontend/dist` does not exist. Copying the real PWA assets from
+    `frontend/public` plus a stub `index.html` lets `SPAStaticFiles` mount and
+    allows subpath/PWA routing tests to run without requiring Node.
+    """
+    if os.environ.get("STATIC_DIR"):
+        return
+    if (_REPO_ROOT / "frontend" / "dist" / "index.html").is_file():
+        return
+
+    stub_dir = Path(tempfile.mkdtemp(prefix="morpicehub-static-"))
+    public_dir = _REPO_ROOT / "frontend" / "public"
+    if public_dir.is_dir():
+        shutil.copytree(public_dir, stub_dir, dirs_exist_ok=True)
+    assets_dir = stub_dir / "assets"
+    assets_dir.mkdir(exist_ok=True)
+    (assets_dir / "index-teststub1.js").write_text("// stub\n", encoding="utf-8")
+    (assets_dir / "index-teststub1.css").write_text("/* stub */\n", encoding="utf-8")
+    (stub_dir / "index.html").write_text(
+        '<!doctype html><html><head>'
+        '<script type="module" src="/hub/assets/index-teststub1.js"></script>'
+        '<link rel="stylesheet" href="/hub/assets/index-teststub1.css">'
+        '</head><body></body></html>\n',
+        encoding="utf-8",
+    )
+    os.environ["STATIC_DIR"] = str(stub_dir)
+
+
+_ensure_static_dir()
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
