@@ -399,29 +399,40 @@ export default function StatusPage() {
             <div className="rounded-card bg-surface p-4 sm:p-5">
               <h3 className="text-subhead font-semibold text-label">{t("status.servicesTitle")}</h3>
               <div className="mt-3 flex flex-wrap gap-2">
-                {Object.entries(integrations).map(([name, state]) => (
-                  <span
-                    key={name}
-                    className={`tag h-8 gap-2 px-3 text-footnote capitalize ${
-                      !state.configured
-                        ? "tag-gray"
-                        : state.reachable
-                          ? "tag-green"
-                          : "tag-red"
-                    }`}
-                  >
+                {Object.entries(integrations).map(([name, state]) => {
+                  const statusKey = !state.configured
+                    ? "unconfigured"
+                    : state.reachable
+                      ? "reachable"
+                      : "unreachable";
+                  const statusText = t(`status.integrationState.${statusKey}`);
+                  return (
                     <span
-                      className={`h-2 w-2 rounded-full ${
+                      key={name}
+                      title={`${name} — ${statusText}`}
+                      className={`tag h-8 gap-1.5 px-3 text-footnote capitalize ${
                         !state.configured
-                          ? "bg-label-3"
+                          ? "tag-gray"
                           : state.reachable
-                            ? "bg-positive"
-                            : "bg-danger"
+                            ? "tag-green"
+                            : "tag-red"
                       }`}
-                    />
-                    {name}
-                  </span>
-                ))}
+                    >
+                      {!state.configured ? (
+                        <span
+                          aria-hidden="true"
+                          className="h-2.5 w-2.5 shrink-0 rounded-full border-[1.5px] border-current opacity-70"
+                        />
+                      ) : state.reachable ? (
+                        <CheckIcon className="h-3.5 w-3.5 shrink-0 [stroke-width:2.5]" />
+                      ) : (
+                        <AlertIcon className="h-3.5 w-3.5 shrink-0 [stroke-width:2.2]" />
+                      )}
+                      <span>{name}</span>
+                      <span className="sr-only"> — {statusText}</span>
+                    </span>
+                  );
+                })}
               </div>
             </div>
           )}

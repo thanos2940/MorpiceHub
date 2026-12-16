@@ -633,6 +633,7 @@
            shadow-[inset_0_0_0_1px_rgb(255_255_255/0.07)] transition-[background-color,color,box-shadow,transform] duration-300 ease-spring active:scale-95;
   }
   .pill[aria-pressed="true"],
+  .pill[aria-selected="true"],
   .pill-active {
     @apply bg-accent/[0.18] text-accent-text shadow-[inset_0_0_0_1px_rgb(216_140_90/0.3)];
   }

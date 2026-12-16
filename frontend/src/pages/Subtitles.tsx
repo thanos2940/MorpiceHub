@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 
@@ -234,6 +234,7 @@ export default function SubtitlesPage() {
 
   const [discordTarget, setDiscordTarget] = useState<SubtitleRequestItem | null>(null);
   const [discordMessage, setDiscordMessage] = useState("");
+  const discordMessageId = useId();
   const [discordSending, setDiscordSending] = useState(false);
   const [discordError, setDiscordError] = useState<string | null>(null);
 
@@ -1369,14 +1370,23 @@ export default function SubtitlesPage() {
                 <p className="mt-1.5 text-danger">{discordTarget.error}</p>
               )}
             </div>
-            <textarea
-              value={discordMessage}
-              onChange={(e) => setDiscordMessage(e.target.value)}
-              placeholder={t("subtitles.discordPlaceholder")}
-              maxLength={2000}
-              rows={4}
-              className="w-full resize-none rounded-[14px] bg-fill px-3.5 py-3 text-body text-label placeholder:text-label-3 ring-1 ring-inset ring-control-border focus:outline-none focus:ring-2 focus:ring-focus-ring"
-            />
+            <div className="space-y-1.5">
+              <label
+                htmlFor={discordMessageId}
+                className="block text-footnote font-medium text-label-2"
+              >
+                {t("subtitles.discordMessageLabel")}
+              </label>
+              <textarea
+                id={discordMessageId}
+                value={discordMessage}
+                onChange={(e) => setDiscordMessage(e.target.value)}
+                placeholder={t("subtitles.discordPlaceholder")}
+                maxLength={2000}
+                rows={4}
+                className="w-full resize-none rounded-[14px] bg-fill px-3.5 py-3 text-body text-label placeholder:text-label-3 ring-1 ring-inset ring-control-border focus:outline-none focus:ring-2 focus:ring-focus-ring"
+              />
+            </div>
             {discordError && (
               <div role="alert" className="flex items-start gap-2.5 rounded-[14px] bg-danger/[0.1] px-3.5 py-3 text-subhead text-label">
                 <AlertIcon className="mt-0.5 h-[18px] w-[18px] shrink-0 text-danger" />
@@ -1654,6 +1664,7 @@ function RequestCard({
             value={Math.max(2, percent)}
             active={working}
             className="mt-1.5"
+            ariaLabel={t("subtitles.progressAria", { title: request.title })}
             toneClass={
               isFailure
                 ? "bg-danger"
@@ -1715,19 +1726,46 @@ function RequestCard({
                     e.progress != null && e.progress > 0 && e.progress < 100
                       ? ` ${Math.round(e.progress)}%`
                       : "";
+                  const stateSummary = [
+                    t(`subtitles.state.${e.state}`, { defaultValue: e.state }),
+                    e.queue_position ? t("subtitles.queuePosition", { n: e.queue_position }) : "",
+                    e.error ?? (e.detail ? t(`subtitles.reason.${e.detail}`, { defaultValue: e.detail }) : ""),
+                  ]
+                    .filter(Boolean)
+                    .join(" · ");
+                  const state = e.state as string;
+                  const isDoneState =
+                    state === "available" || state === "completed" || state === "complete";
+                  const isWorkingState =
+                    state === "in_progress" ||
+                    state === "extracting" ||
+                    state === "translating";
+                  const isWaitingState =
+                    state === "queued" ||
+                    state === "requestable" ||
+                    state === "paused" ||
+                    state === "partial";
+                  const isFailedState =
+                    state === "unavailable" || state === "failed" || state === "errored";
                   return (
                     <span
                       key={`${e.season}-${e.episode}-${i}`}
-                      title={[
-                        t(`subtitles.state.${e.state}`, { defaultValue: e.state }),
-                        e.queue_position ? t("subtitles.queuePosition", { n: e.queue_position }) : "",
-                        e.error ?? (e.detail ? t(`subtitles.reason.${e.detail}`, { defaultValue: e.detail }) : ""),
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
+                      title={stateSummary}
                       className={`tag font-mono ${TONE[e.state] ?? QUIET_TONE}`}
                     >
-                      {(episodeLabel(e) ?? "—") + epProgress}
+                      {isDoneState ? (
+                        <CheckIcon className="h-3 w-3 shrink-0 [stroke-width:2.6]" />
+                      ) : isWorkingState ? (
+                        <Spinner className="h-3 w-3 shrink-0" />
+                      ) : isWaitingState ? (
+                        <ClockIcon className="h-3 w-3 shrink-0 [stroke-width:2.2]" />
+                      ) : isFailedState ? (
+                        <AlertIcon className="h-3 w-3 shrink-0 [stroke-width:2.2]" />
+                      ) : (
+                        <XIcon className="h-3 w-3 shrink-0 opacity-75 [stroke-width:2.2]" />
+                      )}
+                      <span>{(episodeLabel(e) ?? "—") + epProgress}</span>
+                      <span className="sr-only"> — {stateSummary}</span>
                     </span>
                   );
                 })}

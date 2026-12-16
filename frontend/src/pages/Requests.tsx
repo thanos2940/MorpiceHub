@@ -1504,9 +1504,9 @@ function RequestCard({
         />
 
         <div className="min-w-0 flex-1">
-          <h3 className="line-clamp-2 text-body font-semibold text-label" title={item.title}>
+          <h2 className="line-clamp-2 text-body font-semibold text-label" title={item.title}>
             {item.title}
-          </h3>
+          </h2>
           <p className="mt-0.5 text-subhead text-label-2">
             {[
               item.year,
@@ -1592,7 +1592,7 @@ function RequestCard({
             active={isActivelyDownloading}
             className="mt-1.5"
             toneClass="bg-accent"
-            ariaLabel={`${item.title} — ${Math.round(progress)}%`}
+            ariaLabel={t("chat.widgets.progressLabel", { title: item.title })}
           />
         </div>
       )}
@@ -1892,9 +1892,9 @@ function LeavingSoonCard({
         <Poster src={item.poster} alt={item.title} className="h-24 w-16 rounded-[10px]" />
 
         <div className="min-w-0 flex-1">
-          <h3 className="line-clamp-2 text-body font-semibold text-label" title={item.title}>
+          <h2 className="line-clamp-2 text-body font-semibold text-label" title={item.title}>
             {item.title}
-          </h3>
+          </h2>
           <p className="mt-0.5 text-subhead text-label-2">
             {[
               item.year,
@@ -1989,9 +1989,9 @@ function QuotaMeterBanner({
         )}
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className={exceeded ? "text-body font-semibold text-label" : "text-subhead font-semibold text-label"}>
+            <h2 className={exceeded ? "text-body font-semibold text-label" : "text-subhead font-semibold text-label"}>
               {exceeded ? t("requests.quotaBannerTitle") : t("requests.quotaMeterTitle")}
-            </h3>
+            </h2>
             <div className="flex flex-wrap items-center gap-1.5">
               {watchlistCap != null && watchlistCap > 0 && watchlistUsage != null && (
                 <span
