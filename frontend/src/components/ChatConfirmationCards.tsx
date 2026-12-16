@@ -13,9 +13,11 @@ import type {
   QuotaWarning,
   RemoveWatchlistConfirmation,
   RescueLeavingSoonConfirmation,
+  StuckReason,
   SubtitleConfirmation,
   TimingConfirmation,
 } from "../api";
+import { localizeEscalationStatus } from "../utils/widgetI18n";
 import {
   AlertIcon,
   CheckIcon,
@@ -34,6 +36,7 @@ import {
 } from "./Icons";
 import { NotifyPrompt } from "./Notifications";
 import { FadeImage } from "./Skeleton";
+import { useStuckCopy } from "./StuckNotice";
 
 export interface Confirmation {
   token: string;
@@ -156,6 +159,7 @@ export function ConfirmationCard({
   onCancel: () => void;
 }) {
   const { t, i18n } = useTranslation();
+  const stuckCopy = useStuckCopy();
   const candidates = confirmation.candidates ?? [];
   const [selected, setSelected] = useState<string | undefined>(
     candidates.length === 1 ? candidates[0].rating_key : undefined,
@@ -309,10 +313,8 @@ export function ConfirmationCard({
       <ActionCard
         tile="tile-green"
         icon={<ShieldIcon className="h-5 w-5 [stroke-width:2]" />}
-        title={t("chat.confirm.rescueTitle", { defaultValue: "Να σωθεί από διαγραφή;" })}
-        blurb={t("chat.confirm.rescueBlurb", {
-          defaultValue: "Θα εξαιρεθεί από την αυτόματη διαγραφή και θα παραμείνει στο Plex.",
-        })}
+        title={t("chat.confirm.rescueTitle")}
+        blurb={t("chat.confirm.rescueBlurb")}
       >
         <TitleStrip poster={r.poster ?? null} title={r.title} year={r.year ?? null}>
           <p className="text-subhead text-label-2">
@@ -320,8 +322,10 @@ export function ConfirmationCard({
               r.media_type === "show" ? t("subtitles.show") : t("subtitles.movie"),
               r.days_left != null
                 ? r.days_left <= 0
-                  ? t("requests.leavingToday", { defaultValue: "Διαγράφεται σήμερα" })
-                  : `${r.days_left}d`
+                  ? t("requests.leavingToday")
+                  : r.days_left === 1
+                    ? t("requests.daysLeftOne")
+                    : t("requests.daysLeft", { days: r.days_left })
                 : null,
             ]
               .filter(Boolean)
@@ -330,7 +334,7 @@ export function ConfirmationCard({
         </TitleStrip>
 
         <ActionButtons
-          confirmLabel={t("chat.confirm.rescueConfirm", { defaultValue: "Ναι, σώσε το" })}
+          confirmLabel={t("chat.confirm.rescueConfirm")}
           sendingLabel={t("chat.confirm.sending")}
           sending={sending}
           confirmClass="btn-filled"
@@ -435,7 +439,7 @@ export function ConfirmationCard({
                 : rem.media_type
                   ? t("chat.widgets.movie")
                   : null,
-              rem.reason,
+              rem.reason ? stuckCopy(rem.reason as StuckReason).title : null,
             ]
               .filter(Boolean)
               .join(" · ")}
@@ -472,7 +476,7 @@ export function ConfirmationCard({
         <div className="mt-4 space-y-2 rounded-[16px] bg-surface-2 p-3.5">
           <div className="flex flex-wrap items-center gap-2">
             <span className="tag tag-gray font-mono">#{esc.escalation_id}</span>
-            <span className="tag tag-orange">{esc.status}</span>
+            <span className="tag tag-orange">{localizeEscalationStatus(esc.status, t)}</span>
           </div>
           {esc.summary && <p className="text-footnote text-label-2">{esc.summary}</p>}
           {esc.reply && (

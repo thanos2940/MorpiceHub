@@ -50,6 +50,7 @@ def derive_playback_diagnosis(session: dict) -> dict:
     state = (session.get("state") or "").lower()
 
     reasons: list[str] = []
+    reason_codes: list[dict[str, Any]] = []
 
     # Burned-in subtitles are the most common surprise cause: image-based subs
     # (PGS/VOBSUB) cannot be sent as text, so the whole video gets re-encoded.
@@ -58,6 +59,7 @@ def derive_playback_diagnosis(session: dict) -> dict:
             "subtitles are being burned into the picture, which forces a full "
             "video re-encode"
         )
+        reason_codes.append({"code": "subtitles_burned"})
 
     if video_decision == "transcode":
         source_res = session.get("video_full_resolution") or session.get("video_resolution")
@@ -71,25 +73,48 @@ def derive_playback_diagnosis(session: dict) -> dict:
                 "usually because of the quality setting in the Plex app or a "
                 "bandwidth limit"
             )
+            reason_codes.append(
+                {
+                    "code": "video_downscaled",
+                    "source": str(source_res),
+                    "target": str(stream_res),
+                }
+            )
         if source_codec and stream_codec and source_codec != stream_codec:
             reasons.append(
                 f"the {source_codec.upper()} video track is not supported by this "
                 f"player, so it is being converted to {stream_codec.upper()}"
             )
+            reason_codes.append(
+                {
+                    "code": "video_codec_unsupported",
+                    "source": source_codec.upper(),
+                    "target": stream_codec.upper(),
+                }
+            )
         if not reasons:
             reasons.append("the video track is being converted for this player")
+            reason_codes.append({"code": "video_transcoding"})
 
     elif video_decision == "copy":
         reasons.append("the video is being remuxed (repackaged) but not re-encoded, "
                        "which is cheap and should not cause problems")
+        reason_codes.append({"code": "video_remuxed"})
 
     if audio_decision == "transcode":
         source_audio = (session.get("audio_codec") or "").upper()
         channels = session.get("audio_channels")
+        channels_int = _to_int(channels) if channels else 0
         detail = f"the {source_audio} audio track" if source_audio else "the audio track"
-        if channels and _to_int(channels) > 2:
+        if channels and channels_int > 2:
             detail += f" ({channels} channels)"
         reasons.append(f"{detail} is being converted for this device")
+        audio_entry: dict[str, Any] = {"code": "audio_transcoding"}
+        if source_audio:
+            audio_entry["codec"] = source_audio
+        if channels_int > 2:
+            audio_entry["channels"] = channels_int
+        reason_codes.append(audio_entry)
 
     throttled = str(session.get("transcode_throttled", "0")) in {"1", "true", "True"}
     transcode_speed = session.get("transcode_speed")
@@ -104,6 +129,7 @@ def derive_playback_diagnosis(session: dict) -> dict:
     if state == "buffering":
         severity = "problem"
         reasons.insert(0, "the stream is currently buffering")
+        reason_codes.insert(0, {"code": "buffering"})
     elif speed is not None and 0 < speed < 1.0:
         # The server cannot re-encode as fast as playback consumes it.
         severity = "problem"
@@ -112,6 +138,7 @@ def derive_playback_diagnosis(session: dict) -> dict:
             f"the server is transcoding at {speed:.2f}x, slower than real time, "
             "so playback will stall",
         )
+        reason_codes.insert(0, {"code": "slow_transcode", "speed": f"{speed:.2f}"})
     elif transcode_decision == "transcode":
         severity = "degraded"
 
@@ -128,6 +155,7 @@ def derive_playback_diagnosis(session: dict) -> dict:
         "transcode_speed": speed,
         "severity": severity,
         "reasons": reasons,
+        "reason_codes": reason_codes,
     }
 
 
