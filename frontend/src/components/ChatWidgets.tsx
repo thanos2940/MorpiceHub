@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 
@@ -82,7 +82,7 @@ function PosterThumb({
   );
 }
 
-export function ChatWidgets({
+export const ChatWidgets = memo(function ChatWidgets({
   widgets,
   onActionPrompt,
   onEscalate,
@@ -167,7 +167,7 @@ export function ChatWidgets({
       })}
     </div>
   );
-}
+});
 
 function MediaStatusWidget({
   widget,
