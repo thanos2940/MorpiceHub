@@ -2,23 +2,10 @@ import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useModalDialog } from "../hooks/useModalDialog";
 import { RemoteIcon, SearchIcon, XIcon } from "./Icons";
-import { PlexMockup, type PlexSceneId } from "./PlexMockups";
+import { PlexMockup } from "./PlexMockups";
+import type { DeviceType, PlexSceneId, SchematicType } from "../data/guidesTypes";
 
-export type DeviceType = "tv" | "mobile" | "web";
-export type { PlexSceneId };
-
-export type SchematicType =
-  | "tv-quality"
-  | "tv-subtitles"
-  | "tv-pin"
-  | "mobile-quality"
-  | "mobile-subtitles"
-  | "mobile-pin"
-  | "web-quality"
-  | "web-subtitles"
-  | "web-pin"
-  | "watchlist"
-  | "account-invite";
+export type { DeviceType, PlexSceneId, SchematicType };
 
 const LEGACY_SCENE_FALLBACK: Record<SchematicType, PlexSceneId> = {
   "tv-quality": "tv-quality-3",
