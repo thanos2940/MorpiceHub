@@ -60,11 +60,13 @@ export default {
         },
         info: "#96b6dd",
         violet: "#b1a7e3",
-        // Control surfaces for segmented thumbs and toggle switch knobs.
+        // Control surfaces for segmented thumbs, toggle switch knobs, borders, and focus rings.
         control: {
           thumb: "#5a4c41",
           knob: "#f4efe9",
+          border: "rgb(235 229 222 / 0.45)", // resting control boundaries (>= 3:1 WCAG AA non-text)
         },
+        "focus-ring": "#eba676", // keyboard & pointer focus ring (>= 5:1 on dark controls)
 
         // Warm Roasted Espresso Palette
         cocoa: {

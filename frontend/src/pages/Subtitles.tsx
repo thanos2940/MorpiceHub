@@ -1375,7 +1375,7 @@ export default function SubtitlesPage() {
               placeholder={t("subtitles.discordPlaceholder")}
               maxLength={2000}
               rows={4}
-              className="w-full resize-none rounded-[14px] bg-fill px-3.5 py-3 text-body text-label placeholder:text-label-3 focus:ring-2 focus:ring-accent"
+              className="w-full resize-none rounded-[14px] bg-fill px-3.5 py-3 text-body text-label placeholder:text-label-3 ring-1 ring-inset ring-control-border focus:outline-none focus:ring-2 focus:ring-focus-ring"
             />
             {discordError && (
               <div className="flex items-start gap-2.5 rounded-[14px] bg-danger/[0.1] px-3.5 py-3 text-subhead text-label">

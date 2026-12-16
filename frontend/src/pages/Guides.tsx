@@ -462,7 +462,7 @@ function InteractiveGuideViewer({
                   <span
                     className={[
                       "block h-[5px] w-full rounded-full transition-colors duration-500",
-                      idx <= safeStepIndex ? "bg-accent" : "bg-fill-2",
+                      idx <= safeStepIndex ? "bg-accent" : "bg-control-border",
                       idx < safeStepIndex ? "opacity-60" : "",
                     ].join(" ")}
                   />
