@@ -97,6 +97,8 @@ async def test_check_for_update_detects_release_and_caches_etag():
     with (
         respx.mock(assert_all_called=True) as mock,
         patch.object(updater, "_get_git_info", return_value=("1111" * 10, False, None)),
+        # Pin the running version so the fixture's v0.2.0 stays "newer" across releases.
+        patch.object(updater, "__version__", "0.1.0"),
     ):
         mock.get(url).mock(
             side_effect=[
