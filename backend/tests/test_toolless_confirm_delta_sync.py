@@ -152,7 +152,7 @@ async def test_post_confirmation_synthesis_ends_loop_even_if_model_requests_more
     stream_calls: list[dict] = []
 
     async def fake_stream(
-        *, user_input, system_instruction, tools, previous_interaction_id=None
+        *, user_input, system_instruction, tools, previous_interaction_id=None, **_kwargs
     ):
         stream_calls.append(
             {
