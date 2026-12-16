@@ -470,6 +470,11 @@ ADMIN_TOOL_DECLARATIONS: list[dict] = [
                 "email": {"type": "string", "description": "Optional welcome email."},
                 "send_plex_invite": {"type": "boolean", "description": "Send invite (default true)."},
                 "send_welcome_email": {"type": "boolean", "description": "Send email (default true)."},
+                "locale": {
+                    "type": "string",
+                    "enum": ["el", "en"],
+                    "description": "Optional welcome email language ('el' or 'en').",
+                },
             },
             "required": ["identifier"],
         },

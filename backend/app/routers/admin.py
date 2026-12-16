@@ -60,6 +60,7 @@ class InviteUserRequest(BaseModel):
     library_section_ids: list[int] | None = None
     send_plex_invite: bool = True
     send_welcome_email: bool = True
+    locale: Literal["el", "en"] | None = None
 
 
 class AdminUserUpdate(BaseModel):
@@ -345,7 +346,10 @@ async def invite_user(
                 )
         else:
             try:
-                await onboarding.send_welcome_email(resolved_email)
+                if payload.locale:
+                    await onboarding.send_welcome_email(resolved_email, locale=payload.locale)
+                else:
+                    await onboarding.send_welcome_email(resolved_email)
                 email_sent = True
             except IntegrationError as exc:
                 log.warning("Welcome email send failed for %s: %s", resolved_email, exc)

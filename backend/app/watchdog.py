@@ -242,10 +242,11 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
             titles = ", ".join(str(d.get("title") or d.get("name") or "?") for d in newly_admin_stuck[:3])
             suffix = f" (+{len(newly_admin_stuck) - 3})" if len(newly_admin_stuck) > 3 else ""
             sent += await push.notify_admins(
-                title=f"Stuck download(s) need attention ({len(newly_admin_stuck)})",
+                template_key="admin_stuck_downloads",
                 body=f"{titles}{suffix}",
                 url="/admin",
                 tag="admin-stuck-downloads",
+                count=len(newly_admin_stuck),
             )
             if discord.configured:
                 try:
@@ -330,10 +331,11 @@ async def _check_pending_approvals_notifications(state: WatchdogState) -> int:
             )
             suffix = f" (+{len(newly_pending) - 3})" if len(newly_pending) > 3 else ""
             sent += await push.notify_admins(
-                title=f"Pending approval(s) ({len(newly_pending)})",
+                template_key="admin_pending_approvals",
                 body=f"{titles}{suffix}",
                 url="/admin",
                 tag="admin-pulsarr-approvals",
+                count=len(newly_pending),
             )
             if discord.configured:
                 try:

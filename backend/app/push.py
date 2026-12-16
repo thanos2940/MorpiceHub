@@ -354,6 +354,9 @@ _COPY = {
         "quality_coach_title": "Βελτίωσε την ποιότητα στο Plex",
         "quality_coach_body_cap": "Είδαμε ότι το Plex ρίχνει την ανάλυση σε 720p/χαμηλό bitrate. Πάτα εδώ για τον σύντομο οδηγό ώστε να παίζεις σε Original ποιότητα.",
         "quality_coach_body_sub": "Είδαμε ότι το Plex «καίει» τους υπότιτλους στην εικόνα. Πάτα εδώ για τη ρύθμιση (Only Image Formats) που κόβει το buffering.",
+        "admin_stuck_downloads_title": "Κολλημένες λήψεις χρειάζονται έλεγχο ({count})",
+        "admin_pending_approvals_title": "Αιτήματα σε αναμονή έγκρισης ({count})",
+        "admin_escalation_title": "Νέα αναφορά από {username}",
     },
     "en": {
         "ready_title": "Ready to watch",
@@ -386,6 +389,9 @@ _COPY = {
         "quality_coach_title": "Get better Plex playback quality",
         "quality_coach_body_cap": "We noticed Plex has been downscaling your streams to 720p. Tap for a 30-second guide to switch to Original / Maximum quality.",
         "quality_coach_body_sub": "We noticed Plex has been burning text subtitles into your video. Tap for the quick setting (Only Image Formats) for smoother playback.",
+        "admin_stuck_downloads_title": "Stuck download(s) need attention ({count})",
+        "admin_pending_approvals_title": "Pending approval(s) ({count})",
+        "admin_escalation_title": "New issue report from {username}",
     },
 }
 
@@ -427,11 +433,12 @@ def _slug_tag(text: str) -> str:
 def _copy(session: Session, user_id: int) -> dict[str, str]:
     user = session.get(User, user_id)
     locale = (user.locale if user else None) or settings.default_locale
-    return _COPY.get(locale, _COPY["el"])
+    return _COPY.get(locale, _COPY.get(settings.default_locale, _COPY["el"]))
 
 
-def _fmt(text: str, **values: str) -> str:
-    return text.format(owner=settings.owner_display_name, **values)
+def _fmt(text: str, **values: Any) -> str:
+    values.setdefault("owner", settings.owner_display_name)
+    return text.format(**values)
 
 
 def has_subscriptions(user_id: int) -> bool:
@@ -520,22 +527,52 @@ async def notify_escalation(
 
 
 async def notify_admins(
-    title: str,
-    body: str,
+    title: str = "",
+    body: str = "",
     url: str = "/admin",
     tag: str = "admin-alert",
+    *,
+    template_key: str | None = None,
+    template_args: dict[str, Any] | None = None,
+    **fmt_kwargs: Any,
 ) -> int:
-    """Send a Web Push notification to all admin users. Best-effort, never raises."""
+    """Send a Web Push notification to all admin users. Best-effort, never raises.
+
+    When ``template_key`` is supplied, resolves ``f"{template_key}_title"`` (or
+    ``template_key`` directly) and optional ``f"{template_key}_body"`` in each
+    admin's stored ``User.locale`` (falling back to ``settings.default_locale``).
+    Raw ``title`` and ``body`` remain supported for backward compatibility.
+    """
     delivered = 0
     try:
+        fmt_values: dict[str, Any] = {**(template_args or {}), **fmt_kwargs}
         with Session(engine) as session:
             admin_ids = list(
                 session.exec(select(User.id).where(User.role == Role.ADMIN)).all()
             )
-        for admin_id in admin_ids:
-            if admin_id is None:
-                continue
-            delivered += await notify_user(admin_id, title, body, url, tag)
+            payloads: list[tuple[int, str, str]] = []
+            for admin_id in admin_ids:
+                if admin_id is None:
+                    continue
+                if template_key:
+                    copy = _copy(session, admin_id)
+                    title_tpl = copy.get(f"{template_key}_title") or copy.get(template_key)
+                    resolved_title = (
+                        _fmt(title_tpl, **fmt_values) if title_tpl is not None else title
+                    )
+                    if body:
+                        resolved_body = body
+                    else:
+                        body_tpl = copy.get(f"{template_key}_body")
+                        resolved_body = (
+                            _fmt(body_tpl, **fmt_values) if body_tpl is not None else ""
+                        )
+                else:
+                    resolved_title = title
+                    resolved_body = body
+                payloads.append((admin_id, resolved_title, resolved_body))
+        for admin_id, resolved_title, resolved_body in payloads:
+            delivered += await notify_user(admin_id, resolved_title, resolved_body, url, tag)
     except Exception:  # noqa: BLE001 - best-effort notifications
         log.exception("Could not notify admins")
     return delivered
