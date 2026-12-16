@@ -1739,11 +1739,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   {checkup && (
                     <div className="rounded-[22px] bg-surface p-4 shadow-[inset_0_0_0_1px_rgb(255_255_255/0.08)] backdrop-blur-xl">
                       <div className="flex items-start justify-between gap-3">
-                        <div className="flex min-w-0 items-start gap-3">
+                        <div className="flex min-w-0 flex-1 items-start gap-3">
                           <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-warning/[0.15] text-warning">
                             <LightbulbIcon className="h-[18px] w-[18px]" />
                           </span>
-                          <div className="min-w-0">
+                          <div className="min-w-0 flex-1">
                             <span className="tag tag-amber mb-1.5">{t("home.checkup.badge")}</span>
                             <p className="text-subhead font-semibold text-label">
                               {t(`home.checkup.${checkup.kind}Title`, {
@@ -1765,10 +1765,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                             </p>
                             <Link
                               to={`/guides/${checkup.guide_id}`}
-                              className="btn btn-sm btn-tinted mt-3 inline-flex gap-1"
+                              className="btn btn-sm btn-tinted mt-3 inline-flex min-w-0 max-w-full gap-1"
                             >
-                              <span>{t("home.checkup.openGuide")}</span>
-                              <ChevronRight className="h-3.5 w-3.5" />
+                              <span className="min-w-0">{t("home.checkup.openGuide")}</span>
+                              <ChevronRight className="h-3.5 w-3.5 shrink-0" />
                             </Link>
                           </div>
                         </div>
