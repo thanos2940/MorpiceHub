@@ -21,6 +21,7 @@ import { Toast, type ToastData } from "../components/Toast";
 
 import {
   api,
+  isAbortError,
   streamChat,
   type ChatEvent,
   type ChatOption,
@@ -537,12 +538,14 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   );
 
   // Poll for active stream session & active torrent downloads
-  const checkTelemetry = useCallback(async () => {
+  const checkTelemetry = useCallback(async (signal?: AbortSignal) => {
+    const opts = signal ? { signal } : undefined;
     try {
       const [mineRes, dlRes] = await Promise.allSettled([
-        api.myStatus(),
-        api.downloads(),
+        api.myStatus(opts),
+        api.downloads(opts),
       ]);
+      if (signal?.aborted) return;
       if (mineRes.status === "fulfilled" && mineRes.value.sessions?.length > 0) {
         const sessions = mineRes.value.sessions;
         const firstSession = sessions[0];
@@ -554,15 +557,16 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           }
           return userDetachedRef.current ? null : firstSession;
         });
-      } else {
+      } else if (!(mineRes.status === "rejected" && isAbortError(mineRes.reason))) {
         setActiveSession(null);
       }
       if (dlRes.status === "fulfilled" && dlRes.value.downloads?.length > 0) {
         setActiveDownloads(dlRes.value.downloads);
-      } else {
+      } else if (!(dlRes.status === "rejected" && isAbortError(dlRes.reason))) {
         setActiveDownloads([]);
       }
-    } catch {
+    } catch (err) {
+      if (isAbortError(err) || signal?.aborted) return;
       setActiveSession(null);
       setActiveDownloads([]);
     }

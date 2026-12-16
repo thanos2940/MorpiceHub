@@ -35,7 +35,7 @@ try {
   const src = fs.readFileSync("./src/pages/Requests.tsx", "utf-8");
 
   // 2a. fetchMyRequests calls only api.myRequests() and does NOT chain fetchMySubtitles/fetchLeavingSoon
-  const fetchMyReqMatch = src.match(/const fetchMyRequests = useCallback\(async \((?:force = false)?\) => \{([\s\S]*?)\n  \}, \[\]\);/);
+  const fetchMyReqMatch = src.match(/const fetchMyRequests = useCallback\(async \((?:force = false|forceOrSignal\?: boolean \| AbortSignal)?\) => \{([\s\S]*?)\n  \}, \[\]\);/);
   assert(fetchMyReqMatch, "Must define fetchMyRequests with empty dependency array");
   const fetchMyReqBody = fetchMyReqMatch[1];
   assert(fetchMyReqBody.includes("api.myRequests("), "fetchMyRequests must call api.myRequests()");

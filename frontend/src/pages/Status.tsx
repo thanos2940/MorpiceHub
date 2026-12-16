@@ -5,6 +5,7 @@ import { Link, useNavigate } from "react-router-dom";
 import {
   api,
   ApiError,
+  isAbortError,
   peekApiCache,
   subscribeApiCache,
   type AdminOverview,
@@ -108,16 +109,25 @@ export default function StatusPage() {
     };
   }, []);
 
-  const poll = useCallback(async (force = false) => {
-    const opts = force ? { force: true } : undefined;
+  const poll = useCallback(async (forceOrSignal?: boolean | AbortSignal) => {
+    const force = forceOrSignal === true;
+    const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
+    const opts = force || signal ? { force, signal } : undefined;
     const [statusRes, overviewRes, dlRes] = await Promise.allSettled([
       api.serverStatus(opts),
       api.adminOverview(opts),
       api.adminDownloads(opts),
     ]);
 
+    if (signal?.aborted) return;
+
+    const nonAbortResults = [statusRes, overviewRes, dlRes].filter(
+      (r) => !(r.status === "rejected" && isAbortError(r.reason)),
+    );
+    if (nonAbortResults.length === 0) return;
+
     setUnreachable(
-      [statusRes, overviewRes, dlRes].every((r) => r.status === "rejected"),
+      nonAbortResults.every((r) => r.status === "rejected"),
     );
 
     if (statusRes.status === "fulfilled") {

@@ -10,6 +10,7 @@ import { humanEtaLabel } from "../utils/media";
 import {
   api,
   ApiError,
+  isAbortError,
   NetworkError,
   peekApiCache,
   subscribeApiCache,
@@ -333,41 +334,53 @@ export default function RequestsPage() {
   // is actually looking at.
   const searchSeqRef = useRef(0);
 
-  const fetchMySubtitles = useCallback(async (force = false) => {
+  const fetchMySubtitles = useCallback(async (forceOrSignal?: boolean | AbortSignal) => {
+    const force = forceOrSignal === true;
+    const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
     try {
-      const res = await api.mySubtitles(force ? { force: true } : undefined);
+      const res = await api.mySubtitles(force || signal ? { force, signal } : undefined);
+      if (signal?.aborted) return;
       setSubtitlesConfigured(res.configured);
       setMySubtitles(res.requests ?? []);
-    } catch {
+    } catch (err) {
+      if (isAbortError(err)) return;
       /* Subtitle status is supplementary on the Requests page. */
     }
   }, []);
 
-  const fetchLeavingSoon = useCallback(async (force = false) => {
+  const fetchLeavingSoon = useCallback(async (forceOrSignal?: boolean | AbortSignal) => {
+    const force = forceOrSignal === true;
+    const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
     try {
-      const res = await api.leavingSoon(force ? { force: true } : undefined);
+      const res = await api.leavingSoon(force || signal ? { force, signal } : undefined);
+      if (signal?.aborted) return;
       setLeavingConfigured(Boolean(res.configured));
       setLeavingItems(res.items ?? []);
-    } catch {
+    } catch (err) {
+      if (isAbortError(err)) return;
       /* Leaving Soon is supplementary on the Requests page. */
     } finally {
-      setLeavingLoading(false);
+      if (!signal?.aborted) setLeavingLoading(false);
     }
   }, []);
 
-  const fetchMyRequests = useCallback(async (force = false) => {
+  const fetchMyRequests = useCallback(async (forceOrSignal?: boolean | AbortSignal) => {
+    const force = forceOrSignal === true;
+    const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
     try {
-      const res = await api.myRequests(force ? { force: true } : undefined);
+      const res = await api.myRequests(force || signal ? { force, signal } : undefined);
+      if (signal?.aborted) return;
       setRequests(res.requests);
       setQuota(res.quota ?? null);
       setRemovedWatchlistKeys({});
       setLoadFailed(false);
     } catch (err) {
+      if (isAbortError(err)) return;
       console.warn("Could not fetch user requests:", err);
       // Otherwise a failed load looks exactly like "you have no requests".
       setLoadFailed(true);
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, []);
 
@@ -460,12 +473,15 @@ export default function RequestsPage() {
   useEffect(() => {
     const trimmed = query.trim();
     if (!trimmed) {
+      searchSeqRef.current++;
       setCandidates([]);
       setHasSearched(false);
       setSearchError(false);
+      setSearching(false);
       return;
     }
 
+    const controller = new AbortController();
     const timer = window.setTimeout(async () => {
       const seq = ++searchSeqRef.current;
       setSearching(true);
@@ -474,22 +490,26 @@ export default function RequestsPage() {
         const res = await api.searchMedia(
           trimmed,
           searchType === "all" ? undefined : searchType,
+          controller.signal,
         );
-        if (seq !== searchSeqRef.current) return; // a newer search has started
+        if (seq !== searchSeqRef.current || controller.signal.aborted) return; // a newer search has started
         setCandidates(res.candidates);
         setHasSearched(true);
       } catch (err) {
-        if (seq !== searchSeqRef.current) return;
+        if (isAbortError(err) || seq !== searchSeqRef.current) return;
         console.warn("Discover search error:", err);
         setCandidates([]);
         setSearchError(true);
         setHasSearched(true);
       } finally {
-        if (seq === searchSeqRef.current) setSearching(false);
+        if (seq === searchSeqRef.current && !controller.signal.aborted) setSearching(false);
       }
     }, 350);
 
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [query, searchType, searchNonce]);
 
   const handleAutoSearch = async (
