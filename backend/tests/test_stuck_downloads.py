@@ -445,6 +445,39 @@ def test_requests_me_marks_the_request_stuck(as_viewer: TestClient, db: Session,
     assert row["status"] == "stuck"
     assert row["stuck_reason"] == health.NO_SPACE
     assert row["needs_owner"] is True
+    assert isinstance(row["stuck_for_seconds"], int)
+    assert "stuck_detail" not in row
+
+
+@respx.mock
+def test_requests_me_exposes_stuck_detail_for_admin(
+    as_owner: TestClient, db: Session, owner: User
+):
+    from app.models import RequestAudit
+
+    raw = "Not enough free space to import /mnt/media/movies/Dune"
+    db.add(
+        RequestAudit(
+            user_id=owner.id,
+            title="Dune: Part Two",
+            media_type="movie",
+            result="submitted",
+        )
+    )
+    db.commit()
+
+    mock_upstreams(
+        torrents=[TORRENT_DUNE_SEEDING],
+        radarr_queue=[radarr_record(messages=[raw])],
+    )
+    respx.get(f"{MOCK_RADARR_URL}/api/v3/movie").respond(200, json=[])
+    respx.get(f"{MOCK_SONARR_URL}/api/v3/series").respond(200, json=[])
+
+    owner_data = as_owner.get("/api/requests/me").json()
+    owner_row = next(r for r in owner_data["requests"] if "Dune" in r["title"])
+    assert owner_row["status"] == "stuck"
+    assert isinstance(owner_row["stuck_for_seconds"], int)
+    assert owner_row["stuck_detail"] == raw
 
 
 def test_public_config_exposes_the_discord_link(client: TestClient, monkeypatch):

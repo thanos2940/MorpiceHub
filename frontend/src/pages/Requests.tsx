@@ -99,6 +99,16 @@ function matchSubtitleStatusForCard(
   return null;
 }
 
+export function isIdleDownload(item: UserRequestItem): boolean {
+  if (item.status !== "downloading") {
+    return false;
+  }
+  const isIdleSpeed =
+    !item.download_speed || item.download_speed === "0 B/s" || item.download_speed.startsWith("0 ");
+  const isZeroProgress = Number(item.progress || 0) === 0;
+  return isZeroProgress && isIdleSpeed;
+}
+
 export function canKickstart(item: UserRequestItem): boolean {
   if (!item.in_library || Boolean(item.held_reason)) {
     return false;
@@ -113,9 +123,7 @@ export function canKickstart(item: UserRequestItem): boolean {
     return true;
   }
   if (item.status === "downloading") {
-    const isIdleSpeed = !item.download_speed || item.download_speed === "0 B/s" || item.download_speed.startsWith("0 ");
-    const isZeroProgress = Number(item.progress || 0) === 0;
-    return isZeroProgress && isIdleSpeed;
+    return isIdleDownload(item);
   }
   return false;
 }
@@ -691,6 +699,32 @@ export default function RequestsPage() {
       : []),
   ];
 
+  const tabsScrollRef = useRef<HTMLDivElement | null>(null);
+  const [tabsScrollCue, setTabsScrollCue] = useState({ left: false, right: false });
+
+  const updateTabsScrollCue = useCallback(() => {
+    const el = tabsScrollRef.current;
+    if (!el) return;
+    const left = el.scrollLeft > 2;
+    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+    setTabsScrollCue((prev) =>
+      prev.left === left && prev.right === right ? prev : { left, right },
+    );
+  }, []);
+
+  useEffect(() => {
+    updateTabsScrollCue();
+    const el = tabsScrollRef.current;
+    if (!el) return;
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", updateTabsScrollCue);
+      return () => window.removeEventListener("resize", updateTabsScrollCue);
+    }
+    const ro = new ResizeObserver(() => updateTabsScrollCue());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [updateTabsScrollCue, tabs.length, lang]);
+
   const hasQuotaLimits = Boolean(
     quota &&
       (quota.any_exceeded ||
@@ -870,25 +904,43 @@ export default function RequestsPage() {
         ) : (
           <>
             {/* Filters */}
-            <div className="-mx-5 flex gap-2 overflow-x-auto px-5 pb-1 scrollbar-none sm:-mx-6 sm:px-6 lg:-mx-8 lg:px-8">
-              {tabs.map((tab) => (
-                <button
-                  key={tab.key}
-                  type="button"
-                  aria-pressed={activeTab === tab.key}
-                  onClick={() => selectTab(tab.key)}
-                  className="pill"
-                >
-                  {tab.live && (
-                    <span className="relative flex h-2 w-2">
-                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-accent opacity-70" />
-                      <span className="relative inline-flex h-2 w-2 rounded-full bg-accent" />
-                    </span>
-                  )}
-                  <span>{tab.label}</span>
-                  <span className="tabular-nums opacity-60">{tab.count}</span>
-                </button>
-              ))}
+            <div className="relative -mx-5 sm:-mx-6 lg:-mx-8">
+              <div
+                ref={tabsScrollRef}
+                onScroll={updateTabsScrollCue}
+                className="flex gap-2 overflow-x-auto px-5 pb-1 scrollbar-none sm:px-6 lg:px-8"
+              >
+                {tabs.map((tab) => (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    aria-pressed={activeTab === tab.key}
+                    onClick={() => selectTab(tab.key)}
+                    className="pill"
+                  >
+                    {tab.live && (
+                      <span className="relative flex h-2 w-2">
+                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-accent opacity-70" />
+                        <span className="relative inline-flex h-2 w-2 rounded-full bg-accent" />
+                      </span>
+                    )}
+                    <span>{tab.label}</span>
+                    <span className="tabular-nums opacity-60">{tab.count}</span>
+                  </button>
+                ))}
+              </div>
+              <div
+                aria-hidden="true"
+                className={`pointer-events-none absolute inset-y-0 left-0 w-10 bg-gradient-to-r from-canvas via-canvas/80 to-transparent transition-opacity duration-200 ${
+                  tabsScrollCue.left ? "opacity-100" : "opacity-0"
+                }`}
+              />
+              <div
+                aria-hidden="true"
+                className={`pointer-events-none absolute inset-y-0 right-0 w-10 bg-gradient-to-l from-canvas via-canvas/80 to-transparent transition-opacity duration-200 ${
+                  tabsScrollCue.right ? "opacity-100" : "opacity-0"
+                }`}
+              />
             </div>
 
             <div className="mt-5">
@@ -1121,10 +1173,13 @@ function RequestCard({
 }) {
   const { t } = useTranslation();
   const isDownloading = item.status === "downloading";
+  const isIdle = isIdleDownload(item);
+  const isActivelyDownloading = isDownloading && !isIdle;
   const isCompleted = item.status === "completed";
   const isCancelled = item.status === "cancelled";
   const isStuck = item.status === "stuck";
   const isQueued = item.status === "queued";
+  const showUnmonitoredNote = item.monitored === false && !isCompleted && !isCancelled;
   const eta = humanEtaLabel(item.eta, lang);
   const progress = Math.max(0, Math.min(100, Number(item.progress || 0)));
   const showSubtitlesAction =
@@ -1180,14 +1235,18 @@ function RequestCard({
           </p>
 
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
-            <span className={`tag ${STATUS_TAG[item.status] ?? "tag-gray"}`}>
-              {isDownloading && (
+            <span
+              className={`tag ${
+                isIdle ? "tag-gray" : (STATUS_TAG[item.status] ?? "tag-gray")
+              }`}
+            >
+              {isActivelyDownloading && (
                 <span
                   aria-hidden="true"
                   className="h-1.5 w-1.5 rounded-full bg-current animate-dot-pulse"
                 />
               )}
-              {t(`requests.status.${item.status}`)}
+              {isIdle ? t("requests.waitingToStart") : t(`requests.status.${item.status}`)}
             </span>
             {subBadge === "in_progress" && (
               <span className="tag tag-orange">
@@ -1205,7 +1264,11 @@ function RequestCard({
               <span className="tag tag-gray">{t("requests.unmonitored")}</span>
             )}
             {item.held_reason && (
-              <span className="tag tag-amber">{t("requests.heldTag")}</span>
+              <span className="tag tag-amber">
+                {item.held_reason === "pending_approval"
+                  ? t("requests.heldPendingApprovalTag")
+                  : t("requests.heldTag")}
+              </span>
             )}
             <span className="ml-1 text-footnote text-label-3">
               {new Date(item.created_at).toLocaleDateString(lang === "el" ? "el-GR" : "en-US", {
@@ -1222,7 +1285,11 @@ function RequestCard({
         <div className="mt-4">
           <div className="flex items-baseline justify-between gap-3 text-footnote">
             <span className="min-w-0 truncate text-label-2">
-              {eta ? t("now.timeLeft", { time: eta }) : t("requests.status.downloading")}
+              {isIdle
+                ? t("requests.waitingForDownload")
+                : eta
+                  ? t("now.timeLeft", { time: eta })
+                  : t("requests.status.downloading")}
               {item.download_speed && (
                 <span className="tabular-nums text-label-3"> · {item.download_speed}</span>
               )}
@@ -1232,11 +1299,39 @@ function RequestCard({
             </span>
           </div>
           <AnimatedProgress
-            value={Math.max(2, progress)}
-            active={isDownloading}
+            value={isIdle ? 0 : Math.max(2, progress)}
+            active={isActivelyDownloading}
             className="mt-1.5"
             toneClass="bg-accent"
+            ariaLabel={`${item.title} — ${Math.round(progress)}%`}
           />
+        </div>
+      )}
+
+      {/* Partial progress retained on stuck downloads */}
+      {isStuck && progress > 0 && (
+        <div className="mt-4">
+          <div className="flex items-baseline justify-between gap-3 text-footnote">
+            <span className="min-w-0 truncate text-warning">
+              {t("requests.stoppedAt", { progress: Math.round(progress) })}
+            </span>
+            <span className="shrink-0 font-semibold tabular-nums text-warning">
+              {Math.round(progress)}%
+            </span>
+          </div>
+          <AnimatedProgress
+            value={progress}
+            active={false}
+            className="mt-1.5"
+            toneClass="bg-warning"
+            ariaLabel={`${item.title} — ${t("requests.stoppedAt", { progress: Math.round(progress) })}`}
+          />
+        </div>
+      )}
+
+      {showUnmonitoredNote && (
+        <div className="mt-3 rounded-[14px] bg-fill px-3 py-2.5 ring-1 ring-inset ring-white/[0.06]">
+          <p className="text-footnote text-label-2">{t("requests.unmonitoredNote")}</p>
         </div>
       )}
 
@@ -1255,6 +1350,8 @@ function RequestCard({
         <StuckReasonBlock
           reason={item.stuck_reason}
           message={item.stuck_message}
+          stuckForSeconds={item.stuck_for_seconds}
+          detail={item.stuck_detail}
           lang={lang}
           summary={t("requests.stuckCardSummary", { title: item.title })}
         />
