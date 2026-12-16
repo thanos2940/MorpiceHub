@@ -273,11 +273,7 @@ async def _resolve_plex_url_from_hits(
 
 
 def _confirm_note(button_label: str, extra: str = "") -> str:
-    base = (
-        f"A confirmation card has been shown to the user. Instruct them to tap the "
-        f"exact button «{button_label}» on the card below (do NOT say 'OK' and do "
-        f"NOT emit [Options: ...])."
-    )
+    base = f"Confirmation card shown; confirm_button_label=«{button_label}»."
     return f"{base} {extra}".strip() if extra else base
 
 
@@ -2089,11 +2085,7 @@ async def check_subtitles(
             max(0, s["downloaded"] - s["with_greek"]) for s in widget_seasons
         )
         unavailable_count = int((result.get("summary") or {}).get("unavailable") or 0)
-        payload["note"] = (
-            "Per-season overview. If the user asked for a whole show, you can call "
-            "request_subtitles with no season; if they asked for a specific season, call "
-            "check_subtitles with that season or request_subtitles directly."
-        )
+        payload["note"] = "Per-season overview returned (no season specified)."
     else:
         rows = _subtitle_rows(result)
         payload["episodes"] = rows
@@ -2109,25 +2101,20 @@ async def check_subtitles(
             if first_why:
                 summary_note = str(first_why)
         states = {r.get("status") for r in rows}
-        notes: list[str] = []
+        state_cues: list[str] = []
         if "requestable" in states:
-            notes.append(
-                "Some/all are 'requestable': if the user wants Greek subtitles made/found, "
-                "call request_subtitles ONCE now to show the confirmation card."
-            )
+            state_cues.append("requestable")
         if "available" in states:
-            notes.append(
-                "For 'available', tell them Greek subtitles are ready in the player's subtitle "
-                "menu; if they say those subtitles are bad and can_redo is true, offer "
-                "request_subtitles with retranslate=true."
-            )
+            state_cues.append("available")
         if "unavailable" in states:
-            notes.append("Explain 'unavailable' using its 'why' field in plain words.")
+            state_cues.append("unavailable (see why)")
         if states & subtitles.ACTIVE_REQUEST_STATUSES:
-            notes.append("Report active progress, queue position, or why_waiting.")
-        if not notes:
-            notes.append("No actionable episodes were returned; answer the user directly without looping.")
-        payload["note"] = " ".join(notes)
+            state_cues.append("in_progress (see status/queue/why_waiting)")
+        payload["note"] = (
+            f"States present: {', '.join(state_cues)}."
+            if state_cues
+            else "No actionable episodes returned."
+        )
     if mine := _my_recent_requests(ctx, item):
         payload["my_requests"] = mine
         if not summary_note:

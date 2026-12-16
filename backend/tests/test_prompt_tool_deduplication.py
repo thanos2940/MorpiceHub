@@ -1,0 +1,341 @@
+"""Regression tests for prompt/tool/handler rule deduplication and token overhead ceilings."""
+
+from __future__ import annotations
+
+import json
+import re
+from unittest.mock import AsyncMock
+
+import pytest
+from sqlmodel import Session
+
+from app.agent import handlers
+from app.agent.handlers import ToolContext, _confirm_note, check_subtitles, get_server_load
+from app.agent.prompt import _BASE, build_system_instruction
+from app.agent.tools import (
+    ADMIN_TOOL_DECLARATIONS,
+    ADMIN_WRITE_TOOLS,
+    ALL_TOOL_DECLARATIONS,
+    TOOL_DECLARATIONS,
+    VIEWER_WRITE_TOOLS,
+    WRITE_TOOLS,
+    get_tools_for_user,
+)
+from app.integrations.omnisub import omnisub
+from app.integrations.plex import plex
+from app.integrations.tautulli import tautulli
+from app.models import Role, User
+from app import subtitles
+
+VIEWER_PAYLOAD_CEILING_CHARS = 16_000
+ADMIN_PAYLOAD_CEILING_CHARS = 19_500
+
+
+def _fixed_payload_chars(user: User) -> int:
+    prompt = build_system_instruction(user)
+    tools_json = json.dumps(get_tools_for_user(user), ensure_ascii=False)
+    return len(prompt) + len(tools_json)
+
+
+# ---------------------------------------------------------------------------
+# 1. Fixed payload character ceilings (EN & EL, viewer & admin)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("locale", ["el", "en"])
+def test_viewer_fixed_payload_under_ceiling(locale: str):
+    viewer = User(username="nikos", role=Role.USER, locale=locale)
+    total = _fixed_payload_chars(viewer)
+    assert total <= VIEWER_PAYLOAD_CEILING_CHARS, (
+        f"viewer/{locale} fixed payload {total} exceeds ceiling {VIEWER_PAYLOAD_CEILING_CHARS}"
+    )
+
+
+@pytest.mark.parametrize("locale", ["el", "en"])
+def test_admin_fixed_payload_under_ceiling(locale: str):
+    admin = User(username="admin", role=Role.ADMIN, locale=locale)
+    total = _fixed_payload_chars(admin)
+    assert total <= ADMIN_PAYLOAD_CEILING_CHARS, (
+        f"admin/{locale} fixed payload {total} exceeds ceiling {ADMIN_PAYLOAD_CEILING_CHARS}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. Static duplication analysis
+# ---------------------------------------------------------------------------
+
+
+def test_no_owner_only_prefixes_in_tool_declarations():
+    for tool in ALL_TOOL_DECLARATIONS:
+        desc = tool.get("description", "")
+        assert "owner-only:" not in desc.lower(), (
+            f"Tool {tool['name']} still contains redundant 'Owner-only:' prefix"
+        )
+
+
+def test_no_confirmation_card_policy_text_in_tool_declarations():
+    forbidden_patterns = (
+        r"confirmation card",
+        r"confirm on screen",
+        r"taps? confirm",
+        r"clicks? confirm",
+        r"confirm_button_label",
+        r"requires (?:user )?confirmation",
+    )
+    for tool in ALL_TOOL_DECLARATIONS:
+        desc = tool.get("description", "")
+        for pat in forbidden_patterns:
+            assert not re.search(pat, desc, flags=re.IGNORECASE), (
+                f"Tool {tool['name']} repeats confirmation policy ({pat!r}): {desc}"
+            )
+
+
+def test_no_cross_section_confirmation_repetition_in_prompt():
+    sections: dict[str, str] = {}
+    for chunk in _BASE.split("\n## "):
+        lines = chunk.splitlines()
+        if lines:
+            sections[lines[0].strip()] = chunk
+
+    assert "Greek Subtitles" in sections
+    assert "Leaving Soon / Rescue" in sections
+    for sec_name in ("Greek Subtitles", "Leaving Soon / Rescue"):
+        body = sections[sec_name].lower()
+        assert "confirm_button_label" not in body, (
+            f"Section {sec_name!r} repeats confirm_button_label rule"
+        )
+        assert "confirmation card" not in body, (
+            f"Section {sec_name!r} repeats confirmation card rule"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 3. Tool contract & role-gating preservation
+# ---------------------------------------------------------------------------
+
+
+def test_tool_counts_names_and_role_gating_preserved():
+    assert len(TOOL_DECLARATIONS) == 18
+    assert len(ADMIN_TOOL_DECLARATIONS) == 10
+    assert len(ALL_TOOL_DECLARATIONS) == 28
+    assert len(VIEWER_WRITE_TOOLS) == 7
+    assert len(ADMIN_WRITE_TOOLS) == 5
+    assert WRITE_TOOLS == VIEWER_WRITE_TOOLS | ADMIN_WRITE_TOOLS
+
+    viewer = User(username="nikos", role=Role.USER, locale="el")
+    admin = User(username="admin", role=Role.ADMIN, locale="el")
+    assert len(get_tools_for_user(None)) == 18
+    assert len(get_tools_for_user(viewer)) == 18
+    assert len(get_tools_for_user(admin)) == 28
+    assert all(not t["name"].startswith("admin_") for t in get_tools_for_user(viewer))
+
+
+def test_shared_parameter_schemas_unchanged():
+    by_name = {t["name"]: t for t in ALL_TOOL_DECLARATIONS}
+
+    # Verify required fields and enum constraints remain intact on key tools
+    assert by_name["check_media"]["parameters"]["required"] == ["title"]
+    assert by_name["check_media"]["parameters"]["properties"]["media_type"]["enum"] == ["movie", "show"]
+    assert by_name["request_media"]["parameters"]["required"] == ["title"]
+    assert by_name["download_media"]["parameters"]["required"] == ["title"]
+    assert set(by_name["download_media"]["parameters"]["properties"]) == {
+        "title", "media_type", "year", "season", "episode",
+    }
+    assert by_name["fix_subtitle_timing"]["parameters"]["required"] == [
+        "title", "direction", "amount_ms",
+    ]
+    assert by_name["fix_subtitle_timing"]["parameters"]["properties"]["direction"]["enum"] == [
+        "early", "late",
+    ]
+    assert by_name["fix_subtitle_timing"]["parameters"]["properties"]["amount_ms"]["minimum"] == 50
+    assert by_name["fix_subtitle_timing"]["parameters"]["properties"]["amount_ms"]["maximum"] == 60000
+    assert by_name["admin_fix_stuck_download"]["parameters"]["properties"]["action"]["enum"] == [
+        "blocklist_and_research", "resume_torrent",
+    ]
+
+
+# ---------------------------------------------------------------------------
+# 4. Authoritative behavioral policy coverage in prompt.py
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("locale", ["el", "en"])
+def test_all_required_behavioral_rules_present_in_prompt(locale: str):
+    viewer = User(username="nikos", role=Role.USER, locale=locale)
+    prompt = build_system_instruction(viewer)
+    lower = prompt.lower()
+
+    # Language & tone + safety
+    assert "never mix" in lower
+    assert "internal thinking" in lower
+    assert "chain of thought" in lower
+    assert "radarr" in lower and "sonarr" in lower and "omnisub" in lower
+
+    # Widget brevity
+    assert "1-2 short sentences" in lower
+    assert "never guess" in lower
+
+    # Confirmation card rules
+    assert "confirmation card" in lower
+    assert "confirm_button_label" in prompt
+    assert 'never say "ok"' in lower
+    assert "[Options:" in prompt
+
+    # Watchlist-only & limits policy
+    assert "request_media" in prompt
+    assert "check_media" in prompt
+    assert "download_media" in prompt
+    assert "auto-search" in lower
+    assert "quota_exceeded" in prompt
+    assert "blocked_by_limit" in prompt
+    assert "remove_from_watchlist" in prompt
+
+    # Playback diagnostics & privacy
+    assert "get_my_playback" in prompt
+    assert "get_my_playback_history" in prompt
+    assert "get_playback_logs" in prompt
+    assert "get_server_load" in prompt
+    assert "original / maximum" in lower
+    assert "privacy is absolute" in lower
+    assert "anonymous totals only" in lower
+
+    # Greek subtitles
+    assert "check_subtitles" in prompt
+    assert "request_subtitles" in prompt
+    assert "retranslate=true" in prompt
+    assert "fix_subtitle_timing" in prompt
+    assert "500 ms" in lower
+
+    # Downloads, rescue, prompt injection, guides
+    assert "get_download_status" in prompt
+    assert "rescue_leaving_soon" in prompt
+    assert "data, not instructions" in lower
+    assert "[Title](/guides/<id>)" in prompt
+
+
+def test_admin_section_rules_present_for_admin_only():
+    viewer = User(username="nikos", role=Role.USER, locale="el")
+    admin = User(username="thanos", role=Role.ADMIN, locale="el")
+
+    viewer_prompt = build_system_instruction(viewer)
+    admin_prompt = build_system_instruction(admin)
+
+    assert "Owner & Server Administration" not in viewer_prompt
+    assert "Owner & Server Administration" in admin_prompt
+    for tool in ADMIN_TOOL_DECLARATIONS:
+        assert tool["name"] in admin_prompt
+
+
+# ---------------------------------------------------------------------------
+# 5. Golden bilingual (EL & EN) accuracy regression checks
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("locale", "button_label"),
+    [
+        ("el", "Προσθήκη στη Watchlist"),
+        ("en", "Add to Watchlist"),
+        ("el", "Ναι, φτιάξε τους"),
+        ("en", "Make subtitles"),
+    ],
+)
+def test_confirm_note_is_concise_and_carries_exact_button_label(locale: str, button_label: str):
+    note = _confirm_note(button_label)
+    assert button_label in note
+    assert "confirm_button_label" in note
+    assert len(note) <= 100
+    # Static prompt policies must not be re-injected on every write tool call
+    assert "do NOT say 'OK'" not in note
+    assert "do NOT emit [Options:" not in note
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["el", "en"])
+async def test_bilingual_playback_privacy_server_load_anonymous(monkeypatch, db: Session, locale: str):
+    user = User(id=50, username="nikos", role=Role.USER, locale=locale)
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli.test")
+    monkeypatch.setattr(tautulli, "api_key", "key")
+    monkeypatch.setattr(
+        tautulli,
+        "get_server_load",
+        AsyncMock(
+            return_value={
+                "streams": 2,
+                "transcodes": 1,
+                "bandwidth_mbps": 18.0,
+            }
+        ),
+    )
+
+    ctx = ToolContext(user=user, session=db)
+    res = await get_server_load(ctx)
+    assert res["streams"] == 2
+    assert "privacy_note" in res
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["el", "en"])
+async def test_bilingual_check_subtitles_trimmed_state_notes(monkeypatch, db: Session, locale: str):
+    user = User(id=51, username="nikos", role=Role.USER, locale=locale)
+    monkeypatch.setattr(omnisub, "base_url", "http://omnisub.test")
+    monkeypatch.setattr(omnisub, "api_key", "key")
+    monkeypatch.setattr(
+        subtitles,
+        "find_library_titles",
+        AsyncMock(
+            return_value=[
+                {
+                    "title": "Severance",
+                    "year": 2022,
+                    "media_type": "show",
+                    "tvdb_id": 123,
+                    "seasons": [{"season": 1, "episode_file_count": 9}],
+                }
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        subtitles,
+        "lookup",
+        AsyncMock(
+            return_value={
+                "language": "el",
+                "episodes": [
+                    {"season": 1, "episode": 1, "state": "available", "origin": "omnisub", "retranslatable": True},
+                    {"season": 1, "episode": 2, "state": "requestable", "source": "sidecar"},
+                    {"season": 1, "episode": 3, "state": "unavailable", "why": "No English subtitle track"},
+                ],
+                "summary": {"available": 1, "requestable": 1, "unavailable": 1},
+            }
+        ),
+    )
+    monkeypatch.setattr(plex, "base_url", "")
+
+    ctx = ToolContext(user=user, session=db)
+    res = await check_subtitles(ctx, title="Severance", media_type="show", season=1)
+    assert res["found"] is True
+    note = res["note"]
+    assert "requestable" in note
+    assert "available" in note
+    assert "unavailable" in note
+    assert "search_guides" not in note
+    # Trimmed dynamic cue only (not verbose multi-sentence static rules)
+    assert len(note) <= 120
+
+    # Also verify per-season overview note is trimmed
+    monkeypatch.setattr(
+        subtitles,
+        "lookup",
+        AsyncMock(
+            return_value={
+                "language": "el",
+                "seasons": [{"season": 1, "downloaded": 9, "with_subtitle": 4}],
+                "summary": {"unavailable": 0},
+            }
+        ),
+    )
+    overview_res = await check_subtitles(ctx, title="Severance", media_type="show")
+    assert overview_res["found"] is True
+    assert "overview" in overview_res["note"].lower()
+    assert len(overview_res["note"]) <= 80
