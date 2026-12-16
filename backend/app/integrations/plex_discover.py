@@ -16,7 +16,13 @@ from typing import Any
 
 import httpx
 
-from app.integrations.base import IntegrationError, ServiceClient, get_http_client
+from app.integrations.base import (
+    IntegrationError,
+    ServiceClient,
+    format_transport_error,
+    get_http_client,
+)
+from app.redaction import sanitize_error_message
 from app.integrations.plex import PLEX_DISCOVER, plex_client_headers
 
 log = logging.getLogger(__name__)
@@ -130,8 +136,8 @@ class PlexDiscoverClient(ServiceClient):
                 headers=plex_client_headers(user_token),
                 timeout=10.0,
             )
-        except (httpx.TransportError, httpx.TimeoutException) as exc:
-            raise IntegrationError(self.name, f"unreachable: {exc}") from exc
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            raise IntegrationError(self.name, format_transport_error(exc)) from exc
 
         if response.status_code < 300:
             return True
@@ -139,9 +145,11 @@ class PlexDiscoverClient(ServiceClient):
             log.info("Watchlist item %s was already present", rating_key)
             return True
 
+        detail = sanitize_error_message(response.text[:4000])
+        msg = f"HTTP {response.status_code}: {detail}" if detail else f"HTTP {response.status_code}"
         raise IntegrationError(
             self.name,
-            f"HTTP {response.status_code}: {response.text[:200]}",
+            msg,
             status_code=response.status_code,
         )
 
@@ -155,8 +163,8 @@ class PlexDiscoverClient(ServiceClient):
                 headers=plex_client_headers(user_token),
                 timeout=10.0,
             )
-        except (httpx.TransportError, httpx.TimeoutException) as exc:
-            raise IntegrationError(self.name, f"unreachable: {exc}") from exc
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            raise IntegrationError(self.name, format_transport_error(exc)) from exc
 
         if response.status_code < 300:
             return True
@@ -164,9 +172,11 @@ class PlexDiscoverClient(ServiceClient):
             log.info("Watchlist item %s was not present or already removed", rating_key)
             return True
 
+        detail = sanitize_error_message(response.text[:4000])
+        msg = f"HTTP {response.status_code}: {detail}" if detail else f"HTTP {response.status_code}"
         raise IntegrationError(
             self.name,
-            f"HTTP {response.status_code}: {response.text[:200]}",
+            msg,
             status_code=response.status_code,
         )
 

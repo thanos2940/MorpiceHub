@@ -17,7 +17,9 @@ from app.integrations.base import (
     IntegrationError,
     ServiceClient,
     async_ttl_cache,
+    format_transport_error,
 )
+from app.redaction import redact_secrets, sanitize_error_message
 
 log = logging.getLogger(__name__)
 
@@ -245,7 +247,10 @@ class QBittorrentClient(ServiceClient):
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
             )
         except Exception as exc:
-            raise IntegrationError(self.name, f"login request failed: {exc}") from exc
+            raise IntegrationError(
+                self.name,
+                format_transport_error(exc, prefix="login request failed"),
+            ) from exc
 
         if response.status_code == 403 or response.text.strip() == "Fails.":
             raise IntegrationError(
@@ -255,9 +260,15 @@ class QBittorrentClient(ServiceClient):
             )
 
         if response.status_code >= 400:
+            detail = sanitize_error_message(response.text[:4000])
+            msg = (
+                f"Authentication HTTP {response.status_code}: {detail}"
+                if detail
+                else f"Authentication HTTP {response.status_code}"
+            )
             raise IntegrationError(
                 self.name,
-                f"Authentication HTTP {response.status_code}: {response.text[:200]}",
+                msg,
                 status_code=response.status_code,
             )
 
@@ -307,7 +318,7 @@ class QBittorrentClient(ServiceClient):
         except (IntegrationError, Exception) as exc:
             # Let transport/timeout exceptions propagate as IntegrationError
             if not isinstance(exc, IntegrationError):
-                raise IntegrationError(self.name, f"unreachable: {exc}") from exc
+                raise IntegrationError(self.name, format_transport_error(exc)) from exc
             raise
 
         # If session expired or unauthorized, attempt re-login once
@@ -327,13 +338,17 @@ class QBittorrentClient(ServiceClient):
                     headers=headers,
                 )
             except Exception as exc:
-                raise IntegrationError(self.name, f"unreachable on retry: {exc}") from exc
+                raise IntegrationError(
+                    self.name,
+                    format_transport_error(exc, prefix="retry failed"),
+                ) from exc
 
         if response.status_code >= 400:
-            detail = response.text[:300]
+            detail = sanitize_error_message(response.text[:4000])
+            msg = f"HTTP {response.status_code}: {detail}" if detail else f"HTTP {response.status_code}"
             raise IntegrationError(
                 self.name,
-                f"HTTP {response.status_code}: {detail}",
+                msg,
                 status_code=response.status_code,
             )
 
@@ -535,7 +550,12 @@ class QBittorrentClient(ServiceClient):
             )
             return True
         except Exception as exc:
-            log.warning("[%s] Failed to delete torrent %s: %s", self.name, torrent_hash, exc)
+            log.warning(
+                "[%s] Failed to delete torrent %s: %s",
+                self.name,
+                torrent_hash,
+                redact_secrets(str(exc)),
+            )
             return False
 
     def _clear_torrent_caches(self) -> None:

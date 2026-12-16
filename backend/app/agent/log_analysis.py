@@ -22,6 +22,8 @@ import re
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 
+from app.redaction import redact_secrets
+
 # "Jun 09, 2025 13:45:01.234 [0x7f8b1c00] DEBUG - message"
 LINE_RE = re.compile(
     r"^(?P<ts>\w{3} \d{2}, \d{4} \d{2}:\d{2}:\d{2}\.\d{3})\s+"
@@ -49,7 +51,6 @@ BORING = re.compile(
 
 IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 IPV6 = re.compile(r"\b(?:[0-9a-f]{1,4}:){4,7}[0-9a-f]{0,4}\b", re.I)
-TOKEN = re.compile(r"(X-Plex-Token=|token=)[A-Za-z0-9_\-]+", re.I)
 EMAIL = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.]+\b")
 # Keep the filename, drop the directory tree it sits in.
 # Media directories routinely contain brackets, ampersands and punctuation
@@ -63,7 +64,7 @@ WINPATH = re.compile(rf"[A-Za-z]:\\(?:{_SEG}\\)+({_SEG}\.\w{{2,4}})")
 
 def redact(text: str) -> str:
     """Strip anything identifying that survives the relevance filter."""
-    text = TOKEN.sub(r"\1[redacted]", text)
+    text = redact_secrets(text)
     text = EMAIL.sub("[email]", text)
     text = IPV4.sub("[ip]", text)
     text = IPV6.sub("[ip]", text)
@@ -73,8 +74,8 @@ def redact(text: str) -> str:
 
 
 def _redact_secrets_only(text: str) -> str:
-    """Strip Plex auth tokens while preserving paths/IPs for admin triage."""
-    return TOKEN.sub(r"\1[redacted]", text)
+    """Strip auth tokens and API keys while preserving paths/IPs for admin triage."""
+    return redact_secrets(text)
 
 
 def _parse_timestamp(raw: str) -> datetime | None:

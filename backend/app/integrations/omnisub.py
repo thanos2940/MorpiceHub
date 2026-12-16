@@ -22,7 +22,12 @@ from typing import Any
 import httpx
 
 from app.config import settings
-from app.integrations.base import IntegrationError, ServiceClient, get_http_client
+from app.integrations.base import (
+    IntegrationError,
+    ServiceClient,
+    format_transport_error,
+    get_http_client,
+)
 
 log = logging.getLogger(__name__)
 
@@ -95,12 +100,12 @@ class OmnisubClient(ServiceClient):
                 break
             except _NEVER_SENT as exc:
                 if attempt + 1 == _ATTEMPTS:
-                    raise OmnisubError("unreachable", f"unreachable: {exc}") from exc
+                    raise OmnisubError("unreachable", format_transport_error(exc)) from exc
                 await asyncio.sleep(0.3 * 2**attempt)
-            except (httpx.TransportError, httpx.TimeoutException) as exc:
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
                 # Past the connect, the server may have acted on it. Creating a
                 # request is not idempotent, so this is reported, never retried.
-                raise OmnisubError("unreachable", f"unreachable: {exc}") from exc
+                raise OmnisubError("unreachable", format_transport_error(exc)) from exc
         assert response is not None
 
         if response.status_code >= 400:

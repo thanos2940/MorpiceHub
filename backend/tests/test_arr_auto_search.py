@@ -683,7 +683,10 @@ def test_endpoint_auto_search_radarr_unreachable_returns_502(client: TestClient,
         json={"title": "Inception", "media_type": "movie"},
     )
     assert resp.status_code == 502
-    assert "connection refused" in resp.json()["detail"].lower()
+    detail = resp.json()["detail"].lower()
+    assert "radarr" in detail
+    assert "unreachable" in detail
+    assert "errno" not in detail
 
 
 def test_endpoint_auto_search_sonarr_timeout_returns_502(client: TestClient, viewer: User, monkeypatch):

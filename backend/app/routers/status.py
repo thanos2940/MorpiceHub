@@ -27,6 +27,7 @@ from app.integrations.pulsarr import pulsarr
 from app.integrations.qbittorrent import qbittorrent
 from app.integrations.tautulli import normalise_session, tautulli
 from app.models import Escalation, Role, User, ensure_utc
+from app.redaction import redact_secrets
 
 log = logging.getLogger(__name__)
 router = APIRouter(tags=["status"])
@@ -143,7 +144,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
                 for s in (activity or {}).get("sessions", [])
             ]
         except Exception as exc:  # noqa: BLE001
-            log.warning("Admin sessions lookup skipped: %s", exc)
+            log.warning("Admin sessions lookup skipped: %s", redact_secrets(str(exc)))
         arr_health = await get_arr_health_summary()
         result["sessions"] = sessions
         result["arr_health"] = arr_health

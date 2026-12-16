@@ -68,7 +68,8 @@ async def start_login(response: Response) -> dict:
     try:
         pin = await plex_tv.create_pin()
     except IntegrationError as exc:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"Plex unavailable: {exc}") from exc
+        log.warning("Plex PIN creation failed: %s", exc)
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, exc.public_message) from exc
 
     if not pin.get("id") or not pin.get("code"):
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Plex returned an unusable PIN")
@@ -106,13 +107,18 @@ async def claim_login(
     try:
         token = await plex_tv.check_pin(pin_id, code)
     except IntegrationError as exc:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"Plex unavailable: {exc}") from exc
+        log.warning("Plex PIN claim failed: %s", exc)
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, exc.public_message) from exc
 
     if not token:
         # Still waiting on the user to approve in the Plex tab.
         raise HTTPException(status.HTTP_202_ACCEPTED, "Waiting for Plex approval")
 
-    account = await plex_tv.get_account(token)
+    try:
+        account = await plex_tv.get_account(token)
+    except IntegrationError as exc:
+        log.warning("Plex account lookup failed: %s", exc)
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, exc.public_message) from exc
     if not account.get("plex_uuid"):
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Plex returned no account")
 

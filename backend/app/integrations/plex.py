@@ -21,6 +21,7 @@ from app.integrations.base import (
     IntegrationError,
     ServiceClient,
     async_ttl_cache,
+    format_transport_error,
 )
 
 log = logging.getLogger(__name__)
@@ -208,10 +209,12 @@ class PlexClient(ServiceClient):
                 "GET",
                 f"{base}/diagnostics/logs",
                 headers=self._headers(),
-                params={"X-Plex-Token": self.token} if self.token else None,
             )
         except Exception as exc:  # noqa: BLE001 - transport errors vary by client
-            raise IntegrationError(self.name, f"log download failed: {exc}") from exc
+            raise IntegrationError(
+                self.name,
+                format_transport_error(exc, prefix="log download failed"),
+            ) from exc
 
         if response.status_code >= 400:
             raise IntegrationError(

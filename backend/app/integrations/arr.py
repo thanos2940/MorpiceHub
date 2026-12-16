@@ -535,7 +535,8 @@ class RadarrClient(ArrClient):
             }
 
         if not candidate:
-            raise IntegrationError(self.name, f"Movie not found on Radarr lookup for {term or tmdb_id}")
+            msg = f"Movie not found on Radarr lookup for {term or tmdb_id}"
+            raise IntegrationError(self.name, msg, public_message=msg)
 
         if not allow_add:
             return {
@@ -880,7 +881,8 @@ class SonarrClient(ArrClient):
             }
 
         if not candidate:
-            raise IntegrationError(self.name, f"Series not found on Sonarr lookup for {term or tvdb_id}")
+            msg = f"Series not found on Sonarr lookup for {term or tvdb_id}"
+            raise IntegrationError(self.name, msg, public_message=msg)
 
         if not allow_add:
             return {
