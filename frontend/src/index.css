@@ -432,26 +432,20 @@
   }
 
   /* --- Ambient background ------------------------------------------------- */
-  /* Slow drifting light behind the whole app. Radial gradients (no filter
-     blur) moved by transform only, so it stays on the compositor. */
+  /* Static warm light behind the whole app: multi-stop radial gradients with a
+     bottom fade painted once so idle frames never invalidate backdrop-filter
+     glass layers. */
   .ambient {
     position: absolute;
     inset: 0;
     overflow: hidden;
     pointer-events: none;
     z-index: 0;
-  }
-  /* No will-change: a transform animation is composited anyway, and a
-     standing hint on layers this large only holds extra GPU memory. */
-  .ambient > span {
-    position: absolute;
-    border-radius: 9999px;
-  }
-  .ambient::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-    background: linear-gradient(180deg, rgb(20 18 17 / 0) 0%, rgb(20 18 17 / 0.4) 55%, rgb(20 18 17 / 0.88) 100%);
+    background:
+      linear-gradient(180deg, rgb(20 18 17 / 0) 0%, rgb(20 18 17 / 0.4) 55%, rgb(20 18 17 / 0.88) 100%),
+      radial-gradient(230px circle at 90px 70px, rgb(216 140 90 / 0.42) 0%, rgb(216 140 90 / 0) 68%),
+      radial-gradient(210px circle at calc(100% - 30px) 370px, rgb(150 110 170 / 0.3) 0%, rgb(150 110 170 / 0) 68%),
+      radial-gradient(180px circle at 100px calc(100% - 220px), rgb(110 150 150 / 0.2) 0%, rgb(110 150 150 / 0) 68%);
   }
 
   /* Children rise into place one after another. */
@@ -468,13 +462,29 @@
 
   /* A light that passes over the most important button now and then. */
   .sheen {
+    position: relative;
+    overflow: hidden;
+  }
+  .sheen::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: linear-gradient(100deg, transparent 30%, rgb(255 255 255 / 0.28) 50%, transparent 70%);
+    pointer-events: none;
     @apply animate-sheen;
-    background-image: linear-gradient(100deg, transparent 30%, rgb(255 255 255 / 0.28) 50%, transparent 70%);
-    background-size: 200% 100%;
-    background-repeat: no-repeat;
   }
 
   .dot-live {
+    position: relative;
+  }
+  .dot-live::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 9999px;
+    background-color: currentColor;
+    pointer-events: none;
     @apply animate-dot-pulse;
   }
 
@@ -688,14 +698,20 @@
   /* Placeholder shape while content loads: the layout arrives before the
      data, so nothing jumps when it lands. */
   .skeleton {
-    @apply animate-shimmer rounded-lg bg-fill;
-    background-image: linear-gradient(
+    @apply relative overflow-hidden rounded-lg bg-fill;
+  }
+  .skeleton::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
       90deg,
       transparent 0%,
-      rgb(255 246 236 / 0.05) 50%,
+      rgb(255 246 236 / 0.06) 50%,
       transparent 100%
     );
-    background-size: 200% 100%;
+    pointer-events: none;
+    @apply animate-shimmer;
   }
 
   /* Legacy helpers still referenced by the guide illustrations. */

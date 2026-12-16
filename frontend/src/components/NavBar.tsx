@@ -57,33 +57,47 @@ export function NavBar({
   const markerRef = useRef<HTMLDivElement>(null);
   const [scrolled, setScrolled] = useState(false);
   // Safe-area insets change on rotation, and the observer's margin is the
-  // bar's measured height, so it is rebuilt when the viewport changes shape.
-  const [viewportKey, setViewportKey] = useState(0);
-
-  useEffect(() => {
-    const onResize = () => setViewportKey((k) => k + 1);
-    window.addEventListener("orientationchange", onResize);
-    window.addEventListener("resize", onResize);
-    return () => {
-      window.removeEventListener("orientationchange", onResize);
-      window.removeEventListener("resize", onResize);
-    };
-  }, []);
+  // bar's measured height, so it is rebuilt only when that height changes.
+  const [barHeight, setBarHeight] = useState<number | null>(null);
 
   useEffect(() => {
     if (scrolledOverride !== undefined) return;
-    const bar = barRef.current;
+    let rafId = 0;
+
+    const measure = () => {
+      rafId = 0;
+      const next = barRef.current?.offsetHeight ?? 0;
+      setBarHeight((prev) => (prev === next ? prev : next));
+    };
+
+    const onResize = () => {
+      if (rafId) return;
+      rafId = requestAnimationFrame(measure);
+    };
+
+    measure();
+    window.addEventListener("orientationchange", onResize);
+    window.addEventListener("resize", onResize);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      window.removeEventListener("orientationchange", onResize);
+      window.removeEventListener("resize", onResize);
+    };
+  }, [scrolledOverride]);
+
+  useEffect(() => {
+    if (scrolledOverride !== undefined || barHeight === null) return;
     const marker = markerRef.current;
-    if (!bar || !marker || typeof IntersectionObserver === "undefined") return;
+    if (!marker || typeof IntersectionObserver === "undefined") return;
     // Watching the title's own position means no scroll listener: nothing
     // runs per frame while the list is moving.
     const observer = new IntersectionObserver(
       ([entry]) => setScrolled(!entry.isIntersecting),
-      { rootMargin: `-${bar.offsetHeight}px 0px 0px 0px`, threshold: 0 },
+      { rootMargin: `-${barHeight}px 0px 0px 0px`, threshold: 0 },
     );
     observer.observe(marker);
     return () => observer.disconnect();
-  }, [scrolledOverride, viewportKey, large]);
+  }, [scrolledOverride, barHeight, large]);
 
   const isScrolled = scrolledOverride ?? scrolled;
   const showInlineTitle = !large || isScrolled;

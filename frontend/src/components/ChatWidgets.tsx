@@ -275,7 +275,7 @@ function MediaStatusWidget({
               {isDownloading && !dl?.stuck && (
                 <span
                   aria-hidden="true"
-                  className="h-1.5 w-1.5 rounded-full bg-current animate-dot-pulse"
+                  className="dot-live h-1.5 w-1.5 rounded-full bg-current"
                 />
               )}
               {statusLabel}

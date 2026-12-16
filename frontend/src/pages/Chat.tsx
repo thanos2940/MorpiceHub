@@ -2048,9 +2048,15 @@ function StatusCard({
                 session,
               )
             }
-            className={`btn btn-sm shrink-0 ${struggling ? "btn-filled sheen" : "btn-gray"}`}
+            className={`btn btn-sm shrink-0 ${struggling ? "btn-filled" : "btn-gray"}`}
           >
-            {struggling ? t("home.fix") : t("home.ask")}
+            {struggling && (
+              <span
+                aria-hidden="true"
+                className="sheen pointer-events-none absolute inset-0 rounded-full"
+              />
+            )}
+            <span className="relative">{struggling ? t("home.fix") : t("home.ask")}</span>
           </button>
         </div>
       )}

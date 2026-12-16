@@ -113,7 +113,7 @@ function StateBadge({ state, group = "state" }: { state: string; group?: "state"
       {isLive && (
         <span
           aria-hidden="true"
-          className="h-1.5 w-1.5 rounded-full bg-current animate-dot-pulse"
+          className="dot-live h-1.5 w-1.5 rounded-full bg-current"
         />
       )}
       {t(`subtitles.${group}.${state}`, { defaultValue: state })}
@@ -816,14 +816,10 @@ export default function SubtitlesPage() {
             </button>
 
             <div className="relative mt-3 overflow-hidden rounded-[22px] bg-surface/60 p-4 ring-1 ring-inset ring-white/[0.07]">
-              {selected.poster && (
-                <img
-                  src={selected.poster}
-                  alt=""
-                  aria-hidden="true"
-                  className="pointer-events-none absolute -inset-6 h-[calc(100%+48px)] w-[calc(100%+48px)] scale-125 object-cover opacity-20 blur-3xl saturate-150"
-                />
-              )}
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_top_left,rgb(216_140_90/0.14),transparent_62%),linear-gradient(135deg,rgb(255_246_236/0.04),transparent_55%)]"
+              />
               <div className="relative flex gap-4">
                 <Poster
                   src={selected.poster}
