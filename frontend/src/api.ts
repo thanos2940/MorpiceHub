@@ -174,20 +174,6 @@ export interface AppConfig {
   default_locale: string;
 }
 
-export interface GuideSummary {
-  id: string;
-  locale: string;
-  title: string;
-  summary: string;
-  tags: string[];
-  icon: string;
-  order: number;
-}
-
-export interface Guide extends GuideSummary {
-  body: string;
-}
-
 export interface MediaCandidate {
   title: string;
   year: number | null;
@@ -1160,17 +1146,6 @@ export const api = {
     );
   },
 
-  // --- guides -------------------------------------------------------------
-  guides: (locale: string, options?: GetRequestOptions) =>
-    request<{ guides: GuideSummary[] }>(
-      `/guides?locale=${locale}`,
-      undefined,
-      DEFAULT_TIMEOUT_MS,
-      options,
-    ),
-  guide: (id: string, locale: string, options?: GetRequestOptions) =>
-    request<Guide>(`/guides/${id}?locale=${locale}`, undefined, DEFAULT_TIMEOUT_MS, options),
-
   // --- chat ---------------------------------------------------------------
   conversations: (options?: GetRequestOptions) =>
     request<{ conversations: { id: number; title: string; updated_at: string }[] }>(
@@ -1243,8 +1218,6 @@ export const api = {
       DEFAULT_TIMEOUT_MS,
       options,
     ),
-  upcomingMedia: (options?: GetRequestOptions) =>
-    request<UpcomingMediaResponse>("/requests/upcoming", undefined, DEFAULT_TIMEOUT_MS, options),
   removeWatchlistItem: (ratingKey: string, title?: string) =>
     request<{ ok: boolean; rating_key: string; quota?: UserQuotaSummary | null }>(
       "/requests/watchlist/remove",
@@ -1472,45 +1445,6 @@ export const api = {
     }),
   pushTest: () => request<{ delivered: number }>("/push/test", { method: "POST" }),
 };
-
-export interface RecentPlexItem {
-  rating_key: string;
-  title: string;
-  media_type: string;
-  type?: string;
-  year?: number | null;
-  added_at?: string | number | null;
-  thumb?: string | null;
-  poster?: string | null;
-  summary?: string | null;
-  plex_url?: string | null;
-  show_title?: string | null;
-  season?: number | null;
-  episode?: number | null;
-  episode_title?: string | null;
-}
-
-export interface UpcomingReleaseItem {
-  title: string;
-  year?: number | null;
-  media_type: "movie" | "show" | string;
-  tmdb_id?: number | null;
-  tvdb_id?: number | null;
-  episode_title?: string | null;
-  season?: number | null;
-  episode?: number | null;
-  poster?: string | null;
-  release_date?: string | null;
-  has_file: boolean;
-  monitored: boolean;
-}
-
-export interface UpcomingMediaResponse {
-  recently_added: RecentPlexItem[];
-  upcoming: UpcomingReleaseItem[];
-  movies_upcoming: UpcomingReleaseItem[];
-  shows_upcoming: UpcomingReleaseItem[];
-}
 
 export interface AdminOverview {
   open_escalations: number;
