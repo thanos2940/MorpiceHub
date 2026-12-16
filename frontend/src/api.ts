@@ -209,6 +209,8 @@ export interface UserRequestItem {
   plex_url?: string | null;
   stuck_reason?: StuckReason | null;
   stuck_message?: string | null;
+  stuck_for_seconds?: number | null;
+  stuck_detail?: string | null;
   needs_owner?: boolean;
   in_library?: boolean;
   held_reason?: "quota_exceeded" | "watchlist_cap" | "pending_approval" | null;

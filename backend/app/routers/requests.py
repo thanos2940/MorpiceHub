@@ -245,20 +245,32 @@ def _matches_title(title_a: str, title_b: str) -> bool:
     return len(overlap) / min(len(set_a), len(set_b)) >= 0.8 and len(overlap) >= 2
 
 
-def _stuck_fields(download: dict | None) -> dict[str, Any]:
+def _stuck_fields(download: dict | None, *, is_admin: bool = False) -> dict[str, Any]:
     """Carry a download's stuck verdict onto the request row it belongs to.
 
     The Requests page is where someone goes to ask "where is the film I asked
     for?", so a request whose download failed has to answer that question here
     rather than silently sitting on "downloading" forever.
+
+    Raw upstream error details (`stuck_detail`) are strictly admin-only so
+    non-admin users never receive server paths or upstream client errors.
     """
     if not download or not download.get("stuck"):
-        return {"stuck_reason": None, "stuck_message": None, "needs_owner": False}
-    return {
+        return {
+            "stuck_reason": None,
+            "stuck_message": None,
+            "stuck_for_seconds": None,
+            "needs_owner": False,
+        }
+    fields: dict[str, Any] = {
         "stuck_reason": download.get("stuck_reason"),
         "stuck_message": download.get("stuck_message"),
+        "stuck_for_seconds": download.get("stuck_for_seconds"),
         "needs_owner": bool(download.get("needs_owner")),
     }
+    if is_admin and download.get("stuck_detail"):
+        fields["stuck_detail"] = download["stuck_detail"]
+    return fields
 
 
 def _progress(record: dict) -> float:
@@ -1403,7 +1415,7 @@ async def get_my_requests(
                 "eta": eta_val,
                 "monitored": monitored_val,
                 "created_at": ensure_utc(audit.created_at).isoformat(),
-                **_stuck_fields(stuck_source),
+                **_stuck_fields(stuck_source, is_admin=is_admin),
             }
         )
 
@@ -1476,7 +1488,7 @@ async def get_my_requests(
                 "eta": dl.get("eta_human"),
                 "monitored": monitored_val,
                 "created_at": _extract_timestamp(dl, "created_at", "added_at", "added", "added_on"),
-                **_stuck_fields(dl),
+                **_stuck_fields(dl, is_admin=is_admin),
             }
         )
 

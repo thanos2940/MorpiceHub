@@ -77,15 +77,24 @@ export function AnimatedProgress({
   toneClass = "bg-accent",
   active = false,
   className = "",
+  ariaLabel,
 }: {
   value: number;
   toneClass?: string;
   active?: boolean;
   className?: string;
+  ariaLabel?: string;
 }) {
   const clamped = Math.max(0, Math.min(100, value));
   return (
-    <div className={`progress relative ${className}`}>
+    <div
+      role="progressbar"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={Math.round(clamped)}
+      aria-label={ariaLabel}
+      className={`progress relative ${className}`}
+    >
       <motion.div
         initial={{ width: 0 }}
         animate={{ width: `${clamped}%` }}
