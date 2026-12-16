@@ -79,6 +79,12 @@ class OmnisubClient(ServiceClient):
     async def _get_http_client(self) -> httpx.AsyncClient:
         return await get_http_client()
 
+    def _breaker_open_error(self, retry_after: int) -> IntegrationError:
+        return OmnisubError(
+            "unreachable",
+            f"circuit breaker open (retry in {retry_after}s)",
+        )
+
     async def _call(
         self,
         method: str,

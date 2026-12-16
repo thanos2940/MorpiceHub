@@ -154,49 +154,13 @@ class GeminiUnavailable(RuntimeError):
     """The model layer is down or rate-limited. Callers degrade to guides."""
 
 
-class CircuitBreaker:
-    """Stops hammering Gemini once it is clearly failing.
-
-    Free-tier quota exhaustion is the expected trigger: without this, every
-    user message would spend a retry budget on a call that cannot succeed, and
-    the hub would feel broken rather than degraded.
-    """
-
-    def __init__(self, threshold: int, cooldown: int):
-        self.threshold = threshold
-        self.cooldown = cooldown
-        self.failures = 0
-        self.opened_at: float | None = None
-
-    @property
-    def is_open(self) -> bool:
-        if self.opened_at is None:
-            return False
-        if time.monotonic() - self.opened_at >= self.cooldown:
-            # Cooldown elapsed: allow one probe through.
-            self.opened_at = None
-            self.failures = 0
-            return False
-        return True
-
-    def record_success(self) -> None:
-        self.failures = 0
-        self.opened_at = None
-
-    def record_failure(self) -> None:
-        self.failures += 1
-        if self.failures >= self.threshold and self.opened_at is None:
-            self.opened_at = time.monotonic()
-            log.error("Gemini circuit breaker opened after %d failures", self.failures)
-
-    def retry_after(self) -> int:
-        if self.opened_at is None:
-            return 0
-        return max(0, int(self.cooldown - (time.monotonic() - self.opened_at)))
+from app.integrations.base import CircuitBreaker
 
 
 breaker = CircuitBreaker(
-    settings.circuit_breaker_threshold, settings.circuit_breaker_cooldown
+    settings.circuit_breaker_threshold,
+    settings.circuit_breaker_cooldown,
+    name="gemini",
 )
 
 
@@ -388,73 +352,78 @@ class GeminiClient:
             yield Event(kind="error", text="The assistant is not configured.")
             return
 
-        if breaker.is_open:
+        allowed, is_probe = breaker.try_acquire()
+        if not allowed:
             yield Event(
                 kind="error",
                 text=f"assistant_unavailable:{breaker.retry_after()}",
             )
             return
 
-        effective_thinking = thinking_level or settings.gemini_thinking_level
-        last_error: Event | None = None
-        last_fallback_reason: str | None = None
+        try:
+            effective_thinking = thinking_level or settings.gemini_thinking_level
+            last_error: Event | None = None
+            last_fallback_reason: str | None = None
 
-        for position, model in enumerate(self.models):
-            emitted = False
-            should_fallback = False
-            active_prev_id = previous_interaction_id if position == 0 else None
+            for position, model in enumerate(self.models):
+                emitted = False
+                should_fallback = False
+                active_prev_id = previous_interaction_id if position == 0 else None
 
-            async for event in self._stream_once(
-                model=model,
-                user_input=user_input,
-                system_instruction=system_instruction,
-                tools=tools,
-                previous_interaction_id=active_prev_id,
-                thinking_level=effective_thinking,
-            ):
-                if event.kind == "error":
-                    fallback_reasons = {
-                        "assistant_rate_limited",
-                        "assistant_retryable_model_error",
-                    }
-                    if event.text in fallback_reasons:
-                        last_fallback_reason = event.text
-                        last_error = Event(
-                            kind="error",
-                            text=(
-                                "assistant_rate_limited"
-                                if event.text == "assistant_rate_limited"
-                                else "assistant_error"
-                            ),
-                        )
-                        if not emitted and position + 1 < len(self.models):
-                            should_fallback = True
-                            log.warning(
-                                "Gemini model %s failed (%s); falling back to %s",
-                                model,
-                                event.text,
-                                self.models[position + 1],
+                async for event in self._stream_once(
+                    model=model,
+                    user_input=user_input,
+                    system_instruction=system_instruction,
+                    tools=tools,
+                    previous_interaction_id=active_prev_id,
+                    thinking_level=effective_thinking,
+                ):
+                    if event.kind == "error":
+                        fallback_reasons = {
+                            "assistant_rate_limited",
+                            "assistant_retryable_model_error",
+                        }
+                        if event.text in fallback_reasons:
+                            last_fallback_reason = event.text
+                            last_error = Event(
+                                kind="error",
+                                text=(
+                                    "assistant_rate_limited"
+                                    if event.text == "assistant_rate_limited"
+                                    else "assistant_error"
+                                ),
                             )
-                            break
-                        if event.text != "assistant_rate_limited":
-                            breaker.record_failure()
-                        yield last_error
+                            if not emitted and position + 1 < len(self.models):
+                                should_fallback = True
+                                log.warning(
+                                    "Gemini model %s failed (%s); falling back to %s",
+                                    model,
+                                    event.text,
+                                    self.models[position + 1],
+                                )
+                                break
+                            if event.text != "assistant_rate_limited":
+                                breaker.record_failure()
+                            yield last_error
+                            return
+
+                        yield event
                         return
 
+                    emitted = emitted or event.kind == "text"
                     yield event
-                    return
+                    if event.kind == "complete":
+                        return
 
-                emitted = emitted or event.kind == "text"
-                yield event
-                if event.kind == "complete":
-                    return
+                if not should_fallback:
+                    break
 
-            if not should_fallback:
-                break
-
-        if last_fallback_reason == "assistant_retryable_model_error":
-            breaker.record_failure()
-        yield last_error or Event(kind="error", text="assistant_error")
+            if last_fallback_reason == "assistant_retryable_model_error":
+                breaker.record_failure()
+            yield last_error or Event(kind="error", text="assistant_error")
+        finally:
+            if is_probe:
+                breaker.cancel_probe()
 
     async def _stream_once(
         self,

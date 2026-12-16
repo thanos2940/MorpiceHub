@@ -40,9 +40,14 @@ def fresh_upstream_caches():
     share one upstream call. That also means one test's mocked library would
     otherwise still be answering in the next.
     """
+    from app.auth.plex_oauth import plex_tv
     from app.integrations.arr import radarr, sonarr
+    from app.integrations.discord import discord
     from app.integrations.maintainerr import maintainerr
+    from app.integrations.omnisub import omnisub
     from app.integrations.plex import plex
+    from app.integrations.plex_discover import plex_discover
+    from app.integrations.pulsarr import pulsarr
     from app.integrations.qbittorrent import qbittorrent
     from app.integrations.tautulli import tautulli
     from app.integrations.download_health import _tracker
@@ -53,6 +58,20 @@ def fresh_upstream_caches():
         _title_tokens,
         build_availability_index,
     )
+
+    clients = [
+        plex,
+        tautulli,
+        radarr,
+        sonarr,
+        pulsarr,
+        qbittorrent,
+        omnisub,
+        maintainerr,
+        discord,
+        plex_discover,
+        plex_tv,
+    ]
 
     cached = [
         _probe_integrations,
@@ -82,6 +101,8 @@ def fresh_upstream_caches():
     def clear() -> None:
         for entry in cached:
             entry.cache_clear()
+        for svc in clients:
+            svc.breaker.reset()
         _tracker.reset()
 
     clear()

@@ -114,6 +114,8 @@ class Settings(BaseSettings):
     rate_limit_messages_per_hour: int = 0  # 0 disables user message rate limiting
     circuit_breaker_threshold: int = 5
     circuit_breaker_cooldown: int = 300
+    lan_circuit_breaker_threshold: int = 3
+    lan_circuit_breaker_cooldown: int = 60
 
     # --- Auto-Update (GitHub Releases) --------------------------------------
     auto_update_enabled: bool = True
