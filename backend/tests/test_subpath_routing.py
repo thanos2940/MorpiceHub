@@ -1,10 +1,49 @@
 """Tests for subpath routing, PWA static assets, SW headers, and SPA fallback."""
 
+import shutil
+
 import pytest
 from fastapi.testclient import TestClient
 
-from app.config import settings
-from app.main import app
+from app.config import REPO_ROOT, settings
+from app.main import SPAStaticFiles, app
+
+_REAL_BUILT_INDEX = REPO_ROOT / "frontend" / "dist" / "index.html"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _ensure_static_dir(tmp_path_factory: pytest.TempPathFactory):
+    """Provide a temporary static directory backed by frontend/public when
+    frontend/dist has not been built (e.g. backend-only CI runs)."""
+    has_spa_mount = any(getattr(r, "name", None) == "spa" for r in app.router.routes)
+    if (settings.static_dir / "index.html").is_file() and has_spa_mount:
+        yield
+        return
+
+    tmp_dir = tmp_path_factory.mktemp("frontend_dist")
+    public_dir = REPO_ROOT / "frontend" / "public"
+    if public_dir.is_dir():
+        shutil.copytree(public_dir, tmp_dir, dirs_exist_ok=True)
+    (tmp_dir / "index.html").write_text(
+        "<!doctype html><html><body><div id='root'></div></body></html>\n",
+        encoding="utf-8",
+    )
+
+    prev_static_dir = settings.static_dir
+    settings.static_dir = tmp_dir
+    mounted = False
+    if not has_spa_mount:
+        app.mount("/", SPAStaticFiles(directory=tmp_dir, html=True), name="spa")
+        mounted = True
+
+    try:
+        yield
+    finally:
+        settings.static_dir = prev_static_dir
+        if mounted:
+            app.router.routes[:] = [
+                r for r in app.router.routes if getattr(r, "name", None) != "spa"
+            ]
 
 
 @pytest.fixture
@@ -163,7 +202,11 @@ def test_custom_subpath_routing(client: TestClient, monkeypatch):
 def test_pwa_bundle_discovery_in_built_index():
     """Verify that index.html contains bundle references and sw.js bundle regex matches them."""
     import re
-    index_file = settings.static_dir / "index.html"
+
+    if not _REAL_BUILT_INDEX.is_file():
+        pytest.skip("frontend/dist/index.html is not built in this environment")
+
+    index_file = _REAL_BUILT_INDEX
     assert index_file.is_file(), "Built index.html must exist"
 
     content = index_file.read_text(encoding="utf-8")
