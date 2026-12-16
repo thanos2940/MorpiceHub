@@ -1,4 +1,4 @@
-import { Suspense, lazy } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import { MotionConfig } from "framer-motion";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 
@@ -19,6 +19,61 @@ const StatusPage = lazy(() => import("./pages/Status"));
 const AdminPage = lazy(() => import("./pages/Admin"));
 const AccountPage = lazy(() => import("./pages/Account"));
 
+export type RouteChunkKey =
+  | "chat"
+  | "login"
+  | "requests"
+  | "subtitles"
+  | "account"
+  | "status"
+  | "admin"
+  | "guides";
+
+const ROUTE_PREFETCHERS: Record<RouteChunkKey, () => Promise<unknown>> = {
+  chat: () => import("./pages/Chat"),
+  login: () => import("./pages/Login"),
+  requests: () => import("./pages/Requests"),
+  subtitles: () => import("./pages/Subtitles"),
+  account: () => import("./pages/Account"),
+  status: () => import("./pages/Status"),
+  admin: () => import("./pages/Admin"),
+  guides: () => import("./pages/Guides"),
+};
+
+/**
+ * Resolve the route chunk key for a router-relative pathname so we can
+ * prefetch the target lazy module in parallel with GET /api/auth/me.
+ */
+export function resolveRouteChunkKey(pathname: string): RouteChunkKey | null {
+  const normalized =
+    pathname.length > 1 && pathname.endsWith("/")
+      ? pathname.slice(0, -1)
+      : pathname || "/";
+
+  if (normalized === "/") return "chat";
+  if (normalized === "/login") return "login";
+  if (normalized === "/requests") return "requests";
+  if (normalized === "/subtitles") return "subtitles";
+  if (normalized === "/account") return "account";
+  if (normalized === "/status") return "status";
+  if (normalized === "/admin") return "admin";
+  if (normalized === "/guides" || normalized.startsWith("/guides/")) return "guides";
+  return null;
+}
+
+export function prefetchRouteChunk(
+  pathname: string,
+  prefetchers: Partial<Record<RouteChunkKey, () => Promise<unknown>>> = ROUTE_PREFETCHERS,
+): Promise<unknown> | null {
+  const key = resolveRouteChunkKey(pathname);
+  if (!key) return null;
+  const loader = prefetchers[key];
+  if (!loader) return null;
+  // Swallow network/offline rejections during speculative prefetch; React.lazy
+  // and ErrorBoundary will handle real load failures once auth settles.
+  return loader().catch(() => undefined);
+}
+
 function RouteFallback() {
   return (
     <div className="flex min-h-0 flex-1 items-center justify-center p-10">
@@ -30,6 +85,30 @@ function RouteFallback() {
 export default function App() {
   const { user, loading } = useAuth();
   const location = useLocation();
+  const onChat = location.pathname === "/";
+  const [hasVisitedChat, setHasVisitedChat] = useState(
+    () => location.pathname === "/",
+  );
+
+  // Kick off the pathname-matched lazy chunk while GET /api/auth/me is in
+  // flight so the route bundle downloads in parallel instead of serially.
+  useEffect(() => {
+    if (!loading) return;
+    void prefetchRouteChunk(location.pathname);
+  }, [loading, location.pathname]);
+
+  // Latch hasVisitedChat on the first signed-in visit to "/" and clear it on
+  // sign-out so a later sign-in on a non-chat deep link never mounts a stale
+  // hidden ChatPage.
+  useEffect(() => {
+    if (!user) {
+      setHasVisitedChat(false);
+      return;
+    }
+    if (onChat) {
+      setHasVisitedChat(true);
+    }
+  }, [user, onChat]);
 
   if (loading) {
     // Same mark, size and place as the launch image and the boot screen in
@@ -70,22 +149,25 @@ export default function App() {
     );
   }
 
-  // The chat stays mounted while other tabs are open, as a native tab bar
-  // keeps each tab's state: glancing at Requests mid-conversation used to
-  // throw the conversation away, and an answer still streaming was lost.
-  const onChat = location.pathname === "/";
+  // Once the user has visited "/" in this session, ChatPage stays mounted
+  // while other tabs are open so conversations, active streams, and scroll
+  // position survive tab switches. Deep links to non-chat routes defer
+  // mounting ChatPage until the user actually opens "/".
+  const shouldMountChat = hasVisitedChat || onChat;
   const section = location.pathname.split("/")[1] ?? "";
 
   return (
     <MotionConfig reducedMotion="user">
       <Layout>
-      <div className={onChat ? "flex min-h-0 flex-1 flex-col animate-page-in" : "hidden"}>
-        <ErrorBoundary resetKey={location.pathname}>
-          <Suspense fallback={<RouteFallback />}>
-            <ChatPage active={onChat} />
-          </Suspense>
-        </ErrorBoundary>
-      </div>
+      {shouldMountChat && (
+        <div className={onChat ? "flex min-h-0 flex-1 flex-col animate-page-in" : "hidden"}>
+          <ErrorBoundary resetKey={location.pathname}>
+            <Suspense fallback={<RouteFallback />}>
+              <ChatPage active={onChat} />
+            </Suspense>
+          </ErrorBoundary>
+        </div>
+      )}
 
       {!onChat && (
         <ErrorBoundary resetKey={location.pathname}>

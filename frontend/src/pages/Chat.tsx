@@ -607,15 +607,28 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     }
   }, []);
 
+  const mountedRef = useRef(true);
   useEffect(() => {
-    void loadHistory();
-  }, [loadHistory]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
+  const hasLoadedHistoryRef = useRef(false);
   useEffect(() => {
-    let mounted = true;
+    if (!active || hasLoadedHistoryRef.current) return;
+    hasLoadedHistoryRef.current = true;
+    void loadHistory();
+  }, [active, loadHistory]);
+
+  const hasLoadedAlertsRef = useRef(false);
+  useEffect(() => {
+    if (!active || hasLoadedAlertsRef.current) return;
+    hasLoadedAlertsRef.current = true;
     void Promise.allSettled([api.playbackCheckup(), api.myEscalations()]).then(
       ([checkupRes, escalationsRes]) => {
-        if (!mounted) return;
+        if (!mountedRef.current) return;
         if (checkupRes.status === "fulfilled" && checkupRes.value.issue) {
           const issue = checkupRes.value.issue;
           if (!isCheckupDismissed(issue)) setCheckup(issue);
@@ -628,10 +641,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         }
       },
     );
-    return () => {
-      mounted = false;
-    };
-  }, []);
+  }, [active]);
 
   const patchMessageById = useCallback(
     (messageId: string, update: (m: ChatMessage) => ChatMessage) => {
