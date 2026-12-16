@@ -17,6 +17,12 @@ import {
   sliceWidgetItems,
   type ResolvedEscalationState,
 } from "../utils/chatWidgets";
+import {
+  localizePlaybackState,
+  localizeSubtitleSummaryNote,
+  localizeWhatsNewPartial,
+  resolvePlaybackReasons,
+} from "../utils/widgetI18n";
 import { useStuckCopy } from "./StuckNotice";
 import {
   AlertIcon,
@@ -858,6 +864,9 @@ function PlaybackWidget({ widget }: { widget: PlaybackData }) {
       ? `${widget.source_resolution} → ${widget.stream_resolution}`
       : widget.stream_resolution || widget.source_resolution || null;
 
+  const stateLabel = localizePlaybackState(widget.state, t);
+  const displayReasons = resolvePlaybackReasons(widget.reason_codes, widget.reasons, t);
+
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
       <div className="flex items-start justify-between gap-3">
@@ -870,7 +879,7 @@ function PlaybackWidget({ widget }: { widget: PlaybackData }) {
               {widget.title}
             </h2>
             <p className="mt-0.5 text-footnote text-label-2">
-              {[widget.player, widget.state].filter(Boolean).join(" · ")}
+              {[widget.player, stateLabel].filter(Boolean).join(" · ")}
             </p>
           </div>
         </div>
@@ -893,9 +902,9 @@ function PlaybackWidget({ widget }: { widget: PlaybackData }) {
         </div>
       )}
 
-      {widget.reasons.length > 0 && (
+      {displayReasons.length > 0 && (
         <ul className="mt-2.5 list-disc space-y-1 pl-5 text-footnote text-label-2">
-          {widget.reasons.map((reason, idx) => (
+          {displayReasons.map((reason, idx) => (
             <li key={`${reason}-${idx}`}>{reason}</li>
           ))}
         </ul>
@@ -924,7 +933,15 @@ function SubtitlesStatusWidget({
   onActionPrompt?: (prompt: string) => void;
   disabled: boolean;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
+  const summaryNote = localizeSubtitleSummaryNote(
+    widget.summary_note_code,
+    widget.summary_note_params,
+    widget.summary_note,
+    t,
+    lang,
+  );
 
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
@@ -986,8 +1003,8 @@ function SubtitlesStatusWidget({
         </ul>
       )}
 
-      {widget.summary_note && (
-        <p className="mt-2.5 text-footnote text-label-2">{widget.summary_note}</p>
+      {summaryNote && (
+        <p className="mt-2.5 text-footnote text-label-2">{summaryNote}</p>
       )}
 
       {widget.requestable_count > 0 && onActionPrompt && (
@@ -1260,6 +1277,8 @@ function AdminSessionsWidget({
                 : diag?.is_transcoding
                   ? "tag-amber"
                   : "tag-green";
+            const stateLabel = localizePlaybackState(session.state, t);
+            const displayReasons = resolvePlaybackReasons(diag?.reason_codes, diag?.reasons, t);
 
             return (
               <li
@@ -1272,7 +1291,7 @@ function AdminSessionsWidget({
                       {userName} · {streamTitle}
                     </p>
                     <p className="mt-0.5 truncate text-footnote text-label-2">
-                      {[session.player || session.product, session.state, bwMbps]
+                      {[session.player || session.product, stateLabel, bwMbps]
                         .filter(Boolean)
                         .join(" · ")}
                     </p>
@@ -1307,9 +1326,9 @@ function AdminSessionsWidget({
                   </div>
                 )}
 
-                {diag?.reasons && diag.reasons.length > 0 && (
+                {displayReasons.length > 0 && (
                   <ul className="mt-2 list-disc space-y-0.5 pl-4 text-footnote text-label-2">
-                    {diag.reasons.map((r, rIdx) => (
+                    {displayReasons.map((r, rIdx) => (
                       <li key={`${r}-${rIdx}`}>{r}</li>
                     ))}
                   </ul>
@@ -1675,6 +1694,7 @@ function WhatsNewWidget({
   const recentSlice = sliceWidgetItems(recent, showAllRecent);
   const upcomingSlice = sliceWidgetItems(upcoming, showAllUpcoming);
   const totalCount = recent.length + upcoming.length;
+  const partialNotice = localizeWhatsNewPartial(widget.partial_sources, widget.partial, t);
 
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
@@ -1690,8 +1710,8 @@ function WhatsNewWidget({
         {totalCount > 0 && <span className="tag tag-orange tabular-nums">{totalCount}</span>}
       </div>
 
-      {widget.partial && (
-        <p className="mt-2.5 text-footnote text-warning">{widget.partial}</p>
+      {partialNotice && (
+        <p className="mt-2.5 text-footnote text-warning">{partialNotice}</p>
       )}
 
       {totalCount === 0 ? (
@@ -1709,7 +1729,7 @@ function WhatsNewWidget({
               </p>
               <ul className="group-list bg-surface-2">
                 {recentSlice.visibleItems.map((item, idx) => {
-                  const title = item.title || "Unknown";
+                  const title = item.title || t("chat.widgets.unknownTitle");
                   const addedText = formatShortDate(item.added_at, lang);
                   return (
                     <li
@@ -1792,7 +1812,7 @@ function WhatsNewWidget({
               </p>
               <ul className="group-list bg-surface-2">
                 {upcomingSlice.visibleItems.map((item, idx) => {
-                  const title = item.title || "Unknown";
+                  const title = item.title || t("chat.widgets.unknownTitle");
                   const dateText = formatShortDate(item.release_date, lang);
                   const epCode =
                     item.season != null && item.episode != null

@@ -508,6 +508,7 @@ async def get_my_playback(ctx: ToolContext) -> dict:
                 "stream_resolution": s.get("stream_resolution"),
                 "transcode_speed": diag.get("transcode_speed"),
                 "reasons": [str(r) for r in (diag.get("reasons") or [])],
+                "reason_codes": list(diag.get("reason_codes") or []),
                 "severity": severity,
                 "guide_id": _playback_guide_id(s),
             }
@@ -1362,11 +1363,13 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
     )
 
     errors: list[str] = []
+    partial_sources: list[str] = []
     recently_added: list[dict[str, Any]] = []
     if want_recent:
         if isinstance(recent_res, Exception):
             log.warning("get_whats_new_and_upcoming Plex recently added failed: %s", recent_res)
             errors.append("Plex")
+            partial_sources.append("plex")
         elif isinstance(recent_res, list):
             for item in recent_res[:12]:
                 if not isinstance(item, dict):
@@ -1385,6 +1388,7 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
         if isinstance(radarr_res, Exception):
             log.warning("get_whats_new_and_upcoming Radarr calendar failed: %s", radarr_res)
             errors.append("movies calendar")
+            partial_sources.append("radarr_calendar")
         elif isinstance(radarr_res, list):
             for item in radarr_res:
                 if not isinstance(item, dict):
@@ -1407,6 +1411,7 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
         if isinstance(sonarr_res, Exception):
             log.warning("get_whats_new_and_upcoming Sonarr calendar failed: %s", sonarr_res)
             errors.append("series calendar")
+            partial_sources.append("sonarr_calendar")
         elif isinstance(sonarr_res, list):
             for item in sonarr_res:
                 if not isinstance(item, dict):
@@ -1414,7 +1419,7 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
                 series = item.get("series") or {}
                 upcoming.append(
                     {
-                        "title": series.get("title") or item.get("title") or "Unknown",
+                        "title": series.get("title") or item.get("title"),
                         "episode_title": item.get("title"),
                         "season": item.get("seasonNumber"),
                         "episode": item.get("episodeNumber"),
@@ -1443,6 +1448,7 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
             "recently_added": recently_added if want_recent else [],
             "upcoming": upcoming if want_upcoming else [],
             "partial": out.get("partial"),
+            "partial_sources": partial_sources,
         }
     ]
     return out
@@ -2219,11 +2225,13 @@ def _subtitle_rows(result: dict) -> list[dict]:
     return rows
 
 
-def _my_recent_requests(ctx: ToolContext, item: dict) -> list[dict]:
+def _my_recent_requests_with_note_code(
+    ctx: ToolContext, item: dict
+) -> tuple[list[dict], tuple[str, dict[str, Any]] | None]:
     """The caller's own requests for this title, newest first — 'are mine ready?'."""
     ext_id = item.get("tmdb_id") if item.get("media_type") == "movie" else item.get("tvdb_id")
     if not ext_id:
-        return []
+        return [], None
     id_clause = (
         SubtitleRequest.tmdb_id == ext_id
         if item.get("media_type") == "movie"
@@ -2236,6 +2244,7 @@ def _my_recent_requests(ctx: ToolContext, item: dict) -> list[dict]:
         .limit(12)
     ).all()
     out = []
+    first_note_code: tuple[str, dict[str, Any]] | None = None
     for group in subtitles.group_rows(list(rows))[:2]:
         view = subtitles.public_group(group)
         entry: dict[str, Any] = {
@@ -2264,8 +2273,16 @@ def _my_recent_requests(ctx: ToolContext, item: dict) -> list[dict]:
             entry["error"] = view["error"]
         if note := subtitles.throughput_note(view["throughput"]):
             entry["why_waiting"] = note
+            if first_note_code is None:
+                first_note_code = subtitles.throughput_note_code(view["throughput"])
         out.append(entry)
-    return out
+    return out, first_note_code
+
+
+def _my_recent_requests(ctx: ToolContext, item: dict) -> list[dict]:
+    """The caller's own requests for this title, newest first — 'are mine ready?'."""
+    entries, _ = _my_recent_requests_with_note_code(ctx, item)
+    return entries
 
 
 async def check_subtitles(
@@ -2339,6 +2356,8 @@ async def check_subtitles(
     in_progress_count = 0
     unavailable_count = 0
     summary_note: str | None = None
+    summary_note_code: str | None = None
+    summary_note_params: dict[str, Any] | None = None
 
     if result.get("seasons"):
         payload["seasons"] = [
@@ -2418,6 +2437,17 @@ async def check_subtitles(
             first_why = next((r.get("why") for r in rows if r.get("status") == "unavailable" and r.get("why")), None)
             if first_why:
                 summary_note = str(first_why)
+            first_unavail_ep = next(
+                (ep for ep in (result.get("episodes") or []) if ep.get("state") == "unavailable"),
+                None,
+            )
+            if first_unavail_ep is not None:
+                summary_note_code = subtitles.reason_code(
+                    first_unavail_ep.get("state"),
+                    first_unavail_ep.get("source"),
+                    first_unavail_ep.get("detail"),
+                    first_unavail_ep.get("origin"),
+                )
         states = {r.get("status") for r in rows}
         state_cues: list[str] = []
         if "requestable" in states:
@@ -2433,10 +2463,15 @@ async def check_subtitles(
             if state_cues
             else "No actionable episodes returned."
         )
-    if mine := _my_recent_requests(ctx, item):
+    mine, throughput_code_info = _my_recent_requests_with_note_code(ctx, item)
+    if mine:
         payload["my_requests"] = mine
         if not summary_note:
             summary_note = next((m.get("why_waiting") for m in mine if m.get("why_waiting")), None)
+            if throughput_code_info is not None:
+                summary_note_code, params = throughput_code_info
+                if params:
+                    summary_note_params = params
     if len(items) > 1:
         payload["alternatives"] = [
             {"title": i["title"], "year": i["year"], "media_type": i["media_type"]}
@@ -2455,6 +2490,10 @@ async def check_subtitles(
         "unavailable_count": unavailable_count,
         "summary_note": summary_note,
     }
+    if summary_note_code:
+        sub_widget["summary_note_code"] = summary_note_code
+    if summary_note_params:
+        sub_widget["summary_note_params"] = summary_note_params
     if widget_seasons is not None:
         sub_widget["seasons"] = widget_seasons
     payload["_widgets"] = [sub_widget]

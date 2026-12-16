@@ -1,0 +1,355 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { I18nextProvider } from "react-i18next";
+import { MemoryRouter } from "react-router-dom";
+import { createServer } from "vite";
+
+if (!globalThis.document) {
+  globalThis.document = { documentElement: { lang: "en" } };
+}
+
+const server = await createServer({
+  server: { middlewareMode: true },
+  appType: "custom",
+  logLevel: "silent",
+});
+
+const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
+const i18n = i18nMod.default;
+const { ConfirmationCard } = await server.ssrLoadModule(
+  "./src/components/ChatConfirmationCards.tsx",
+);
+const { ChatWidgets } = await server.ssrLoadModule("./src/components/ChatWidgets.tsx");
+const {
+  localizeEscalationStatus,
+  localizePlaybackReason,
+  localizePlaybackState,
+  localizeSubtitleSummaryNote,
+  localizeWhatsNewPartial,
+} = await server.ssrLoadModule("./src/utils/widgetI18n.ts");
+
+test.after(() => server.close());
+
+async function renderInLang(lang, element) {
+  await i18n.changeLanguage(lang);
+  return renderToStaticMarkup(
+    React.createElement(
+      I18nextProvider,
+      { i18n },
+      React.createElement(MemoryRouter, null, element),
+    ),
+  );
+}
+
+test("rescue confirmation card renders native EN and EL copy without Greek fallback or hardcoded d suffix", async () => {
+  const confirmation = {
+    token: "tok-1",
+    kind: "rescue_leaving_soon",
+    state: "pending",
+    rescue: {
+      title: "Arrival",
+      year: 2016,
+      media_type: "movie",
+      days_left: 3,
+      poster: null,
+    },
+  };
+
+  const enHtml = await renderInLang(
+    "en",
+    React.createElement(ConfirmationCard, {
+      confirmation,
+      username: "alex",
+      onConfirm: () => {},
+      onCancel: () => {},
+    }),
+  );
+  assert.match(enHtml, /Keep this on Plex\?/);
+  assert.match(enHtml, /3 days left/);
+  assert.match(enHtml, /Yes, keep it/);
+  assert.doesNotMatch(enHtml, /Να σωθεί|3d/);
+
+  const elHtml = await renderInLang(
+    "el",
+    React.createElement(ConfirmationCard, {
+      confirmation,
+      username: "alex",
+      onConfirm: () => {},
+      onCancel: () => {},
+    }),
+  );
+  assert.match(elHtml, /Να σωθεί από διαγραφή;/);
+  assert.match(elHtml, /Μένουν 3 μέρες/);
+  assert.match(elHtml, /Ναι, σώσε το/);
+
+  // Singular day and leaving today
+  const oneDayConf = { ...confirmation, rescue: { ...confirmation.rescue, days_left: 1 } };
+  const oneDayEn = await renderInLang(
+    "en",
+    React.createElement(ConfirmationCard, {
+      confirmation: oneDayConf,
+      username: "alex",
+      onConfirm: () => {},
+      onCancel: () => {},
+    }),
+  );
+  assert.match(oneDayEn, /1 day left/);
+
+  const todayConf = { ...confirmation, rescue: { ...confirmation.rescue, days_left: 0 } };
+  const todayEn = await renderInLang(
+    "en",
+    React.createElement(ConfirmationCard, {
+      confirmation: todayConf,
+      username: "alex",
+      onConfirm: () => {},
+      onCancel: () => {},
+    }),
+  );
+  assert.match(todayEn, /Leaves today/);
+});
+
+test("admin remediation and escalation confirmation cards localize stuck reason and escalation status", async () => {
+  const remConf = {
+    token: "tok-rem",
+    kind: "admin_fix_stuck_download",
+    state: "pending",
+    remediation: {
+      title: "Dune",
+      media_type: "movie",
+      action: "resume_torrent",
+      reason: "no_space",
+    },
+  };
+
+  const remEl = await renderInLang(
+    "el",
+    React.createElement(ConfirmationCard, {
+      confirmation: remConf,
+      username: "admin",
+      onConfirm: () => {},
+      onCancel: () => {},
+    }),
+  );
+  assert.doesNotMatch(remEl, /no_space/);
+  assert.match(remEl, /Ο server γέμισε/);
+
+  const escConf = {
+    token: "tok-esc",
+    kind: "admin_reply_escalation",
+    state: "pending",
+    escalation: {
+      escalation_id: 7,
+      user: "nikos",
+      status: "acknowledged",
+      summary: "Buffering on TV",
+      reply: "Looking into it now",
+    },
+  };
+
+  const escEl = await renderInLang(
+    "el",
+    React.createElement(ConfirmationCard, {
+      confirmation: escConf,
+      username: "admin",
+      onConfirm: () => {},
+      onCancel: () => {},
+    }),
+  );
+  assert.match(escEl, /Σε εξέλιξη/);
+  assert.doesNotMatch(escEl, />acknowledged</);
+
+  const escEn = await renderInLang(
+    "en",
+    React.createElement(ConfirmationCard, {
+      confirmation: escConf,
+      username: "admin",
+      onConfirm: () => {},
+      onCancel: () => {},
+    }),
+  );
+  assert.match(escEn, />Acknowledged</);
+});
+
+test("PlaybackWidget and AdminSessionsWidget localize state and structured reason_codes in EN and EL, with legacy fallback", async () => {
+  const structuredPlayback = {
+    kind: "playback",
+    title: "Dune: Part Two",
+    player: "Apple TV",
+    state: "buffering",
+    is_transcoding: true,
+    source_resolution: "4k",
+    stream_resolution: "1080p",
+    transcode_speed: 0.7,
+    severity: "problem",
+    reasons: [
+      "the stream is currently buffering",
+      "subtitles are being burned into the picture, which forces a full video re-encode",
+    ],
+    reason_codes: [
+      { code: "buffering" },
+      { code: "subtitles_burned" },
+      { code: "video_downscaled", source: "4k", target: "1080p" },
+      { code: "audio_transcoding", codec: "TRUEHD", channels: 8 },
+    ],
+  };
+
+  const elHtml = await renderInLang(
+    "el",
+    React.createElement(ChatWidgets, { widgets: [structuredPlayback] }),
+  );
+  assert.match(elHtml, /Φόρτωση/);
+  assert.match(elHtml, /ενσωματώνονται στην εικόνα/);
+  assert.match(elHtml, /4k σε 1080p/);
+  assert.match(elHtml, /TRUEHD \(8 κανάλια\)/);
+  assert.doesNotMatch(elHtml, /the stream is currently buffering/);
+  assert.doesNotMatch(elHtml, /· buffering</);
+
+  const enHtml = await renderInLang(
+    "en",
+    React.createElement(ChatWidgets, { widgets: [structuredPlayback] }),
+  );
+  assert.match(enHtml, /Buffering/);
+  assert.match(enHtml, /Subtitles are being burned into the picture/);
+  assert.match(enHtml, /downscaled from 4k to 1080p/);
+  assert.match(enHtml, /TRUEHD audio track \(8 channels\)/);
+
+  // Legacy payload without reason_codes falls back gracefully to reasons
+  const legacyPlayback = { ...structuredPlayback, reason_codes: undefined };
+  const legacyHtml = await renderInLang(
+    "el",
+    React.createElement(ChatWidgets, { widgets: [legacyPlayback] }),
+  );
+  assert.match(legacyHtml, /Φόρτωση/);
+  assert.match(legacyHtml, /the stream is currently buffering/);
+
+  // AdminSessionsWidget
+  const adminSessions = {
+    kind: "admin_sessions",
+    sessions: [
+      {
+        session_key: "1",
+        state: "paused",
+        progress_percent: 45,
+        player: "Plex Web",
+        product: "Plex Web",
+        platform: "Chrome",
+        location: "wan",
+        bandwidth_kbps: 8000,
+        quality_profile: "Original",
+        source_resolution: "4k",
+        stream_resolution: "1080p",
+        title: "Oppenheimer",
+        user: "nikos",
+        diagnosis: {
+          decision: "transcode",
+          is_transcoding: true,
+          hardware_accelerated: true,
+          throttled: false,
+          transcode_speed: 0.65,
+          severity: "problem",
+          reasons: ["the server is transcoding at 0.65x, slower than real time, so playback will stall"],
+          reason_codes: [{ code: "slow_transcode", speed: "0.65" }],
+        },
+      },
+    ],
+  };
+
+  const adminEl = await renderInLang(
+    "el",
+    React.createElement(ChatWidgets, { widgets: [adminSessions] }),
+  );
+  assert.match(adminEl, /Παύση/);
+  assert.match(adminEl, /0\.65x/);
+  assert.match(adminEl, /πιο αργά από πραγματικό χρόνο/);
+  assert.doesNotMatch(adminEl, /slower than real time/);
+  assert.doesNotMatch(adminEl, /· paused ·/);
+});
+
+test("SubtitlesStatusWidget localizes summary_note_code in EN and EL and falls back for legacy payloads", async () => {
+  const widget = {
+    kind: "subtitles_status",
+    title: "Severance",
+    year: 2022,
+    media_type: "show",
+    poster: null,
+    requestable_count: 0,
+    available_count: 2,
+    in_progress_count: 1,
+    unavailable_count: 0,
+    summary_note: "The translator has used up today's limit, so queued episodes are waiting.",
+    summary_note_code: "throughput_quota_until",
+    summary_note_params: { paused_until: "2026-12-16T14:00:00Z" },
+  };
+
+  const elHtml = await renderInLang("el", React.createElement(ChatWidgets, { widgets: [widget] }));
+  assert.match(elHtml, /ημερήσιο όριο/);
+  assert.match(elHtml, /ώρα Ελλάδας/);
+  assert.doesNotMatch(elHtml, /translator has used up/);
+
+  const enHtml = await renderInLang("en", React.createElement(ChatWidgets, { widgets: [widget] }));
+  assert.match(enHtml, /today&#x27;s limit|today's limit/);
+  assert.match(enHtml, /Greek time/);
+
+  // Legacy payload without summary_note_code
+  const legacyWidget = { ...widget, summary_note_code: undefined, summary_note_params: undefined };
+  const legacyHtml = await renderInLang(
+    "el",
+    React.createElement(ChatWidgets, { widgets: [legacyWidget] }),
+  );
+  assert.match(legacyHtml, /translator has used up/);
+});
+
+test("WhatsNewWidget localizes partial_sources and missing title fallback in EN and EL, with legacy fallback", async () => {
+  const widget = {
+    kind: "whats_new",
+    filter: "both",
+    recently_added: [{ title: null, media_type: "movie", year: 2026 }],
+    upcoming: [{ title: "", media_type: "show", year: 2026 }],
+    partial: "Could not load movies calendar, series calendar.",
+    partial_sources: ["radarr_calendar", "sonarr_calendar"],
+  };
+
+  const elHtml = await renderInLang("el", React.createElement(ChatWidgets, { widgets: [widget] }));
+  assert.match(elHtml, /Δεν ήταν δυνατή η φόρτωση: ημερολόγιο ταινιών, ημερολόγιο σειρών\./);
+  assert.match(elHtml, /Άγνωστος τίτλος/);
+  assert.doesNotMatch(elHtml, /Could not load/);
+  assert.doesNotMatch(elHtml, />Unknown</);
+
+  const enHtml = await renderInLang("en", React.createElement(ChatWidgets, { widgets: [widget] }));
+  assert.match(enHtml, /Could not load movies calendar, series calendar\./);
+  assert.match(enHtml, /Unknown/);
+
+  // Legacy payload without partial_sources
+  const legacyWidget = { ...widget, partial_sources: undefined };
+  const legacyHtml = await renderInLang(
+    "el",
+    React.createElement(ChatWidgets, { widgets: [legacyWidget] }),
+  );
+  assert.match(legacyHtml, /Could not load movies calendar, series calendar\./);
+});
+
+test("widgetI18n helper functions cover all enum values cleanly", async () => {
+  await i18n.changeLanguage("el");
+  const t = i18n.t.bind(i18n);
+  assert.equal(localizePlaybackState("playing", t), "Αναπαραγωγή");
+  assert.equal(localizePlaybackState("paused", t), "Παύση");
+  assert.equal(localizePlaybackState("buffering", t), "Φόρτωση");
+  assert.equal(localizePlaybackState("stopped", t), "Διακόπηκε");
+  assert.equal(localizeEscalationStatus("open", t), "Ανοιχτή");
+  assert.equal(localizeEscalationStatus("resolved", t), "Επιλύθηκε");
+  assert.match(
+    localizePlaybackReason({ code: "video_codec_unsupported", source: "HEVC", target: "H264" }, t) || "",
+    /HEVC.*H264/,
+  );
+  assert.match(
+    localizeSubtitleSummaryNote("unavailable_image_subtitles_only", null, null, t, "el") || "",
+    /μορφή εικόνας/,
+  );
+  assert.equal(
+    localizeWhatsNewPartial(["plex"], null, t),
+    "Δεν ήταν δυνατή η φόρτωση: Plex.",
+  );
+});

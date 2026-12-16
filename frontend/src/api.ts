@@ -10,6 +10,15 @@ export interface User {
   can_request: boolean;
 }
 
+export interface PlaybackReasonCode {
+  code: string;
+  source?: string;
+  target?: string;
+  codec?: string;
+  channels?: number;
+  speed?: string | number;
+}
+
 export interface Diagnosis {
   decision: string;
   is_transcoding: boolean;
@@ -18,6 +27,7 @@ export interface Diagnosis {
   transcode_speed: number | null;
   severity: "ok" | "degraded" | "problem";
   reasons: string[];
+  reason_codes?: PlaybackReasonCode[];
 }
 
 export interface PlaybackSession {
@@ -1914,6 +1924,7 @@ export type ChatWidget =
       stream_resolution?: string | null;
       transcode_speed?: number | null;
       reasons: string[];
+      reason_codes?: PlaybackReasonCode[];
       severity: "ok" | "degraded" | "problem";
       guide_id?: string | null;
     }
@@ -1929,6 +1940,8 @@ export type ChatWidget =
       unavailable_count: number;
       seasons?: { season: number; downloaded?: number; with_greek?: number }[];
       summary_note?: string | null;
+      summary_note_code?: string | null;
+      summary_note_params?: Record<string, string | number | null | undefined> | null;
     }
   | {
       kind: "media_tracks";
@@ -1988,6 +2001,7 @@ export type ChatWidget =
         has_file?: boolean;
       }[];
       partial?: string | null;
+      partial_sources?: ("plex" | "radarr_calendar" | "sonarr_calendar" | string)[];
     }
   | {
       kind: "playback_history";
