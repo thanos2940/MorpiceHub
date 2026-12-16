@@ -1150,7 +1150,13 @@ export default function SubtitlesPage() {
                   className="pill"
                 >
                   <span>{tab.label}</span>
-                  <span className="tabular-nums opacity-60">{tab.count}</span>
+                  <span
+                    className={`tabular-nums font-normal ${
+                      requestFilter === tab.key ? "" : "text-label-3"
+                    }`}
+                  >
+                    {tab.count}
+                  </span>
                 </button>
               ))}
             </div>

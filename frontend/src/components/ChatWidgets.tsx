@@ -1407,7 +1407,7 @@ function AdminHealthWidget({ widget }: { widget: AdminHealthData }) {
                 <li key={name}>
                   <span className={`tag ${tone}`}>
                     <span className="capitalize">{name}</span>
-                    <span className="opacity-85">· {label}</span>
+                    <span className="font-normal">· {label}</span>
                   </span>
                 </li>
               );

@@ -1157,7 +1157,13 @@ export default function RequestsPage() {
                         </span>
                       )}
                       <span>{tab.label}</span>
-                      <span className="tabular-nums opacity-60">{tab.count}</span>
+                      <span
+                        className={`tabular-nums font-normal ${
+                          activeTab === tab.key ? "" : "text-label-3"
+                        }`}
+                      >
+                        {tab.count}
+                      </span>
                     </button>
                   ))}
                 </div>

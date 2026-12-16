@@ -36,7 +36,7 @@ export default {
         label: {
           DEFAULT: "#ebe5de", // label
           2: "rgb(235 229 222 / 0.70)", // secondaryLabel (>= 7:1 on canvas/surface)
-          3: "rgb(235 229 222 / 0.56)", // tertiaryLabel, placeholders (>= 4.8:1 AA on dark surfaces)
+          3: "rgb(235 229 222 / 0.60)", // tertiaryLabel, placeholders (>= 4.5:1 AA across nested dark surfaces)
         },
         sep: "rgb(255 248 240 / 0.08)", // separator (hairlines)
         fill: {

@@ -892,7 +892,9 @@ export default function AdminPage() {
             >
               <span>{label}</span>
               {count != null && count > 0 && (
-                <span className="tabular-nums opacity-75">{count}</span>
+                <span className={`tabular-nums font-normal ${tab === key ? "" : "text-label-3"}`}>
+                  {count}
+                </span>
               )}
             </button>
           ))}
@@ -941,7 +943,13 @@ export default function AdminPage() {
                       className="pill"
                     >
                       <span>{f.label}</span>
-                      <span className="tabular-nums opacity-60">{f.count}</span>
+                      <span
+                        className={`tabular-nums font-normal ${
+                          escalationFilter === f.key ? "" : "text-label-3"
+                        }`}
+                      >
+                        {f.count}
+                      </span>
                     </button>
                   ))}
                 </div>
