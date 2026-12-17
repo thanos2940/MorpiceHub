@@ -58,6 +58,10 @@ _NON_TEXT_STEP_TYPES = _THOUGHT_KINDS | frozenset(
         "file_search_result",
     }
 )
+HEALTHY_INTERACTION_STATUSES = frozenset({"completed", "requires_action"})
+FAILURE_INTERACTION_STATUSES = frozenset(
+    {"failed", "cancelled", "incomplete", "budget_exceeded"}
+)
 
 
 class StreamingThoughtFilter:
@@ -134,7 +138,7 @@ class FunctionCall:
 @dataclass
 class InteractionResult:
     interaction_id: str | None = None
-    status: str = "unknown"
+    status: str = "completed"
     text: str = ""
     function_calls: list[FunctionCall] = field(default_factory=list)
     usage: dict[str, Any] = field(default_factory=dict)
@@ -530,7 +534,7 @@ class GeminiClient:
             if previous_interaction_id:
                 kwargs["previous_interaction_id"] = previous_interaction_id
 
-            result = InteractionResult()
+            result = InteractionResult(status="unknown")
             pending_args: dict[int, str] = {}
             pending_meta: dict[int, dict[str, str]] = {}
             step_types: dict[int, str] = {}
@@ -658,13 +662,38 @@ class GeminiClient:
                             elif isinstance(step_args, str):
                                 pending_args[index] = step_args
 
-                    elif kind in {"interaction.completed", "interaction.failed"}:
+                    elif kind in {
+                        "interaction.completed",
+                        "interaction.failed",
+                        "interaction.cancelled",
+                    }:
                         interaction = _attr(ev, "interaction") or ev
-                        status_val = _attr(interaction, "status") or (
-                            "completed" if kind.endswith("completed") else "failed"
+                        default_status = (
+                            "completed"
+                            if kind == "interaction.completed"
+                            else "cancelled"
+                            if kind == "interaction.cancelled"
+                            else "failed"
                         )
+                        status_val = _attr(interaction, "status") or default_status
                         if status_val == "requires_continuation":
                             continue
+                        if (
+                            kind in {"interaction.failed", "interaction.cancelled"}
+                            or status_val in FAILURE_INTERACTION_STATUSES
+                            or status_val not in HEALTHY_INTERACTION_STATUSES
+                        ):
+                            log.warning(
+                                "Gemini interaction failed (%s, event=%s, status=%s, id=%s)",
+                                model,
+                                kind,
+                                status_val,
+                                _attr(interaction, "id") or result.interaction_id,
+                            )
+                            yield Event(
+                                kind="error", text="assistant_retryable_model_error"
+                            )
+                            return
                         result.interaction_id = (
                             _attr(interaction, "id") or result.interaction_id
                         )
@@ -683,6 +712,39 @@ class GeminiClient:
                         self._harvest_steps(
                             interaction, result, pending_args, pending_meta
                         )
+
+                    elif kind == "interaction.status_update":
+                        interaction = _attr(ev, "interaction") or ev
+                        status_val = (
+                            _attr(interaction, "status") or _attr(ev, "status") or ""
+                        )
+                        interaction_id = (
+                            _attr(ev, "interaction_id")
+                            or _attr(interaction, "id")
+                            or _attr(ev, "id")
+                        )
+                        if interaction_id:
+                            result.interaction_id = interaction_id
+                        if status_val == "requires_continuation":
+                            continue
+                        if status_val in FAILURE_INTERACTION_STATUSES:
+                            log.warning(
+                                "Gemini interaction status update failed (%s, status=%s, id=%s)",
+                                model,
+                                status_val,
+                                result.interaction_id,
+                            )
+                            yield Event(
+                                kind="error", text="assistant_retryable_model_error"
+                            )
+                            return
+                        if status_val in HEALTHY_INTERACTION_STATUSES:
+                            result.status = status_val
+                            usage = _to_dict(
+                                _attr(interaction, "usage") or _attr(ev, "usage")
+                            )
+                            if usage:
+                                result.usage = usage
 
                     elif kind == "error":
                         breaker.record_failure()
@@ -739,6 +801,13 @@ class GeminiClient:
                 breaker.record_failure()
                 log.exception("Unexpected Gemini failure")
                 yield Event(kind="error", text="assistant_error")
+                return
+
+            if result.status in FAILURE_INTERACTION_STATUSES or (
+                result.status != "unknown"
+                and result.status not in HEALTHY_INTERACTION_STATUSES
+            ):
+                yield Event(kind="error", text="assistant_retryable_model_error")
                 return
 
             if remaining := thought_filter.finalize():
