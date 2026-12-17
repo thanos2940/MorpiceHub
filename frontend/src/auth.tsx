@@ -4,12 +4,22 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { useLocation } from "react-router-dom";
 
-import { api, ApiError, clearApiCache, NetworkError, type User } from "./api";
+import {
+  api,
+  ApiError,
+  clearApiCache,
+  NetworkError,
+  subscribeApiTransport,
+  type User,
+} from "./api";
+import { clearReturnPath, saveReturnPath } from "./utils/returnPath";
 
 interface AuthState {
   user: User | null;
@@ -18,6 +28,7 @@ interface AuthState {
   offline: boolean;
   refresh: () => Promise<void>;
   signOut: () => Promise<void>;
+  requireSignIn: () => void;
   setLocale: (locale: string) => Promise<void>;
 }
 
@@ -26,8 +37,13 @@ const AuthContext = createContext<AuthState | null>(null);
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
-  const [offline, setOffline] = useState(false);
+  const [offline, setOffline] = useState(
+    () => typeof navigator !== "undefined" && navigator.onLine === false,
+  );
   const { i18n } = useTranslation();
+  const location = useLocation();
+  const activeRouteRef = useRef(`${location.pathname}${location.search}`);
+  activeRouteRef.current = `${location.pathname}${location.search}`;
 
   const refresh = useCallback(async () => {
     try {
@@ -62,6 +78,41 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     void refresh();
   }, [refresh]);
 
+  useEffect(() => {
+    const onOffline = () => setOffline(true);
+    const onOnline = () => {
+      setOffline(false);
+      void refresh();
+    };
+    window.addEventListener("offline", onOffline);
+    window.addEventListener("online", onOnline);
+
+    const unsubscribe = subscribeApiTransport((event) => {
+      if (event.type === "offline") {
+        setOffline(true);
+      } else if (event.type === "online") {
+        setOffline(false);
+      } else if (event.type === "unauthorized") {
+        saveReturnPath(activeRouteRef.current);
+        setUser(null);
+        setOffline(false);
+      }
+    });
+
+    return () => {
+      window.removeEventListener("offline", onOffline);
+      window.removeEventListener("online", onOnline);
+      unsubscribe();
+    };
+  }, [refresh]);
+
+  const requireSignIn = useCallback(() => {
+    saveReturnPath(activeRouteRef.current);
+    clearApiCache();
+    setUser(null);
+    setOffline(false);
+  }, []);
+
   const signOut = useCallback(async () => {
     try {
       await api.logout();
@@ -71,6 +122,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // asked to leave is the worse failure.
     } finally {
       clearApiCache();
+      clearReturnPath();
       setUser(null);
     }
   }, []);
@@ -91,8 +143,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const value = useMemo(
-    () => ({ user, loading, offline, refresh, signOut, setLocale }),
-    [user, loading, offline, refresh, signOut, setLocale],
+    () => ({ user, loading, offline, refresh, signOut, requireSignIn, setLocale }),
+    [user, loading, offline, refresh, signOut, requireSignIn, setLocale],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

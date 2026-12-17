@@ -737,6 +737,33 @@ export function invalidateApiCache(targets: string[]): void {
   }
 }
 
+/** Transport-level events emitted by the API client for centralized auth/connectivity handling. */
+export type ApiTransportEvent =
+  | { type: "offline" }
+  | { type: "online" }
+  | { type: "unauthorized"; status: 401; path: string };
+
+type ApiTransportListener = (event: ApiTransportEvent) => void;
+const transportListeners = new Set<ApiTransportListener>();
+
+/** Subscribe to transport-level API events (offline, online, HTTP 401). */
+export function subscribeApiTransport(listener: ApiTransportListener): () => void {
+  transportListeners.add(listener);
+  return () => {
+    transportListeners.delete(listener);
+  };
+}
+
+function emitApiTransport(event: ApiTransportEvent): void {
+  for (const listener of Array.from(transportListeners)) {
+    try {
+      listener(event);
+    } catch {
+      /* isolate listener errors from transport */
+    }
+  }
+}
+
 /** Empty all cached GET responses and detach in-flight GET promises. */
 export function clearApiCache(): void {
   cacheEpoch += 1;
@@ -875,6 +902,7 @@ async function rawRequest<T>(
     if (abortedByCaller || callerSignal?.aborted) {
       throw new RequestAbortedError();
     }
+    emitApiTransport({ type: "offline" });
     throw new NetworkError();
   } finally {
     globalThis.clearTimeout(timer);
@@ -886,6 +914,7 @@ async function rawRequest<T>(
   if (!response.ok) {
     if (response.status === 401) {
       clearApiCache();
+      emitApiTransport({ type: "unauthorized", status: 401, path });
     }
     let detail: unknown = response.statusText;
     let errorCode: string | undefined;
@@ -894,6 +923,7 @@ async function rawRequest<T>(
       // The service worker answers a failed /api call with this shape rather
       // than letting fetch reject, so unwrap it back into a NetworkError.
       if (response.status === 503 && body?.error === "offline") {
+        emitApiTransport({ type: "offline" });
         throw new NetworkError();
       }
       errorCode = extractErrorCode(body);
@@ -905,6 +935,7 @@ async function rawRequest<T>(
     throw new ApiError(response.status, detail, errorCode);
   }
 
+  emitApiTransport({ type: "online" });
   if (response.status === 204) return undefined as T;
   return (await response.json()) as T;
 }
@@ -2166,29 +2197,45 @@ export async function streamChat(
   }
   if (signal?.aborted) return;
 
-  const response = await fetch(`${API_PREFIX}/chat/stream`, {
-    method: "POST",
-    credentials: "same-origin",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-    signal,
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${API_PREFIX}/chat/stream`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  } catch (error) {
+    if (signal?.aborted) return;
+    emitApiTransport({ type: "offline" });
+    throw error;
+  }
 
   if (signal?.aborted) return;
 
   if (!response.ok) {
     if (response.status === 401) {
       clearApiCache();
+      emitApiTransport({ type: "unauthorized", status: 401, path: "/chat/stream" });
       if (!signal?.aborted) onEvent({ type: "error", code: "unauthorized" });
       return;
     }
     let detail: unknown = null;
+    let bodyError: unknown = null;
     try {
-      detail = (await response.json()).detail;
+      const body = await response.json();
+      detail = body?.detail ?? null;
+      bodyError = body?.error ?? null;
     } catch {
       /* ignore */
     }
     if (signal?.aborted) return;
+    if (response.status === 503 && bodyError === "offline") {
+      emitApiTransport({ type: "offline" });
+      onEvent({ type: "error", code: "assistant_unreachable" });
+      return;
+    }
     if (response.status === 429) {
       const retry =
         detail && typeof detail === "object" && "retry_after" in detail
@@ -2204,6 +2251,8 @@ export async function streamChat(
     onEvent({ type: "error", code: "assistant_error" });
     return;
   }
+
+  emitApiTransport({ type: "online" });
 
   const reader = response.body?.getReader();
   if (!reader) {

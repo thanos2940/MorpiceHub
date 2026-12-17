@@ -7,6 +7,8 @@ import { Ambient } from "./components/Ambient";
 import ErrorBoundary from "./components/ErrorBoundary";
 import Layout, { BrandMark } from "./components/Layout";
 import { Spinner } from "./components/Icons";
+import { OfflineBanner } from "./components/OfflineBanner";
+import { clearReturnPath, peekReturnPath, saveReturnPath } from "./utils/returnPath";
 // Split off route pages so signed-out visitors on /login or /guides never
 // download ChatPage, and signed-in users never download LoginPage, Guides,
 // or owner-only dashboards on initial load.
@@ -74,6 +76,26 @@ export function prefetchRouteChunk(
   return loader().catch(() => undefined);
 }
 
+function SignedOutLoginGate() {
+  const location = useLocation();
+
+  useEffect(() => {
+    saveReturnPath(`${location.pathname}${location.search}`);
+  }, [location.pathname, location.search]);
+
+  return <LoginPage />;
+}
+
+function AuthCallbackRedirect() {
+  const target = peekReturnPath() ?? "/";
+
+  useEffect(() => {
+    clearReturnPath();
+  }, []);
+
+  return <Navigate to={target} replace />;
+}
+
 function RouteFallback() {
   const { t } = useTranslation();
   return (
@@ -118,18 +140,23 @@ export default function App() {
     // index.html, so starting the app reads as one continuous picture. The
     // spinner hangs below it without moving it off centre.
     return (
+      <>
+        <OfflineBanner />
         <div role="status" aria-live="polite" className="relative flex h-full items-center justify-center bg-canvas">
           <BrandMark size={72} />
           <Spinner className="absolute left-1/2 top-[calc(50%+68px)] h-5 w-5 -translate-x-1/2 text-label-3" />
           <span className="sr-only">{t("common.loading", { defaultValue: "Loading…" })}</span>
         </div>
+      </>
     );
   }
 
   if (!user) {
     return (
-        /* Signed-out screens have no shell, so they bring their own scroller
-         (the document itself never scrolls — see index.css). */
+      <>
+        <OfflineBanner />
+        {/* Signed-out screens have no shell, so they bring their own scroller
+         (the document itself never scrolls — see index.css). */}
         <div className="relative h-full overflow-hidden bg-canvas">
           <Ambient />
           <main
@@ -143,12 +170,13 @@ export default function App() {
                     working yet still needs the setup guide. */}
                 <Route path="/guides" element={<GuidesPage />} />
                 <Route path="/guides/:guideId" element={<GuidesPage />} />
-                <Route path="*" element={<LoginPage />} />
+                <Route path="*" element={<SignedOutLoginGate />} />
               </Routes>
             </Suspense>
           </ErrorBoundary>
           </main>
         </div>
+      </>
     );
   }
 
@@ -160,6 +188,8 @@ export default function App() {
   const section = location.pathname.split("/")[1] ?? "";
 
   return (
+    <>
+      <OfflineBanner />
       <Layout>
       {shouldMountChat && (
         <div
@@ -200,9 +230,10 @@ export default function App() {
                   path="/admin"
                   element={user.role === "admin" ? <AdminPage /> : <Navigate to="/" replace />}
                 />
-                {/* The Plex redirect lands here; the login page already claimed
-                    the session, so send them to the chat. */}
-                <Route path="/auth/callback" element={<Navigate to="/" replace />} />
+                {/* The Plex redirect lands here; restore any validated deep link
+                    saved before sign-in, or fall back to chat. */}
+                <Route path="/auth/callback" element={<AuthCallbackRedirect />} />
+                <Route path="/login" element={<AuthCallbackRedirect />} />
                 <Route path="*" element={<Navigate to="/" replace />} />
               </Routes>
             </div>
@@ -210,5 +241,6 @@ export default function App() {
         </ErrorBoundary>
       )}
       </Layout>
+    </>
   );
 }

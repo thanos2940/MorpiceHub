@@ -38,7 +38,7 @@ type Tab = {
 
 export default function Layout({ children }: { children: ReactNode }) {
   const { t } = useTranslation();
-  const { user, offline } = useAuth();
+  const { user } = useAuth();
   const { owner_name: ownerName } = useAppConfig();
   useEffect(() => {
     setOwnerNameVariable(ownerName);
@@ -295,21 +295,6 @@ export default function Layout({ children }: { children: ReactNode }) {
         >
           <SidebarSlotProvider value={slotNode}>{children}</SidebarSlotProvider>
         </main>
-
-        {/* Silence used to be the only signal that the hub was unreachable:
-            lists stopped updating and nothing said why. Floats under the bar
-            so it never pushes the screen around. */}
-        {offline && (
-          <div
-            role="status"
-            className="pointer-events-none absolute inset-x-0 top-[calc(var(--safe-top)+68px)] z-40 flex justify-center px-5 sm:px-6 lg:px-8"
-          >
-            <div className="glass flex max-w-full items-center gap-2 rounded-full px-4 py-2 text-footnote font-medium text-label animate-banner-in">
-              <span className="h-2 w-2 shrink-0 rounded-full bg-warning" />
-              <span className="truncate">{t("common.offline")}</span>
-            </div>
-          </div>
-        )}
 
         {/* Floating glass tab bar — phones and portrait tablets. */}
         <nav
