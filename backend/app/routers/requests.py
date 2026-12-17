@@ -1166,6 +1166,7 @@ async def get_my_requests(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     user: User = Depends(get_current_user),
+    session: Session | None = Depends(get_session),
 ) -> dict[str, Any]:
     """Return paginated media requests belonging to the authenticated user.
 
@@ -1187,17 +1188,25 @@ async def get_my_requests(
         str(user.pulsarr_user_id) if getattr(user, "pulsarr_user_id", None) else None
     )
 
-    # 1. Fetch a bounded page of the user's RequestAudit records in a short-lived
-    #    session so the SQLite connection is released before upstream awaits.
-    with Session(engine, expire_on_commit=False) as db_session:
-        audit_stmt = (
-            select(RequestAudit)
-            .where(RequestAudit.user_id == user.id)
-            .order_by(desc(col(RequestAudit.created_at)), desc(col(RequestAudit.id)))
-            .offset(effective_offset)
-            .limit(effective_limit + 1)
-        )
-        audit_rows = list(db_session.exec(audit_stmt).all())
+    # 1. Fetch a bounded page of the user's RequestAudit records and release the
+    #    SQLite connection before upstream awaits. Reusing FastAPI's injected
+    #    session (shared with get_current_user) avoids checking out a second
+    #    QueuePool connection concurrently, while expunge_all() + close()
+    #    immediately returns the connection to the pool before asyncio.gather.
+    audit_stmt = (
+        select(RequestAudit)
+        .where(RequestAudit.user_id == user.id)
+        .order_by(desc(col(RequestAudit.created_at)), desc(col(RequestAudit.id)))
+        .offset(effective_offset)
+        .limit(effective_limit + 1)
+    )
+    if isinstance(session, Session):
+        audit_rows = list(session.exec(audit_stmt).all())
+        session.expunge_all()
+        session.close()
+    else:
+        with Session(engine, expire_on_commit=False) as db_session:
+            audit_rows = list(db_session.exec(audit_stmt).all())
 
     has_more = len(audit_rows) > effective_limit
     audit_records = audit_rows[:effective_limit]

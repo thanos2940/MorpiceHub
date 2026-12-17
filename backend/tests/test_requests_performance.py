@@ -826,9 +826,6 @@ async def test_get_my_requests_releases_db_session_before_upstream_awaits(
     )
     db.commit()
 
-    # Confirm route signature no longer injects a request-scoped Session
-    assert "session" not in inspect.signature(requests_router.get_my_requests).parameters
-
     active_sessions = 0
     sessions_opened = 0
     observed_during_upstream: list[int] = []
