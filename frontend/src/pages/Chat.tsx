@@ -101,8 +101,7 @@ import type { ChatHistoryItem } from "../components/ChatHistorySheet";
 import {
   ChatStage,
   ComposerAuraShell,
-  ComposerTopRibbon,
-  SwirlDots,
+  AssistantSparkle,
   ThinkingPill,
   type ChatComposerState,
 } from "../components/ChatEffects";
@@ -2813,7 +2812,6 @@ export const ChatComposer = memo(
               : "bg-surface-composer/[0.94] p-1.5"
           }`}
         >
-          <ComposerTopRibbon />
           {!isLanding && (attachedStream || activeSession) && (
             <button
               type="button"
@@ -3444,7 +3442,7 @@ export const MessageBubble = memo(function MessageBubble({
                   aria-label={t("chat.replying", { defaultValue: "Replying…" })}
                   className="flex items-center gap-2 pt-0.5 animate-fade-in"
                 >
-                  <SwirlDots size="sm" />
+                  <AssistantSparkle size={14} />
                 </div>
               )}
               {showCopy && <CopyMessageButton text={cleanContent} />}

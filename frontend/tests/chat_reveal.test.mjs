@@ -73,7 +73,7 @@ test("word and pill motion is compositor-friendly and opt-in under reduced motio
   const outside = indexCss.slice(0, mqStart);
   assert.doesNotMatch(outside, /\.chat-word\s*\{[^}]*animation/);
 
-  for (const name of ["chat-word-in", "chat-block-in", "chat-pill-in", "chat-pill-sheen"]) {
+  for (const name of ["chat-word-in", "chat-block-in", "chat-thinking-in", "chat-sparkle-turn"]) {
     const start = indexCss.indexOf(`@keyframes ${name} {`);
     assert.ok(start !== -1, `missing @keyframes ${name}`);
     let depth = 0;

@@ -46,26 +46,19 @@ test("chat composer forms inside ComposerAuraShell omit backdrop-blur-*", () => 
   }
 });
 
-test("ThinkingPill omits backdrop-blur-* and uses an opaque dark warm background", () => {
-  const pillMatch = /export function ThinkingPill[\s\S]*?^}/m.exec(chatEffectsSrc);
+test("ThinkingPill omits backdrop-blur-* and draws no pill surface or dots", () => {
+  const pillMatch = /export function ThinkingPill[\s\S]*?\n}\n/.exec(chatEffectsSrc);
   assert.ok(pillMatch, "Expected ThinkingPill component in ChatEffects.tsx");
   assert.doesNotMatch(
     pillMatch[0],
     /\bbackdrop-blur(?:-[a-z0-9[\]]+)?\b/,
     "ThinkingPill must not apply backdrop-blur",
   );
+  assert.match(pillMatch[0], /<AssistantSparkle\b/);
+  assert.doesNotMatch(pillMatch[0], /SwirlDots|swirl-dot/);
 
   const pillCss = extractCssBlock(indexCss, /\.chat-thinking-pill\s*\{/);
-  assert.doesNotMatch(
-    pillCss,
-    /background:\s*rgb\([^)]*\/\s*0\.[0-8]/,
-    ".chat-thinking-pill should use an opaque background without backdrop-blur",
-  );
-  assert.match(
-    pillCss,
-    /background:\s*(?:#[0-9a-f]{6}|rgb\(\s*\d+\s+\d+\s+\d+\s*\)|var\(--color-surface-pill\))/i,
-    ".chat-thinking-pill should define an opaque dark warm tint",
-  );
+  assert.doesNotMatch(pillCss, /background|backdrop-filter/, "the indicator sits directly on the thread");
 });
 
 test(".chat-composer-shell keeps box-shadow static and delegates active glow to composited ::after opacity", () => {

@@ -1,15 +1,13 @@
-import type { CSSProperties, ReactNode } from "react";
+import { useEffect, useId, useRef, type ReactNode } from "react";
 import type { ChatStagePhase } from "../hooks/useChatStagePhase";
+import { DOT_LEVELS, drawChatDots, parseColor, tintTowardWhite, type Rgb } from "../utils/chatDots";
 
 export type ChatComposerState = "idle" | "focused" | "typing" | "replying";
 
 /**
- * Gemini-Live-inspired luminous stage around a chat composer.
- *
- * Renders three compositor-only swirling radial-gradient light orbs behind the
- * pill, a lightweight opacity-pulsed 1.5px gradient rim, and a gliding top-edge
- * light ribbon. Responds smoothly to focus, active typing, and assistant
- * replying states without ever shifting layout geometry.
+ * Calm luminous frame around the chat composer: a soft warm gradient outline
+ * (opacity-pulsed) and a static glow layer whose opacity follows focus,
+ * typing and replying, without ever shifting layout geometry.
  */
 export function ComposerAuraShell({
   state,
@@ -25,11 +23,6 @@ export function ComposerAuraShell({
       data-chat-state={state}
       className={`chat-composer-stage mx-auto w-full max-w-3xl ${className}`}
     >
-      <div className="chat-aura-bloom" aria-hidden="true">
-        <span className="chat-aura-orb chat-aura-orb-warm" />
-        <span className="chat-aura-orb chat-aura-orb-violet" />
-        <span className="chat-aura-orb chat-aura-orb-sky" />
-      </div>
       <div className="chat-composer-shell">
         <span className="chat-rim-spinner" aria-hidden="true" />
         {children}
@@ -38,49 +31,43 @@ export function ComposerAuraShell({
   );
 }
 
-/**
- * Subtle top-edge gliding light ribbon tucked inside the composer's inner pill.
- */
-export function ComposerTopRibbon() {
-  return (
-    <span className="chat-top-ribbon" aria-hidden="true">
-      <span className="chat-top-ribbon-beam" />
-    </span>
-  );
-}
+const SPARKLE_PATH =
+  "M12 2.5c.55 4.6 2.9 6.95 7.5 7.5-4.6.55-6.95 2.9-7.5 7.5-.55-4.6-2.9-6.95-7.5-7.5 4.6-.55 6.95-2.9 7.5-7.5z";
 
 /**
- * Four luminous dots that slowly weave and swirl left and right in an orbital
- * figure-8 path (pure transform/opacity; falls back to a calm static row under
- * prefers-reduced-motion).
+ * The Assistant's four-point sparkle in a warm-to-violet gradient. It turns
+ * and breathes gently while the Assistant works (opt-in under
+ * prefers-reduced-motion: no-preference).
  */
-export function SwirlDots({
-  size = "md",
-  className = "",
-}: {
-  size?: "md" | "sm";
-  className?: string;
-}) {
+export function AssistantSparkle({ size = 18, className = "" }: { size?: number; className?: string }) {
+  const gradientId = `sparkle-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   return (
-    <span
-      className={`swirl-dots ${size === "sm" ? "swirl-dots-sm" : ""} ${className}`}
+    <svg
+      className={`chat-sparkle ${className}`}
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
       aria-hidden="true"
+      focusable="false"
     >
-      <span className="swirl-dot swirl-dot-1" />
-      <span className="swirl-dot swirl-dot-2" />
-      <span className="swirl-dot swirl-dot-3" />
-      <span className="swirl-dot swirl-dot-4" />
-    </span>
+      <defs>
+        <linearGradient id={gradientId} x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" style={{ stopColor: "var(--color-accent-glow)" }} />
+          <stop offset="0.5" style={{ stopColor: "var(--color-headline-to)" }} />
+          <stop offset="1" style={{ stopColor: "var(--color-violet)" }} />
+        </linearGradient>
+      </defs>
+      <path d={SPARKLE_PATH} fill={`url(#${gradientId})`} />
+    </svg>
   );
 }
 
 /**
- * Living thinking/loading pill shown while the concierge prepares its answer.
- *
- * It settles in just after the question, breathes, and a soft light sweeps
- * across it. With `leaving`, it stays mounted briefly and crossfades away
- * (lifting slightly) while the first words of the reply fade in beneath it;
- * a leaving pill is hidden from assistive tech so it is not announced again.
+ * Thinking indicator shown while the concierge prepares its answer: the
+ * sparkle beside a status line with a soft light passing through it. No pill
+ * and no dots. With `leaving`, it stays mounted briefly and crossfades away
+ * while the first words of the reply fade in beneath it; a leaving indicator
+ * is hidden from assistive tech so it is not announced again.
  */
 export function ThinkingPill({
   label,
@@ -98,59 +85,125 @@ export function ThinkingPill({
       aria-label={leaving ? undefined : label}
       aria-hidden={leaving || undefined}
       data-leaving={leaving || undefined}
-      className="chat-thinking-pill inline-flex items-center gap-2.5 rounded-full px-4 py-2.5"
+      className="chat-thinking-pill inline-flex min-h-[32px] items-center gap-2.5"
     >
-      <span className="chat-thinking-glow" aria-hidden="true" />
-      <SwirlDots size="md" className="relative z-[1]" />
+      <AssistantSparkle size={18} />
       {showLabel && (
-        <span className="chat-thinking-label relative z-[1] text-footnote font-medium">
-          {label}
-        </span>
+        <span className="chat-thinking-label text-subhead font-medium">{label}</span>
       )}
     </div>
   );
 }
 
-/**
- * Sparks that rise and sway up the thread while the Assistant works. Fixed
- * values (not random) so server and client markup match and every reply
- * gets the same choreography: x position, start delay, rise duration, sway
- * amplitude, dot size and palette colour.
- */
-const STAGE_SPARKS: ReadonlyArray<{
-  x: string;
-  delay: string;
-  dur: string;
-  amp: string;
-  size: string;
-  color: string;
-}> = [
-  { x: "8%", delay: "0ms", dur: "4.6s", amp: "24px", size: "9px", color: "var(--color-accent-glow)" },
-  { x: "17%", delay: "380ms", dur: "5.4s", amp: "32px", size: "7px", color: "var(--color-violet)" },
-  { x: "26%", delay: "120ms", dur: "4.2s", amp: "22px", size: "10px", color: "var(--color-accent-grad-from)" },
-  { x: "34%", delay: "620ms", dur: "5.8s", amp: "36px", size: "7px", color: "var(--color-info)" },
-  { x: "42%", delay: "60ms", dur: "4.4s", amp: "26px", size: "11px", color: "var(--color-accent-glow)" },
-  { x: "49%", delay: "460ms", dur: "5.1s", amp: "30px", size: "8px", color: "var(--color-headline-to)" },
-  { x: "56%", delay: "220ms", dur: "4.8s", amp: "24px", size: "10px", color: "var(--color-accent-grad-from)" },
-  { x: "63%", delay: "700ms", dur: "5.6s", amp: "34px", size: "7px", color: "var(--color-teal)" },
-  { x: "71%", delay: "160ms", dur: "4.3s", amp: "22px", size: "9px", color: "var(--color-violet)" },
-  { x: "79%", delay: "540ms", dur: "5.2s", amp: "30px", size: "8px", color: "var(--color-accent-glow)" },
-  { x: "87%", delay: "300ms", dur: "4.7s", amp: "26px", size: "10px", color: "var(--color-info)" },
-  { x: "94%", delay: "820ms", dur: "5.9s", amp: "32px", size: "7px", color: "var(--color-headline-to)" },
-];
+/** Palette tokens the dots pick up along the horizon, left to right. */
+const DOT_TOKENS = [
+  "--color-accent-glow",
+  "--color-headline-to",
+  "--color-violet",
+  "--color-info",
+  "--color-accent-grad-from",
+] as const;
+
+function readDotPalette(el: Element): Rgb[] {
+  const styles = getComputedStyle(el);
+  const out: Rgb[] = [];
+  for (const token of DOT_TOKENS) {
+    const rgb = parseColor(styles.getPropertyValue(token));
+    if (rgb) out.push(tintTowardWhite(rgb, 0.45));
+  }
+  return out;
+}
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
 
 /**
- * Immersive, page-level aura behind the Assistant thread.
+ * Gemini-style halftone dots over the horizon glow, drawn on one canvas. The
+ * field grows with the glow while thinking, dims while answering and fades
+ * with the stage. Under reduced motion it is drawn once per phase, still.
+ */
+export function ChatStageDots({ phase }: { phase: ChatStagePhase }) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const phaseRef = useRef(phase);
+  phaseRef.current = phase;
+  const redrawRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext("2d");
+    if (!canvas || !ctx) return;
+    const reduced = prefersReducedMotion();
+    const palette = readDotPalette(canvas);
+    const start = performance.now();
+    let level = 0;
+    let raf = 0;
+    let frame = 0;
+
+    const draw = (now: number) => {
+      const width = canvas.clientWidth;
+      const height = canvas.clientHeight;
+      // The chat pane stays mounted (hidden) under other tabs.
+      if (!width || !height) return;
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const pw = Math.round(width * dpr);
+      const ph = Math.round(height * dpr);
+      if (canvas.width !== pw || canvas.height !== ph) {
+        canvas.width = pw;
+        canvas.height = ph;
+      }
+      const target = DOT_LEVELS[phaseRef.current];
+      level = reduced ? target : level + (target - level) * 0.035;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+      const wide = width >= 640;
+      drawChatDots(ctx, width, height, reduced ? 4 : (now - start) / 1000, level, {
+        pitch: wide ? 8 : 7,
+        maxRadius: wide ? 1.9 : 1.7,
+        palette,
+      });
+    };
+
+    if (reduced) {
+      redrawRef.current = () => draw(performance.now());
+      draw(start);
+      return () => {
+        redrawRef.current = null;
+      };
+    }
+
+    const loop = (now: number) => {
+      frame += 1;
+      // Very wide screens draw at half rate: the motion is slow enough.
+      if (canvas.clientWidth * canvas.clientHeight < 420_000 || frame % 2 === 0) draw(now);
+      raf = requestAnimationFrame(loop);
+    };
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+  }, []);
+
+  useEffect(() => {
+    redrawRef.current?.();
+  }, [phase]);
+
+  return <canvas ref={canvasRef} className="chat-stage-dots" aria-hidden="true" />;
+}
+
+/**
+ * Immersive, page-level light behind the Assistant thread, modelled on
+ * Gemini Live: a soft horizon glow rises from the bottom edge with halftone
+ * dots swirling over it. On send (`invokeKey` changes) the horizon swells up,
+ * then breathes while thinking; once answer text streams in it sinks to half
+ * and dims; when the reply is done it fades away. Unmounted while idle so a
+ * quiet chat costs nothing.
  *
- * While the Assistant is thinking, large warm light blooms swirl slowly around
- * a pivot low on the screen and luminous sparks rise and sway up the thread.
- * Once answer text streams in, the swirl dims and sinks; when the reply is
- * done it fades back to the app's normal ambient background. Unmounted while
- * idle so a quiet chat costs nothing.
- *
- * Everything animates `transform` / `opacity` only. Under
- * `prefers-reduced-motion: reduce` the blooms hold still and the sparks never
- * render, leaving a calm colour wash that fades in and out.
+ * Every light is a wide, flat ellipse whose centre sits below the screen, so
+ * no edge or bright point is ever visible. Animates `transform` / `opacity`
+ * only; spatial motion is opt-in under prefers-reduced-motion: no-preference.
  *
  * The parent must establish a stacking context (`isolate`) so the stage's
  * `z-index: -1` paints above the parent background but below its content.
@@ -159,37 +212,19 @@ export function ChatStage({ phase, invokeKey }: { phase: ChatStagePhase; invokeK
   if (phase === "idle") return null;
   return (
     <div className="chat-stage" data-phase={phase} aria-hidden="true">
-      <div className="chat-stage-drift">
-        <div className="chat-stage-swirl">
-          <span className="chat-stage-orb chat-stage-orb-1" />
-          <span className="chat-stage-orb chat-stage-orb-2" />
-          <span className="chat-stage-orb chat-stage-orb-3" />
-          <span className="chat-stage-orb chat-stage-orb-4" />
-          <span className="chat-stage-orb chat-stage-orb-5" />
+      <div className="chat-stage-glow">
+        <div key={invokeKey} className="chat-stage-swell">
+          <div className="chat-stage-breath">
+            <span className="chat-stage-lobe chat-stage-lobe-1" />
+            <span className="chat-stage-lobe chat-stage-lobe-2" />
+            <span className="chat-stage-lobe chat-stage-lobe-3" />
+            <span className="chat-stage-lobe chat-stage-lobe-4" />
+            <span className="chat-stage-lobe chat-stage-lobe-5" />
+          </div>
+          <span className="chat-stage-grain" />
         </div>
       </div>
-      <div className="chat-stage-horizon" />
-      <div key={`rim-${invokeKey}`} className="chat-stage-rim" />
-      <div key={invokeKey} className="chat-stage-sparks">
-        {STAGE_SPARKS.map((spark) => (
-          <span
-            key={spark.x}
-            className="chat-stage-spark"
-            style={
-              {
-                "--spark-x": spark.x,
-                "--spark-delay": spark.delay,
-                "--spark-dur": spark.dur,
-                "--spark-amp": spark.amp,
-                "--spark-size": spark.size,
-                "--spark-color": spark.color,
-              } as CSSProperties
-            }
-          >
-            <span className="chat-stage-spark-dot" />
-          </span>
-        ))}
-      </div>
+      <ChatStageDots phase={phase} />
     </div>
   );
 }
