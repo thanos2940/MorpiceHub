@@ -268,10 +268,15 @@ class PlexClient(ServiceClient):
 
         return await asyncio.to_thread(_extract_server_log_tail, blob, max_bytes, self.name)
 
+    @async_ttl_cache(ttl=TTL_METADATA)
+    async def show_leaves(self, show_key: str) -> list[dict]:
+        """All episode leaf metadata entries for a show (cached 5 min)."""
+        payload = await self.get(f"/library/metadata/{show_key}/allLeaves")
+        return list(((payload or {}).get("MediaContainer") or {}).get("Metadata") or [])
+
     async def episode_keys(self, show_key: str, season: int, episodes: list[int]) -> list[str]:
         """Rating keys of specific episodes of a show in the local library."""
-        payload = await self.get(f"/library/metadata/{show_key}/allLeaves")
-        leaves = ((payload or {}).get("MediaContainer") or {}).get("Metadata") or []
+        leaves = await self.show_leaves(show_key)
         wanted = set(episodes)
         return [
             str(leaf["ratingKey"])

@@ -118,8 +118,7 @@ async def my_subtitle_requests(
             r for r in rows
             if r.status in subtitles.ACTIVE_REQUEST_STATUSES and ensure_utc(r.updated_at) < cutoff
         ][:_INLINE_REFRESH]
-        for row in stale:
-            await subtitles.refresh(session, row)
+        await subtitles.refresh_many(session, stale)
 
     groups = subtitles.group_rows(list(rows))
     items = [
@@ -299,9 +298,8 @@ async def get_subtitle_request(
     row = _load_owned_request(session, request_id, user)
     rows = subtitles.batch_rows(session, row)
     if omnisub.configured:
-        for r in rows:
-            if r.status in subtitles.ACTIVE_REQUEST_STATUSES:
-                await subtitles.refresh(session, r)
+        active = [r for r in rows if r.status in subtitles.ACTIVE_REQUEST_STATUSES]
+        await subtitles.refresh_many(session, active)
     return {"request": subtitles.public_group(rows, subtitles.is_admin(user))}
 
 
