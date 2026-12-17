@@ -1518,3 +1518,169 @@ def test_get_my_requests_partial_tv_show_without_active_download_does_not_mutate
 
     db.refresh(audit)
     assert audit.result == "submitted"
+
+
+def test_match_queue_record_prefers_worst_severity_then_active_or_importing():
+    from app.routers.requests import _match_queue_record
+
+    ep_importing = {
+        "id": 101,
+        "downloadId": "HASH-EP1",
+        "title": "Severance.S02E01.1080p",
+        "status": "completed",
+        "trackedDownloadStatus": "ok",
+        "trackedDownloadState": "importPending",
+        "series": {"id": 8, "title": "Severance"},
+    }
+    ep_no_space = {
+        "id": 102,
+        "downloadId": "HASH-EP2",
+        "title": "Severance.S02E02.1080p",
+        "status": "completed",
+        "trackedDownloadStatus": "warning",
+        "trackedDownloadState": "importBlocked",
+        "statusMessages": [{"title": "x", "messages": ["Not enough free space to import"]}],
+        "series": {"id": 8, "title": "Severance"},
+    }
+    ep_import_failed = {
+        "id": 103,
+        "downloadId": "HASH-EP3",
+        "title": "Severance.S02E03.1080p",
+        "status": "completed",
+        "trackedDownloadStatus": "warning",
+        "trackedDownloadState": "importFailed",
+        "statusMessages": [{"title": "x", "messages": ["No files found are eligible for import"]}],
+        "series": {"id": 8, "title": "Severance"},
+    }
+
+    # Severe failures must outrank an earlier importPending episode.
+    assert _match_queue_record("Severance", "show", [], [ep_importing, ep_no_space])["id"] == 102
+    assert _match_queue_record("Severance", "show", [], [ep_importing, ep_import_failed])["id"] == 103
+    assert _match_queue_record("Severance", "show", [], [ep_import_failed, ep_no_space])["id"] == 102
+
+    # When no record has a diagnosis, prefer downloading or importing over delayed/queued.
+    rec_delay = {
+        "id": 201,
+        "title": "Severance.S02E01.1080p",
+        "status": "delay",
+        "trackedDownloadStatus": "ok",
+        "trackedDownloadState": "queued",
+        "series": {"id": 8, "title": "Severance"},
+    }
+    rec_importing_status = {
+        "id": 202,
+        "title": "Severance.S02E02.1080p",
+        "status": "importing",
+        "trackedDownloadStatus": "ok",
+        "trackedDownloadState": "downloading",
+        "series": {"id": 8, "title": "Severance"},
+    }
+    rec_downloading = {
+        "id": 203,
+        "title": "Severance.S02E03.1080p",
+        "status": "downloading",
+        "trackedDownloadStatus": "ok",
+        "trackedDownloadState": "downloading",
+        "series": {"id": 8, "title": "Severance"},
+    }
+    assert _match_queue_record("Severance", "show", [], [rec_delay, rec_importing_status])["id"] == 202
+    assert _match_queue_record("Severance", "show", [], [rec_delay, rec_downloading])["id"] == 203
+    assert _match_queue_record("Severance", "show", [], [rec_delay])["id"] == 201
+
+
+@pytest.mark.parametrize("include_base_title", [True, False])
+def test_requests_me_deduplicates_active_tv_download_against_watchlist(
+    client: TestClient, linked_viewer: User, monkeypatch, include_base_title: bool
+):
+    """Active TV download with episode suffix suppresses the bare-title Plex watchlist row."""
+    dl_item = {
+        "hash": "hash-sev-ep1",
+        "title": "Severance - S02E01",
+        "name": "Severance - S02E01",
+        "clean_title": "Severance - S02E01",
+        "media_type": "show",
+        "progress": 55.0,
+        "download_speed_human": "5.0 MB/s",
+        "eta_human": "2m",
+        "stuck": False,
+    }
+    if include_base_title:
+        dl_item["base_title"] = "Severance"
+
+    async def fake_dl(_user):
+        return {"available": True, "downloads": [dl_item]}
+
+    async def fake_watchlist(_token, *, limit=50):
+        return [
+            {
+                "title": "Severance",
+                "year": 2022,
+                "media_type": "show",
+                "rating_key": "rk-severance",
+            }
+        ]
+
+    monkeypatch.setattr("app.routers.requests.get_filtered_download_telemetry", fake_dl)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.get("/api/requests/me")
+    assert resp.status_code == 200
+    rows = resp.json()["requests"]
+
+    assert len(rows) == 1
+    assert rows[0]["id"] == "dl-hash-sev-ep1"
+    assert rows[0]["title"] == "Severance - S02E01"
+    assert rows[0]["status"] == "downloading"
+    assert not any(r["id"] == "wl-rk-severance" for r in rows)
+
+
+def test_requests_me_keeps_distinct_episode_downloads_and_suppresses_watchlist_duplicate(
+    client: TestClient, linked_viewer: User, monkeypatch
+):
+    """Two distinct episode torrents for the same show are both kept while suppressing wl-<rating_key>."""
+    async def fake_dl(_user):
+        return {
+            "available": True,
+            "downloads": [
+                {
+                    "hash": "hash-sev-ep1",
+                    "title": "Severance - S02E01",
+                    "clean_title": "Severance - S02E01",
+                    "base_title": "Severance",
+                    "media_type": "show",
+                    "progress": 60.0,
+                    "stuck": False,
+                },
+                {
+                    "hash": "hash-sev-ep2",
+                    "title": "Severance - S02E02",
+                    "clean_title": "Severance - S02E02",
+                    "base_title": "Severance",
+                    "media_type": "show",
+                    "progress": 25.0,
+                    "stuck": False,
+                },
+            ],
+        }
+
+    async def fake_watchlist(_token, *, limit=50):
+        return [
+            {
+                "title": "Severance",
+                "year": 2022,
+                "media_type": "show",
+                "rating_key": "rk-severance",
+            }
+        ]
+
+    monkeypatch.setattr("app.routers.requests.get_filtered_download_telemetry", fake_dl)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.get("/api/requests/me")
+    assert resp.status_code == 200
+    rows = resp.json()["requests"]
+
+    assert [r["id"] for r in rows] == ["dl-hash-sev-ep1", "dl-hash-sev-ep2"]
+    assert not any(r["id"] == "wl-rk-severance" for r in rows)

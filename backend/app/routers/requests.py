@@ -30,12 +30,12 @@ from app.integrations.base import IntegrationError, NotConfigured, sanitize_erro
 from app.integrations.downloads import (
     get_filtered_download_telemetry,
     is_arr_record_downloading,
+    is_arr_record_importing,
 )
 from app.integrations.download_health import (
-    NEEDS_OWNER,
-    REASON_TEXT,
-    UNKNOWN,
+    diagnose as diagnose_download_health,
     diagnose_arr_record,
+    select_worst_arr_record,
 )
 from app.integrations.maintainerr import maintainerr
 from app.integrations.plex import plex
@@ -146,18 +146,55 @@ def _progress(record: dict) -> float:
     return round(max(0.0, min(100.0, (size - left) / size * 100)), 1)
 
 
-def _queue_stuck_info(record: dict | None) -> dict[str, Any] | None:
+def _queue_record_identity(record: dict, *, media_type: str | None = None) -> str:
+    """Build a stable tracker identity for a Radarr/Sonarr queue record.
+
+    Prefers lowercase `downloadId` so queue-fallback grace timers share the same
+    identity as active torrent telemetry in `downloads.py`.
+    """
+    download_id = str(record.get("downloadId") or "").strip().lower()
+    if download_id:
+        return download_id
+    inferred_type = (
+        "movie"
+        if (media_type or ("movie" if record.get("movie") else "show")).strip().lower() == "movie"
+        else "show"
+    )
+    record_id = record.get("id")
+    if record_id is not None and str(record_id).strip():
+        return f"{inferred_type}:queue:{str(record_id).strip()}"
+    entity_title = (
+        (record.get("movie") or {}).get("title")
+        or (record.get("series") or {}).get("title")
+        or ""
+    )
+    raw_title = str(record.get("title") or entity_title or "").strip()
+    norm_title = " ".join(_normalize_title(raw_title).split())
+    return f"{inferred_type}:{norm_title}"
+
+
+def _queue_stuck_info(
+    record: dict | None,
+    *,
+    media_type: str | None = None,
+) -> dict[str, Any] | None:
     """Turn a *arr queue record diagnosis into a `_stuck_fields`-compatible dict."""
-    verdict = diagnose_arr_record(record)
+    if not record:
+        return None
+    identity = _queue_record_identity(record, media_type=media_type)
+    verdict = diagnose_download_health(identity=identity, arr_record=record)
     if not verdict:
         return None
-    reason, _detail = verdict
-    return {
+    info: dict[str, Any] = {
         "stuck": True,
-        "stuck_reason": reason,
-        "stuck_message": REASON_TEXT.get(reason, REASON_TEXT[UNKNOWN]),
-        "needs_owner": reason in NEEDS_OWNER,
+        "stuck_reason": verdict["reason"],
+        "stuck_message": verdict["message"],
+        "stuck_for_seconds": verdict["stuck_for_seconds"],
+        "needs_owner": bool(verdict["needs_owner"]),
     }
+    if verdict.get("detail"):
+        info["stuck_detail"] = verdict["detail"]
+    return info
 
 
 def _match_queue_record(
@@ -168,8 +205,9 @@ def _match_queue_record(
 ) -> dict | None:
     """Find the most relevant Radarr/Sonarr queue record for a title.
 
-    Prefers stuck records over healthy downloading ones, and downloading ones
-    over queued ones, so a failing episode in a multi-episode queue is surfaced.
+    Prefers the highest-severity diagnosed record over healthy downloading or
+    importing ones, and active records over queued ones, so a severe failure on
+    one episode in a multi-episode queue is never shadowed.
     """
     is_movie = (media_type or "movie").strip().lower() == "movie"
     matches: list[dict] = []
@@ -186,9 +224,14 @@ def _match_queue_record(
 
     if not matches:
         return None
+    diagnosed = [m for m in matches if diagnose_arr_record(m)]
+    if diagnosed:
+        return select_worst_arr_record(diagnosed)
     return (
-        next((m for m in matches if diagnose_arr_record(m)), None)
-        or next((m for m in matches if is_arr_record_downloading(m)), None)
+        next(
+            (m for m in matches if is_arr_record_downloading(m) or is_arr_record_importing(m)),
+            None,
+        )
         or matches[0]
     )
 
@@ -818,11 +861,13 @@ async def get_my_requests(
                     )
 
                     if matched_queue:
-                        queue_stuck = _queue_stuck_info(matched_queue)
+                        queue_stuck = _queue_stuck_info(matched_queue, media_type=audit.media_type)
                         if queue_stuck:
                             status_val = "stuck"
                             stuck_source = queue_stuck
-                        elif is_arr_record_downloading(matched_queue):
+                        elif is_arr_record_downloading(matched_queue) or is_arr_record_importing(
+                            matched_queue
+                        ):
                             status_val = "downloading"
                         else:
                             status_val = "queued"
@@ -912,13 +957,15 @@ async def get_my_requests(
     # Add active downloads that weren't in audit records
     for dl in unmatched_dls:
         dl_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or "Unknown"
+        dl_media_type = dl.get("media_type") or ("movie" if " - S" not in dl_name else "show")
+        dl_lookup_title = dl.get("base_title") or _strip_episode_suffix(dl_name) or dl_name
         norm = _normalize_title(dl_name)
         if norm in processed_titles:
             continue
         processed_titles.add(norm)
-
-        dl_media_type = dl.get("media_type") or ("movie" if " - S" not in dl_name else "show")
-        dl_lookup_title = dl.get("base_title") or _strip_episode_suffix(dl_name) or dl_name
+        norm_lookup = _normalize_title(dl_lookup_title)
+        if norm_lookup:
+            processed_titles.add(norm_lookup)
         dl_year = dl.get("year")
         dl_tmdb_id = dl.get("tmdb_id")
         dl_tvdb_id = dl.get("tvdb_id")
@@ -1038,10 +1085,10 @@ async def get_my_requests(
             wl_status = "completed"
             wl_progress = 100.0
         elif wl_queue:
-            wl_stuck_info = _queue_stuck_info(wl_queue)
+            wl_stuck_info = _queue_stuck_info(wl_queue, media_type=wl_type)
             if wl_stuck_info:
                 wl_status = "stuck"
-            elif is_arr_record_downloading(wl_queue):
+            elif is_arr_record_downloading(wl_queue) or is_arr_record_importing(wl_queue):
                 wl_status = "downloading"
             else:
                 wl_status = "queued"
@@ -1084,7 +1131,7 @@ async def get_my_requests(
                 "eta": wl_eta,
                 "monitored": monitored_val,
                 "created_at": _extract_timestamp(wl, "created_at", "added_at", "addedAt", "watchlisted_at"),
-                **_stuck_fields(wl_stuck_info),
+                **_stuck_fields(wl_stuck_info, is_admin=is_admin),
             }
         )
 

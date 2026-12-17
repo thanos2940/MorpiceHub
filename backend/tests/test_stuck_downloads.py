@@ -812,3 +812,201 @@ def test_item_from_record_computes_exact_percentage_without_double_scaling(
         }
     )
     assert item["progress"] == expected
+
+
+# ---------------------------------------------------------------------------
+# Queue-fallback diagnosis in GET /api/requests/me
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("tracked_state", ["importing", "importPending"])
+@respx.mock
+def test_requests_me_queue_fallback_importing_respects_grace_window(
+    as_viewer: TestClient, db: Session, viewer: User, monkeypatch, tracked_state: str
+):
+    """Queue-fallback RequestAudit and watchlist rows stay 'downloading' during grace, then turn 'stuck'."""
+    from app.integrations.plex_discover import plex_discover
+    from app.models import RequestAudit
+    from app.security import encrypt_token
+
+    viewer.plex_token_encrypted = encrypt_token("viewer-token")
+    db.add(viewer)
+    db.add(
+        RequestAudit(
+            user_id=viewer.id,
+            title="Dune: Part Two",
+            media_type="movie",
+            result="submitted",
+        )
+    )
+    db.commit()
+
+    async def empty_telemetry(_user):
+        return {"available": True, "downloads": []}
+
+    async def fake_watchlist(_token, *, limit=50):
+        return [
+            {
+                "title": "Severance",
+                "year": 2022,
+                "media_type": "show",
+                "rating_key": "rk-sev",
+            }
+        ]
+
+    monkeypatch.setattr("app.routers.requests.get_filtered_download_telemetry", empty_telemetry)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+
+    movie_rec = radarr_record(
+        download_id="HASH-DUNE-FALLBACK",
+        tracked_state=tracked_state,
+        status="completed",
+    )
+    movie_rec["trackedDownloadStatus"] = "ok"
+    movie_rec["statusMessages"] = []
+
+    show_rec = sonarr_record(download_id="HASH-SEV-FALLBACK", status="completed")
+    show_rec["trackedDownloadStatus"] = "ok"
+    show_rec["trackedDownloadState"] = tracked_state
+    show_rec["statusMessages"] = []
+
+    mock_upstreams(torrents=[], radarr_queue=[movie_rec], sonarr_queue=[show_rec])
+    respx.get(f"{MOCK_RADARR_URL}/api/v3/movie").respond(200, json=[])
+    respx.get(f"{MOCK_SONARR_URL}/api/v3/series").respond(200, json=[])
+
+    # Within IMPORT_STUCK grace window -> both report downloading with no stuck_reason.
+    first = as_viewer.get("/api/requests/me").json()["requests"]
+    dune = next(r for r in first if r["title"] == "Dune: Part Two")
+    sev = next(r for r in first if r["id"] == "wl-rk-sev")
+
+    assert dune["status"] == "downloading"
+    assert dune["stuck_reason"] is None
+    assert sev["status"] == "downloading"
+    assert sev["stuck_reason"] is None
+
+    # Tracker identities must use lowercase downloadId (matching downloads.py).
+    for ident in ("hash-dune-fallback", "hash-sev-fallback"):
+        assert ident in health._tracker._seen
+        reason, first_seen, last_seen = health._tracker._seen[ident]
+        health._tracker._seen[ident] = (
+            reason,
+            first_seen - health.GRACE_SECONDS[health.IMPORT_STUCK] - 5,
+            last_seen,
+        )
+
+    # Past IMPORT_STUCK grace window -> both report stuck with import_stuck and stuck_for_seconds.
+    second = as_viewer.get("/api/requests/me").json()["requests"]
+    dune_after = next(r for r in second if r["title"] == "Dune: Part Two")
+    sev_after = next(r for r in second if r["id"] == "wl-rk-sev")
+
+    assert dune_after["status"] == "stuck"
+    assert dune_after["stuck_reason"] == health.IMPORT_STUCK
+    assert isinstance(dune_after["stuck_for_seconds"], int)
+    assert dune_after["stuck_for_seconds"] >= health.GRACE_SECONDS[health.IMPORT_STUCK]
+
+    assert sev_after["status"] == "stuck"
+    assert sev_after["stuck_reason"] == health.IMPORT_STUCK
+    assert isinstance(sev_after["stuck_for_seconds"], int)
+    assert sev_after["stuck_for_seconds"] >= health.GRACE_SECONDS[health.IMPORT_STUCK]
+
+
+@respx.mock
+def test_requests_me_queue_fallback_multi_episode_and_admin_stuck_detail(
+    client: TestClient, db: Session, viewer: User, owner: User, monkeypatch
+):
+    """Multi-episode queue fallback reports worst Arr failure immediately and scopes stuck_detail to admins."""
+    from app.integrations.plex_discover import plex_discover
+    from app.models import RequestAudit
+    from app.security import COOKIE_NAME, encrypt_token, issue_session
+
+    raw_movie_err = "No files found are eligible for import in /mnt/movies/Dune"
+    raw_show_err = "Not enough free space to import /mnt/tv/Severance"
+
+    for u in (viewer, owner):
+        u.plex_token_encrypted = encrypt_token(f"token-{u.username}")
+        db.add(u)
+        db.add(
+            RequestAudit(
+                user_id=u.id,
+                title="Dune: Part Two",
+                media_type="movie",
+                result="submitted",
+            )
+        )
+    db.commit()
+
+    async def empty_telemetry(_user):
+        return {"available": True, "downloads": []}
+
+    async def fake_watchlist(_token, *, limit=50):
+        return [
+            {
+                "title": "Severance",
+                "year": 2022,
+                "media_type": "show",
+                "rating_key": "rk-sev",
+            }
+        ]
+
+    monkeypatch.setattr("app.routers.requests.get_filtered_download_telemetry", empty_telemetry)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+
+    movie_failed = radarr_record(
+        download_id="HASH-DUNE-ERR",
+        messages=[raw_movie_err],
+        tracked_state="importFailed",
+        status="completed",
+    )
+
+    ep1_importing = sonarr_record(download_id="HASH-SEV-EP1", status="completed")
+    ep1_importing["id"] = 301
+    ep1_importing["episode"] = {"seasonNumber": 2, "episodeNumber": 1}
+    ep1_importing["trackedDownloadStatus"] = "ok"
+    ep1_importing["trackedDownloadState"] = "importPending"
+    ep1_importing["statusMessages"] = []
+
+    ep2_no_space = sonarr_record(download_id="HASH-SEV-EP2", status="completed")
+    ep2_no_space["id"] = 302
+    ep2_no_space["episode"] = {"seasonNumber": 2, "episodeNumber": 2}
+    ep2_no_space["trackedDownloadStatus"] = "warning"
+    ep2_no_space["trackedDownloadState"] = "importBlocked"
+    ep2_no_space["statusMessages"] = [{"title": "x", "messages": [raw_show_err]}]
+
+    mock_upstreams(
+        torrents=[],
+        radarr_queue=[movie_failed],
+        sonarr_queue=[ep1_importing, ep2_no_space],
+    )
+    respx.get(f"{MOCK_RADARR_URL}/api/v3/movie").respond(200, json=[])
+    respx.get(f"{MOCK_SONARR_URL}/api/v3/series").respond(200, json=[])
+
+    # Non-admin sees severe error immediately on both rows, with no stuck_detail key.
+    client.cookies.set(COOKIE_NAME, issue_session(viewer.id))
+    viewer_rows = client.get("/api/requests/me").json()["requests"]
+    v_dune = next(r for r in viewer_rows if r["title"] == "Dune: Part Two")
+    v_sev = next(r for r in viewer_rows if r["id"] == "wl-rk-sev")
+
+    assert v_dune["status"] == "stuck"
+    assert v_dune["stuck_reason"] == health.IMPORT_FAILED
+    assert isinstance(v_dune["stuck_for_seconds"], int)
+    assert "stuck_detail" not in v_dune
+
+    assert v_sev["status"] == "stuck"
+    assert v_sev["stuck_reason"] == health.NO_SPACE
+    assert isinstance(v_sev["stuck_for_seconds"], int)
+    assert "stuck_detail" not in v_sev
+
+    # Admin receives stuck_detail on both RequestAudit queue-fallback and watchlist rows.
+    client.cookies.set(COOKIE_NAME, issue_session(owner.id))
+    owner_rows = client.get("/api/requests/me").json()["requests"]
+    o_dune = next(r for r in owner_rows if r["title"] == "Dune: Part Two")
+    o_sev = next(r for r in owner_rows if r["id"] == "wl-rk-sev")
+
+    assert o_dune["status"] == "stuck"
+    assert o_dune["stuck_reason"] == health.IMPORT_FAILED
+    assert o_dune["stuck_detail"] == raw_movie_err
+
+    assert o_sev["status"] == "stuck"
+    assert o_sev["stuck_reason"] == health.NO_SPACE
+    assert o_sev["stuck_detail"] == raw_show_err
+
