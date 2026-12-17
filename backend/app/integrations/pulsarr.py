@@ -556,24 +556,71 @@ async def resolve_pulsarr_user_id(user: User) -> str | None:
     return None
 
 
-async def ensure_pulsarr_user_id(user: User, session: Session) -> str | None:
+async def ensure_pulsarr_user_id(
+    user: User,
+    session: Session | None = None,
+    *,
+    session_factory: Any = None,
+) -> str | None:
     """Resolve and persist `user.pulsarr_user_id` lazily if missing."""
     if getattr(user, "pulsarr_user_id", None):
         return str(user.pulsarr_user_id)
     pid = await resolve_pulsarr_user_id(user)
     if not pid:
         return None
-    try:
-        user.pulsarr_user_id = pid
-        session.add(user)
-        session.commit()
-        return user.pulsarr_user_id
-    except Exception as exc:  # noqa: BLE001 - best-effort user resolution
-        log.warning("Could not persist Pulsarr user id for %s: %s", getattr(user, "username", "?"), exc)
+    if session is not None:
         try:
-            session.rollback()
-        except Exception:  # noqa: BLE001
-            pass
+            user.pulsarr_user_id = pid
+            session.add(user)
+            session.commit()
+            return user.pulsarr_user_id
+        except Exception as exc:  # noqa: BLE001 - best-effort user resolution
+            log.warning(
+                "Could not persist Pulsarr user id for %s: %s",
+                getattr(user, "username", "?"),
+                exc,
+            )
+            try:
+                session.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+        return None
+
+    from sqlmodel import Session as SQLModelSession
+
+    from app.db import engine
+    from app.models import User as UserModel
+
+    cm = (
+        session_factory()
+        if session_factory is not None
+        else SQLModelSession(engine, expire_on_commit=False)
+    )
+    with cm as own_session:
+        try:
+            user.pulsarr_user_id = pid
+            db_user = (
+                own_session.get(UserModel, user.id)
+                if getattr(user, "id", None) is not None
+                else None
+            )
+            if db_user is not None:
+                db_user.pulsarr_user_id = pid
+                own_session.add(db_user)
+            else:
+                own_session.add(user)
+            own_session.commit()
+            return user.pulsarr_user_id
+        except Exception as exc:  # noqa: BLE001 - best-effort user resolution
+            log.warning(
+                "Could not persist Pulsarr user id for %s: %s",
+                getattr(user, "username", "?"),
+                exc,
+            )
+            try:
+                own_session.rollback()
+            except Exception:  # noqa: BLE001
+                pass
     return None
 
 

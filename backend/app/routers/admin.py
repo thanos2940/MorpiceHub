@@ -632,10 +632,16 @@ async def admin_reject_request(
 @router.get("/quotas")
 async def admin_quotas(
     _: User = Depends(require_admin),
-    session: Session = Depends(get_session),
+    session: Session | None = Depends(get_session),
 ) -> dict[str, Any]:
     """Per-user Pulsarr quota meters and pending-held counts across registered users."""
-    db_users = session.exec(select(User).order_by(col(User.username))).all()
+    if session is None:
+        from app.db import engine
+
+        with Session(engine, expire_on_commit=False) as short_session:
+            db_users = short_session.exec(select(User).order_by(col(User.username))).all()
+    else:
+        db_users = session.exec(select(User).order_by(col(User.username))).all()
     if not pulsarr.configured:
         return {
             "configured": False,
@@ -669,17 +675,33 @@ async def admin_quotas(
                     val = str(pu.get(field_name) or "").strip().lower()
                     if val:
                         by_name.setdefault(val, str(pu["id"]))
-            changed = False
+            updated_users: list[User] = []
             for u in unmapped:
                 matched_id = by_uuid.get((u.plex_uuid or "").strip().lower()) or by_name.get(
                     (u.username or "").strip().lower()
                 )
                 if matched_id:
                     u.pulsarr_user_id = matched_id
-                    session.add(u)
-                    changed = True
-            if changed:
-                session.commit()
+                    updated_users.append(u)
+            if updated_users:
+                if session is None:
+                    from app.db import engine
+
+                    with Session(engine, expire_on_commit=False) as short_session:
+                        for u in updated_users:
+                            db_u = (
+                                short_session.get(User, u.id)
+                                if u.id is not None
+                                else None
+                            )
+                            if db_u is not None:
+                                db_u.pulsarr_user_id = u.pulsarr_user_id
+                                short_session.add(db_u)
+                        short_session.commit()
+                else:
+                    for u in updated_users:
+                        session.add(u)
+                    session.commit()
         except Exception as exc:  # noqa: BLE001
             log.warning("Could not refresh Pulsarr user mappings: %s", exc)
 
