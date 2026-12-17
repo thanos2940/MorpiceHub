@@ -32,6 +32,9 @@ export default {
           3: "rgb(255 246 236 / 0.13)",
           solid: "#1d1a18",
           "solid-2": "#2a2623",
+          bubble: "#443026", // user chat message bubble fill
+          composer: "#1b1816", // active chat composer shell fill
+          pill: "#231f1c", // opaque chat thinking pill fill
         },
         label: {
           DEFAULT: "#ebe5de", // label
@@ -50,16 +53,26 @@ export default {
           active: "#c97f50", // active press state for filled accent controls
           text: "#eba676", // tinted text and glyphs on dark
           on: "#24170f", // text sitting on an accent fill (6.8:1)
+          "grad-from": "#f0b58a", // warm amber gradient highlight stop (send buttons)
+          "grad-to": "#c9763f", // deep amber gradient shadow stop (send buttons)
+          glow: "#f0c090", // luminous progress bar tail stop
+        },
+        headline: {
+          from: "#fff5ec", // warm cream headline gradient start
+          via: "#f3c39c", // warm peach headline gradient midpoint
+          to: "#d9a6c4", // muted rose headline gradient end
         },
         // Status hues, desaturated so a screen full of them still rests the eye.
         positive: "#92c7a4",
         warning: "#dfbb77",
         danger: {
           DEFAULT: "#e3958f",
+          text: "#f0a9a3", // tinted danger text on nested dark surfaces (>= 4.5:1 AA)
           on: "#2a1614", // text sitting on a danger fill
         },
         info: "#96b6dd",
         violet: "#b1a7e3",
+        teal: "#86c5bf",
         // Control surfaces for segmented thumbs, toggle switch knobs, borders, and focus rings.
         control: {
           thumb: "#5a4c41",
@@ -82,6 +95,7 @@ export default {
           400: "#917761",
         },
         tangerine: {
+          DEFAULT: "#f27212", // Plex Radiant Tangerine
           950: "#431407",
           900: "#7c2d12",
           800: "#9a3412",
@@ -255,15 +269,11 @@ export default {
       keyframes: {
         "fade-up": {
           from: { opacity: "0", transform: "translateY(12px)" },
-          to: { opacity: "1", transform: "translateY(0)" },
+          to: { opacity: "1", transform: "none" },
         },
         "fade-down": {
           from: { opacity: "0", transform: "translateY(-10px)" },
-          to: { opacity: "1", transform: "translateY(0)" },
-        },
-        "slide-up-sheet": {
-          from: { transform: "translateY(100%)" },
-          to: { transform: "translateY(0)" },
+          to: { opacity: "1", transform: "none" },
         },
         "fade-in": {
           from: { opacity: "0" },
@@ -271,11 +281,7 @@ export default {
         },
         "scale-in": {
           from: { opacity: "0", transform: "scale(0.94)" },
-          to: { opacity: "1", transform: "scale(1)" },
-        },
-        "bubble-in": {
-          "0%": { opacity: "0", transform: "scale(0.97) translateY(6px)" },
-          "100%": { opacity: "1", transform: "scale(1) translateY(0)" },
+          to: { opacity: "1", transform: "none" },
         },
         "pulse-soft": {
           "0%, 100%": { opacity: "0.35" },
@@ -360,12 +366,10 @@ export default {
         },
       },
       animation: {
-        "fade-up": "fade-up 0.45s cubic-bezier(0.16, 1, 0.3, 1) both",
-        "fade-down": "fade-down 0.4s cubic-bezier(0.16, 1, 0.3, 1) both",
-        "slide-up-sheet": "slide-up-sheet 0.5s cubic-bezier(0.32, 0.72, 0, 1) both",
-        "fade-in": "fade-in 0.35s cubic-bezier(0.32, 0.72, 0, 1) both",
-        "scale-in": "scale-in 0.4s cubic-bezier(0.16, 1, 0.3, 1) both",
-        "bubble-in": "bubble-in 0.42s cubic-bezier(0.16, 1, 0.3, 1) both",
+        "fade-up": "fade-up 0.45s cubic-bezier(0.16, 1, 0.3, 1) backwards",
+        "fade-down": "fade-down 0.4s cubic-bezier(0.16, 1, 0.3, 1) backwards",
+        "fade-in": "fade-in 0.35s cubic-bezier(0.32, 0.72, 0, 1) backwards",
+        "scale-in": "scale-in 0.4s cubic-bezier(0.16, 1, 0.3, 1) backwards",
         "pulse-soft": "pulse-soft 2.2s cubic-bezier(0.4, 0, 0.6, 1) infinite",
         shimmer: "shimmer 2.5s ease-in-out infinite",
         // Entrances fill `backwards` only: once finished they leave no
@@ -384,7 +388,7 @@ export default {
         "dialog-in": "dialog-in 0.3s cubic-bezier(0.22, 1, 0.36, 1) backwards",
         "dialog-out": "dialog-out 0.2s cubic-bezier(0.32, 0.72, 0, 1) both",
         "fade-out": "fade-out 0.25s cubic-bezier(0.32, 0.72, 0, 1) both",
-        "banner-in": "banner-in 0.5s cubic-bezier(0.32, 0.72, 0, 1) both",
+        "banner-in": "banner-in 0.5s cubic-bezier(0.32, 0.72, 0, 1) backwards",
         "stagger-in": "stagger-in 0.32s cubic-bezier(0.22, 1, 0.36, 1) backwards",
         "toast-in": "toast-in 0.32s cubic-bezier(0.16, 1, 0.3, 1) backwards",
         "toast-out": "toast-out 0.24s cubic-bezier(0.32, 0.72, 0, 1) both",

@@ -560,3 +560,256 @@ async def test_execute_confirmation_non_admin_missing_handler_and_retry_release(
     assert second["message"] == "Succeeded on retry"
     # After success, token is consumed.
     assert pending.claim(retry_tok, owner.id) is None
+
+
+# ---------------------------------------------------------------------------
+# Terminal failure handling, rollback, quota preservation, confirmation guard
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_run_turn_all_models_fail_rolls_back_preserves_quota_and_interaction_id(
+    viewer, db, monkeypatch
+):
+    from sqlmodel import select
+
+    from app.models import Message, RateLimitEvent
+
+    conv = Conversation(
+        user_id=viewer.id,
+        title="New conversation",
+        gemini_interaction_id="int_prior_valid",
+    )
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+    conv_id = conv.id
+
+    async def fake_stream(**kwargs):
+        yield Event(kind="error", text="assistant_error")
+
+    monkeypatch.setattr(gemini, "stream", fake_stream)
+
+    events = [
+        ev
+        async for ev in run_turn(
+            ToolContext(user=viewer, session=db), conv, "hello there"
+        )
+    ]
+
+    assert events == [{"type": "error", "code": "assistant_error"}]
+
+    db.expire_all()
+    reloaded = db.get(Conversation, conv_id)
+    assert reloaded is not None
+    assert reloaded.gemini_interaction_id == "int_prior_valid"
+    assert db.exec(select(RateLimitEvent)).all() == []
+    assert db.exec(select(Message).where(Message.conversation_id == conv_id)).all() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_status",
+    ["failed", "cancelled", "incomplete", "budget_exceeded", "unknown"],
+)
+async def test_run_turn_rejects_non_healthy_complete_status_in_primary_loop(
+    viewer, db, monkeypatch, bad_status
+):
+    from sqlmodel import select
+
+    from app.models import Message, RateLimitEvent
+
+    conv = Conversation(
+        user_id=viewer.id,
+        title="Existing conversation",
+        gemini_interaction_id="int_prior_valid",
+    )
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+    conv_id = conv.id
+
+    async def fake_stream(**kwargs):
+        yield Event(
+            kind="complete",
+            result=InteractionResult(
+                interaction_id="int_failed_should_not_save",
+                status=bad_status,
+            ),
+        )
+
+    monkeypatch.setattr(gemini, "stream", fake_stream)
+
+    events = [
+        ev
+        async for ev in run_turn(
+            ToolContext(user=viewer, session=db), conv, "any updates?"
+        )
+    ]
+
+    assert events == [{"type": "error", "code": "assistant_error"}]
+
+    db.expire_all()
+    reloaded = db.get(Conversation, conv_id)
+    assert reloaded is not None
+    assert reloaded.gemini_interaction_id == "int_prior_valid"
+    assert db.exec(select(RateLimitEvent)).all() == []
+    assert db.exec(select(Message).where(Message.conversation_id == conv_id)).all() == []
+
+
+@pytest.mark.asyncio
+async def test_run_turn_rejects_non_healthy_complete_status_in_wrap_up_pass(
+    viewer, db, monkeypatch
+):
+    from sqlmodel import select
+
+    from app.models import Message, RateLimitEvent
+
+    async def ok_read(ctx, step: int = 0):
+        return {"step": step}
+
+    monkeypatch.setitem(loop_module.READ_HANDLERS, "get_server_load", ok_read)
+
+    conv = Conversation(
+        user_id=viewer.id,
+        title="Wrap-up failure",
+        gemini_interaction_id="int_prior_valid",
+    )
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+    conv_id = conv.id
+
+    call_counter = 0
+
+    async def fake_stream(**kwargs):
+        nonlocal call_counter
+        call_counter += 1
+        if kwargs["tools"] is None:
+            yield Event(
+                kind="complete",
+                result=InteractionResult(
+                    interaction_id="int_bad_wrap",
+                    status="failed",
+                ),
+            )
+            return
+        yield Event(
+            kind="complete",
+            result=InteractionResult(
+                interaction_id=f"int_r_{call_counter}",
+                status="requires_action",
+                function_calls=[
+                    FunctionCall(
+                        id=f"c_{call_counter}",
+                        name="get_server_load",
+                        arguments={"step": call_counter},
+                    )
+                ],
+            ),
+        )
+
+    monkeypatch.setattr(gemini, "stream", fake_stream)
+
+    events = [
+        ev
+        async for ev in run_turn(
+            ToolContext(user=viewer, session=db), conv, "check everything"
+        )
+    ]
+
+    assert call_counter == MAX_TOOL_ROUNDS + 1
+    assert events[-1] == {"type": "error", "code": "assistant_error"}
+    assert not any(ev.get("type") == "done" for ev in events)
+
+    db.expire_all()
+    reloaded = db.get(Conversation, conv_id)
+    assert reloaded is not None
+    assert reloaded.gemini_interaction_id == "int_prior_valid"
+    assert db.exec(select(RateLimitEvent)).all() == []
+    assert db.exec(select(Message).where(Message.conversation_id == conv_id)).all() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_mode", ["error_event", "non_healthy_complete"])
+async def test_run_turn_post_confirmation_synthesis_failure_keeps_card_and_clears_interaction_id(
+    owner, db, monkeypatch, failure_mode
+):
+    async def fake_prep(ctx, request_id: str, decision: str):
+        return {
+            "confirmation": {
+                "kind": "admin_review_pulsarr_approval",
+                "request_id": request_id,
+                "decision": decision,
+                "title": "Dune",
+            },
+            "confirm_button_label": "Approve",
+        }
+
+    monkeypatch.setitem(
+        loop_module.PREPARE_HANDLERS, "admin_review_pulsarr_approval", fake_prep
+    )
+
+    owner.locale = "en"
+    conv = Conversation(
+        user_id=owner.id,
+        title="Confirm synth fail",
+        gemini_interaction_id="int_prior_valid",
+    )
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+    conv_id = conv.id
+
+    turn = 0
+
+    async def fake_stream(**kwargs):
+        nonlocal turn
+        turn += 1
+        if turn == 1:
+            yield Event(
+                kind="complete",
+                result=InteractionResult(
+                    interaction_id="int_conf_1",
+                    status="requires_action",
+                    function_calls=[
+                        FunctionCall(
+                            id="c_conf",
+                            name="admin_review_pulsarr_approval",
+                            arguments={"request_id": "10", "decision": "approve"},
+                        )
+                    ],
+                ),
+            )
+            return
+        if failure_mode == "error_event":
+            yield Event(kind="error", text="assistant_error")
+        else:
+            yield Event(
+                kind="complete",
+                result=InteractionResult(
+                    interaction_id="int_bad_post_confirm",
+                    status="failed",
+                ),
+            )
+
+    monkeypatch.setattr(gemini, "stream", fake_stream)
+
+    events = [
+        ev
+        async for ev in run_turn(
+            ToolContext(user=owner, session=db), conv, "approve request 10"
+        )
+    ]
+
+    assert any(ev.get("type") == "confirmation" for ev in events)
+    assert not any(ev.get("type") == "error" for ev in events)
+    assert events[-1].get("type") == "done"
+    text = "".join(ev["text"] for ev in events if ev.get("type") == "text")
+    assert 'tap "Approve"' in text
+
+    db.expire_all()
+    reloaded = db.get(Conversation, conv_id)
+    assert reloaded is not None
+    assert reloaded.gemini_interaction_id is None
+

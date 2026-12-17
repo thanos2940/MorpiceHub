@@ -321,6 +321,78 @@ async def test_nothing_redoable_means_no_retranslation_card(viewer, db, fake_omn
     output = await loop_module._dispatch(
         ctx, "request_subtitles", {"title": "Severance", "season": 1, "retranslate": True})
     assert "confirmation" not in output and output["nothing_to_redo"] is True
+    assert output["total_episodes"] == 1
+    assert output["status_counts"] == {"available": 1}
+    assert "episodes_truncated" not in output
+
+
+async def test_prepare_request_subtitles_early_exits_cap_and_prioritize_episodes(
+    viewer, db, fake_omnisub
+):
+    # 10 episodes with nothing retranslatable: 6 available(no redo), 2 unavailable, 1 in_progress, 1 requestable
+    episodes_no_redo = [
+        _episode(i, "available", detail=f"ep{i}.el.srt", origin="other", retranslatable=False)
+        for i in range(1, 7)
+    ] + [
+        _episode(7, "unavailable", detail="no_english_source"),
+        _episode(8, "unavailable", detail="no_english_source"),
+        _episode(9, "in_progress", detail="translating"),
+        _episode(10, "requestable", source="sidecar"),
+    ]
+    fake_omnisub["lookup"] = {**LOOKUP, "episodes": episodes_no_redo}
+    ctx = ToolContext(user=viewer, session=db)
+
+    redo_out = await loop_module._dispatch(
+        ctx, "request_subtitles", {"title": "Severance", "season": 1, "retranslate": True}
+    )
+    assert redo_out["nothing_to_redo"] is True
+    assert redo_out["total_episodes"] == 10
+    assert redo_out["status_counts"] == {
+        "available": 6,
+        "requestable": 1,
+        "in_progress": 1,
+        "unavailable": 2,
+    }
+    assert redo_out["episodes_truncated"] is True
+    assert len(redo_out["episodes"]) == 6
+    assert redo_out["episodes"][0]["status"] == "in_progress"
+    assert redo_out["episodes"][1]["status"] == "unavailable"
+    assert redo_out["episodes"][2]["status"] == "unavailable"
+    assert redo_out["episodes"][3]["status"] == "requestable"
+    assert redo_out["reasons"]
+
+    # 10 episodes with nothing requestable: 7 available (2 redoable), 2 unavailable, 1 in_progress
+    episodes_no_req = [
+        _episode(i, "available", detail=f"ep{i}.el.srt", origin="other", retranslatable=False)
+        for i in range(1, 6)
+    ] + [
+        _episode(6, "available", detail="ep6.el.srt", origin="other", retranslatable=True),
+        _episode(7, "available", detail="ep7.el.srt", origin="omnisub", retranslatable=True),
+        _episode(8, "unavailable", detail="no_english_source"),
+        _episode(9, "unavailable", detail="no_english_source"),
+        _episode(10, "in_progress", detail="queued"),
+    ]
+    fake_omnisub["lookup"] = {**LOOKUP, "episodes": episodes_no_req}
+
+    req_out = await loop_module._dispatch(
+        ctx, "request_subtitles", {"title": "Severance", "season": 1}
+    )
+    assert req_out["nothing_to_request"] is True
+    assert req_out["already_available"] is True
+    assert req_out["can_redo"] is True
+    assert req_out["total_episodes"] == 10
+    assert req_out["status_counts"] == {
+        "available": 7,
+        "in_progress": 1,
+        "unavailable": 2,
+    }
+    assert req_out["episodes_truncated"] is True
+    assert len(req_out["episodes"]) == 6
+    assert req_out["episodes"][0]["status"] == "in_progress"
+    assert req_out["episodes"][1]["status"] == "unavailable"
+    assert req_out["episodes"][2]["status"] == "unavailable"
+    assert req_out["episodes"][3]["can_redo"] is True
+    assert req_out["reasons"]
 
 
 async def test_a_retranslation_is_not_a_duplicate_of_a_normal_request(viewer, db, fake_omnisub):
@@ -412,14 +484,14 @@ async def test_check_subtitles_reports_origin_and_my_waiting_requests(viewer, db
 
 
 def test_greek_time_follows_the_eu_summer_rule():
-    from datetime import datetime, timezone
+    from datetime import UTC, datetime
 
-    assert subtitles.athens(datetime(2026, 7, 1, 12, tzinfo=timezone.utc)).hour == 15
-    assert subtitles.athens(datetime(2026, 1, 1, 12, tzinfo=timezone.utc)).hour == 14
+    assert subtitles.athens(datetime(2026, 7, 1, 12, tzinfo=UTC)).hour == 15
+    assert subtitles.athens(datetime(2026, 1, 1, 12, tzinfo=UTC)).hour == 14
     # The switch: last Sunday of October 2026 is the 25th, at 01:00 UTC.
-    assert subtitles.athens(datetime(2026, 10, 25, 0, 59, tzinfo=timezone.utc)).hour == 3
-    assert subtitles.athens(datetime(2026, 10, 25, 1, 0, tzinfo=timezone.utc)).hour == 3
-    assert subtitles.athens(datetime(2026, 10, 25, 1, 0, tzinfo=timezone.utc)).minute == 0
+    assert subtitles.athens(datetime(2026, 10, 25, 0, 59, tzinfo=UTC)).hour == 3
+    assert subtitles.athens(datetime(2026, 10, 25, 1, 0, tzinfo=UTC)).hour == 3
+    assert subtitles.athens(datetime(2026, 10, 25, 1, 0, tzinfo=UTC)).minute == 0
 
 
 async def test_check_subtitles_without_omnisub_points_at_the_guides(viewer, db):

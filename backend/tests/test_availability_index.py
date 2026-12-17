@@ -321,3 +321,176 @@ def test_per_season_get_monitored_and_fallback():
     assert index.get_monitored("", media_type="show", season=2, tvdb_id=371980) is False
     # Series without seasons payload falls back to series-level monitored (False).
     assert index.get_monitored("Sherlock", year=2010, media_type="show", season=1) is False
+
+
+def test_series_and_per_season_completeness_in_index():
+    """_AvailabilityIndex distinguishes playable files (`has`) from series/season completeness (`is_complete`)."""
+    index = _AvailabilityIndex()
+    index.add(
+        "Severance",
+        2022,
+        "show",
+        has_file=True,
+        monitored=True,
+        tvdb_id=371980,
+        is_complete=False,
+        seasons=[
+            {
+                "seasonNumber": 1,
+                "monitored": True,
+                "statistics": {"episodeFileCount": 9, "episodeCount": 9, "totalEpisodeCount": 9},
+            },
+            {
+                "seasonNumber": 2,
+                "monitored": True,
+                "statistics": {"episodeFileCount": 2, "episodeCount": 10, "totalEpisodeCount": 10},
+            },
+            {
+                "seasonNumber": 3,
+                "monitored": True,
+                "statistics": {"episodeFileCount": 0, "episodeCount": 0, "totalEpisodeCount": 8},
+            },
+        ],
+    )
+    index.add(
+        "Chernobyl",
+        2019,
+        "show",
+        has_file=True,
+        monitored=True,
+        tvdb_id=360893,
+        is_complete=True,
+    )
+    index.add("Dune: Part Two", 2024, "movie", has_file=True, tmdb_id=693134)
+    index.add("Dune: Messiah", 2026, "movie", has_file=False, tmdb_id=999111)
+
+    # Partial show: playable file exists, but series is not complete.
+    assert index.has("Severance", year=2022, media_type="show") is True
+    assert index.is_complete("Severance", year=2022, media_type="show") is False
+    assert index.is_complete("Severance", year=2022, media_type="show", season=1) is True
+    assert index.is_complete("Severance", year=2022, media_type="show", season=2) is False
+    assert index.is_complete("Severance", year=2022, media_type="show", season=3) is False
+    # Unlisted season falls back to series-level completeness (False).
+    assert index.is_complete("Severance", year=2022, media_type="show", season=4) is False
+    # Canonical TVDB lookup respects season completeness.
+    assert index.is_complete("", media_type="show", season=1, tvdb_id=371980) is True
+    assert index.is_complete("", media_type="show", season=2, tvdb_id=371980) is False
+
+    # Complete show and binary movie behavior.
+    assert index.is_complete("Chernobyl", year=2019, media_type="show") is True
+    assert index.is_complete("Dune: Part Two", year=2024, media_type="movie") is True
+    assert index.is_complete("Dune: Messiah", year=2026, media_type="movie") is False
+
+
+@pytest.mark.asyncio
+async def test_build_availability_index_populates_series_and_season_completeness(monkeypatch):
+    """build_availability_index derives completeness from existing Sonarr statistics without extra calls."""
+    from app.integrations.arr import radarr, sonarr
+    from app.routers.requests import build_availability_index
+
+    build_availability_index.cache_clear()
+
+    async def fake_movies():
+        return [{"title": "Oppenheimer", "year": 2023, "tmdbId": 872585, "hasFile": True, "monitored": True}]
+
+    async def fake_series():
+        return [
+            {
+                "title": "Severance",
+                "year": 2022,
+                "tvdbId": 371980,
+                "monitored": True,
+                "statistics": {"episodeFileCount": 9, "episodeCount": 19, "totalEpisodeCount": 19},
+                "seasons": [
+                    {
+                        "seasonNumber": 1,
+                        "monitored": True,
+                        "statistics": {"episodeFileCount": 9, "episodeCount": 9},
+                    },
+                    {
+                        "seasonNumber": 2,
+                        "monitored": True,
+                        "statistics": {"episodeFileCount": 0, "episodeCount": 10},
+                    },
+                ],
+            },
+            {
+                "title": "Chernobyl",
+                "year": 2019,
+                "tvdbId": 360893,
+                "monitored": True,
+                "statistics": {"episodeFileCount": 5, "episodeCount": 5, "totalEpisodeCount": 5},
+                "seasons": [
+                    {
+                        "seasonNumber": 1,
+                        "monitored": True,
+                        "statistics": {"episodeFileCount": 5, "episodeCount": 5},
+                    }
+                ],
+            },
+        ]
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_library_movies", fake_movies)
+    monkeypatch.setattr(sonarr, "get_library_series", fake_series)
+
+    index = await build_availability_index()
+    assert index.has("Severance", year=2022, media_type="show") is True
+    assert index.is_complete("Severance", year=2022, media_type="show") is False
+    assert index.is_complete("Severance", year=2022, media_type="show", season=1) is True
+    assert index.is_complete("Severance", year=2022, media_type="show", season=2) is False
+    assert index.is_complete("Chernobyl", year=2019, media_type="show") is True
+    assert index.is_complete("Oppenheimer", year=2023, media_type="movie") is True
+
+
+@pytest.mark.asyncio
+async def test_is_media_complete_skips_plex_fallback_for_incomplete_sonarr_show(monkeypatch):
+    """Incomplete Sonarr shows must not fall back to Plex (which matches partial shows on disk)."""
+    from app.integrations.plex import plex
+    from app.routers.requests import is_media_complete_on_server
+
+    plex_calls: list[str] = []
+
+    async def fake_search(query: str, limit: int = 5):
+        plex_calls.append(query)
+        return [
+            {"title": "Severance", "year": 2022, "media_type": "show"},
+            {"title": "Unmanaged Show", "year": 2020, "media_type": "show"},
+        ]
+
+    monkeypatch.setattr(plex, "base_url", "http://plex-test:32400")
+    monkeypatch.setattr(plex, "token", "test-token")
+    monkeypatch.setattr(plex, "search", fake_search)
+
+    index = _AvailabilityIndex()
+    index.add(
+        "Severance",
+        2022,
+        "show",
+        has_file=True,
+        monitored=True,
+        tvdb_id=371980,
+        is_complete=False,
+        seasons=[
+            {"seasonNumber": 1, "monitored": True, "statistics": {"episodeFileCount": 9, "episodeCount": 9}},
+            {"seasonNumber": 2, "monitored": True, "statistics": {"episodeFileCount": 0, "episodeCount": 10}},
+        ],
+    )
+
+    # Playable check still returns True (for Plex deep links).
+    assert await is_media_available_on_server("Severance", 2022, "show", index=index) is True
+
+    # Completeness check returns False and NEVER consults Plex for a Sonarr-managed incomplete show.
+    assert await is_media_complete_on_server("Severance", 2022, "show", index=index) is False
+    assert await is_media_complete_on_server("Severance", 2022, "show", index=index, season=2) is False
+    assert plex_calls == []
+
+    # Complete season returns True without consulting Plex.
+    assert await is_media_complete_on_server("Severance", 2022, "show", index=index, season=1) is True
+    assert plex_calls == []
+
+    # Unmanaged show not in Sonarr still falls back to Plex.
+    assert await is_media_complete_on_server("Unmanaged Show", 2020, "show", index=index) is True
+    assert plex_calls == ["Unmanaged Show"]
+

@@ -247,7 +247,9 @@ class PlexClient(ServiceClient):
                 f"{base}/diagnostics/logs",
                 headers=self._headers(),
             )
-        except Exception as exc:  # noqa: BLE001 - transport errors vary by client
+        except IntegrationError:
+            raise
+        except Exception as exc:  # transport errors vary by client
             raise IntegrationError(
                 self.name,
                 format_transport_error(exc, prefix="log download failed"),
@@ -266,10 +268,15 @@ class PlexClient(ServiceClient):
 
         return await asyncio.to_thread(_extract_server_log_tail, blob, max_bytes, self.name)
 
+    @async_ttl_cache(ttl=TTL_METADATA)
+    async def show_leaves(self, show_key: str) -> list[dict]:
+        """All episode leaf metadata entries for a show (cached 5 min)."""
+        payload = await self.get(f"/library/metadata/{show_key}/allLeaves")
+        return list(((payload or {}).get("MediaContainer") or {}).get("Metadata") or [])
+
     async def episode_keys(self, show_key: str, season: int, episodes: list[int]) -> list[str]:
         """Rating keys of specific episodes of a show in the local library."""
-        payload = await self.get(f"/library/metadata/{show_key}/allLeaves")
-        leaves = ((payload or {}).get("MediaContainer") or {}).get("Metadata") or []
+        leaves = await self.show_leaves(show_key)
         wanted = set(episodes)
         return [
             str(leaf["ratingKey"])
@@ -304,7 +311,7 @@ class PlexClient(ServiceClient):
             f"/details?key=%2Flibrary%2Fmetadata%2F{rating_key}"
         )
 
-    @async_ttl_cache(ttl=TTL_METADATA)
+    @async_ttl_cache(ttl=TTL_METADATA, cache_none=False)
     async def get_metadata(self, rating_key: str) -> dict | None:
         """Fetch library item metadata by ratingKey (cached 5 min)."""
         if not self.configured or not rating_key:

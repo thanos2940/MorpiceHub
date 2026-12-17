@@ -399,14 +399,23 @@ async def test_prepare_contact_owner_includes_pending_user_message_without_uncom
 async def test_abort_after_confirmation_clears_interaction_id_in_short_lived_session(
     viewer, db, monkeypatch
 ):
-    """Aborting after a confirmation card clears gemini_interaction_id in SQLite."""
+    """Aborting mid-turn while awaiting function results clears gemini_interaction_id in SQLite."""
     viewer_id = viewer.id
+    existing = Conversation(
+        user_id=viewer_id,
+        title="Prior chat",
+        gemini_interaction_id="int_prior_0",
+    )
+    db.add(existing)
     db.commit()
+    conv_id = existing.id
     db.close()
 
     with Session(app_engine, expire_on_commit=False) as s:
         detached_user = s.get(User, viewer_id)
+        detached_conv = s.get(Conversation, conv_id)
     assert detached_user is not None
+    assert detached_conv is not None
 
     async def fake_prepare(ctx: ToolContext, summary: str):
         return {
@@ -449,8 +458,8 @@ async def test_abort_after_confirmation_clears_interaction_id_in_short_lived_ses
 
     monkeypatch.setattr(gemini, "stream", fake_stream)
 
-    ctx = ToolContext(user=detached_user, session=None)
-    gen = run_turn(ctx, None, "Please contact owner")
+    ctx = ToolContext(user=detached_user, session=None, conversation_id=conv_id)
+    gen = run_turn(ctx, detached_conv, "Please contact owner")
     seen_types: list[str] = []
     async for ev in gen:
         seen_types.append(ev["type"])
@@ -458,9 +467,11 @@ async def test_abort_after_confirmation_clears_interaction_id_in_short_lived_ses
             await gen.aclose()
             break
 
-    assert "confirmation" in seen_types
+    assert "confirmation" not in seen_types
+    assert app_engine.pool.checkedout() == 0
     with Session(app_engine, expire_on_commit=False) as s:
-        conv = s.exec(select(Conversation)).one()
+        conv = s.get(Conversation, conv_id)
+        assert conv is not None
         assert conv.gemini_interaction_id is None
 
 

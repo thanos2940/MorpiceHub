@@ -81,14 +81,14 @@ def _ensure_static_dir() -> None:
 
 _ensure_static_dir()
 
-import pytest  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
-from sqlmodel import Session, SQLModel  # noqa: E402
+import pytest
+from fastapi.testclient import TestClient
+from sqlmodel import Session, SQLModel
 
-from app.db import engine  # noqa: E402
-from app.main import app  # noqa: E402
-from app.models import Role, User  # noqa: E402
-from app.security import COOKIE_NAME, issue_session  # noqa: E402
+from app.db import engine
+from app.main import app
+from app.models import Role, User
+from app.security import COOKIE_NAME, issue_session
 
 
 @pytest.fixture(autouse=True)
@@ -115,6 +115,7 @@ def fresh_upstream_caches():
     from app.routers.requests import (
         _matches_title,
         _normalize_title,
+        _resolve_plex_url,
         _title_tokens,
         build_availability_index,
     )
@@ -137,17 +138,22 @@ def fresh_upstream_caches():
         _probe_integrations,
         _compute_playback_checkup,
         build_availability_index,
+        _resolve_plex_url,
         maintainerr.get_leaving_soon,
         plex.search,
         plex.get_metadata,
+        plex.show_leaves,
         tautulli.get_stream_data,
         qbittorrent.get_transfer_info,
         qbittorrent.get_torrents,
+        pulsarr.get_approval_stats,
+        radarr.get_health,
         radarr.get_queue,
         radarr.get_tags,
         radarr.get_library_movies,
         radarr.get_by_external_id,
         radarr.lookup,
+        sonarr.get_health,
         sonarr.get_queue,
         sonarr.get_tags,
         sonarr.get_library_series,
@@ -163,6 +169,8 @@ def fresh_upstream_caches():
 
         for entry in cached:
             entry.cache_clear()
+        pulsarr._clear_approval_caches()
+        pulsarr.list_users.cache_clear()
         for svc in clients:
             svc.breaker.reset()
         gemini_client.clear_google_search_capability_cache()

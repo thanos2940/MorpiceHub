@@ -196,6 +196,7 @@ class TestNonInjectionInvariantMatrix:
             return True
 
         monkeypatch.setattr("app.routers.requests.is_media_available_on_server", fake_is_avail)
+        monkeypatch.setattr("app.routers.requests.is_media_complete_on_server", fake_is_avail)
 
         client.cookies.set(COOKIE_NAME, issue_session(test_user.id))
         payload = {

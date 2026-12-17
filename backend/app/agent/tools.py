@@ -14,6 +14,11 @@ Two properties hold across every viewer declaration here:
 
 from __future__ import annotations
 
+from app.integrations.arr import radarr, sonarr
+from app.integrations.maintainerr import maintainerr
+from app.integrations.omnisub import omnisub
+from app.integrations.pulsarr import pulsarr
+from app.integrations.qbittorrent import qbittorrent
 from app.models import Role, User
 
 VIEWER_WRITE_TOOLS = {
@@ -504,11 +509,48 @@ ADMIN_TOOL_DECLARATIONS: list[dict] = [
 ALL_TOOL_DECLARATIONS: list[dict] = [*TOOL_DECLARATIONS, *ADMIN_TOOL_DECLARATIONS]
 
 
+_OMNISUB_TOOLS = frozenset({
+    "check_subtitles",
+    "request_subtitles",
+    "fix_subtitle_timing",
+    "admin_revert_subtitle_timing",
+})
+_MAINTAINERR_TOOLS = frozenset({"rescue_leaving_soon"})
+_PULSARR_TOOLS = frozenset({
+    "get_my_requests",
+    "admin_get_pulsarr_approvals",
+    "admin_review_pulsarr_approval",
+})
+_QBITTORRENT_TOOLS = frozenset({"get_download_status"})
+_REQUEST_TOOLS = frozenset({"request_media", "download_media"})
+
+
+def _is_tool_available(name: str, *, is_admin: bool, can_request: bool) -> bool:
+    if name in _OMNISUB_TOOLS and not omnisub.configured:
+        return False
+    if name in _MAINTAINERR_TOOLS and not maintainerr.configured:
+        return False
+    if name in _PULSARR_TOOLS and not pulsarr.configured:
+        return False
+    if name in _QBITTORRENT_TOOLS and not qbittorrent.configured:
+        return False
+    if name == "download_media" and not (radarr.configured or sonarr.configured):
+        return False
+    if name in _REQUEST_TOOLS and not is_admin and not can_request:
+        return False
+    return True
+
+
 def get_tools_for_user(user: User | None) -> list[dict]:
-    """Return tool declarations visible to ``user`` (admin tools gated by role)."""
-    if user is not None and user.role == Role.ADMIN:
-        return [*TOOL_DECLARATIONS, *ADMIN_TOOL_DECLARATIONS]
-    return list(TOOL_DECLARATIONS)
+    """Return tool declarations visible to ``user`` in deterministic order."""
+    is_admin = user is not None and user.role == Role.ADMIN
+    can_request = True if user is None else bool(getattr(user, "can_request", True))
+    candidates = ALL_TOOL_DECLARATIONS if is_admin else TOOL_DECLARATIONS
+    return [
+        tool
+        for tool in candidates
+        if _is_tool_available(tool["name"], is_admin=is_admin, can_request=can_request)
+    ]
 
 
 def tool_names(user: User | None = None) -> set[str]:

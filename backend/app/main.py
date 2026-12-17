@@ -21,12 +21,17 @@ from app import __version__
 from app.config import REPO_ROOT, settings
 from app.db import init_db
 from app.errors import StructuredHTTPException
-from app.integrations.base import IntegrationError, close_http_client, load_maintenance_state
+from app.integrations.base import (
+    IntegrationError,
+    ServiceMaintenanceError,
+    close_http_client,
+    load_maintenance_state,
+)
 from app.push import ready_poll_loop
 from app.routers import admin, auth, chat, guides, health, push, requests, status, subtitles
 from app.subtitles import poll_loop as subtitle_poll_loop
 from app.updater import auto_update_loop
-from app.watchdog import watchdog_loop
+from app.watchdog import housekeeping_loop, throttle_loop
 
 _LOG_FORMAT = "%(asctime)s %(levelname)-8s %(name)s: %(message)s"
 _log_handlers: list[logging.Handler] = [logging.StreamHandler()]
@@ -84,13 +89,15 @@ async def lifespan(_app: FastAPI):
     # Pushes "it's on the server" when a requested title lands. Idle until
     # someone has turned notifications on.
     ready_poller = asyncio.create_task(ready_poll_loop())
-    watchdog_task = asyncio.create_task(watchdog_loop())
+    throttle_task = asyncio.create_task(throttle_loop())
+    housekeeping_task = asyncio.create_task(housekeeping_loop())
     updater_task = asyncio.create_task(auto_update_loop())
 
     yield
     subtitle_poller.cancel()
     ready_poller.cancel()
-    watchdog_task.cancel()
+    throttle_task.cancel()
+    housekeeping_task.cancel()
     updater_task.cancel()
     await close_http_client()
 
@@ -209,7 +216,18 @@ app.include_router(push.router, prefix="/api")
 
 @app.exception_handler(IntegrationError)
 async def integration_error_handler(request: Request, exc: IntegrationError):
-    """Map any unhandled upstream IntegrationError to a clear HTTP 502 JSON response."""
+    """Map unhandled upstream IntegrationError to HTTP 503 (maintenance) or HTTP 502."""
+    if isinstance(exc, ServiceMaintenanceError):
+        log.info(
+            "Integration in maintenance mode on %s %s: %s",
+            request.method,
+            request.url.path,
+            exc,
+        )
+        return JSONResponse(
+            {"detail": f"Service in maintenance mode: {exc.public_message}"},
+            status_code=503,
+        )
     log.warning("Upstream integration error on %s %s: %s", request.method, request.url.path, exc)
     return JSONResponse(
         {"detail": f"Upstream service unavailable: {exc.public_message}"},
@@ -232,6 +250,9 @@ async def structured_http_exception_handler(
 async def spa_fallback(request: Request, exc):
     """Unknown /api paths stay 404 JSON; everything else hands back index.html
     so React Router owns client-side routes on a hard refresh."""
+    if isinstance(exc, StructuredHTTPException):
+        return await structured_http_exception_handler(request, exc)
+
     path = request.scope.get("path", request.url.path)
     prefixes = ["/hub"]
     if settings.url_prefix and settings.url_prefix not in prefixes:
@@ -252,6 +273,12 @@ async def spa_fallback(request: Request, exc):
         or path.startswith("/assets/")
         or re.search(r"\.[a-zA-Z0-9]+$", path)
     ):
+        if isinstance(exc, StructuredHTTPException):
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"detail": exc.detail, "error_code": exc.error_code},
+                headers=exc.headers,
+            )
         return JSONResponse({"detail": "Not found"}, status_code=404)
 
     index = settings.static_dir / "index.html"

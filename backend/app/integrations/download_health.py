@@ -26,7 +26,7 @@ from __future__ import annotations
 import math
 import re
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 # --- Reason codes -----------------------------------------------------------
@@ -301,9 +301,9 @@ def _parse_timestamp(value: Any) -> float | None:
         if not raw:
             return None
         try:
-            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            dt = datetime.fromisoformat(raw)
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
+                dt = dt.replace(tzinfo=UTC)
             ts = dt.timestamp()
             return ts if math.isfinite(ts) and ts > 0 else None
         except ValueError:
@@ -418,6 +418,27 @@ class _StuckTracker:
 
 
 _tracker = _StuckTracker()
+_IDENTITY_NORM_RE = re.compile(r"[^\w]+")
+
+
+def queue_record_identity(
+    record: dict[str, Any],
+    media_type: str,
+    *,
+    torrent: dict[str, Any] | None = None,
+    fallback_title: str | None = None,
+) -> str:
+    """Return the stable `_StuckTracker` identity key for an Arr queue record.
+
+    Shared between `downloads.py` and `arr.py` so soft-failure grace periods
+    (like `import_stuck`) accumulate against the same key regardless of which
+    code path inspects the queue first.
+    """
+    if torrent and torrent.get("hash"):
+        return str(torrent["hash"]).lower()
+    raw_title = str(record.get("title") or fallback_title or "Unknown")
+    norm = _IDENTITY_NORM_RE.sub(" ", raw_title.lower()).strip()
+    return f"{media_type}:{norm}"
 
 
 def diagnose(

@@ -1,194 +1,18 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { PhoneIcon, PlusIcon, ShareIcon, XIcon } from "./Icons";
-import { Sheet } from "./Sheet";
+import {
+  dismissPWAInstallBanner,
+  evaluatePWAInstallBanner,
+  usePWAInstall,
+} from "../utils/pwaInstall";
+import { PhoneIcon, XIcon } from "./Icons";
 
-// Event interface for Chromium beforeinstallprompt
-interface BeforeInstallPromptEvent extends Event {
-  prompt: () => Promise<void>;
-  userChoice: Promise<{ outcome: "accepted" | "dismissed"; platform: string }>;
-}
+export { usePWAInstall };
 
-/**
- * `beforeinstallprompt` fires once, early, and only the captured event can
- * trigger the native installer. Holding it module-side (rather than in each
- * hook instance) means a modal mounted *after* the event still sees it —
- * otherwise Android users fall through to the "use the ⋮ menu" instructions
- * even though a one-tap install was available.
- */
-let capturedPrompt: BeforeInstallPromptEvent | null = null;
-const promptSubscribers = new Set<(event: BeforeInstallPromptEvent | null) => void>();
-
-if (typeof window !== "undefined") {
-  window.addEventListener("beforeinstallprompt", (event) => {
-    event.preventDefault();
-    capturedPrompt = event as BeforeInstallPromptEvent;
-    promptSubscribers.forEach((notify) => notify(capturedPrompt));
-  });
-  window.addEventListener("appinstalled", () => {
-    capturedPrompt = null;
-    promptSubscribers.forEach((notify) => notify(null));
-  });
-}
-
-export function usePWAInstall() {
-  const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(
-    capturedPrompt,
-  );
-  const [isStandalone, setIsStandalone] = useState(false);
-  const [isIOS, setIsIOS] = useState(false);
-
-  useEffect(() => {
-    // Check if already running as standalone PWA
-    const checkStandalone =
-      window.matchMedia("(display-mode: standalone)").matches ||
-      (window.navigator as unknown as { standalone?: boolean }).standalone === true;
-    setIsStandalone(Boolean(checkStandalone));
-
-    // Detect iOS (including iPadOS where userAgent reports as Macintosh with multi-touch)
-    const userAgent = window.navigator.userAgent.toLowerCase();
-    const isIosDevice =
-      (/iphone|ipad|ipod/.test(userAgent) ||
-        (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)) &&
-      !(window as unknown as { MSStream?: unknown }).MSStream;
-    setIsIOS(isIosDevice);
-
-    promptSubscribers.add(setDeferredPrompt);
-    setDeferredPrompt(capturedPrompt);
-    return () => {
-      promptSubscribers.delete(setDeferredPrompt);
-    };
-  }, []);
-
-  const installPWA = async (): Promise<boolean> => {
-    if (deferredPrompt) {
-      try {
-        await deferredPrompt.prompt();
-        const choice = await deferredPrompt.userChoice;
-        capturedPrompt = null;
-        promptSubscribers.forEach((notify) => notify(null));
-        return choice.outcome === "accepted";
-      } catch (err) {
-        console.warn("[PWA] Install prompt failed", err);
-        capturedPrompt = null;
-        promptSubscribers.forEach((notify) => notify(null));
-        return false;
-      }
-    }
-    return false;
-  };
-
-  return {
-    isStandalone,
-    isIOS,
-    canInstall: Boolean(deferredPrompt),
-    installPWA,
-  };
-}
-
-export function PWAInstallModal({
-  isOpen,
-  onClose,
-}: {
-  isOpen: boolean;
-  onClose: () => void;
-}) {
-  const { t } = useTranslation();
-  const { isIOS, canInstall, installPWA } = usePWAInstall();
-
-  const step = (n: number, body: ReactNode) => (
-    <li className="row items-start py-3.5">
-      <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent/[0.16] text-subhead font-bold text-accent-text">
-        {n}
-      </span>
-      <span className="min-w-0 flex-1 text-body text-label">{body}</span>
-    </li>
-  );
-
-  return (
-    <Sheet
-      open={isOpen}
-      onClose={onClose}
-      title={t("pwa.modalTitle")}
-      footer={
-        !isIOS && canInstall ? (
-          <button
-            type="button"
-            onClick={async () => {
-              const success = await installPWA();
-              if (success) onClose();
-            }}
-            className="btn btn-lg btn-filled w-full"
-          >
-            <PhoneIcon className="h-5 w-5" />
-            <span>{t("pwa.installNow")}</span>
-          </button>
-        ) : undefined
-      }
-    >
-      <p className="px-1 text-subhead text-label-2">
-        {isIOS ? t("pwa.iosSubtitle") : t("pwa.defaultSubtitle")}
-      </p>
-
-      {isIOS ? (
-        <ol className="group-list mt-4">
-          {step(
-            1,
-            <>
-              {t("pwa.iosStep1Before")} <strong>{t("pwa.iosStep1Action")}</strong>{" "}
-              <ShareIcon className="inline h-5 w-5 align-[-4px] text-accent-text" />{" "}
-              {t("pwa.iosStep1After")}
-            </>,
-          )}
-          {step(
-            2,
-            <>
-              {t("pwa.iosStep2Before")} <strong>{t("pwa.iosStep2Action")}</strong>{" "}
-              <PlusIcon className="inline h-5 w-5 align-[-4px] text-accent-text" />.
-            </>,
-          )}
-        </ol>
-      ) : (
-        !canInstall && (
-          <ol className="group-list mt-4">
-            {step(
-              1,
-              <>
-                {t("pwa.chromeStep1Before")} <strong>⋮</strong> {t("pwa.chromeStep1After")}
-              </>,
-            )}
-            {step(
-              2,
-              <>
-                {t("pwa.chromeStep2Before")} <strong>{t("pwa.chromeStep2Action")}</strong>.
-              </>,
-            )}
-          </ol>
-        )
-      )}
-    </Sheet>
-  );
-}
-
-const DISMISS_KEY = "morpice_pwa_dismissed";
-const VISITS_KEY = "morpice_visits";
-
-function readStore(key: string): string | null {
-  try {
-    return localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-
-function writeStore(key: string, value: string) {
-  try {
-    localStorage.setItem(key, value);
-  } catch {
-    /* private mode or blocked storage — the nudge is optional */
-  }
-}
+const PWAInstallModal = lazy(() =>
+  import("./PWAInstallModal").then((m) => ({ default: m.PWAInstallModal })),
+);
 
 /**
  * A quiet install nudge for the chat's home screen. First-time visitors get a
@@ -199,16 +23,20 @@ export function PWAInstallBanner() {
   const { isStandalone } = usePWAInstall();
   const [visible, setVisible] = useState(false);
   const [showModal, setShowModal] = useState(false);
+  const [hasOpenedModal, setHasOpenedModal] = useState(false);
 
   useEffect(() => {
-    const visits = Number(readStore(VISITS_KEY) ?? "0") + 1;
-    writeStore(VISITS_KEY, String(visits));
-    setVisible(visits >= 2 && readStore(DISMISS_KEY) !== "true");
+    setVisible(evaluatePWAInstallBanner());
   }, []);
 
   const dismiss = () => {
-    writeStore(DISMISS_KEY, "true");
+    dismissPWAInstallBanner();
     setVisible(false);
+  };
+
+  const openModal = () => {
+    setHasOpenedModal(true);
+    setShowModal(true);
   };
 
   return (
@@ -228,7 +56,7 @@ export function PWAInstallBanner() {
           </span>
           <button
             type="button"
-            onClick={() => setShowModal(true)}
+            onClick={openModal}
             className="btn btn-sm btn-tinted"
           >
             {t("pwa.bannerHow")}
@@ -244,7 +72,11 @@ export function PWAInstallBanner() {
         </div>
       )}
 
-      <PWAInstallModal isOpen={showModal} onClose={() => setShowModal(false)} />
+      {hasOpenedModal && (
+        <Suspense fallback={null}>
+          <PWAInstallModal isOpen={showModal} onClose={() => setShowModal(false)} />
+        </Suspense>
+      )}
     </>
   );
 }

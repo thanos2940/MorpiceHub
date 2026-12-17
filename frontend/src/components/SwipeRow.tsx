@@ -6,8 +6,9 @@ const ACTION_WIDTH = 96;
 
 /**
  * A list row that slides left to reveal one destructive action, as in Mail
- * and Messages. Slide past halfway and it stays open; a long, fast slide
- * runs the action outright. Tapping an open row closes it.
+ * and Messages. Slide past halfway and it stays open so the user can tap
+ * the revealed action explicitly; full swipes never auto-trigger the action.
+ * Tapping an open row closes it.
  *
  * Touch and pen only — with a mouse the row keeps its own visible button,
  * because nobody drags a list row sideways with a mouse.
@@ -83,12 +84,6 @@ export function SwipeRow({
     drag.current = null;
     if (!d || !d.active) return;
     suppressClick.current = true;
-    if (d.dx < -ACTION_WIDTH * 1.9) {
-      haptic();
-      settle(false);
-      onAction();
-      return;
-    }
     const toOpen = d.dx < -ACTION_WIDTH / 2;
     if (toOpen && !open) haptic();
     settle(toOpen);

@@ -67,11 +67,26 @@ export interface ArrHealthItem {
   wiki_url?: string | null;
 }
 
+export type ArrServiceState = "healthy" | "warnings" | "unconfigured" | "error";
+
 export interface ArrHealthSummary {
   radarr: ArrHealthItem[];
   sonarr: ArrHealthItem[];
   degraded?: Record<string, string>;
+  status?: {
+    radarr?: ArrServiceState;
+    sonarr?: ArrServiceState;
+  };
 }
+
+export interface CircuitBreakerStatus {
+  state: "closed" | "open" | "half_open";
+  failures: number;
+  threshold: number;
+  retry_after_seconds: number;
+}
+
+export type TelemetryState = "online" | "degraded" | "offline" | "unconfigured" | "error";
 
 export interface IntegrationDiagnostic {
   configured: boolean;
@@ -80,12 +95,16 @@ export interface IntegrationDiagnostic {
   latency_ms?: number | null;
   status_code?: number | null;
   error?: string | null;
+  error_code?: string | null;
   checked_at?: string | null;
+  circuit_breaker?: CircuitBreakerStatus;
 }
 
 export interface ServerLoad {
   available: boolean;
   is_online?: boolean;
+  maintenance?: boolean;
+  telemetry_state?: TelemetryState;
   app_name?: string;
   reason?: string;
   stream_count: number;
@@ -155,6 +174,7 @@ export type StuckReason =
 
 export interface DownloadTelemetry {
   available: boolean;
+  maintenance?: boolean;
   reason?: string;
   active_count: number;
   total_download_speed: number;
@@ -165,27 +185,15 @@ export interface DownloadTelemetry {
   stuck_count?: number;
   needs_owner_count?: number;
   downloads: DownloadItem[];
+  degraded?: Record<string, string>;
 }
 
 export interface AppConfig {
   app_name: string;
   owner_name: string;
   discord_invite_url: string | null;
+  discord_configured: boolean;
   default_locale: string;
-}
-
-export interface GuideSummary {
-  id: string;
-  locale: string;
-  title: string;
-  summary: string;
-  tags: string[];
-  icon: string;
-  order: number;
-}
-
-export interface Guide extends GuideSummary {
-  body: string;
 }
 
 export interface MediaCandidate {
@@ -737,6 +745,33 @@ export function invalidateApiCache(targets: string[]): void {
   }
 }
 
+/** Transport-level events emitted by the API client for centralized auth/connectivity handling. */
+export type ApiTransportEvent =
+  | { type: "offline" }
+  | { type: "online" }
+  | { type: "unauthorized"; status: 401; path: string };
+
+type ApiTransportListener = (event: ApiTransportEvent) => void;
+const transportListeners = new Set<ApiTransportListener>();
+
+/** Subscribe to transport-level API events (offline, online, HTTP 401). */
+export function subscribeApiTransport(listener: ApiTransportListener): () => void {
+  transportListeners.add(listener);
+  return () => {
+    transportListeners.delete(listener);
+  };
+}
+
+function emitApiTransport(event: ApiTransportEvent): void {
+  for (const listener of Array.from(transportListeners)) {
+    try {
+      listener(event);
+    } catch {
+      /* isolate listener errors from transport */
+    }
+  }
+}
+
 /** Empty all cached GET responses and detach in-flight GET promises. */
 export function clearApiCache(): void {
   cacheEpoch += 1;
@@ -875,6 +910,7 @@ async function rawRequest<T>(
     if (abortedByCaller || callerSignal?.aborted) {
       throw new RequestAbortedError();
     }
+    emitApiTransport({ type: "offline" });
     throw new NetworkError();
   } finally {
     globalThis.clearTimeout(timer);
@@ -886,6 +922,7 @@ async function rawRequest<T>(
   if (!response.ok) {
     if (response.status === 401) {
       clearApiCache();
+      emitApiTransport({ type: "unauthorized", status: 401, path });
     }
     let detail: unknown = response.statusText;
     let errorCode: string | undefined;
@@ -894,6 +931,7 @@ async function rawRequest<T>(
       // The service worker answers a failed /api call with this shape rather
       // than letting fetch reject, so unwrap it back into a NetworkError.
       if (response.status === 503 && body?.error === "offline") {
+        emitApiTransport({ type: "offline" });
         throw new NetworkError();
       }
       errorCode = extractErrorCode(body);
@@ -905,6 +943,7 @@ async function rawRequest<T>(
     throw new ApiError(response.status, detail, errorCode);
   }
 
+  emitApiTransport({ type: "online" });
   if (response.status === 204) return undefined as T;
   return (await response.json()) as T;
 }
@@ -1160,17 +1199,6 @@ export const api = {
     );
   },
 
-  // --- guides -------------------------------------------------------------
-  guides: (locale: string, options?: GetRequestOptions) =>
-    request<{ guides: GuideSummary[] }>(
-      `/guides?locale=${locale}`,
-      undefined,
-      DEFAULT_TIMEOUT_MS,
-      options,
-    ),
-  guide: (id: string, locale: string, options?: GetRequestOptions) =>
-    request<Guide>(`/guides/${id}?locale=${locale}`, undefined, DEFAULT_TIMEOUT_MS, options),
-
   // --- chat ---------------------------------------------------------------
   conversations: (options?: GetRequestOptions) =>
     request<{ conversations: { id: number; title: string; updated_at: string }[] }>(
@@ -1198,7 +1226,14 @@ export const api = {
   confirm: (token: string, ratingKey?: string) =>
     // offer_push: a subtitle request went through and this account has no device
     // set up for notifications yet.
-    request<{ ok: boolean; message: string; offer_push?: boolean; retryable?: boolean }>(
+    request<{
+      ok: boolean;
+      message: string;
+      offer_push?: boolean;
+      retryable?: boolean;
+      error_code?: string;
+      error_params?: Record<string, string | number>;
+    }>(
       "/chat/confirm",
       {
         method: "POST",
@@ -1236,15 +1271,25 @@ export const api = {
     }),
 
   // --- requests -----------------------------------------------------------
-  myRequests: (options?: GetRequestOptions) =>
-    request<{ requests: UserRequestItem[]; quota?: UserQuotaSummary | null }>(
-      "/requests/me",
+  myRequests: (options?: GetRequestOptions & { limit?: number; offset?: number }) => {
+    const { limit, offset, ...reqOptions } = options ?? {};
+    const qs = new URLSearchParams();
+    if (limit != null) qs.set("limit", String(limit));
+    if (offset != null && offset > 0) qs.set("offset", String(offset));
+    const suffix = qs.toString();
+    const path = suffix ? `/requests/me?${suffix}` : "/requests/me";
+    return request<{
+      requests: UserRequestItem[];
+      quota?: UserQuotaSummary | null;
+      has_more?: boolean;
+      degraded?: Record<string, string>;
+    }>(
+      path,
       undefined,
       DEFAULT_TIMEOUT_MS,
-      options,
-    ),
-  upcomingMedia: (options?: GetRequestOptions) =>
-    request<UpcomingMediaResponse>("/requests/upcoming", undefined, DEFAULT_TIMEOUT_MS, options),
+      Object.keys(reqOptions).length > 0 ? reqOptions : undefined,
+    );
+  },
   removeWatchlistItem: (ratingKey: string, title?: string) =>
     request<{ ok: boolean; rating_key: string; quota?: UserQuotaSummary | null }>(
       "/requests/watchlist/remove",
@@ -1254,7 +1299,11 @@ export const api = {
       },
     ),
   leavingSoon: (options?: GetRequestOptions) =>
-    request<{ configured: boolean; items: LeavingSoonItem[] }>(
+    request<{
+      configured: boolean;
+      items: LeavingSoonItem[];
+      degraded?: Record<string, string>;
+    }>(
       "/requests/leaving-soon",
       undefined,
       DEFAULT_TIMEOUT_MS,
@@ -1270,7 +1319,10 @@ export const api = {
       { method: "POST", body: JSON.stringify(payload) },
     ),
   searchMedia: (query: string, media_type?: string, signal?: AbortSignal) =>
-    request<{ candidates: RequestSearchCandidate[] }>("/requests/search", {
+    request<{
+      candidates: RequestSearchCandidate[];
+      degraded?: Record<string, string>;
+    }>("/requests/search", {
       method: "POST",
       body: JSON.stringify({ query, media_type: media_type ?? null }),
       signal,
@@ -1376,6 +1428,15 @@ export const api = {
       `/admin/integrations/${encodeURIComponent(service)}/test`,
       { method: "POST" },
     ),
+  resetIntegrationBreaker: (service: string) =>
+    request<{
+      ok: boolean;
+      service: string;
+      previous_state: string;
+      status: IntegrationDiagnostic;
+    }>(`/admin/integrations/${encodeURIComponent(service)}/reset-breaker`, {
+      method: "POST",
+    }),
   setIntegrationMaintenance: (service: string, maintenance: boolean) =>
     request<{
       ok: boolean;
@@ -1417,9 +1478,11 @@ export const api = {
       options,
     ),
   revertSharedMutation: (auditId: number) =>
-    request<RevertSharedMutationResponse>(`/admin/shared-mutations/${auditId}/revert`, {
-      method: "POST",
-    }),
+    request<RevertSharedMutationResponse>(
+      `/admin/shared-mutations/${auditId}/revert`,
+      { method: "POST" },
+      70_000,
+    ),
   escalations: (options?: GetRequestOptions) =>
     request<{ escalations: AdminEscalation[] }>(
       "/admin/escalations",
@@ -1472,45 +1535,6 @@ export const api = {
     }),
   pushTest: () => request<{ delivered: number }>("/push/test", { method: "POST" }),
 };
-
-export interface RecentPlexItem {
-  rating_key: string;
-  title: string;
-  media_type: string;
-  type?: string;
-  year?: number | null;
-  added_at?: string | number | null;
-  thumb?: string | null;
-  poster?: string | null;
-  summary?: string | null;
-  plex_url?: string | null;
-  show_title?: string | null;
-  season?: number | null;
-  episode?: number | null;
-  episode_title?: string | null;
-}
-
-export interface UpcomingReleaseItem {
-  title: string;
-  year?: number | null;
-  media_type: "movie" | "show" | string;
-  tmdb_id?: number | null;
-  tvdb_id?: number | null;
-  episode_title?: string | null;
-  season?: number | null;
-  episode?: number | null;
-  poster?: string | null;
-  release_date?: string | null;
-  has_file: boolean;
-  monitored: boolean;
-}
-
-export interface UpcomingMediaResponse {
-  recently_added: RecentPlexItem[];
-  upcoming: UpcomingReleaseItem[];
-  movies_upcoming: UpcomingReleaseItem[];
-  shows_upcoming: UpcomingReleaseItem[];
-}
 
 export interface AdminOverview {
   open_escalations: number;
@@ -1572,6 +1596,7 @@ export interface AdminQuotaUser {
 export interface AdminQuotasResponse {
   configured: boolean;
   users: AdminQuotaUser[];
+  degraded?: Record<string, string>;
 }
 
 export interface DownloadRemediatePayload {
@@ -1666,6 +1691,7 @@ export interface InviteUserPayload {
   library_section_ids?: number[] | null;
   send_plex_invite: boolean;
   send_welcome_email: boolean;
+  locale?: "el" | "en" | null;
 }
 
 export interface InviteUserResponse {
@@ -1973,7 +1999,7 @@ export type ChatWidget =
   | {
       kind: "admin_health";
       title?: string;
-      services?: Record<string, { configured: boolean; reachable: boolean }>;
+      services?: Record<string, { configured: boolean; reachable: boolean; maintenance?: boolean }>;
       disks?: DiskMetric[];
       arr_health?: ArrHealthSummary;
       counts?: {
@@ -1983,6 +2009,7 @@ export type ChatWidget =
         stuck_downloads?: number;
         needs_owner_downloads?: number;
       };
+      degraded?: Record<string, string>;
     }
   | {
       kind: "admin_approvals";
@@ -2166,29 +2193,45 @@ export async function streamChat(
   }
   if (signal?.aborted) return;
 
-  const response = await fetch(`${API_PREFIX}/chat/stream`, {
-    method: "POST",
-    credentials: "same-origin",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-    signal,
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${API_PREFIX}/chat/stream`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  } catch (error) {
+    if (signal?.aborted) return;
+    emitApiTransport({ type: "offline" });
+    throw error;
+  }
 
   if (signal?.aborted) return;
 
   if (!response.ok) {
     if (response.status === 401) {
       clearApiCache();
+      emitApiTransport({ type: "unauthorized", status: 401, path: "/chat/stream" });
       if (!signal?.aborted) onEvent({ type: "error", code: "unauthorized" });
       return;
     }
     let detail: unknown = null;
+    let bodyError: unknown = null;
     try {
-      detail = (await response.json()).detail;
+      const body = await response.json();
+      detail = body?.detail ?? null;
+      bodyError = body?.error ?? null;
     } catch {
       /* ignore */
     }
     if (signal?.aborted) return;
+    if (response.status === 503 && bodyError === "offline") {
+      emitApiTransport({ type: "offline" });
+      onEvent({ type: "error", code: "assistant_unreachable" });
+      return;
+    }
     if (response.status === 429) {
       const retry =
         detail && typeof detail === "object" && "retry_after" in detail
@@ -2204,6 +2247,8 @@ export async function streamChat(
     onEvent({ type: "error", code: "assistant_error" });
     return;
   }
+
+  emitApiTransport({ type: "online" });
 
   const reader = response.body?.getReader();
   if (!reader) {

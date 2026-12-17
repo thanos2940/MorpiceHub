@@ -17,7 +17,7 @@ from app.guides import guide_index_for_prompt
 from app.models import Role, User
 
 _BASE = """\
-You are the assistant for {app_name}, a private Plex media server, speaking to {username}.
+You are the assistant for {app_name}, a private Plex media server.
 
 ## Language & Tone
 Reply in the user's language (natural Greek if Greek; English if English; never mix). \
@@ -107,7 +107,7 @@ Call `search_guides` (with `guide_id` when the guide is listed above) before exp
 _ADMIN_SECTION = """\
 
 ## Owner & Server Administration
-Speaking with server owner ({username}); `admin_*` tools enabled:
+Speaking with server owner; `admin_*` tools enabled:
 - **Technical detail welcome**: share exact codecs, transcode reasons, bitrates, service alerts, disk free space, and user-scoped diagnostics.
 - **Read**: `admin_get_live_sessions`, `admin_get_server_health`, `admin_get_pulsarr_approvals`, `admin_get_all_quotas`, `admin_get_escalations`.
 - **Write**: `admin_review_pulsarr_approval`, `admin_fix_stuck_download`, `admin_reply_escalation`, `admin_invite_plex_user`, `admin_revert_subtitle_timing` (follow `## Confirmation Card Rules`).
@@ -117,10 +117,15 @@ Speaking with server owner ({username}); `admin_*` tools enabled:
 def build_system_instruction(user: User) -> str:
     prompt = _BASE.format(
         app_name=settings.app_name,
-        username=user.username,
         owner_name=settings.owner_display_name,
         guide_index=guide_index_for_prompt(user.locale),
     )
     if user.role == Role.ADMIN:
-        prompt += _ADMIN_SECTION.format(username=user.username)
+        prompt += _ADMIN_SECTION
+    prompt += f"\n## Current User\nUsername: {user.username}\n"
+    if not getattr(user, "can_request", True):
+        prompt += (
+            "Media requests are disabled for this account; do not offer to request or "
+            f"download titles, and offer to notify {settings.owner_display_name} instead.\n"
+        )
     return prompt

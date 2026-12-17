@@ -70,6 +70,7 @@ export interface BilingualText {
 export interface GuidePlatformIndex {
   id: GuidePlatformId;
   name: BilingualText;
+  shortName?: BilingualText;
   icon: GuidePlatformId;
   deviceType: DeviceType;
   remoteTip?: BilingualText;

@@ -49,13 +49,13 @@ export function Segmented<T extends string>({
     <div
       role="radiogroup"
       aria-label={label}
-      className={`relative grid min-h-[44px] auto-cols-fr grid-flow-col rounded-full bg-fill-2 p-[3px] ring-1 ring-inset ring-white/[0.05] ${className}`}
+      className={`relative grid min-h-[44px] auto-cols-fr grid-flow-col rounded-full bg-fill-2 p-[3px] ring-1 ring-inset ring-control-border ${className}`}
     >
       {options.length > 0 && selectedIndex >= 0 && (
         <span aria-hidden="true" className="pointer-events-none absolute inset-[3px]">
           <span
             data-segmented-thumb=""
-            className="block h-full rounded-full bg-control-thumb shadow-thumb ring-1 ring-inset ring-white/[0.1] transition-transform duration-300 ease-spring"
+            className="block h-full rounded-full bg-control-thumb shadow-thumb ring-1 ring-inset ring-control-border transition-transform duration-300 ease-spring"
             style={{
               width: `${100 / options.length}%`,
               transform: `translate3d(${activeIndex * 100}%, 0, 0)`,

@@ -6,7 +6,7 @@ from __future__ import annotations
 import pytest
 import respx
 from fastapi.testclient import TestClient
-from sqlmodel import Session, select
+from sqlmodel import Session
 
 from app.integrations.arr import radarr, sonarr
 from app.integrations.pulsarr import pulsarr

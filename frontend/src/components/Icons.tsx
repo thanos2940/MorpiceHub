@@ -115,12 +115,6 @@ export const ChevronLeft = (p: Props) => (
   </Svg>
 );
 
-export const ArrowRightIcon = (p: Props) => (
-  <Svg {...p}>
-    <path d="M5 12h14M12 5l7 7-7 7" />
-  </Svg>
-);
-
 export const PlayIcon = (p: Props) => (
   <Svg {...p}>
     <path d="m5 3 14 9-14 9V3z" />
@@ -276,21 +270,6 @@ export const ClockIcon = (p: Props) => (
   </Svg>
 );
 
-export const GearIcon = (p: Props) => (
-  <Svg {...p}>
-    <circle cx="12" cy="12" r="3" />
-    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
-  </Svg>
-);
-
-export const HelpCircleIcon = (p: Props) => (
-  <Svg {...p}>
-    <circle cx="12" cy="12" r="10" />
-    <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
-    <line x1="12" y1="17" x2="12.01" y2="17" />
-  </Svg>
-);
-
 export const WrenchIcon = (p: Props) => (
   <Svg {...p}>
     <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
@@ -310,6 +289,13 @@ export const ShareIcon = (p: Props) => (
     <path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8" />
     <polyline points="16 6 12 2 8 6" />
     <line x1="12" y1="2" x2="12" y2="15" />
+  </Svg>
+);
+
+export const LinkIcon = (p: Props) => (
+  <Svg {...p}>
+    <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+    <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
   </Svg>
 );
 
@@ -341,17 +327,6 @@ export const StopIcon = (p: Props) => (
 export const ChevronUp = (p: Props) => (
   <Svg {...p}>
     <path d="m18 15-6-6-6 6" />
-  </Svg>
-);
-
-export const TrophyIcon = (p: Props) => (
-  <Svg {...p}>
-    <path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6" />
-    <path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18" />
-    <path d="M4 22h16" />
-    <path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22" />
-    <path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22" />
-    <path d="M18 2H6v7a6 6 0 0 0 12 0V2Z" />
   </Svg>
 );
 
@@ -394,14 +369,6 @@ export const LogOutIcon = (p: Props) => (
   </Svg>
 );
 
-export const GlobeIcon = (p: Props) => (
-  <Svg {...p}>
-    <circle cx="12" cy="12" r="10" />
-    <path d="M2 12h20" />
-    <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
-  </Svg>
-);
-
 export const BellIcon = (p: Props) => (
   <Svg {...p}>
     <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" />
@@ -422,6 +389,22 @@ export const MoreHorizontalIcon = (p: Props) => (
     <circle cx="19" cy="12" r="1.25" fill="currentColor" stroke="none" />
     <circle cx="5" cy="12" r="1.25" fill="currentColor" stroke="none" />
   </Svg>
+);
+
+export const RefreshIcon = ({ className = base }: Props) => (
+  <svg
+    className={className}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.9"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+    <path d="M21 3v6h-6" />
+  </svg>
 );
 
 /** Guide icons, keyed by the `icon` field in a guide's frontmatter. */
