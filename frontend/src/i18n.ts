@@ -1181,7 +1181,7 @@ export const el: typeof en = {
     afternoon: "Καλησπέρα, {{name}}",
     evening: "Καλησπέρα, {{name}}",
     question: "Τι χρειάζεσαι;",
-    placeholder: "Γράψε το με δικά σου λόγια…",
+    placeholder: "Γράψε με δικά σου λόγια…",
     lowQuality: "Χαμηλή ποιότητα",
     fix: "Φτιάξ' το",
     ask: "Ρώτα",
