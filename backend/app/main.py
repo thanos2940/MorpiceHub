@@ -31,7 +31,7 @@ from app.push import ready_poll_loop
 from app.routers import admin, auth, chat, guides, health, push, requests, status, subtitles
 from app.subtitles import poll_loop as subtitle_poll_loop
 from app.updater import auto_update_loop
-from app.watchdog import watchdog_loop
+from app.watchdog import housekeeping_loop, throttle_loop
 
 _LOG_FORMAT = "%(asctime)s %(levelname)-8s %(name)s: %(message)s"
 _log_handlers: list[logging.Handler] = [logging.StreamHandler()]
@@ -89,13 +89,15 @@ async def lifespan(_app: FastAPI):
     # Pushes "it's on the server" when a requested title lands. Idle until
     # someone has turned notifications on.
     ready_poller = asyncio.create_task(ready_poll_loop())
-    watchdog_task = asyncio.create_task(watchdog_loop())
+    throttle_task = asyncio.create_task(throttle_loop())
+    housekeeping_task = asyncio.create_task(housekeeping_loop())
     updater_task = asyncio.create_task(auto_update_loop())
 
     yield
     subtitle_poller.cancel()
     ready_poller.cancel()
-    watchdog_task.cancel()
+    throttle_task.cancel()
+    housekeeping_task.cancel()
     updater_task.cancel()
     await close_http_client()
 
