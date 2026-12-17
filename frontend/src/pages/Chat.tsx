@@ -1370,6 +1370,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   const resolveConfirmation = useCallback(
     async (messageId: string, token: string, ratingKey?: string) => {
+      if (isBusy()) return;
       const target = messagesRef.current.find((m) => m.id === messageId);
       const targetConfirm = target?.confirmations?.find((c) => c.token === token);
       if (!targetConfirm) return;
@@ -1455,11 +1456,13 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         );
       }
     },
-    [t],
+    [isBusy, t],
   );
 
-  const cancelConfirmation = useCallback(async (messageId: string, token: string) => {
-    setMessages((current) =>
+  const cancelConfirmation = useCallback(
+    async (messageId: string, token: string) => {
+      if (isBusy()) return;
+      setMessages((current) =>
       current.map((m) =>
         m.id === messageId
           ? {
@@ -1492,7 +1495,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     } catch {
       /* keep local cancelled state so the card stays dismissed */
     }
-  }, []);
+  }, [isBusy]);
 
   const triggerDiscordEscalation = useCallback(
     async (summary?: string, forceNew = false, retryMessageId?: string) => {
@@ -2068,7 +2071,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                     busy &&
                     (idx === lastAssistantIdx ||
                       Boolean(message.error) ||
-                      Boolean(message.widgets?.length))
+                      Boolean(message.widgets?.length) ||
+                      Boolean(message.confirmations?.some((c) => c.state === "pending")))
                   }
                 />
               ))}
@@ -3058,6 +3062,7 @@ export const MessageBubble = memo(function MessageBubble({
           <ConfirmationCard
             confirmation={confirmation}
             username={username}
+            isBusy={Boolean(isBusy)}
             onConfirm={(ratingKey) => onConfirm(message.id, confirmation.token, ratingKey)}
             onCancel={() => onCancel(message.id, confirmation.token)}
           />

@@ -98,9 +98,16 @@ class PendingConfirmations:
     def __init__(self) -> None:
         self._store: dict[str, dict[str, Any]] = {}
 
-    def add(self, user_id: int, conversation_id: int, payload: dict) -> str:
+    def add(
+        self,
+        user_id: int,
+        conversation_id: int,
+        payload: dict,
+        *,
+        token: str | None = None,
+    ) -> str:
         self._prune()
-        token = uuid.uuid4().hex
+        token = token or uuid.uuid4().hex
         self._store[token] = {
             "user_id": user_id,
             "conversation_id": conversation_id,
@@ -145,6 +152,18 @@ class PendingConfirmations:
         entry = self._store.get(token)
         if entry is not None:
             entry["running"] = False
+
+    def revoke_conversation(self, conversation_id: int) -> int:
+        """Retire all live confirmation tokens belonging to a conversation."""
+        self._prune()
+        to_remove = [
+            key
+            for key, entry in self._store.items()
+            if entry.get("conversation_id") == conversation_id
+        ]
+        for key in to_remove:
+            self._store.pop(key, None)
+        return len(to_remove)
 
     def _prune(self) -> None:
         now = time.monotonic()
@@ -477,12 +496,15 @@ def load_pending_confirmation_deltas(conversation: Conversation) -> list[dict[st
     for item in parsed:
         if not isinstance(item, dict):
             continue
+        delta_id = str(item.get("id") or "").strip()
         status_val = str(item.get("status") or "").strip()
         outcome_val = str(item.get("outcome") or "").strip()
         kind_val = str(item.get("kind") or "").strip()
         if not status_val and not outcome_val:
             continue
         entry: dict[str, str] = {"status": status_val or "resolved"}
+        if delta_id:
+            entry["id"] = delta_id
         if kind_val:
             entry["kind"] = kind_val
         if outcome_val:
@@ -497,10 +519,14 @@ def append_confirmation_delta(
     status: str,
     outcome: str | None,
     kind: str | None = None,
-) -> None:
+) -> str:
     """Append a compact, bounded confirmation outcome delta to the conversation."""
     deltas = load_pending_confirmation_deltas(conversation)
-    entry: dict[str, str] = {"status": status.strip() or "resolved"}
+    delta_id = uuid.uuid4().hex
+    entry: dict[str, str] = {
+        "id": delta_id,
+        "status": status.strip() or "resolved",
+    }
     if kind and kind.strip():
         entry["kind"] = kind.strip()
     clean_outcome = (outcome or "").strip()
@@ -511,11 +537,34 @@ def append_confirmation_delta(
     conversation.pending_deltas_json = json.dumps(
         deltas, ensure_ascii=False, separators=(",", ":")
     )
+    return delta_id
 
 
-def clear_pending_confirmation_deltas(conversation: Conversation) -> None:
-    """Clear any queued confirmation deltas on the conversation."""
-    conversation.pending_deltas_json = None
+def clear_pending_confirmation_deltas(
+    conversation: Conversation,
+    consumed_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+    *,
+    drop_unidentified: bool = False,
+) -> None:
+    """Remove consumed confirmation deltas, preserving any added concurrently."""
+    if consumed_ids is None:
+        conversation.pending_deltas_json = None
+        return
+    consumed = set(consumed_ids)
+    if not consumed and not drop_unidentified:
+        return
+    remaining = [
+        item
+        for item in load_pending_confirmation_deltas(conversation)
+        if ((item_id := item.get("id")) and item_id not in consumed)
+        or (not item.get("id") and not drop_unidentified)
+    ]
+    remaining = remaining[-MAX_PENDING_CONFIRMATION_DELTAS:]
+    conversation.pending_deltas_json = (
+        json.dumps(remaining, ensure_ascii=False, separators=(",", ":"))
+        if remaining
+        else None
+    )
 
 
 def _clear_interaction_state(conversation: Conversation) -> None:
@@ -644,6 +693,10 @@ async def run_turn(
     base_input = _build_user_input(prompt_text)
 
     pending_deltas = load_pending_confirmation_deltas(conversation)
+    consumed_delta_ids: set[str] = {
+        delta_id for item in pending_deltas if (delta_id := item.get("id"))
+    }
+    consumed_unidentified_deltas = any(not item.get("id") for item in pending_deltas)
     if conversation.gemini_interaction_id and pending_deltas:
         delta_block = format_confirmation_deltas(pending_deltas)
         current_input: str | list[dict] = _build_user_input(
@@ -657,7 +710,6 @@ async def run_turn(
     if not conversation.gemini_interaction_id and _has_synced_history(
         session, conversation.id, exclude_message_id=persisted_user_msg_id
     ):
-        clear_pending_confirmation_deltas(conversation)
         current_input = _build_stale_retry_input(
             session,
             conversation.id,
@@ -671,6 +723,7 @@ async def run_turn(
     collected_options: list[str | dict[str, Any]] = []
     seen_options: set[str] = set()
     confirmations_summary: list[dict[str, Any]] = []
+    prepared_confirmations: list[dict[str, Any]] = []
     tool_trace: list[dict] = []
     turn_tool_results: list[dict] = []
     seen_calls: set[tuple[str, str]] = set()
@@ -749,13 +802,13 @@ async def run_turn(
                             conversation.id,
                         )
                         _clear_interaction_state(conversation)
-                        clear_pending_confirmation_deltas(conversation)
                         current_input = _build_fallback_input()
                         break
                     if confirmation_emitted:
-                        # The card is already on screen and its token is live:
-                        # finish the turn normally so the card is persisted with
-                        # the fallback "tap the button" text instead of an error.
+                        # A confirmation was prepared during tool rounds: finish
+                        # the turn normally so the card is persisted with the
+                        # fallback "tap the button" text, committed, and then
+                        # activated and streamed instead of erroring.
                         log.warning(
                             "Post-confirmation synthesis failed (%s) for conversation %s; keeping the confirmation",
                             event.text,
@@ -917,16 +970,23 @@ async def run_turn(
                                     normalized_opt["prompt"] = normalized_opt["prompt"].strip()
                                 collected_options.append(normalized_opt)
 
-                # A prepared write becomes a card the user must click.
+                # A prepared write becomes a card the user must click. Defer
+                # token activation and SSE emission until after post-confirmation
+                # synthesis finishes and the assistant message commits.
                 if confirmation := output.pop("confirmation", None):
-                    _materialize_turn_state(commit=True, include_rate_limit=True)
                     confirmation_emitted = True
                     if isinstance(output.get("confirm_button_label"), str):
                         last_confirm_button_label = output["confirm_button_label"]
-                    token = pending.add(
-                        ctx.user.id or 0, conversation.id or 0, confirmation
-                    )
+                    token = uuid.uuid4().hex
                     public_payload = _public_confirmation(confirmation)
+                    prepared_confirmations.append(
+                        {
+                            "token": token,
+                            "confirmation": confirmation,
+                            "kind": confirmation["kind"],
+                            "payload": public_payload,
+                        }
+                    )
                     confirmations_summary.append(
                         {
                             "token": token,
@@ -935,12 +995,6 @@ async def run_turn(
                             "state": "pending",
                         }
                     )
-                    yield {
-                        "type": "confirmation",
-                        "token": token,
-                        "kind": confirmation["kind"],
-                        "payload": public_payload,
-                    }
 
                 yield {"type": "tool", "name": call.name, "status": "done"}
                 result_item = function_result_payload(call, output)
@@ -1102,12 +1156,34 @@ async def run_turn(
                 )
             )
 
-        clear_pending_confirmation_deltas(conversation)
+        if conversation_committed and conversation.id is not None:
+            with session.no_autoflush:
+                session.refresh(conversation, attribute_names=["pending_deltas_json"])
+        clear_pending_confirmation_deltas(
+            conversation,
+            consumed_delta_ids,
+            drop_unidentified=consumed_unidentified_deltas,
+        )
         conversation.updated_at = utcnow()
         session.add(conversation)
         session.commit()
         conversation_committed = True
         turn_finished = True
+
+        for item in prepared_confirmations:
+            pending.add(
+                ctx.user.id or 0,
+                conversation.id or 0,
+                item["confirmation"],
+                token=item["token"],
+            )
+        for item in prepared_confirmations:
+            yield {
+                "type": "confirmation",
+                "token": item["token"],
+                "kind": item["kind"],
+                "payload": item["payload"],
+            }
 
         yield {"type": "done", "conversation_id": conversation.id}
     finally:

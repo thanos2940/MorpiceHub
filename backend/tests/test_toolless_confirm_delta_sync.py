@@ -520,3 +520,381 @@ def test_init_db_migrates_existing_conversations_table_with_pending_deltas_json(
         db_module.init_db()
     finally:
         test_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_confirmation_token_activates_after_commit_and_emits_before_done(
+    viewer: User, db: Session, monkeypatch
+):
+    """Message with confirmations_json commits before pending.add activates the token and before SSE confirmation."""
+    conv = Conversation(user_id=viewer.id or 1, title="Activation Order")
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+
+    add_snapshots: list[dict] = []
+    add_called_during_synthesis = False
+    orig_add = loop_module.pending.add
+
+    def spy_add(user_id: int, conversation_id: int, payload: dict, *, token: str | None = None) -> str:
+        # Inspect SQLite from an independent session at the exact moment pending.add is invoked.
+        with Session(db.get_bind()) as check_session:
+            msgs = check_session.exec(
+                select(Message)
+                .where(Message.conversation_id == conversation_id)
+                .order_by(Message.id.asc())
+            ).all()
+            persisted_tokens = []
+            for m in msgs:
+                if m.confirmations_json:
+                    for item in json.loads(m.confirmations_json):
+                        persisted_tokens.append(item.get("token"))
+        add_snapshots.append({"token": token, "persisted_tokens": persisted_tokens})
+        return orig_add(user_id, conversation_id, payload, token=token)
+
+    monkeypatch.setattr(loop_module.pending, "add", spy_add)
+
+    call_count = 0
+
+    async def fake_stream(**_kwargs):
+        nonlocal call_count, add_called_during_synthesis
+        call_count += 1
+        if call_count == 1:
+            yield Event(
+                kind="complete",
+                result=InteractionResult(
+                    interaction_id="int_order_1",
+                    status="requires_action",
+                    function_calls=[
+                        FunctionCall(
+                            id="c_esc",
+                            name="contact_owner",
+                            arguments={"summary": "Buffering on 4K"},
+                        )
+                    ],
+                ),
+            )
+        else:
+            # During post-confirmation synthesis, token must NOT be live yet.
+            add_called_during_synthesis = len(add_snapshots) > 0
+            yield Event(kind="text", text="Please confirm below to notify the owner.")
+            yield Event(
+                kind="complete",
+                result=InteractionResult(
+                    interaction_id="int_order_2",
+                    status="completed",
+                    text="Please confirm below to notify the owner.",
+                ),
+            )
+
+    monkeypatch.setattr(loop_module.gemini, "stream", fake_stream)
+    ctx = ToolContext(user=viewer, session=db, conversation_id=conv.id)
+    events = [ev async for ev in loop_module.run_turn(ctx, conv, "Tell the owner it buffers")]
+
+    assert add_called_during_synthesis is False
+    assert len(add_snapshots) == 1
+    activated_token = add_snapshots[0]["token"]
+    assert activated_token is not None
+    assert activated_token in add_snapshots[0]["persisted_tokens"]
+
+    # SSE event order: text comes before confirmation, confirmation comes immediately before done.
+    event_types = [e["type"] for e in events]
+    text_idx = event_types.index("text")
+    conf_idx = event_types.index("confirmation")
+    done_idx = event_types.index("done")
+    assert text_idx < conf_idx
+    assert conf_idx == done_idx - 1
+    assert events[conf_idx]["token"] == activated_token
+
+    # Cleanup live token from global store
+    loop_module.pending.consume(activated_token)
+
+
+@respx.mock
+def test_immediate_confirm_and_cancel_sync_persisted_card_and_preserve_reload_order(
+    as_viewer, viewer: User, db: Session, monkeypatch
+):
+    """Confirming or cancelling right after SSE confirmation updates the persisted card before the outcome message."""
+    viewer.plex_token_encrypted = encrypt_token("token-abc")
+    viewer.locale = "en"
+    db.add(viewer)
+    db.commit()
+
+    async def fake_search(query, token, *, media_type=None, limit=6):
+        return [
+            {
+                "title": "Interstellar",
+                "year": 2014,
+                "media_type": "movie",
+                "rating_key": "rk-interstellar",
+                "guid": "plex://movie/interstellar",
+                "summary": "",
+                "thumb": None,
+            }
+        ]
+
+    async def fake_add(rating_key, token):
+        return True
+
+    monkeypatch.setattr(plex_discover, "search", fake_search)
+    monkeypatch.setattr(plex_discover, "add_to_watchlist", fake_add)
+
+    respx.post(ENDPOINT).mock(
+        side_effect=[
+            # Turn 1: request_media -> synthesis
+            httpx.Response(
+                200,
+                content=sse(
+                    {"event_type": "interaction.created", "id": "int_r1"},
+                    {
+                        "event_type": "interaction.completed",
+                        "interaction": {
+                            "id": "int_r1",
+                            "status": "requires_action",
+                            "steps": [
+                                {
+                                    "type": "function_call",
+                                    "id": "c1",
+                                    "name": "request_media",
+                                    "arguments": {"title": "Interstellar"},
+                                }
+                            ],
+                        },
+                    },
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            httpx.Response(
+                200,
+                content=sse(
+                    {"event_type": "step.delta", "index": 0, "delta": {"text": "Ready to add Interstellar."}},
+                    {
+                        "event_type": "interaction.completed",
+                        "interaction": {"id": "int_r2", "status": "completed", "steps": []},
+                    },
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            # Turn 2: contact_owner -> synthesis
+            httpx.Response(
+                200,
+                content=sse(
+                    {"event_type": "interaction.created", "id": "int_r3"},
+                    {
+                        "event_type": "interaction.completed",
+                        "interaction": {
+                            "id": "int_r3",
+                            "status": "requires_action",
+                            "steps": [
+                                {
+                                    "type": "function_call",
+                                    "id": "c2",
+                                    "name": "contact_owner",
+                                    "arguments": {"summary": "Subtitles missing"},
+                                }
+                            ],
+                        },
+                    },
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            httpx.Response(
+                200,
+                content=sse(
+                    {"event_type": "step.delta", "index": 0, "delta": {"text": "Ready to contact owner."}},
+                    {
+                        "event_type": "interaction.completed",
+                        "interaction": {"id": "int_r4", "status": "completed", "steps": []},
+                    },
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    # Turn 1: confirm immediately
+    resp1 = as_viewer.post("/api/chat/stream", json={"message": "Request Interstellar"})
+    assert resp1.status_code == 200
+    events1 = parse_sse(resp1.text)
+    conf1 = next(e for e in events1 if e["type"] == "confirmation")
+    conv_id = next(e["conversation_id"] for e in events1 if e["type"] == "done")
+
+    confirm_resp = as_viewer.post(
+        "/api/chat/confirm",
+        json={"token": conf1["token"], "rating_key": "rk-interstellar"},
+    )
+    assert confirm_resp.status_code == 200
+    assert confirm_resp.json()["ok"] is True
+
+    detail1 = as_viewer.get(f"/api/chat/conversations/{conv_id}")
+    assert detail1.status_code == 200
+    msgs1 = detail1.json()["messages"]
+    card_idx1 = next(
+        i for i, m in enumerate(msgs1)
+        if any(c.get("token") == conf1["token"] for c in m.get("confirmations", []))
+    )
+    outcome_idx1 = next(
+        i for i, m in enumerate(msgs1)
+        if m["role"] == "assistant" and "Interstellar" in m["content"] and i != card_idx1
+    )
+    assert card_idx1 < outcome_idx1
+    assert msgs1[card_idx1]["confirmations"][0]["state"] == "resolved"
+
+    # Turn 2: cancel immediately
+    resp2 = as_viewer.post(
+        "/api/chat/stream",
+        json={"conversation_id": conv_id, "message": "Notify owner"},
+    )
+    assert resp2.status_code == 200
+    events2 = parse_sse(resp2.text)
+    conf2 = next(e for e in events2 if e["type"] == "confirmation")
+
+    cancel_resp = as_viewer.post(
+        "/api/chat/confirm/cancel",
+        json={"token": conf2["token"]},
+    )
+    assert cancel_resp.status_code == 200
+    assert cancel_resp.json()["ok"] is True
+
+    detail2 = as_viewer.get(f"/api/chat/conversations/{conv_id}")
+    assert detail2.status_code == 200
+    msgs2 = detail2.json()["messages"]
+    card_idx2 = next(
+        i for i, m in enumerate(msgs2)
+        if any(c.get("token") == conf2["token"] for c in m.get("confirmations", []))
+    )
+    outcome_idx2 = next(
+        i for i, m in enumerate(msgs2)
+        if m["role"] == "assistant" and "cancelled" in m["content"].lower()
+    )
+    assert card_idx2 < outcome_idx2
+    assert msgs2[card_idx2]["confirmations"][0]["state"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_confirmation_delta_during_stream_survives_and_reaches_next_turn(
+    viewer: User, db: Session, monkeypatch
+):
+    """A confirmation delta appended in another session mid-stream survives commit and reaches the next turn."""
+    conv = Conversation(
+        user_id=viewer.id or 1,
+        title="Concurrent Delta",
+        gemini_interaction_id="int_10",
+    )
+    initial_delta_id = loop_module.append_confirmation_delta(
+        conv,
+        status="confirmed",
+        kind="request_media",
+        outcome="Added Arrival to your watchlist.",
+    )
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+
+    seen_inputs: list[str] = []
+    concurrent_delta_id: str | None = None
+
+    async def fake_stream(*, user_input, previous_interaction_id=None, **_kwargs):
+        nonlocal concurrent_delta_id
+        seen_inputs.append(str(user_input))
+        if len(seen_inputs) == 1:
+            # Simulate a concurrent /confirm or /confirm/cancel request in an independent session
+            # while Turn 1 is actively streaming.
+            with Session(db.get_bind()) as concurrent_session:
+                other_conv = concurrent_session.get(Conversation, conv.id)
+                assert other_conv is not None
+                concurrent_delta_id = loop_module.append_confirmation_delta(
+                    other_conv,
+                    status="cancelled",
+                    kind="contact_owner",
+                    outcome="You cancelled that action.",
+                )
+                concurrent_session.add(other_conv)
+                concurrent_session.commit()
+
+            yield Event(kind="text", text="Turn 1 reply.")
+            yield Event(
+                kind="complete",
+                result=InteractionResult(
+                    interaction_id="int_11",
+                    status="completed",
+                    text="Turn 1 reply.",
+                ),
+            )
+        else:
+            yield Event(kind="text", text="Turn 2 reply.")
+            yield Event(
+                kind="complete",
+                result=InteractionResult(
+                    interaction_id="int_12",
+                    status="completed",
+                    text="Turn 2 reply.",
+                ),
+            )
+
+    monkeypatch.setattr(loop_module.gemini, "stream", fake_stream)
+    ctx = ToolContext(user=viewer, session=db, conversation_id=conv.id)
+
+    # Turn 1 consumes initial_delta_id, while concurrent_delta_id is appended mid-stream.
+    events1 = [ev async for ev in loop_module.run_turn(ctx, conv, "First question")]
+    assert events1[-1]["type"] == "done"
+
+    assert "[Recent Confirmation Outcomes]" in seen_inputs[0]
+    assert "Added Arrival to your watchlist." in seen_inputs[0]
+    assert "You cancelled that action." not in seen_inputs[0]
+
+    # After Turn 1 commits, initial_delta_id is gone, concurrent_delta_id survives,
+    # and gemini_interaction_id was not clobbered by refresh.
+    db.expire_all()
+    reloaded = db.get(Conversation, conv.id)
+    assert reloaded is not None
+    assert reloaded.gemini_interaction_id == "int_11"
+    remaining = loop_module.load_pending_confirmation_deltas(reloaded)
+    assert len(remaining) == 1
+    assert remaining[0]["id"] == concurrent_delta_id
+    assert remaining[0]["id"] != initial_delta_id
+    assert remaining[0]["status"] == "cancelled"
+
+    # Turn 2 receives the surviving concurrent delta in [Recent Confirmation Outcomes].
+    events2 = [ev async for ev in loop_module.run_turn(ctx, reloaded, "Second question")]
+    assert events2[-1]["type"] == "done"
+    assert "[Recent Confirmation Outcomes]" in seen_inputs[1]
+    assert "cancelled (contact_owner): You cancelled that action." in seen_inputs[1]
+    assert "Added Arrival" not in seen_inputs[1]
+
+    db.expire_all()
+    final_conv = db.get(Conversation, conv.id)
+    assert final_conv is not None
+    assert final_conv.gemini_interaction_id == "int_12"
+    assert final_conv.pending_deltas_json is None
+
+
+def test_delete_conversation_revokes_live_pending_tokens(as_viewer, viewer: User, db: Session):
+    """Deleting a conversation revokes its active tokens in pending without affecting other conversations."""
+    conv1 = Conversation(user_id=viewer.id or 1, title="To Delete")
+    conv2 = Conversation(user_id=viewer.id or 1, title="Keep Alive")
+    db.add(conv1)
+    db.add(conv2)
+    db.commit()
+    db.refresh(conv1)
+    db.refresh(conv2)
+
+    tok1 = loop_module.pending.add(
+        viewer.id or 1, conv1.id or 0, {"kind": "contact_owner", "summary": "A"}
+    )
+    tok2 = loop_module.pending.add(
+        viewer.id or 1, conv2.id or 0, {"kind": "contact_owner", "summary": "B"}
+    )
+    try:
+        resp = as_viewer.delete(f"/api/chat/conversations/{conv1.id}")
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "deleted"}
+
+        assert loop_module.pending.claim(tok1, viewer.id or 1) is None
+        claimed2 = loop_module.pending.claim(tok2, viewer.id or 1)
+        assert claimed2 is not None
+        assert claimed2["conversation_id"] == conv2.id
+    finally:
+        loop_module.pending.consume(tok1)
+        loop_module.pending.consume(tok2)
+

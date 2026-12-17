@@ -704,4 +704,5 @@ async def delete_conversation(
     session.flush()
     session.delete(conversation)
     session.commit()
+    pending.revoke_conversation(conversation_id)
     return {"status": "deleted"}
