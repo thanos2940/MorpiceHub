@@ -165,6 +165,7 @@ export interface DownloadTelemetry {
   stuck_count?: number;
   needs_owner_count?: number;
   downloads: DownloadItem[];
+  degraded?: Record<string, string>;
 }
 
 export interface AppConfig {
@@ -1237,7 +1238,11 @@ export const api = {
 
   // --- requests -----------------------------------------------------------
   myRequests: (options?: GetRequestOptions) =>
-    request<{ requests: UserRequestItem[]; quota?: UserQuotaSummary | null }>(
+    request<{
+      requests: UserRequestItem[];
+      quota?: UserQuotaSummary | null;
+      degraded?: Record<string, string>;
+    }>(
       "/requests/me",
       undefined,
       DEFAULT_TIMEOUT_MS,
@@ -1254,7 +1259,11 @@ export const api = {
       },
     ),
   leavingSoon: (options?: GetRequestOptions) =>
-    request<{ configured: boolean; items: LeavingSoonItem[] }>(
+    request<{
+      configured: boolean;
+      items: LeavingSoonItem[];
+      degraded?: Record<string, string>;
+    }>(
       "/requests/leaving-soon",
       undefined,
       DEFAULT_TIMEOUT_MS,
@@ -1270,7 +1279,10 @@ export const api = {
       { method: "POST", body: JSON.stringify(payload) },
     ),
   searchMedia: (query: string, media_type?: string, signal?: AbortSignal) =>
-    request<{ candidates: RequestSearchCandidate[] }>("/requests/search", {
+    request<{
+      candidates: RequestSearchCandidate[];
+      degraded?: Record<string, string>;
+    }>("/requests/search", {
       method: "POST",
       body: JSON.stringify({ query, media_type: media_type ?? null }),
       signal,
@@ -1510,6 +1522,7 @@ export interface UpcomingMediaResponse {
   upcoming: UpcomingReleaseItem[];
   movies_upcoming: UpcomingReleaseItem[];
   shows_upcoming: UpcomingReleaseItem[];
+  degraded?: Record<string, string>;
 }
 
 export interface AdminOverview {
@@ -1572,6 +1585,7 @@ export interface AdminQuotaUser {
 export interface AdminQuotasResponse {
   configured: boolean;
   users: AdminQuotaUser[];
+  degraded?: Record<string, string>;
 }
 
 export interface DownloadRemediatePayload {
@@ -1983,6 +1997,7 @@ export type ChatWidget =
         stuck_downloads?: number;
         needs_owner_downloads?: number;
       };
+      degraded?: Record<string, string>;
     }
   | {
       kind: "admin_approvals";

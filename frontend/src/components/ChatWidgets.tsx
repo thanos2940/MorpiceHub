@@ -1346,14 +1346,23 @@ function AdminHealthWidget({ widget }: { widget: AdminHealthData }) {
   const radarrWarnings = widget.arr_health?.radarr ?? [];
   const sonarrWarnings = widget.arr_health?.sonarr ?? [];
   const counts = widget.counts;
+  const degradedMap: Record<string, string> = {
+    ...(widget.arr_health?.degraded ?? {}),
+    ...(widget.degraded ?? {}),
+  };
+  const degradedKeys = Object.keys(degradedMap);
+  const degradedNames = degradedKeys
+    .map((k) => (k.toLowerCase() === "qbittorrent" ? "qBittorrent" : k.charAt(0).toUpperCase() + k.slice(1)))
+    .join(", ");
 
+  const hasDegraded = degradedKeys.length > 0;
   const hasAlerts = radarrWarnings.length > 0 || sonarrWarnings.length > 0;
 
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2.5">
-          <span className={`icon-tile ${hasAlerts ? "tile-amber" : "tile-green"}`}>
+          <span className={`icon-tile ${hasAlerts || hasDegraded ? "tile-amber" : "tile-green"}`}>
             <ServerIcon className="h-[18px] w-[18px]" />
           </span>
           <h2 className="text-body font-semibold text-label">
@@ -1459,6 +1468,15 @@ function AdminHealthWidget({ widget }: { widget: AdminHealthData }) {
         </div>
       )}
 
+      {hasDegraded && (
+        <div
+          role="alert"
+          className="mt-3.5 rounded-[14px] bg-warning/[0.12] p-3 text-footnote font-medium text-warning ring-1 ring-inset ring-warning/25"
+        >
+          {t("admin.degradedBannerTitle", { services: degradedNames })}
+        </div>
+      )}
+
       {hasAlerts ? (
         <div className="mt-3.5 space-y-1.5 rounded-[14px] bg-warning/[0.12] p-3 ring-1 ring-inset ring-warning/25">
           <p className="text-footnote font-semibold text-warning">
@@ -1478,6 +1496,7 @@ function AdminHealthWidget({ widget }: { widget: AdminHealthData }) {
           </ul>
         </div>
       ) : (
+        !hasDegraded &&
         services.length > 0 && (
           <p className="mt-3 text-footnote text-positive">
             {t("chat.widgets.allServicesHealthy", {

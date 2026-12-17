@@ -649,7 +649,10 @@ async def admin_quotas(
                 }
                 for u in db_users
             ],
+            "degraded": {},
         }
+
+    degraded: dict[str, str] = {}
 
     # Lazily map any unmapped Hub users in a single list_users() call.
     unmapped = [u for u in db_users if not u.pulsarr_user_id]
@@ -681,41 +684,53 @@ async def admin_quotas(
             if changed:
                 session.commit()
         except Exception as exc:  # noqa: BLE001
-            log.warning("Could not refresh Pulsarr user mappings: %s", exc)
+            sanitized = sanitize_error_message(exc)
+            log.warning("Could not refresh Pulsarr user mappings: %s", sanitized)
+            degraded["pulsarr"] = sanitized
 
     pids = [str(u.pulsarr_user_id) for u in db_users if u.pulsarr_user_id]
     bulk_map: dict[str, dict[str, Any]] = {}
+    bulk_failed = False
     if pids:
         try:
             bulk_map = await pulsarr.get_bulk_quota_status(pids)
         except Exception as exc:  # noqa: BLE001
-            log.warning("Bulk quota fetch failed: %s", exc)
+            bulk_failed = True
+            sanitized = sanitize_error_message(exc)
+            log.warning("Bulk quota fetch failed: %s", sanitized)
+            degraded["pulsarr"] = sanitized
 
-    # Ensure pending_held counts exist even when the bulk endpoint returned raw status only.
-    missing_held_pids = [
-        pid
-        for pid in pids
-        if not (
-            isinstance(bulk_map.get(pid), dict)
-            and (
-                isinstance(bulk_map[pid].get("movie"), dict)
-                or isinstance(bulk_map[pid].get("show"), dict)
-                or "pending_held" in bulk_map[pid]
-            )
-        )
-    ]
+    # Ensure pending_held counts exist even when the bulk endpoint returned raw status only,
+    # but short-circuit per-user fallback calls if the bulk Pulsarr fetch already failed.
     held_by_pid: dict[str, dict[str, int]] = {}
-    if missing_held_pids:
-        held_results = await asyncio.gather(
-            *(pulsarr.get_pending_held_count(pid) for pid in missing_held_pids),
-            return_exceptions=True,
-        )
-        for pid, hres in zip(missing_held_pids, held_results, strict=True):
-            if isinstance(hres, dict):
-                held_by_pid[pid] = {
-                    "movie": int(hres.get("movie") or 0),
-                    "show": int(hres.get("show") or 0),
-                }
+    if not bulk_failed:
+        missing_held_pids = [
+            pid
+            for pid in pids
+            if not (
+                isinstance(bulk_map.get(pid), dict)
+                and (
+                    isinstance(bulk_map[pid].get("movie"), dict)
+                    or isinstance(bulk_map[pid].get("show"), dict)
+                    or "pending_held" in bulk_map[pid]
+                )
+            )
+        ]
+        if missing_held_pids:
+            held_results = await asyncio.gather(
+                *(pulsarr.get_pending_held_count(pid) for pid in missing_held_pids),
+                return_exceptions=True,
+            )
+            for pid, hres in zip(missing_held_pids, held_results, strict=True):
+                if isinstance(hres, dict):
+                    held_by_pid[pid] = {
+                        "movie": int(hres.get("movie") or 0),
+                        "show": int(hres.get("show") or 0),
+                    }
+                elif isinstance(hres, Exception):
+                    sanitized = sanitize_error_message(hres)
+                    log.warning("Pending held count failed for Pulsarr user %s: %s", pid, sanitized)
+                    degraded.setdefault("pulsarr", sanitized)
 
     items: list[dict[str, Any]] = []
     for u in db_users:
@@ -746,7 +761,7 @@ async def admin_quotas(
                 "pending_held": held,
             }
         )
-    return {"configured": True, "users": items}
+    return {"configured": True, "users": items, "degraded": degraded}
 
 
 @router.get("/downloads")

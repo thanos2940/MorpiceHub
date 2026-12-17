@@ -233,6 +233,24 @@ export default function StatusPage() {
     ...arrHealth.radarr.map((w) => ({ service: "Radarr", ...w })),
     ...arrHealth.sonarr.map((w) => ({ service: "Sonarr", ...w })),
   ];
+  const formatServiceName = (name: string) => {
+    const map: Record<string, string> = {
+      qbittorrent: "qBittorrent",
+      radarr: "Radarr",
+      sonarr: "Sonarr",
+      pulsarr: "Pulsarr",
+      plex: "Plex",
+      tautulli: "Tautulli",
+      maintainerr: "Maintainerr",
+    };
+    return map[name.toLowerCase()] ?? (name.charAt(0).toUpperCase() + name.slice(1));
+  };
+  const arrDegradedEntries = Object.entries(arrHealth.degraded ?? {});
+  const arrDegradedServices = arrDegradedEntries.map(([svc]) => formatServiceName(svc)).join(", ");
+  const downloadsDegradedEntries = Object.entries(downloads?.degraded ?? {});
+  const downloadsDegradedServices = downloadsDegradedEntries
+    .map(([svc]) => formatServiceName(svc))
+    .join(", ");
 
   const tone = !isOnline ? "red" : isDegraded ? "amber" : "green";
   const toneTile = {
@@ -477,12 +495,31 @@ export default function StatusPage() {
           <div className="rounded-card bg-surface p-4 sm:p-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-subhead font-semibold text-label">{t("status.arrHealthTitle")}</h3>
-              {arrWarnings.length === 0 && (
-                <span className="tag tag-green tag-wrap">{t("status.arrHealthClean")}</span>
+              {arrDegradedEntries.length > 0 ? (
+                <span className="tag tag-amber tag-wrap">
+                  {t("status.arrHealthDegradedBadge", { services: arrDegradedServices })}
+                </span>
+              ) : (
+                arrWarnings.length === 0 && (
+                  <span className="tag tag-green tag-wrap">{t("status.arrHealthClean")}</span>
+                )
               )}
             </div>
-            {arrWarnings.length > 0 && (
+            {(arrDegradedEntries.length > 0 || arrWarnings.length > 0) && (
               <ul className="mt-3 space-y-2">
+                {arrDegradedEntries.map(([svc]) => (
+                  <li
+                    key={`degraded-${svc}`}
+                    role="alert"
+                    className="flex items-start gap-2.5 rounded-[12px] border border-warning/25 bg-warning/[0.1] px-3.5 py-2.5 text-footnote"
+                  >
+                    <AlertIcon className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
+                    <div className="min-w-0 flex-1">
+                      <span className="font-semibold text-label">{formatServiceName(svc)}</span>
+                      <p className="mt-0.5 text-label-2">{t("status.arrHealthDegradedItem")}</p>
+                    </div>
+                  </li>
+                ))}
                 {arrWarnings.map((w, idx) => (
                   <li
                     key={`${w.service}-${idx}`}
@@ -561,36 +598,79 @@ export default function StatusPage() {
           </div>
           <p className="px-1 pb-3 text-subhead text-label-2">{t("status.opsDownloadsSubtitle")}</p>
 
-          {!downloads || !downloads.available || downloads.downloads.length === 0 ? (
-            <div className="rounded-card bg-surface px-5 py-8 text-center text-body text-label-2">
-              {t("status.noDownloads")}
+          {downloads && !downloads.available ? (
+            <div
+              role="alert"
+              className="flex items-start gap-3 rounded-card border border-warning/25 bg-warning/[0.1] px-4 py-4 text-subhead text-label"
+            >
+              <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+              <p className="min-w-0 flex-1">
+                {downloadsDegradedEntries.length > 0
+                  ? t("status.downloadsUnavailableServices", {
+                      services: downloadsDegradedServices,
+                    })
+                  : t("status.downloadsUnavailable")}
+              </p>
             </div>
+          ) : !downloads || downloads.downloads.length === 0 ? (
+            downloadsDegradedEntries.length > 0 ? (
+              <div
+                role="alert"
+                className="flex items-start gap-3 rounded-card border border-warning/25 bg-warning/[0.1] px-4 py-4 text-subhead text-label"
+              >
+                <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+                <p className="min-w-0 flex-1">
+                  {t("status.downloadsPartialWarning", {
+                    services: downloadsDegradedServices,
+                  })}
+                </p>
+              </div>
+            ) : (
+              <div className="rounded-card bg-surface px-5 py-8 text-center text-body text-label-2">
+                {t("status.noDownloads")}
+              </div>
+            )
           ) : (
-            <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
-              {downloads.downloads.map((item) => {
-                const cleanName = getCleanMediaTitle(item);
-                const baseKey = item.hash || item.name;
-                return (
-                  <AdminDownloadCard
-                    key={baseKey}
-                    download={item}
-                    lang={lang}
-                    blocklisting={Boolean(busyActions[`${baseKey}:blocklist_and_research`])}
-                    resuming={Boolean(busyActions[`${baseKey}:resume_torrent`])}
-                    onBlocklist={() => void handleRemediate(item, "blocklist_and_research")}
-                    onResume={() => void handleRemediate(item, "resume_torrent")}
-                    onAsk={() =>
-                      navigate("/", {
-                        state: {
-                          prompt: item.stuck
-                            ? t("status.askDownloadStuckPrompt", { title: cleanName })
-                            : t("status.askDownloadStatusPrompt", { title: cleanName }),
-                        },
-                      })
-                    }
-                  />
-                );
-              })}
+            <div className="space-y-3">
+              {downloadsDegradedEntries.length > 0 && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-3 rounded-[14px] border border-warning/25 bg-warning/[0.1] px-4 py-3 text-footnote text-label"
+                >
+                  <AlertIcon className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
+                  <p className="min-w-0 flex-1">
+                    {t("status.downloadsPartialWarning", {
+                      services: downloadsDegradedServices,
+                    })}
+                  </p>
+                </div>
+              )}
+              <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+                {downloads.downloads.map((item) => {
+                  const cleanName = getCleanMediaTitle(item);
+                  const baseKey = item.hash || item.name;
+                  return (
+                    <AdminDownloadCard
+                      key={baseKey}
+                      download={item}
+                      lang={lang}
+                      blocklisting={Boolean(busyActions[`${baseKey}:blocklist_and_research`])}
+                      resuming={Boolean(busyActions[`${baseKey}:resume_torrent`])}
+                      onBlocklist={() => void handleRemediate(item, "blocklist_and_research")}
+                      onResume={() => void handleRemediate(item, "resume_torrent")}
+                      onAsk={() =>
+                        navigate("/", {
+                          state: {
+                            prompt: item.stuck
+                              ? t("status.askDownloadStuckPrompt", { title: cleanName })
+                              : t("status.askDownloadStatusPrompt", { title: cleanName }),
+                          },
+                        })
+                      }
+                    />
+                  );
+                })}
+              </div>
             </div>
           )}
         </section>

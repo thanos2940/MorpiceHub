@@ -314,6 +314,12 @@ export default function RequestsPage() {
   // Kept separate from toast: cancel error lives inside the cancel modal
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
+  const [requestsDegraded, setRequestsDegraded] = useState<Record<string, string>>(
+    () => (cachedRequests as { degraded?: Record<string, string> } | undefined)?.degraded ?? {},
+  );
+  const [leavingDegraded, setLeavingDegraded] = useState<Record<string, string>>(
+    () => (cachedLeaving as { degraded?: Record<string, string> } | undefined)?.degraded ?? {},
+  );
 
   // Subtitles badge state
   const [subtitlesConfigured, setSubtitlesConfigured] = useState(
@@ -327,19 +333,23 @@ export default function RequestsPage() {
     const unsubReq = subscribeApiCache<{
       requests: UserRequestItem[];
       quota?: UserQuotaSummary | null;
+      degraded?: Record<string, string>;
     }>("/requests/me", (data) => {
       if (!data) return;
       setRequests(data.requests);
       setQuota(data.quota ?? null);
+      setRequestsDegraded(data.degraded ?? {});
       setLoading(false);
     });
     const unsubLeaving = subscribeApiCache<{
       configured: boolean;
       items: LeavingSoonItem[];
+      degraded?: Record<string, string>;
     }>("/requests/leaving-soon", (data) => {
       if (!data) return;
       setLeavingConfigured(Boolean(data.configured));
       setLeavingItems(data.items ?? []);
+      setLeavingDegraded(data.degraded ?? {});
       setLeavingLoading(false);
     });
     const unsubSubs = subscribeApiCache<{
@@ -386,6 +396,7 @@ export default function RequestsPage() {
       if (signal?.aborted) return;
       setLeavingConfigured(Boolean(res.configured));
       setLeavingItems(res.items ?? []);
+      setLeavingDegraded(res.degraded ?? {});
     } catch (err) {
       if (isAbortError(err)) return;
       /* Leaving Soon is supplementary on the Requests page. */
@@ -402,6 +413,7 @@ export default function RequestsPage() {
       if (signal?.aborted) return;
       setRequests(res.requests);
       setQuota(res.quota ?? null);
+      setRequestsDegraded(res.degraded ?? {});
       setRemovedWatchlistKeys({});
       setLoadFailed(false);
     } catch (err) {
@@ -523,7 +535,9 @@ export default function RequestsPage() {
           controller.signal,
         );
         if (seq !== searchSeqRef.current || controller.signal.aborted) return; // a newer search has started
+        const searchDegraded = Boolean(res.degraded && Object.keys(res.degraded).length > 0);
         setCandidates(res.candidates);
+        setSearchError(searchDegraded);
         setHasSearched(true);
       } catch (err) {
         if (isAbortError(err) || seq !== searchSeqRef.current) return;
@@ -1020,6 +1034,26 @@ export default function RequestsPage() {
           titles: stuckRequests.map((r) => r.title).join(", "),
         });
 
+  const formatDegradedServices = (map: Record<string, string>) => {
+    const labels: Record<string, string> = {
+      qbittorrent: "qBittorrent",
+      radarr: "Radarr",
+      sonarr: "Sonarr",
+      pulsarr: "Pulsarr",
+      plex: "Plex",
+      plex_discover: "Plex Discover",
+      maintainerr: "Maintainerr",
+      downloads: "Downloads",
+      availability: "Library",
+    };
+    return Object.keys(map)
+      .map((k) => labels[k.toLowerCase()] ?? (k.charAt(0).toUpperCase() + k.slice(1)))
+      .join(", ");
+  };
+  const hasRequestsDegraded = Object.keys(requestsDegraded).length > 0;
+  const hasLeavingDegraded = Object.keys(leavingDegraded).length > 0;
+  const requestsDegradedServices = formatDegradedServices(requestsDegraded);
+
   const tabs: { key: TabKey; label: string; count: number; live?: boolean }[] = [
     { key: "all", label: t("requests.tabs.all"), count: requests.length },
     {
@@ -1034,7 +1068,7 @@ export default function RequestsPage() {
     ...(stuckRequests.length > 0
       ? [{ key: "stuck" as const, label: t("requests.tabs.stuck"), count: stuckRequests.length }]
       : []),
-    ...(leavingConfigured && (leavingItems.length > 0 || activeTab === "leaving")
+    ...(leavingConfigured && (leavingItems.length > 0 || hasLeavingDegraded || activeTab === "leaving")
       ? [{ key: "leaving" as const, label: t("requests.tabs.leaving"), count: leavingItems.length }]
       : []),
   ];
@@ -1046,7 +1080,7 @@ export default function RequestsPage() {
     !loading &&
     (requests.length > 0 ||
       watchlistHeldItems.length > 0 ||
-      (leavingConfigured && leavingItems.length > 0) ||
+      (leavingConfigured && (leavingItems.length > 0 || hasLeavingDegraded)) ||
       activeTab !== "all");
 
   const tabsScrollRef = useRef<HTMLDivElement | null>(null);
@@ -1358,6 +1392,12 @@ export default function RequestsPage() {
                   <RequestCardSkeleton />
                 ) : leavingItems.length > 0 ? (
                   <div className="space-y-4">
+                    {hasLeavingDegraded && (
+                      <InlineErrorBanner
+                        message={t("requests.leavingDegradedWarning")}
+                        onRetry={() => void fetchLeavingSoon(true)}
+                      />
+                    )}
                     <p className="text-subhead text-label-2">{t("requests.leavingSoonBlurb")}</p>
                     <div className="stagger grid grid-cols-1 gap-3 md:grid-cols-2">
                       {leavingItems.map((item) => {
@@ -1373,6 +1413,11 @@ export default function RequestsPage() {
                       })}
                     </div>
                   </div>
+                ) : hasLeavingDegraded ? (
+                  <InlineErrorBanner
+                    message={t("requests.leavingDegradedWarning")}
+                    onRetry={() => void fetchLeavingSoon(true)}
+                  />
                 ) : (
                   <EmptyState
                     icon={<ClockIcon className="h-7 w-7" />}
@@ -1396,7 +1441,16 @@ export default function RequestsPage() {
                   {loadFailed && requests.length > 0 && (
                     <InlineErrorBanner
                       message={t("requests.loadFailed")}
-                      onRetry={() => void fetchMyRequests()}
+                      onRetry={() => void fetchMyRequests(true)}
+                      className="mb-4"
+                    />
+                  )}
+                  {!loadFailed && hasRequestsDegraded && (
+                    <InlineErrorBanner
+                      message={t("requests.degradedWarning", {
+                        services: requestsDegradedServices,
+                      })}
+                      onRetry={() => void fetchMyRequests(true)}
                       className="mb-4"
                     />
                   )}
@@ -1448,14 +1502,14 @@ export default function RequestsPage() {
                       action={
                         <button
                           type="button"
-                          onClick={() => void fetchMyRequests()}
+                          onClick={() => void fetchMyRequests(true)}
                           className="btn btn-gray"
                         >
                           {t("common.retry")}
                         </button>
                       }
                     />
-                  ) : (
+                  ) : hasRequestsDegraded && requests.length === 0 ? null : (
                     <EmptyState
                       icon={<BookmarkIcon className="h-7 w-7" />}
                       title={
