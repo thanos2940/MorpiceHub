@@ -907,31 +907,43 @@ async def check_media(
         elif download := best.get("download"):
             payload["downloading"] = download
 
-        if not payload.get("downloading") and qbittorrent.configured:
+        from app.integrations.downloads import download_monitoring_configured
+
+        if not payload.get("downloading") and download_monitoring_configured():
             try:
                 if qb_match := await find_user_download(ctx.user, best.get("title") or title):
                     payload["downloading"] = {
                         "status": qb_match["state"],
                         "progress_percent": qb_match["progress"],
-                        "download_speed": qb_match["download_speed_human"],
-                        "eta": _clean_eta(qb_match["eta_human"]),
+                        "download_speed": _display_speed(
+                            qb_match.get("download_speed_human"),
+                            has_live_speed=qbittorrent.configured,
+                        ),
+                        "eta": _clean_eta(qb_match.get("eta_human")),
                         "name": clean_name or qb_match.get("title") or qb_match["name"],
                         **_stuck_fields(qb_match),
                     }
             except IntegrationError as exc:
-                log.debug("qBittorrent check_media lookup failed: %s", exc)
+                log.debug("Download check_media lookup failed: %s", exc)
         elif payload.get("downloading") and qbittorrent.configured:
             try:
                 if qb_match := await find_user_download(ctx.user, best.get("title") or title):
                     def _apply_qb_enrichment(target: dict[str, Any]) -> None:
-                        target["download_speed"] = qb_match["download_speed_human"]
-                        if qb_match.get("eta_human") and qb_match["eta_human"] != "unknown":
-                            target["eta"] = qb_match["eta_human"]
+                        speed = _display_speed(
+                            qb_match.get("download_speed_human"),
+                            has_live_speed=qbittorrent.configured,
+                        )
+                        if speed is not None:
+                            target["download_speed"] = speed
+                        if eta := _clean_eta(qb_match.get("eta_human")):
+                            target["eta"] = eta
                         target["name"] = clean_name or qb_match.get("title") or qb_match["name"]
                         # Without this a stuck item reads as "downloading, 100%",
                         # which is the single most misleading thing the agent
                         # could say about a request that has actually failed.
-                        target.update(_stuck_fields(qb_match))
+                        # Preserve any existing Arr stuck verdict (Arr wins over torrent).
+                        if not target.get("stuck"):
+                            target.update(_stuck_fields(qb_match))
 
                     if isinstance(payload["downloading"], dict):
                         _apply_qb_enrichment(payload["downloading"])
@@ -1000,8 +1012,11 @@ async def check_media(
         dl_widget = {
             "status": str(raw_dl.get("status") or "downloading"),
             "progress_percent": float(raw_dl.get("progress_percent") or 0),
-            "speed": raw_dl.get("speed") or raw_dl.get("download_speed"),
-            "eta": _clean_eta(raw_dl.get("eta")),
+            "speed": _display_speed(
+                raw_dl.get("speed") or raw_dl.get("download_speed"),
+                has_live_speed=qbittorrent.configured,
+            ),
+            "eta": _clean_eta(raw_dl.get("eta") or raw_dl.get("time_left")),
             "stuck": bool(raw_dl.get("stuck")),
             "stuck_reason": raw_dl.get("stuck_reason"),
             "stuck_explanation": raw_dl.get("stuck_explanation"),
@@ -1011,14 +1026,18 @@ async def check_media(
         dict_entries = [entry for entry in raw_dl if isinstance(entry, dict)]
         if dict_entries:
             primary_dl = (
-                next((d for d in dict_entries if d.get("stuck")), None)
+                next((d for d in dict_entries if d.get("stuck") and d.get("needs_owner")), None)
+                or next((d for d in dict_entries if d.get("stuck")), None)
                 or next((d for d in dict_entries if d.get("download_speed") or d.get("speed")), None)
                 or dict_entries[0]
             )
             dl_widget = {
                 "status": str(primary_dl.get("status") or "downloading"),
                 "progress_percent": float(primary_dl.get("progress_percent") or 0),
-                "speed": primary_dl.get("speed") or primary_dl.get("download_speed"),
+                "speed": _display_speed(
+                    primary_dl.get("speed") or primary_dl.get("download_speed"),
+                    has_live_speed=qbittorrent.configured,
+                ),
                 "eta": _clean_eta(primary_dl.get("eta") or primary_dl.get("time_left")),
                 "stuck": bool(primary_dl.get("stuck")),
                 "stuck_reason": primary_dl.get("stuck_reason"),
@@ -1521,14 +1540,30 @@ def _clean_eta(value: Any) -> str | None:
     return text
 
 
-def _download_widget_item(item: dict) -> dict[str, Any]:
+def _display_speed(value: Any, *, has_live_speed: bool) -> str | None:
+    """Return a formatted speed, omitting synthetic '0 B/s' when no torrent client is configured."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if not has_live_speed and text == "0 B/s":
+        return None
+    return text
+
+
+def _download_widget_item(item: dict, *, has_live_speed: bool | None = None) -> dict[str, Any]:
+    live_speed = qbittorrent.configured if has_live_speed is None else has_live_speed
     stuck_info = _stuck_fields(item)
     return {
         "title": item.get("title") or item.get("name") or "Unknown",
         "progress_percent": float(
             item.get("progress") if "progress" in item else item.get("progress_percent") or 0
         ),
-        "speed": item.get("download_speed_human") or item.get("download_speed") or item.get("speed"),
+        "speed": _display_speed(
+            item.get("download_speed_human") or item.get("download_speed") or item.get("speed"),
+            has_live_speed=live_speed,
+        ),
         "eta": _clean_eta(item.get("eta_human") or item.get("eta")),
         "state": str(item.get("state") or "downloading"),
         "stuck": bool(stuck_info.get("stuck")),
@@ -1577,27 +1612,39 @@ def _stuck_download_options(locale: str, stuck: list[dict]) -> list[dict[str, st
 
 
 async def get_download_status(ctx: ToolContext, query: str | None = None) -> dict:
-    """Current torrent downloads, speeds and ETA from qBittorrent, filtered by user privacy."""
+    """Current downloads, progress, speeds, ETA, and stuck status, filtered by user privacy."""
     el = ctx.locale == "el"
-    if not qbittorrent.configured:
-        return {"error": "Download monitoring (qBittorrent) is not configured on this server."}
-
     from app.integrations.downloads import (
+        download_monitoring_configured,
         find_user_download,
         get_filtered_download_telemetry,
     )
+
+    if not download_monitoring_configured():
+        return {"error": "Download monitoring is not configured on this server."}
 
     try:
         telemetry = await get_filtered_download_telemetry(ctx.user)
     except IntegrationError as exc:
         log.warning("get_download_status failed: %s", exc)
         return {
-            "error": "The download client (qBittorrent) is not responding right now.",
+            "error": "The download services are not responding right now.",
             "_options": [_escalate_option(ctx.locale)],
         }
 
+    if telemetry.get("available") is False:
+        log.warning("get_download_status unavailable: %s", telemetry.get("reason"))
+        return {
+            "error": "The download services are not responding right now.",
+            "_options": [_escalate_option(ctx.locale)],
+        }
+
+    has_live_speed = qbittorrent.configured
     downloads = telemetry.get("downloads", [])
-    total_dl_speed = telemetry.get("total_download_speed_human")
+    total_dl_speed = _display_speed(
+        telemetry.get("total_download_speed_human"),
+        has_live_speed=has_live_speed,
+    )
 
     clean_q = query.strip().lower() if query else ""
     if clean_q in GENERIC_DOWNLOAD_QUERIES:
@@ -1613,8 +1660,11 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
                 "query": query,
                 "title": clean_title,
                 "progress_percent": match["progress"],
-                "download_speed": match["download_speed_human"],
-                "eta": match["eta_human"],
+                "download_speed": _display_speed(
+                    match.get("download_speed_human"),
+                    has_live_speed=has_live_speed,
+                ),
+                "eta": _clean_eta(match.get("eta_human")),
                 "state": match["state"],
                 "total_download_speed": total_dl_speed,
                 **stuck_info,
@@ -1622,7 +1672,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
                     {
                         "kind": "downloads",
                         "total_download_speed": total_dl_speed,
-                        "items": [_download_widget_item(match)],
+                        "items": [_download_widget_item(match, has_live_speed=has_live_speed)],
                     }
                 ],
             }
@@ -1660,7 +1710,9 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
                 {
                     "kind": "downloads",
                     "total_download_speed": total_dl_speed,
-                    "items": [_download_widget_item(d) for d in downloads],
+                    "items": [
+                        _download_widget_item(d, has_live_speed=has_live_speed) for d in downloads
+                    ],
                 }
             ]
         return out_missing
@@ -1669,7 +1721,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         return {
             "active_downloads": [],
             "count": 0,
-            "total_download_speed": total_dl_speed or "0 B/s",
+            "total_download_speed": total_dl_speed if not has_live_speed else (total_dl_speed or "0 B/s"),
             "note": "You have no active downloads in progress right now."
             if getattr(ctx.user, "role", None) != Role.ADMIN
             else "There are no active downloads in progress right now.",
@@ -1691,8 +1743,11 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
             {
                 "name": d.get("title") or d["name"],
                 "progress_percent": d["progress"],
-                "download_speed": d["download_speed_human"],
-                "eta": d["eta_human"],
+                "download_speed": _display_speed(
+                    d.get("download_speed_human"),
+                    has_live_speed=has_live_speed,
+                ),
+                "eta": _clean_eta(d.get("eta_human")),
                 "state": d["state"],
                 **_stuck_fields(d),
             }
@@ -1705,7 +1760,9 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
             {
                 "kind": "downloads",
                 "total_download_speed": total_dl_speed,
-                "items": [_download_widget_item(d) for d in downloads],
+                "items": [
+                    _download_widget_item(d, has_live_speed=has_live_speed) for d in downloads
+                ],
             }
         ],
     }
@@ -4093,7 +4150,10 @@ async def admin_get_server_health(ctx: ToolContext) -> dict:
     if ctx.user.role != Role.ADMIN:
         return {"error": "Admin access required."}
 
-    from app.integrations.downloads import get_filtered_download_telemetry
+    from app.integrations.downloads import (
+        download_monitoring_configured,
+        get_filtered_download_telemetry,
+    )
     from app.routers.status import (
         _probe_integrations,
         get_arr_health_summary,
@@ -4116,7 +4176,7 @@ async def admin_get_server_health(ctx: ToolContext) -> dict:
         get_arr_health_summary(),
         pulsarr.get_all_pending_approvals() if pulsarr.configured else _empty_list(),
         get_filtered_download_telemetry(ctx.user)
-        if (qbittorrent.configured or radarr.configured or sonarr.configured)
+        if download_monitoring_configured()
         else _empty_dict(),
         return_exceptions=True,
     )

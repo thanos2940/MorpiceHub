@@ -26,6 +26,7 @@ from app.integrations.base import (
     ServiceClient,
     async_ttl_cache,
 )
+from app.integrations.download_health import diagnose, queue_record_identity
 
 log = logging.getLogger(__name__)
 
@@ -36,6 +37,30 @@ def _progress(record: dict) -> float:
     if size <= 0:
         return 0.0
     return round(max(0.0, min(100.0, (size - left) / size * 100)), 1)
+
+
+def _queue_health_fields(record: dict[str, Any], media_type: str) -> dict[str, Any]:
+    """Run Arr-only stuck diagnosis on a queue record and return chat-safe fields."""
+    health = diagnose(
+        identity=queue_record_identity(record, media_type),
+        arr_record=record,
+    )
+    if not health:
+        return {
+            "stuck": False,
+            "stuck_reason": None,
+            "stuck_explanation": None,
+            "needs_owner": False,
+        }
+    fields: dict[str, Any] = {
+        "stuck": True,
+        "stuck_reason": health["reason"],
+        "stuck_explanation": health["message"],
+        "needs_owner": bool(health["needs_owner"]),
+    }
+    if (seconds := health.get("stuck_for_seconds")) and seconds >= 3600:
+        fields["stuck_for"] = f"{int(seconds) // 3600}h"
+    return fields
 
 
 def queue_status(record: dict) -> str:
@@ -679,6 +704,7 @@ class RadarrClient(ArrClient):
                             "time_left": record.get("timeleft"),
                             "estimated_completion": record.get("estimatedCompletionTime"),
                             "error": record.get("errorMessage"),
+                            **_queue_health_fields(record, self.media_type),
                         }
                         break
 
@@ -1143,6 +1169,7 @@ class SonarrClient(ArrClient):
                         "progress_percent": _progress(record),
                         "time_left": record.get("timeleft"),
                         "error": record.get("errorMessage"),
+                        **_queue_health_fields(record, self.media_type),
                     }
                 )
             if downloads:

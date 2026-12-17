@@ -1032,3 +1032,163 @@ async def test_get_all_torrents_summary_memoizes_parsed_output_and_invalidates_o
     assert parse_calls == 2 * len(TORRENTS_DATA)
 
 
+@pytest.mark.asyncio
+async def test_agent_tool_arr_only_returns_authorized_queue_with_stuck_verdicts(
+    db: Session, viewer: User, monkeypatch
+):
+    from app.integrations.arr import radarr, sonarr
+    from app.integrations.download_health import _tracker
+
+    _tracker.reset()
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test")
+    monkeypatch.setattr(sonarr, "api_key", "sonarr-key")
+
+    async def fake_radarr_queue():
+        return [
+            {
+                "id": 1,
+                "movieId": 101,
+                "title": "Dune.Part.Two.2024.1080p.WEB-DL",
+                "status": "completed",
+                "trackedDownloadStatus": "warning",
+                "trackedDownloadState": "importPending",
+                "statusMessages": [
+                    {"messages": ["Not enough free space in /mnt/media/movies"]}
+                ],
+                "size": 10_000_000_000,
+                "sizeleft": 0,
+                "movie": {"id": 101, "title": "Dune: Part Two", "year": 2024, "tags": [10]},
+            },
+            {
+                "id": 2,
+                "movieId": 102,
+                "title": "Other.User.Movie.2024.1080p",
+                "status": "downloading",
+                "size": 5_000_000_000,
+                "sizeleft": 2_500_000_000,
+                "movie": {"id": 102, "title": "Other User Movie", "year": 2024, "tags": [99]},
+            },
+        ]
+
+    async def fake_sonarr_queue():
+        return [
+            {
+                "id": 3,
+                "seriesId": 201,
+                "title": "Severance.S02E01.1080p.WEB-DL",
+                "status": "downloading",
+                "size": 4_000_000_000,
+                "sizeleft": 1_000_000_000,
+                "series": {"id": 201, "title": "Severance", "year": 2022, "tags": [20]},
+                "episode": {"seasonNumber": 2, "episodeNumber": 1},
+            }
+        ]
+
+    async def fake_radarr_tags(username):
+        return {10}
+
+    async def fake_sonarr_tags(username):
+        return {20}
+
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+    monkeypatch.setattr(sonarr, "get_queue", fake_sonarr_queue)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_sonarr_tags)
+
+    viewer.locale = "en"
+    ctx = ToolContext(user=viewer, session=db)
+    result = await get_download_status(ctx)
+
+    assert "error" not in result
+    assert result["count"] == 2
+    assert result["stuck_count"] == 1
+    assert result["total_download_speed"] is None
+
+    names = [d["name"] for d in result["active_downloads"]]
+    assert any("Dune: Part Two" in n for n in names)
+    assert any("Severance" in n for n in names)
+    assert not any("Other User Movie" in n for n in names)
+
+    stuck_item = next(d for d in result["active_downloads"] if d.get("stuck"))
+    assert stuck_item["stuck_reason"] == "no_space"
+    assert stuck_item["stuck_explanation"]
+    assert "/mnt/media/movies" not in stuck_item["stuck_explanation"]
+    assert stuck_item["needs_owner"] is True
+    assert stuck_item["download_speed"] is None
+    assert stuck_item["eta"] is None
+
+    widget = result["_widgets"][0]
+    assert widget["total_download_speed"] is None
+    assert all(item["speed"] is None for item in widget["items"])
+    assert any(item["stuck"] and item["needs_owner"] for item in widget["items"])
+
+    options = result.get("_options") or []
+    assert any("notify" in (opt.get("prompt") or "").lower() for opt in options)
+
+    # Specific query in Arr-only mode also returns cleaned speed/ETA and stuck verdict
+    queried = await get_download_status(ctx, query="Dune")
+    assert queried["found"] is True
+    assert queried["stuck"] is True
+    assert queried["stuck_reason"] == "no_space"
+    assert queried["needs_owner"] is True
+    assert queried["download_speed"] is None
+    assert queried["eta"] is None
+    assert queried["total_download_speed"] is None
+    assert any("notify" in (opt.get("prompt") or "").lower() for opt in queried.get("_options", []))
+
+
+@pytest.mark.asyncio
+async def test_agent_tool_unconfigured_returns_service_neutral_error(
+    db: Session, viewer: User, monkeypatch
+):
+    from app.integrations.arr import radarr, sonarr
+
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(sonarr, "base_url", None)
+
+    ctx = ToolContext(user=viewer, session=db)
+    result = await get_download_status(ctx)
+
+    assert "error" in result
+    assert "not configured" in result["error"].lower()
+    assert "qbittorrent" not in result["error"].lower()
+
+
+@pytest.mark.asyncio
+async def test_agent_tool_all_arr_services_down_returns_error_with_escalation(
+    db: Session, viewer: User, monkeypatch
+):
+    from app.integrations.arr import radarr, sonarr
+
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    monkeypatch.setattr(sonarr, "base_url", None)
+
+    async def fake_radarr_queue():
+        raise IntegrationError("radarr", "Radarr down at /var/lib/radarr")
+
+    async def fake_radarr_tags(username):
+        return {10}
+
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+
+    viewer.locale = "en"
+    ctx = ToolContext(user=viewer, session=db)
+    result = await get_download_status(ctx)
+
+    assert "error" in result
+    assert "active_downloads" not in result
+    assert "not responding" in result["error"].lower()
+    assert "qbittorrent" not in result["error"].lower()
+    assert "/var/lib/radarr" not in result["error"]
+    assert result.get("_options")
+    assert any("notify" in (opt.get("label") or "").lower() or "owner" in (opt.get("prompt") or "").lower() or "notify" in (opt.get("prompt") or "").lower() for opt in result["_options"])
+
+
+
