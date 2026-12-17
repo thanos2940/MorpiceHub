@@ -822,7 +822,12 @@ export default function AdminPage() {
         }
       >
         {overview && (() => {
-          const degradedMap = overview.degraded ?? {};
+          const rawDegradedMap = overview.degraded ?? {};
+          const degradedMap = Object.fromEntries(
+            Object.entries(rawDegradedMap).filter(
+              ([key]) => !overview.services?.[key]?.maintenance,
+            ),
+          );
           const degradedKeys = Object.keys(degradedMap);
           const degradedNames = degradedKeys
             .map((k) => k.charAt(0).toUpperCase() + k.slice(1))
@@ -1747,17 +1752,27 @@ export default function AdminPage() {
 
             {tab === "integrations" && (() => {
               const entries = Object.entries(integrations);
-              const configuredCount = entries.filter(([, s]) => s.configured).length;
-              const onlineCount = entries.filter(([, s]) => s.configured && s.reachable).length;
+              const configuredEntries = entries.filter(([, s]) => s.configured);
+              const pausedCount = configuredEntries.filter(([, s]) => Boolean(s.maintenance)).length;
+              const activeConfiguredCount = configuredEntries.length - pausedCount;
+              const onlineCount = configuredEntries.filter(
+                ([, s]) => !s.maintenance && s.reachable,
+              ).length;
 
               return (
                 <div className="space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2 px-1">
                     <p className="text-footnote text-label-2 tabular-nums">
-                      {t("admin.integrationDiag.summaryOnline", {
-                        online: onlineCount,
-                        configured: configuredCount,
-                      })}
+                      {pausedCount > 0
+                        ? t("admin.integrationDiag.summaryOnlineWithPaused", {
+                            online: onlineCount,
+                            configured: activeConfiguredCount,
+                            paused: pausedCount,
+                          })
+                        : t("admin.integrationDiag.summaryOnline", {
+                            online: onlineCount,
+                            configured: activeConfiguredCount,
+                          })}
                     </p>
                     <button
                       type="button"

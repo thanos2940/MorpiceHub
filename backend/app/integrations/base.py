@@ -231,9 +231,11 @@ def _build_public_message(
     status_code: int | None,
 ) -> str:
     """Derive a safe client-facing error message with no upstream body or URL."""
+    lowered = sanitized_message.lower()
+    if "maintenance" in lowered:
+        return f"[{service}] in maintenance mode"
     if status_code is not None:
         return f"[{service}] HTTP {status_code}"
-    lowered = sanitized_message.lower()
     if "not configured" in lowered:
         return f"[{service}] not configured"
     if "timed out" in lowered or "timeout" in lowered:
@@ -393,8 +395,15 @@ class ServiceMaintenanceError(IntegrationError):
         service: str,
         message: str = "service is in maintenance mode",
         status_code: int | None = 503,
+        *,
+        public_message: str | None = None,
     ):
-        super().__init__(service, message, status_code=status_code)
+        super().__init__(
+            service,
+            message,
+            status_code=status_code,
+            public_message=public_message or f"[{service}] in maintenance mode",
+        )
 
 
 T = TypeVar("T")

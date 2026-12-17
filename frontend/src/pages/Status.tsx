@@ -71,7 +71,7 @@ export default function StatusPage() {
     () => cachedDownloads ?? null,
   );
   const [integrations, setIntegrations] = useState<
-    Record<string, { configured: boolean; reachable: boolean }>
+    Record<string, { configured: boolean; reachable: boolean; maintenance?: boolean }>
   >(() => cachedOverview?.services ?? {});
   const [loading, setLoading] = useState(
     () => !(cachedStatus || cachedOverview || cachedDownloads),
@@ -223,6 +223,7 @@ export default function StatusPage() {
         ? "text-warning"
         : "text-positive";
 
+  const isMaintenance = !unreachable && Boolean(load?.maintenance);
   const isOnline = !unreachable && load?.available !== false && load?.is_online !== false;
   const isDegraded = isOnline && load?.load === "heavy";
 
@@ -234,7 +235,7 @@ export default function StatusPage() {
     ...arrHealth.sonarr.map((w) => ({ service: "Sonarr", ...w })),
   ];
 
-  const tone = !isOnline ? "red" : isDegraded ? "amber" : "green";
+  const tone = isMaintenance ? "amber" : !isOnline ? "red" : isDegraded ? "amber" : "green";
   const toneTile = {
     red: "tile-red",
     amber: "tile-amber",
@@ -289,20 +290,24 @@ export default function StatusPage() {
                 >
                   {unreachable
                     ? t("status.pillUnreachable")
-                    : !isOnline
-                      ? t("status.pillOffline")
-                      : isDegraded
-                        ? t("status.pillBusy")
-                        : t("status.pillOnline")}
+                    : isMaintenance
+                      ? t("status.pillMaintenance")
+                      : !isOnline
+                        ? t("status.pillOffline")
+                        : isDegraded
+                          ? t("status.pillBusy")
+                          : t("status.pillOnline")}
                 </p>
                 <h2 className="text-title3 font-semibold text-label">
                   {unreachable
                     ? t("status.hubUnreachable")
-                    : !isOnline
-                      ? t("status.serverUnavailable")
-                      : isDegraded
-                        ? t("status.serverDegraded")
-                        : t("status.serverOperational")}
+                    : isMaintenance
+                      ? t("status.serverMaintenance")
+                      : !isOnline
+                        ? t("status.serverUnavailable")
+                        : isDegraded
+                          ? t("status.serverDegraded")
+                          : t("status.serverOperational")}
                 </h2>
               </div>
             </div>
@@ -310,11 +315,13 @@ export default function StatusPage() {
             <p className="mt-3 text-subhead text-label-2">
               {unreachable
                 ? t("status.hubUnreachableSub")
-                : !isOnline
-                  ? t("status.unavailable")
-                  : isDegraded
-                    ? `${loadLabel} · ${t("status.transcodesCount", { count: load?.transcode_count ?? 0 })}`
-                    : t("status.serverOperationalSub")}
+                : isMaintenance
+                  ? t("status.maintenanceSub")
+                  : !isOnline
+                    ? t("status.unavailable")
+                    : isDegraded
+                      ? `${loadLabel} · ${t("status.transcodesCount", { count: load?.transcode_count ?? 0 })}`
+                      : t("status.serverOperationalSub")}
             </p>
 
             {overview && (
@@ -357,7 +364,9 @@ export default function StatusPage() {
           {!load?.available ? (
             <div className="flex gap-3 rounded-[16px] bg-warning/[0.1] p-4">
               <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
-              <p className="text-subhead text-label">{t("status.unavailable")}</p>
+              <p className="text-subhead text-label">
+                {load?.maintenance ? t("status.maintenanceSub") : t("status.unavailable")}
+              </p>
             </div>
           ) : (
             <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
@@ -405,9 +414,11 @@ export default function StatusPage() {
                 {Object.entries(integrations).map(([name, state]) => {
                   const statusKey = !state.configured
                     ? "unconfigured"
-                    : state.reachable
-                      ? "reachable"
-                      : "unreachable";
+                    : state.maintenance
+                      ? "maintenance"
+                      : state.reachable
+                        ? "reachable"
+                        : "unreachable";
                   const statusText = t(`status.integrationState.${statusKey}`);
                   return (
                     <span
@@ -416,15 +427,22 @@ export default function StatusPage() {
                       className={`tag h-8 gap-1.5 px-3 text-footnote capitalize ${
                         !state.configured
                           ? "tag-gray"
-                          : state.reachable
-                            ? "tag-green"
-                            : "tag-red"
+                          : state.maintenance
+                            ? "tag-amber"
+                            : state.reachable
+                              ? "tag-green"
+                              : "tag-red"
                       }`}
                     >
                       {!state.configured ? (
                         <span
                           aria-hidden="true"
                           className="h-2.5 w-2.5 shrink-0 rounded-full border-[1.5px] border-current opacity-70"
+                        />
+                      ) : state.maintenance ? (
+                        <span
+                          aria-hidden="true"
+                          className="h-2 w-2 shrink-0 rounded-full bg-current"
                         />
                       ) : state.reachable ? (
                         <CheckIcon className="h-3.5 w-3.5 shrink-0 [stroke-width:2.5]" />
