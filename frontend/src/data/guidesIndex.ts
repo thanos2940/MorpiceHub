@@ -29,6 +29,10 @@ export const guidesIndex: GuideIndexItem[] = [
           "el": "Smart TV (Samsung / LG / Android / PS5)",
           "en": "Smart TV (Samsung / LG / Android / PS5)"
         },
+        "shortName": {
+          "el": "Smart TV",
+          "en": "Smart TV"
+        },
         "icon": "tv",
         "deviceType": "tv",
         "remoteTip": {
@@ -42,6 +46,10 @@ export const guidesIndex: GuideIndexItem[] = [
       {
         "id": "apple-tv",
         "name": {
+          "el": "Apple TV",
+          "en": "Apple TV"
+        },
+        "shortName": {
           "el": "Apple TV",
           "en": "Apple TV"
         },
@@ -61,6 +69,10 @@ export const guidesIndex: GuideIndexItem[] = [
           "el": "Κινητό / Tablet (iOS & Android)",
           "en": "Mobile / Tablet (iOS & Android)"
         },
+        "shortName": {
+          "el": "Κινητό / Tablet",
+          "en": "Mobile / Tablet"
+        },
         "icon": "mobile",
         "deviceType": "mobile",
         "remoteTip": {
@@ -76,6 +88,10 @@ export const guidesIndex: GuideIndexItem[] = [
         "name": {
           "el": "Υπολογιστής (Web / Desktop)",
           "en": "Web Browser & Desktop App"
+        },
+        "shortName": {
+          "el": "Υπολογιστής",
+          "en": "Web / Desktop"
         },
         "icon": "web",
         "deviceType": "web",
@@ -108,6 +124,10 @@ export const guidesIndex: GuideIndexItem[] = [
           "el": "Smart TV (Samsung / LG / Android / Apple TV)",
           "en": "Smart TV (Samsung / LG / Android / Apple TV)"
         },
+        "shortName": {
+          "el": "Smart TV",
+          "en": "Smart TV"
+        },
         "icon": "tv",
         "deviceType": "tv",
         "remoteTip": {
@@ -124,6 +144,10 @@ export const guidesIndex: GuideIndexItem[] = [
           "el": "Κινητό / Tablet (iOS & Android)",
           "en": "Mobile / Tablet (iOS & Android)"
         },
+        "shortName": {
+          "el": "Κινητό / Tablet",
+          "en": "Mobile / Tablet"
+        },
         "icon": "mobile",
         "deviceType": "mobile",
         "remoteTip": {
@@ -139,6 +163,10 @@ export const guidesIndex: GuideIndexItem[] = [
         "name": {
           "el": "Υπολογιστής (Web / Desktop)",
           "en": "Web Browser & Desktop App"
+        },
+        "shortName": {
+          "el": "Υπολογιστής",
+          "en": "Web / Desktop"
         },
         "icon": "web",
         "deviceType": "web",
@@ -171,6 +199,10 @@ export const guidesIndex: GuideIndexItem[] = [
           "el": "Κινητό / Tablet (Νέο Plex App)",
           "en": "Mobile / Tablet (New Plex App)"
         },
+        "shortName": {
+          "el": "Κινητό / Tablet",
+          "en": "Mobile / Tablet"
+        },
         "icon": "mobile",
         "deviceType": "mobile",
         "remoteTip": {
@@ -187,6 +219,10 @@ export const guidesIndex: GuideIndexItem[] = [
           "el": "Smart TV (Samsung / LG / Android / PS5)",
           "en": "Smart TV (Samsung / LG / Android / PS5)"
         },
+        "shortName": {
+          "el": "Smart TV",
+          "en": "Smart TV"
+        },
         "icon": "tv",
         "deviceType": "tv",
         "remoteTip": {
@@ -202,6 +238,10 @@ export const guidesIndex: GuideIndexItem[] = [
         "name": {
           "el": "Υπολογιστής (Web / Desktop)",
           "en": "Web Browser & Desktop App"
+        },
+        "shortName": {
+          "el": "Υπολογιστής",
+          "en": "Web / Desktop"
         },
         "icon": "web",
         "deviceType": "web",
@@ -269,6 +309,10 @@ export const guidesIndex: GuideIndexItem[] = [
           "el": "Μέσω Plex Watchlist (Κινητό / TV / Web)",
           "en": "Via Plex Watchlist (Mobile / TV / Web)"
         },
+        "shortName": {
+          "el": "Plex Watchlist",
+          "en": "Plex Watchlist"
+        },
         "icon": "tv",
         "deviceType": "tv",
         "remoteTip": {
@@ -284,6 +328,10 @@ export const guidesIndex: GuideIndexItem[] = [
         "name": {
           "el": "Μέσω του Βοηθού MorpiceHub",
           "en": "Via MorpiceHub Assistant"
+        },
+        "shortName": {
+          "el": "Βοηθός MorpiceHub",
+          "en": "MorpiceHub Assistant"
         },
         "icon": "mobile",
         "deviceType": "mobile",

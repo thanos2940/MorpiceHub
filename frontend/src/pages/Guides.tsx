@@ -2,6 +2,7 @@ import {
   Component,
   Suspense,
   lazy,
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -498,6 +499,51 @@ function InteractiveGuideViewer({
     }
   }, [initialDeviceParam, guide.platforms]);
 
+  const platformsScrollRef = useRef<HTMLDivElement | null>(null);
+  const platformButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const [platformsScrollCue, setPlatformsScrollCue] = useState({ left: false, right: false });
+
+  const updatePlatformsScrollCue = useCallback(() => {
+    const el = platformsScrollRef.current;
+    if (!el) return;
+    const left = el.scrollLeft > 2;
+    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+    setPlatformsScrollCue((prev) =>
+      prev.left === left && prev.right === right ? prev : { left, right },
+    );
+  }, []);
+
+  useEffect(() => {
+    if (guide.platforms.length <= 1) return;
+    updatePlatformsScrollCue();
+    const el = platformsScrollRef.current;
+    if (!el) return;
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", updatePlatformsScrollCue);
+      return () => window.removeEventListener("resize", updatePlatformsScrollCue);
+    }
+    const ro = new ResizeObserver(() => updatePlatformsScrollCue());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [updatePlatformsScrollCue, guide.id, guide.platforms.length, lang]);
+
+  useEffect(() => {
+    if (guide.platforms.length <= 1) return;
+    const container = platformsScrollRef.current;
+    const btn = platformButtonRefs.current[platformId];
+    if (!container || !btn || container.scrollWidth <= container.clientWidth) return;
+    if (typeof btn.scrollIntoView !== "function") return;
+    const prefersReducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    btn.scrollIntoView({
+      behavior: prefersReducedMotion ? "auto" : "smooth",
+      block: "nearest",
+      inline: "center",
+    });
+  }, [guide.id, guide.platforms.length, platformId]);
+
   const activePlatformIndex = useMemo(() => {
     return guide.platforms.find((p) => p.id === platformId) || guide.platforms[0];
   }, [guide.platforms, platformId]);
@@ -561,24 +607,46 @@ function InteractiveGuideViewer({
       <div className="stagger mx-auto w-full max-w-3xl space-y-6 px-5 sm:px-6 lg:px-8">
         {/* Device picker (if more than 1 platform is supported) */}
         {guide.platforms.length > 1 && (
-          <div className="-mx-5 flex gap-2 overflow-x-auto px-5 scrollbar-none sm:-mx-6 sm:px-6 lg:-mx-8 lg:px-8">
-            {guide.platforms.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                aria-pressed={platformId === p.id}
-                onClick={() => {
-                  setPlatformId(p.id);
-                  setActiveStepIndex(0);
-                  setShowCelebration(false);
-                  setSearchParams({ device: p.id }, { replace: true });
-                }}
-                className="pill"
-              >
-                <PlatformIcon icon={p.icon} className="h-4 w-4" />
-                <span>{p.name[lang]}</span>
-              </button>
-            ))}
+          <div className="relative -mx-5 sm:mx-0">
+            <div
+              ref={platformsScrollRef}
+              onScroll={updatePlatformsScrollCue}
+              className="flex gap-2 overflow-x-auto px-5 pb-1 scrollbar-none sm:flex-wrap sm:overflow-visible sm:px-0 sm:pb-0"
+            >
+              {guide.platforms.map((p) => (
+                <button
+                  key={p.id}
+                  ref={(node) => {
+                    platformButtonRefs.current[p.id] = node;
+                  }}
+                  type="button"
+                  aria-pressed={platformId === p.id}
+                  title={p.name[lang]}
+                  onClick={() => {
+                    setPlatformId(p.id);
+                    setActiveStepIndex(0);
+                    setShowCelebration(false);
+                    setSearchParams({ device: p.id }, { replace: true });
+                  }}
+                  className="pill"
+                >
+                  <PlatformIcon icon={p.icon} className="h-4 w-4" />
+                  <span>{p.shortName?.[lang] ?? p.name[lang]}</span>
+                </button>
+              ))}
+            </div>
+            <div
+              aria-hidden="true"
+              className={`pointer-events-none absolute inset-y-0 left-0 w-10 bg-gradient-to-r from-canvas via-canvas/80 to-transparent transition-opacity duration-200 sm:hidden ${
+                platformsScrollCue.left ? "opacity-100" : "opacity-0"
+              }`}
+            />
+            <div
+              aria-hidden="true"
+              className={`pointer-events-none absolute inset-y-0 right-0 w-10 bg-gradient-to-l from-canvas via-canvas/80 to-transparent transition-opacity duration-200 sm:hidden ${
+                platformsScrollCue.right ? "opacity-100" : "opacity-0"
+              }`}
+            />
           </div>
         )}
 
