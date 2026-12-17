@@ -117,7 +117,7 @@ test("App.tsx wires parallel auth-loading prefetch and deferred ChatPage mount w
   );
   assert.match(
     appSrc,
-    /\{shouldMountChat\s*&&\s*\(\s*<div\s+className=\{onChat\s*\?[\s\S]*?<ChatPage\s+active=\{onChat\}\s*\/>/,
+    /\{shouldMountChat\s*&&\s*\(\s*<div\s+className=\{\s*onChat\s*\?[\s\S]*?<ChatPage\s+active=\{onChat\}\s*\/>/,
     "ChatPage must only mount inside its persistent hidden wrapper when shouldMountChat is true",
   );
 });
