@@ -614,9 +614,33 @@ async def get_my_playback_history(ctx: ToolContext, limit: int = 8) -> dict:
             entry["watched_at"] = watched
         history.append(entry)
 
+    _max_history_llm = 5
+    transcode_count = sum(1 for r in history if r.get("is_transcoding"))
+    if len(history) <= _max_history_llm:
+        llm_source = history
+    else:
+        llm_source = sorted(
+            history, key=lambda r: 0 if r.get("is_transcoding") else 1
+        )[:_max_history_llm]
+
+    compact_history: list[dict[str, Any]] = []
+    for entry in llm_source:
+        compact_row: dict[str, Any] = {
+            "title": entry["title"],
+            "is_transcoding": entry["is_transcoding"],
+        }
+        if entry.get("player"):
+            compact_row["player"] = entry["player"]
+        if entry["is_transcoding"]:
+            for key in ("transcode_decision", "video_decision", "audio_decision", "subtitle_decision"):
+                if entry.get(key):
+                    compact_row[key] = entry[key]
+        compact_history.append(compact_row)
+
     out: dict[str, Any] = {
-        "history": history,
+        "history": compact_history,
         "count": len(history),
+        "transcode_count": transcode_count,
         "checkup": checkup_issue,
         "_widgets": [
             {
@@ -627,6 +651,8 @@ async def get_my_playback_history(ctx: ToolContext, limit: int = 8) -> dict:
             }
         ],
     }
+    if len(history) > _max_history_llm:
+        out["history_truncated"] = True
     if not history:
         out["note"] = "No recent stopped or past streams were found for this user."
     elif checkup_issue or had_transcode:
@@ -1433,11 +1459,45 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
         upcoming.sort(key=lambda entry: str(entry.get("release_date") or "9999-99-99"))
         upcoming = upcoming[:15]
 
+    _max_whats_new_llm = 5
+
+    def _compact_recent_item(row: dict[str, Any]) -> dict[str, Any]:
+        compact: dict[str, Any] = {"title": row.get("title")}
+        if row.get("media_type"):
+            compact["media_type"] = row["media_type"]
+        if row.get("year") is not None:
+            compact["year"] = row["year"]
+        return compact
+
+    def _compact_upcoming_item(row: dict[str, Any]) -> dict[str, Any]:
+        compact: dict[str, Any] = {"title": row.get("title")}
+        if row.get("media_type"):
+            compact["media_type"] = row["media_type"]
+        if row.get("release_date"):
+            compact["release_date"] = str(row["release_date"])[:10]
+        if row.get("season") is not None:
+            compact["season"] = row["season"]
+        if row.get("episode") is not None:
+            compact["episode"] = row["episode"]
+        if row.get("has_file"):
+            compact["has_file"] = True
+        return compact
+
     out: dict[str, Any] = {"kind": clean_kind}
     if want_recent:
-        out["recently_added"] = recently_added
+        out["recently_added_count"] = len(recently_added)
+        out["recently_added"] = [
+            _compact_recent_item(r) for r in recently_added[:_max_whats_new_llm]
+        ]
+        if len(recently_added) > _max_whats_new_llm:
+            out["recently_added_truncated"] = True
     if want_upcoming:
-        out["upcoming"] = upcoming
+        out["upcoming_count"] = len(upcoming)
+        out["upcoming"] = [
+            _compact_upcoming_item(u) for u in upcoming[:_max_whats_new_llm]
+        ]
+        if len(upcoming) > _max_whats_new_llm:
+            out["upcoming_truncated"] = True
     if errors:
         out["partial"] = f"Could not load {', '.join(errors)}."
         out["_options"] = [_escalate_option(ctx.locale)]
@@ -2204,6 +2264,68 @@ def _subtitle_error(exc: OmnisubError) -> dict:
     return {"error": "The subtitle service could not answer that right now."}
 
 
+_MAX_SUBTITLE_EPISODE_SAMPLE = 6
+
+
+def _summarize_subtitle_rows(
+    rows: list[dict[str, Any]],
+    *,
+    max_sample: int = _MAX_SUBTITLE_EPISODE_SAMPLE,
+) -> dict[str, Any]:
+    """Compute subtitle episode counts, distinct reasons, and a prioritized capped sample."""
+    available_count = sum(1 for r in rows if r.get("status") == "available")
+    requestable_count = sum(1 for r in rows if r.get("status") == "requestable")
+    in_progress_count = sum(
+        1 for r in rows if r.get("status") in subtitles.ACTIVE_REQUEST_STATUSES
+    )
+    unavailable_count = sum(1 for r in rows if r.get("status") == "unavailable")
+    can_redo_count = sum(1 for r in rows if r.get("can_redo"))
+    distinct_reasons = list(
+        dict.fromkeys(str(r["why"]) for r in rows if r.get("why"))
+    )
+
+    status_counts = {
+        k: v
+        for k, v in (
+            ("available", available_count),
+            ("requestable", requestable_count),
+            ("in_progress", in_progress_count),
+            ("unavailable", unavailable_count),
+        )
+        if v > 0
+    }
+
+    summary: dict[str, Any] = {
+        "total_episodes": len(rows),
+        "status_counts": status_counts,
+        "can_redo": can_redo_count > 0,
+    }
+    if can_redo_count > 0:
+        summary["can_redo_count"] = can_redo_count
+    if distinct_reasons:
+        summary["reasons"] = distinct_reasons
+
+    if len(rows) <= max_sample:
+        summary["episodes"] = rows
+    else:
+        def _ep_priority(r: dict[str, Any]) -> int:
+            st = r.get("status")
+            if st in subtitles.ACTIVE_REQUEST_STATUSES:
+                return 0
+            if st == "unavailable":
+                return 1
+            if st == "requestable":
+                return 2
+            if st == "available" and r.get("can_redo"):
+                return 3
+            return 4
+
+        summary["episodes"] = sorted(rows, key=_ep_priority)[:max_sample]
+        summary["episodes_truncated"] = True
+
+    return summary
+
+
 def _subtitle_rows(result: dict) -> list[dict]:
     rows = []
     for entry in result.get("episodes") or []:
@@ -2384,54 +2506,13 @@ async def check_subtitles(
         payload["note"] = "Per-season overview returned (no season specified)."
     else:
         rows = _subtitle_rows(result)
-        available_count = sum(1 for r in rows if r.get("status") == "available")
-        requestable_count = sum(1 for r in rows if r.get("status") == "requestable")
-        in_progress_count = sum(
-            1 for r in rows if r.get("status") in subtitles.ACTIVE_REQUEST_STATUSES
-        )
-        unavailable_count = sum(1 for r in rows if r.get("status") == "unavailable")
-        can_redo_count = sum(1 for r in rows if r.get("can_redo"))
-        distinct_reasons = list(
-            dict.fromkeys(str(r["why"]) for r in rows if r.get("why"))
-        )
-
-        status_counts = {
-            k: v
-            for k, v in (
-                ("available", available_count),
-                ("requestable", requestable_count),
-                ("in_progress", in_progress_count),
-                ("unavailable", unavailable_count),
-            )
-            if v > 0
-        }
-        payload["total_episodes"] = len(rows)
-        payload["status_counts"] = status_counts
-        payload["can_redo"] = can_redo_count > 0
-        if can_redo_count > 0:
-            payload["can_redo_count"] = can_redo_count
-        if distinct_reasons:
-            payload["reasons"] = distinct_reasons
-
-        _max_ep_sample = 6
-        if len(rows) <= _max_ep_sample:
-            payload["episodes"] = rows
-        else:
-            def _ep_priority(r: dict[str, Any]) -> int:
-                st = r.get("status")
-                if st in subtitles.ACTIVE_REQUEST_STATUSES:
-                    return 0
-                if st == "unavailable":
-                    return 1
-                if st == "requestable":
-                    return 2
-                if st == "available" and r.get("can_redo"):
-                    return 3
-                return 4
-
-            sampled = sorted(rows, key=_ep_priority)[:_max_ep_sample]
-            payload["episodes"] = sampled
-            payload["episodes_truncated"] = True
+        ep_summary = _summarize_subtitle_rows(rows)
+        status_counts = ep_summary["status_counts"]
+        available_count = status_counts.get("available", 0)
+        requestable_count = status_counts.get("requestable", 0)
+        in_progress_count = status_counts.get("in_progress", 0)
+        unavailable_count = status_counts.get("unavailable", 0)
+        payload.update(ep_summary)
 
         if unavailable_count > 0:
             first_why = next((r.get("why") for r in rows if r.get("status") == "unavailable" and r.get("why")), None)
@@ -3394,10 +3475,11 @@ async def prepare_request_subtitles(
         redo = [e for e in rows if subtitles.retranslatable(e)]
         gaps = [e for e in rows if e.get("state") == "requestable"]
         if not redo:
+            ep_summary = _summarize_subtitle_rows(_subtitle_rows(result))
             return {
                 "nothing_to_redo": True,
                 "title": item["title"],
-                "episodes": _subtitle_rows(result),
+                **ep_summary,
                 "note": (
                     "None of these can be translated again — explain why from each "
                     "episode's status (no English subtitle to start from, or no Greek yet: "
@@ -3426,10 +3508,11 @@ async def prepare_request_subtitles(
 
     requestable = [e for e in rows if e.get("state") == "requestable"]
     if not requestable:
+        ep_summary = _summarize_subtitle_rows(_subtitle_rows(result))
         out: dict[str, Any] = {
             "nothing_to_request": True,
             "title": item["title"],
-            "episodes": _subtitle_rows(result),
+            **ep_summary,
             "note": (
                 "Nothing here can be requested — explain why from each episode's "
                 "status. Do not say a request was made."
@@ -4146,11 +4229,63 @@ async def admin_get_server_health(ctx: ToolContext) -> dict:
         "stuck_downloads": stuck_downloads,
         "needs_owner_downloads": needs_owner_downloads,
     }
+    compact_services: dict[str, Any] = {}
+    healthy_services_count = 0
+    unhealthy_services: list[str] = []
+    for svc_name, svc_info in services.items():
+        if not isinstance(svc_info, dict):
+            compact_services[svc_name] = svc_info
+            continue
+        compact_services[svc_name] = {
+            k: v
+            for k, v in svc_info.items()
+            if k != "checked_at"
+            and not (k in {"error", "status_code", "latency_ms"} and v is None)
+        }
+        if svc_info.get("configured") is False:
+            continue
+        if "reachable" in svc_info:
+            is_healthy = bool(svc_info.get("reachable")) and not bool(
+                svc_info.get("maintenance")
+            )
+        elif "ok" in svc_info:
+            is_healthy = bool(svc_info.get("ok"))
+        else:
+            is_healthy = not bool(svc_info.get("error"))
+        if is_healthy:
+            healthy_services_count += 1
+        else:
+            unhealthy_services.append(svc_name)
+
+    _max_arr_warnings = 5
+    compact_arr_health: dict[str, Any] = {}
+    for arr_source in ("radarr", "sonarr"):
+        raw_warnings = arr_health.get(arr_source)
+        warning_list = raw_warnings if isinstance(raw_warnings, list) else []
+        compact_arr_health[arr_source] = [
+            {
+                k: v
+                for k, v in w.items()
+                if k != "wiki_url" and v is not None
+            }
+            if isinstance(w, dict)
+            else w
+            for w in warning_list[:_max_arr_warnings]
+        ]
+        if warning_list:
+            compact_arr_health[f"{arr_source}_total"] = len(warning_list)
+        if len(warning_list) > _max_arr_warnings:
+            compact_arr_health[f"{arr_source}_truncated"] = True
+    if arr_health.get("degraded"):
+        compact_arr_health["degraded"] = arr_health["degraded"]
+
     widget_title = "Υγεία διακομιστή" if ctx.locale == "el" else "Server health"
     return {
-        "services": services,
+        "services": compact_services,
+        "healthy_services_count": healthy_services_count,
+        "unhealthy_services": unhealthy_services,
         "disks": disks,
-        "arr_health": arr_health,
+        "arr_health": compact_arr_health,
         "counts": counts,
         "_widgets": [
             {
