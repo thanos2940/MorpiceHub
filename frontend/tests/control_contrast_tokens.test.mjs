@@ -109,8 +109,15 @@ test("interactive UI controls reference semantic control-border and focus-ring t
   assert.match(indexCss, /\.search-field:focus,\s*\.field:focus\s*\{[\s\S]*?2px var\(--color-focus-ring\)/);
 
   const chatTsx = fs.readFileSync(path.join(frontendDir, "src/pages/Chat.tsx"), "utf8");
-  const focusRingMatches = chatTsx.match(/focus-within:ring-2 focus-within:ring-focus-ring/g) ?? [];
-  assert.ok(focusRingMatches.length >= 2, "Both landing and active chat composers should use 2px focus-ring");
+  const composerShellMatches = chatTsx.match(/<ComposerAuraShell state=\{composerState\}>/g) ?? [];
+  assert.ok(
+    composerShellMatches.length >= 2,
+    "Both landing and active chat composers should use ComposerAuraShell focus styling",
+  );
+  assert.match(
+    indexCss,
+    /\.chat-composer-stage\[data-chat-state="focused"\]\s+\.chat-composer-shell/,
+  );
   assert.doesNotMatch(chatTsx, /focus-within:ring-1 focus-within:ring-accent\/45/);
 
   const switchTsx = fs.readFileSync(path.join(frontendDir, "src/components/Switch.tsx"), "utf8");
