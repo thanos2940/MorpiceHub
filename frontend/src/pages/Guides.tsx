@@ -82,12 +82,18 @@ function PlatformIcon({ icon, className }: { icon: string; className: string }) 
 }
 
 /** Fixed-height placeholder matching DeviceFrame bezels to prevent layout shift. */
-function DeviceFramePlaceholder({ deviceType }: { deviceType: DeviceType }) {
+function DeviceFramePlaceholder({
+  deviceType,
+  label,
+}: {
+  deviceType: DeviceType;
+  label: string;
+}) {
   if (deviceType === "mobile") {
     return (
       <div
         role="status"
-        aria-label="Loading preview"
+        aria-label={label}
         className="flex w-full justify-center select-none"
       >
         <div className="w-full max-w-[304px]">
@@ -108,7 +114,7 @@ function DeviceFramePlaceholder({ deviceType }: { deviceType: DeviceType }) {
   return (
     <div
       role="status"
-      aria-label="Loading preview"
+      aria-label={label}
       className="flex w-full justify-center select-none"
     >
       <div className="w-full max-w-xl">
@@ -648,7 +654,10 @@ function InteractiveGuideViewer({
               <div className="skeleton h-4 w-5/6" />
             </div>
             <div className="mt-6 flex w-full justify-center">
-              <DeviceFramePlaceholder deviceType={activePlatformIndex.deviceType} />
+              <DeviceFramePlaceholder
+                deviceType={activePlatformIndex.deviceType}
+                label={t("guides.loadingPreview")}
+              />
             </div>
           </div>
         ) : (
@@ -701,7 +710,12 @@ function InteractiveGuideViewer({
                   errorMessage={t("guides.mockupLoadFailed")}
                 >
                   <Suspense
-                    fallback={<DeviceFramePlaceholder deviceType={activePlatformIndex.deviceType} />}
+                    fallback={
+                      <DeviceFramePlaceholder
+                        deviceType={activePlatformIndex.deviceType}
+                        label={t("guides.loadingPreview")}
+                      />
+                    }
                   >
                     <DeviceFrame
                       deviceType={activePlatformIndex.deviceType}

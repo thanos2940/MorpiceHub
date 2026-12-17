@@ -105,3 +105,111 @@ test("useModalDialog uses a shared stack and clears #root inert before restoring
     "Cleanup must clear #root inert before calling restoreFocusRef.current.focus()",
   );
 });
+
+test("subtitle mockups and preview loading placeholders localize badges and status labels", () => {
+  const subtitlesSrc = fs.readFileSync(
+    "./src/components/plexMockups/subtitlesScenes.tsx",
+    "utf-8",
+  );
+  const plexMockupsSrc = fs.readFileSync("./src/components/PlexMockups.tsx", "utf-8");
+  const guidesSrc = fs.readFileSync("./src/pages/Guides.tsx", "utf-8");
+
+  // subtitlesScenes.tsx must branch BEST badge, Burn / Lag pill, and Profile Avatar hint on isEl
+  assert.equal(
+    subtitlesSrc.includes('badge="BEST"'),
+    false,
+    'subtitlesScenes.tsx must not hardcode badge="BEST"',
+  );
+  assert.match(
+    subtitlesSrc,
+    /isEl\s*\?\s*"[^"]+"\s*:\s*"BEST"/,
+    'subtitlesScenes.tsx must localize the "BEST" badge via isEl',
+  );
+  assert.match(
+    subtitlesSrc,
+    /isEl\s*\?\s*"[^"]+"\s*:\s*"Burn \/ Lag"/,
+    'subtitlesScenes.tsx must localize "Burn / Lag" via isEl',
+  );
+  assert.match(
+    subtitlesSrc,
+    /isEl[\s\S]{0,60}\?\s*"[^"]+"\s*:\s*"Profile Avatar → Settings → Subtitles"/,
+    'subtitlesScenes.tsx must localize "Profile Avatar → Settings → Subtitles" via isEl',
+  );
+
+  // PlexMockups.tsx must localize MockupFallback aria-label via lang
+  assert.equal(
+    plexMockupsSrc.includes('aria-label="Loading preview"'),
+    false,
+    'PlexMockups.tsx must not hardcode aria-label="Loading preview"',
+  );
+  assert.match(
+    plexMockupsSrc,
+    /<MockupFallback\s+lang=\{lang\}\s*\/>/,
+    "PlexMockup must pass lang to MockupFallback",
+  );
+  assert.match(
+    plexMockupsSrc,
+    /aria-label=\{lang === "el" \? "[^"]+" : "Loading preview"\}/,
+    "MockupFallback must localize its aria-label when lang === 'el'",
+  );
+
+  // Guides.tsx must pass localized label into DeviceFramePlaceholder
+  assert.equal(
+    guidesSrc.includes('aria-label="Loading preview"'),
+    false,
+    'Guides.tsx must not hardcode aria-label="Loading preview"',
+  );
+  assert.match(
+    guidesSrc,
+    /function DeviceFramePlaceholder\(\{[\s\S]*?label[\s\S]*?\}/,
+    "DeviceFramePlaceholder must accept a label prop",
+  );
+  assert.match(
+    guidesSrc,
+    /label=\{t\("guides\.loadingPreview"\)\}/,
+    'Guides.tsx must pass t("guides.loadingPreview") to DeviceFramePlaceholder',
+  );
+});
+
+test("SubtitlesScenes renders localized Greek and English labels at runtime", async () => {
+  const React = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { default: SubtitlesScenes } = await server.ssrLoadModule(
+    "./src/components/plexMockups/subtitlesScenes.tsx",
+  );
+
+  const tvEl = renderToStaticMarkup(
+    React.createElement(SubtitlesScenes, { scene: "tv-subtitles-2", lang: "el" }),
+  );
+  assert.ok(tvEl.includes("Ιδανικό"), "tv-subtitles-2 (el) should render Greek badge");
+  assert.ok(tvEl.includes("Κολλήματα"), "tv-subtitles-2 (el) should render Greek PGS warning");
+  assert.equal(tvEl.includes("BEST"), false, "tv-subtitles-2 (el) must not render BEST");
+  assert.equal(tvEl.includes("Burn / Lag"), false, "tv-subtitles-2 (el) must not render Burn / Lag");
+
+  const tvEn = renderToStaticMarkup(
+    React.createElement(SubtitlesScenes, { scene: "tv-subtitles-2", lang: "en" }),
+  );
+  assert.ok(tvEn.includes("BEST"), "tv-subtitles-2 (en) should preserve BEST badge");
+  assert.ok(tvEn.includes("Burn / Lag"), "tv-subtitles-2 (en) should preserve Burn / Lag pill");
+
+  const mobileEl = renderToStaticMarkup(
+    React.createElement(SubtitlesScenes, { scene: "mobile-subtitles-3", lang: "el" }),
+  );
+  assert.ok(
+    mobileEl.includes("Προφίλ → Settings → Subtitles"),
+    "mobile-subtitles-3 (el) should render Greek profile hint",
+  );
+  assert.equal(
+    mobileEl.includes("Profile Avatar"),
+    false,
+    "mobile-subtitles-3 (el) must not render Profile Avatar",
+  );
+
+  const mobileEn = renderToStaticMarkup(
+    React.createElement(SubtitlesScenes, { scene: "mobile-subtitles-3", lang: "en" }),
+  );
+  assert.ok(
+    mobileEn.includes("Profile Avatar → Settings → Subtitles"),
+    "mobile-subtitles-3 (en) should preserve English profile hint",
+  );
+});

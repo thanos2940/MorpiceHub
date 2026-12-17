@@ -661,6 +661,7 @@ export const en = {
     escalateSummary: "I followed the «{{guide}}» guide on {{device}} and still need help.",
     loadFailed: "Couldn't load this guide. Check your connection and try again.",
     mockupLoadFailed: "Couldn't load the visual preview.",
+    loadingPreview: "Loading preview",
   },
   triage: {
     whyTranscodingPrompt: "Why is my current video transcoding?",
@@ -1773,6 +1774,7 @@ export const el: typeof en = {
     escalateSummary: "Ακολούθησα τον οδηγό «{{guide}}» σε {{device}} και χρειάζομαι ακόμη βοήθεια.",
     loadFailed: "Δεν ήταν δυνατή η φόρτωση του οδηγού. Έλεγξε τη σύνδεσή σου και δοκίμασε ξανά.",
     mockupLoadFailed: "Δεν ήταν δυνατή η φόρτωση της προεπισκόπησης.",
+    loadingPreview: "Φόρτωση προεπισκόπησης",
   },
   triage: {
     whyTranscodingPrompt: "Γιατί κολλάει το βίντεο που βλέπω τώρα;",

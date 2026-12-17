@@ -71,11 +71,11 @@ export function warmMockupScenes(guideId: GuideId): void {
   void SCENE_LOADERS[guideId]().catch(() => {});
 }
 
-function MockupFallback() {
+function MockupFallback({ lang }: { lang: GuideLang }) {
   return (
     <div
       role="status"
-      aria-label="Loading preview"
+      aria-label={lang === "el" ? "Φόρτωση προεπισκόπησης" : "Loading preview"}
       className="flex min-h-[225px] sm:min-h-[268px] w-full flex-col justify-between bg-[#181A1C] p-4"
     >
       <div className="flex items-center justify-between gap-3">
@@ -100,7 +100,7 @@ export function PlexMockup({ scene, lang }: PlexMockupProps) {
   const SceneGroup = LAZY_SCENE_GROUPS[group];
 
   return (
-    <Suspense fallback={<MockupFallback />}>
+    <Suspense fallback={<MockupFallback lang={lang} />}>
       <SceneGroup scene={scene} lang={lang} />
     </Suspense>
   );
