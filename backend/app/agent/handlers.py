@@ -4126,7 +4126,12 @@ async def admin_get_server_health(ctx: ToolContext) -> dict:
     arr_health = (
         arr_health_res
         if isinstance(arr_health_res, dict)
-        else {"radarr": [], "sonarr": []}
+        else {
+            "radarr": [],
+            "sonarr": [],
+            "degraded": {},
+            "status": {"radarr": "error", "sonarr": "error"},
+        }
     )
     pending_approvals = len(approvals_res) if isinstance(approvals_res, list) else 0
     stuck_downloads = (

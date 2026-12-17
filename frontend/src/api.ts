@@ -67,11 +67,19 @@ export interface ArrHealthItem {
   wiki_url?: string | null;
 }
 
+export type ArrServiceState = "healthy" | "warnings" | "unconfigured" | "error";
+
 export interface ArrHealthSummary {
   radarr: ArrHealthItem[];
   sonarr: ArrHealthItem[];
   degraded?: Record<string, string>;
+  status?: {
+    radarr?: ArrServiceState;
+    sonarr?: ArrServiceState;
+  };
 }
+
+export type TelemetryState = "online" | "degraded" | "offline" | "unconfigured" | "error";
 
 export interface IntegrationDiagnostic {
   configured: boolean;
@@ -86,6 +94,7 @@ export interface IntegrationDiagnostic {
 export interface ServerLoad {
   available: boolean;
   is_online?: boolean;
+  telemetry_state?: TelemetryState;
   app_name?: string;
   reason?: string;
   stream_count: number;

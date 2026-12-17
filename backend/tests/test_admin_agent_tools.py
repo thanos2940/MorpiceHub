@@ -119,7 +119,12 @@ async def test_admin_get_server_health_handles_upstream_failures(owner, db, monk
 
     res = await admin_get_server_health(ToolContext(user=owner, session=db))
     assert res["services"] == {}
-    assert res["arr_health"] == {"radarr": [], "sonarr": []}
+    assert res["arr_health"] == {
+        "radarr": [],
+        "sonarr": [],
+        "degraded": {},
+        "status": {"radarr": "error", "sonarr": "error"},
+    }
     assert res["counts"]["pending_approvals"] == 0
     assert res["counts"]["stuck_downloads"] == 0
 

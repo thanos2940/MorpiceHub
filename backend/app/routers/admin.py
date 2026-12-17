@@ -457,7 +457,12 @@ async def admin_overview(
     arr_health = (
         arr_health_res
         if isinstance(arr_health_res, dict)
-        else {"radarr": [], "sonarr": [], "degraded": {}}
+        else {
+            "radarr": [],
+            "sonarr": [],
+            "degraded": {},
+            "status": {"radarr": "error", "sonarr": "error"},
+        }
     )
     disks = get_disk_metrics()
 
