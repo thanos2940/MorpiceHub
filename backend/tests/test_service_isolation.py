@@ -136,7 +136,7 @@ async def test_download_telemetry_preserves_sonarr_when_radarr_fails(
     async def ok_sonarr_tags(_username: str):
         return {VIEWER_TAG_ID}
 
-    async def ok_torrents():
+    async def ok_torrents(*_args, **_kwargs):
         return [TORRENT_SEVERANCE]
 
     async def ok_transfer():
@@ -146,6 +146,7 @@ async def test_download_telemetry_preserves_sonarr_when_radarr_fails(
     monkeypatch.setattr(radarr, "get_user_tag_ids", ok_sonarr_tags)
     monkeypatch.setattr(sonarr, "get_queue", ok_sonarr_queue)
     monkeypatch.setattr(sonarr, "get_user_tag_ids", ok_sonarr_tags)
+    monkeypatch.setattr(qbittorrent, "get_torrents_summary", ok_torrents)
     monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", ok_torrents)
     monkeypatch.setattr(qbittorrent, "get_transfer_info", ok_transfer)
 
@@ -177,7 +178,7 @@ def test_status_downloads_preserves_sonarr_when_radarr_fails(
     async def ok_sonarr_tags(_username: str):
         return {VIEWER_TAG_ID}
 
-    async def ok_torrents():
+    async def ok_torrents(*_args, **_kwargs):
         return [TORRENT_SEVERANCE]
 
     async def ok_transfer():
@@ -187,6 +188,7 @@ def test_status_downloads_preserves_sonarr_when_radarr_fails(
     monkeypatch.setattr(radarr, "get_user_tag_ids", ok_sonarr_tags)
     monkeypatch.setattr(sonarr, "get_queue", ok_sonarr_queue)
     monkeypatch.setattr(sonarr, "get_user_tag_ids", ok_sonarr_tags)
+    monkeypatch.setattr(qbittorrent, "get_torrents_summary", ok_torrents)
     monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", ok_torrents)
     monkeypatch.setattr(qbittorrent, "get_transfer_info", ok_transfer)
 
@@ -216,7 +218,7 @@ async def test_download_telemetry_discards_arr_queue_when_tag_lookup_fails(
     async def ok_sonarr_tags(_username: str):
         return {VIEWER_TAG_ID}
 
-    async def ok_torrents():
+    async def ok_torrents(*_args, **_kwargs):
         return [TORRENT_DUNE, TORRENT_SEVERANCE]
 
     async def ok_transfer():
@@ -226,6 +228,7 @@ async def test_download_telemetry_discards_arr_queue_when_tag_lookup_fails(
     monkeypatch.setattr(radarr, "get_user_tag_ids", fail_radarr_tags)
     monkeypatch.setattr(sonarr, "get_queue", ok_sonarr_queue)
     monkeypatch.setattr(sonarr, "get_user_tag_ids", ok_sonarr_tags)
+    monkeypatch.setattr(qbittorrent, "get_torrents_summary", ok_torrents)
     monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", ok_torrents)
     monkeypatch.setattr(qbittorrent, "get_transfer_info", ok_transfer)
 
@@ -240,7 +243,7 @@ async def test_download_telemetry_discards_arr_queue_when_tag_lookup_fails(
 async def test_download_telemetry_unavailable_only_when_all_configured_services_fail(
     configured_download_services, monkeypatch, viewer: User
 ):
-    async def fail_qb():
+    async def fail_qb(*_args, **_kwargs):
         raise IntegrationError("qbittorrent", "down")
 
     async def fail_radarr(*_args, **_kwargs):
@@ -249,6 +252,7 @@ async def test_download_telemetry_unavailable_only_when_all_configured_services_
     async def fail_sonarr(*_args, **_kwargs):
         raise IntegrationError("sonarr", "down")
 
+    monkeypatch.setattr(qbittorrent, "get_torrents_summary", fail_qb)
     monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", fail_qb)
     monkeypatch.setattr(qbittorrent, "get_transfer_info", fail_qb)
     monkeypatch.setattr(radarr, "get_queue", fail_radarr)
@@ -277,7 +281,7 @@ def test_admin_overview_keeps_stuck_downloads_from_healthy_sonarr(
     async def ok_sonarr_tags(_username: str):
         return {VIEWER_TAG_ID}
 
-    async def ok_torrents():
+    async def ok_torrents(*_args, **_kwargs):
         return [TORRENT_SEVERANCE]
 
     async def ok_transfer():
@@ -293,6 +297,7 @@ def test_admin_overview_keeps_stuck_downloads_from_healthy_sonarr(
     monkeypatch.setattr(radarr, "get_user_tag_ids", fail_radarr)
     monkeypatch.setattr(sonarr, "get_queue", ok_sonarr_queue)
     monkeypatch.setattr(sonarr, "get_user_tag_ids", ok_sonarr_tags)
+    monkeypatch.setattr(qbittorrent, "get_torrents_summary", ok_torrents)
     monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", ok_torrents)
     monkeypatch.setattr(qbittorrent, "get_transfer_info", ok_transfer)
     monkeypatch.setattr("app.routers.admin._probe_integrations", ok_probe)

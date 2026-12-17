@@ -1684,3 +1684,55 @@ def test_requests_me_keeps_distinct_episode_downloads_and_suppresses_watchlist_d
 
     assert [r["id"] for r in rows] == ["dl-hash-sev-ep1", "dl-hash-sev-ep2"]
     assert not any(r["id"] == "wl-rk-severance" for r in rows)
+
+
+def test_cancel_dl_hash_uses_single_hash_lookup_for_403_and_404(
+    client: TestClient, linked_viewer: User, monkeypatch
+):
+    """Canceling an unowned or missing dl-<hash> must query only hashes=[dl_hash], never unfiltered."""
+    from unittest.mock import AsyncMock
+
+    import httpx
+    import respx
+
+    from app.integrations.arr import radarr, sonarr
+    from app.integrations.qbittorrent import qbittorrent
+
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb-cancel:8080")
+    monkeypatch.setattr(qbittorrent, "username", None)
+    monkeypatch.setattr(qbittorrent, "_sid", None)
+    qbittorrent.get_torrents.cache_clear()
+    qbittorrent.get_transfer_info.cache_clear()
+
+    async def empty_user_telemetry(_user):
+        return {"available": True, "downloads": []}
+
+    unfiltered_spy = AsyncMock(side_effect=AssertionError("get_all_torrents_summary must not be called"))
+    monkeypatch.setattr("app.routers.requests.get_filtered_download_telemetry", empty_user_telemetry)
+    monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", unfiltered_spy)
+
+    seen_params: list[dict[str, str]] = []
+
+    def _responder(request):
+        params = dict(request.url.params)
+        seen_params.append(params)
+        assert "hashes" in params, "Unfiltered /api/v2/torrents/info call is forbidden"
+        if params["hashes"] == "otherhash123":
+            return httpx.Response(200, json=[{"hash": "otherhash123", "name": "Other.Movie"}])
+        return httpx.Response(200, json=[])
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+
+    with respx.mock:
+        respx.get("http://qb-cancel:8080/api/v2/torrents/info").mock(side_effect=_responder)
+
+        resp_403 = client.post("/api/requests/dl-OTHERHASH123/cancel")
+        assert resp_403.status_code == 403
+
+        resp_404 = client.post("/api/requests/dl-MISSINGHASH999/cancel")
+        assert resp_404.status_code == 404
+
+    assert unfiltered_spy.await_count == 0
+    assert seen_params == [{"hashes": "otherhash123"}, {"hashes": "missinghash999"}]

@@ -73,7 +73,6 @@ import {
   ComposerAuraShell,
   ComposerTopRibbon,
   SwirlDots,
-  ThinkingPill,
   type ChatComposerState,
 } from "../components/ChatEffects";
 import { BarButton, NavBar } from "../components/NavBar";

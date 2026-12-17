@@ -1786,8 +1786,8 @@ async def cancel_request(
                     t_name = matching_dl.get("clean_title") or matching_dl.get("name") or ""
                     _cancel_matching_audits(session, user.id, t_name)
                 else:
-                    all_torrents = await qbittorrent.get_all_torrents_summary()
-                    if any(str(t.get("hash", "")).strip().lower() == dl_hash for t in all_torrents):
+                    matching_torrents = await qbittorrent.get_torrents(hashes=[dl_hash])
+                    if any(str(t.get("hash", "")).strip().lower() == dl_hash for t in matching_torrents):
                         raise HTTPException(
                             status_code=status.HTTP_403_FORBIDDEN,
                             detail="You cannot cancel another user's download.",
