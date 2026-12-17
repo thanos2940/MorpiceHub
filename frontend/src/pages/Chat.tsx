@@ -2244,7 +2244,7 @@ export const ChatComposer = memo(
                 setFocused(false);
               }
             }}
-            className="relative z-[1] flex min-h-[60px] items-end gap-1.5 rounded-[28px] bg-[rgb(26_22_20/0.88)] py-2 pl-2 pr-2 backdrop-blur-xl"
+            className="relative z-[1] flex min-h-[60px] items-end gap-1.5 rounded-[28px] bg-[rgb(26_22_20/0.88)] py-2 pl-2 pr-2 backdrop-blur-xl transition-shadow duration-300 focus-within:ring-2 focus-within:ring-focus-ring"
           >
             <ComposerTopRibbon />
             <button
@@ -2309,7 +2309,7 @@ export const ChatComposer = memo(
               setFocused(false);
             }
           }}
-          className="relative z-[1] flex w-full items-end gap-1.5 rounded-[28px] bg-[#1b1816]/[0.94] py-1.5 pl-1.5 pr-1.5 backdrop-blur-xl"
+          className="relative z-[1] flex w-full items-end gap-1.5 rounded-[28px] bg-[#1b1816]/[0.94] py-1.5 pl-1.5 pr-1.5 backdrop-blur-xl transition-shadow duration-300 focus-within:ring-2 focus-within:ring-focus-ring"
         >
           <ComposerTopRibbon />
           {(attachedStream || activeSession) && (
