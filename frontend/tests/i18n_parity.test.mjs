@@ -60,6 +60,103 @@ test("verify-i18n.mjs exits nonzero when a key is removed from en or el", () => 
   }
 });
 
+test("verify-i18n.mjs exits nonzero on duplicate keys, structure mismatches, empty strings, non-string leaves, and missing catalogs", () => {
+  const localesSrcDir = path.join(frontendRoot, "src/locales");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "morpice-i18n-ast-test-"));
+
+  try {
+    // 1. Duplicate key at the same nesting level
+    const dupDir = path.join(tmpDir, "dup");
+    fs.cpSync(localesSrcDir, dupDir, { recursive: true });
+    const dupCorePath = path.join(dupDir, "en/core.json");
+    const dupCoreOrig = fs.readFileSync(dupCorePath, "utf8");
+    const dupMatch = dupCoreOrig.match(/^(\s*"rescueTitle":\s*"[^"]*",?\n)/m);
+    assert.ok(dupMatch, "Test fixture failed to locate en rescueTitle");
+    fs.writeFileSync(dupCorePath, dupCoreOrig.replace(dupMatch[1], `${dupMatch[1]}${dupMatch[1]}`), "utf8");
+
+    const dupRes = spawnSync(process.execPath, [verifyScript, "--locales-dir", dupDir], {
+      cwd: frontendRoot,
+      encoding: "utf8",
+    });
+    assert.notEqual(dupRes.status, 0, "Expected nonzero exit on duplicate key");
+    assert.match(dupRes.stderr, /Duplicate key "chat\.confirm\.rescueTitle"/);
+
+    // 2. Structure mismatch (leaf string in en vs nested object in el)
+    const structDir = path.join(tmpDir, "struct");
+    fs.cpSync(localesSrcDir, structDir, { recursive: true });
+    const structElPath = path.join(structDir, "el/core.json");
+    const structElOrig = fs.readFileSync(structElPath, "utf8");
+    const structureMismatch = structElOrig.replace(
+      /^(\s*)"rescueTitle":\s*"Να σωθεί από διαγραφή;"(,?)\n/m,
+      '$1"rescueTitle": { "nested": "Να σωθεί από διαγραφή;" }$2\n',
+    );
+    assert.notEqual(structureMismatch, structElOrig, "Test fixture failed to create structure mismatch");
+    fs.writeFileSync(structElPath, structureMismatch, "utf8");
+
+    const structRes = spawnSync(process.execPath, [verifyScript, "--locales-dir", structDir], {
+      cwd: frontendRoot,
+      encoding: "utf8",
+    });
+    assert.notEqual(structRes.status, 0, "Expected nonzero exit on structure mismatch");
+    assert.match(structRes.stderr, /Structure mismatch for 'chat\.confirm\.rescueTitle'/);
+
+    // 3. Empty translation string
+    const emptyDir = path.join(tmpDir, "empty");
+    fs.cpSync(localesSrcDir, emptyDir, { recursive: true });
+    const emptyElPath = path.join(emptyDir, "el/core.json");
+    const emptyElOrig = fs.readFileSync(emptyElPath, "utf8");
+    const emptyString = emptyElOrig.replace(
+      /^(\s*)"rescueTitle":\s*"Να σωθεί από διαγραφή;"(,?)\n/m,
+      '$1"rescueTitle": "   "$2\n',
+    );
+    assert.notEqual(emptyString, emptyElOrig, "Test fixture failed to create empty translation string");
+    fs.writeFileSync(emptyElPath, emptyString, "utf8");
+
+    const emptyRes = spawnSync(process.execPath, [verifyScript, "--locales-dir", emptyDir], {
+      cwd: frontendRoot,
+      encoding: "utf8",
+    });
+    assert.notEqual(emptyRes.status, 0, "Expected nonzero exit on empty translation string");
+    assert.match(emptyRes.stderr, /Empty translation string for "chat\.confirm\.rescueTitle"/);
+
+    // 4. Non-string leaf value
+    const nonStrDir = path.join(tmpDir, "nonstr");
+    fs.cpSync(localesSrcDir, nonStrDir, { recursive: true });
+    const nonStrElPath = path.join(nonStrDir, "el/core.json");
+    const nonStrElOrig = fs.readFileSync(nonStrElPath, "utf8");
+    const nonString = nonStrElOrig.replace(
+      /^(\s*)"rescueTitle":\s*"Να σωθεί από διαγραφή;"(,?)\n/m,
+      '$1"rescueTitle": 42$2\n',
+    );
+    assert.notEqual(nonString, nonStrElOrig, "Test fixture failed to create non-string leaf");
+    fs.writeFileSync(nonStrElPath, nonString, "utf8");
+
+    const nonStringRes = spawnSync(process.execPath, [verifyScript, "--locales-dir", nonStrDir], {
+      cwd: frontendRoot,
+      encoding: "utf8",
+    });
+    assert.notEqual(nonStringRes.status, 0, "Expected nonzero exit on non-string leaf");
+    assert.match(nonStringRes.stderr, /Non-string leaf value for "chat\.confirm\.rescueTitle"/);
+
+    // 5. Missing locale declaration reports cleanly instead of crashing
+    const missingCatalogFile = path.join(tmpDir, "i18n-missing-el.ts");
+    fs.writeFileSync(missingCatalogFile, 'export const en = { nav: { chat: "Assistant" } };\n', "utf8");
+
+    const missingCatalogRes = spawnSync(
+      process.execPath,
+      [verifyScript, "--i18n-file", missingCatalogFile],
+      {
+        cwd: frontendRoot,
+        encoding: "utf8",
+      },
+    );
+    assert.notEqual(missingCatalogRes.status, 0, "Expected nonzero exit when el catalog is missing");
+    assert.match(missingCatalogRes.stderr, /Could not find 'el' catalog object literal/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test("PWA shell metadata aligns with lang=el and sw.js offline fallback is bilingual", () => {
   const indexHtml = fs.readFileSync(path.join(frontendRoot, "index.html"), "utf8");
   assert.match(indexHtml, /<html lang="el">/);

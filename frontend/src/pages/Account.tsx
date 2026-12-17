@@ -13,9 +13,10 @@ import {
 } from "../components/Icons";
 import { NavBar } from "../components/NavBar";
 import { NotificationSettings } from "../components/Notifications";
-import { PWAInstallModal, usePWAInstall } from "../components/PWAInstallPrompt";
+import { PWAInstallModal } from "../components/PWAInstallModal";
 import { Segmented } from "../components/Segmented";
 import { ConfirmSheet } from "../components/Sheet";
+import { usePWAInstall } from "../utils/pwaInstall";
 
 /**
  * Profile, laid out like iOS Settings: who you are, your one preference, the
@@ -38,7 +39,7 @@ export default function AccountPage() {
     <div className="pb-tabbar">
       <NavBar title={t("nav.account")} large width="max-w-2xl" />
 
-      <div className="stagger mx-auto w-full max-w-2xl space-y-8 px-5 sm:px-6 lg:px-8">
+      <div className="mx-auto w-full max-w-2xl space-y-8 px-5 sm:px-6 lg:px-8">
         {/* Identity */}
         <section className="group-list">
           <div className="flex items-center gap-4 px-4 py-4">

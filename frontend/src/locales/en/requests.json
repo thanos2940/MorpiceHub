@@ -124,6 +124,11 @@
     "watchlistRemovedTitle": "Removed from Watchlist",
     "watchlistRemovedToast": "Removed «{{title}}» from your Plex Watchlist.",
     "watchlistRemoveFailed": "Couldn't remove it from Watchlist. Try again.",
-    "alreadyCancelled": "Already cancelled."
+    "alreadyCancelled": "Already cancelled.",
+    "degradedWarning": "Some sources are temporarily unavailable ({{services}}). Showing available data — results may be incomplete.",
+    "leavingDegradedWarning": "Cleanup schedule (Maintainerr) is temporarily unavailable. Items scheduled for removal could not be loaded.",
+    "loadOlder": "Load older requests",
+    "loadingOlder": "Loading older requests…",
+    "loadOlderFailed": "Couldn't load older requests. Tap to retry."
   }
 }

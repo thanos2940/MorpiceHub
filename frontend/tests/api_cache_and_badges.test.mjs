@@ -611,4 +611,34 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
     assert.equal(adminHook.current, 1, "badge updates immediately via cache subscription");
     adminHook.unmount();
   });
+
+  it("uses a 70s timeout for api.revertSharedMutation so slow Omnisub shifts do not abort early", async () => {
+    const recordedDelays = [];
+    const origSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, delay, ...args) => {
+      recordedDelays.push(delay);
+      return origSetTimeout(fn, delay, ...args);
+    };
+    globalThis.fetch = async (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      return jsonResponse({ ok: true, audit_id: 42 });
+    };
+
+    try {
+      const res = await apiMod.api.revertSharedMutation(42);
+      assert.equal(res.ok, true);
+      assert.ok(
+        recordedDelays.includes(70_000),
+        `expected 70_000ms timeout, saw ${JSON.stringify(recordedDelays)}`,
+      );
+      assert.equal(
+        fetchCalls.filter(
+          (c) => c.url.endsWith("/admin/shared-mutations/42/revert") && c.method === "POST",
+        ).length,
+        1,
+      );
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+    }
+  });
 });

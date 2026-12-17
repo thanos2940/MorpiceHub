@@ -61,7 +61,31 @@
     "integrationState": {
       "reachable": "Προσβάσιμο",
       "unreachable": "Μη προσβάσιμο",
-      "unconfigured": "Μη ρυθμισμένο"
+      "unconfigured": "Μη ρυθμισμένο",
+      "maintenance": "Σε συντήρηση"
+    },
+    "downloadsUnavailable": "Η τηλεμετρία λήψεων δεν είναι διαθέσιμη αυτή τη στιγμή.",
+    "downloadsUnavailableServices": "Η τηλεμετρία λήψεων δεν είναι διαθέσιμη αυτή τη στιγμή ({{services}} εκτός σύνδεσης).",
+    "downloadsPartialWarning": "Μερική τηλεμετρία λήψεων: {{services}} εκτός σύνδεσης, οπότε ενδέχεται να λείπουν κάποιες λήψεις.",
+    "pillMaintenance": "Συντήρηση",
+    "serverMaintenance": "Η παρακολούθηση του server είναι σε συντήρηση",
+    "maintenanceSub": "Η ζωντανή παρακολούθηση έχει τεθεί σε παύση για προγραμματισμένη συντήρηση.",
+    "telemetryUnconfiguredPill": "Τηλεμετρία μη ρυθμισμένη",
+    "telemetryUnconfiguredTitle": "Η ζωντανή τηλεμετρία δεν είναι συνδεδεμένη",
+    "telemetryUnconfiguredSub": "Σύνδεσε το Tautulli στις ρυθμίσεις του διακομιστή για να βλέπεις ζωντανές προβολές, φόρτο και ταχύτητα.",
+    "telemetryErrorPill": "Τηλεμετρία μη διαθέσιμη",
+    "telemetryErrorTitle": "Το Tautulli δεν ανταποκρίνεται",
+    "telemetryErrorSub": "Δεν ήταν δυνατή η λήψη ζωντανής τηλεμετρίας από το Tautulli. Έλεγξε τη σύνδεσή του ή δοκίμασε ξανά σε λίγο.",
+    "servicesConfiguredCount": "{{configured}} από {{total}} ρυθμισμένες",
+    "arrHealthUnconfiguredSub": "Οι έλεγχοι υγείας εκτελούνται αυτόματα μόλις ρυθμιστούν το Radarr ή το Sonarr.",
+    "arrHealthErrorFallback": "Ο έλεγχος υγείας απέτυχε.",
+    "arrServiceBadge": "{{service}}: {{state}}",
+    "arrServiceState": {
+      "healthy": "Υγιές",
+      "warnings": "{{count}} ειδοποίηση",
+      "warnings_other": "{{count}} ειδοποιήσεις",
+      "unconfigured": "Μη ρυθμισμένο",
+      "error": "Αποτυχία ελέγχου"
     }
   }
 }

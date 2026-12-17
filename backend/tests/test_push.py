@@ -4,7 +4,9 @@ No network: push services are mocked with respx, and the library check the
 watcher relies on is patched.
 """
 
+import asyncio
 import json
+from datetime import timedelta
 
 import httpx
 import pytest
@@ -13,10 +15,11 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+from sqlalchemy import event
 from sqlmodel import Session, select
 
 from app import push
-from app.models import PushSubscription, ReadyWatch, RequestAudit, User
+from app.models import PushSubscription, ReadyWatch, RequestAudit, User, utcnow
 
 # RFC 8291 section 5: the worked example every implementation should match.
 RFC_AS_PRIVATE = "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw"
@@ -165,6 +168,38 @@ async def test_notify_user_survives_a_network_error(viewer: User, db: Session):
     db.commit()
     respx.post("https://fcm.googleapis.com/fcm/send/down").mock(side_effect=httpx.ConnectError("down"))
     assert await push.notify_user(viewer.id, "t", "b") == 0
+
+
+async def test_deliver_uses_structured_timeout(monkeypatch: pytest.MonkeyPatch):
+    from app.integrations.base import DEFAULT_CONNECT_TIMEOUT
+
+    recorded_timeouts: list[object] = []
+
+    class _StubClient:
+        async def post(self, _url: str, **kwargs) -> httpx.Response:
+            recorded_timeouts.append(kwargs.get("timeout"))
+            return httpx.Response(201)
+
+    async def fake_get_client():
+        return _StubClient()
+
+    monkeypatch.setattr(push, "get_http_client", fake_get_client)
+
+    body = _subscription_body("https://fcm.googleapis.com/fcm/send/timeout-check")
+    sub = PushSubscription(
+        user_id=1,
+        endpoint=body["endpoint"],
+        p256dh=body["keys"]["p256dh"],
+        auth=body["keys"]["auth"],
+    )
+    status_code, detail = await push._deliver(sub, {"title": "Hi", "body": "Test"})
+    assert status_code == 201
+    assert detail == ""
+    assert len(recorded_timeouts) == 1
+    timeout = recorded_timeouts[0]
+    assert isinstance(timeout, httpx.Timeout)
+    assert timeout.read == 15.0
+    assert timeout.connect == DEFAULT_CONNECT_TIMEOUT
 
 
 async def test_has_greek_subtitles_checks_seasons_for_series(monkeypatch: pytest.MonkeyPatch):
@@ -347,3 +382,440 @@ async def test_ready_watcher_retries_after_transient_push_failure(
     assert await push.check_ready_once() == 1
     db.expire_all()
     assert db.exec(select(ReadyWatch).where(ReadyWatch.audit_id == audit.id)).first().state == "sent"
+
+
+async def test_check_ready_once_filters_request_audit_by_date_in_sql(
+    viewer: User, db: Session, monkeypatch: pytest.MonkeyPatch
+):
+    body = _subscription_body()
+    db.add(
+        PushSubscription(
+            user_id=viewer.id, endpoint=ENDPOINT, p256dh=body["keys"]["p256dh"], auth=body["keys"]["auth"]
+        )
+    )
+    old_audit = RequestAudit(
+        user_id=viewer.id,
+        media_type="movie",
+        title="Ancient Movie",
+        result="submitted",
+        created_at=utcnow() - push.READY_WATCH_WINDOW - timedelta(days=2),
+    )
+    recent_audit = RequestAudit(
+        user_id=viewer.id,
+        media_type="movie",
+        title="Recent Movie",
+        result="submitted",
+        created_at=utcnow() - timedelta(days=1),
+    )
+    db.add(old_audit)
+    db.add(recent_audit)
+    db.commit()
+    db.refresh(old_audit)
+    db.refresh(recent_audit)
+
+    executed_sql: list[str] = []
+
+    def _capture_sql(_conn, _cursor, statement, _parameters, _context, _executemany):
+        executed_sql.append(statement)
+
+    async def fake_index():
+        return None
+
+    async def fake_available(title, year=None, media_type=None, index=None):
+        return False
+
+    import app.routers.requests as requests_router
+
+    monkeypatch.setattr(requests_router, "build_availability_index", fake_index)
+    monkeypatch.setattr(requests_router, "is_media_available_on_server", fake_available)
+
+    event.listen(push.engine, "before_cursor_execute", _capture_sql)
+    try:
+        assert await push.check_ready_once() == 0
+    finally:
+        event.remove(push.engine, "before_cursor_execute", _capture_sql)
+
+    audit_queries = [
+        sql for sql in executed_sql if "FROM request_audit" in sql and "created_at >=" in sql
+    ]
+    assert audit_queries, f"Expected SQL created_at filter in queries: {executed_sql}"
+
+    db.expire_all()
+    watches = {w.audit_id: w.state for w in db.exec(select(ReadyWatch)).all()}
+    assert watches == {recent_audit.id: "waiting"}
+
+
+async def test_no_open_sessions_during_network_awaits(
+    viewer: User, db: Session, monkeypatch: pytest.MonkeyPatch
+):
+    import app.routers.requests as requests_router
+    from app.integrations.omnisub import omnisub
+
+    live = _subscription_body("https://fcm.googleapis.com/fcm/send/live-session-test")
+    gone = _subscription_body("https://fcm.googleapis.com/fcm/send/gone-session-test")
+    for body in (live, gone):
+        db.add(
+            PushSubscription(
+                user_id=viewer.id,
+                endpoint=body["endpoint"],
+                p256dh=body["keys"]["p256dh"],
+                auth=body["keys"]["auth"],
+            )
+        )
+    a1 = RequestAudit(user_id=viewer.id, media_type="movie", title="Interstellar", result="submitted")
+    a2 = RequestAudit(user_id=viewer.id, media_type="movie", title="Memento", result="submitted")
+    db.add(a1)
+    db.add(a2)
+    db.commit()
+    db.refresh(a1)
+    db.refresh(a2)
+    db.add(ReadyWatch(audit_id=a1.id, state="waiting"))
+    db.add(ReadyWatch(audit_id=a2.id, state="waiting"))
+    db.commit()
+
+    active_sessions = 0
+    observed_during_io: list[tuple[str, int]] = []
+    real_session = push.Session
+
+    class TrackingSession(real_session):
+        def __enter__(self):
+            nonlocal active_sessions
+            active_sessions += 1
+            return super().__enter__()
+
+        def __exit__(self, *args):
+            nonlocal active_sessions
+            try:
+                return super().__exit__(*args)
+            finally:
+                active_sessions -= 1
+
+    async def fake_index():
+        observed_during_io.append(("build_availability_index", active_sessions))
+
+    async def fake_warm(titles):
+        observed_during_io.append(("warm_plex_lookups", active_sessions))
+
+    async def fake_available(title, year=None, media_type=None, index=None):
+        observed_during_io.append((f"available:{title}", active_sessions))
+        return True
+
+    async def fake_has_subs(audit, index):
+        observed_during_io.append((f"subs:{audit.title}", active_sessions))
+        return True
+
+    async def fake_deliver(subscription, message):
+        observed_during_io.append((f"deliver:{subscription.endpoint}", active_sessions))
+        if subscription.endpoint.endswith("gone-session-test"):
+            return 410, "gone"
+        return 201, ""
+
+    monkeypatch.setattr(push, "Session", TrackingSession)
+    monkeypatch.setattr(requests_router, "build_availability_index", fake_index)
+    monkeypatch.setattr(requests_router, "warm_plex_lookups", fake_warm)
+    monkeypatch.setattr(requests_router, "is_media_available_on_server", fake_available)
+    monkeypatch.setattr(type(omnisub), "configured", property(lambda self: True))
+    monkeypatch.setattr(push, "_has_greek_subtitles", fake_has_subs)
+    monkeypatch.setattr(push, "_deliver", fake_deliver)
+
+    sent = await push.check_ready_once()
+    assert sent == 2
+    assert active_sessions == 0
+    assert observed_during_io, "Expected network hooks to be invoked"
+    assert all(count == 0 for _, count in observed_during_io), (
+        f"Expected 0 open sessions during network awaits, saw: {observed_during_io}"
+    )
+
+    db.expire_all()
+    assert {w.audit_id: w.state for w in db.exec(select(ReadyWatch)).all()} == {
+        a1.id: "sent",
+        a2.id: "sent",
+    }
+    remaining = db.exec(select(PushSubscription)).all()
+    assert [s.endpoint for s in remaining] == ["https://fcm.googleapis.com/fcm/send/live-session-test"]
+    assert remaining[0].last_success_at is not None
+
+
+async def test_notify_user_delivers_concurrently_and_batches_single_commit(
+    viewer: User, db: Session, monkeypatch: pytest.MonkeyPatch
+):
+    endpoints = [
+        "https://fcm.googleapis.com/fcm/send/dev-1",
+        "https://fcm.googleapis.com/fcm/send/dev-2",
+        "https://fcm.googleapis.com/fcm/send/dev-gone",
+    ]
+    for ep in endpoints:
+        body = _subscription_body(ep)
+        db.add(
+            PushSubscription(
+                user_id=viewer.id,
+                endpoint=body["endpoint"],
+                p256dh=body["keys"]["p256dh"],
+                auth=body["keys"]["auth"],
+            )
+        )
+    db.commit()
+
+    in_flight = 0
+    max_in_flight = 0
+    all_started = asyncio.Event()
+    commit_count = 0
+    real_session = push.Session
+
+    class CountingSession(real_session):
+        def commit(self):
+            nonlocal commit_count
+            commit_count += 1
+            return super().commit()
+
+    async def fake_deliver(subscription, message):
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        if in_flight >= 3:
+            all_started.set()
+        try:
+            await asyncio.wait_for(all_started.wait(), timeout=1.0)
+        finally:
+            in_flight -= 1
+        if subscription.endpoint.endswith("dev-gone"):
+            return 410, "gone"
+        return 201, ""
+
+    monkeypatch.setattr(push, "Session", CountingSession)
+    monkeypatch.setattr(push, "_deliver", fake_deliver)
+
+    delivered = await push.notify_user(viewer.id, "Title", "Body", "/requests", "tag")
+    assert delivered == 2
+    assert max_in_flight == 3
+    assert commit_count == 1
+
+    db.expire_all()
+    remaining = db.exec(select(PushSubscription)).all()
+    assert sorted(s.endpoint for s in remaining) == [
+        "https://fcm.googleapis.com/fcm/send/dev-1",
+        "https://fcm.googleapis.com/fcm/send/dev-2",
+    ]
+    assert all(s.last_success_at is not None for s in remaining)
+
+
+async def test_check_ready_once_warms_plex_checks_subs_concurrently_and_commits_once(
+    viewer: User, db: Session, monkeypatch: pytest.MonkeyPatch
+):
+    import app.routers.requests as requests_router
+    from app.integrations.omnisub import omnisub
+
+    body = _subscription_body()
+    db.add(
+        PushSubscription(
+            user_id=viewer.id, endpoint=ENDPOINT, p256dh=body["keys"]["p256dh"], auth=body["keys"]["auth"]
+        )
+    )
+    titles = ["Indexed Movie", "Fallback One", "Fallback Two"]
+    audits = []
+    for title in titles:
+        audit = RequestAudit(user_id=viewer.id, media_type="movie", title=title, result="submitted")
+        db.add(audit)
+        audits.append(audit)
+    db.commit()
+    for audit in audits:
+        db.refresh(audit)
+        db.add(ReadyWatch(audit_id=audit.id, state="waiting"))
+    db.commit()
+
+    class FakeIndex:
+        def has(self, title, year=None, media_type=None):
+            return title == "Indexed Movie"
+
+    warmed_titles: list[str] = []
+    sub_in_flight = 0
+    sub_max_in_flight = 0
+    all_subs_started = asyncio.Event()
+    commit_count = 0
+    real_session = push.Session
+
+    class CountingSession(real_session):
+        def commit(self):
+            nonlocal commit_count
+            commit_count += 1
+            return super().commit()
+
+    async def fake_index():
+        return FakeIndex()
+
+    async def fake_warm(titles_list):
+        warmed_titles.extend(titles_list)
+
+    async def fake_available(title, year=None, media_type=None, index=None):
+        return True
+
+    async def fake_has_subs(audit, index):
+        nonlocal sub_in_flight, sub_max_in_flight
+        sub_in_flight += 1
+        sub_max_in_flight = max(sub_max_in_flight, sub_in_flight)
+        if sub_in_flight >= 3:
+            all_subs_started.set()
+        try:
+            await asyncio.wait_for(all_subs_started.wait(), timeout=1.0)
+        finally:
+            sub_in_flight -= 1
+        return True
+
+    async def fake_notify(user_id, title, body, url="/", tag=None):
+        return 1
+
+    monkeypatch.setattr(push, "Session", CountingSession)
+    monkeypatch.setattr(requests_router, "build_availability_index", fake_index)
+    monkeypatch.setattr(requests_router, "warm_plex_lookups", fake_warm)
+    monkeypatch.setattr(requests_router, "is_media_available_on_server", fake_available)
+    monkeypatch.setattr(type(omnisub), "configured", property(lambda self: True))
+    monkeypatch.setattr(push, "_has_greek_subtitles", fake_has_subs)
+    monkeypatch.setattr(push, "notify_user", fake_notify)
+
+    sent = await push.check_ready_once()
+    assert sent == 3
+    assert warmed_titles == ["Fallback One", "Fallback Two"]
+    assert sub_max_in_flight == 3
+    assert commit_count == 1
+
+    db.expire_all()
+    assert all(w.state == "sent" for w in db.exec(select(ReadyWatch)).all())
+
+
+async def test_unsubscribe_during_inflight_io_tolerates_missing_rows_and_marks_sent(
+    viewer: User, db: Session, monkeypatch: pytest.MonkeyPatch
+):
+    import app.routers.requests as requests_router
+
+    # Part A: notify_user tolerates subscriptions deleted while _deliver is in flight.
+    sub_ok = _subscription_body("https://fcm.googleapis.com/fcm/send/unsub-ok")
+    sub_gone = _subscription_body("https://fcm.googleapis.com/fcm/send/unsub-gone")
+    for body in (sub_ok, sub_gone):
+        db.add(
+            PushSubscription(
+                user_id=viewer.id,
+                endpoint=body["endpoint"],
+                p256dh=body["keys"]["p256dh"],
+                auth=body["keys"]["auth"],
+            )
+        )
+    db.commit()
+
+    async def fake_deliver_and_unsub(subscription, message):
+        with Session(push.engine) as s:
+            row = s.get(PushSubscription, subscription.id)
+            if row is not None:
+                s.delete(row)
+                s.commit()
+        return (410, "gone") if subscription.endpoint.endswith("unsub-gone") else (201, "")
+
+    monkeypatch.setattr(push, "_deliver", fake_deliver_and_unsub)
+    delivered = await push.notify_user(viewer.id, "Title", "Body")
+    assert delivered == 1
+    db.expire_all()
+    assert db.exec(select(PushSubscription)).all() == []
+
+    # Part B: check_ready_once marks watch as sent if user unsubscribes while notify_user runs.
+    sub_body = _subscription_body("https://fcm.googleapis.com/fcm/send/unsub-ready")
+    sub = PushSubscription(
+        user_id=viewer.id,
+        endpoint=sub_body["endpoint"],
+        p256dh=sub_body["keys"]["p256dh"],
+        auth=sub_body["keys"]["auth"],
+    )
+    audit = RequestAudit(user_id=viewer.id, media_type="movie", title="Oppenheimer", result="submitted")
+    db.add(sub)
+    db.add(audit)
+    db.commit()
+    db.refresh(sub)
+    db.refresh(audit)
+    db.add(ReadyWatch(audit_id=audit.id, state="waiting"))
+    db.commit()
+
+    async def fake_index():
+        return None
+
+    async def fake_available(title, year=None, media_type=None, index=None):
+        return True
+
+    async def fake_notify_unsub(user_id, title, body, url="/", tag=None):
+        with Session(push.engine) as s:
+            row = s.get(PushSubscription, sub.id)
+            if row is not None:
+                s.delete(row)
+                s.commit()
+        return 0
+
+    monkeypatch.setattr(requests_router, "build_availability_index", fake_index)
+    monkeypatch.setattr(requests_router, "is_media_available_on_server", fake_available)
+    monkeypatch.setattr(push, "notify_user", fake_notify_unsub)
+
+    assert await push.check_ready_once() == 0
+    db.expire_all()
+    watch = db.get(ReadyWatch, audit.id)
+    assert watch is not None and watch.state == "sent" and watch.notified_at is not None
+
+
+async def test_check_ready_once_isolates_plex_and_omnisub_failures(
+    viewer: User, db: Session, monkeypatch: pytest.MonkeyPatch
+):
+    import app.routers.requests as requests_router
+    from app.integrations.omnisub import omnisub
+
+    body = _subscription_body()
+    db.add(
+        PushSubscription(
+            user_id=viewer.id, endpoint=ENDPOINT, p256dh=body["keys"]["p256dh"], auth=body["keys"]["auth"]
+        )
+    )
+    plex_fail = RequestAudit(user_id=viewer.id, media_type="movie", title="PlexFail", result="submitted")
+    sub_fail = RequestAudit(user_id=viewer.id, media_type="movie", title="SubFail", result="submitted")
+    good = RequestAudit(user_id=viewer.id, media_type="movie", title="GoodMovie", result="submitted")
+    for a in (plex_fail, sub_fail, good):
+        db.add(a)
+    db.commit()
+    for a in (plex_fail, sub_fail, good):
+        db.refresh(a)
+        db.add(ReadyWatch(audit_id=a.id, state="waiting"))
+    db.commit()
+
+    fail_flags = {"plex": True, "sub": True}
+    notified: list[str] = []
+
+    async def fake_index():
+        return None
+
+    async def fake_available(title, year=None, media_type=None, index=None):
+        if title == "PlexFail" and fail_flags["plex"]:
+            raise RuntimeError("plex boom")
+        return True
+
+    async def fake_has_subs(audit, index):
+        if audit.title == "SubFail" and fail_flags["sub"]:
+            raise RuntimeError("omnisub boom")
+        return True
+
+    async def fake_notify(user_id, title, body, url="/", tag=None):
+        notified.append(body)
+        return 1
+
+    monkeypatch.setattr(requests_router, "build_availability_index", fake_index)
+    monkeypatch.setattr(requests_router, "is_media_available_on_server", fake_available)
+    monkeypatch.setattr(type(omnisub), "configured", property(lambda self: True))
+    monkeypatch.setattr(push, "_has_greek_subtitles", fake_has_subs)
+    monkeypatch.setattr(push, "notify_user", fake_notify)
+
+    # First poll: GoodMovie succeeds; PlexFail and SubFail are isolated and stay waiting.
+    assert await push.check_ready_once() == 1
+    assert len(notified) == 1 and "GoodMovie" in notified[0]
+    db.expire_all()
+    states = {w.audit_id: w.state for w in db.exec(select(ReadyWatch)).all()}
+    assert states == {plex_fail.id: "waiting", sub_fail.id: "waiting", good.id: "sent"}
+
+    # Second poll: transient errors clear -> failed items retry and succeed.
+    fail_flags["plex"] = False
+    fail_flags["sub"] = False
+    assert await push.check_ready_once() == 2
+    db.expire_all()
+    states = {w.audit_id: w.state for w in db.exec(select(ReadyWatch)).all()}
+    assert states == {plex_fail.id: "sent", sub_fail.id: "sent", good.id: "sent"}

@@ -4,11 +4,45 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
-import { api, ApiError, clearApiCache, NetworkError, type User } from "./api";
+import { useLocation } from "react-router-dom";
+
+import {
+  api,
+  ApiError,
+  clearApiCache,
+  NetworkError,
+  subscribeApiTransport,
+  type User,
+} from "./api";
 import { initI18n, useTranslation } from "./i18n";
+import { clearReturnPath, saveReturnPath } from "./utils/returnPath";
+
+export const SIGNED_IN_HINT_KEY = "morpice_signed_in_hint";
+
+export function hasSignedInHint(): boolean {
+  try {
+    return typeof localStorage !== "undefined" && localStorage.getItem(SIGNED_IN_HINT_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function setSignedInHint(signedIn: boolean): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    if (signedIn) {
+      localStorage.setItem(SIGNED_IN_HINT_KEY, "1");
+    } else {
+      localStorage.removeItem(SIGNED_IN_HINT_KEY);
+    }
+  } catch {
+    // Private mode or blocked storage — fall back to unhinted auth flow.
+  }
+}
 
 interface AuthState {
   user: User | null;
@@ -17,6 +51,7 @@ interface AuthState {
   offline: boolean;
   refresh: () => Promise<void>;
   signOut: () => Promise<void>;
+  requireSignIn: () => void;
   setLocale: (locale: string) => Promise<void>;
 }
 
@@ -25,14 +60,20 @@ const AuthContext = createContext<AuthState | null>(null);
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
-  const [offline, setOffline] = useState(false);
+  const [offline, setOffline] = useState(
+    () => typeof navigator !== "undefined" && navigator.onLine === false,
+  );
   const { i18n } = useTranslation();
+  const location = useLocation();
+  const activeRouteRef = useRef(`${location.pathname}${location.search}`);
+  activeRouteRef.current = `${location.pathname}${location.search}`;
 
   const refresh = useCallback(async () => {
     const i18nReady = initI18n().catch(() => undefined);
     try {
       const me = await api.me();
       setUser(me);
+      setSignedInHint(true);
       setOffline(false);
       // The account's saved language wins over the local hint / default.
       if (me.locale && me.locale !== i18n.language) {
@@ -50,6 +91,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setOffline(true);
       } else if (error instanceof ApiError && error.status === 401) {
         setUser(null);
+        setSignedInHint(false);
         setOffline(false);
       } else {
         // A 5xx is the hub misbehaving, not the session expiring. Keep
@@ -65,6 +107,41 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     void refresh();
   }, [refresh]);
 
+  useEffect(() => {
+    const onOffline = () => setOffline(true);
+    const onOnline = () => {
+      setOffline(false);
+      void refresh();
+    };
+    window.addEventListener("offline", onOffline);
+    window.addEventListener("online", onOnline);
+
+    const unsubscribe = subscribeApiTransport((event) => {
+      if (event.type === "offline") {
+        setOffline(true);
+      } else if (event.type === "online") {
+        setOffline(false);
+      } else if (event.type === "unauthorized") {
+        saveReturnPath(activeRouteRef.current);
+        setUser(null);
+        setOffline(false);
+      }
+    });
+
+    return () => {
+      window.removeEventListener("offline", onOffline);
+      window.removeEventListener("online", onOnline);
+      unsubscribe();
+    };
+  }, [refresh]);
+
+  const requireSignIn = useCallback(() => {
+    saveReturnPath(activeRouteRef.current);
+    clearApiCache();
+    setUser(null);
+    setOffline(false);
+  }, []);
+
   const signOut = useCallback(async () => {
     try {
       await api.logout();
@@ -74,6 +151,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // asked to leave is the worse failure.
     } finally {
       clearApiCache();
+      setSignedInHint(false);
+      clearReturnPath();
       setUser(null);
     }
   }, []);
@@ -94,8 +173,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const value = useMemo(
-    () => ({ user, loading, offline, refresh, signOut, setLocale }),
-    [user, loading, offline, refresh, signOut, setLocale],
+    () => ({ user, loading, offline, refresh, signOut, requireSignIn, setLocale }),
+    [user, loading, offline, refresh, signOut, requireSignIn, setLocale],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

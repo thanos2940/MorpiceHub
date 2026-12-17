@@ -15,6 +15,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Query
 from sqlmodel import Session, col, desc, select
 
+from app.async_utils import empty_dict, empty_list
 from app.auth.deps import get_current_user, require_admin
 from app.config import settings
 from app.db import get_session
@@ -22,8 +23,11 @@ from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
     IntegrationError,
     ServiceClient,
+    ServiceMaintenanceError,
     TTL_METADATA,
     async_ttl_cache,
+    format_service_unavailable_reason,
+    is_service_in_maintenance,
     sanitize_error_message,
 )
 from app.integrations.maintainerr import maintainerr
@@ -76,15 +80,25 @@ def get_disk_metrics() -> list[dict[str, Any]]:
 
 
 async def get_arr_health_summary() -> dict[str, Any]:
-    """Fetch Radarr & Sonarr /health warnings safely and surface degraded sources."""
+    """Fetch Radarr & Sonarr /health warnings safely and surface explicit service states."""
+    rad_configured = radarr.configured
+    son_configured = sonarr.configured
+
     rad_res, son_res = await asyncio.gather(
-        radarr.get_health() if radarr.configured else _empty_list(),
-        sonarr.get_health() if sonarr.configured else _empty_list(),
+        radarr.get_health()
+        if (rad_configured and not is_service_in_maintenance("radarr"))
+        else empty_list(),
+        sonarr.get_health()
+        if (son_configured and not is_service_in_maintenance("sonarr"))
+        else empty_list(),
         return_exceptions=True,
     )
 
     degraded: dict[str, str] = {}
     for source_name, res in (("radarr", rad_res), ("sonarr", son_res)):
+        if isinstance(res, ServiceMaintenanceError):
+            log.debug("Arr health check skipped for %s (maintenance mode)", source_name)
+            continue
         if isinstance(res, Exception):
             sanitized = sanitize_error_message(res)
             log.warning("Arr health check failed for %s: %s", source_name, sanitized)
@@ -104,15 +118,27 @@ async def get_arr_health_summary() -> dict[str, Any]:
             if isinstance(it, dict)
         ]
 
+    rad_items = _norm(rad_res)
+    son_items = _norm(son_res)
+
+    def _service_status(configured: bool, res: Any, items: list[dict[str, Any]]) -> str:
+        if not configured:
+            return "unconfigured"
+        if isinstance(res, Exception):
+            return "error"
+        if items:
+            return "warnings"
+        return "healthy"
+
     return {
-        "radarr": _norm(rad_res),
-        "sonarr": _norm(son_res),
+        "radarr": rad_items,
+        "sonarr": son_items,
         "degraded": degraded,
+        "status": {
+            "radarr": _service_status(rad_configured, rad_res, rad_items),
+            "sonarr": _service_status(son_configured, son_res, son_items),
+        },
     }
-
-
-async def _empty_list() -> list:
-    return []
 
 
 @router.get("")
@@ -129,6 +155,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
         payload: dict[str, Any] = {
             "available": False,
             "is_online": False,
+            "telemetry_state": "unconfigured",
             "app_name": settings.app_name,
             "reason": "Tautulli is not configured",
         }
@@ -138,15 +165,13 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
             payload["disks"] = get_disk_metrics()
         return payload
 
-    try:
-        load = await tautulli.get_server_load()
-    except IntegrationError as exc:
-        log.warning("Status unavailable: %s", exc)
+    if is_service_in_maintenance("tautulli"):
         payload = {
             "available": False,
             "is_online": False,
+            "maintenance": True,
             "app_name": settings.app_name,
-            "reason": "Tautulli is not responding",
+            "reason": "Tautulli is in maintenance mode",
         }
         if is_admin:
             payload["sessions"] = []
@@ -154,9 +179,41 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
             payload["disks"] = get_disk_metrics()
         return payload
 
+    try:
+        load = await tautulli.get_server_load()
+    except ServiceMaintenanceError:
+        payload = {
+            "available": False,
+            "is_online": False,
+            "maintenance": True,
+            "app_name": settings.app_name,
+            "reason": "Tautulli is in maintenance mode",
+        }
+        if is_admin:
+            payload["sessions"] = []
+            payload["arr_health"] = await get_arr_health_summary()
+            payload["disks"] = get_disk_metrics()
+        return payload
+    except IntegrationError as exc:
+        log.warning("Status unavailable: %s", exc)
+        payload = {
+            "available": False,
+            "is_online": False,
+            "telemetry_state": "error",
+            "app_name": settings.app_name,
+            "reason": format_service_unavailable_reason("Tautulli", exc),
+        }
+        if is_admin:
+            payload["sessions"] = []
+            payload["arr_health"] = await get_arr_health_summary()
+            payload["disks"] = get_disk_metrics()
+        return payload
+
+    telemetry_state = "degraded" if load.get("load") == "heavy" else "online"
     result: dict[str, Any] = {
         "available": True,
         "is_online": True,
+        "telemetry_state": telemetry_state,
         "app_name": settings.app_name,
         **load,
     }
@@ -168,6 +225,8 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
                 normalise_session(s, include_identity=True)
                 for s in (activity or {}).get("sessions", [])
             ]
+        except ServiceMaintenanceError:
+            log.debug("Admin sessions lookup skipped (Tautulli in maintenance mode)")
         except Exception as exc:  # noqa: BLE001
             log.warning("Admin sessions lookup skipped: %s", redact_secrets(str(exc)))
         arr_health = await get_arr_health_summary()
@@ -186,9 +245,13 @@ async def my_status(user: User = Depends(get_current_user)) -> dict:
     """
     if not tautulli.configured or not user.tautulli_user_id:
         return {"sessions": [], "available": False}
+    if is_service_in_maintenance("tautulli"):
+        return {"sessions": [], "available": False, "maintenance": True}
 
     try:
         sessions = await tautulli.get_user_sessions(user.tautulli_user_id)
+    except ServiceMaintenanceError:
+        return {"sessions": [], "available": False, "maintenance": True}
     except IntegrationError as exc:
         log.warning("Could not read sessions for %s: %s", user.username, exc)
         return {"sessions": [], "available": False}
@@ -196,8 +259,8 @@ async def my_status(user: User = Depends(get_current_user)) -> dict:
     return {"available": True, "sessions": sessions}
 
 
-def _no_downloads(reason: str) -> dict:
-    return {
+def _no_downloads(reason: str, *, maintenance: bool = False) -> dict:
+    payload: dict[str, Any] = {
         "available": False,
         "reason": reason,
         "downloads": [],
@@ -209,6 +272,9 @@ def _no_downloads(reason: str) -> dict:
         "stuck_count": 0,
         "needs_owner_count": 0,
     }
+    if maintenance:
+        payload["maintenance"] = True
+    return payload
 
 
 @router.get("/downloads")
@@ -219,13 +285,18 @@ async def download_status(user: User = Depends(get_current_user)) -> dict:
     downloading but never made it into the library is a queue problem, and the
     queue still describes it after the torrent is gone.
     """
-    from app.integrations.downloads import get_filtered_download_telemetry
+    from app.integrations.downloads import (
+        download_monitoring_configured,
+        get_filtered_download_telemetry,
+    )
 
-    if not qbittorrent.configured and not radarr.configured and not sonarr.configured:
+    if not download_monitoring_configured():
         return _no_downloads("Download monitoring is not configured")
 
     try:
         return await get_filtered_download_telemetry(user)
+    except ServiceMaintenanceError:
+        return _no_downloads("Download services are in maintenance mode", maintenance=True)
     except IntegrationError as exc:
         log.warning("Download status unavailable: %s", exc)
         return _no_downloads("The download services are not responding")
@@ -258,10 +329,16 @@ def _update_cached_integration(service: str, result: dict[str, Any]) -> None:
         _probe_integrations.cache_set(updated)
 
 
-async def probe_single_integration(service: str) -> dict[str, Any]:
+async def probe_single_integration(
+    service: str,
+    *,
+    reset_breaker: bool = False,
+) -> dict[str, Any]:
     """Run a live diagnostic probe for one integration and refresh its cached state."""
     key = service.strip().lower()
     client = INTEGRATION_CLIENTS[key]
+    if reset_breaker and not is_service_in_maintenance(key) and client.breaker.state != "closed":
+        client.breaker.reset()
     result = await client.probe()
     _update_cached_integration(key, result)
     return result
@@ -298,7 +375,7 @@ async def _compute_playback_checkup(tautulli_user_id: str) -> dict | None:
 
     row_ids = [r.get("row_id") or r.get("id") for r in transcode_rows[:8]]
     stream_infos = await asyncio.gather(
-        *(tautulli.get_stream_data(rid) if rid else _empty_dict() for rid in row_ids),
+        *(tautulli.get_stream_data(rid) if rid else empty_dict() for rid in row_ids),
         return_exceptions=True,
     )
 
@@ -363,10 +440,6 @@ async def _compute_playback_checkup(tautulli_user_id: str) -> dict | None:
             "guide_id": "playback-quality",
         }
     return None
-
-
-async def _empty_dict() -> dict:
-    return {}
 
 
 @router.get("/playback-checkup")

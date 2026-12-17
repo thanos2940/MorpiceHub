@@ -17,6 +17,7 @@ import type {
   SubtitleConfirmation,
   TimingConfirmation,
 } from "../api";
+import { useAppConfig } from "../appConfig";
 import { localizeEscalationStatus } from "../utils/widgetI18n";
 import {
   AlertIcon,
@@ -100,6 +101,7 @@ function ActionButtons({
   sendingLabel,
   sending,
   disabled,
+  isBusy,
   onConfirm,
   onCancel,
   confirmClass = "btn-filled",
@@ -109,32 +111,50 @@ function ActionButtons({
   sendingLabel: string;
   sending: boolean;
   disabled?: boolean;
+  isBusy?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
   confirmClass?: string;
   confirmIcon?: ReactNode;
 }) {
   const { t } = useTranslation();
+  const blockedByStream = Boolean(isBusy) && !sending;
+  const waitingLabel = blockedByStream ? t("chat.confirm.waitingForReply") : undefined;
+  const cancelDisabled = sending || Boolean(isBusy);
+  const confirmDisabled = sending || Boolean(disabled) || Boolean(isBusy);
   return (
-    <div className="mt-4 flex flex-col-reverse gap-2 sm:flex-row sm:items-stretch">
-      <button
-        type="button"
-        onClick={onCancel}
-        disabled={sending}
-        className="btn btn-gray btn-wrap w-full sm:w-auto"
-      >
-        {t("chat.confirm.cancel")}
-      </button>
-      <button
-        type="button"
-        onClick={onConfirm}
-        disabled={sending || disabled}
-        className={`btn btn-wrap w-full sm:min-w-0 sm:flex-1 ${confirmClass}`}
-      >
-        {sending ? <Spinner className="h-[18px] w-[18px] shrink-0" /> : confirmIcon}
-        <span>{sending ? sendingLabel : confirmLabel}</span>
-      </button>
-    </div>
+    <>
+      {waitingLabel && (
+        <p
+          role="status"
+          className="mt-3 flex items-center gap-1.5 px-1 text-footnote text-label-2"
+        >
+          <ClockIcon className="h-3.5 w-3.5 shrink-0 text-label-3" />
+          <span>{waitingLabel}</span>
+        </p>
+      )}
+      <div className="mt-4 flex flex-col-reverse gap-2 sm:flex-row sm:items-stretch">
+        <button
+          type="button"
+          onClick={onCancel}
+          disabled={cancelDisabled}
+          aria-label={waitingLabel ? `${t("chat.confirm.cancel")} — ${waitingLabel}` : undefined}
+          className="btn btn-gray btn-wrap w-full sm:w-auto"
+        >
+          {t("chat.confirm.cancel")}
+        </button>
+        <button
+          type="button"
+          onClick={onConfirm}
+          disabled={confirmDisabled}
+          aria-label={waitingLabel ? `${confirmLabel} — ${waitingLabel}` : undefined}
+          className={`btn btn-wrap w-full sm:min-w-0 sm:flex-1 ${confirmClass}`}
+        >
+          {sending ? <Spinner className="h-[18px] w-[18px] shrink-0" /> : confirmIcon}
+          <span>{sending ? sendingLabel : confirmLabel}</span>
+        </button>
+      </div>
+    </>
   );
 }
 
@@ -151,15 +171,18 @@ function formatConfirmResetDate(raw: string | null | undefined, language: string
 export function ConfirmationCard({
   confirmation,
   username,
+  isBusy = false,
   onConfirm,
   onCancel,
 }: {
   confirmation: Confirmation;
   username: string;
+  isBusy?: boolean;
   onConfirm: (ratingKey?: string) => void;
   onCancel: () => void;
 }) {
   const { t, i18n } = useTranslation();
+  const { discord_configured: discordConfigured } = useAppConfig();
   const stuckCopy = useStuckCopy();
   const candidates = confirmation.candidates ?? [];
   const [selected, setSelected] = useState<string | undefined>(
@@ -211,7 +234,8 @@ export function ConfirmationCard({
             <CheckIcon className="h-[18px] w-[18px] [stroke-width:2.6]" />
           </span>
           <p className="min-w-0 flex-1 text-subhead font-medium text-label">
-            {confirmation.outcome || t("triage.discordSuccess")}
+            {confirmation.outcome ||
+              (discordConfigured ? t("triage.discordSuccess") : t("triage.reportSuccess"))}
           </p>
         </div>
         {/* Right after asking for subtitles is when "tell me when they're
@@ -237,9 +261,15 @@ export function ConfirmationCard({
     return (
       <ActionCard
         tile="tile-violet"
-        icon={<DiscordIcon className="h-5 w-5" />}
-        title={t("triage.discordCardTitle")}
-        blurb={t("triage.discordCardBlurb")}
+        icon={
+          discordConfigured ? (
+            <DiscordIcon className="h-5 w-5" />
+          ) : (
+            <SendIcon className="h-5 w-5" />
+          )
+        }
+        title={discordConfigured ? t("triage.discordCardTitle") : t("triage.reportCardTitle")}
+        blurb={discordConfigured ? t("triage.discordCardBlurb") : t("triage.reportCardBlurb")}
       >
         <div className="group-list mt-4 bg-surface-2">
           {detailRow(t("triage.discordUserLabel"), username)}
@@ -267,10 +297,17 @@ export function ConfirmationCard({
           confirmLabel={t("triage.discordSendBtn")}
           sendingLabel={t("triage.discordSendingBtn")}
           sending={sending}
+          isBusy={isBusy}
           onConfirm={() => onConfirm()}
           onCancel={onCancel}
           confirmClass="btn-filled"
-          confirmIcon={<DiscordIcon className="h-[18px] w-[18px]" />}
+          confirmIcon={
+            discordConfigured ? (
+              <DiscordIcon className="h-[18px] w-[18px]" />
+            ) : (
+              <SendIcon className="h-[18px] w-[18px]" />
+            )
+          }
         />
       </ActionCard>
     );
@@ -281,6 +318,7 @@ export function ConfirmationCard({
       <DownloadConfirmationCard
         download={confirmation.download}
         sending={sending}
+        isBusy={isBusy}
         onConfirm={() => onConfirm()}
         onCancel={onCancel}
       />
@@ -292,6 +330,7 @@ export function ConfirmationCard({
       <SubtitleConfirmationCard
         subtitle={confirmation.subtitle}
         sending={sending}
+        isBusy={isBusy}
         onConfirm={() => onConfirm()}
         onCancel={onCancel}
       />
@@ -303,6 +342,7 @@ export function ConfirmationCard({
       <TimingConfirmationCard
         timing={confirmation.timing}
         sending={sending}
+        isBusy={isBusy}
         onConfirm={() => onConfirm()}
         onCancel={onCancel}
       />
@@ -328,6 +368,7 @@ export function ConfirmationCard({
           confirmLabel={t("chat.confirm.removeWatchlistConfirm")}
           sendingLabel={t("chat.confirm.sending")}
           sending={sending}
+          isBusy={isBusy}
           confirmClass="btn-destructive"
           confirmIcon={<TrashIcon className="h-[18px] w-[18px]" />}
           onConfirm={() => onConfirm()}
@@ -361,6 +402,7 @@ export function ConfirmationCard({
           confirmLabel={t("chat.confirm.rescueConfirm")}
           sendingLabel={t("chat.confirm.sending")}
           sending={sending}
+          isBusy={isBusy}
           confirmClass="btn-filled"
           confirmIcon={<CheckIcon className="h-[18px] w-[18px] [stroke-width:2.5]" />}
           onConfirm={() => onConfirm()}
@@ -418,6 +460,7 @@ export function ConfirmationCard({
           }
           sendingLabel={t("chat.confirm.sending")}
           sending={sending}
+          isBusy={isBusy}
           confirmClass={isApprove ? "btn-filled" : "btn-destructive"}
           confirmIcon={
             isApprove ? (
@@ -474,6 +517,7 @@ export function ConfirmationCard({
           confirmLabel={t("chat.confirm.adminFixDownloadConfirm", { defaultValue: "Apply fix" })}
           sendingLabel={t("chat.confirm.sending")}
           sending={sending}
+          isBusy={isBusy}
           confirmIcon={<WrenchIcon className="h-[18px] w-[18px]" />}
           onConfirm={() => onConfirm()}
           onCancel={onCancel}
@@ -514,6 +558,7 @@ export function ConfirmationCard({
           confirmLabel={t("chat.confirm.adminReplyEscalationConfirm", { defaultValue: "Send reply" })}
           sendingLabel={t("chat.confirm.sending")}
           sending={sending}
+          isBusy={isBusy}
           confirmIcon={<SendIcon className="h-[18px] w-[18px]" />}
           onConfirm={() => onConfirm()}
           onCancel={onCancel}
@@ -557,6 +602,7 @@ export function ConfirmationCard({
           confirmLabel={t("chat.confirm.adminInviteConfirm", { defaultValue: "Send invite" })}
           sendingLabel={t("chat.confirm.sending")}
           sending={sending}
+          isBusy={isBusy}
           confirmIcon={<SendIcon className="h-[18px] w-[18px]" />}
           onConfirm={() => onConfirm()}
           onCancel={onCancel}
@@ -606,6 +652,7 @@ export function ConfirmationCard({
           })}
           sendingLabel={t("chat.confirm.sending")}
           sending={sending}
+          isBusy={isBusy}
           confirmIcon={<ClockIcon className="h-[18px] w-[18px]" />}
           onConfirm={() => onConfirm()}
           onCancel={onCancel}
@@ -725,6 +772,7 @@ export function ConfirmationCard({
         sendingLabel={t("chat.confirm.sending")}
         sending={sending}
         disabled={!selected}
+        isBusy={isBusy}
         onConfirm={() => onConfirm(selected)}
         onCancel={onCancel}
       />
@@ -735,11 +783,13 @@ export function ConfirmationCard({
 function DownloadConfirmationCard({
   download,
   sending,
+  isBusy,
   onConfirm,
   onCancel,
 }: {
   download: DownloadConfirmation;
   sending: boolean;
+  isBusy?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
@@ -773,6 +823,7 @@ function DownloadConfirmationCard({
         confirmLabel={again ? t("chat.confirm.downloadConfirmAgain") : t("chat.confirm.downloadConfirmNew")}
         sendingLabel={t("chat.confirm.sending")}
         sending={sending}
+        isBusy={isBusy}
         onConfirm={onConfirm}
         onCancel={onCancel}
       />
@@ -783,11 +834,13 @@ function DownloadConfirmationCard({
 function SubtitleConfirmationCard({
   subtitle,
   sending,
+  isBusy,
   onConfirm,
   onCancel,
 }: {
   subtitle: SubtitleConfirmation;
   sending: boolean;
+  isBusy?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
@@ -849,6 +902,7 @@ function SubtitleConfirmationCard({
         confirmLabel={redo ? t("chat.confirm.subtitleRedoConfirm") : t("chat.confirm.subtitleConfirm")}
         sendingLabel={t("chat.confirm.sending")}
         sending={sending}
+        isBusy={isBusy}
         onConfirm={onConfirm}
         onCancel={onCancel}
       />
@@ -900,11 +954,13 @@ function formatSeconds(ms: number, language: string): string {
 function TimingConfirmationCard({
   timing,
   sending,
+  isBusy,
   onConfirm,
   onCancel,
 }: {
   timing: TimingConfirmation;
   sending: boolean;
+  isBusy?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
@@ -938,6 +994,7 @@ function TimingConfirmationCard({
         confirmLabel={t("chat.confirm.timingConfirm")}
         sendingLabel={t("chat.confirm.sending")}
         sending={sending}
+        isBusy={isBusy}
         onConfirm={onConfirm}
         onCancel={onCancel}
       />

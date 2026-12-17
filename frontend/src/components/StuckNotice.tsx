@@ -3,7 +3,7 @@ import { useNavigate } from "react-router-dom";
 
 import type { StuckReason } from "../api";
 import { useAppConfig } from "../appConfig";
-import { AlertIcon, DiscordIcon, ExternalLinkIcon } from "./Icons";
+import { AlertIcon, DiscordIcon, ExternalLinkIcon, SendIcon } from "./Icons";
 
 /**
  * Everything the UI says about a download that has stopped for good.
@@ -86,7 +86,11 @@ export function ContactOwnerActions({
 }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const { owner_name: owner, discord_invite_url: invite } = useAppConfig();
+  const {
+    owner_name: owner,
+    discord_invite_url: invite,
+    discord_configured: discordConfigured,
+  } = useAppConfig();
 
   return (
     // Stacked full-width when compact: these sit inside narrow cards, and two
@@ -101,7 +105,11 @@ export function ContactOwnerActions({
         onClick={() => navigate("/", { state: { escalate: summary } })}
         className="btn btn-filled h-auto min-h-[44px] whitespace-normal py-2.5 text-center"
       >
-        <DiscordIcon className="h-4 w-4" />
+        {discordConfigured ? (
+          <DiscordIcon className="h-4 w-4" />
+        ) : (
+          <SendIcon className="h-4 w-4" />
+        )}
         <span>{t("status.stuck.reportInApp", { owner })}</span>
       </button>
 

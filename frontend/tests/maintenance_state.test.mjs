@@ -1,0 +1,84 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { MemoryRouter } from "react-router-dom";
+import { createServer } from "vite";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const frontendRoot = path.resolve(__dirname, "..");
+
+if (!globalThis.document) {
+  globalThis.document = { documentElement: { lang: "en" } };
+}
+
+const server = await createServer({
+  server: { middlewareMode: true },
+  appType: "custom",
+  logLevel: "silent",
+});
+
+const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
+const i18n = i18nMod.default;
+const { ChatWidgets } = await server.ssrLoadModule("./src/components/ChatWidgets.tsx");
+
+test.after(() => server.close());
+
+async function renderInLang(lang, element) {
+  await i18n.loadNamespaces(["status", "admin"]);
+  await i18n.changeLanguage(lang);
+  return renderToStaticMarkup(
+    React.createElement(MemoryRouter, null, element),
+  );
+}
+
+test("AdminHealthWidget renders tag-amber maintenance pill in EN and EL while keeping tag-red for genuine outages", async () => {
+  const widget = {
+    kind: "admin_health",
+    title: "Server health",
+    services: {
+      plex: { configured: true, reachable: true, maintenance: false },
+      radarr: { configured: true, reachable: false, maintenance: true },
+      sonarr: { configured: true, reachable: false, maintenance: false },
+      omnisub: { configured: false, reachable: false, maintenance: false },
+    },
+  };
+
+  const enHtml = await renderInLang(
+    "en",
+    React.createElement(ChatWidgets, { widgets: [widget] }),
+  );
+  assert.match(enHtml, /tag tag-green"><span class="capitalize">plex<\/span><span class="font-normal">· Online<\/span>/);
+  assert.match(enHtml, /tag tag-amber"><span class="capitalize">radarr<\/span><span class="font-normal">· Maintenance<\/span>/);
+  assert.match(enHtml, /tag tag-red"><span class="capitalize">sonarr<\/span><span class="font-normal">· Unreachable<\/span>/);
+  assert.match(enHtml, /tag tag-gray"><span class="capitalize">omnisub<\/span><span class="font-normal">· Not configured<\/span>/);
+
+  const elHtml = await renderInLang(
+    "el",
+    React.createElement(ChatWidgets, { widgets: [widget] }),
+  );
+  assert.match(elHtml, /tag tag-amber"><span class="capitalize">radarr<\/span><span class="font-normal">· Σε συντήρηση<\/span>/);
+  assert.match(elHtml, /tag tag-red"><span class="capitalize">sonarr<\/span><span class="font-normal">· Μη προσβάσιμη<\/span>/);
+});
+
+test("Status.tsx renders tag-amber maintenance pills and localized maintenance status copy", () => {
+  const statusSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Status.tsx"), "utf8");
+  assert.match(statusSrc, /maintenance\?: boolean/);
+  assert.match(statusSrc, /state\.maintenance\s*\?\s*"maintenance"/);
+  assert.match(statusSrc, /state\.maintenance\s*\?\s*"tag-amber"/);
+  assert.match(statusSrc, /status\.pillMaintenance/);
+  assert.match(statusSrc, /status\.serverMaintenance/);
+  assert.match(statusSrc, /status\.maintenanceSub/);
+});
+
+test("Admin.tsx excludes paused services from degraded banner and online failure counter", () => {
+  const adminSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Admin.tsx"), "utf8");
+  assert.match(adminSrc, /!overview\.services\?\.\[key\]\?\.maintenance/);
+  assert.match(adminSrc, /const pausedCount = configuredEntries\.filter\(\(\[, s\]\) => Boolean\(s\.maintenance\)\)\.length/);
+  assert.match(adminSrc, /const activeConfiguredCount = configuredEntries\.length - pausedCount/);
+  assert.match(adminSrc, /admin\.integrationDiag\.summaryOnlineWithPaused/);
+});

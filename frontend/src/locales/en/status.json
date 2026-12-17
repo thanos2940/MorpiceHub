@@ -61,7 +61,31 @@
     "integrationState": {
       "reachable": "Reachable",
       "unreachable": "Unreachable",
-      "unconfigured": "Not configured"
+      "unconfigured": "Not configured",
+      "maintenance": "Maintenance mode"
+    },
+    "downloadsUnavailable": "Download telemetry is currently unavailable.",
+    "downloadsUnavailableServices": "Download telemetry is currently unavailable ({{services}} unreachable).",
+    "downloadsPartialWarning": "Partial download telemetry: {{services}} unreachable, so some downloads may be missing.",
+    "pillMaintenance": "Maintenance",
+    "serverMaintenance": "Server monitoring is in maintenance mode",
+    "maintenanceSub": "Live status monitoring is paused for planned maintenance.",
+    "telemetryUnconfiguredPill": "Telemetry not configured",
+    "telemetryUnconfiguredTitle": "Live telemetry is not connected",
+    "telemetryUnconfiguredSub": "Connect Tautulli in your server settings to view live streams, load, and bandwidth.",
+    "telemetryErrorPill": "Telemetry unavailable",
+    "telemetryErrorTitle": "Tautulli is not responding",
+    "telemetryErrorSub": "Live telemetry couldn't be fetched from Tautulli. Check its connection or retry in a moment.",
+    "servicesConfiguredCount": "{{configured}} of {{total}} configured",
+    "arrHealthUnconfiguredSub": "Health checks run automatically once Radarr or Sonarr is configured.",
+    "arrHealthErrorFallback": "Could not complete health check.",
+    "arrServiceBadge": "{{service}}: {{state}}",
+    "arrServiceState": {
+      "healthy": "Healthy",
+      "warnings": "{{count}} warning",
+      "warnings_other": "{{count}} warnings",
+      "unconfigured": "Not configured",
+      "error": "Health check failed"
     }
   }
 }

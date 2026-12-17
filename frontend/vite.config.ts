@@ -34,8 +34,8 @@ export default defineConfig({
           // `react/jsx-runtime` lives inside node_modules/react/, so matching
           // package paths keeps it in `vendor` instead of being swept into the
           // lazy markdown chunk.
-          // react-markdown/remark-gfm are deliberately NOT matched here so they
-          // stay off the critical path.
+          // `marked` (used by `src/components/Markdown.tsx`) is deliberately
+          // NOT matched here so it stays off the critical path.
           if (
             id.includes("/node_modules/react/") ||
             id.includes("/node_modules/react-dom/") ||

@@ -17,17 +17,18 @@ import logging
 import re
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlmodel import Session, col, desc, select
 
 from app import subtitles
 from app.agent.log_analysis import extract_relevant_lines
+from app.async_utils import empty_list
 from app.config import settings
 from app.guides import search_guides as search_guide_docs
 from app.integrations.arr import radarr, sonarr
-from app.integrations.base import IntegrationError
+from app.integrations.base import IntegrationError, sanitize_error_message
 from app.integrations.maintainerr import maintainerr
 from app.integrations.omnisub import OmnisubError, omnisub
 from app.integrations.plex import plex
@@ -35,6 +36,20 @@ from app.integrations.plex_discover import plex_discover
 from app.integrations.pulsarr import ensure_pulsarr_user_id, is_limited_for, pulsarr
 from app.integrations.qbittorrent import qbittorrent
 from app.integrations.tautulli import normalise_session, tautulli
+from app.media_requests import (
+    _AvailabilityIndex,
+    _matches_title,
+    _normalize_title,
+    _resolve_plex_url,
+    _type_matches,
+    build_availability_index,
+    dispatch_arr_auto_search,
+    is_library_item_research_allowed,
+    is_media_available_on_server,
+    remove_watchlist_request,
+    submit_watchlist_request,
+    warm_plex_lookups,
+)
 from app.models import (
     Escalation,
     EscalationStatus,
@@ -48,6 +63,8 @@ from app.models import (
     utcnow,
 )
 from app.security import decrypt_token
+from app.services import admin_ops
+from app.services.admin_ops import AdminOpsError
 
 log = logging.getLogger(__name__)
 
@@ -93,33 +110,13 @@ async def _enrich_watchlist_items(raw_items: list[dict], *, limit: int = 25) -> 
     if not raw_items:
         return []
 
-    from app.routers.requests import (
-        _AvailabilityIndex,
-        _resolve_plex_url,
-        build_availability_index,
-        is_media_available_on_server,
-        warm_plex_lookups,
-    )
-
     try:
         index = await build_availability_index()
     except Exception as exc:  # noqa: BLE001
         log.debug("Availability index unavailable while enriching watchlist: %s", exc)
         index = _AvailabilityIndex()
 
-    slice_items = raw_items[:limit]
-    titles_to_warm = [
-        str(it.get("title") or "")
-        for it in slice_items
-        if it.get("title") and not index.has(str(it.get("title")), it.get("year"), it.get("media_type"))
-    ]
-    if titles_to_warm and plex.configured:
-        try:
-            await warm_plex_lookups(titles_to_warm)
-        except Exception:  # noqa: BLE001
-            pass
-
-    enriched: list[dict] = []
+    normalized_items: list[dict[str, Any]] = []
     for raw in raw_items:
         title = str(raw.get("title") or "").strip()
         year = raw.get("year")
@@ -127,49 +124,85 @@ async def _enrich_watchlist_items(raw_items: list[dict], *, limit: int = 25) -> 
         if media_type == "series":
             media_type = "show"
         rating_key = str(raw.get("rating_key")) if raw.get("rating_key") else None
-
-        on_server = False
-        plex_url: str | None = None
-        thumb = raw.get("thumb")
-
-        if title:
-            try:
-                on_server = await is_media_available_on_server(
-                    title=title,
-                    year=year,
-                    media_type=media_type,
-                    index=index,
-                )
-            except Exception:  # noqa: BLE001
-                on_server = False
-
-            if not thumb:
-                meta = index.get_metadata(title, year, media_type)
-                thumb = meta.get("poster")
-
-            if on_server and plex.configured and settings.plex_machine_id:
-                try:
-                    plex_url = await _resolve_plex_url(title, year, media_type)
-                except Exception:  # noqa: BLE001
-                    plex_url = None
-
-        status_val = str(raw.get("status") or ("available" if on_server else "watchlisted"))
-        if on_server and status_val in {"watchlisted", "pending"}:
-            status_val = "available"
-
-        enriched.append(
+        normalized_items.append(
             {
-                "title": title or "Unknown",
+                "title": title,
                 "year": year,
                 "media_type": media_type,
                 "rating_key": rating_key,
-                "status": status_val,
-                "thumb": thumb,
-                "on_server": bool(on_server),
-                "plex_url": plex_url,
+                "thumb": raw.get("thumb"),
+                "raw_status": raw.get("status"),
             }
         )
-    return enriched
+
+    resolve_plex_urls = bool(plex.configured and settings.plex_machine_id)
+    if plex.configured:
+        titles_to_warm = [
+            item["title"]
+            for item in normalized_items
+            if item["title"]
+            and (
+                resolve_plex_urls
+                or not index.has(item["title"], item["year"], item["media_type"])
+            )
+        ]
+        if titles_to_warm:
+            try:
+                await warm_plex_lookups(titles_to_warm)
+            except Exception:  # noqa: BLE001
+                pass
+
+    sem = asyncio.Semaphore(6)
+
+    async def _enrich_one(item: dict[str, Any]) -> dict[str, Any]:
+        title = item["title"]
+        year = item["year"]
+        media_type = item["media_type"]
+        rating_key = item["rating_key"]
+        thumb = item["thumb"]
+        raw_status = item["raw_status"]
+
+        on_server = False
+        plex_url: str | None = None
+
+        if title:
+            async with sem:
+                try:
+                    on_server = await is_media_available_on_server(
+                        title=title,
+                        year=year,
+                        media_type=media_type,
+                        index=index,
+                    )
+                except Exception:  # noqa: BLE001
+                    on_server = False
+
+                if not thumb:
+                    meta = index.get_metadata(title, year, media_type)
+                    thumb = meta.get("poster")
+
+                if on_server and resolve_plex_urls:
+                    try:
+                        plex_url = await _resolve_plex_url(title, year, media_type)
+                    except Exception:  # noqa: BLE001
+                        plex_url = None
+
+        status_val = str(raw_status or ("available" if on_server else "watchlisted"))
+        if on_server and status_val in {"watchlisted", "pending"}:
+            status_val = "available"
+
+        return {
+            "title": title or "Unknown",
+            "year": year,
+            "media_type": media_type,
+            "rating_key": rating_key,
+            "status": status_val,
+            "thumb": thumb,
+            "on_server": bool(on_server),
+            "plex_url": plex_url,
+        }
+
+    return list(await asyncio.gather(*(_enrich_one(item) for item in normalized_items)))
 
 
 def _build_quota_watchlist_widget(
@@ -328,7 +361,6 @@ async def _resolve_plex_url_from_hits(
 ) -> str | None:
     if not plex.configured or not settings.plex_machine_id or not title:
         return None
-    from app.routers.requests import _matches_title, _type_matches
 
     def _pick(pool: list[dict]) -> str | None:
         for h in pool:
@@ -426,13 +458,13 @@ def _format_unix_iso(raw: Any) -> str | None:
         return None
     if isinstance(raw, (int, float)):
         try:
-            return datetime.fromtimestamp(float(raw), tz=timezone.utc).isoformat()
+            return datetime.fromtimestamp(float(raw), tz=UTC).isoformat()
         except (OSError, OverflowError, ValueError):
             return None
     text = str(raw).strip()
     if text.isdigit():
         try:
-            return datetime.fromtimestamp(float(text), tz=timezone.utc).isoformat()
+            return datetime.fromtimestamp(float(text), tz=UTC).isoformat()
         except (OSError, OverflowError, ValueError):
             return text
     return text or None
@@ -614,9 +646,33 @@ async def get_my_playback_history(ctx: ToolContext, limit: int = 8) -> dict:
             entry["watched_at"] = watched
         history.append(entry)
 
+    _max_history_llm = 5
+    transcode_count = sum(1 for r in history if r.get("is_transcoding"))
+    if len(history) <= _max_history_llm:
+        llm_source = history
+    else:
+        llm_source = sorted(
+            history, key=lambda r: 0 if r.get("is_transcoding") else 1
+        )[:_max_history_llm]
+
+    compact_history: list[dict[str, Any]] = []
+    for entry in llm_source:
+        compact_row: dict[str, Any] = {
+            "title": entry["title"],
+            "is_transcoding": entry["is_transcoding"],
+        }
+        if entry.get("player"):
+            compact_row["player"] = entry["player"]
+        if entry["is_transcoding"]:
+            for key in ("transcode_decision", "video_decision", "audio_decision", "subtitle_decision"):
+                if entry.get(key):
+                    compact_row[key] = entry[key]
+        compact_history.append(compact_row)
+
     out: dict[str, Any] = {
-        "history": history,
+        "history": compact_history,
         "count": len(history),
+        "transcode_count": transcode_count,
         "checkup": checkup_issue,
         "_widgets": [
             {
@@ -627,6 +683,8 @@ async def get_my_playback_history(ctx: ToolContext, limit: int = 8) -> dict:
             }
         ],
     }
+    if len(history) > _max_history_llm:
+        out["history_truncated"] = True
     if not history:
         out["note"] = "No recent stopped or past streams were found for this user."
     elif checkup_issue or had_transcode:
@@ -677,29 +735,55 @@ async def check_media(
     results: list[dict] = []
     errors: list[str] = []
 
-    if media_type in (None, "movie") and radarr.configured:
-        try:
-            if found := await radarr.describe(title):
-                results.append(found)
-        except IntegrationError as exc:
-            log.warning("Radarr lookup failed for %r: %s", title, exc)
-            errors.append("the movie manager")
+    want_radarr = media_type in (None, "movie") and radarr.configured
+    want_sonarr = media_type in (None, "show") and sonarr.configured
+    want_plex = plex.configured
 
-    if media_type in (None, "show") and sonarr.configured:
-        try:
-            if found := await sonarr.describe(title, season):
-                results.append(found)
-        except IntegrationError as exc:
-            log.warning("Sonarr lookup failed for %r: %s", title, exc)
+    tasks: list[tuple[str, Any]] = []
+    if want_radarr:
+        tasks.append(("radarr", radarr.describe(title)))
+    if want_sonarr:
+        tasks.append(("sonarr", sonarr.describe(title, season)))
+    if want_plex:
+        tasks.append(("plex", plex.search(title)))
+
+    raw_outcomes = (
+        await asyncio.gather(*(coro for _, coro in tasks), return_exceptions=True)
+        if tasks
+        else []
+    )
+    outcomes = dict(zip((name for name, _ in tasks), raw_outcomes))
+
+    if want_radarr:
+        radarr_res = outcomes["radarr"]
+        if isinstance(radarr_res, IntegrationError):
+            log.warning("Radarr lookup failed for %r: %s", title, radarr_res)
+            errors.append("the movie manager")
+        elif isinstance(radarr_res, BaseException):
+            raise radarr_res
+        elif radarr_res:
+            results.append(radarr_res)
+
+    if want_sonarr:
+        sonarr_res = outcomes["sonarr"]
+        if isinstance(sonarr_res, IntegrationError):
+            log.warning("Sonarr lookup failed for %r: %s", title, sonarr_res)
             errors.append("the series manager")
+        elif isinstance(sonarr_res, BaseException):
+            raise sonarr_res
+        elif sonarr_res:
+            results.append(sonarr_res)
 
     # Plex is authoritative for anything added by hand, outside the *arrs.
     plex_hits: list[dict] = []
-    if plex.configured:
-        try:
-            plex_hits = await plex.search(title)
-        except IntegrationError as exc:
-            log.warning("Plex search failed for %r: %s", title, exc)
+    if want_plex:
+        plex_res = outcomes["plex"]
+        if isinstance(plex_res, IntegrationError):
+            log.warning("Plex search failed for %r: %s", title, plex_res)
+        elif isinstance(plex_res, BaseException):
+            raise plex_res
+        else:
+            plex_hits = plex_res
 
     if not results:
         if plex_hits:
@@ -907,31 +991,43 @@ async def check_media(
         elif download := best.get("download"):
             payload["downloading"] = download
 
-        if not payload.get("downloading") and qbittorrent.configured:
+        from app.integrations.downloads import download_monitoring_configured
+
+        if not payload.get("downloading") and download_monitoring_configured():
             try:
                 if qb_match := await find_user_download(ctx.user, best.get("title") or title):
                     payload["downloading"] = {
                         "status": qb_match["state"],
                         "progress_percent": qb_match["progress"],
-                        "download_speed": qb_match["download_speed_human"],
-                        "eta": _clean_eta(qb_match["eta_human"]),
+                        "download_speed": _display_speed(
+                            qb_match.get("download_speed_human"),
+                            has_live_speed=qbittorrent.configured,
+                        ),
+                        "eta": _clean_eta(qb_match.get("eta_human")),
                         "name": clean_name or qb_match.get("title") or qb_match["name"],
                         **_stuck_fields(qb_match),
                     }
             except IntegrationError as exc:
-                log.debug("qBittorrent check_media lookup failed: %s", exc)
+                log.debug("Download check_media lookup failed: %s", exc)
         elif payload.get("downloading") and qbittorrent.configured:
             try:
                 if qb_match := await find_user_download(ctx.user, best.get("title") or title):
                     def _apply_qb_enrichment(target: dict[str, Any]) -> None:
-                        target["download_speed"] = qb_match["download_speed_human"]
-                        if qb_match.get("eta_human") and qb_match["eta_human"] != "unknown":
-                            target["eta"] = qb_match["eta_human"]
+                        speed = _display_speed(
+                            qb_match.get("download_speed_human"),
+                            has_live_speed=qbittorrent.configured,
+                        )
+                        if speed is not None:
+                            target["download_speed"] = speed
+                        if eta := _clean_eta(qb_match.get("eta_human")):
+                            target["eta"] = eta
                         target["name"] = clean_name or qb_match.get("title") or qb_match["name"]
                         # Without this a stuck item reads as "downloading, 100%",
                         # which is the single most misleading thing the agent
                         # could say about a request that has actually failed.
-                        target.update(_stuck_fields(qb_match))
+                        # Preserve any existing Arr stuck verdict (Arr wins over torrent).
+                        if not target.get("stuck"):
+                            target.update(_stuck_fields(qb_match))
 
                     if isinstance(payload["downloading"], dict):
                         _apply_qb_enrichment(payload["downloading"])
@@ -962,8 +1058,6 @@ async def check_media(
     if not on_server and pulsarr.configured:
         limit_summary = await _fetch_limit_summary(ctx)
         if limit_summary:
-            from app.routers.requests import _matches_title
-
             cand_title = str(best.get("title") or title)
             pending_items = limit_summary.get("pending_items") or []
             wl_items = limit_summary.get("watchlist_items") or []
@@ -1000,8 +1094,11 @@ async def check_media(
         dl_widget = {
             "status": str(raw_dl.get("status") or "downloading"),
             "progress_percent": float(raw_dl.get("progress_percent") or 0),
-            "speed": raw_dl.get("speed") or raw_dl.get("download_speed"),
-            "eta": _clean_eta(raw_dl.get("eta")),
+            "speed": _display_speed(
+                raw_dl.get("speed") or raw_dl.get("download_speed"),
+                has_live_speed=qbittorrent.configured,
+            ),
+            "eta": _clean_eta(raw_dl.get("eta") or raw_dl.get("time_left")),
             "stuck": bool(raw_dl.get("stuck")),
             "stuck_reason": raw_dl.get("stuck_reason"),
             "stuck_explanation": raw_dl.get("stuck_explanation"),
@@ -1011,14 +1108,18 @@ async def check_media(
         dict_entries = [entry for entry in raw_dl if isinstance(entry, dict)]
         if dict_entries:
             primary_dl = (
-                next((d for d in dict_entries if d.get("stuck")), None)
+                next((d for d in dict_entries if d.get("stuck") and d.get("needs_owner")), None)
+                or next((d for d in dict_entries if d.get("stuck")), None)
                 or next((d for d in dict_entries if d.get("download_speed") or d.get("speed")), None)
                 or dict_entries[0]
             )
             dl_widget = {
                 "status": str(primary_dl.get("status") or "downloading"),
                 "progress_percent": float(primary_dl.get("progress_percent") or 0),
-                "speed": primary_dl.get("speed") or primary_dl.get("download_speed"),
+                "speed": _display_speed(
+                    primary_dl.get("speed") or primary_dl.get("download_speed"),
+                    has_live_speed=qbittorrent.configured,
+                ),
                 "eta": _clean_eta(primary_dl.get("eta") or primary_dl.get("time_left")),
                 "stuck": bool(primary_dl.get("stuck")),
                 "stuck_reason": primary_dl.get("stuck_reason"),
@@ -1158,8 +1259,6 @@ async def get_media_tracks(
                 )
             ],
         }
-
-    from app.routers.requests import _matches_title
 
     def _hit_score(h: dict) -> tuple[int, int, int]:
         h_title = str(h.get("title") or "")
@@ -1339,23 +1438,20 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
     want_recent = clean_kind in {"recent", "both"}
     want_upcoming = clean_kind in {"upcoming", "both"}
 
-    async def _empty_list() -> list:
-        return []
-
     recent_coro = (
         plex.get_recently_added(limit=12)
         if (want_recent and plex.configured)
-        else _empty_list()
+        else empty_list()
     )
     radarr_coro = (
         radarr.get_calendar(days=14)
         if (want_upcoming and radarr.configured)
-        else _empty_list()
+        else empty_list()
     )
     sonarr_coro = (
         sonarr.get_calendar(days=14)
         if (want_upcoming and sonarr.configured)
-        else _empty_list()
+        else empty_list()
     )
 
     recent_res, radarr_res, sonarr_res = await asyncio.gather(
@@ -1433,11 +1529,45 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
         upcoming.sort(key=lambda entry: str(entry.get("release_date") or "9999-99-99"))
         upcoming = upcoming[:15]
 
+    _max_whats_new_llm = 5
+
+    def _compact_recent_item(row: dict[str, Any]) -> dict[str, Any]:
+        compact: dict[str, Any] = {"title": row.get("title")}
+        if row.get("media_type"):
+            compact["media_type"] = row["media_type"]
+        if row.get("year") is not None:
+            compact["year"] = row["year"]
+        return compact
+
+    def _compact_upcoming_item(row: dict[str, Any]) -> dict[str, Any]:
+        compact: dict[str, Any] = {"title": row.get("title")}
+        if row.get("media_type"):
+            compact["media_type"] = row["media_type"]
+        if row.get("release_date"):
+            compact["release_date"] = str(row["release_date"])[:10]
+        if row.get("season") is not None:
+            compact["season"] = row["season"]
+        if row.get("episode") is not None:
+            compact["episode"] = row["episode"]
+        if row.get("has_file"):
+            compact["has_file"] = True
+        return compact
+
     out: dict[str, Any] = {"kind": clean_kind}
     if want_recent:
-        out["recently_added"] = recently_added
+        out["recently_added_count"] = len(recently_added)
+        out["recently_added"] = [
+            _compact_recent_item(r) for r in recently_added[:_max_whats_new_llm]
+        ]
+        if len(recently_added) > _max_whats_new_llm:
+            out["recently_added_truncated"] = True
     if want_upcoming:
-        out["upcoming"] = upcoming
+        out["upcoming_count"] = len(upcoming)
+        out["upcoming"] = [
+            _compact_upcoming_item(u) for u in upcoming[:_max_whats_new_llm]
+        ]
+        if len(upcoming) > _max_whats_new_llm:
+            out["upcoming_truncated"] = True
     if errors:
         out["partial"] = f"Could not load {', '.join(errors)}."
         out["_options"] = [_escalate_option(ctx.locale)]
@@ -1521,14 +1651,30 @@ def _clean_eta(value: Any) -> str | None:
     return text
 
 
-def _download_widget_item(item: dict) -> dict[str, Any]:
+def _display_speed(value: Any, *, has_live_speed: bool) -> str | None:
+    """Return a formatted speed, omitting synthetic '0 B/s' when no torrent client is configured."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if not has_live_speed and text == "0 B/s":
+        return None
+    return text
+
+
+def _download_widget_item(item: dict, *, has_live_speed: bool | None = None) -> dict[str, Any]:
+    live_speed = qbittorrent.configured if has_live_speed is None else has_live_speed
     stuck_info = _stuck_fields(item)
     return {
         "title": item.get("title") or item.get("name") or "Unknown",
         "progress_percent": float(
             item.get("progress") if "progress" in item else item.get("progress_percent") or 0
         ),
-        "speed": item.get("download_speed_human") or item.get("download_speed") or item.get("speed"),
+        "speed": _display_speed(
+            item.get("download_speed_human") or item.get("download_speed") or item.get("speed"),
+            has_live_speed=live_speed,
+        ),
         "eta": _clean_eta(item.get("eta_human") or item.get("eta")),
         "state": str(item.get("state") or "downloading"),
         "stuck": bool(stuck_info.get("stuck")),
@@ -1577,27 +1723,60 @@ def _stuck_download_options(locale: str, stuck: list[dict]) -> list[dict[str, st
 
 
 async def get_download_status(ctx: ToolContext, query: str | None = None) -> dict:
-    """Current torrent downloads, speeds and ETA from qBittorrent, filtered by user privacy."""
+    """Current downloads, progress, speeds, ETA, and stuck status, filtered by user privacy."""
     el = ctx.locale == "el"
-    if not qbittorrent.configured:
-        return {"error": "Download monitoring (qBittorrent) is not configured on this server."}
-
     from app.integrations.downloads import (
+        download_monitoring_configured,
         find_user_download,
         get_filtered_download_telemetry,
     )
+
+    if not download_monitoring_configured():
+        return {"error": "Download monitoring is not configured on this server."}
 
     try:
         telemetry = await get_filtered_download_telemetry(ctx.user)
     except IntegrationError as exc:
         log.warning("get_download_status failed: %s", exc)
         return {
-            "error": "The download client (qBittorrent) is not responding right now.",
+            "error": "The download services are not responding right now.",
             "_options": [_escalate_option(ctx.locale)],
         }
 
+    raw_degraded = telemetry.get("degraded")
+    degraded: dict[str, str] = (
+        {
+            str(src): sanitize_error_message(err_msg)
+            for src, err_msg in raw_degraded.items()
+        }
+        if isinstance(raw_degraded, dict)
+        else {}
+    )
+
+    if telemetry.get("available") is False:
+        reason = telemetry.get("reason")
+        sanitized_reason = sanitize_error_message(reason) if reason else ""
+        error_msg = (
+            f"Download telemetry is currently unavailable ({sanitized_reason})."
+            if sanitized_reason
+            else "Download telemetry is currently unavailable because the download services are not responding."
+        )
+        out_unavail: dict[str, Any] = {
+            "error": error_msg,
+            "available": False,
+            "_options": [_escalate_option(ctx.locale)],
+        }
+        if degraded:
+            out_unavail["degraded"] = degraded
+        return out_unavail
+
+    has_live_speed = qbittorrent.configured
     downloads = telemetry.get("downloads", [])
-    total_dl_speed = telemetry.get("total_download_speed_human")
+    total_dl_speed = _display_speed(
+        telemetry.get("total_download_speed_human"),
+        has_live_speed=has_live_speed,
+    )
+    degraded_sources_text = ", ".join(sorted(degraded.keys()))
 
     clean_q = query.strip().lower() if query else ""
     if clean_q in GENERIC_DOWNLOAD_QUERIES:
@@ -1613,8 +1792,11 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
                 "query": query,
                 "title": clean_title,
                 "progress_percent": match["progress"],
-                "download_speed": match["download_speed_human"],
-                "eta": match["eta_human"],
+                "download_speed": _display_speed(
+                    match.get("download_speed_human"),
+                    has_live_speed=has_live_speed,
+                ),
+                "eta": _clean_eta(match.get("eta_human")),
                 "state": match["state"],
                 "total_download_speed": total_dl_speed,
                 **stuck_info,
@@ -1622,22 +1804,29 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
                     {
                         "kind": "downloads",
                         "total_download_speed": total_dl_speed,
-                        "items": [_download_widget_item(match)],
+                        "items": [_download_widget_item(match, has_live_speed=has_live_speed)],
                     }
                 ],
             }
+            if degraded:
+                out["degraded"] = degraded
             if stuck_info.get("stuck"):
                 out["note"] = _stuck_note([match])
                 out["_options"] = _stuck_download_options(ctx.locale, [match])
             return out
         clean_missing_q = query.strip()
+        missing_note = (
+            f"No download matching '{query}' was found, but download telemetry is partially degraded ({degraded_sources_text} unavailable)."
+            if degraded
+            else f"No download matching '{query}' was found for your requests."
+        )
         out_missing: dict[str, Any] = {
             "found": False,
             "query": query,
             "active_downloads_count": len(downloads),
             "active_downloads": [d.get("title") or d["name"] for d in downloads[:5]],
             "total_download_speed": total_dl_speed,
-            "note": f"No download matching '{query}' was found for your requests.",
+            "note": missing_note,
             "_options": [
                 _opt(
                     f"Έλεγχος «{clean_missing_q}»" if el else f"Check {clean_missing_q}",
@@ -1655,25 +1844,39 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
                 ),
             ],
         }
+        if degraded:
+            out_missing["degraded"] = degraded
         if downloads:
             out_missing["_widgets"] = [
                 {
                     "kind": "downloads",
                     "total_download_speed": total_dl_speed,
-                    "items": [_download_widget_item(d) for d in downloads],
+                    "items": [
+                        _download_widget_item(d, has_live_speed=has_live_speed) for d in downloads
+                    ],
                 }
             ]
         return out_missing
 
     if not downloads:
-        return {
+        empty_note = (
+            f"Download telemetry is partially degraded ({degraded_sources_text} unavailable), so active downloads may be incomplete."
+            if degraded
+            else (
+                "You have no active downloads in progress right now."
+                if getattr(ctx.user, "role", None) != Role.ADMIN
+                else "There are no active downloads in progress right now."
+            )
+        )
+        out_empty: dict[str, Any] = {
             "active_downloads": [],
             "count": 0,
-            "total_download_speed": total_dl_speed or "0 B/s",
-            "note": "You have no active downloads in progress right now."
-            if getattr(ctx.user, "role", None) != Role.ADMIN
-            else "There are no active downloads in progress right now.",
+            "total_download_speed": total_dl_speed if not has_live_speed else (total_dl_speed or "0 B/s"),
+            "note": empty_note,
         }
+        if degraded:
+            out_empty["degraded"] = degraded
+        return out_empty
 
     stuck = [d for d in downloads if d.get("stuck")]
     _max_non_stuck = 5
@@ -1691,8 +1894,11 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
             {
                 "name": d.get("title") or d["name"],
                 "progress_percent": d["progress"],
-                "download_speed": d["download_speed_human"],
-                "eta": d["eta_human"],
+                "download_speed": _display_speed(
+                    d.get("download_speed_human"),
+                    has_live_speed=has_live_speed,
+                ),
+                "eta": _clean_eta(d.get("eta_human")),
                 "state": d["state"],
                 **_stuck_fields(d),
             }
@@ -1705,10 +1911,14 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
             {
                 "kind": "downloads",
                 "total_download_speed": total_dl_speed,
-                "items": [_download_widget_item(d) for d in downloads],
+                "items": [
+                    _download_widget_item(d, has_live_speed=has_live_speed) for d in downloads
+                ],
             }
         ],
     }
+    if degraded:
+        payload["degraded"] = degraded
     if len(downloads) > len(llm_downloads):
         payload["omitted_active_count"] = len(downloads) - len(llm_downloads)
     if stuck:
@@ -2204,6 +2414,68 @@ def _subtitle_error(exc: OmnisubError) -> dict:
     return {"error": "The subtitle service could not answer that right now."}
 
 
+_MAX_SUBTITLE_EPISODE_SAMPLE = 6
+
+
+def _summarize_subtitle_rows(
+    rows: list[dict[str, Any]],
+    *,
+    max_sample: int = _MAX_SUBTITLE_EPISODE_SAMPLE,
+) -> dict[str, Any]:
+    """Compute subtitle episode counts, distinct reasons, and a prioritized capped sample."""
+    available_count = sum(1 for r in rows if r.get("status") == "available")
+    requestable_count = sum(1 for r in rows if r.get("status") == "requestable")
+    in_progress_count = sum(
+        1 for r in rows if r.get("status") in subtitles.ACTIVE_REQUEST_STATUSES
+    )
+    unavailable_count = sum(1 for r in rows if r.get("status") == "unavailable")
+    can_redo_count = sum(1 for r in rows if r.get("can_redo"))
+    distinct_reasons = list(
+        dict.fromkeys(str(r["why"]) for r in rows if r.get("why"))
+    )
+
+    status_counts = {
+        k: v
+        for k, v in (
+            ("available", available_count),
+            ("requestable", requestable_count),
+            ("in_progress", in_progress_count),
+            ("unavailable", unavailable_count),
+        )
+        if v > 0
+    }
+
+    summary: dict[str, Any] = {
+        "total_episodes": len(rows),
+        "status_counts": status_counts,
+        "can_redo": can_redo_count > 0,
+    }
+    if can_redo_count > 0:
+        summary["can_redo_count"] = can_redo_count
+    if distinct_reasons:
+        summary["reasons"] = distinct_reasons
+
+    if len(rows) <= max_sample:
+        summary["episodes"] = rows
+    else:
+        def _ep_priority(r: dict[str, Any]) -> int:
+            st = r.get("status")
+            if st in subtitles.ACTIVE_REQUEST_STATUSES:
+                return 0
+            if st == "unavailable":
+                return 1
+            if st == "requestable":
+                return 2
+            if st == "available" and r.get("can_redo"):
+                return 3
+            return 4
+
+        summary["episodes"] = sorted(rows, key=_ep_priority)[:max_sample]
+        summary["episodes_truncated"] = True
+
+    return summary
+
+
 def _subtitle_rows(result: dict) -> list[dict]:
     rows = []
     for entry in result.get("episodes") or []:
@@ -2384,54 +2656,13 @@ async def check_subtitles(
         payload["note"] = "Per-season overview returned (no season specified)."
     else:
         rows = _subtitle_rows(result)
-        available_count = sum(1 for r in rows if r.get("status") == "available")
-        requestable_count = sum(1 for r in rows if r.get("status") == "requestable")
-        in_progress_count = sum(
-            1 for r in rows if r.get("status") in subtitles.ACTIVE_REQUEST_STATUSES
-        )
-        unavailable_count = sum(1 for r in rows if r.get("status") == "unavailable")
-        can_redo_count = sum(1 for r in rows if r.get("can_redo"))
-        distinct_reasons = list(
-            dict.fromkeys(str(r["why"]) for r in rows if r.get("why"))
-        )
-
-        status_counts = {
-            k: v
-            for k, v in (
-                ("available", available_count),
-                ("requestable", requestable_count),
-                ("in_progress", in_progress_count),
-                ("unavailable", unavailable_count),
-            )
-            if v > 0
-        }
-        payload["total_episodes"] = len(rows)
-        payload["status_counts"] = status_counts
-        payload["can_redo"] = can_redo_count > 0
-        if can_redo_count > 0:
-            payload["can_redo_count"] = can_redo_count
-        if distinct_reasons:
-            payload["reasons"] = distinct_reasons
-
-        _max_ep_sample = 6
-        if len(rows) <= _max_ep_sample:
-            payload["episodes"] = rows
-        else:
-            def _ep_priority(r: dict[str, Any]) -> int:
-                st = r.get("status")
-                if st in subtitles.ACTIVE_REQUEST_STATUSES:
-                    return 0
-                if st == "unavailable":
-                    return 1
-                if st == "requestable":
-                    return 2
-                if st == "available" and r.get("can_redo"):
-                    return 3
-                return 4
-
-            sampled = sorted(rows, key=_ep_priority)[:_max_ep_sample]
-            payload["episodes"] = sampled
-            payload["episodes_truncated"] = True
+        ep_summary = _summarize_subtitle_rows(rows)
+        status_counts = ep_summary["status_counts"]
+        available_count = status_counts.get("available", 0)
+        requestable_count = status_counts.get("requestable", 0)
+        in_progress_count = status_counts.get("in_progress", 0)
+        unavailable_count = status_counts.get("unavailable", 0)
+        payload.update(ep_summary)
 
         if unavailable_count > 0:
             first_why = next((r.get("why") for r in rows if r.get("status") == "unavailable" and r.get("why")), None)
@@ -2524,22 +2755,31 @@ def _format_download_message(
 ) -> str:
     if is_ok:
         if resolved_type == "show" and season is not None and episode is not None:
-            return (
+            base_msg = (
                 f"Ξεκίνησε νέα αναζήτηση για το «{title}» (S{season:02d}E{episode:02d})."
                 if el
                 else f"Started a new search for {title} (S{season:02d}E{episode:02d})."
             )
-        if resolved_type == "show" and season is not None:
-            return (
+        elif resolved_type == "show" and season is not None:
+            base_msg = (
                 f"Ξεκίνησε νέα αναζήτηση για το «{title}» (σεζόν {season})."
                 if el
                 else f"Started a new search for {title} (season {season})."
             )
-        return (
-            f"Ξεκίνησε νέα αναζήτηση για το «{title}»."
-            if el
-            else f"Started a new search for {title}."
-        )
+        else:
+            base_msg = (
+                f"Ξεκίνησε νέα αναζήτηση για το «{title}»."
+                if el
+                else f"Started a new search for {title}."
+            )
+        warning = res.get("warning")
+        if warning:
+            return (
+                f"{base_msg} Προειδοποίηση: {warning}"
+                if el
+                else f"{base_msg} Warning: {warning}"
+            )
+        return base_msg
     if res.get("not_in_library"):
         return (
             f"Το «{title}» δεν υπάρχει ακόμα στη βιβλιοθήκη του server — "
@@ -2563,88 +2803,63 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
     on the card and not on whatever a fresh search would return.
     """
     el = ctx.locale == "el"
-    if ctx.user.role != Role.ADMIN and not getattr(ctx.user, "can_request", True):
-        return {
-            "ok": False,
-            "message": (
-                f"Τα αιτήματα είναι απενεργοποιημένα για τον λογαριασμό σου. Μίλα με τον {settings.owner_display_name}."
-                if el
-                else f"Media requests are disabled on your account. Contact {settings.owner_display_name}."
-            ),
-        }
     resolved_type = payload["media_type"]
     title = payload["title"]
     year = payload.get("year")
     season = payload.get("season")
     episode = payload.get("episode")
-    username = ctx.user.username
+    service = "radarr" if resolved_type == "movie" else "sonarr"
 
     try:
-        if resolved_type == "movie":
-            if not radarr.configured:
-                return _download_failure("radarr", title, "Radarr is not configured on this server.")
-            res = await radarr.add_or_search_movie(
-                term=title,
-                tmdb_id=payload.get("tmdb_id"),
-                year=year,
-                username=username,
-                search_now=True,
-            )
-            service = "radarr"
-            ext_id = str(res.get("movie_id") or "")
-            default_cmd = "MoviesSearch"
-        else:
-            if not sonarr.configured:
-                return _download_failure("sonarr", title, "Sonarr is not configured on this server.")
-            res = await sonarr.add_or_search_series(
-                term=title,
-                tvdb_id=payload.get("tvdb_id"),
-                year=year,
-                season=season,
-                episode=episode,
-                username=username,
-                search_now=True,
-            )
-            service = "sonarr"
-            ext_id = str(res.get("series_id") or "")
-            if episode is not None:
-                default_cmd = "EpisodeSearch"
-            elif season is not None:
-                default_cmd = "SeasonSearch"
-            else:
-                default_cmd = "SeriesSearch"
+        outcome = await dispatch_arr_auto_search(
+            ctx.user,
+            ctx.session,
+            title=title,
+            resolved_type=resolved_type,
+            year=year,
+            tmdb_id=payload.get("tmdb_id"),
+            tvdb_id=payload.get("tvdb_id"),
+            season=season,
+            episode=episode,
+            search_now=True,
+            admin_bypasses_can_request=True,
+            enforce_ownership=False,
+            sync_watchlist=False,
+            short_circuit_not_in_library=False,
+            audit_backend=service,
+            record_error_audit=False,
+            use_is_complete_for_shows=True,
+            include_empty_show_detail_fields=True,
+            clear_caches=True,
+            catch_commit_errors=False,
+        )
 
-        is_ok = bool(res.get("ok", True))
-        has_file = bool(res.get("has_file"))
-        already_existed = bool(res.get("already_existed"))
-        search_fired = bool(res.get("search_initiated", True)) and is_ok
-        resolved_title = str(res.get("title") or title)
-
-        if is_ok:
-            detail_obj: dict[str, Any] = {
-                "year": res.get("year") or year,
-                "action": res.get("action"),
+        blocked = outcome.get("blocked_reason")
+        if blocked == "requests_disabled":
+            return {
+                "ok": False,
+                "message": (
+                    f"Τα αιτήματα είναι απενεργοποιημένα για τον λογαριασμό σου. Μίλα με τον {settings.owner_display_name}."
+                    if el
+                    else f"Media requests are disabled on your account. Contact {settings.owner_display_name}."
+                ),
             }
-            if resolved_type != "movie":
-                detail_obj["season"] = season
-                detail_obj["episode"] = episode
-            ctx.session.add(
-                RequestAudit(
-                    user_id=ctx.user.id or 0,
-                    media_type="movie" if resolved_type == "movie" else "show",
-                    title=resolved_title,
-                    external_id=ext_id,
-                    backend=service,
-                    result="completed" if has_file else "submitted",
-                    detail=json.dumps(detail_obj),
-                )
+        if blocked == "not_configured":
+            return _download_failure(
+                service,
+                title,
+                f"{service.title()} is not configured on this server.",
             )
-            ctx.session.commit()
 
-        cmd_data = res.get("command")
-        cmd_name = cmd_data.get("name") if isinstance(cmd_data, dict) else res.get("command_name")
-        if not cmd_name:
-            cmd_name = default_cmd
+        res = outcome["res"]
+        is_ok = outcome["is_ok"]
+        has_file = outcome["has_file"]
+        is_complete = bool(outcome.get("is_complete", has_file))
+        monitored_val = bool(res["monitored"]) if "monitored" in res else bool(is_ok)
+        already_existed = outcome["already_existed"]
+        search_fired = bool(res.get("search_initiated", True)) and is_ok
+        resolved_title = outcome["resolved_title"]
+        cmd_name = outcome["command_name"]
         err_diag = (
             None
             if is_ok
@@ -2668,6 +2883,7 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
             "title": resolved_title,
             "year": res.get("year"),
             "has_file": has_file,
+            "is_complete": is_complete,
             "search_initiated": search_fired,
             "not_in_library": bool(res.get("not_in_library")),
             "message": localized_msg,
@@ -2676,9 +2892,13 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
             "already_present": already_existed,
             "search_fired": search_fired,
             "command_name": cmd_name if is_ok else None,
-            "monitored": bool(is_ok),
+            "monitored": monitored_val,
             "error_diagnosis": err_diag,
         }
+        if res.get("warning"):
+            out["warning"] = res["warning"]
+        if res.get("diagnostic"):
+            out["diagnostic"] = res["diagnostic"]
         if resolved_type != "movie":
             out["season"] = season
             out["episode"] = episode
@@ -2687,14 +2907,13 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
     except Exception as exc:
         log.warning("download_media failed for %s: %s", title, exc)
         err_msg = str(exc)
-        svc_name = "radarr" if resolved_type == "movie" else "sonarr"
         return {
             "ok": False,
             "title": title,
             "media_type": resolved_type,
-            "service": svc_name,
+            "service": service,
             "error": err_msg,
-            "error_diagnosis": f"Service error ({svc_name.title()}): {err_msg}",
+            "error_diagnosis": f"Service error ({service.title()}): {err_msg}",
             "message": (
                 f"Δεν μπόρεσα να ξεκινήσω αναζήτηση για το «{title}»: {err_msg}"
                 if el
@@ -2726,58 +2945,6 @@ def _download_failure(service: str, title: str, message: str) -> dict:
         "command_name": None,
         "monitored": False,
     }
-
-
-async def _caller_can_research_library_item(
-    ctx: ToolContext,
-    *,
-    client: Any,
-    resolved_type: str,
-    resolved_title: str,
-    library: dict[str, Any],
-    season: int | None,
-) -> bool:
-    """Allow non-admin re-search if item is missing & monitored OR owned by caller."""
-    from app.routers.requests import _matches_title, _season_missing_and_monitored
-
-    if resolved_type == "movie":
-        if bool(library.get("monitored")) and not bool(library.get("hasFile")):
-            return True
-    elif _season_missing_and_monitored(library, season):
-        return True
-
-    username = (ctx.user.username or "").strip().lower()
-    if username:
-        try:
-            user_tags = await client.get_user_tag_ids(username)
-            if user_tags & set(library.get("tags") or []):
-                return True
-        except Exception:  # noqa: BLE001 - tag outage shouldn't block remaining checks
-            pass
-
-    lib_id_str = str(library.get("id")) if library.get("id") is not None else None
-    if ctx.user.id is not None:
-        audits = ctx.session.exec(
-            select(RequestAudit).where(RequestAudit.user_id == ctx.user.id)
-        ).all()
-        for audit in audits:
-            if audit.result in {"cancelled", "rejected"}:
-                continue
-            if lib_id_str and audit.external_id == lib_id_str:
-                return True
-            if resolved_title and _matches_title(audit.title, resolved_title):
-                return True
-
-    if token := ctx.plex_token():
-        try:
-            watchlist = await plex_discover.get_watchlist(token)
-            for w in watchlist or []:
-                if resolved_title and _matches_title(w.get("title") or "", resolved_title):
-                    return True
-        except Exception:  # noqa: BLE001
-            pass
-
-    return False
 
 
 async def prepare_download_media(
@@ -2815,13 +2982,35 @@ async def prepare_download_media(
                 )
             ],
         }
+    inferred_candidates: dict[str, list[dict[str, Any]] | IntegrationError] = {}
     resolved_type = media_type
     if not resolved_type:
         if season is not None or episode is not None:
             resolved_type = "show"
         else:
-            rad_cand = await radarr.lookup(title) if radarr.configured else []
-            son_cand = await sonarr.lookup(title) if sonarr.configured else []
+            lookup_tasks: list[tuple[str, Any]] = []
+            if radarr.configured:
+                lookup_tasks.append(("radarr", radarr.lookup(title)))
+            if sonarr.configured:
+                lookup_tasks.append(("sonarr", sonarr.lookup(title)))
+
+            raw_lookups = (
+                await asyncio.gather(*(coro for _, coro in lookup_tasks), return_exceptions=True)
+                if lookup_tasks
+                else []
+            )
+            lookup_outcomes = dict(zip((name for name, _ in lookup_tasks), raw_lookups))
+
+            rad_res = lookup_outcomes.get("radarr", [])
+            son_res = lookup_outcomes.get("sonarr", [])
+            for svc_name, res in (("radarr", rad_res), ("sonarr", son_res)):
+                if isinstance(res, BaseException) and not isinstance(res, IntegrationError):
+                    raise res
+                if svc_name in lookup_outcomes:
+                    inferred_candidates[svc_name] = res
+
+            rad_cand = [] if isinstance(rad_res, IntegrationError) else rad_res
+            son_cand = [] if isinstance(son_res, IntegrationError) else son_res
             resolved_type = "show" if son_cand and not rad_cand else "movie"
 
     if resolved_type == "movie":
@@ -2832,10 +3021,16 @@ async def prepare_download_media(
     if not client.configured:
         return _download_failure(service, title, f"{service.title()} is not configured on this server.")
 
-    try:
-        candidates = await client.lookup(title)
-    except IntegrationError as exc:
-        return _download_failure(service, title, str(exc))
+    if service in inferred_candidates:
+        cached_lookup = inferred_candidates[service]
+        if isinstance(cached_lookup, IntegrationError):
+            return _download_failure(service, title, str(cached_lookup))
+        candidates = cached_lookup
+    else:
+        try:
+            candidates = await client.lookup(title)
+        except IntegrationError as exc:
+            return _download_failure(service, title, str(exc))
 
     if year:
         exact = [c for c in candidates if c.get("year") == year]
@@ -2933,13 +3128,15 @@ async def prepare_download_media(
             ],
         }
 
-    if ctx.user.role != Role.ADMIN and not await _caller_can_research_library_item(
-        ctx,
+    if ctx.user.role != Role.ADMIN and not await is_library_item_research_allowed(
+        ctx.user,
+        ctx.session,
         client=client,
         resolved_type=resolved_type,
-        resolved_title=resolved_title,
-        library=library,
+        library_item=library,
+        item_title=resolved_title,
         season=season,
+        plex_token=ctx.plex_token(),
     ):
         return {
             "ok": False,
@@ -3153,8 +3350,6 @@ async def prepare_remove_from_watchlist(
     if not watchlist:
         return {"error": "Your Plex watchlist is currently empty."}
 
-    from app.routers.requests import _matches_title, _normalize_title, _type_matches
-
     norm_query = _normalize_title(title)
     scored: list[tuple[tuple[int, int, int], dict]] = []
     for item in watchlist:
@@ -3214,8 +3409,6 @@ async def prepare_rescue_leaving_soon(
 
     if not leaving:
         return {"error": "There are currently no movies or shows scheduled for deletion."}
-
-    from app.routers.requests import _matches_title, _normalize_title, _type_matches
 
     norm_query = _normalize_title(title)
     scored: list[tuple[tuple[int, int, int], dict]] = []
@@ -3394,10 +3587,11 @@ async def prepare_request_subtitles(
         redo = [e for e in rows if subtitles.retranslatable(e)]
         gaps = [e for e in rows if e.get("state") == "requestable"]
         if not redo:
+            ep_summary = _summarize_subtitle_rows(_subtitle_rows(result))
             return {
                 "nothing_to_redo": True,
                 "title": item["title"],
-                "episodes": _subtitle_rows(result),
+                **ep_summary,
                 "note": (
                     "None of these can be translated again — explain why from each "
                     "episode's status (no English subtitle to start from, or no Greek yet: "
@@ -3426,10 +3620,11 @@ async def prepare_request_subtitles(
 
     requestable = [e for e in rows if e.get("state") == "requestable"]
     if not requestable:
+        ep_summary = _summarize_subtitle_rows(_subtitle_rows(result))
         out: dict[str, Any] = {
             "nothing_to_request": True,
             "title": item["title"],
-            "episodes": _subtitle_rows(result),
+            **ep_summary,
             "note": (
                 "Nothing here can be requested — explain why from each episode's "
                 "status. Do not say a request was made."
@@ -3576,8 +3771,6 @@ async def execute_request_media(ctx: ToolContext, choice: dict) -> dict:
     Pulsarr ingests the watchlist and applies the owner's routing rules, quotas
     and approval workflow — none of which is duplicated here.
     """
-    from app.models import RequestAudit  # local import avoids a cycle at import time
-
     el = ctx.locale == "el"
     if not getattr(ctx.user, "can_request", True):
         owner = settings.owner_display_name
@@ -3613,35 +3806,22 @@ async def execute_request_media(ctx: ToolContext, choice: dict) -> dict:
             ),
         }
 
-    try:
-        await plex_discover.add_to_watchlist(rating_key, token)
-        result, detail = "submitted", None
-    except IntegrationError as exc:
-        log.warning("Watchlist add failed for %s: %s", title, exc)
-        result, detail = "error", str(exc)
-
-
-    detail_obj = {}
-    if choice.get("year") is not None:
-        detail_obj["year"] = choice.get("year")
-    if choice.get("thumb"):
-        detail_obj["thumb"] = choice.get("thumb")
-    audit_detail = detail if result == "error" else (json.dumps(detail_obj) if detail_obj else None)
-
-    ctx.session.add(
-        RequestAudit(
-            user_id=ctx.user.id or 0,
-            media_type=str(choice.get("media_type") or "movie"),
-            title=title,
-            external_id=rating_key,
-            backend="pulsarr",
-            result=result,
-            detail=audit_detail,
-        )
+    outcome = await submit_watchlist_request(
+        ctx.user,
+        ctx.session,
+        rating_key=rating_key,
+        title=title,
+        media_type=str(choice.get("media_type") or "movie"),
+        plex_token=token,
+        year=choice.get("year"),
+        thumb=choice.get("thumb"),
+        availability_checker=None,
+        record_error_audit=True,
+        detail_note=None,
+        refresh_audit=False,
     )
-    ctx.session.commit()
 
-    if result == "error":
+    if not outcome["ok"]:
         return {
             "ok": False,
             "message": (
@@ -3651,7 +3831,7 @@ async def execute_request_media(ctx: ToolContext, choice: dict) -> dict:
             ),
         }
 
-    if result == "completed":
+    if outcome["result"] == "completed":
         return {
             "ok": True,
             "title": title,
@@ -3679,8 +3859,8 @@ async def execute_request_media(ctx: ToolContext, choice: dict) -> dict:
         )
     )
 
-    limit_summary = await _fetch_limit_summary(ctx)
-    if is_limited_for(limit_summary, choice.get("media_type")):
+    limit_summary = outcome["limit_summary"]
+    if outcome["quota_exceeded"]:
         meter = _pick_exceeded_meter(limit_summary, choice.get("media_type"))
         reset_date = meter.get("reset_date")
         reset_hint_el = f" (ή όταν ανανεωθεί το όριο στις {reset_date})" if reset_date else ""
@@ -3729,7 +3909,16 @@ async def execute_remove_from_watchlist(ctx: ToolContext, payload: dict) -> dict
         }
 
     try:
-        await plex_discover.remove_from_watchlist(rating_key, token)
+        await remove_watchlist_request(
+            ctx.user,
+            ctx.session,
+            rating_key=rating_key,
+            plex_token=token,
+            title=title,
+            preserve_terminal_external_id_audits=False,
+            cache_targets=("get_user_watchlist", "get_quota_status"),
+            refresh_quota=False,
+        )
     except IntegrationError as exc:
         log.warning("Watchlist remove failed for %s: %s", title, exc)
         return {
@@ -3740,34 +3929,6 @@ async def execute_remove_from_watchlist(ctx: ToolContext, payload: dict) -> dict
                 else f"Could not remove {title} from your watchlist. Please try again."
             ),
         }
-
-    audits = list(
-        ctx.session.exec(
-            select(RequestAudit)
-            .where(RequestAudit.user_id == ctx.user.id)
-            .where(RequestAudit.external_id == rating_key)
-        ).all()
-    )
-    if not audits:
-        from app.routers.requests import _matches_title
-
-        for audit in ctx.session.exec(
-            select(RequestAudit).where(RequestAudit.user_id == ctx.user.id)
-        ).all():
-            if audit.result not in {"cancelled", "rejected", "completed"} and _matches_title(
-                audit.title, title
-            ):
-                audits.append(audit)
-
-    for audit in audits:
-        audit.result = "cancelled"
-        ctx.session.add(audit)
-    ctx.session.commit()
-
-    for meth in ("get_user_watchlist", "get_quota_status"):
-        fn = getattr(pulsarr, meth, None)
-        if fn is not None and hasattr(fn, "cache_clear"):
-            fn.cache_clear()
 
     return {
         "ok": True,
@@ -3990,6 +4151,12 @@ async def execute_contact_owner(ctx: ToolContext, payload: dict) -> dict:
             if ctx.locale == "el"
             else f"✓ {owner} has been notified on Discord and will look into it shortly!"
         )
+    elif not discord.configured:
+        message = (
+            f"✓ Η αναφορά σου καταγράφηκε στο hub και θα τη δει ο {owner}."
+            if ctx.locale == "el"
+            else f"✓ Your report has been saved in the hub and {owner} will see it."
+        )
     else:
         message = (
             f"✓ Η αναφορά σου καταγράφηκε και θα την δει ο {owner}. Η αυτόματη ειδοποίηση στο Discord δεν έφυγε, οπότε μπορεί να αργήσει λίγο παραπάνω."
@@ -4008,11 +4175,177 @@ async def execute_contact_owner(ctx: ToolContext, payload: dict) -> dict:
 # Admin tools (strictly Role.ADMIN only)
 # --------------------------------------------------------------------------
 
-def _admin_denied_execute() -> dict[str, Any]:
+_ADMIN_EXEC_ERROR_MESSAGES: dict[str, tuple[str, str]] = {
+    "admin_required": (
+        "Admin access required.",
+        "Απαιτούνται δικαιώματα διαχειριστή.",
+    ),
+    "approval_action_failed": (
+        "Could not apply the approval decision in Pulsarr.",
+        "Δεν ήταν δυνατή η εφαρμογή της απόφασης στο Pulsarr.",
+    ),
+    "approval_not_found": (
+        "That approval request could not be found.",
+        "Αυτό το αίτημα έγκρισης δεν βρέθηκε.",
+    ),
+    "arr_not_configured": (
+        "Radarr and Sonarr are not configured on this server.",
+        "Τα Radarr και Sonarr δεν έχουν ρυθμιστεί σε αυτόν τον διακομιστή.",
+    ),
+    "arr_queue_load_failed": (
+        "Could not load the Radarr/Sonarr download queue right now.",
+        "Δεν ήταν δυνατή η φόρτωση της ουράς Radarr/Sonarr αυτή τη στιγμή.",
+    ),
+    "blocklist_failed": (
+        "Could not blocklist the stuck download and start a new search.",
+        "Δεν ήταν δυνατό το μπλοκάρισμα της λήψης και η νέα αναζήτηση.",
+    ),
+    "escalation_id_required": (
+        "The escalation ID is missing.",
+        "Λείπει το αναγνωριστικό της αναφοράς.",
+    ),
+    "escalation_not_found": (
+        "That escalation report could not be found.",
+        "Αυτή η αναφορά δεν βρέθηκε.",
+    ),
+    "invalid_approval_payload": (
+        "The approval request details are invalid.",
+        "Τα στοιχεία του αιτήματος έγκρισης δεν είναι έγκυρα.",
+    ),
+    "invalid_escalation_status": (
+        "The selected escalation status is invalid.",
+        "Η επιλεγμένη κατάσταση αναφοράς δεν είναι έγκυρη.",
+    ),
+    "invite_action_required": (
+        "Select at least one action (Plex invite or welcome email).",
+        "Επίλεξε τουλάχιστον μία ενέργεια (πρόσκληση Plex ή email καλωσορίσματος).",
+    ),
+    "invite_email_required": (
+        "A valid email address is required to send the welcome guide.",
+        "Απαιτείται έγκυρο email για να σταλεί ο οδηγός καλωσορίσματος.",
+    ),
+    "invite_identifier_required": (
+        "Enter a Plex username or email address.",
+        "Συμπλήρωσε ένα Plex username ή email.",
+    ),
+    "mutation_already_reverted": (
+        "This change has already been reverted.",
+        "Αυτή η αλλαγή έχει ήδη επαναφερθεί.",
+    ),
+    "mutation_id_required": (
+        "The audit record ID is missing.",
+        "Λείπει το αναγνωριστικό της καταγραφής αλλαγής.",
+    ),
+    "mutation_missing_offset": (
+        "This audit record is missing the timing offset needed to revert.",
+        "Λείπουν τα δεδομένα χρονισμού που χρειάζονται για την επαναφορά.",
+    ),
+    "mutation_not_found": (
+        "That mutation audit record could not be found.",
+        "Αυτή η καταγραφή αλλαγής δεν βρέθηκε.",
+    ),
+    "mutation_revert_unsupported": (
+        "Automatic revert is not supported for this change type.",
+        "Η αυτόματη επαναφορά δεν υποστηρίζεται για αυτόν τον τύπο αλλαγής.",
+    ),
+    "omnisub_not_configured": (
+        "Omnisub is not configured on this server.",
+        "Το Omnisub δεν έχει ρυθμιστεί σε αυτόν τον διακομιστή.",
+    ),
+    "plex_invite_failed": (
+        "Could not send the Plex invitation right now.",
+        "Δεν ήταν δυνατή η αποστολή της πρόσκλησης Plex αυτή τη στιγμή.",
+    ),
+    "plex_invite_invalid": (
+        "The Plex invitation request was rejected. Check the username or email.",
+        "Η πρόσκληση Plex απορρίφθηκε. Έλεγξε το username ή το email.",
+    ),
+    "plex_user_not_found": (
+        "No Plex user was found with that username or email.",
+        "Δεν βρέθηκε χρήστης Plex με αυτό το username ή email.",
+    ),
+    "pulsarr_not_configured": (
+        "Pulsarr is not configured on this server.",
+        "Το Pulsarr δεν έχει ρυθμιστεί σε αυτόν τον διακομιστή.",
+    ),
+    "qbittorrent_action_failed": (
+        "The qBittorrent action could not be completed.",
+        "Η ενέργεια στο qBittorrent δεν ολοκληρώθηκε.",
+    ),
+    "qbittorrent_not_configured": (
+        "qBittorrent is not configured on this server.",
+        "Το qBittorrent δεν έχει ρυθμιστεί σε αυτόν τον διακομιστή.",
+    ),
+    "queue_item_missing_id": (
+        "This download is missing its Radarr/Sonarr queue details.",
+        "Λείπουν τα στοιχεία ουράς Radarr/Sonarr για αυτή τη λήψη.",
+    ),
+    "queue_item_not_found": (
+        "No matching item was found in the download queue.",
+        "Δεν βρέθηκε αντίστοιχη εγγραφή στην ουρά λήψεων.",
+    ),
+    "radarr_not_configured": (
+        "Radarr is not configured on this server.",
+        "Το Radarr δεν έχει ρυθμιστεί σε αυτόν τον διακομιστή.",
+    ),
+    "sonarr_not_configured": (
+        "Sonarr is not configured on this server.",
+        "Το Sonarr δεν έχει ρυθμιστεί σε αυτόν τον διακομιστή.",
+    ),
+    "subtitle_revert_failed": (
+        "Could not revert the subtitle timing shift.",
+        "Δεν ήταν δυνατή η επαναφορά του χρονισμού υποτίτλων.",
+    ),
+    "torrent_target_required": (
+        "A torrent hash or matching download title is required.",
+        "Απαιτείται hash ή αντίστοιχος τίτλος λήψης.",
+    ),
+    "welcome_email_failed": (
+        "Could not send the welcome email right now.",
+        "Δεν ήταν δυνατή η αποστολή του email καλωσορίσματος αυτή τη στιγμή.",
+    ),
+}
+
+
+def _admin_exec_error(
+    locale: str,
+    error_code: str,
+    *,
+    error_params: dict[str, Any] | None = None,
+    message: str | None = None,
+) -> dict[str, Any]:
+    en_msg, el_msg = _ADMIN_EXEC_ERROR_MESSAGES.get(
+        error_code,
+        ("Something went wrong. Please try again.", "Κάτι πήγε στραβά. Δοκίμασε ξανά."),
+    )
+    resolved_msg = message or (el_msg if locale == "el" else en_msg)
+    out: dict[str, Any] = {
+        "ok": False,
+        "error_code": error_code,
+        "message": resolved_msg,
+    }
+    if error_params:
+        out["error_params"] = error_params
+    return out
+
+
+def _admin_ops_exec_error(locale: str, exc: AdminOpsError) -> dict[str, Any]:
+    """Map an Owner Ops service error to a structured, localized confirmation error."""
+    if exc.error_code:
+        return _admin_exec_error(locale, exc.error_code, error_params=exc.error_params or None)
+    return {"ok": False, "message": exc.message}
+
+
+def _admin_denied_execute(locale: str = "en") -> dict[str, Any]:
     return {
         "ok": False,
         "error": "Admin access required.",
-        "message": "Admin access required.",
+        "error_code": "admin_required",
+        "message": (
+            "Απαιτούνται δικαιώματα διαχειριστή."
+            if locale == "el"
+            else "Admin access required."
+        ),
     }
 
 
@@ -4026,32 +4359,20 @@ def _parse_json_dict(raw: str | None) -> dict[str, Any]:
         return {}
 
 
-async def _empty_list() -> list[Any]:
-    return []
-
-
-async def _empty_dict() -> dict[str, Any]:
-    return {}
-
-
 async def admin_get_live_sessions(ctx: ToolContext) -> dict:
     """Return every live Plex stream via Tautulli with user identity."""
     if ctx.user.role != Role.ADMIN:
         return {"error": "Admin access required."}
-    if not tautulli.configured:
-        return {"available": False, "sessions": [], "server_load": None}
     try:
-        activity, load = await asyncio.gather(
-            tautulli.get_activity(),
-            tautulli.get_server_load(),
-        )
-    except IntegrationError as exc:
-        return {"error": f"Stream monitoring failed: {exc}"}
+        res = await admin_ops.get_live_sessions()
+    except AdminOpsError as exc:
+        return {"error": f"Stream monitoring failed: {exc.message}"}
 
-    sessions = [
-        normalise_session(s, include_identity=True)
-        for s in (activity or {}).get("sessions", [])
-    ]
+    if not res["available"]:
+        return res
+
+    sessions = res["sessions"]
+    load = res["server_load"]
     transcoding_count = sum(
         1 for s in sessions if (s.get("diagnosis") or {}).get("is_transcoding")
     )
@@ -4093,65 +4414,83 @@ async def admin_get_server_health(ctx: ToolContext) -> dict:
     if ctx.user.role != Role.ADMIN:
         return {"error": "Admin access required."}
 
-    from app.integrations.downloads import get_filtered_download_telemetry
-    from app.routers.status import (
-        _probe_integrations,
-        get_arr_health_summary,
-        get_disk_metrics,
+    health = await admin_ops.get_server_health(
+        ctx.user,
+        ctx.session,
+        include_activity=False,
     )
-
-    open_escalations = len(
-        ctx.session.exec(
-            select(Escalation.id).where(Escalation.status == EscalationStatus.OPEN)
-        ).all()
-    )
-    unresolved_escalations = len(
-        ctx.session.exec(
-            select(Escalation.id).where(Escalation.status != EscalationStatus.RESOLVED)
-        ).all()
-    )
-
-    services_res, arr_health_res, approvals_res, downloads_res = await asyncio.gather(
-        _probe_integrations(),
-        get_arr_health_summary(),
-        pulsarr.get_all_pending_approvals() if pulsarr.configured else _empty_list(),
-        get_filtered_download_telemetry(ctx.user)
-        if (qbittorrent.configured or radarr.configured or sonarr.configured)
-        else _empty_dict(),
-        return_exceptions=True,
-    )
-    disks = get_disk_metrics()
-
-    services = services_res if isinstance(services_res, dict) else {}
-    arr_health = (
-        arr_health_res
-        if isinstance(arr_health_res, dict)
-        else {"radarr": [], "sonarr": []}
-    )
-    pending_approvals = len(approvals_res) if isinstance(approvals_res, list) else 0
-    stuck_downloads = (
-        int(downloads_res.get("stuck_count") or 0)
-        if isinstance(downloads_res, dict)
-        else 0
-    )
-    needs_owner_downloads = (
-        int(downloads_res.get("needs_owner_count") or 0)
-        if isinstance(downloads_res, dict)
-        else 0
-    )
+    services = health["services"]
+    disks = health["disks"]
+    arr_health = health["arr_health"]
+    degraded = health.get("degraded") or {}
     counts = {
-        "open_escalations": open_escalations,
-        "unresolved_escalations": unresolved_escalations,
-        "pending_approvals": pending_approvals,
-        "stuck_downloads": stuck_downloads,
-        "needs_owner_downloads": needs_owner_downloads,
+        "open_escalations": health["open_escalations"],
+        "unresolved_escalations": health["unresolved_escalations"],
+        "pending_approvals": health["pending_approvals"],
+        "stuck_downloads": health["stuck_downloads"],
+        "needs_owner_downloads": health["needs_owner_downloads"],
     }
+    compact_services: dict[str, Any] = {}
+    healthy_services_count = 0
+    unhealthy_services: list[str] = []
+    for svc_name, svc_info in services.items():
+        if not isinstance(svc_info, dict):
+            compact_services[svc_name] = svc_info
+            continue
+        compact_services[svc_name] = {
+            k: v
+            for k, v in svc_info.items()
+            if k != "checked_at"
+            and not (k in {"error", "status_code", "latency_ms"} and v is None)
+        }
+        if svc_info.get("configured") is False:
+            continue
+        if "reachable" in svc_info:
+            is_healthy = bool(svc_info.get("reachable")) and not bool(
+                svc_info.get("maintenance")
+            )
+        elif "ok" in svc_info:
+            is_healthy = bool(svc_info.get("ok"))
+        else:
+            is_healthy = not bool(svc_info.get("error"))
+        if is_healthy:
+            healthy_services_count += 1
+        else:
+            unhealthy_services.append(svc_name)
+
+    _max_arr_warnings = 5
+    compact_arr_health: dict[str, Any] = {}
+    for arr_source in ("radarr", "sonarr"):
+        raw_warnings = arr_health.get(arr_source)
+        warning_list = raw_warnings if isinstance(raw_warnings, list) else []
+        compact_arr_health[arr_source] = [
+            {
+                k: v
+                for k, v in w.items()
+                if k != "wiki_url" and v is not None
+            }
+            if isinstance(w, dict)
+            else w
+            for w in warning_list[:_max_arr_warnings]
+        ]
+        if warning_list:
+            compact_arr_health[f"{arr_source}_total"] = len(warning_list)
+        if len(warning_list) > _max_arr_warnings:
+            compact_arr_health[f"{arr_source}_truncated"] = True
+    if arr_health.get("degraded"):
+        compact_arr_health["degraded"] = arr_health["degraded"]
+    if isinstance(arr_health.get("status"), dict):
+        compact_arr_health["status"] = arr_health["status"]
+
     widget_title = "Υγεία διακομιστή" if ctx.locale == "el" else "Server health"
     return {
-        "services": services,
+        "services": compact_services,
+        "healthy_services_count": healthy_services_count,
+        "unhealthy_services": unhealthy_services,
         "disks": disks,
-        "arr_health": arr_health,
+        "arr_health": compact_arr_health,
         "counts": counts,
+        "degraded": degraded,
         "_widgets": [
             {
                 "kind": "admin_health",
@@ -4160,6 +4499,7 @@ async def admin_get_server_health(ctx: ToolContext) -> dict:
                 "disks": disks,
                 "arr_health": arr_health,
                 "counts": counts,
+                "degraded": degraded,
             }
         ],
     }
@@ -4173,7 +4513,12 @@ async def admin_get_pulsarr_approvals(
     if ctx.user.role != Role.ADMIN:
         return {"error": "Admin access required."}
     widget_title = "Αιτήματα έγκρισης" if ctx.locale == "el" else "Pulsarr approvals"
-    if not pulsarr.configured:
+    try:
+        res = await admin_ops.get_pulsarr_approvals(status=status, include_stats=False)
+    except AdminOpsError as exc:
+        return {"error": f"Could not load Pulsarr approvals: {exc.message}"}
+
+    if not res["configured"]:
         return {
             "configured": False,
             "count": 0,
@@ -4181,16 +4526,7 @@ async def admin_get_pulsarr_approvals(
             "_widgets": [{"kind": "admin_approvals", "title": widget_title, "items": []}],
         }
 
-    try:
-        raw_items = (
-            await pulsarr.get_approval_requests(status=status)
-            if status
-            else await pulsarr.get_all_pending_approvals()
-        )
-    except IntegrationError as exc:
-        return {"error": f"Could not load Pulsarr approvals: {exc}"}
-
-    items = [item for item in (raw_items or []) if isinstance(item, dict)]
+    items = [item for item in res["approvals"] if isinstance(item, dict)]
     compact_items = [
         {
             "id": it.get("id") or it.get("request_id"),
@@ -4301,9 +4637,9 @@ async def execute_admin_review_pulsarr_approval(
 ) -> dict:
     """Apply a confirmed Pulsarr approval or rejection."""
     if ctx.user.role != Role.ADMIN:
-        return _admin_denied_execute()
+        return _admin_denied_execute(ctx.locale)
     if not pulsarr.configured:
-        return {"ok": False, "message": "Pulsarr is not configured on this server."}
+        return _admin_exec_error(ctx.locale, "pulsarr_not_configured")
 
     el = ctx.locale == "el"
     request_id = str(payload.get("request_id") or "").strip()
@@ -4311,7 +4647,7 @@ async def execute_admin_review_pulsarr_approval(
     notes = (payload.get("notes") or "").strip() or None
     title = str(payload.get("title") or request_id)
     if not request_id or decision not in {"approve", "reject"}:
-        return {"ok": False, "message": "Invalid approval payload."}
+        return _admin_exec_error(ctx.locale, "invalid_approval_payload")
 
     try:
         if decision == "approve":
@@ -4319,7 +4655,9 @@ async def execute_admin_review_pulsarr_approval(
         else:
             res = await pulsarr.reject_request(request_id, notes=notes)
     except IntegrationError as exc:
-        return {"ok": False, "message": str(exc)}
+        log.warning("Chat admin %s request %s failed: %s", decision, request_id, exc)
+        err_code = "approval_not_found" if exc.status_code == 404 else "approval_action_failed"
+        return _admin_exec_error(ctx.locale, err_code)
 
     if decision == "approve":
         msg = (
@@ -4347,9 +4685,7 @@ async def admin_get_all_quotas(ctx: ToolContext) -> dict:
     if ctx.user.role != Role.ADMIN:
         return {"error": "Admin access required."}
 
-    from app.routers.admin import admin_quotas
-
-    res = await admin_quotas(ctx.user, ctx.session)
+    res = await admin_ops.get_quotas(ctx.session)
     configured = bool(res.get("configured"))
     raw_users = list(res.get("users") or [])
     _max_quota_users = 25
@@ -4413,15 +4749,12 @@ async def _find_admin_download_target(
     title: str,
     media_type: str | None,
 ) -> dict[str, Any] | None:
-    from fastapi import HTTPException
-    from app.routers.admin import admin_downloads
-    from app.routers.requests import _matches_title
 
     downloads_list: list[dict[str, Any]] = []
     try:
-        telemetry = await admin_downloads(ctx.user)
+        telemetry = await admin_ops.get_downloads(ctx.user)
         downloads_list = list(telemetry.get("downloads") or [])
-    except (HTTPException, IntegrationError):
+    except (AdminOpsError, IntegrationError):
         downloads_list = []
 
     target_lower = title.strip().lower()
@@ -4586,32 +4919,28 @@ async def execute_admin_fix_stuck_download(
 ) -> dict:
     """Execute a confirmed stuck-download remediation."""
     if ctx.user.role != Role.ADMIN:
-        return _admin_denied_execute()
+        return _admin_denied_execute(ctx.locale)
 
     el = ctx.locale == "el"
     action = str(payload.get("action") or "").strip().lower()
     title = str(payload.get("title") or "?")
 
     if action in {"resume_torrent", "reannounce_torrent"}:
-        if not qbittorrent.configured:
-            return {"ok": False, "message": "qBittorrent is not configured."}
         torrent_hash = str(payload.get("torrent_hash") or "").strip().lower()
         if not torrent_hash:
-            return {"ok": False, "message": "Missing torrent hash."}
+            return _admin_exec_error(ctx.locale, "torrent_target_required")
         try:
-            ok = (
-                await qbittorrent.resume_torrent(torrent_hash)
-                if action == "resume_torrent"
-                else await qbittorrent.reannounce_torrent(torrent_hash)
+            res = await admin_ops.remediate_download(
+                action=action,
+                torrent_hash=torrent_hash,
+                allow_queue_lookup=False,
             )
-        except IntegrationError as exc:
-            return {"ok": False, "message": str(exc)}
-        if not ok:
-            return {"ok": False, "message": f"qBittorrent {action} failed for {title}."}
+        except AdminOpsError as exc:
+            return _admin_ops_exec_error(ctx.locale, exc)
         return {
             "ok": True,
-            "action": action,
-            "hash": torrent_hash,
+            "action": res["action"],
+            "hash": res["hash"],
             "message": (
                 f"✓ Στάλθηκε εντολή στο qBittorrent για το «{title}»."
                 if el
@@ -4620,37 +4949,24 @@ async def execute_admin_fix_stuck_download(
         }
 
     # blocklist_and_research
-    media_type = payload.get("media_type")
-    queue_id = payload.get("queue_id")
-    if queue_id is None or media_type not in {"movie", "show"}:
-        return {"ok": False, "message": "Missing Arr queue id or media type."}
-
-    client = radarr if media_type == "movie" else sonarr
-    if not client.configured:
-        return {"ok": False, "message": f"{client.name.capitalize()} is not configured."}
-
-    qids = [int(q) for q in (payload.get("queue_ids") or [queue_id]) if q is not None]
-    primary_qid = qids[0] if qids else int(queue_id)
     try:
-        for extra_qid in qids[1:]:
-            await client.delete_queue_item(
-                extra_qid, remove_from_client=True, blocklist=True
-            )
-        res = await client.blocklist_and_research(
-            primary_qid,
+        res = await admin_ops.remediate_download(
+            action="blocklist_and_research",
+            queue_id=payload.get("queue_id"),
+            queue_ids=payload.get("queue_ids"),
+            media_type=payload.get("media_type"),
             item_id=payload.get("item_id"),
             episode_ids=payload.get("episode_ids") or None,
+            allow_queue_lookup=False,
         )
-    except IntegrationError as exc:
-        return {"ok": False, "message": str(exc)}
+    except AdminOpsError as exc:
+        return _admin_ops_exec_error(ctx.locale, exc)
 
-    if not res.get("ok"):
-        return {"ok": False, "message": f"Failed to blocklist & re-search {title}."}
     return {
         "ok": True,
         "action": "blocklist_and_research",
-        "service": client.name,
-        "result": res,
+        "service": res["service"],
+        "result": res["result"],
         "message": (
             f"✓ Μπλοκαρίστηκε η προβληματική λήψη και ξεκίνησε νέα αναζήτηση για το «{title}»."
             if el
@@ -4765,57 +5081,32 @@ async def execute_admin_reply_escalation(
 ) -> dict:
     """Save a confirmed escalation reply/status and push-notify the user."""
     if ctx.user.role != Role.ADMIN:
-        return _admin_denied_execute()
-
-    from app import push
+        return _admin_denied_execute(ctx.locale)
 
     el = ctx.locale == "el"
     esc_id = payload.get("escalation_id")
     if esc_id is None:
-        return {"ok": False, "message": "Missing escalation_id."}
-
-    escalation = ctx.session.get(Escalation, int(esc_id))
-    if escalation is None:
-        return {"ok": False, "message": f"Escalation #{esc_id} was not found."}
+        return _admin_exec_error(ctx.locale, "escalation_id_required")
 
     try:
-        new_status = EscalationStatus(str(payload.get("status") or "").strip().lower())
-    except ValueError:
-        return {"ok": False, "message": "Invalid escalation status."}
-
-    clean_reply = str(payload.get("reply") or "").strip()
-    previous = escalation.status
-    new_reply = bool(clean_reply and clean_reply != (escalation.admin_reply or ""))
-
-    escalation.status = new_status
-    if clean_reply:
-        escalation.admin_reply = clean_reply
-        escalation.replied_at = utcnow()
-    ctx.session.add(escalation)
-    ctx.session.commit()
-
-    if new_reply:
-        await push.notify_escalation(
-            escalation.user_id,
-            new_status.value,
-            escalation.id,
-            reply=clean_reply,
+        res = await admin_ops.reply_to_escalation(
+            ctx.session,
+            int(esc_id),
+            status=str(payload.get("status") or ""),
+            reply=str(payload.get("reply") or ""),
         )
-    elif previous != new_status:
-        await push.notify_escalation(
-            escalation.user_id,
-            new_status.value,
-            escalation.id,
-        )
+    except AdminOpsError as exc:
+        return _admin_ops_exec_error(ctx.locale, exc)
 
+    status_val = res["status"]
     return {
         "ok": True,
-        "escalation_id": escalation.id,
-        "status": new_status.value,
+        "escalation_id": res["escalation_id"],
+        "status": status_val,
         "message": (
-            f"✓ Η αναφορά #{escalation.id} ενημερώθηκε ({new_status.value}) και ειδοποιήθηκε ο χρήστης."
+            f"✓ Η αναφορά #{res['escalation_id']} ενημερώθηκε ({status_val}) και ειδοποιήθηκε ο χρήστης."
             if el
-            else f"✓ Escalation #{escalation.id} updated ({new_status.value}) and user notified."
+            else f"✓ Escalation #{res['escalation_id']} updated ({status_val}) and user notified."
         ),
     }
 
@@ -4890,9 +5181,7 @@ async def execute_admin_invite_plex_user(
 ) -> dict:
     """Execute a confirmed Plex user share invite and/or welcome email."""
     if ctx.user.role != Role.ADMIN:
-        return _admin_denied_execute()
-
-    from app.integrations import onboarding
+        return _admin_denied_execute(ctx.locale)
 
     el = ctx.locale == "el"
     identifier = str(payload.get("identifier") or "").strip()
@@ -4901,44 +5190,22 @@ async def execute_admin_invite_plex_user(
     do_email = bool(payload.get("send_welcome_email", True))
     email_locale = str(payload.get("locale") or "").strip().lower() or None
 
-    plex_invited = False
-    plex_status: str | None = None
-    resolved_email = explicit_email or (identifier if "@" in identifier else None)
+    try:
+        res = await admin_ops.invite_plex_user_and_welcome(
+            identifier=identifier,
+            email=explicit_email,
+            library_section_ids=payload.get("library_section_ids"),
+            send_plex_invite=do_plex,
+            send_welcome_email=do_email,
+            locale=email_locale,
+        )
+    except AdminOpsError as exc:
+        return _admin_ops_exec_error(ctx.locale, exc)
 
-    if do_plex:
-        try:
-            inv = await onboarding.invite_plex_user(
-                identifier=identifier,
-                library_section_ids=payload.get("library_section_ids"),
-            )
-        except IntegrationError as exc:
-            return {"ok": False, "message": str(exc)}
-        plex_invited = True
-        plex_status = inv.get("status")
-        if not explicit_email and inv.get("email"):
-            resolved_email = inv["email"]
-
-    email_sent = False
-    email_note: str | None = None
-    if do_email:
-        if not resolved_email or "@" not in resolved_email:
-            email_note = "missing_email"
-            if not do_plex:
-                return {
-                    "ok": False,
-                    "message": "A valid email address is required to send the welcome email.",
-                }
-        else:
-            try:
-                if email_locale:
-                    await onboarding.send_welcome_email(resolved_email, locale=email_locale)
-                else:
-                    await onboarding.send_welcome_email(resolved_email)
-                email_sent = True
-            except IntegrationError as exc:
-                email_note = str(exc)
-                if not do_plex:
-                    return {"ok": False, "message": str(exc)}
+    plex_invited = res["plex_invited"]
+    email_sent = res["email_sent"]
+    resolved_email = res["resolved_email"]
+    email_note_code = res["email_reason"]
 
     parts_en: list[str] = []
     parts_el: list[str] = []
@@ -4948,14 +5215,16 @@ async def execute_admin_invite_plex_user(
     if email_sent:
         parts_en.append(f"welcome email sent to {resolved_email}")
         parts_el.append(f"στάλθηκε email καλωσορίσματος στο {resolved_email}")
-    elif do_email and email_note:
-        parts_en.append(f"welcome email skipped ({email_note})")
-        parts_el.append(f"το email καλωσορίσματος παραλείφθηκε ({email_note})")
+    elif do_email and email_note_code:
+        note_en = "missing email" if email_note_code == "missing_email" else "send failed"
+        note_el = "λείπει email" if email_note_code == "missing_email" else "αποτυχία αποστολής"
+        parts_en.append(f"welcome email skipped ({note_en})")
+        parts_el.append(f"το email καλωσορίσματος παραλείφθηκε ({note_el})")
 
     return {
         "ok": True,
         "plex_invited": plex_invited,
-        "plex_status": plex_status,
+        "plex_status": res["plex_status"],
         "resolved_email": resolved_email,
         "email_sent": email_sent,
         "message": (
@@ -4973,42 +5242,16 @@ async def prepare_admin_revert_subtitle_timing(
     """Prepare a confirmation card to negate an audited subtitle timing shift."""
     if ctx.user.role != Role.ADMIN:
         return {"error": "Admin access required."}
-    if not omnisub.configured:
-        return _SUBTITLES_OFF
+    try:
+        validated = admin_ops.validate_subtitle_timing_revert(ctx.session, int(audit_id))
+    except AdminOpsError as exc:
+        if exc.code == "omnisub_unconfigured":
+            return _SUBTITLES_OFF
+        return {"error": exc.message}
 
-    audit = ctx.session.get(SharedMutationAudit, int(audit_id))
-    if audit is None:
-        return {"error": f"SharedMutationAudit #{audit_id} was not found."}
-    if audit.reverted_at is not None:
-        return {"error": f"Mutation #{audit_id} has already been reverted."}
-    if audit.kind != "subtitle_timing":
-        return {"error": f"Automatic revert is not supported for '{audit.kind}' mutations."}
-
-    data = {**_parse_json_dict(audit.detail_json), **_parse_json_dict(audit.revert_data_json)}
-    if data.get("offset_ms") is not None:
-        orig_offset = int(data["offset_ms"])
-    elif data.get("amount_ms") is not None:
-        amt = int(data["amount_ms"])
-        direction = data.get("direction")
-        if direction == "early":
-            orig_offset = abs(amt)
-        elif direction == "late":
-            orig_offset = -abs(amt)
-        else:
-            orig_offset = amt
-    else:
-        return {"error": "Audit record is missing offset_ms metadata."}
-
-    raw_item = data.get("item") if isinstance(data.get("item"), dict) else {}
-    item = {
-        "media_type": raw_item.get("media_type") or audit.media_type or data.get("media_type") or "movie",
-        "title": raw_item.get("title") or audit.title,
-        "year": raw_item.get("year") if raw_item.get("year") is not None else data.get("year"),
-        "tmdb_id": raw_item.get("tmdb_id") if raw_item.get("tmdb_id") is not None else data.get("tmdb_id"),
-        "tvdb_id": raw_item.get("tvdb_id") if raw_item.get("tvdb_id") is not None else data.get("tvdb_id"),
-    }
-    season = data.get("season")
-    episode = data.get("episode")
+    audit = validated["audit"]
+    data = validated["data"]
+    item = validated["item"]
     author = ctx.session.get(User, audit.user_id)
     author_name = (
         author.username if author else data.get("username") or f"user#{audit.user_id}"
@@ -5022,9 +5265,9 @@ async def prepare_admin_revert_subtitle_timing(
             "audit_id": audit.id,
             "title": item["title"],
             "media_type": item["media_type"],
-            "season": season,
-            "episode": episode,
-            "offset_ms": orig_offset,
+            "season": validated["season"],
+            "episode": validated["episode"],
+            "offset_ms": validated["orig_offset"],
             "user": author_name,
             "item": item,
         },
@@ -5042,56 +5285,56 @@ async def execute_admin_revert_subtitle_timing(
 ) -> dict:
     """Negate a recorded subtitle timing shift and mark the audit record reverted."""
     if ctx.user.role != Role.ADMIN:
-        return _admin_denied_execute()
+        return _admin_denied_execute(ctx.locale)
     if not omnisub.configured:
-        return {"ok": False, "message": "Omnisub is not configured on this server."}
+        return _admin_exec_error(ctx.locale, "omnisub_not_configured")
 
     el = ctx.locale == "el"
     audit_id = payload.get("audit_id")
     if audit_id is None:
-        return {"ok": False, "message": "Missing audit_id."}
+        return _admin_exec_error(ctx.locale, "mutation_id_required")
 
-    audit = ctx.session.get(SharedMutationAudit, int(audit_id))
-    if audit is None:
-        return {"ok": False, "message": f"Audit #{audit_id} was not found."}
-    if audit.reverted_at is not None:
-        return {"ok": False, "message": f"Audit #{audit_id} has already been reverted."}
-    if audit.kind != "subtitle_timing":
-        return {"ok": False, "message": f"Cannot revert '{audit.kind}' mutation."}
-
-    orig_offset = int(payload.get("offset_ms") or 0)
-    revert_offset = -orig_offset
     raw_item = payload.get("item") if isinstance(payload.get("item"), dict) else {}
-    item = {
-        "media_type": raw_item.get("media_type") or payload.get("media_type") or audit.media_type or "movie",
-        "title": raw_item.get("title") or payload.get("title") or audit.title,
-        "year": raw_item.get("year"),
-        "tmdb_id": raw_item.get("tmdb_id"),
-        "tvdb_id": raw_item.get("tvdb_id"),
-    }
-    season = payload.get("season")
-    episode = payload.get("episode")
+    override_item: dict[str, Any] = {}
+    if raw_item.get("media_type") or payload.get("media_type"):
+        override_item["media_type"] = raw_item.get("media_type") or payload.get("media_type")
+    if raw_item.get("title") or payload.get("title"):
+        override_item["title"] = raw_item.get("title") or payload.get("title")
+    for key in ("year", "tmdb_id", "tvdb_id"):
+        if raw_item.get(key) is not None:
+            override_item[key] = raw_item.get(key)
+
+    override_offset = (
+        int(payload["offset_ms"]) if payload.get("offset_ms") is not None else None
+    )
 
     try:
-        result = await subtitles.shift_timing(item, season, episode, revert_offset)
-    except OmnisubError as exc:
-        return {"ok": False, "message": subtitles.error_message(exc.code, ctx.locale, exc.extra)}
+        res = await admin_ops.revert_subtitle_timing(
+            ctx.session,
+            ctx.user,
+            int(audit_id),
+            override_orig_offset=override_offset,
+            override_item=override_item or None,
+            override_season=payload.get("season"),
+            override_episode=payload.get("episode"),
+        )
+    except AdminOpsError as exc:
+        if exc.code and exc.code != "omnisub_unconfigured":
+            return {"ok": False, "message": subtitles.error_message(exc.code, ctx.locale, exc.extra)}
+        return _admin_ops_exec_error(ctx.locale, exc)
 
-    audit.reverted_at = utcnow()
-    audit.reverted_by_user_id = ctx.user.id
-    ctx.session.add(audit)
-    ctx.session.commit()
-
+    revert_offset = res["offset_ms"]
+    item_title = res["item"]["title"]
     span = subtitles.format_offset(revert_offset, ctx.locale)
     return {
         "ok": True,
-        "audit_id": audit.id,
+        "audit_id": res["audit_id"],
         "offset_ms": revert_offset,
-        "result": result,
+        "result": res["result"],
         "message": (
-            f"✓ Επαναφέρθηκε ο χρονισμός υποτίτλων του «{item['title']}» ({span})."
+            f"✓ Επαναφέρθηκε ο χρονισμός υποτίτλων του «{item_title}» ({span})."
             if el
-            else f"✓ Reverted subtitle timing for {item['title']} ({span})."
+            else f"✓ Reverted subtitle timing for {item_title} ({span})."
         ),
     }
 

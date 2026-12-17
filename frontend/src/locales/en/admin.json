@@ -37,12 +37,28 @@
       "testFailed": "{{service}} probe failed",
       "maintenanceEnabled": "{{service}} paused in maintenance mode",
       "maintenanceDisabled": "{{service}} resumed from maintenance mode",
-      "maintenanceError": "Could not update maintenance mode for {{service}}."
+      "maintenanceError": "Could not update maintenance mode for {{service}}.",
+      "summaryOnlineWithPaused": "{{online}}/{{configured}} active online · {{paused}} in maintenance",
+      "breakerOpen": "Circuit open ({{failures}}/{{threshold}})",
+      "breakerOpenRetry": "Circuit open ({{failures}}/{{threshold}}) · {{seconds}}s",
+      "breakerHalfOpen": "Circuit half-open ({{failures}}/{{threshold}})",
+      "resetBreaker": "Reset circuit",
+      "resettingBreaker": "Resetting…",
+      "breakerResetSuccess": "{{service}} circuit reset and reachable",
+      "breakerResetClosed": "{{service}} circuit breaker reset",
+      "breakerResetUnreachable": "{{service}} circuit reset, still unreachable",
+      "breakerResetError": "Could not reset circuit breaker for {{service}}.",
+      "errors": {
+        "maintenance_mode": "Paused in maintenance mode.",
+        "http_error": "The service returned an error response.",
+        "http_error_status": "The service returned HTTP {{code}}.",
+        "unreachable": "Could not reach this service."
+      }
     },
     "lastSeen": "Last seen",
     "invite": {
       "title": "Invite user to Plex",
-      "subtitle": "Send a Plex friend & server invite and the Greek welcome guide in one step.",
+      "subtitle": "Send a Plex friend & server invite and the welcome guide (Greek or English) in one step.",
       "identifierPlaceholder": "Plex username or email",
       "emailPlaceholder": "Email for welcome guide (optional if entered above)",
       "librariesLabel": "Libraries to share",
@@ -56,7 +72,12 @@
       "successPlexMissingEmail": "Plex invite sent to {{target}}, but Plex didn't return an email. Enter their email above and tap “Send welcome email only” if you want to send the guide now.",
       "successPlexEmailFailed": "Plex invite sent to {{target}}, but the welcome email failed to send.",
       "successEmailOnly": "Welcome email sent to {{email}}.",
-      "errorGeneric": "Could not complete the invitation. Check the username/email and try again."
+      "errorGeneric": "Could not complete the invitation. Check the username/email and try again.",
+      "localeLabel": "Welcome email language",
+      "localeOption": {
+        "el": "Greek",
+        "en": "English"
+      }
     },
     "loadError": "Couldn't load this admin section",
     "escalationResolvedToast": "Report marked resolved",
@@ -122,7 +143,8 @@
         "subtitle_timing": "Subtitle timing",
         "maintainerr_rescue": "Keep media",
         "auto_search": "Auto search",
-        "kickstart": "Search dispatch"
+        "kickstart": "Search dispatch",
+        "integration_maintenance": "Maintenance mode"
       },
       "timingOffset": "Offset: {{offset}} ms",
       "revertedMeta": "Reverted by {{user}} · {{date}}",
@@ -132,12 +154,66 @@
       "canRequestLabel": "Can request",
       "canRequestEnabled": "Requests enabled",
       "canRequestDisabled": "Requests disabled",
-      "userUpdateFailed": "Could not update user permission."
+      "userUpdateFailed": "Could not update user permission.",
+      "confirmBlocklistTitle": "Blocklist & re-search?",
+      "confirmBlocklistMessage": "This removes the current release for “{{title}}” from the download queue, blocklists it so it won't be grabbed again, and starts a new search.",
+      "confirmBlocklistAction": "Blocklist & Re-search",
+      "confirmRejectTitle": "Reject this request?",
+      "confirmRejectMessage": "“{{title}}” will be rejected in Pulsarr and won't be downloaded.",
+      "confirmRejectAction": "Reject request",
+      "maintenanceEnabledTitle": "{{service}} maintenance enabled",
+      "maintenanceDisabledTitle": "{{service}} maintenance disabled",
+      "confirmRevertTitle": "Revert subtitle timing?",
+      "confirmRevertMessage": "This restores the previous subtitle timing for “{{title}}” for everyone on the server.",
+      "confirmRevertAction": "Revert Timing"
     },
     "tabsAria": "Admin sections",
     "linkedState": {
       "linked": "Linked",
       "unlinked": "Not linked"
+    },
+    "quotasDegradedBanner": "Pulsarr quota data is currently unavailable. Live limits and held counts could not be loaded.",
+    "errors": {
+      "admin_required": "Admin access is required for this action.",
+      "escalation_not_found": "That escalation report could not be found.",
+      "service_in_maintenance": "That service is currently paused in maintenance mode.",
+      "escalation_id_required": "The escalation ID is missing.",
+      "invalid_escalation_status": "The selected escalation status is invalid.",
+      "user_not_found": "That user could not be found.",
+      "pulsarr_not_configured": "Pulsarr is not configured on this server.",
+      "pulsarr_spec_failed": "Could not load the Pulsarr API specification right now.",
+      "plex_libraries_failed": "Could not load Plex libraries right now.",
+      "invite_identifier_required": "Enter a Plex username or email address.",
+      "invite_action_required": "Select at least one action (Plex invite or welcome email).",
+      "plex_user_not_found": "No Plex user was found with that username or email.",
+      "plex_invite_invalid": "The Plex invitation was rejected. Check the username or email and try again.",
+      "plex_invite_failed": "Could not send the Plex invitation right now.",
+      "invite_email_required": "Enter a valid email address to send the welcome guide.",
+      "welcome_email_failed": "Could not send the welcome email right now.",
+      "unknown_integration": "That integration service is not recognized.",
+      "sessions_load_failed": "Could not load live streams from Tautulli right now.",
+      "approvals_load_failed": "Could not load pending approvals from Pulsarr right now.",
+      "approval_not_found": "That approval request could not be found.",
+      "approval_action_failed": "Could not apply the approval decision in Pulsarr.",
+      "invalid_approval_payload": "The approval request details are invalid.",
+      "downloads_load_failed": "Could not load download status right now.",
+      "qbittorrent_not_configured": "qBittorrent is not configured on this server.",
+      "qbittorrent_action_failed": "Could not complete the qBittorrent action right now.",
+      "torrent_target_required": "A torrent hash or matching download title is required.",
+      "arr_not_configured": "Radarr and Sonarr are not configured on this server.",
+      "radarr_not_configured": "Radarr is not configured on this server.",
+      "sonarr_not_configured": "Sonarr is not configured on this server.",
+      "blocklist_failed": "Could not blocklist the stuck download and start a new search.",
+      "arr_queue_load_failed": "Could not load the Radarr/Sonarr download queue right now.",
+      "queue_item_not_found": "No matching item was found in the download queue.",
+      "queue_item_missing_id": "This download is missing its Radarr/Sonarr queue details.",
+      "mutation_id_required": "The audit record ID is missing.",
+      "mutation_not_found": "That change record could not be found.",
+      "mutation_already_reverted": "This change has already been reverted.",
+      "mutation_revert_unsupported": "Automatic revert is not supported for this change type.",
+      "omnisub_not_configured": "Omnisub is not configured on this server.",
+      "mutation_missing_offset": "This audit record is missing the timing offset needed to revert.",
+      "subtitle_revert_failed": "Could not revert the subtitle timing shift right now."
     }
   }
 }

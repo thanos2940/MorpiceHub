@@ -21,7 +21,6 @@ from app.integrations.base import (
     ServiceClient,
     build_timeout,
     format_transport_error,
-    get_http_client,
 )
 from app.redaction import sanitize_error_message
 from app.integrations.plex import PLEX_DISCOVER, plex_client_headers
@@ -129,13 +128,15 @@ class PlexDiscoverClient(ServiceClient):
         Plex answers 400 for an item already on the list, which we treat as
         success — the user's intent is satisfied either way.
         """
-        client = await get_http_client()
+        base = self._require()
         try:
-            response = await client.put(
-                f"{PLEX_DISCOVER}/actions/addToWatchlist",
+            response = await self._send(
+                "PUT",
+                f"{base}/actions/addToWatchlist",
                 params={"ratingKey": rating_key},
                 headers=plex_client_headers(user_token),
                 timeout=build_timeout(10.0),
+                connect_only_retries=True,
             )
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             raise IntegrationError(self.name, format_transport_error(exc)) from exc
@@ -156,13 +157,15 @@ class PlexDiscoverClient(ServiceClient):
 
     async def remove_from_watchlist(self, rating_key: str, user_token: str) -> bool:
         """Remove one Discover item from the calling user's watchlist."""
-        client = await get_http_client()
+        base = self._require()
         try:
-            response = await client.put(
-                f"{PLEX_DISCOVER}/actions/removeFromWatchlist",
+            response = await self._send(
+                "PUT",
+                f"{base}/actions/removeFromWatchlist",
                 params={"ratingKey": rating_key},
                 headers=plex_client_headers(user_token),
                 timeout=build_timeout(10.0),
+                connect_only_retries=True,
             )
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             raise IntegrationError(self.name, format_transport_error(exc)) from exc

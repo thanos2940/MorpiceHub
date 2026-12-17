@@ -1,5 +1,94 @@
 import type { TFunction } from "../i18n";
 
+import type { ArrHealthSummary, ArrServiceState, ServerLoad, TelemetryState } from "../api";
+
+/** Canonical brand capitalization for every upstream integration key. */
+export const INTEGRATION_DISPLAY_NAMES: Record<string, string> = {
+  plex: "Plex",
+  tautulli: "Tautulli",
+  radarr: "Radarr",
+  sonarr: "Sonarr",
+  pulsarr: "Pulsarr",
+  qbittorrent: "qBittorrent",
+  omnisub: "OmniSub",
+  maintainerr: "Maintainerr",
+};
+
+/**
+ * Resolve a raw integration key (e.g. `qbittorrent`, `omnisub`) to its canonical
+ * brand display name without relying on CSS `capitalize`.
+ */
+export function formatIntegrationName(key: string): string {
+  const normalized = key.trim().toLowerCase();
+  if (INTEGRATION_DISPLAY_NAMES[normalized]) {
+    return INTEGRATION_DISPLAY_NAMES[normalized];
+  }
+  const trimmed = key.trim();
+  return trimmed ? trimmed.charAt(0).toUpperCase() + trimmed.slice(1) : key;
+}
+
+export type ResolvedTelemetryState = TelemetryState | "unreachable";
+
+/**
+ * Resolve the hero telemetry state from `/status` payload + hub reachability,
+ * preserving backward compatibility with payloads that omit `telemetry_state`.
+ */
+export function resolveTelemetryState(
+  load: Pick<ServerLoad, "available" | "is_online" | "load" | "telemetry_state"> | null | undefined,
+  hubUnreachable: boolean,
+): ResolvedTelemetryState {
+  if (hubUnreachable) return "unreachable";
+  const explicit = load?.telemetry_state;
+  if (
+    explicit === "online" ||
+    explicit === "degraded" ||
+    explicit === "offline" ||
+    explicit === "unconfigured" ||
+    explicit === "error"
+  ) {
+    return explicit;
+  }
+  if (!load || load.available === false || load.is_online === false) {
+    return "offline";
+  }
+  return load.load === "heavy" ? "degraded" : "online";
+}
+
+/**
+ * Resolve the explicit health state of Radarr or Sonarr, never returning
+ * `"healthy"` unless the service is explicitly configured and succeeded.
+ */
+export function resolveArrServiceState(
+  arrHealth: ArrHealthSummary | null | undefined,
+  service: "radarr" | "sonarr",
+  integrations?: Record<string, { configured: boolean; reachable: boolean }>,
+): ArrServiceState {
+  const explicit = arrHealth?.status?.[service];
+  if (
+    explicit === "healthy" ||
+    explicit === "warnings" ||
+    explicit === "unconfigured" ||
+    explicit === "error"
+  ) {
+    return explicit;
+  }
+  if (arrHealth?.degraded?.[service]) {
+    return "error";
+  }
+  const probe = integrations?.[service];
+  if (probe && !probe.configured) {
+    return "unconfigured";
+  }
+  const warnings = arrHealth?.[service] ?? [];
+  if (warnings.length > 0) {
+    return "warnings";
+  }
+  if (probe?.configured) {
+    return probe.reachable ? "healthy" : "error";
+  }
+  return "unconfigured";
+}
+
 /**
  * Map a raw Radarr/Sonarr/qBittorrent download state to plain-language localized copy.
  * Unknown or empty states fall back cleanly instead of leaking raw backend enums.

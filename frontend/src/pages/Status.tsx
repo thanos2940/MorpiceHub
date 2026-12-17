@@ -4,7 +4,6 @@ import { Link, useNavigate } from "react-router-dom";
 
 import {
   api,
-  ApiError,
   isAbortError,
   peekApiCache,
   subscribeApiCache,
@@ -20,7 +19,9 @@ import {
   CheckIcon,
   DownloadIcon,
   FlameIcon,
+  InfoIcon,
   PlayIcon,
+  RefreshIcon,
   Spinner,
   TvIcon,
 } from "../components/Icons";
@@ -29,30 +30,24 @@ import { PullToRefresh } from "../components/PullToRefresh";
 import { StatusGridSkeleton } from "../components/Skeleton";
 import { StuckBadge, useStuckCopy } from "../components/StuckNotice";
 import { Toast, type ToastData } from "../components/Toast";
+import {
+  canBlocklistDownload,
+  canResumeDownload,
+  getDownloadItemKey,
+  useDownloadRemediation,
+} from "../hooks/useDownloadRemediation";
 import { usePolling } from "../hooks/usePolling";
 import { getCleanMediaTitle, humanTimeLeft } from "../utils/media";
-import { localizeDownloadState, localizeSessionState } from "../utils/statusMappers";
+import {
+  formatIntegrationName,
+  localizeDownloadState,
+  localizeSessionState,
+  resolveArrServiceState,
+  resolveTelemetryState,
+} from "../utils/statusMappers";
 
 const POLL_INTERVAL = 10_000;
 const IDLE_POLL_INTERVAL = 45_000;
-
-function RefreshGlyph({ className = "h-5 w-5" }: { className?: string }) {
-  return (
-    <svg
-      className={className}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.9"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-      <path d="M21 3v6h-6" />
-    </svg>
-  );
-}
 
 export default function StatusPage() {
   const { t, i18n } = useTranslation();
@@ -71,14 +66,13 @@ export default function StatusPage() {
     () => cachedDownloads ?? null,
   );
   const [integrations, setIntegrations] = useState<
-    Record<string, { configured: boolean; reachable: boolean }>
+    Record<string, { configured: boolean; reachable: boolean; maintenance?: boolean }>
   >(() => cachedOverview?.services ?? {});
   const [loading, setLoading] = useState(
     () => !(cachedStatus || cachedOverview || cachedDownloads),
   );
   const [refreshing, setRefreshing] = useState(false);
   const [unreachable, setUnreachable] = useState(false);
-  const [busyActions, setBusyActions] = useState<Record<string, boolean>>({});
   const [toast, setToast] = useState<ToastData | null>(null);
 
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
@@ -164,50 +158,10 @@ export default function StatusPage() {
     }
   };
 
-  const handleRemediate = async (
-    item: DownloadItem,
-    action: "blocklist_and_research" | "resume_torrent",
-  ) => {
-    const cleanTitle = getCleanMediaTitle(item);
-    const actionKey = `${item.hash || item.name}:${action}`;
-    setBusyActions((prev) => ({ ...prev, [actionKey]: true }));
-    setToast(null);
-    try {
-      await api.remediateDownload({
-        action,
-        queue_id: item.queue_id ?? null,
-        item_id: item.item_id ?? null,
-        episode_ids: item.episode_ids ?? null,
-        torrent_hash: item.hash || null,
-        media_type: item.media_type ?? null,
-        title: cleanTitle,
-      });
-      setToast({
-        id: `remediate-${Date.now()}`,
-        type: "success",
-        title:
-          action === "blocklist_and_research"
-            ? t("admin.ops.blocklistSuccessTitle")
-            : t("admin.ops.resumeSuccessTitle"),
-        message: cleanTitle,
-      });
-      await poll();
-    } catch (err) {
-      const detail =
-        err instanceof ApiError && typeof err.detail === "string" && err.detail
-          ? err.detail
-          : t("common.error");
-      setToast({
-        id: `remediate-err-${Date.now()}`,
-        type: "error",
-        title: t("admin.ops.remediateFailedTitle"),
-        message: cleanTitle,
-        diagnostic: detail,
-      });
-    } finally {
-      setBusyActions((prev) => ({ ...prev, [actionKey]: false }));
-    }
-  };
+  const { remediate: handleRemediate, isActionBusy } = useDownloadRemediation({
+    onToast: setToast,
+    onRefresh: () => poll(),
+  });
 
   const loadLabel =
     load?.load === "heavy"
@@ -223,8 +177,15 @@ export default function StatusPage() {
         ? "text-warning"
         : "text-positive";
 
-  const isOnline = !unreachable && load?.available !== false && load?.is_online !== false;
-  const isDegraded = isOnline && load?.load === "heavy";
+  const isMaintenance = !unreachable && Boolean(load?.maintenance);
+  const telemetryState = resolveTelemetryState(load, unreachable);
+  const heroIsAlert =
+    !isMaintenance &&
+    (telemetryState === "unreachable" ||
+      telemetryState === "error" ||
+      telemetryState === "offline");
+  const isDegraded = !isMaintenance && telemetryState === "degraded";
+  const isUnconfigured = !isMaintenance && telemetryState === "unconfigured";
 
   const stuckDownloads = (downloads?.downloads ?? []).filter((d) => d.stuck);
   const disks = overview?.disks ?? load?.disks ?? [];
@@ -233,13 +194,88 @@ export default function StatusPage() {
     ...arrHealth.radarr.map((w) => ({ service: "Radarr", ...w })),
     ...arrHealth.sonarr.map((w) => ({ service: "Sonarr", ...w })),
   ];
+  const downloadsDegradedEntries = Object.entries(downloads?.degraded ?? {});
+  const downloadsDegradedServices = downloadsDegradedEntries
+    .map(([svc]) => formatIntegrationName(svc))
+    .join(", ");
+  const arrServices = (["radarr", "sonarr"] as const).map((key) => {
+    const state = resolveArrServiceState(arrHealth, key, integrations);
+    const warningCount = arrHealth[key]?.length ?? 0;
+    const errorDetail = arrHealth.degraded?.[key];
+    return {
+      key,
+      name: formatIntegrationName(key),
+      state,
+      warningCount,
+      errorDetail,
+    };
+  });
+  const arrErrors = arrServices.filter((s) => s.state === "error");
+  const allArrUnconfigured = arrServices.every((s) => s.state === "unconfigured");
 
-  const tone = !isOnline ? "red" : isDegraded ? "amber" : "green";
+  const integrationEntries = Object.entries(integrations);
+  const configuredIntegrationsCount = integrationEntries.filter(([, s]) => s.configured).length;
+
+  const tone = isMaintenance
+    ? "amber"
+    : heroIsAlert
+      ? "red"
+      : isUnconfigured
+        ? "gray"
+        : isDegraded
+          ? "amber"
+          : "green";
   const toneTile = {
     red: "tile-red",
     amber: "tile-amber",
     green: "tile-green",
+    gray: "tile-gray",
   }[tone];
+
+  const heroPillLabel =
+    telemetryState === "unreachable"
+      ? t("status.pillUnreachable")
+      : isMaintenance
+        ? t("status.pillMaintenance")
+        : telemetryState === "unconfigured"
+          ? t("status.telemetryUnconfiguredPill")
+          : telemetryState === "error"
+            ? t("status.telemetryErrorPill")
+            : telemetryState === "offline"
+              ? t("status.pillOffline")
+              : isDegraded
+                ? t("status.pillBusy")
+                : t("status.pillOnline");
+
+  const heroTitle =
+    telemetryState === "unreachable"
+      ? t("status.hubUnreachable")
+      : isMaintenance
+        ? t("status.serverMaintenance")
+        : telemetryState === "unconfigured"
+          ? t("status.telemetryUnconfiguredTitle")
+          : telemetryState === "error"
+            ? t("status.telemetryErrorTitle")
+            : telemetryState === "offline"
+              ? t("status.serverUnavailable")
+              : isDegraded
+                ? t("status.serverDegraded")
+                : t("status.serverOperational");
+
+  const heroSubtext =
+    telemetryState === "unreachable"
+      ? t("status.hubUnreachableSub")
+      : isMaintenance
+        ? t("status.maintenanceSub")
+        : telemetryState === "unconfigured"
+          ? t("status.telemetryUnconfiguredSub")
+          : telemetryState === "error"
+            ? t("status.telemetryErrorSub")
+            : telemetryState === "offline"
+              ? t("status.unavailable")
+              : isDegraded
+                ? `${loadLabel} · ${t("status.transcodesCount", { count: load?.transcode_count ?? 0 })}`
+                : t("status.serverOperationalSub");
 
   return (
     <div className="pb-tabbar">
@@ -250,7 +286,7 @@ export default function StatusPage() {
         back={{ label: t("nav.account"), onClick: () => navigate("/account"), desktop: false }}
         trailing={
           <BarButton label={t("requests.refresh")} onClick={() => void handleManualRefresh()}>
-            <RefreshGlyph className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
+            <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
           </BarButton>
         }
       >
@@ -262,16 +298,18 @@ export default function StatusPage() {
           <StatusGridSkeleton />
         </div>
       ) : (
-      <div className="stagger mx-auto w-full max-w-3xl space-y-8 px-5 sm:px-6 lg:px-8">
+      <div className="mx-auto w-full max-w-3xl space-y-8 px-5 sm:px-6 lg:px-8">
         {/* 1. Owner Server Health Summary + Expanded Live Metrics */}
         <section className="space-y-4">
           <div
-            role={unreachable || !isOnline ? "alert" : "status"}
+            role={heroIsAlert ? "alert" : "status"}
             className="rounded-card bg-surface p-4 sm:p-5"
           >
             <div className="flex items-center gap-4">
               <span className={`icon-tile h-12 w-12 rounded-[14px] ${toneTile}`}>
-                {!isOnline || isDegraded ? (
+                {isUnconfigured ? (
+                  <InfoIcon className="h-6 w-6 [stroke-width:2]" />
+                ) : heroIsAlert || isDegraded || isMaintenance ? (
                   <AlertIcon className="h-6 w-6 [stroke-width:2]" />
                 ) : (
                   <CheckIcon className="h-6 w-6 [stroke-width:2.6]" />
@@ -284,38 +322,18 @@ export default function StatusPage() {
                       ? "text-danger"
                       : tone === "amber"
                         ? "text-warning"
-                        : "text-positive"
+                        : tone === "gray"
+                          ? "text-label-2"
+                          : "text-positive"
                   }`}
                 >
-                  {unreachable
-                    ? t("status.pillUnreachable")
-                    : !isOnline
-                      ? t("status.pillOffline")
-                      : isDegraded
-                        ? t("status.pillBusy")
-                        : t("status.pillOnline")}
+                  {heroPillLabel}
                 </p>
-                <h2 className="text-title3 font-semibold text-label">
-                  {unreachable
-                    ? t("status.hubUnreachable")
-                    : !isOnline
-                      ? t("status.serverUnavailable")
-                      : isDegraded
-                        ? t("status.serverDegraded")
-                        : t("status.serverOperational")}
-                </h2>
+                <h2 className="text-title3 font-semibold text-label">{heroTitle}</h2>
               </div>
             </div>
 
-            <p className="mt-3 text-subhead text-label-2">
-              {unreachable
-                ? t("status.hubUnreachableSub")
-                : !isOnline
-                  ? t("status.unavailable")
-                  : isDegraded
-                    ? `${loadLabel} · ${t("status.transcodesCount", { count: load?.transcode_count ?? 0 })}`
-                    : t("status.serverOperationalSub")}
-            </p>
+            <p className="mt-3 text-subhead text-label-2">{heroSubtext}</p>
 
             {overview && (
               <div className="mt-4 flex flex-wrap items-center gap-x-2 gap-y-0 border-t border-sep pt-1.5">
@@ -355,10 +373,12 @@ export default function StatusPage() {
           </div>
 
           {!load?.available ? (
-            <div className="flex gap-3 rounded-[16px] bg-warning/[0.1] p-4">
-              <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
-              <p className="text-subhead text-label">{t("status.unavailable")}</p>
-            </div>
+            load?.maintenance ? (
+              <div className="flex gap-3 rounded-[16px] bg-warning/[0.1] p-4">
+                <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+                <p className="text-subhead text-label">{t("status.maintenanceSub")}</p>
+              </div>
+            ) : null
           ) : (
             <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
               <StatCard
@@ -398,40 +418,58 @@ export default function StatusPage() {
           )}
 
           {/* Services, Storage, and Arr Health — always expanded for owner */}
-          {Object.keys(integrations).length > 0 && (
+          {integrationEntries.length > 0 && (
             <div className="rounded-card bg-surface p-4 sm:p-5">
-              <h3 className="text-subhead font-semibold text-label">{t("status.servicesTitle")}</h3>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-subhead font-semibold text-label">{t("status.servicesTitle")}</h3>
+                <span className="text-footnote tabular-nums text-label-2">
+                  {t("status.servicesConfiguredCount", {
+                    configured: configuredIntegrationsCount,
+                    total: integrationEntries.length,
+                  })}
+                </span>
+              </div>
               <div className="mt-3 flex flex-wrap gap-2">
-                {Object.entries(integrations).map(([name, state]) => {
+                {integrationEntries.map(([name, state]) => {
+                  const displayName = formatIntegrationName(name);
                   const statusKey = !state.configured
                     ? "unconfigured"
-                    : state.reachable
-                      ? "reachable"
-                      : "unreachable";
+                    : state.maintenance
+                      ? "maintenance"
+                      : state.reachable
+                        ? "reachable"
+                        : "unreachable";
                   const statusText = t(`status.integrationState.${statusKey}`);
                   return (
                     <span
                       key={name}
-                      title={`${name} — ${statusText}`}
-                      className={`tag h-8 gap-1.5 px-3 text-footnote capitalize ${
+                      title={`${displayName} — ${statusText}`}
+                      className={`tag h-8 gap-1.5 px-3 text-footnote ${
                         !state.configured
                           ? "tag-gray"
-                          : state.reachable
-                            ? "tag-green"
-                            : "tag-red"
+                          : state.maintenance
+                            ? "tag-amber"
+                            : state.reachable
+                              ? "tag-green"
+                              : "tag-red"
                       }`}
                     >
                       {!state.configured ? (
                         <span
                           aria-hidden="true"
-                          className="h-2.5 w-2.5 shrink-0 rounded-full border-[1.5px] border-current opacity-70"
+                          className="h-2 w-2 shrink-0 rounded-full bg-current opacity-60"
+                        />
+                      ) : state.maintenance ? (
+                        <span
+                          aria-hidden="true"
+                          className="h-2 w-2 shrink-0 rounded-full bg-current"
                         />
                       ) : state.reachable ? (
                         <CheckIcon className="h-3.5 w-3.5 shrink-0 [stroke-width:2.5]" />
                       ) : (
                         <AlertIcon className="h-3.5 w-3.5 shrink-0 [stroke-width:2.2]" />
                       )}
-                      <span>{name}</span>
+                      <span>{displayName}</span>
                       <span className="sr-only"> — {statusText}</span>
                     </span>
                   );
@@ -477,10 +515,56 @@ export default function StatusPage() {
           <div className="rounded-card bg-surface p-4 sm:p-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-subhead font-semibold text-label">{t("status.arrHealthTitle")}</h3>
-              {arrWarnings.length === 0 && (
-                <span className="tag tag-green tag-wrap">{t("status.arrHealthClean")}</span>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {arrServices.map(({ key, name, state, warningCount }) => {
+                  const stateLabel =
+                    state === "warnings"
+                      ? t("status.arrServiceState.warnings", { count: warningCount })
+                      : t(`status.arrServiceState.${state}`);
+                  const tagTone =
+                    state === "healthy"
+                      ? "tag-green"
+                      : state === "warnings"
+                        ? "tag-amber"
+                        : state === "error"
+                          ? "tag-red"
+                          : "tag-gray";
+                  return (
+                    <span key={key} className={`tag tag-wrap ${tagTone}`}>
+                      {state === "healthy" ? (
+                        <CheckIcon className="h-3.5 w-3.5 shrink-0 [stroke-width:2.5]" />
+                      ) : state === "warnings" || state === "error" ? (
+                        <AlertIcon className="h-3.5 w-3.5 shrink-0 [stroke-width:2.2]" />
+                      ) : null}
+                      <span>{t("status.arrServiceBadge", { service: name, state: stateLabel })}</span>
+                    </span>
+                  );
+                })}
+              </div>
             </div>
+            {allArrUnconfigured && arrErrors.length === 0 && arrWarnings.length === 0 && (
+              <p className="mt-2.5 text-footnote text-label-2">
+                {t("status.arrHealthUnconfiguredSub")}
+              </p>
+            )}
+            {arrErrors.length > 0 && (
+              <ul className="mt-3 space-y-2">
+                {arrErrors.map((err) => (
+                  <li
+                    key={`${err.key}-error`}
+                    className="flex items-start gap-2.5 rounded-[12px] bg-danger/[0.1] px-3.5 py-2.5 text-footnote"
+                  >
+                    <AlertIcon className="mt-0.5 h-4 w-4 shrink-0 text-danger" />
+                    <div className="min-w-0 flex-1">
+                      <span className="font-semibold text-label">{err.name}</span>
+                      <p className="mt-0.5 text-label-2">
+                        {err.errorDetail || t("status.arrHealthErrorFallback")}
+                      </p>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
             {arrWarnings.length > 0 && (
               <ul className="mt-3 space-y-2">
                 {arrWarnings.map((w, idx) => (
@@ -561,36 +645,79 @@ export default function StatusPage() {
           </div>
           <p className="px-1 pb-3 text-subhead text-label-2">{t("status.opsDownloadsSubtitle")}</p>
 
-          {!downloads || !downloads.available || downloads.downloads.length === 0 ? (
-            <div className="rounded-card bg-surface px-5 py-8 text-center text-body text-label-2">
-              {t("status.noDownloads")}
+          {downloads && !downloads.available ? (
+            <div
+              role="alert"
+              className="flex items-start gap-3 rounded-card border border-warning/25 bg-warning/[0.1] px-4 py-4 text-subhead text-label"
+            >
+              <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+              <p className="min-w-0 flex-1">
+                {downloadsDegradedEntries.length > 0
+                  ? t("status.downloadsUnavailableServices", {
+                      services: downloadsDegradedServices,
+                    })
+                  : t("status.downloadsUnavailable")}
+              </p>
             </div>
+          ) : !downloads || downloads.downloads.length === 0 ? (
+            downloadsDegradedEntries.length > 0 ? (
+              <div
+                role="alert"
+                className="flex items-start gap-3 rounded-card border border-warning/25 bg-warning/[0.1] px-4 py-4 text-subhead text-label"
+              >
+                <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+                <p className="min-w-0 flex-1">
+                  {t("status.downloadsPartialWarning", {
+                    services: downloadsDegradedServices,
+                  })}
+                </p>
+              </div>
+            ) : (
+              <div className="rounded-card bg-surface px-5 py-8 text-center text-body text-label-2">
+                {t("status.noDownloads")}
+              </div>
+            )
           ) : (
-            <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
-              {downloads.downloads.map((item) => {
-                const cleanName = getCleanMediaTitle(item);
-                const baseKey = item.hash || item.name;
-                return (
-                  <AdminDownloadCard
-                    key={baseKey}
-                    download={item}
-                    lang={lang}
-                    blocklisting={Boolean(busyActions[`${baseKey}:blocklist_and_research`])}
-                    resuming={Boolean(busyActions[`${baseKey}:resume_torrent`])}
-                    onBlocklist={() => void handleRemediate(item, "blocklist_and_research")}
-                    onResume={() => void handleRemediate(item, "resume_torrent")}
-                    onAsk={() =>
-                      navigate("/", {
-                        state: {
-                          prompt: item.stuck
-                            ? t("status.askDownloadStuckPrompt", { title: cleanName })
-                            : t("status.askDownloadStatusPrompt", { title: cleanName }),
-                        },
-                      })
-                    }
-                  />
-                );
-              })}
+            <div className="space-y-3">
+              {downloadsDegradedEntries.length > 0 && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-3 rounded-[14px] border border-warning/25 bg-warning/[0.1] px-4 py-3 text-footnote text-label"
+                >
+                  <AlertIcon className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
+                  <p className="min-w-0 flex-1">
+                    {t("status.downloadsPartialWarning", {
+                      services: downloadsDegradedServices,
+                    })}
+                  </p>
+                </div>
+              )}
+              <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+                {downloads.downloads.map((item) => {
+                  const cleanName = getCleanMediaTitle(item);
+                  const baseKey = getDownloadItemKey(item);
+                  return (
+                    <AdminDownloadCard
+                      key={baseKey}
+                      download={item}
+                      lang={lang}
+                      blocklisting={isActionBusy(item, "blocklist_and_research")}
+                      resuming={isActionBusy(item, "resume_torrent")}
+                      onBlocklist={() => void handleRemediate(item, "blocklist_and_research")}
+                      onResume={() => void handleRemediate(item, "resume_torrent")}
+                      onAsk={() =>
+                        navigate("/", {
+                          state: {
+                            prompt: item.stuck
+                              ? t("status.askDownloadStuckPrompt", { title: cleanName })
+                              : t("status.askDownloadStatusPrompt", { title: cleanName }),
+                          },
+                        })
+                      }
+                    />
+                  );
+                })}
+              </div>
             </div>
           )}
         </section>
@@ -618,9 +745,15 @@ function StatCard({
   return (
     <div className="min-w-0 rounded-card bg-surface p-4">
       <p className="break-words text-footnote font-medium text-label-2">{label}</p>
-      <p className={`mt-1 break-words text-title1 font-bold tabular-nums ${tone ?? "text-label"}`}>
-        {value}
-        {unit && <span className="ml-1 text-subhead font-medium text-label-2">{unit}</span>}
+      <p
+        className={`mt-1 flex flex-wrap items-baseline gap-x-1 text-[min(calc(28px*var(--dt,1)),28px)] font-bold leading-[1.21] tracking-[-0.024em] tabular-nums sm:text-title1 ${tone ?? "text-label"}`}
+      >
+        <span className="min-w-0 max-w-full">{value}</span>
+        {unit && (
+          <span className="whitespace-nowrap text-[min(calc(15px*var(--dt,1)),18px)] font-medium leading-[1.333] text-label-2 sm:text-subhead">
+            {unit}
+          </span>
+        )}
       </p>
       {subtext && (
         <p className="mt-0.5 line-clamp-2 break-words text-footnote text-label-3">{subtext}</p>
@@ -658,13 +791,15 @@ function SessionCard({
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             {session.user && (
-              <span className="tag tag-gray font-semibold text-label">{session.user}</span>
+              <span className="tag tag-gray tag-wrap min-w-0 [overflow-wrap:anywhere] font-semibold text-label">
+                {session.user}
+              </span>
             )}
-            <p className="truncate text-body font-semibold text-label">
+            <p className="min-w-0 line-clamp-2 break-words text-body font-semibold text-label">
               {session.title || "Plex"}
             </p>
           </div>
-          <p className="mt-0.5 truncate text-subhead text-label-2">
+          <p className="mt-0.5 break-words text-subhead text-label-2">
             {[
               session.player,
               session.product,
@@ -769,11 +904,8 @@ function AdminDownloadCard({
   const timeLeft = humanTimeLeft(download.eta, lang);
   const cleanTitle = getCleanMediaTitle(download);
   const stuckCopy = isStuck ? getStuckCopy(download.stuck_reason, download.stuck_message) : null;
-  const canBlocklist =
-    download.queue_id != null || download.media_type === "movie" || download.media_type === "show";
-  const canResume =
-    Boolean(download.hash) &&
-    (download.state === "paused" || download.state === "stalled" || isStuck);
+  const blocklistEligible = canBlocklistDownload(download);
+  const resumeEligible = canResumeDownload(download);
 
   return (
     <article
@@ -795,10 +927,10 @@ function AdminDownloadCard({
         </span>
 
         <div className="min-w-0 flex-1">
-          <p className="truncate text-body font-semibold text-label" title={cleanTitle}>
+          <p className="line-clamp-2 break-words text-body font-semibold text-label" title={cleanTitle}>
             {cleanTitle}
           </p>
-          <p className="truncate text-subhead text-label-2">
+          <p className="mt-0.5 break-words text-subhead text-label-2">
             {[
               download.download_speed_human && download.download_speed > 0
                 ? download.download_speed_human
@@ -849,7 +981,7 @@ function AdminDownloadCard({
       )}
 
       <div className="mt-4 flex flex-wrap gap-2 border-t border-sep pt-3">
-        {(isStuck || canBlocklist) && canBlocklist && (
+        {(isStuck || blocklistEligible) && blocklistEligible && (
           <button
             type="button"
             disabled={blocklisting || resuming}
@@ -861,7 +993,7 @@ function AdminDownloadCard({
             <span>{t("admin.ops.blocklistAndResearch")}</span>
           </button>
         )}
-        {canResume && (
+        {resumeEligible && (
           <button
             type="button"
             disabled={resuming || blocklisting}

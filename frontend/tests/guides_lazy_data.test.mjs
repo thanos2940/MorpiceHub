@@ -92,9 +92,19 @@ test("guidesIndex exposes all 5 guides and 13 platform configurations", () => {
     assert.ok(guide.subtitle.el.length > 0);
     assert.ok(guide.subtitle.en.length > 0);
     for (const platform of guide.platforms) {
-      assert.ok(platform.name.el.length > 0);
-      assert.ok(platform.name.en.length > 0);
+      assert.ok(platform.name.el.trim().length > 0);
+      assert.ok(platform.name.en.trim().length > 0);
       assert.ok(platform.stepCount > 0);
+      if (guide.platforms.length > 1) {
+        assert.ok(
+          platform.shortName?.el && platform.shortName.el.trim().length > 0,
+          `${guide.id}/${platform.id} missing non-empty shortName.el`,
+        );
+        assert.ok(
+          platform.shortName?.en && platform.shortName.en.trim().length > 0,
+          `${guide.id}/${platform.id} missing non-empty shortName.en`,
+        );
+      }
     }
   }
 

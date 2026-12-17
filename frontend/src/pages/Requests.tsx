@@ -5,7 +5,7 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useAuth } from "../auth";
 import { usePolling } from "../hooks/usePolling";
 import { useAppConfig } from "../appConfig";
-import { humanEtaLabel } from "../utils/media";
+import { getActiveDownloadSpeed, humanEtaLabel, isIdleDownloadSpeed } from "../utils/media";
 
 import {
   api,
@@ -28,11 +28,12 @@ import {
   ChevronRight,
   ClockIcon,
   DiscordIcon,
+  SendIcon,
   ExternalLinkIcon,
-  FilmIcon,
   HeartIcon,
   MoreHorizontalIcon,
   PlayIcon,
+  RefreshIcon,
   SearchIcon,
   Spinner,
   SubtitlesIcon,
@@ -43,9 +44,11 @@ import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { AnimatedProgress } from "../components/Motion";
 import { BarButton, NavBar } from "../components/NavBar";
+import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { NotifyPrompt } from "../components/Notifications";
+import { Poster } from "../components/Poster";
 import { PullToRefresh } from "../components/PullToRefresh";
-import { FadeImage, RequestCardSkeleton, SearchRowsSkeleton } from "../components/Skeleton";
+import { RequestCardSkeleton, SearchRowsSkeleton } from "../components/Skeleton";
 import { ConfirmSheet, Sheet } from "../components/Sheet";
 import { StuckBanner, StuckReasonBlock } from "../components/StuckNotice";
 import { Toast, type ToastData } from "../components/Toast";
@@ -54,6 +57,27 @@ const POLL_INTERVAL = 10_000;
 const IDLE_POLL_INTERVAL = 45_000;
 const KICKSTART_COOLDOWN_MS = 20_000;
 const POST_KICKSTART_FAST_POLL_MS = 30_000;
+const REQUESTS_PAGE_SIZE = 50;
+
+export function mergeRequestPages(
+  firstPage: UserRequestItem[],
+  olderItems: UserRequestItem[],
+): UserRequestItem[] {
+  if (olderItems.length === 0) return firstPage;
+  const seen = new Set<string>();
+  const merged: UserRequestItem[] = [];
+  for (const item of firstPage) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    merged.push(item);
+  }
+  for (const item of olderItems) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    merged.push(item);
+  }
+  return merged;
+}
 
 type TabKey = "all" | "downloading" | "queued" | "watchlist" | "completed" | "stuck" | "leaving";
 type MediaTypeFilter = "all" | "movie" | "show";
@@ -140,18 +164,6 @@ export function matchSubtitleStatusForCard(
   return hasDone ? "available" : null;
 }
 
-function isIdleDownloadSpeed(speed: string | number | null | undefined): boolean {
-  if (speed == null) return true;
-  if (typeof speed === "number") return !Number.isFinite(speed) || speed <= 0;
-  const trimmed = speed.trim();
-  if (!trimmed) return true;
-  const match = trimmed.match(/^([+-]?\d+(?:\.\d+)?)/);
-  if (match) {
-    return Number(match[1]) <= 0;
-  }
-  return false;
-}
-
 /** A download that has not moved yet: 0% and no transfer speed ("Waiting to start"). */
 export function isIdleDownload(item: UserRequestItem): boolean {
   if (item.status !== "downloading") {
@@ -180,24 +192,6 @@ export function canKickstart(item: UserRequestItem): boolean {
   return false;
 }
 
-function RefreshGlyph({ className = "h-5 w-5" }: { className?: string }) {
-  return (
-    <svg
-      className={className}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.9"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-      <path d="M21 3v6h-6" />
-    </svg>
-  );
-}
-
 export default function RequestsPage() {
   const { t, i18n } = useTranslation();
   const { user } = useAuth();
@@ -209,6 +203,7 @@ export default function RequestsPage() {
   const cachedRequests = peekApiCache<{
     requests: UserRequestItem[];
     quota?: UserQuotaSummary | null;
+    has_more?: boolean;
   }>("/requests/me");
   const cachedLeaving = peekApiCache<{ configured: boolean; items: LeavingSoonItem[] }>(
     "/requests/leaving-soon",
@@ -225,6 +220,11 @@ export default function RequestsPage() {
   const [quota, setQuota] = useState<UserQuotaSummary | null>(
     () => cachedRequests?.quota ?? null,
   );
+  const [hasMore, setHasMore] = useState<boolean>(() => Boolean(cachedRequests?.has_more));
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState(false);
+  const olderRequestsRef = useRef<UserRequestItem[]>([]);
+  const nextOffsetRef = useRef<number>(REQUESTS_PAGE_SIZE);
   const [loading, setLoading] = useState(() => !cachedRequests);
   const [refreshing, setRefreshing] = useState(false);
   const [activeTab, setActiveTab] = useState<TabKey>(() => {
@@ -272,6 +272,15 @@ export default function RequestsPage() {
   const [removingWatchlistKeys, setRemovingWatchlistKeys] = useState<Record<string, boolean>>({});
   const [removedWatchlistKeys, setRemovedWatchlistKeys] = useState<Record<string, boolean>>({});
   const [toast, setToast] = useState<ToastData | null>(null);
+  const mountedRef = useRef(true);
+  const pendingWatchlistDeleteRef = useRef<{ ratingKey: string; title: string } | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const cooldownTimersRef = useRef<Record<string, number>>({});
   const fastPollTimerRef = useRef<number | null>(null);
 
@@ -314,6 +323,12 @@ export default function RequestsPage() {
   // Kept separate from toast: cancel error lives inside the cancel modal
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
+  const [requestsDegraded, setRequestsDegraded] = useState<Record<string, string>>(
+    () => (cachedRequests as { degraded?: Record<string, string> } | undefined)?.degraded ?? {},
+  );
+  const [leavingDegraded, setLeavingDegraded] = useState<Record<string, string>>(
+    () => (cachedLeaving as { degraded?: Record<string, string> } | undefined)?.degraded ?? {},
+  );
 
   // Subtitles badge state
   const [subtitlesConfigured, setSubtitlesConfigured] = useState(
@@ -327,19 +342,28 @@ export default function RequestsPage() {
     const unsubReq = subscribeApiCache<{
       requests: UserRequestItem[];
       quota?: UserQuotaSummary | null;
+      degraded?: Record<string, string>;
+      has_more?: boolean;
     }>("/requests/me", (data) => {
       if (!data) return;
-      setRequests(data.requests);
+      setRequests(mergeRequestPages(data.requests, olderRequestsRef.current));
       setQuota(data.quota ?? null);
+      setRequestsDegraded(data.degraded ?? {});
+      if (olderRequestsRef.current.length === 0) {
+        setHasMore(Boolean(data.has_more));
+        nextOffsetRef.current = REQUESTS_PAGE_SIZE;
+      }
       setLoading(false);
     });
     const unsubLeaving = subscribeApiCache<{
       configured: boolean;
       items: LeavingSoonItem[];
+      degraded?: Record<string, string>;
     }>("/requests/leaving-soon", (data) => {
       if (!data) return;
       setLeavingConfigured(Boolean(data.configured));
       setLeavingItems(data.items ?? []);
+      setLeavingDegraded(data.degraded ?? {});
       setLeavingLoading(false);
     });
     const unsubSubs = subscribeApiCache<{
@@ -386,6 +410,7 @@ export default function RequestsPage() {
       if (signal?.aborted) return;
       setLeavingConfigured(Boolean(res.configured));
       setLeavingItems(res.items ?? []);
+      setLeavingDegraded(res.degraded ?? {});
     } catch (err) {
       if (isAbortError(err)) return;
       /* Leaving Soon is supplementary on the Requests page. */
@@ -400,9 +425,15 @@ export default function RequestsPage() {
     try {
       const res = await api.myRequests(force || signal ? { force, signal } : undefined);
       if (signal?.aborted) return;
-      setRequests(res.requests);
+      setRequests(mergeRequestPages(res.requests, olderRequestsRef.current));
       setQuota(res.quota ?? null);
-      setRemovedWatchlistKeys({});
+      setRequestsDegraded(res.degraded ?? {});
+      if (olderRequestsRef.current.length === 0) {
+        setHasMore(Boolean(res.has_more));
+        nextOffsetRef.current = REQUESTS_PAGE_SIZE;
+      }
+      const pendingKey = pendingWatchlistDeleteRef.current?.ratingKey;
+      setRemovedWatchlistKeys(pendingKey ? { [pendingKey]: true } : {});
       setLoadFailed(false);
     } catch (err) {
       if (isAbortError(err)) return;
@@ -413,6 +444,27 @@ export default function RequestsPage() {
       if (!signal?.aborted) setLoading(false);
     }
   }, []);
+
+  const handleLoadOlder = useCallback(async () => {
+    if (loadingMore || !hasMore) return;
+    setLoadingMore(true);
+    setLoadMoreError(false);
+    const offset = nextOffsetRef.current;
+    try {
+      const res = await api.myRequests({ limit: REQUESTS_PAGE_SIZE, offset });
+      const nextOlder = mergeRequestPages(olderRequestsRef.current, res.requests);
+      olderRequestsRef.current = nextOlder;
+      nextOffsetRef.current = offset + REQUESTS_PAGE_SIZE;
+      setRequests((prev) => mergeRequestPages(prev, res.requests));
+      setHasMore(Boolean(res.has_more));
+    } catch (err) {
+      if (isAbortError(err)) return;
+      console.warn("Could not load older user requests:", err);
+      setLoadMoreError(true);
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [hasMore, loadingMore]);
 
   const refreshAll = useCallback(
     async (force = false) => {
@@ -523,7 +575,9 @@ export default function RequestsPage() {
           controller.signal,
         );
         if (seq !== searchSeqRef.current || controller.signal.aborted) return; // a newer search has started
+        const searchDegraded = Boolean(res.degraded && Object.keys(res.degraded).length > 0);
         setCandidates(res.candidates);
+        setSearchError(searchDegraded);
         setHasSearched(true);
       } catch (err) {
         if (isAbortError(err) || seq !== searchSeqRef.current) return;
@@ -829,29 +883,26 @@ export default function RequestsPage() {
     }
   };
 
-  const handleRemoveWatchlist = useCallback(
-    async (item: RequestItemWithKey, explicitRatingKey?: string | null) => {
-      const ratingKey =
-        explicitRatingKey ||
-        item.rating_key ||
-        (item.id.startsWith("wl-") ? item.id.replace(/^wl-/, "") : "");
-      if (!ratingKey) return;
-      setRemovingWatchlistKeys((prev) => ({ ...prev, [ratingKey]: true }));
-      setToast(null);
+  const commitWatchlistRemove = useCallback(
+    async (ratingKey: string, title: string) => {
+      if (mountedRef.current) {
+        setRemovingWatchlistKeys((prev) => ({ ...prev, [ratingKey]: true }));
+      }
       try {
-        const res = await api.removeWatchlistItem(ratingKey, item.title);
+        const res = await api.removeWatchlistItem(ratingKey, title);
+        if (!mountedRef.current) return;
         if (res.quota !== undefined) {
           setQuota(res.quota ?? null);
         }
         setRemovedWatchlistKeys((prev) => ({ ...prev, [ratingKey]: true }));
-        setToast({
-          id: `wl-rm-${Date.now()}-${ratingKey}`,
-          type: "success",
-          title: t("requests.watchlistRemovedTitle"),
-          message: t("requests.watchlistRemovedToast", { title: item.title }),
-        });
         void fetchMyRequests();
       } catch (err) {
+        if (!mountedRef.current) return;
+        setRemovedWatchlistKeys((prev) => {
+          const next = { ...prev };
+          delete next[ratingKey];
+          return next;
+        });
         const errorCode = err instanceof ApiError ? err.errorCode : undefined;
         const errMsg =
           err instanceof NetworkError
@@ -873,11 +924,72 @@ export default function RequestsPage() {
               : undefined,
         });
       } finally {
-        setRemovingWatchlistKeys((prev) => ({ ...prev, [ratingKey]: false }));
+        if (mountedRef.current) {
+          setRemovingWatchlistKeys((prev) => ({ ...prev, [ratingKey]: false }));
+        }
       }
     },
     [t, fetchMyRequests],
   );
+
+  const flushPendingWatchlistDelete = useCallback(() => {
+    const pending = pendingWatchlistDeleteRef.current;
+    if (!pending) return;
+    pendingWatchlistDeleteRef.current = null;
+    void commitWatchlistRemove(pending.ratingKey, pending.title);
+  }, [commitWatchlistRemove]);
+
+  const flushPendingWatchlistDeleteRef = useRef(flushPendingWatchlistDelete);
+  flushPendingWatchlistDeleteRef.current = flushPendingWatchlistDelete;
+
+  useEffect(() => {
+    return () => {
+      flushPendingWatchlistDeleteRef.current();
+    };
+  }, []);
+
+  const undoWatchlistRemove = useCallback((ratingKey: string) => {
+    const pending = pendingWatchlistDeleteRef.current;
+    if (!pending || pending.ratingKey !== ratingKey) return;
+    pendingWatchlistDeleteRef.current = null;
+    setRemovedWatchlistKeys((prev) => {
+      const next = { ...prev };
+      delete next[ratingKey];
+      return next;
+    });
+    setToast(null);
+  }, []);
+
+  const handleRemoveWatchlist = useCallback(
+    (item: RequestItemWithKey, explicitRatingKey?: string | null) => {
+      const ratingKey =
+        explicitRatingKey ||
+        item.rating_key ||
+        (item.id.startsWith("wl-") ? item.id.replace(/^wl-/, "") : "");
+      if (!ratingKey) return;
+      if (pendingWatchlistDeleteRef.current) {
+        if (pendingWatchlistDeleteRef.current.ratingKey === ratingKey) return;
+        flushPendingWatchlistDelete();
+      }
+      pendingWatchlistDeleteRef.current = { ratingKey, title: item.title };
+      setRemovedWatchlistKeys((prev) => ({ ...prev, [ratingKey]: true }));
+      setToast({
+        id: `wl-rm-${Date.now()}-${ratingKey}`,
+        type: "info",
+        title: t("requests.watchlistRemovedTitle"),
+        message: t("requests.watchlistRemovedToast", { title: item.title }),
+        durationMs: 5000,
+        undoLabel: t("common.undo"),
+        onUndo: () => undoWatchlistRemove(ratingKey),
+      });
+    },
+    [flushPendingWatchlistDelete, t, undoWatchlistRemove],
+  );
+
+  const handleToastClose = useCallback(() => {
+    flushPendingWatchlistDelete();
+    setToast(null);
+  }, [flushPendingWatchlistDelete]);
 
   // Index watchlist rating_keys from `quota.watchlist_items` / `quota.pending_items`
   // so completed or held audit items on the user's watchlist can also be removed in 1 tap.
@@ -913,6 +1025,10 @@ export default function RequestsPage() {
     const seenTitles = new Set<string>();
 
     for (const r of requests) {
+      const rawKey =
+        (r as RequestItemWithKey).rating_key?.trim() ||
+        (r.id.startsWith("wl-") ? r.id.replace(/^wl-/, "").trim() : "");
+      if (rawKey && removedWatchlistKeys[rawKey]) continue;
       const rk = resolveRatingKey(r);
       const isWatchlisted = r.id.startsWith("wl-") || Boolean(rk);
       const isHeld = Boolean(r.held_reason);
@@ -1001,15 +1117,18 @@ export default function RequestsPage() {
   // Filter requests according to tab
   const filteredRequests = useMemo<RequestItemWithKey[]>(() => {
     if (activeTab === "watchlist") return watchlistHeldItems;
-    if (activeTab === "all") return requests;
-    if (activeTab === "stuck") return stuckRequests;
+    const isHiddenWatchlist = (r: UserRequestItem) =>
+      r.id.startsWith("wl-") && Boolean(removedWatchlistKeys[r.id.replace(/^wl-/, "").trim()]);
+    if (activeTab === "all") return requests.filter((r) => !isHiddenWatchlist(r));
+    if (activeTab === "stuck") return stuckRequests.filter((r) => !isHiddenWatchlist(r));
     return requests.filter((r) => {
+      if (isHiddenWatchlist(r)) return false;
       if (activeTab === "downloading") return r.status === "downloading";
       if (activeTab === "queued") return r.status === "queued";
       if (activeTab === "completed") return r.status === "completed";
       return true;
     });
-  }, [requests, watchlistHeldItems, activeTab, stuckRequests]);
+  }, [requests, watchlistHeldItems, activeTab, stuckRequests, removedWatchlistKeys]);
 
   // A stuck request is the one thing on this page nobody can resolve by
   // waiting, so it gets its own tab and a summary the owner can act on.
@@ -1019,6 +1138,26 @@ export default function RequestsPage() {
       : t("requests.stuckSummary", {
           titles: stuckRequests.map((r) => r.title).join(", "),
         });
+
+  const formatDegradedServices = (map: Record<string, string>) => {
+    const labels: Record<string, string> = {
+      qbittorrent: "qBittorrent",
+      radarr: "Radarr",
+      sonarr: "Sonarr",
+      pulsarr: "Pulsarr",
+      plex: "Plex",
+      plex_discover: "Plex Discover",
+      maintainerr: "Maintainerr",
+      downloads: "Downloads",
+      availability: "Library",
+    };
+    return Object.keys(map)
+      .map((k) => labels[k.toLowerCase()] ?? (k.charAt(0).toUpperCase() + k.slice(1)))
+      .join(", ");
+  };
+  const hasRequestsDegraded = Object.keys(requestsDegraded).length > 0;
+  const hasLeavingDegraded = Object.keys(leavingDegraded).length > 0;
+  const requestsDegradedServices = formatDegradedServices(requestsDegraded);
 
   const tabs: { key: TabKey; label: string; count: number; live?: boolean }[] = [
     { key: "all", label: t("requests.tabs.all"), count: requests.length },
@@ -1034,7 +1173,7 @@ export default function RequestsPage() {
     ...(stuckRequests.length > 0
       ? [{ key: "stuck" as const, label: t("requests.tabs.stuck"), count: stuckRequests.length }]
       : []),
-    ...(leavingConfigured && (leavingItems.length > 0 || activeTab === "leaving")
+    ...(leavingConfigured && (leavingItems.length > 0 || hasLeavingDegraded || activeTab === "leaving")
       ? [{ key: "leaving" as const, label: t("requests.tabs.leaving"), count: leavingItems.length }]
       : []),
   ];
@@ -1046,35 +1185,8 @@ export default function RequestsPage() {
     !loading &&
     (requests.length > 0 ||
       watchlistHeldItems.length > 0 ||
-      (leavingConfigured && leavingItems.length > 0) ||
+      (leavingConfigured && (leavingItems.length > 0 || hasLeavingDegraded)) ||
       activeTab !== "all");
-
-  const tabsScrollRef = useRef<HTMLDivElement | null>(null);
-  const [tabsScrollCue, setTabsScrollCue] = useState({ left: false, right: false });
-
-  const updateTabsScrollCue = useCallback(() => {
-    const el = tabsScrollRef.current;
-    if (!el) return;
-    const left = el.scrollLeft > 2;
-    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
-    setTabsScrollCue((prev) =>
-      prev.left === left && prev.right === right ? prev : { left, right },
-    );
-  }, []);
-
-  useEffect(() => {
-    updateTabsScrollCue();
-    const el = tabsScrollRef.current;
-    if (!el) return;
-    if (typeof ResizeObserver === "undefined") {
-      window.addEventListener("resize", updateTabsScrollCue);
-      return () => window.removeEventListener("resize", updateTabsScrollCue);
-    }
-    const ro = new ResizeObserver(() => updateTabsScrollCue());
-    ro.observe(el);
-    return () => ro.disconnect();
-  // The strip unmounts while searching or when hidden, so re-attach on return.
-  }, [updateTabsScrollCue, tabs.length, lang, showFilters, searchActive]);
 
   const hasQuotaLimits = Boolean(
     quota &&
@@ -1135,7 +1247,7 @@ export default function RequestsPage() {
             label={t("requests.refresh")}
             onClick={() => void handleManualRefresh()}
           >
-            <RefreshGlyph className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
+            <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
           </BarButton>
         }
       >
@@ -1207,7 +1319,7 @@ export default function RequestsPage() {
             </div>
 
             {candidates.length > 0 ? (
-              <ul className="group-list stagger">
+              <ul className="group-list">
                 {candidates.map((c) => {
                   const isRequesting = Boolean(requestingKeys[c.rating_key]);
                   const existingStatus = requestStatusByNorm.get(normalizeTitleKey(c.title));
@@ -1303,50 +1415,32 @@ export default function RequestsPage() {
           <>
             {/* Filters */}
             {showFilters && (
-              <div className="relative -mx-5 sm:-mx-6 lg:-mx-8">
-                <div
-                  ref={tabsScrollRef}
-                  onScroll={updateTabsScrollCue}
-                  className="flex gap-2 overflow-x-auto px-5 pb-1 scrollbar-none sm:px-6 lg:px-8"
-                >
-                  {tabs.map((tab) => (
-                    <button
-                      key={tab.key}
-                      type="button"
-                      aria-pressed={activeTab === tab.key}
-                      onClick={() => selectTab(tab.key)}
-                      className="pill"
-                    >
-                      {tab.live && (
-                        <span className="relative flex h-2 w-2">
-                          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-accent opacity-70" />
-                          <span className="relative inline-flex h-2 w-2 rounded-full bg-accent" />
-                        </span>
-                      )}
-                      <span>{tab.label}</span>
-                      <span
-                        className={`tabular-nums font-normal ${
-                          activeTab === tab.key ? "" : "text-label-3"
-                        }`}
-                      >
-                        {tab.count}
+              <ScrollFadeStrip scrollClassName="pb-1">
+                {tabs.map((tab) => (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    aria-pressed={activeTab === tab.key}
+                    onClick={() => selectTab(tab.key)}
+                    className="pill"
+                  >
+                    {tab.live && (
+                      <span className="relative flex h-2 w-2">
+                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-accent opacity-70" />
+                        <span className="relative inline-flex h-2 w-2 rounded-full bg-accent" />
                       </span>
-                    </button>
-                  ))}
-                </div>
-                <div
-                  aria-hidden="true"
-                  className={`pointer-events-none absolute inset-y-0 left-0 w-10 bg-gradient-to-r from-canvas via-canvas/80 to-transparent transition-opacity duration-200 ${
-                    tabsScrollCue.left ? "opacity-100" : "opacity-0"
-                  }`}
-                />
-                <div
-                  aria-hidden="true"
-                  className={`pointer-events-none absolute inset-y-0 right-0 w-10 bg-gradient-to-l from-canvas via-canvas/80 to-transparent transition-opacity duration-200 ${
-                    tabsScrollCue.right ? "opacity-100" : "opacity-0"
-                  }`}
-                />
-              </div>
+                    )}
+                    <span>{tab.label}</span>
+                    <span
+                      className={`tabular-nums font-normal ${
+                        activeTab === tab.key ? "" : "text-label-3"
+                      }`}
+                    >
+                      {tab.count}
+                    </span>
+                  </button>
+                ))}
+              </ScrollFadeStrip>
             )}
 
             <div className="mt-5">
@@ -1358,8 +1452,14 @@ export default function RequestsPage() {
                   <RequestCardSkeleton />
                 ) : leavingItems.length > 0 ? (
                   <div className="space-y-4">
+                    {hasLeavingDegraded && (
+                      <InlineErrorBanner
+                        message={t("requests.leavingDegradedWarning")}
+                        onRetry={() => void fetchLeavingSoon(true)}
+                      />
+                    )}
                     <p className="text-subhead text-label-2">{t("requests.leavingSoonBlurb")}</p>
-                    <div className="stagger grid grid-cols-1 gap-3 md:grid-cols-2">
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                       {leavingItems.map((item) => {
                         const key = `${item.collection_id}:${item.media_server_id}`;
                         return (
@@ -1373,6 +1473,11 @@ export default function RequestsPage() {
                       })}
                     </div>
                   </div>
+                ) : hasLeavingDegraded ? (
+                  <InlineErrorBanner
+                    message={t("requests.leavingDegradedWarning")}
+                    onRetry={() => void fetchLeavingSoon(true)}
+                  />
                 ) : (
                   <EmptyState
                     icon={<ClockIcon className="h-7 w-7" />}
@@ -1396,7 +1501,16 @@ export default function RequestsPage() {
                   {loadFailed && requests.length > 0 && (
                     <InlineErrorBanner
                       message={t("requests.loadFailed")}
-                      onRetry={() => void fetchMyRequests()}
+                      onRetry={() => void fetchMyRequests(true)}
+                      className="mb-4"
+                    />
+                  )}
+                  {!loadFailed && hasRequestsDegraded && (
+                    <InlineErrorBanner
+                      message={t("requests.degradedWarning", {
+                        services: requestsDegradedServices,
+                      })}
+                      onRetry={() => void fetchMyRequests(true)}
                       className="mb-4"
                     />
                   )}
@@ -1414,7 +1528,7 @@ export default function RequestsPage() {
                         variant="requests"
                         show={requests.some((r) => ["downloading", "queued", "stuck"].includes(r.status))}
                       />
-                      <div className="stagger grid grid-cols-1 gap-3 md:grid-cols-2">
+                      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                         {filteredRequests.map((item) => {
                           const rk = resolveRatingKey(item);
                           const subBadge = matchSubtitleStatusForCard(item, subtitleIndex);
@@ -1437,6 +1551,28 @@ export default function RequestsPage() {
                           );
                         })}
                       </div>
+                      {hasMore && activeTab !== "watchlist" && (
+                        <div className="mt-4 flex flex-col items-center gap-2">
+                          {loadMoreError && (
+                            <p className="text-footnote text-tint-amber">{t("requests.loadOlderFailed")}</p>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void handleLoadOlder()}
+                            disabled={loadingMore}
+                            className="btn btn-gray min-w-[200px]"
+                          >
+                            {loadingMore ? (
+                              <span className="inline-flex items-center gap-2">
+                                <Spinner className="h-4 w-4" />
+                                {t("requests.loadingOlder")}
+                              </span>
+                            ) : (
+                              t("requests.loadOlder")
+                            )}
+                          </button>
+                        </div>
+                      )}
                     </>
                   ) : loadFailed && requests.length === 0 ? (
                     /* A failed load is not an empty list — say which one it is. */
@@ -1448,14 +1584,14 @@ export default function RequestsPage() {
                       action={
                         <button
                           type="button"
-                          onClick={() => void fetchMyRequests()}
+                          onClick={() => void fetchMyRequests(true)}
                           className="btn btn-gray"
                         >
                           {t("common.retry")}
                         </button>
                       }
                     />
-                  ) : (
+                  ) : hasRequestsDegraded && requests.length === 0 ? null : (
                     <EmptyState
                       icon={<BookmarkIcon className="h-7 w-7" />}
                       title={
@@ -1531,18 +1667,8 @@ export default function RequestsPage() {
       />
 
       {/* Floating Viewport-Sticky Toast Notification */}
-      <Toast toast={toast} showDiagnostics={isAdmin} onClose={() => setToast(null)} />
+      <Toast toast={toast} showDiagnostics={isAdmin} onClose={handleToastClose} />
     </div>
-  );
-}
-
-function Poster({ src, alt, className }: { src: string | null; alt: string; className: string }) {
-  return src ? (
-    <FadeImage src={src} alt={alt} className={`${className} ring-1 ring-white/10`} />
-  ) : (
-    <span className={`${className} flex shrink-0 items-center justify-center bg-fill-2 text-label-3`}>
-      <FilmIcon className="h-6 w-6" />
-    </span>
   );
 }
 
@@ -1554,7 +1680,7 @@ const STATUS_TAG: Record<UserRequestItem["status"], string> = {
   cancelled: "tag-red",
 };
 
-const RequestCard = memo(function RequestCard({
+export const RequestCard = memo(function RequestCard({
   item,
   ratingKey,
   lang,
@@ -1583,7 +1709,11 @@ const RequestCard = memo(function RequestCard({
 }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const { owner_name: owner, discord_invite_url: discordInvite } = useAppConfig();
+  const {
+    owner_name: owner,
+    discord_invite_url: discordInvite,
+    discord_configured: discordConfigured,
+  } = useAppConfig();
   const [actionsOpen, setActionsOpen] = useState(false);
   const isDownloading = item.status === "downloading";
   const isIdle = isIdleDownload(item);
@@ -1594,6 +1724,7 @@ const RequestCard = memo(function RequestCard({
   const isQueued = item.status === "queued";
   const showUnmonitoredNote = item.monitored === false && !isCompleted && !isCancelled;
   const eta = humanEtaLabel(item.eta, lang);
+  const activeSpeed = getActiveDownloadSpeed(item.download_speed);
   const progress = Math.max(0, Math.min(100, Number(item.progress || 0)));
   const showSyncingHint = !item.in_library && !isCompleted && !isCancelled && !item.held_reason;
   const showSubtitlesAction =
@@ -1604,15 +1735,17 @@ const RequestCard = memo(function RequestCard({
   const showAskAssistant = Boolean(item.held_reason) || isQueued;
   const showRemoveWatchlist = Boolean(isCompleted && ratingKey);
   const showCancel = !isCompleted && !isCancelled;
+  const needsOwner = Boolean(item.needs_owner);
   const canSearchNow = canKickstart(item);
   const stuckSummary = t("requests.stuckCardSummary", { title: item.title });
+  const showDiscordEscalation = needsOwner && Boolean(discordInvite);
   const hasStuckOverflow =
-    canSearchNow ||
-    Boolean(discordInvite) ||
+    showDiscordEscalation ||
     showCancel ||
     showRemoveWatchlist ||
     showSubtitlesAction ||
     showPlexLink;
+  const hasStuckActions = needsOwner || canSearchNow || hasStuckOverflow;
 
   const subtitlesDeepLink = `/subtitles?title=${encodeURIComponent(item.title)}&type=${encodeURIComponent(
     item.media_type === "movie" ? "movie" : "show",
@@ -1684,7 +1817,7 @@ const RequestCard = memo(function RequestCard({
             {subBadge === "available" && (
               <span className="tag tag-green">{t("requests.subtitlesReadyBadge")}</span>
             )}
-            {item.monitored === false && (
+            {showUnmonitoredNote && (
               <span className="tag tag-gray">{t("requests.unmonitored")}</span>
             )}
             {item.held_reason && (
@@ -1713,8 +1846,8 @@ const RequestCard = memo(function RequestCard({
                 : eta
                   ? t("now.timeLeft", { time: eta })
                   : t("requests.status.downloading")}
-              {item.download_speed && (
-                <span className="tabular-nums text-label-3"> · {item.download_speed}</span>
+              {activeSpeed && (
+                <span className="tabular-nums text-label-3"> · {activeSpeed}</span>
               )}
             </span>
             <span className="shrink-0 font-semibold tabular-nums text-label">
@@ -1780,29 +1913,57 @@ const RequestCard = memo(function RequestCard({
             summary={stuckSummary}
             hideActions
           />
-          <div className="mt-4 flex flex-wrap items-stretch gap-2 border-t border-sep pt-3">
-            <button
-              type="button"
-              onClick={() => navigate("/", { state: { escalate: stuckSummary } })}
-              className="btn btn-filled btn-wrap min-w-[180px] flex-1 px-4"
-            >
-              <DiscordIcon className="h-4 w-4 shrink-0" />
-              <span>{t("status.stuck.reportInApp", { owner })}</span>
-            </button>
-            {hasStuckOverflow && (
-              <button
-                type="button"
-                onClick={() => setActionsOpen(true)}
-                aria-haspopup="dialog"
-                aria-expanded={actionsOpen}
-                aria-label={`${t("common.moreActions")} — ${item.title}`}
-                className="btn btn-gray btn-wrap flex-1 px-4 sm:flex-none"
-              >
-                <MoreHorizontalIcon className="h-4 w-4 shrink-0" />
-                <span>{t("common.moreActions")}</span>
-              </button>
-            )}
-          </div>
+          {hasStuckActions && (
+            <div className="mt-4 flex flex-wrap items-stretch gap-2 border-t border-sep pt-3">
+              {needsOwner && (
+                <button
+                  type="button"
+                  onClick={() => navigate("/", { state: { escalate: stuckSummary } })}
+                  className="btn btn-filled btn-wrap min-w-[180px] flex-1 px-4"
+                >
+                  {discordConfigured ? (
+                    <DiscordIcon className="h-4 w-4 shrink-0" />
+                  ) : (
+                    <SendIcon className="h-4 w-4 shrink-0" />
+                  )}
+                  <span>{t("status.stuck.reportInApp", { owner })}</span>
+                </button>
+              )}
+              {!needsOwner && canSearchNow && (
+                <button
+                  type="button"
+                  disabled={searchingNow || kickstartCooldown}
+                  onClick={() => onSearchNow(item, ratingKey)}
+                  aria-label={`${t("requests.searchNow")} — ${item.title}`}
+                  className="btn btn-filled btn-wrap min-w-[180px] flex-1 px-4"
+                >
+                  {searchingNow ? (
+                    <Spinner className="h-4 w-4 shrink-0" />
+                  ) : kickstartCooldown ? (
+                    <CheckIcon className="h-4 w-4 shrink-0" />
+                  ) : (
+                    <SearchIcon className="h-4 w-4 shrink-0" />
+                  )}
+                  <span>
+                    {kickstartCooldown ? t("requests.searchDispatched") : t("requests.searchNow")}
+                  </span>
+                </button>
+              )}
+              {hasStuckOverflow && (
+                <button
+                  type="button"
+                  onClick={() => setActionsOpen(true)}
+                  aria-haspopup="dialog"
+                  aria-expanded={actionsOpen}
+                  aria-label={`${t("common.moreActions")} — ${item.title}`}
+                  className="btn btn-gray btn-wrap flex-1 px-4 sm:flex-none"
+                >
+                  <MoreHorizontalIcon className="h-4 w-4 shrink-0" />
+                  <span>{t("common.moreActions")}</span>
+                </button>
+              )}
+            </div>
+          )}
           {hasStuckOverflow && (
             <Sheet
               open={actionsOpen}
@@ -1810,28 +1971,6 @@ const RequestCard = memo(function RequestCard({
               title={t("common.actionsSheetTitle", { title: item.title })}
             >
               <div className="flex flex-col gap-2.5 pt-1">
-                {canSearchNow && (
-                  <button
-                    type="button"
-                    disabled={searchingNow || kickstartCooldown}
-                    onClick={() => {
-                      setActionsOpen(false);
-                      onSearchNow(item, ratingKey);
-                    }}
-                    className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
-                  >
-                    {searchingNow ? (
-                      <Spinner className="h-4 w-4 shrink-0" />
-                    ) : kickstartCooldown ? (
-                      <CheckIcon className="h-4 w-4 shrink-0 text-positive" />
-                    ) : (
-                      <SearchIcon className="h-4 w-4 shrink-0 text-label-2" />
-                    )}
-                    <span>
-                      {kickstartCooldown ? t("requests.searchDispatched") : t("requests.searchNow")}
-                    </span>
-                  </button>
-                )}
                 {showPlexLink && (
                   <a
                     href={item.plex_url!}
@@ -1857,9 +1996,9 @@ const RequestCard = memo(function RequestCard({
                     </span>
                   </Link>
                 )}
-                {discordInvite && (
+                {showDiscordEscalation && (
                   <a
-                    href={discordInvite}
+                    href={discordInvite!}
                     target="_blank"
                     rel="noreferrer noopener"
                     onClick={() => setActionsOpen(false)}

@@ -23,8 +23,10 @@ import {
   ChevronLeft,
   ChevronRight,
   DiscordIcon,
+  SendIcon,
   GuideIcon,
   InfoIcon,
+  LinkIcon,
   MonitorIcon,
   PhoneIcon,
   ShareIcon,
@@ -34,6 +36,8 @@ import {
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { BrandMark } from "../components/Layout";
 import { BarButton, NavBar } from "../components/NavBar";
+import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
+import { Toast, type ToastData } from "../components/Toast";
 import {
   getGuideIndexById,
   guidesIndex,
@@ -82,17 +86,20 @@ function PlatformIcon({ icon, className }: { icon: string; className: string }) 
 }
 
 /** Fixed-height placeholder matching DeviceFrame bezels to prevent layout shift. */
-function DeviceFramePlaceholder({ deviceType }: { deviceType: DeviceType }) {
+export function DeviceFramePlaceholder({ deviceType }: { deviceType: DeviceType }) {
+  const { t } = useTranslation();
+  const loadingLabel = t("guides.loadingPreview");
+
   if (deviceType === "mobile") {
     return (
       <div
         role="status"
-        aria-label="Loading preview"
+        aria-label={loadingLabel}
         className="flex w-full justify-center select-none"
       >
         <div className="w-full max-w-[304px]">
-          <div className="mx-auto min-h-[420px] rounded-[36px] border-[2.5px] border-white/[0.1] bg-[#0D0F12] p-2 shadow-2xl shadow-black/50">
-            <div className="h-[396px] w-full rounded-[28px] border border-white/[0.06] bg-[#181A1C] p-4">
+          <div className="mx-auto min-h-[420px] rounded-[36px] border-[2.5px] border-sep bg-canvas p-2 shadow-2xl shadow-black/50">
+            <div className="h-[396px] w-full rounded-[28px] border border-sep bg-surface-solid p-4">
               <div className="skeleton mx-auto h-3 w-16 rounded-full" />
               <div className="skeleton mt-6 h-4 w-3/4" />
               <div className="skeleton mt-3 h-3 w-1/2" />
@@ -108,12 +115,12 @@ function DeviceFramePlaceholder({ deviceType }: { deviceType: DeviceType }) {
   return (
     <div
       role="status"
-      aria-label="Loading preview"
+      aria-label={loadingLabel}
       className="flex w-full justify-center select-none"
     >
       <div className="w-full max-w-xl">
-        <div className="mx-auto min-h-[268px] sm:min-h-[312px] rounded-2xl sm:rounded-3xl border border-white/[0.1] bg-[#0D0F12] p-2 sm:p-2.5 shadow-2xl shadow-black/50">
-          <div className="flex min-h-[225px] sm:min-h-[268px] w-full flex-col justify-between rounded-xl sm:rounded-2xl border border-white/[0.06] bg-[#181A1C] p-4">
+        <div className="mx-auto min-h-[268px] sm:min-h-[312px] rounded-2xl sm:rounded-3xl border border-sep bg-canvas p-2 sm:p-2.5 shadow-2xl shadow-black/50">
+          <div className="flex min-h-[225px] sm:min-h-[268px] w-full flex-col justify-between rounded-xl sm:rounded-2xl border border-sep bg-surface-solid p-4">
             <div className="flex items-center justify-between gap-3">
               <div className="skeleton h-3.5 w-24" />
               <div className="skeleton h-3.5 w-16" />
@@ -180,6 +187,22 @@ class DeviceFrameErrorBoundary extends Component<
   }
 }
 
+/** Clamp a 1-based `?step=<n>` query param to a valid 0-based step index. */
+export function parseStepParam(raw: string | null, totalSteps: number): number {
+  const maxIndex = Math.max(0, totalSteps - 1);
+  if (!raw || maxIndex === 0) return 0;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return 0;
+  return Math.min(parsed - 1, maxIndex);
+}
+
+/** Back destination from a guide walkthrough: Step 2 for multi-platform guides, Step 1 otherwise. */
+export function getGuideBackTarget(
+  guide: Pick<GuideIndexItem, "id" | "platforms">,
+): string {
+  return guide.platforms.length > 1 ? `/guides?issue=${guide.id}` : "/guides";
+}
+
 /** Scroll whichever pane this page lives in back to its top. */
 function scrollPaneToTop(from: HTMLElement | null) {
   from?.closest(".overflow-y-auto")?.scrollTo({ top: 0 });
@@ -188,20 +211,20 @@ function scrollPaneToTop(from: HTMLElement | null) {
 export default function GuidesPage() {
   const { t, i18n } = useTranslation();
   const { user, setLocale } = useAuth();
+  const { owner_name: owner, discord_invite_url: discordInviteUrl } = useAppConfig();
   const { guideId } = useParams();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const rootRef = useRef<HTMLDivElement>(null);
-
-  // Wizard state for /guides
-  const [wizardStep, setWizardStep] = useState<"issue" | "device">("issue");
-  const [selectedGuideId, setSelectedGuideId] = useState<string | null>(null);
 
   const lang = (i18n.language === "el" ? "el" : "en") as GuideLang;
 
-  // Tapping the Help tab again goes back to the list of issues.
+  // Tapping the Help tab again resets /guides?issue=<guideId> (or a deep guide) back to /guides.
   useTabReselect("/guides", () => {
-    setWizardStep("issue");
-    setSelectedGuideId(null);
+    if (guideId || searchParams.has("issue")) {
+      navigate("/guides");
+    }
+    scrollPaneToTop(rootRef.current);
   });
 
   // Check if current guideId matches our structured guides index synchronously
@@ -210,10 +233,12 @@ export default function GuidesPage() {
     [guideId],
   );
 
-  const wizardSelectedGuide = useMemo<GuideIndexItem | undefined>(
-    () => getGuideIndexById(selectedGuideId ?? undefined),
-    [selectedGuideId],
-  );
+  // Wizard Step 2 selection synced via ?issue=<guideId>
+  const issueParam = searchParams.get("issue");
+  const wizardSelectedGuide = useMemo<GuideIndexItem | undefined>(() => {
+    const found = getGuideIndexById(issueParam ?? undefined);
+    return found && found.platforms.length > 1 ? found : undefined;
+  }, [issueParam]);
 
   // Signed-out visitors have no tab bar, only the home indicator to clear.
   const pageClass = user ? "pb-tabbar" : "pb-[calc(var(--safe-bottom)+32px)]";
@@ -259,7 +284,7 @@ export default function GuidesPage() {
   // ==========================================
   // STEP 2 OF WIZARD: CHOOSE DEVICE
   // ==========================================
-  if (wizardStep === "device" && wizardSelectedGuide) {
+  if (wizardSelectedGuide) {
     return (
       <div ref={rootRef} className={`${pageClass} animate-push-in`}>
         <NavBar
@@ -268,7 +293,7 @@ export default function GuidesPage() {
           back={{
             label: t("nav.guides"),
             onClick: () => {
-              setWizardStep("issue");
+              setSearchParams({});
               scrollPaneToTop(rootRef.current);
             },
           }}
@@ -323,7 +348,7 @@ export default function GuidesPage() {
         <p className="mt-1 text-body text-label-2">{t("guides.wizardStep1Sub")}</p>
       </NavBar>
 
-      <div className="stagger mx-auto w-full max-w-3xl space-y-8 px-5 sm:px-6 lg:px-8">
+      <div className="mx-auto w-full max-w-3xl space-y-8 px-5 sm:px-6 lg:px-8">
         <section>
           <h2 className="group-header">{t("guides.wizardStep1Title")}</h2>
           <div className="group-list group-list-icons">
@@ -337,8 +362,7 @@ export default function GuidesPage() {
                   if (guide.platforms.length === 1) {
                     navigate(`/guides/${guide.id}?device=${guide.platforms[0].id}`);
                   } else {
-                    setSelectedGuideId(guide.id);
-                    setWizardStep("device");
+                    setSearchParams({ issue: guide.id });
                     scrollPaneToTop(rootRef.current);
                   }
                 }}
@@ -359,8 +383,8 @@ export default function GuidesPage() {
           </div>
         </section>
 
-        {/* The assistant is the fallback for anything a guide doesn't cover. */}
-        {user && (
+        {/* The assistant is the fallback for signed-in users; guests get Discord + Sign in recovery. */}
+        {user ? (
           <section className="group-list group-list-icons">
             <Link to="/" className="row row-press py-3">
               <span className="icon-tile tile-orange">
@@ -377,6 +401,8 @@ export default function GuidesPage() {
               <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
             </Link>
           </section>
+        ) : (
+          <GuestHelpSection owner={owner} discordInviteUrl={discordInviteUrl} />
         )}
       </div>
     </div>
@@ -421,6 +447,61 @@ function GuestActions({
   );
 }
 
+/** Signed-out recovery actions: Discord invite (when configured) and Sign in with Plex. */
+function GuestHelpSection({
+  owner,
+  discordInviteUrl,
+}: {
+  owner: string;
+  discordInviteUrl: string | null;
+}) {
+  const { t } = useTranslation();
+  const discordUrl = discordInviteUrl?.trim() || null;
+
+  return (
+    <section>
+      <h2 className="group-header">{t("guides.stillTrouble")}</h2>
+      <div className="group-list group-list-icons">
+        {discordUrl && (
+          <a
+            href={discordUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="row row-press py-3"
+          >
+            <span className="icon-tile tile-violet">
+              <DiscordIcon className="h-[18px] w-[18px]" />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block text-body font-medium text-label">
+                {t("guides.guestDiscordTitle", { owner })}
+              </span>
+              <span className="mt-0.5 block text-subhead text-label-2">
+                {t("guides.guestDiscordSub")}
+              </span>
+            </span>
+            <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
+          </a>
+        )}
+        <Link to="/" className="row row-press py-3">
+          <span className="icon-tile tile-orange">
+            <ChatIcon className="h-[18px] w-[18px] [stroke-width:2]" />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-body font-medium text-label">
+              {t("guides.guestSignInTitle")}
+            </span>
+            <span className="mt-0.5 block text-subhead text-label-2">
+              {t("guides.guestSignInSub")}
+            </span>
+          </span>
+          <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
+        </Link>
+      </div>
+    </section>
+  );
+}
+
 /**
  * Focused, Non-Overwhelming One-Step-at-a-Time Walkthrough
  */
@@ -440,25 +521,30 @@ function InteractiveGuideViewer({
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { t } = useTranslation();
-  const { owner_name: owner } = useAppConfig();
+  const {
+    owner_name: owner,
+    discord_invite_url: discordInviteUrl,
+    discord_configured: discordConfigured,
+  } = useAppConfig();
 
-  // Pick initial platform from URL ?device=... if present and valid
-  const initialDeviceParam = searchParams.get("device");
-  const defaultPlatformId = useMemo(() => {
-    if (initialDeviceParam && guide.platforms.some((p) => p.id === initialDeviceParam)) {
-      return initialDeviceParam;
+  // Derive active platform from URL ?device=... if present and valid
+  const deviceParam = searchParams.get("device");
+  const stepParam = searchParams.get("step");
+  const platformId = useMemo(() => {
+    if (deviceParam && guide.platforms.some((p) => p.id === deviceParam)) {
+      return deviceParam;
     }
     return guide.platforms[0].id;
-  }, [guide.platforms, initialDeviceParam]);
-
-  // Selected platform tab
-  const [platformId, setPlatformId] = useState<string>(defaultPlatformId);
-
-  // Active step index (0-based) for the current platform
-  const [activeStepIndex, setActiveStepIndex] = useState(0);
+  }, [guide.platforms, deviceParam]);
 
   // Celebration state when user completes the guide
   const [showCelebration, setShowCelebration] = useState(false);
+
+  // Copy-link feedback state
+  const [copied, setCopied] = useState(false);
+  const [toast, setToast] = useState<ToastData | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const viewerRef = useRef<HTMLDivElement>(null);
 
   // Collapsible explanation toggle
   const [showWhy, setShowWhy] = useState(false);
@@ -468,6 +554,14 @@ function InteractiveGuideViewer({
   const [loadedContent, setLoadedContent] = useState<LocalizedGuideContent | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [reloadToken, setReloadToken] = useState(0);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -489,14 +583,10 @@ function InteractiveGuideViewer({
     };
   }, [guide.id, lang, reloadToken]);
 
-  // Sync state if device query param changes
+  // Reset celebration when switching platforms
   useEffect(() => {
-    if (initialDeviceParam && guide.platforms.some((p) => p.id === initialDeviceParam)) {
-      setPlatformId(initialDeviceParam);
-      setActiveStepIndex(0);
-      setShowCelebration(false);
-    }
-  }, [initialDeviceParam, guide.platforms]);
+    setShowCelebration(false);
+  }, [platformId]);
 
   const activePlatformIndex = useMemo(() => {
     return guide.platforms.find((p) => p.id === platformId) || guide.platforms[0];
@@ -517,40 +607,92 @@ function InteractiveGuideViewer({
   }, [activeContent, activePlatformIndex.id]);
 
   const totalSteps = activePlatformContent?.steps.length ?? activePlatformIndex.stepCount;
-  const safeStepIndex = Math.min(activeStepIndex, Math.max(0, totalSteps - 1));
+  const safeStepIndex = parseStepParam(stepParam, totalSteps);
   const currentStep = activePlatformContent
     ? activePlatformContent.steps[safeStepIndex] || activePlatformContent.steps[0]
     : null;
   const isLast = safeStepIndex === totalSteps - 1;
 
-  // The system share sheet, so a guide can go straight to whoever needs it
-  // (Messages, Viber, WhatsApp) with the right device already picked.
+  const goToStep = (nextIndex: number) => {
+    const clamped = Math.max(0, Math.min(totalSteps - 1, nextIndex));
+    setSearchParams(
+      { device: activePlatformIndex.id, step: String(clamped + 1) },
+      { replace: true },
+    );
+  };
+
+  // Use native Web Share sheet when available, otherwise copy the link with confirmation feedback.
   const canShare = typeof navigator !== "undefined" && typeof navigator.share === "function";
   const share = async () => {
+    if (canShare) {
+      try {
+        await navigator.share({
+          title: guide.title[lang],
+          text: guide.subtitle[lang],
+          url: window.location.href,
+        });
+      } catch {
+        /* dismissed */
+      }
+      return;
+    }
+
     try {
-      await navigator.share({
-        title: guide.title[lang],
-        text: guide.subtitle[lang],
-        url: window.location.href,
+      if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+        throw new Error("Clipboard API unavailable");
+      }
+      await navigator.clipboard.writeText(window.location.href);
+      setCopied(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopied(false);
+        copyTimerRef.current = null;
+      }, 2000);
+      setToast({
+        id: `guide-copy-${Date.now()}`,
+        type: "success",
+        title: t("guides.linkCopied"),
+        message: t("guides.linkCopiedBody"),
+        durationMs: 2500,
       });
     } catch {
-      /* dismissed */
+      setToast({
+        id: `guide-copy-err-${Date.now()}`,
+        type: "error",
+        title: t("guides.copyLinkFailedTitle"),
+        message: t("guides.copyLinkFailedBody"),
+        durationMs: 4000,
+      });
     }
   };
 
+  const backTarget = getGuideBackTarget(guide);
+  const shareLabel = canShare
+    ? t("guides.share")
+    : copied
+      ? t("guides.linkCopied")
+      : t("guides.copyLink");
+
   return (
-    <div className={`${pageClass} animate-push-in`}>
+    <div ref={viewerRef} className={`${pageClass} animate-push-in`}>
+      <Toast toast={toast} onClose={() => setToast(null)} />
       <NavBar
         title={guide.title[lang]}
         large
-        back={{ label: t("nav.guides"), onClick: () => navigate("/guides") }}
+        back={{ label: t("nav.guides"), onClick: () => navigate(backTarget) }}
         trailing={
           <>
-            {canShare && (
-              <BarButton label={t("guides.share")} onClick={() => void share()}>
+            <BarButton label={shareLabel} onClick={() => void share()}>
+              {canShare ? (
                 <ShareIcon className="h-5 w-5" />
-              </BarButton>
-            )}
+              ) : copied ? (
+                <CheckIcon className="h-5 w-5 text-positive" />
+              ) : (
+                <LinkIcon className="h-5 w-5" />
+              )}
+            </BarButton>
             {guest}
           </>
         }
@@ -558,28 +700,27 @@ function InteractiveGuideViewer({
         <p className="mt-1 text-body text-label-2">{guide.subtitle[lang]}</p>
       </NavBar>
 
-      <div className="stagger mx-auto w-full max-w-3xl space-y-6 px-5 sm:px-6 lg:px-8">
+      <div className="mx-auto w-full max-w-3xl space-y-6 px-5 sm:px-6 lg:px-8">
         {/* Device picker (if more than 1 platform is supported) */}
         {guide.platforms.length > 1 && (
-          <div className="-mx-5 flex gap-2 overflow-x-auto px-5 scrollbar-none sm:-mx-6 sm:px-6 lg:-mx-8 lg:px-8">
+          <ScrollFadeStrip>
             {guide.platforms.map((p) => (
               <button
                 key={p.id}
                 type="button"
                 aria-pressed={platformId === p.id}
+                title={p.name[lang]}
                 onClick={() => {
-                  setPlatformId(p.id);
-                  setActiveStepIndex(0);
                   setShowCelebration(false);
-                  setSearchParams({ device: p.id }, { replace: true });
+                  setSearchParams({ device: p.id, step: "1" }, { replace: true });
                 }}
                 className="pill"
               >
                 <PlatformIcon icon={p.icon} className="h-4 w-4" />
-                <span>{p.name[lang]}</span>
+                <span>{p.shortName?.[lang] ?? p.name[lang]}</span>
               </button>
             ))}
-          </div>
+          </ScrollFadeStrip>
         )}
 
         {showCelebration ? (
@@ -594,18 +735,23 @@ function InteractiveGuideViewer({
               {t("guides.celebrationBody", { device: activePlatformIndex.name[lang] })}
             </p>
             <div className="mt-8 flex w-full max-w-sm flex-col gap-2.5">
+              {!signedIn && (
+                <Link to="/" className="btn btn-lg btn-filled w-full">
+                  {t("guides.signInWithPlex")}
+                </Link>
+              )}
               <button
                 type="button"
                 onClick={() => navigate("/guides")}
-                className="btn btn-lg btn-filled w-full"
+                className={`btn btn-lg ${signedIn ? "btn-filled" : "btn-gray"} w-full`}
               >
                 {t("guides.allGuides")}
               </button>
               <button
                 type="button"
                 onClick={() => {
-                  setActiveStepIndex(0);
                   setShowCelebration(false);
+                  goToStep(0);
                 }}
                 className="btn btn-lg btn-gray w-full"
               >
@@ -648,7 +794,9 @@ function InteractiveGuideViewer({
               <div className="skeleton h-4 w-5/6" />
             </div>
             <div className="mt-6 flex w-full justify-center">
-              <DeviceFramePlaceholder deviceType={activePlatformIndex.deviceType} />
+              <DeviceFramePlaceholder
+                deviceType={activePlatformIndex.deviceType}
+              />
             </div>
           </div>
         ) : (
@@ -667,7 +815,7 @@ function InteractiveGuideViewer({
                 <button
                   key={idx}
                   type="button"
-                  onClick={() => setActiveStepIndex(idx)}
+                  onClick={() => goToStep(idx)}
                   aria-label={t("guides.stepOf", { current: idx + 1, total: totalSteps })}
                   aria-current={idx === safeStepIndex ? "step" : undefined}
                   className="flex min-h-[44px] flex-1 items-center"
@@ -701,7 +849,11 @@ function InteractiveGuideViewer({
                   errorMessage={t("guides.mockupLoadFailed")}
                 >
                   <Suspense
-                    fallback={<DeviceFramePlaceholder deviceType={activePlatformIndex.deviceType} />}
+                    fallback={
+                      <DeviceFramePlaceholder
+                        deviceType={activePlatformIndex.deviceType}
+                      />
+                    }
                   >
                     <DeviceFrame
                       deviceType={activePlatformIndex.deviceType}
@@ -743,7 +895,7 @@ function InteractiveGuideViewer({
               <button
                 type="button"
                 disabled={safeStepIndex === 0}
-                onClick={() => setActiveStepIndex((prev) => Math.max(0, prev - 1))}
+                onClick={() => goToStep(safeStepIndex - 1)}
                 className="btn btn-lg btn-gray w-14 shrink-0 px-0"
                 aria-label={t("guides.previous")}
                 title={t("guides.previous")}
@@ -753,7 +905,7 @@ function InteractiveGuideViewer({
               {!isLast ? (
                 <button
                   type="button"
-                  onClick={() => setActiveStepIndex((prev) => Math.min(totalSteps - 1, prev + 1))}
+                  onClick={() => goToStep(safeStepIndex + 1)}
                   className="btn btn-lg btn-filled flex-1"
                 >
                   <span>{t("guides.nextStep")}</span>
@@ -762,7 +914,10 @@ function InteractiveGuideViewer({
               ) : (
                 <button
                   type="button"
-                  onClick={() => setShowCelebration(true)}
+                  onClick={() => {
+                    setShowCelebration(true);
+                    scrollPaneToTop(viewerRef.current);
+                  }}
                   className="btn btn-lg btn-filled flex-1"
                 >
                   <CheckIcon className="h-5 w-5 [stroke-width:2.4]" />
@@ -800,7 +955,7 @@ function InteractiveGuideViewer({
         )}
 
         {/* Still stuck? */}
-        {signedIn && (
+        {signedIn ? (
           <section>
             <h2 className="group-header">{t("guides.stillTrouble")}</h2>
             <div className="group-list group-list-icons">
@@ -830,7 +985,11 @@ function InteractiveGuideViewer({
                 className="row row-press"
               >
                 <span className="icon-tile tile-violet">
-                  <DiscordIcon className="h-[18px] w-[18px]" />
+                  {discordConfigured ? (
+                    <DiscordIcon className="h-[18px] w-[18px]" />
+                  ) : (
+                    <SendIcon className="h-[18px] w-[18px]" />
+                  )}
                 </span>
                 <span className="min-w-0 flex-1 text-body text-label">
                   {t("guides.notifyOwner", { owner })}
@@ -839,6 +998,8 @@ function InteractiveGuideViewer({
               </Link>
             </div>
           </section>
+        ) : (
+          <GuestHelpSection owner={owner} discordInviteUrl={discordInviteUrl} />
         )}
       </div>
     </div>

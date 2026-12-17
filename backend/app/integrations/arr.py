@@ -13,9 +13,10 @@ write happens.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from app.config import settings
@@ -26,8 +27,11 @@ from app.integrations.base import (
     ServiceClient,
     async_ttl_cache,
 )
+from app.integrations.download_health import diagnose, queue_record_identity
 
 log = logging.getLogger(__name__)
+
+ARR_TAG_SYNC_CONCURRENCY = 5
 
 
 def _progress(record: dict) -> float:
@@ -36,6 +40,30 @@ def _progress(record: dict) -> float:
     if size <= 0:
         return 0.0
     return round(max(0.0, min(100.0, (size - left) / size * 100)), 1)
+
+
+def _queue_health_fields(record: dict[str, Any], media_type: str) -> dict[str, Any]:
+    """Run Arr-only stuck diagnosis on a queue record and return chat-safe fields."""
+    health = diagnose(
+        identity=queue_record_identity(record, media_type),
+        arr_record=record,
+    )
+    if not health:
+        return {
+            "stuck": False,
+            "stuck_reason": None,
+            "stuck_explanation": None,
+            "needs_owner": False,
+        }
+    fields: dict[str, Any] = {
+        "stuck": True,
+        "stuck_reason": health["reason"],
+        "stuck_explanation": health["message"],
+        "needs_owner": bool(health["needs_owner"]),
+    }
+    if (seconds := health.get("stuck_for_seconds")) and seconds >= 3600:
+        fields["stuck_for"] = f"{int(seconds) // 3600}h"
+    return fields
 
 
 def queue_status(record: dict) -> str:
@@ -93,8 +121,13 @@ class ArrClient(ServiceClient):
 
     api_key: str | None = None
     id_field: str = "tmdbId"          # external id used by /lookup
+    lookup_prefix: str = "tmdb"
     entity_path: str = "/api/v3/movie"
+    entity_label: str = "Movie"
     media_type: str = "movie"
+    item_id_key: str = "movie_id"
+    external_id_key: str = "tmdb_id"
+    search_command_name: str = "MoviesSearch"
 
     @property
     def configured(self) -> bool:
@@ -215,9 +248,15 @@ class ArrClient(ServiceClient):
         *,
         media_type: str,
         update_remote: bool = True,
+        clear_caches: bool = True,
+        category_tag_ids: dict[str, int] | None = None,
     ) -> bool:
         """Attach an existing 'anime' or 'non-anime' tag if neither is present."""
-        cat_tags = await self.get_category_tag_ids()
+        cat_tags = (
+            category_tag_ids
+            if category_tag_ids is not None
+            else await self.get_category_tag_ids()
+        )
         if not cat_tags:
             return False
         current_tags = list(item.get("tags") or [])
@@ -230,35 +269,51 @@ class ArrClient(ServiceClient):
         item["tags"] = list(dict.fromkeys([*current_tags, tag_id]))
         if update_remote and item.get("id"):
             await self.put(f"{self.entity_path}/{item['id']}", json=item)
-            self._clear_library_caches()
+            if clear_caches:
+                self._clear_library_caches()
         return True
 
     async def ensure_library_searchable_tags(self) -> int:
         """Ensure monitored or missing-file library items carry anime/non-anime tags."""
         if not self.configured:
             return 0
-        if not await self.get_category_tag_ids():
+        cat_tags = await self.get_category_tag_ids()
+        if not cat_tags:
             return 0
         items = await self.get_library_items()
-        updated = 0
-        for item in items or []:
-            if not isinstance(item, dict) or not self._should_ensure_searchable_tag(item):
-                continue
-            try:
-                if await self.ensure_searchable_tag(
-                    item,
-                    media_type=self.media_type,
-                    update_remote=True,
-                ):
-                    updated += 1
-            except Exception as exc:  # noqa: BLE001 - continue remaining items
-                log.warning(
-                    "[%s] Failed to ensure searchable tag for %r (%s): %s",
-                    self.name,
-                    item.get("title"),
-                    item.get("id"),
-                    exc,
-                )
+        candidates = [
+            item
+            for item in (items or [])
+            if isinstance(item, dict) and self._should_ensure_searchable_tag(item)
+        ]
+        if not candidates:
+            return 0
+
+        sem = asyncio.Semaphore(ARR_TAG_SYNC_CONCURRENCY)
+
+        async def _tag_one(item: dict[str, Any]) -> int:
+            async with sem:
+                try:
+                    changed = await self.ensure_searchable_tag(
+                        item,
+                        media_type=self.media_type,
+                        update_remote=True,
+                        clear_caches=False,
+                        category_tag_ids=cat_tags,
+                    )
+                    return 1 if changed else 0
+                except Exception as exc:  # noqa: BLE001 - continue remaining items
+                    log.warning(
+                        "[%s] Failed to ensure searchable tag for %r (%s): %s",
+                        self.name,
+                        item.get("title"),
+                        item.get("id"),
+                        exc,
+                    )
+                    return 0
+
+        results = await asyncio.gather(*(_tag_one(item) for item in candidates))
+        updated = sum(results)
         if updated:
             self._clear_library_caches()
         return updated
@@ -368,7 +423,7 @@ class ArrClient(ServiceClient):
         """Fetch upcoming releases/episodes over the next `days` UTC days."""
         if not self.configured:
             return []
-        start = datetime.now(timezone.utc)
+        start = datetime.now(UTC)
         end = start + timedelta(days=max(1, int(days)))
         params: dict[str, Any] = {
             "start": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -379,6 +434,7 @@ class ArrClient(ServiceClient):
         payload = await self.get("/api/v3/calendar", params=params)
         return payload if isinstance(payload, list) else []
 
+    @async_ttl_cache(ttl=TTL_QUERY)
     async def get_health(self) -> list[dict]:
         """Fetch upstream health warnings/errors from /api/v3/health."""
         if not self.configured:
@@ -386,12 +442,227 @@ class ArrClient(ServiceClient):
         payload = await self.get("/api/v3/health")
         return payload if isinstance(payload, list) else []
 
+    def _prepare_existing_item_update(self, library_item: dict[str, Any], **_scope: Any) -> Any:
+        """Apply media-specific mutations before PUT; return a rollback callable if mutated."""
+        return None
+
+    async def _search_existing_item(
+        self, library_item: dict[str, Any], item_id: int, *, search_now: bool, update_errors: list[str], **_scope: Any
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def _build_add_payload_extras(
+        self, candidate: dict[str, Any], *, monitored: bool, search_now: bool, **_scope: Any
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    async def _finalize_added_item(
+        self, item_id: int | None, title_str: str | None, *, search_now: bool, **_scope: Any
+    ) -> dict[str, Any]:
+        return {
+            "cmd": {"name": self.search_command_name, "trigger": "addOptions"} if search_now else None,
+            "action": "added_and_searched" if search_now else "added",
+            "message": (
+                f"Added '{title_str}' to the library and initiated search."
+                if search_now
+                else f"Added '{title_str}' to the library."
+            ),
+        }
+
+    async def _add_or_search(
+        self,
+        *,
+        term: str | None = None,
+        external_id: int | None = None,
+        year: int | None = None,
+        quality_profile_id: int | None = None,
+        root_folder_path: str | None = None,
+        monitored: bool = True,
+        search_now: bool = True,
+        allow_add: bool = False,
+        **scope: Any,
+    ) -> dict[str, Any]:
+        """Shared add-or-search workflow for Radarr and Sonarr."""
+        if not self.configured:
+            raise IntegrationError(self.name, "Media search service is not configured on this server.")
+
+        library_item = None
+        candidate = None
+
+        if external_id:
+            library_item = await self.get_by_external_id(external_id)
+            if not library_item:
+                candidates = await self.lookup(f"{self.lookup_prefix}:{external_id}") or await self.lookup(term or str(external_id))
+                if candidates:
+                    candidate = candidates[0]
+        elif term:
+            # Extract year from term e.g. "Dune (1984)" if year not explicitly passed
+            if not year:
+                match = re.search(r"[\(\[]\s*((?:19|20)\d{2})\s*[\)\]]", term)
+                if match:
+                    year = int(match.group(1))
+
+            candidates = await self.lookup(term)
+            if not candidates and year:
+                clean_term = re.sub(r"[\(\[]\s*(?:19|20)\d{2}\s*[\)\]]", "", term).strip()
+                if clean_term and clean_term != term:
+                    candidates = await self.lookup(clean_term)
+
+            if candidates:
+                candidate = candidates[0]
+                if year:
+                    exact = [c for c in candidates if c.get("year") == year]
+                    if exact:
+                        candidate = exact[0]
+                    else:
+                        close = [c for c in candidates if c.get("year") and abs(c["year"] - year) <= 1]
+                        if close:
+                            candidate = close[0]
+
+                if candidate.get("id"):
+                    library_item = candidate
+                else:
+                    cand_ext_id = candidate.get(self.id_field)
+                    if cand_ext_id:
+                        external_id = cand_ext_id
+                        library_item = await self.get_by_external_id(cand_ext_id)
+
+        if library_item:
+            item_id = library_item["id"]
+            was_monitored = bool(library_item.get("monitored"))
+            needs_update = False
+            if monitored and not was_monitored:
+                library_item["monitored"] = True
+                needs_update = True
+            try:
+                if await self.ensure_searchable_tag(library_item, media_type=self.media_type, update_remote=False):
+                    needs_update = True
+            except Exception as exc:  # noqa: BLE001 - best-effort category tag
+                log.debug("[%s] Searchable tag check skipped for %s: %s", self.name, item_id, exc)
+
+            rollback_extra = self._prepare_existing_item_update(library_item, **scope)
+            if rollback_extra is not None:
+                needs_update = True
+
+            update_errors: list[str] = []
+            if needs_update:
+                try:
+                    await self.put(f"{self.entity_path}/{item_id}", json=library_item)
+                    self._clear_library_caches()
+                except Exception as exc:
+                    update_errors.append(str(exc))
+                    library_item["monitored"] = was_monitored
+                    if rollback_extra is not None:
+                        rollback_extra()
+                    log.warning("[%s] Failed to update %s %s: %s", self.name, self.entity_label.lower(), item_id, exc)
+
+            search_info = await self._search_existing_item(
+                library_item, item_id, search_now=search_now, update_errors=update_errors, **scope
+            )
+            if search_now and hasattr(self.get_queue, "cache_clear"):
+                self.get_queue.cache_clear()
+
+            combined_error = "; ".join(update_errors) if update_errors else None
+            warning_msg = f"Failed to update monitored state: {combined_error}" if combined_error else None
+            base_msg = search_info["message"]
+            result: dict[str, Any] = {
+                "ok": True,
+                "status": "searched_existing",
+                "reason_code": "search_dispatched" if search_now else "already_in_library",
+                "action": search_info["action"],
+                "already_existed": True,
+                self.item_id_key: item_id,
+                "title": library_item.get("title"),
+                "year": library_item.get("year"),
+                self.external_id_key: external_id or library_item.get(self.id_field),
+                **search_info.get("extra_fields", {}),
+                "has_file": search_info["has_file"],
+                "monitored": search_info["monitored"],
+                "search_initiated": search_now,
+                "command": search_info["cmd"],
+                "message": f"{base_msg} Warning: {warning_msg}" if warning_msg else base_msg,
+            }
+            if warning_msg:
+                result["warning"] = warning_msg
+                result["diagnostic"] = combined_error
+            return result
+
+        if not candidate:
+            msg = f"{self.entity_label} not found on lookup for {term or external_id}"
+            raise IntegrationError(self.name, msg, public_message=msg)
+
+        if not allow_add:
+            return {
+                "ok": False,
+                "not_in_library": True,
+                "reason_code": "watchlist_only",
+                "already_existed": False,
+                "search_initiated": False,
+                "title": (candidate or {}).get("title") or term,
+                "year": (candidate or {}).get("year") or year,
+                "message": "Item is not in the server library yet. Requests must be added via your Plex Watchlist.",
+            }
+
+        if not quality_profile_id:
+            profiles = await self.get_quality_profiles()
+            if not profiles:
+                raise IntegrationError(self.name, "No quality profile configured.")
+            quality_profile_id = profiles[0]["id"]
+
+        if not root_folder_path:
+            root_folders = await self.get_root_folders()
+            if not root_folders:
+                raise IntegrationError(self.name, "No root folder configured.")
+            root_folder_path = root_folders[0]["path"]
+
+        tag_ids = await self._category_tags_for_candidate(candidate, media_type=self.media_type)
+        payload: dict[str, Any] = {
+            "title": candidate.get("title"),
+            "qualityProfileId": quality_profile_id,
+            "titleSlug": candidate.get("titleSlug"),
+            "images": candidate.get("images") or [],
+            self.id_field: candidate.get(self.id_field),
+            "year": candidate.get("year"),
+            "rootFolderPath": root_folder_path,
+            "monitored": monitored,
+            "tags": tag_ids,
+            **self._build_add_payload_extras(candidate, monitored=monitored, search_now=search_now, **scope),
+        }
+
+        new_item = await self.post(self.entity_path, json=payload)
+        self._clear_library_caches()
+        item_id = new_item.get("id") if isinstance(new_item, dict) else None
+        title_str = (new_item.get("title") if isinstance(new_item, dict) else None) or candidate.get("title")
+        year_val = (new_item.get("year") if isinstance(new_item, dict) else None) or candidate.get("year")
+        added_info = await self._finalize_added_item(item_id, title_str, search_now=search_now, **scope)
+        return {
+            "ok": True,
+            "status": "added_and_searched" if search_now else "added",
+            "reason_code": "added_and_searched" if search_now else "added_to_library",
+            "action": added_info["action"],
+            "already_existed": False,
+            self.item_id_key: item_id,
+            "title": title_str,
+            "year": year_val,
+            self.external_id_key: candidate.get(self.id_field),
+            **added_info.get("extra_fields", {}),
+            "has_file": False,
+            "monitored": bool(monitored),
+            "search_initiated": search_now,
+            "command": added_info["cmd"],
+            "message": added_info["message"],
+        }
+
 
 class RadarrClient(ArrClient):
     name = "radarr"
     id_field = "tmdbId"
+    lookup_prefix = "tmdb"
     entity_path = "/api/v3/movie"
+    entity_label = "Movie"
     media_type = "movie"
+    item_id_key = "movie_id"
+    external_id_key = "tmdb_id"
 
     def __init__(self) -> None:
         super().__init__(settings.radarr_url)
@@ -435,6 +706,28 @@ class RadarrClient(ArrClient):
             return None
         return await self.search_movies([int(item_id)])
 
+    async def _search_existing_item(
+        self, library_item: dict[str, Any], item_id: int, *, search_now: bool, update_errors: list[str], **_scope: Any
+    ) -> dict[str, Any]:
+        cmd = await self.search_movies([item_id]) if search_now else None
+        title = library_item.get("title")
+        return {
+            "cmd": cmd,
+            "action": "searched_existing",
+            "message": (
+                f"Movie '{title}' is already in the library. Initiated search."
+                if search_now
+                else f"Movie '{title}' is already in the library."
+            ),
+            "has_file": bool(library_item.get("hasFile")),
+            "monitored": bool(library_item.get("monitored")),
+        }
+
+    def _build_add_payload_extras(
+        self, candidate: dict[str, Any], *, monitored: bool, search_now: bool, **_scope: Any
+    ) -> dict[str, Any]:
+        return {"addOptions": {"searchForMovie": search_now}}
+
     async def add_or_search_movie(
         self,
         term: str | None = None,
@@ -448,185 +741,16 @@ class RadarrClient(ArrClient):
         allow_add: bool = False,
     ) -> dict[str, Any]:
         """Trigger auto search for an existing movie, or add only when allow_add=True."""
-        if not self.configured:
-            raise IntegrationError(self.name, "Media search service is not configured on this server.")
-
-        library_movie = None
-        candidate = None
-
-        if tmdb_id:
-            library_movie = await self.get_by_external_id(tmdb_id)
-            if not library_movie:
-                candidates = await self.lookup(f"tmdb:{tmdb_id}") or await self.lookup(term or str(tmdb_id))
-                if candidates:
-                    candidate = candidates[0]
-        elif term:
-            # Extract year from term e.g. "Dune (1984)" if year not explicitly passed
-            if not year:
-                match = re.search(r"[\(\[]\s*((?:19|20)\d{2})\s*[\)\]]", term)
-                if match:
-                    year = int(match.group(1))
-
-            candidates = await self.lookup(term)
-            if not candidates and year:
-                clean_term = re.sub(r"[\(\[]\s*(?:19|20)\d{2}\s*[\)\]]", "", term).strip()
-                if clean_term and clean_term != term:
-                    candidates = await self.lookup(clean_term)
-
-            if candidates:
-                candidate = candidates[0]
-                if year:
-                    exact = [c for c in candidates if c.get("year") == year]
-                    if exact:
-                        candidate = exact[0]
-                    else:
-                        close = [c for c in candidates if c.get("year") and abs(c["year"] - year) <= 1]
-                        if close:
-                            candidate = close[0]
-
-                # Check if candidate has id (already in Radarr library)
-                if candidate.get("id"):
-                    library_movie = candidate
-                else:
-                    cand_tmdb_id = candidate.get("tmdbId")
-                    if cand_tmdb_id:
-                        tmdb_id = cand_tmdb_id
-                        library_movie = await self.get_by_external_id(cand_tmdb_id)
-
-        if library_movie:
-            movie_id = library_movie["id"]
-            was_monitored = bool(library_movie.get("monitored"))
-            needs_update = False
-            if monitored and not was_monitored:
-                library_movie["monitored"] = True
-                needs_update = True
-            try:
-                if await self.ensure_searchable_tag(library_movie, media_type="movie", update_remote=False):
-                    needs_update = True
-            except Exception as exc:  # noqa: BLE001 - best-effort category tag
-                log.debug("[radarr] Searchable tag check skipped for %s: %s", movie_id, exc)
-
-            update_error: str | None = None
-            if needs_update:
-                try:
-                    await self.put(f"/api/v3/movie/{movie_id}", json=library_movie)
-                    self._clear_library_caches()
-                except Exception as exc:
-                    update_error = str(exc)
-                    library_movie["monitored"] = was_monitored
-                    log.warning("[radarr] Failed to update movie %s: %s", movie_id, exc)
-
-            cmd = None
-            if search_now:
-                cmd = await self.search_movies([movie_id])
-                if hasattr(self.get_queue, "cache_clear"):
-                    self.get_queue.cache_clear()
-
-            has_file = bool(library_movie.get("hasFile"))
-            actual_monitored = bool(library_movie.get("monitored"))
-            warning_msg = (
-                f"Failed to update monitored state: {update_error}"
-                if update_error
-                else None
-            )
-            base_msg = (
-                f"Movie '{library_movie.get('title')}' is already in the library. Initiated search."
-                if search_now
-                else f"Movie '{library_movie.get('title')}' is already in the library."
-            )
-            result: dict[str, Any] = {
-                "ok": True,
-                "status": "searched_existing",
-                "reason_code": "search_dispatched" if search_now else "already_in_library",
-                "action": "searched_existing",
-                "already_existed": True,
-                "movie_id": movie_id,
-                "title": library_movie.get("title"),
-                "year": library_movie.get("year"),
-                "tmdb_id": tmdb_id or library_movie.get("tmdbId"),
-                "has_file": has_file,
-                "monitored": actual_monitored,
-                "search_initiated": search_now,
-                "command": cmd,
-                "message": f"{base_msg} Warning: {warning_msg}" if warning_msg else base_msg,
-            }
-            if warning_msg:
-                result["warning"] = warning_msg
-                result["diagnostic"] = update_error
-            return result
-
-        if not candidate:
-            msg = f"Movie not found on lookup for {term or tmdb_id}"
-            raise IntegrationError(self.name, msg, public_message=msg)
-
-        if not allow_add:
-            return {
-                "ok": False,
-                "not_in_library": True,
-                "reason_code": "watchlist_only",
-                "already_existed": False,
-                "search_initiated": False,
-                "title": (candidate or {}).get("title") or term,
-                "year": (candidate or {}).get("year") or year,
-                "message": "Item is not in the server library yet. Requests must be added via your Plex Watchlist.",
-            }
-
-        if not quality_profile_id:
-            profiles = await self.get_quality_profiles()
-            if not profiles:
-                raise IntegrationError(self.name, "No quality profile configured.")
-            quality_profile_id = profiles[0]["id"]
-
-        if not root_folder_path:
-            root_folders = await self.get_root_folders()
-            if not root_folders:
-                raise IntegrationError(self.name, "No root folder configured.")
-            root_folder_path = root_folders[0]["path"]
-
-        tag_ids = await self._category_tags_for_candidate(candidate, media_type="movie")
-
-        payload = {
-            "title": candidate.get("title"),
-            "qualityProfileId": quality_profile_id,
-            "titleSlug": candidate.get("titleSlug"),
-            "images": candidate.get("images") or [],
-            "tmdbId": candidate.get("tmdbId"),
-            "year": candidate.get("year"),
-            "rootFolderPath": root_folder_path,
-            "monitored": monitored,
-            "tags": tag_ids,
-            "addOptions": {
-                "searchForMovie": search_now,
-            },
-        }
-
-        new_movie = await self.post(self.entity_path, json=payload)
-        self._clear_library_caches()
-        movie_id = new_movie.get("id") if isinstance(new_movie, dict) else None
-        cmd = {"name": "MoviesSearch", "trigger": "addOptions"} if search_now else None
-
-        title_str = (new_movie.get("title") if isinstance(new_movie, dict) else None) or candidate.get("title")
-        year_val = (new_movie.get("year") if isinstance(new_movie, dict) else None) or candidate.get("year")
-        return {
-            "ok": True,
-            "status": "added_and_searched" if search_now else "added",
-            "reason_code": "added_and_searched" if search_now else "added_to_library",
-            "action": "added_and_searched" if search_now else "added",
-            "already_existed": False,
-            "movie_id": movie_id,
-            "title": title_str,
-            "year": year_val,
-            "tmdb_id": candidate.get("tmdbId"),
-            "has_file": False,
-            "monitored": bool(monitored),
-            "search_initiated": search_now,
-            "command": cmd,
-            "message": (
-                f"Added '{title_str}' to the library and initiated search."
-                if search_now
-                else f"Added '{title_str}' to the library."
-            ),
-        }
+        return await self._add_or_search(
+            term=term,
+            external_id=tmdb_id,
+            year=year,
+            quality_profile_id=quality_profile_id,
+            root_folder_path=root_folder_path,
+            monitored=monitored,
+            search_now=search_now,
+            allow_add=allow_add,
+        )
 
     async def describe(self, term: str) -> dict | None:
         """Resolve a title to its library + download state.
@@ -639,7 +763,19 @@ class RadarrClient(ArrClient):
 
         best = candidates[0]
         tmdb_id = best.get("tmdbId")
-        library = await self.get_by_external_id(tmdb_id) if tmdb_id else None
+        library: dict[str, Any] | None = None
+        queue_res: list[dict[str, Any]] | BaseException = []
+        if tmdb_id:
+            library_res, queue_res = await asyncio.gather(
+                self.get_by_external_id(tmdb_id),
+                self.get_queue(),
+                return_exceptions=True,
+            )
+            if isinstance(library_res, BaseException):
+                raise library_res
+            if isinstance(queue_res, BaseException) and not isinstance(queue_res, Exception):
+                raise queue_res
+            library = library_res
 
         result: dict[str, Any] = {
             "media_type": "movie",
@@ -671,7 +807,9 @@ class RadarrClient(ArrClient):
             )
 
             if not library.get("hasFile"):
-                for record in await self.get_queue():
+                if isinstance(queue_res, BaseException):
+                    raise queue_res
+                for record in queue_res:
                     if record.get("movieId") == library.get("id"):
                         result["download"] = {
                             "status": queue_status(record),
@@ -679,6 +817,7 @@ class RadarrClient(ArrClient):
                             "time_left": record.get("timeleft"),
                             "estimated_completion": record.get("estimatedCompletionTime"),
                             "error": record.get("errorMessage"),
+                            **_queue_health_fields(record, self.media_type),
                         }
                         break
 
@@ -688,8 +827,13 @@ class RadarrClient(ArrClient):
 class SonarrClient(ArrClient):
     name = "sonarr"
     id_field = "tvdbId"
+    lookup_prefix = "tvdb"
     entity_path = "/api/v3/series"
+    entity_label = "Series"
     media_type = "show"
+    item_id_key = "series_id"
+    external_id_key = "tvdb_id"
+    search_command_name = "SeriesSearch"
 
     def __init__(self) -> None:
         super().__init__(settings.sonarr_url)
@@ -765,6 +909,151 @@ class SonarrClient(ArrClient):
         res = await self.get("/api/v3/episode", params=params)
         return res if isinstance(res, list) else []
 
+    def _prepare_existing_item_update(
+        self, library_item: dict[str, Any], *, season: int | None = None, **_scope: Any
+    ) -> Any:
+        if season is None:
+            return None
+        mutated = [
+            (s, bool(s.get("monitored")))
+            for s in (library_item.get("seasons") or [])
+            if s.get("seasonNumber") == season and not s.get("monitored")
+        ]
+        if not mutated:
+            return None
+        for s, _ in mutated:
+            s["monitored"] = True
+
+        def _rollback() -> None:
+            for s, prev in mutated:
+                s["monitored"] = prev
+
+        return _rollback
+
+    async def _search_existing_item(
+        self,
+        library_item: dict[str, Any],
+        item_id: int,
+        *,
+        search_now: bool,
+        update_errors: list[str],
+        season: int | None = None,
+        episode: int | None = None,
+        **_scope: Any,
+    ) -> dict[str, Any]:
+        cmd = None
+        action = "searched_existing"
+        msg = f"Series '{library_item.get('title')}' is already in the library."
+        target_ep: dict[str, Any] | None = None
+        episode_monitor_ok = True
+        if search_now:
+            if episode is not None:
+                episodes = await self.get_episodes(item_id, season_number=season)
+                target_ep = next((e for e in episodes if e.get("episodeNumber") == episode), None)
+                if target_ep:
+                    ep_season = target_ep.get("seasonNumber", season or 1)
+                    if not target_ep.get("monitored"):
+                        target_ep["monitored"] = True
+                        try:
+                            await self.put(f"/api/v3/episode/{target_ep['id']}", json=target_ep)
+                        except Exception as exc:
+                            target_ep["monitored"] = False
+                            episode_monitor_ok = False
+                            update_errors.append(str(exc))
+                            log.warning("[sonarr] Failed to update episode %s: %s", target_ep.get("id"), exc)
+                    cmd = await self.search_episodes([target_ep["id"]])
+                    action = "searched_existing_episode"
+                    msg = f"Initiated search for S{ep_season:02d}E{episode:02d} of '{library_item.get('title')}'."
+                elif season is not None:
+                    cmd = await self.search_season(item_id, season)
+                    action = "searched_existing_season"
+                    msg = f"Episode {episode} not found; initiated season {season} search for '{library_item.get('title')}'."
+                else:
+                    cmd = await self.search_series(item_id)
+                    action = "searched_existing_series"
+                    msg = f"Episode {episode} not found; initiated series search for '{library_item.get('title')}'."
+            elif season is not None:
+                cmd = await self.search_season(item_id, season)
+                action = "searched_existing_season"
+                msg = f"Initiated search for season {season} of '{library_item.get('title')}'."
+            else:
+                cmd = await self.search_series(item_id)
+                action = "searched_existing_series"
+                msg = f"Initiated search for series '{library_item.get('title')}'."
+
+        matched_season = (
+            next((s for s in (library_item.get("seasons") or []) if s.get("seasonNumber") == season), None)
+            if season is not None
+            else None
+        )
+        season_monitored = bool(matched_season.get("monitored")) if matched_season is not None else True
+        actual_monitored = bool(library_item.get("monitored")) and season_monitored and episode_monitor_ok
+
+        stats = library_item.get("statistics") or {}
+        has_file = bool(int(stats.get("episodeFileCount") or 0) > 0)
+        if episode is not None:
+            is_complete = bool(target_ep and target_ep.get("hasFile"))
+        else:
+            scope_stats = ((matched_season or {}).get("statistics") or {}) if season is not None else stats
+            s_files = int(scope_stats.get("episodeFileCount") or 0)
+            s_total = int(scope_stats.get("episodeCount") or scope_stats.get("totalEpisodeCount") or 0)
+            is_complete = s_total > 0 and s_files >= s_total
+
+        return {
+            "cmd": cmd,
+            "action": action,
+            "message": msg,
+            "has_file": has_file,
+            "monitored": actual_monitored,
+            "extra_fields": {"season": season, "episode": episode, "is_complete": is_complete},
+        }
+
+    def _build_add_payload_extras(
+        self, candidate: dict[str, Any], *, monitored: bool, search_now: bool, season: int | None = None, episode: int | None = None, **_scope: Any
+    ) -> dict[str, Any]:
+        candidate_seasons = candidate.get("seasons") or []
+        for s in candidate_seasons:
+            s["monitored"] = (s.get("seasonNumber") == season) if season is not None else monitored
+        return {
+            "seasons": candidate_seasons,
+            "addOptions": {"searchForMissingEpisodes": search_now if (season is None and episode is None) else False},
+        }
+
+    async def _finalize_added_item(
+        self, item_id: int | None, title_str: str | None, *, search_now: bool, season: int | None = None, episode: int | None = None, **_scope: Any
+    ) -> dict[str, Any]:
+        cmd = None
+        action = "added_and_searched" if search_now else "added"
+        msg = f"Added '{title_str}' to the library and initiated search." if search_now else f"Added '{title_str}' to the library."
+        if search_now and item_id:
+            if episode is not None:
+                episodes = await self.get_episodes(item_id, season_number=season)
+                target_ep = next((e for e in episodes if e.get("episodeNumber") == episode), None)
+                if target_ep:
+                    ep_season = target_ep.get("seasonNumber", season or 1)
+                    cmd = await self.search_episodes([target_ep["id"]])
+                    action = "added_and_searched_episode"
+                    msg = f"Added '{title_str}' (S{ep_season:02d}E{episode:02d}) to the library and initiated search."
+                elif season is not None:
+                    cmd = await self.search_season(item_id, season)
+                    action = "added_and_searched_season"
+                    msg = f"Added '{title_str}' (Season {season}) to the library and initiated search."
+                else:
+                    cmd = {"name": "SeriesSearch", "trigger": "addOptions"}
+            elif season is not None:
+                cmd = await self.search_season(item_id, season)
+                action = "added_and_searched_season"
+                msg = f"Added '{title_str}' (Season {season}) to the library and initiated search."
+            else:
+                cmd = {"name": "SeriesSearch", "trigger": "addOptions"}
+
+        return {
+            "cmd": cmd,
+            "action": action,
+            "message": msg,
+            "extra_fields": {"season": season, "episode": episode, "is_complete": False},
+        }
+
     async def add_or_search_series(
         self,
         term: str | None = None,
@@ -780,296 +1069,18 @@ class SonarrClient(ArrClient):
         allow_add: bool = False,
     ) -> dict[str, Any]:
         """Trigger auto search for an existing series, or add only when allow_add=True."""
-        if not self.configured:
-            raise IntegrationError(self.name, "Media search service is not configured on this server.")
-
-        library_series = None
-        candidate = None
-
-        if tvdb_id:
-            library_series = await self.get_by_external_id(tvdb_id)
-            if not library_series:
-                candidates = await self.lookup(f"tvdb:{tvdb_id}") or await self.lookup(term or str(tvdb_id))
-                if candidates:
-                    candidate = candidates[0]
-        elif term:
-            # Extract year from term e.g. "Severance (2022)" if year not explicitly passed
-            if not year:
-                match = re.search(r"[\(\[]\s*((?:19|20)\d{2})\s*[\)\]]", term)
-                if match:
-                    year = int(match.group(1))
-
-            candidates = await self.lookup(term)
-            if not candidates and year:
-                clean_term = re.sub(r"[\(\[]\s*(?:19|20)\d{2}\s*[\)\]]", "", term).strip()
-                if clean_term and clean_term != term:
-                    candidates = await self.lookup(clean_term)
-
-            if candidates:
-                candidate = candidates[0]
-                if year:
-                    exact = [c for c in candidates if c.get("year") == year]
-                    if exact:
-                        candidate = exact[0]
-                    else:
-                        close = [c for c in candidates if c.get("year") and abs(c["year"] - year) <= 1]
-                        if close:
-                            candidate = close[0]
-
-                # Check if candidate has id (already in Sonarr library)
-                if candidate.get("id"):
-                    library_series = candidate
-                else:
-                    cand_tvdb_id = candidate.get("tvdbId")
-                    if cand_tvdb_id:
-                        tvdb_id = cand_tvdb_id
-                        library_series = await self.get_by_external_id(cand_tvdb_id)
-
-        if library_series:
-            series_id = library_series["id"]
-            was_series_monitored = bool(library_series.get("monitored"))
-            needs_update = False
-            if monitored and not was_series_monitored:
-                library_series["monitored"] = True
-                needs_update = True
-            try:
-                if await self.ensure_searchable_tag(library_series, media_type="show", update_remote=False):
-                    needs_update = True
-            except Exception as exc:  # noqa: BLE001 - best-effort category tag
-                log.debug("[sonarr] Searchable tag check skipped for %s: %s", series_id, exc)
-
-            mutated_seasons: list[tuple[dict[str, Any], bool]] = []
-            if season is not None:
-                seasons = library_series.get("seasons") or []
-                for s in seasons:
-                    if s.get("seasonNumber") == season and not s.get("monitored"):
-                        mutated_seasons.append((s, bool(s.get("monitored"))))
-                        s["monitored"] = True
-                        needs_update = True
-
-            update_errors: list[str] = []
-            if needs_update:
-                try:
-                    await self.put(f"/api/v3/series/{series_id}", json=library_series)
-                    self._clear_library_caches()
-                except Exception as exc:
-                    update_errors.append(str(exc))
-                    library_series["monitored"] = was_series_monitored
-                    for s, prev_monitored in mutated_seasons:
-                        s["monitored"] = prev_monitored
-                    log.warning("[sonarr] Failed to update series %s: %s", series_id, exc)
-
-            cmd = None
-            action = "searched_existing"
-            msg = f"Series '{library_series.get('title')}' is already in the library."
-            target_ep: dict[str, Any] | None = None
-            episode_monitor_ok = True
-            if search_now:
-                if episode is not None:
-                    episodes = await self.get_episodes(series_id, season_number=season)
-                    target_ep = next((e for e in episodes if e.get("episodeNumber") == episode), None)
-                    if target_ep:
-                        ep_season = target_ep.get("seasonNumber", season or 1)
-                        if not target_ep.get("monitored"):
-                            target_ep["monitored"] = True
-                            try:
-                                await self.put(f"/api/v3/episode/{target_ep['id']}", json=target_ep)
-                            except Exception as exc:
-                                target_ep["monitored"] = False
-                                episode_monitor_ok = False
-                                update_errors.append(str(exc))
-                                log.warning(
-                                    "[sonarr] Failed to update episode %s: %s",
-                                    target_ep.get("id"),
-                                    exc,
-                                )
-                        cmd = await self.search_episodes([target_ep["id"]])
-                        action = "searched_existing_episode"
-                        msg = f"Initiated search for S{ep_season:02d}E{episode:02d} of '{library_series.get('title')}'."
-                    elif season is not None:
-                        cmd = await self.search_season(series_id, season)
-                        action = "searched_existing_season"
-                        msg = f"Episode {episode} not found; initiated season {season} search for '{library_series.get('title')}'."
-                    else:
-                        cmd = await self.search_series(series_id)
-                        action = "searched_existing_series"
-                        msg = f"Episode {episode} not found; initiated series search for '{library_series.get('title')}'."
-                elif season is not None:
-                    cmd = await self.search_season(series_id, season)
-                    action = "searched_existing_season"
-                    msg = f"Initiated search for season {season} of '{library_series.get('title')}'."
-                else:
-                    cmd = await self.search_series(series_id)
-                    action = "searched_existing_series"
-                    msg = f"Initiated search for series '{library_series.get('title')}'."
-                if hasattr(self.get_queue, "cache_clear"):
-                    self.get_queue.cache_clear()
-
-            # Compute honest monitored status across series, requested season, and requested episode
-            series_monitored = bool(library_series.get("monitored"))
-            season_monitored = True
-            if season is not None:
-                matched_season = next(
-                    (s for s in (library_series.get("seasons") or []) if s.get("seasonNumber") == season),
-                    None,
-                )
-                if matched_season is not None:
-                    season_monitored = bool(matched_season.get("monitored"))
-            actual_monitored = series_monitored and season_monitored and episode_monitor_ok
-
-            # Determine whether the requested scope is truly complete (never mark partial shows complete)
-            stats = library_series.get("statistics") or {}
-            has_file = bool(int(stats.get("episodeFileCount") or 0) > 0)
-            if episode is not None:
-                is_complete = bool(target_ep and target_ep.get("hasFile"))
-            elif season is not None:
-                matched_season = next(
-                    (s for s in (library_series.get("seasons") or []) if s.get("seasonNumber") == season),
-                    None,
-                )
-                s_stats = (matched_season or {}).get("statistics") or {}
-                s_files = int(s_stats.get("episodeFileCount") or 0)
-                s_total = int(s_stats.get("episodeCount") or s_stats.get("totalEpisodeCount") or 0)
-                is_complete = s_total > 0 and s_files >= s_total
-            else:
-                ep_files = int(stats.get("episodeFileCount") or 0)
-                ep_total = int(stats.get("episodeCount") or stats.get("totalEpisodeCount") or 0)
-                is_complete = ep_total > 0 and ep_files >= ep_total
-
-            combined_error = "; ".join(update_errors) if update_errors else None
-            warning_msg = (
-                f"Failed to update monitored state: {combined_error}"
-                if combined_error
-                else None
-            )
-            result: dict[str, Any] = {
-                "ok": True,
-                "status": "searched_existing",
-                "reason_code": "search_dispatched" if search_now else "already_in_library",
-                "action": action,
-                "already_existed": True,
-                "series_id": series_id,
-                "title": library_series.get("title"),
-                "year": library_series.get("year"),
-                "tvdb_id": tvdb_id or library_series.get("tvdbId"),
-                "season": season,
-                "episode": episode,
-                "has_file": has_file,
-                "is_complete": is_complete,
-                "monitored": actual_monitored,
-                "search_initiated": search_now,
-                "command": cmd,
-                "message": f"{msg} Warning: {warning_msg}" if warning_msg else msg,
-            }
-            if warning_msg:
-                result["warning"] = warning_msg
-                result["diagnostic"] = combined_error
-            return result
-
-        if not candidate:
-            msg = f"Series not found on lookup for {term or tvdb_id}"
-            raise IntegrationError(self.name, msg, public_message=msg)
-
-        if not allow_add:
-            return {
-                "ok": False,
-                "not_in_library": True,
-                "reason_code": "watchlist_only",
-                "already_existed": False,
-                "search_initiated": False,
-                "title": (candidate or {}).get("title") or term,
-                "year": (candidate or {}).get("year") or year,
-                "message": "Item is not in the server library yet. Requests must be added via your Plex Watchlist.",
-            }
-
-        if not quality_profile_id:
-            profiles = await self.get_quality_profiles()
-            if not profiles:
-                raise IntegrationError(self.name, "No quality profile configured.")
-            quality_profile_id = profiles[0]["id"]
-
-        if not root_folder_path:
-            root_folders = await self.get_root_folders()
-            if not root_folders:
-                raise IntegrationError(self.name, "No root folder configured.")
-            root_folder_path = root_folders[0]["path"]
-
-        tag_ids = await self._category_tags_for_candidate(candidate, media_type="show")
-
-        candidate_seasons = candidate.get("seasons") or []
-        if season is not None:
-            for s in candidate_seasons:
-                s["monitored"] = (s.get("seasonNumber") == season)
-        else:
-            for s in candidate_seasons:
-                s["monitored"] = monitored
-
-        payload = {
-            "title": candidate.get("title"),
-            "qualityProfileId": quality_profile_id,
-            "titleSlug": candidate.get("titleSlug"),
-            "images": candidate.get("images") or [],
-            "tvdbId": candidate.get("tvdbId"),
-            "year": candidate.get("year"),
-            "rootFolderPath": root_folder_path,
-            "monitored": monitored,
-            "seasons": candidate_seasons,
-            "tags": tag_ids,
-            "addOptions": {
-                "searchForMissingEpisodes": search_now if (season is None and episode is None) else False,
-            },
-        }
-
-        new_series = await self.post(self.entity_path, json=payload)
-        self._clear_library_caches()
-        series_id = new_series.get("id") if isinstance(new_series, dict) else None
-        cmd = None
-        action = "added_and_searched" if search_now else "added"
-
-        title_str = (new_series.get("title") if isinstance(new_series, dict) else None) or candidate.get("title")
-        msg = f"Added '{title_str}' to the library and initiated search." if search_now else f"Added '{title_str}' to the library."
-
-        if search_now and series_id:
-            if episode is not None:
-                episodes = await self.get_episodes(series_id, season_number=season)
-                target_ep = next((e for e in episodes if e.get("episodeNumber") == episode), None)
-                if target_ep:
-                    ep_season = target_ep.get("seasonNumber", season or 1)
-                    cmd = await self.search_episodes([target_ep["id"]])
-                    action = "added_and_searched_episode"
-                    msg = f"Added '{title_str}' (S{ep_season:02d}E{episode:02d}) to the library and initiated search."
-                elif season is not None:
-                    cmd = await self.search_season(series_id, season)
-                    action = "added_and_searched_season"
-                    msg = f"Added '{title_str}' (Season {season}) to the library and initiated search."
-                else:
-                    cmd = {"name": "SeriesSearch", "trigger": "addOptions"}
-            elif season is not None:
-                cmd = await self.search_season(series_id, season)
-                action = "added_and_searched_season"
-                msg = f"Added '{title_str}' (Season {season}) to the library and initiated search."
-            else:
-                cmd = {"name": "SeriesSearch", "trigger": "addOptions"}
-
-        return {
-            "ok": True,
-            "status": "added_and_searched" if search_now else "added",
-            "reason_code": "added_and_searched" if search_now else "added_to_library",
-            "action": action,
-            "already_existed": False,
-            "series_id": series_id,
-            "title": title_str,
-            "year": (new_series.get("year") if isinstance(new_series, dict) else None) or candidate.get("year"),
-            "tvdb_id": candidate.get("tvdbId"),
-            "season": season,
-            "episode": episode,
-            "has_file": False,
-            "is_complete": False,
-            "monitored": bool(monitored),
-            "search_initiated": search_now,
-            "command": cmd,
-            "message": msg,
-        }
+        return await self._add_or_search(
+            term=term,
+            external_id=tvdb_id,
+            year=year,
+            quality_profile_id=quality_profile_id,
+            root_folder_path=root_folder_path,
+            monitored=monitored,
+            search_now=search_now,
+            allow_add=allow_add,
+            season=season,
+            episode=episode,
+        )
 
     async def describe(self, term: str, season: int | None = None) -> dict | None:
         candidates = await self.lookup(term)
@@ -1078,7 +1089,19 @@ class SonarrClient(ArrClient):
 
         best = candidates[0]
         tvdb_id = best.get("tvdbId")
-        library = await self.get_by_external_id(tvdb_id) if tvdb_id else None
+        library: dict[str, Any] | None = None
+        queue_res: list[dict[str, Any]] | BaseException = []
+        if tvdb_id:
+            library_res, queue_res = await asyncio.gather(
+                self.get_by_external_id(tvdb_id),
+                self.get_queue(),
+                return_exceptions=True,
+            )
+            if isinstance(library_res, BaseException):
+                raise library_res
+            if isinstance(queue_res, BaseException) and not isinstance(queue_res, Exception):
+                raise queue_res
+            library = library_res
 
         result: dict[str, Any] = {
             "media_type": "show",
@@ -1128,8 +1151,10 @@ class SonarrClient(ArrClient):
                 else seasons
             )
 
+            if isinstance(queue_res, BaseException):
+                raise queue_res
             downloads = []
-            for record in await self.get_queue():
+            for record in queue_res:
                 if record.get("seriesId") != library.get("id"):
                     continue
                 episode = record.get("episode") or {}
@@ -1143,6 +1168,7 @@ class SonarrClient(ArrClient):
                         "progress_percent": _progress(record),
                         "time_left": record.get("timeleft"),
                         "error": record.get("errorMessage"),
+                        **_queue_health_fields(record, self.media_type),
                     }
                 )
             if downloads:

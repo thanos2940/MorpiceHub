@@ -1,0 +1,362 @@
+"""Targeted tests for the shared Owner Ops service (`app.services.admin_ops`).
+
+Verifies:
+1. Module boundary invariants (no FastAPI/agent imports in `admin_ops.py`, zero
+   `app.routers.admin` imports in `app/agent/handlers.py`, single shared
+   `empty_list`/`empty_dict` definition across `backend/app/`).
+2. Parity across REST router (`app.routers.admin`) and AI Concierge agent
+   (`app.agent.handlers`) for:
+   - Stuck-download remediation (including fast-path season-pack secondary queue
+     deletion and qBittorrent `IntegrationError` handling).
+   - Subtitle timing revert (read-only preview + execution + audit stamping +
+     OmnisubError handling).
+   - Plex user invite + welcome email (email fallback + partial-success reporting).
+   - Escalation reply (status/reply update + conditional push notification).
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlmodel import Session
+
+from app import push, subtitles
+from app.agent.handlers import (
+    ToolContext,
+    execute_admin_fix_stuck_download,
+    execute_admin_invite_plex_user,
+    execute_admin_reply_escalation,
+    execute_admin_revert_subtitle_timing,
+    prepare_admin_revert_subtitle_timing,
+)
+from app.integrations import onboarding
+from app.integrations.arr import sonarr
+from app.integrations.base import IntegrationError
+from app.integrations.omnisub import OmnisubError, omnisub
+from app.integrations.qbittorrent import qbittorrent
+from app.models import Escalation, EscalationStatus, SharedMutationAudit, User
+
+BACKEND_APP_DIR = Path(__file__).resolve().parents[1] / "app"
+
+
+# ---------------------------------------------------------------------------
+# 1. Architectural boundary invariants
+# ---------------------------------------------------------------------------
+
+
+def test_admin_ops_service_has_no_fastapi_or_agent_imports():
+    source = (BACKEND_APP_DIR / "services" / "admin_ops.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith("fastapi")
+                assert not alias.name.startswith("app.agent")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            assert not mod.startswith("fastapi")
+            assert not mod.startswith("app.agent")
+
+
+def test_agent_handlers_has_zero_admin_router_imports():
+    source = (BACKEND_APP_DIR / "agent" / "handlers.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name != "app.routers.admin"
+        elif isinstance(node, ast.ImportFrom):
+            assert node.module != "app.routers.admin"
+
+
+def test_single_empty_list_and_empty_dict_definition_across_app():
+    empty_list_defs: list[str] = []
+    empty_dict_defs: list[str] = []
+    for path in sorted(BACKEND_APP_DIR.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name in {"empty_list", "_empty_list"}:
+                    empty_list_defs.append(f"{path.relative_to(BACKEND_APP_DIR)}:{node.name}")
+                elif node.name in {"empty_dict", "_empty_dict"}:
+                    empty_dict_defs.append(f"{path.relative_to(BACKEND_APP_DIR)}:{node.name}")
+    assert empty_list_defs == ["async_utils.py:empty_list"]
+    assert empty_dict_defs == ["async_utils.py:empty_dict"]
+
+
+# ---------------------------------------------------------------------------
+# 2. Download remediation parity (router + agent)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_download_remediation_season_pack_fast_path_and_qbit_error_parity(
+    as_owner: TestClient,
+    owner: User,
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(qbittorrent), "configured", property(lambda self: True))
+
+    deleted_qids: list[tuple[int, bool, bool]] = []
+    blocklisted_calls: list[tuple[int, int | None, list[int] | None]] = []
+
+    async def fake_delete_queue_item(qid: int, *, remove_from_client: bool = True, blocklist: bool = True):
+        deleted_qids.append((qid, remove_from_client, blocklist))
+
+    async def fake_blocklist_and_research(qid: int, *, item_id=None, episode_ids=None):
+        blocklisted_calls.append((qid, item_id, episode_ids))
+        return {"ok": True, "searched": True}
+
+    monkeypatch.setattr(sonarr, "delete_queue_item", fake_delete_queue_item)
+    monkeypatch.setattr(sonarr, "blocklist_and_research", fake_blocklist_and_research)
+
+    # Router fast path with season-pack queue_ids deletes secondary entries first.
+    resp = as_owner.post(
+        "/api/admin/downloads/remediate",
+        json={
+            "action": "blocklist_and_research",
+            "media_type": "show",
+            "queue_id": 101,
+            "queue_ids": [101, 102, 103],
+            "item_id": 55,
+            "episode_ids": [201, 202, 203],
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["service"] == "sonarr"
+    assert body["queue_ids"] == [101, 102, 103]
+    assert deleted_qids == [(102, True, True), (103, True, True)]
+    assert blocklisted_calls == [(101, 55, [201, 202, 203])]
+
+    # Agent execute path performs identical season-pack cleanup.
+    deleted_qids.clear()
+    blocklisted_calls.clear()
+    ctx = ToolContext(user=owner, session=db)
+    agent_res = await execute_admin_fix_stuck_download(
+        ctx,
+        {
+            "action": "blocklist_and_research",
+            "title": "Severance",
+            "media_type": "show",
+            "queue_id": 101,
+            "queue_ids": [101, 102, 103],
+            "item_id": 55,
+            "episode_ids": [201, 202, 203],
+        },
+    )
+    assert agent_res["ok"] is True
+    assert agent_res["service"] == "sonarr"
+    assert deleted_qids == [(102, True, True), (103, True, True)]
+    assert blocklisted_calls == [(101, 55, [201, 202, 203])]
+
+    # qBittorrent IntegrationError is handled cleanly on both router (502) and agent ({ok: False}).
+    async def fail_resume(_hash: str):
+        raise IntegrationError("qbittorrent", "connection refused")
+
+    monkeypatch.setattr(qbittorrent, "resume_torrent", fail_resume)
+
+    router_err = as_owner.post(
+        "/api/admin/downloads/remediate",
+        json={"action": "resume_torrent", "torrent_hash": "deadbeef"},
+    )
+    assert router_err.status_code == 502
+
+    agent_err = await execute_admin_fix_stuck_download(
+        ctx,
+        {"action": "resume_torrent", "title": "Dune", "torrent_hash": "deadbeef"},
+    )
+    assert agent_err["ok"] is False
+    assert "qbittorrent" in agent_err["message"].lower()
+
+
+# ---------------------------------------------------------------------------
+# 3. Subtitle timing revert parity (router + agent)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_subtitle_timing_revert_router_and_agent_parity(
+    as_owner: TestClient,
+    owner: User,
+    viewer: User,
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(type(omnisub), "configured", property(lambda self: True))
+
+    shifts: list[tuple[str, int | None, int | None, int]] = []
+
+    async def ok_shift(item, season, episode, offset_ms):
+        shifts.append((item["title"], season, episode, offset_ms))
+        return {"shifted": True}
+
+    monkeypatch.setattr(subtitles, "shift_timing", ok_shift)
+
+    audit_router = SharedMutationAudit(
+        user_id=viewer.id,
+        kind="subtitle_timing",
+        title="Dune",
+        media_type="movie",
+        detail_json=json.dumps({"amount_ms": 600, "direction": "early"}),
+    )
+    audit_agent = SharedMutationAudit(
+        user_id=viewer.id,
+        kind="subtitle_timing",
+        title="Severance",
+        media_type="show",
+        revert_data_json=json.dumps({"offset_ms": -800, "season": 1, "episode": 4}),
+    )
+    db.add(audit_router)
+    db.add(audit_agent)
+    db.commit()
+    db.refresh(audit_router)
+    db.refresh(audit_agent)
+
+    # Router revert
+    r_resp = as_owner.post(f"/api/admin/shared-mutations/{audit_router.id}/revert")
+    assert r_resp.status_code == 200
+    assert r_resp.json()["offset_ms"] == -600
+    assert shifts[-1] == ("Dune", None, None, -600)
+    db.refresh(audit_router)
+    assert audit_router.reverted_at is not None
+    assert audit_router.reverted_by_user_id == owner.id
+
+    # Agent prepare + execute revert
+    ctx = ToolContext(user=owner, session=db)
+    prep = await prepare_admin_revert_subtitle_timing(ctx, audit_agent.id)
+    assert prep["confirmation"]["offset_ms"] == -800
+    assert prep["confirmation"]["season"] == 1
+    assert prep["confirmation"]["episode"] == 4
+
+    exec_res = await execute_admin_revert_subtitle_timing(ctx, prep["confirmation"])
+    assert exec_res["ok"] is True
+    assert exec_res["offset_ms"] == 800
+    assert shifts[-1] == ("Severance", 1, 4, 800)
+    db.refresh(audit_agent)
+    assert audit_agent.reverted_at is not None
+    assert audit_agent.reverted_by_user_id == owner.id
+
+    # OmnisubError maps to 502 in router and localized error in agent
+    audit_err = SharedMutationAudit(
+        user_id=viewer.id,
+        kind="subtitle_timing",
+        title="Heat",
+        media_type="movie",
+        detail_json=json.dumps({"offset_ms": 500}),
+    )
+    db.add(audit_err)
+    db.commit()
+    db.refresh(audit_err)
+
+    async def fail_shift(_item, _s, _e, _o):
+        raise OmnisubError("subtitle_not_found", "No subtitle found")
+
+    monkeypatch.setattr(subtitles, "shift_timing", fail_shift)
+    assert as_owner.post(f"/api/admin/shared-mutations/{audit_err.id}/revert").status_code == 502
+    agent_fail = await execute_admin_revert_subtitle_timing(ctx, {"audit_id": audit_err.id})
+    assert agent_fail["ok"] is False
+
+
+# ---------------------------------------------------------------------------
+# 4. Plex invite & welcome email parity (router + agent)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_plex_invite_email_fallback_and_partial_success_parity(
+    as_owner: TestClient,
+    owner: User,
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    async def fake_invite(*, identifier: str, library_section_ids=None):
+        return {"status": "invited", "username": identifier, "email": f"{identifier}@example.com"}
+
+    async def fail_email(_recipient: str, **_kwargs):
+        raise IntegrationError("smtp", "SMTP down")
+
+    monkeypatch.setattr(onboarding, "invite_plex_user", fake_invite)
+    monkeypatch.setattr(onboarding, "send_welcome_email", fail_email)
+
+    # Partial success: Plex invite succeeds, welcome email fails -> both surfaces report ok=True, email_sent=False
+    r_resp = as_owner.post(
+        "/api/admin/users/invite",
+        json={"identifier": "alex", "send_plex_invite": True, "send_welcome_email": True},
+    )
+    assert r_resp.status_code == 200
+    r_body = r_resp.json()
+    assert r_body["plex_invited"] is True
+    assert r_body["resolved_email"] == "alex@example.com"
+    assert r_body["email_sent"] is False
+    assert r_body["email_reason"] == "send_failed"
+
+    ctx = ToolContext(user=owner, session=db)
+    a_res = await execute_admin_invite_plex_user(
+        ctx,
+        {"identifier": "alex", "send_plex_invite": True, "send_welcome_email": True},
+    )
+    assert a_res["ok"] is True
+    assert a_res["plex_invited"] is True
+    assert a_res["resolved_email"] == "alex@example.com"
+    assert a_res["email_sent"] is False
+    assert "skipped" in a_res["message"]
+
+
+# ---------------------------------------------------------------------------
+# 5. Escalation reply & push notification parity (router + agent)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_escalation_reply_and_conditional_push_parity(
+    as_owner: TestClient,
+    owner: User,
+    viewer: User,
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    pushes: list[tuple[int, str, int, str | None]] = []
+
+    async def fake_notify(user_id: int, status_val: str, esc_id: int, reply: str | None = None):
+        pushes.append((user_id, status_val, esc_id, reply))
+
+    monkeypatch.setattr(push, "notify_escalation", fake_notify)
+
+    esc_router = Escalation(user_id=viewer.id, summary="Buffering", status=EscalationStatus.OPEN)
+    esc_agent = Escalation(user_id=viewer.id, summary="Missing sub", status=EscalationStatus.OPEN)
+    db.add(esc_router)
+    db.add(esc_agent)
+    db.commit()
+    db.refresh(esc_router)
+    db.refresh(esc_agent)
+
+    # Router update with reply -> sends push with reply
+    r_resp = as_owner.patch(
+        f"/api/admin/escalations/{esc_router.id}",
+        json={"status": "acknowledged", "reply": "Checking now"},
+    )
+    assert r_resp.status_code == 200
+    assert r_resp.json()["admin_reply"] == "Checking now"
+    assert pushes[-1] == (viewer.id, "acknowledged", esc_router.id, "Checking now")
+
+    # Agent update with reply -> sends push with reply and commits
+    ctx = ToolContext(user=owner, session=db)
+    a_res = await execute_admin_reply_escalation(
+        ctx,
+        {"escalation_id": esc_agent.id, "status": "resolved", "reply": "Fixed!"},
+    )
+    assert a_res["ok"] is True
+    assert a_res["status"] == "resolved"
+    assert pushes[-1] == (viewer.id, "resolved", esc_agent.id, "Fixed!")
+    db.refresh(esc_agent)
+    assert esc_agent.status == EscalationStatus.RESOLVED
+    assert esc_agent.admin_reply == "Fixed!"
+    assert esc_agent.replied_at is not None

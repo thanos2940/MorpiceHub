@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 
 const frontendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const repoRoot = path.resolve(frontendRoot, "..");
@@ -28,104 +29,63 @@ function parseArgs(argv) {
   return { i18nFile, localesDir, srcDir, toolsFile };
 }
 
-function extractObjectLiteral(source, anchor) {
-  const anchorIdx = source.indexOf(anchor);
-  if (anchorIdx === -1) {
-    throw new Error(`Could not find '${anchor}' in i18n file`);
+function unwrapObjectLiteral(expr) {
+  if (!expr) return null;
+  if (ts.isObjectLiteralExpression(expr)) return expr;
+  if (
+    ts.isAsExpression(expr) ||
+    ts.isSatisfiesExpression(expr) ||
+    ts.isParenthesizedExpression(expr)
+  ) {
+    return unwrapObjectLiteral(expr.expression);
   }
-  const braceStart = source.indexOf("{", anchorIdx);
-  if (braceStart === -1) {
-    throw new Error(`Could not find opening '{' after '${anchor}'`);
-  }
-
-  let depth = 0;
-  let inSingle = false;
-  let inDouble = false;
-  let inTemplate = false;
-  let inLineComment = false;
-  let inBlockComment = false;
-  let escaped = false;
-
-  for (let i = braceStart; i < source.length; i += 1) {
-    const ch = source[i];
-    const next = source[i + 1];
-
-    if (inLineComment) {
-      if (ch === "\n") inLineComment = false;
-      continue;
-    }
-    if (inBlockComment) {
-      if (ch === "*" && next === "/") {
-        inBlockComment = false;
-        i += 1;
-      }
-      continue;
-    }
-    if (inSingle) {
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === "'") inSingle = false;
-      continue;
-    }
-    if (inDouble) {
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') inDouble = false;
-      continue;
-    }
-    if (inTemplate) {
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === "`") inTemplate = false;
-      continue;
-    }
-
-    if (ch === "/" && next === "/") {
-      inLineComment = true;
-      i += 1;
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      inBlockComment = true;
-      i += 1;
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      continue;
-    }
-    if (ch === "`") {
-      inTemplate = true;
-      continue;
-    }
-
-    if (ch === "{") {
-      depth += 1;
-    } else if (ch === "}") {
-      depth -= 1;
-      if (depth === 0) {
-        return source.slice(braceStart, i + 1);
-      }
-    }
-  }
-
-  throw new Error(`Unbalanced braces while parsing '${anchor}'`);
+  return null;
 }
 
-function flattenDictionary(obj, prefix = "", out = new Map()) {
-  for (const [key, value] of Object.entries(obj)) {
-    const fullKey = prefix ? `${prefix}.${key}` : key;
-    if (value !== null && typeof value === "object" && !Array.isArray(value)) {
-      flattenDictionary(value, fullKey, out);
+function getPropName(nameNode, sourceFile) {
+  if (
+    ts.isIdentifier(nameNode) ||
+    ts.isStringLiteral(nameNode) ||
+    ts.isNumericLiteral(nameNode)
+  ) {
+    return nameNode.text;
+  }
+  return nameNode.getText(sourceFile);
+}
+
+function collectCatalog(obj, localeLabel, sourceFile, failures, prefix = "", map = new Map()) {
+  const seenAtLevel = new Set();
+  for (const prop of obj.properties) {
+    if (!ts.isPropertyAssignment(prop)) {
+      failures.push(`[${localeLabel}] Unsupported property syntax under "${prefix || "<root>"}"`);
+      continue;
+    }
+    const name = getPropName(prop.name, sourceFile);
+    const key = prefix ? `${prefix}.${name}` : name;
+    if (seenAtLevel.has(name)) {
+      failures.push(`[${localeLabel}] Duplicate key "${key}"`);
+      continue;
+    }
+    seenAtLevel.add(name);
+
+    const nested = unwrapObjectLiteral(prop.initializer);
+    if (nested) {
+      map.set(key, { kind: "object" });
+      collectCatalog(nested, localeLabel, sourceFile, failures, key, map);
+    } else if (
+      ts.isStringLiteral(prop.initializer) ||
+      ts.isNoSubstitutionTemplateLiteral(prop.initializer)
+    ) {
+      const value = prop.initializer.text;
+      if (value.trim().length === 0) {
+        failures.push(`[${localeLabel}] Empty translation string for "${key}"`);
+      }
+      map.set(key, { kind: "leaf", value });
     } else {
-      out.set(fullKey, value);
+      failures.push(`[${localeLabel}] Non-string leaf value for "${key}"`);
     }
   }
-  return out;
+  return map;
 }
 
 function walkTsFiles(dir, out = []) {
@@ -213,100 +173,156 @@ function hasKeyOrPlural(keyMap, key) {
   return keyMap.has(key) || keyMap.has(`${key}_one`) || keyMap.has(`${key}_other`);
 }
 
-function loadLocaleJsonDir(localesDir, lang) {
+function collectJsonCatalogDir(localesDir, lang, failures) {
   const dir = path.join(localesDir, lang);
-  const out = new Map();
-  for (const file of fs.readdirSync(dir).filter((f) => f.endsWith(".json")).sort()) {
-    const parsed = JSON.parse(fs.readFileSync(path.join(dir, file), "utf8"));
-    flattenDictionary(parsed, "", out);
+  if (!fs.existsSync(dir)) {
+    failures.push(`Could not find '${lang}' locale directory at ${dir}`);
+    return null;
   }
-  return out;
+  const files = fs.readdirSync(dir).filter((f) => f.endsWith(".json")).sort();
+  if (files.length === 0) {
+    failures.push(`No JSON locale files found for '${lang}' in ${dir}`);
+    return null;
+  }
+
+  const map = new Map();
+  for (const file of files) {
+    const filePath = path.join(dir, file);
+    const raw = fs.readFileSync(filePath, "utf8");
+    const jsonSourceFile = ts.parseJsonText(filePath, raw);
+    const rootExpr = jsonSourceFile.statements[0]?.expression;
+    const obj = unwrapObjectLiteral(rootExpr);
+    if (!obj) {
+      failures.push(`[${lang}] Root JSON value in ${file} is not an object`);
+      continue;
+    }
+    const fileMap = collectCatalog(obj, lang, jsonSourceFile, failures);
+    for (const [key, entry] of fileMap.entries()) {
+      const existing = map.get(key);
+      if (existing) {
+        if (existing.kind !== entry.kind) {
+          failures.push(`[${lang}] Conflicting types for "${key}" across locale chunks`);
+        } else if (entry.kind === "leaf") {
+          failures.push(`[${lang}] Duplicate key "${key}"`);
+        }
+      } else {
+        map.set(key, entry);
+      }
+    }
+  }
+  return map;
 }
 
 function main() {
   const { i18nFile, localesDir, srcDir, toolsFile } = parseArgs(process.argv.slice(2));
   const failures = [];
 
-  // 1. Load en and el dictionaries from split JSON locale files (or legacy --i18n-file)
-  let enKeys;
-  let elKeys;
+  // 1. Load en and el dictionaries from split JSON locale files (default) or --i18n-file via TypeScript AST
+  let enMap = null;
+  let elMap = null;
   if (i18nFile) {
     const i18nSource = fs.readFileSync(i18nFile, "utf8");
-    const enLiteral = extractObjectLiteral(i18nSource, "const en =");
-    const elLiteral = extractObjectLiteral(i18nSource, "const el");
-    const enObj = new Function(`return (${enLiteral});`)();
-    const elObj = new Function(`return (${elLiteral});`)();
-    enKeys = flattenDictionary(enObj);
-    elKeys = flattenDictionary(elObj);
+    const sourceFile = ts.createSourceFile(i18nFile, i18nSource, ts.ScriptTarget.Latest, true);
+
+    let enObj = null;
+    let elObj = null;
+    sourceFile.forEachChild((node) => {
+      if (!ts.isVariableStatement(node)) return;
+      for (const decl of node.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name)) continue;
+        const obj = unwrapObjectLiteral(decl.initializer);
+        if (!obj) continue;
+        if (decl.name.text === "en") enObj = obj;
+        if (decl.name.text === "el") elObj = obj;
+      }
+    });
+
+    if (!enObj) {
+      failures.push(`Could not find 'en' catalog object literal in ${i18nFile}`);
+    }
+    if (!elObj) {
+      failures.push(`Could not find 'el' catalog object literal in ${i18nFile}`);
+    }
+    if (enObj && elObj) {
+      enMap = collectCatalog(enObj, "en", sourceFile, failures);
+      elMap = collectCatalog(elObj, "el", sourceFile, failures);
+    }
   } else {
-    enKeys = loadLocaleJsonDir(localesDir, "en");
-    elKeys = loadLocaleJsonDir(localesDir, "el");
+    enMap = collectJsonCatalogDir(localesDir, "en", failures);
+    elMap = collectJsonCatalogDir(localesDir, "el", failures);
   }
 
-  // 2. Check EN <-> EL key parity and non-empty strings
-  for (const [key, val] of enKeys.entries()) {
-    if (!elKeys.has(key)) {
-      failures.push(`Locale parity mismatch: key '${key}' exists in 'en' but is missing in 'el'`);
-    }
-    if (typeof val !== "string" || val.trim().length === 0) {
-      failures.push(`Empty or non-string translation value in 'en' for key '${key}'`);
-    }
-  }
-  for (const [key, val] of elKeys.entries()) {
-    if (!enKeys.has(key)) {
-      failures.push(`Locale parity mismatch: key '${key}' exists in 'el' but is missing in 'en'`);
-    }
-    if (typeof val !== "string" || val.trim().length === 0) {
-      failures.push(`Empty or non-string translation value in 'el' for key '${key}'`);
-    }
-  }
-
-  // 3. Scan static t("...") / i18n.t("...") calls across frontend/src
-  const tsFiles = walkTsFiles(srcDir);
-  const staticCallRe = /(?:^|[^A-Za-z0-9_$.])(?:i18n\.)?t\(\s*["']([A-Za-z0-9_.-]+)["']/gm;
+  const enLeafKeys = new Set();
+  const elLeafKeys = new Set();
   let staticRefsCount = 0;
+  let toolCount = 0;
 
-  for (const file of tsFiles) {
-    const raw = fs.readFileSync(file, "utf8");
-    const cleaned = stripComments(raw);
-    let match;
-    while ((match = staticCallRe.exec(cleaned)) !== null) {
-      const key = match[1];
-      if (!key.includes(".")) continue;
-      staticRefsCount += 1;
-      const missingLocales = [];
-      if (!hasKeyOrPlural(enKeys, key)) missingLocales.push("en");
-      if (!hasKeyOrPlural(elKeys, key)) missingLocales.push("el");
-      if (missingLocales.length > 0) {
-        const rel = path.relative(repoRoot, file);
+  if (enMap && elMap) {
+
+    // 2. Check EN <-> EL key parity and structure consistency
+    for (const [key, entry] of enMap.entries()) {
+      if (entry.kind === "leaf") enLeafKeys.add(key);
+      const counterpart = elMap.get(key);
+      if (!counterpart) {
+        failures.push(`Locale parity mismatch: key '${key}' exists in 'en' but is missing in 'el'`);
+      } else if (counterpart.kind !== entry.kind) {
         failures.push(
-          `Missing static translation key '${key}' referenced in ${rel} (missing in: ${missingLocales.join(", ")})`,
+          `Structure mismatch for '${key}': 'en' is ${entry.kind}, 'el' is ${counterpart.kind}`,
         );
       }
     }
-  }
-
-  // 4. Verify chat.tools.* coverage against backend/app/agent/tools.py
-  let toolCount = 0;
-  if (!fs.existsSync(toolsFile)) {
-    failures.push(`Backend tools file not found at ${toolsFile}`);
-  } else {
-    const toolsPy = fs.readFileSync(toolsFile, "utf8");
-    const toolNames = [...toolsPy.matchAll(/"name":\s*"([a-z0-9_]+)"/g)].map((m) => m[1]);
-    const uniqueTools = [...new Set(toolNames)];
-    toolCount = uniqueTools.length;
-    if (toolCount === 0) {
-      failures.push(`No backend agent tool names found in ${toolsFile}`);
+    for (const [key, entry] of elMap.entries()) {
+      if (entry.kind === "leaf") elLeafKeys.add(key);
+      if (!enMap.has(key)) {
+        failures.push(`Locale parity mismatch: key '${key}' exists in 'el' but is missing in 'en'`);
+      }
     }
-    for (const toolName of uniqueTools) {
-      const key = `chat.tools.${toolName}`;
-      const missingLocales = [];
-      if (!enKeys.has(key)) missingLocales.push("en");
-      if (!elKeys.has(key)) missingLocales.push("el");
-      if (missingLocales.length > 0) {
-        failures.push(
-          `Missing chat tool translation key '${key}' for backend tool '${toolName}' (missing in: ${missingLocales.join(", ")})`,
-        );
+
+    // 3. Scan static t("...") / i18n.t("...") calls across frontend/src
+    const tsFiles = walkTsFiles(srcDir);
+    const staticCallRe = /(?:^|[^A-Za-z0-9_$.])(?:i18n\.)?t\(\s*["']([A-Za-z0-9_.-]+)["']/gm;
+
+    for (const file of tsFiles) {
+      const raw = fs.readFileSync(file, "utf8");
+      const cleaned = stripComments(raw);
+      let match;
+      while ((match = staticCallRe.exec(cleaned)) !== null) {
+        const key = match[1];
+        if (!key.includes(".")) continue;
+        staticRefsCount += 1;
+        const missingLocales = [];
+        if (!hasKeyOrPlural(enLeafKeys, key)) missingLocales.push("en");
+        if (!hasKeyOrPlural(elLeafKeys, key)) missingLocales.push("el");
+        if (missingLocales.length > 0) {
+          const rel = path.relative(repoRoot, file);
+          failures.push(
+            `Missing static translation key '${key}' referenced in ${rel} (missing in: ${missingLocales.join(", ")})`,
+          );
+        }
+      }
+    }
+
+    // 4. Verify chat.tools.* coverage against backend/app/agent/tools.py
+    if (!fs.existsSync(toolsFile)) {
+      failures.push(`Backend tools file not found at ${toolsFile}`);
+    } else {
+      const toolsPy = fs.readFileSync(toolsFile, "utf8");
+      const toolNames = [...toolsPy.matchAll(/"name":\s*"([a-z0-9_]+)"/g)].map((m) => m[1]);
+      const uniqueTools = [...new Set(toolNames)];
+      toolCount = uniqueTools.length;
+      if (toolCount === 0) {
+        failures.push(`No backend agent tool names found in ${toolsFile}`);
+      }
+      for (const toolName of uniqueTools) {
+        const key = `chat.tools.${toolName}`;
+        const missingLocales = [];
+        if (!enLeafKeys.has(key)) missingLocales.push("en");
+        if (!elLeafKeys.has(key)) missingLocales.push("el");
+        if (missingLocales.length > 0) {
+          failures.push(
+            `Missing chat tool translation key '${key}' for backend tool '${toolName}' (missing in: ${missingLocales.join(", ")})`,
+          );
+        }
       }
     }
   }
@@ -320,7 +336,7 @@ function main() {
   }
 
   console.log(
-    `i18n verification passed: ${enKeys.size} en / ${elKeys.size} el keys in parity, ${staticRefsCount} static t() references verified, ${toolCount} backend chat.tools.* keys covered.`,
+    `i18n verification passed: ${enLeafKeys.size} en / ${elLeafKeys.size} el keys in parity, ${staticRefsCount} static t() references verified, ${toolCount} backend chat.tools.* keys covered.`,
   );
 }
 

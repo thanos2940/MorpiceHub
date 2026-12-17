@@ -17,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from typing import Any
 
 import httpx
 import pytest
@@ -35,7 +34,6 @@ from app.integrations.plex_discover import plex_discover
 from app.integrations.pulsarr import pulsarr
 from app.main import app
 from app.models import RequestAudit, User
-from app.routers.requests import build_availability_index
 from app.security import COOKIE_NAME, encrypt_token, issue_session
 
 

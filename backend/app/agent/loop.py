@@ -20,7 +20,11 @@ from typing import Any
 
 from sqlmodel import Session, col, func, select
 
-from app.agent.gemini import function_result_payload, gemini
+from app.agent.gemini import (
+    HEALTHY_INTERACTION_STATUSES,
+    function_result_payload,
+    gemini,
+)
 from app.agent.handlers import (
     EXECUTE_HANDLERS,
     PREPARE_HANDLERS,
@@ -55,6 +59,17 @@ CONFIRMATION_TTL = 600  # seconds
 MAX_PENDING_CONFIRMATION_DELTAS = 10
 MAX_DELTA_OUTCOME_CHARS = 240
 
+# Cap mid-turn tool replay text and image re-attachment on failovers / stale retries.
+MAX_TOOL_REPLAY_ENTRY_CHARS = 2000
+MAX_TOOL_REPLAY_TOTAL_CHARS = 8000
+MAX_RETRY_IMAGE_BYTES = 512 * 1024  # 512 KB
+_TOOL_REPLAY_HEADER = "[Tool results from this turn]"
+_TOOL_REPLAY_TRUNCATION_MARKER = "... [truncated]"
+_RETRY_IMAGE_OMITTED_NOTICE = (
+    "[Attached screenshot omitted on mid-turn retry; "
+    "it was already inspected in round 0.]"
+)
+
 # Tools that read or write SQLite via ctx.session (or call helpers like
 # ensure_pulsarr_user_id that touch ctx.session) must stay serialized so a single
 # SQLModel Session is never shared across concurrent coroutines.
@@ -83,9 +98,16 @@ class PendingConfirmations:
     def __init__(self) -> None:
         self._store: dict[str, dict[str, Any]] = {}
 
-    def add(self, user_id: int, conversation_id: int, payload: dict) -> str:
+    def add(
+        self,
+        user_id: int,
+        conversation_id: int,
+        payload: dict,
+        *,
+        token: str | None = None,
+    ) -> str:
         self._prune()
-        token = uuid.uuid4().hex
+        token = token or uuid.uuid4().hex
         self._store[token] = {
             "user_id": user_id,
             "conversation_id": conversation_id,
@@ -130,6 +152,18 @@ class PendingConfirmations:
         entry = self._store.get(token)
         if entry is not None:
             entry["running"] = False
+
+    def revoke_conversation(self, conversation_id: int) -> int:
+        """Retire all live confirmation tokens belonging to a conversation."""
+        self._prune()
+        to_remove = [
+            key
+            for key, entry in self._store.items()
+            if entry.get("conversation_id") == conversation_id
+        ]
+        for key in to_remove:
+            self._store.pop(key, None)
+        return len(to_remove)
 
     def _prune(self) -> None:
         now = time.monotonic()
@@ -228,6 +262,108 @@ def _normalize_call_args(value: Any) -> Any:
     return value
 
 
+def _decoded_base64_size(b64_data: str) -> int:
+    """Return the decoded byte length of a base64 payload without decoding it."""
+    compact = (b64_data or "").strip()
+    if not compact:
+        return 0
+    if " " in compact or "\n" in compact or "\r" in compact or "\t" in compact:
+        compact = "".join(compact.split())
+    padding = 2 if compact.endswith("==") else (1 if compact.endswith("=") else 0)
+    return max(0, (len(compact) * 3) // 4 - padding)
+
+
+def _truncate_replay_text(text: str, limit: int) -> str:
+    """Truncate replay text to at most ``limit`` characters with a clear marker."""
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    marker = _TOOL_REPLAY_TRUNCATION_MARKER
+    if limit <= len(marker):
+        return text[:limit]
+    return text[: limit - len(marker)].rstrip() + marker
+
+
+def _extract_tool_replay_line(item: Any) -> str:
+    """Extract a compact ``<name>: <text>`` line from one ``function_result`` item."""
+    if not isinstance(item, dict):
+        return str(item)
+
+    name = str(item.get("name") or item.get("type") or "tool").strip() or "tool"
+    if "result" not in item:
+        return f"{name}: {json.dumps(item, ensure_ascii=False, separators=(',', ':'))}"
+
+    raw_result = item.get("result")
+    text = ""
+    if isinstance(raw_result, list):
+        text_parts = [
+            part["text"]
+            for part in raw_result
+            if isinstance(part, dict) and isinstance(part.get("text"), str)
+        ]
+        if text_parts:
+            text = "\n".join(text_parts)
+        elif raw_result:
+            text = json.dumps(raw_result, ensure_ascii=False, separators=(",", ":"))
+    elif isinstance(raw_result, str):
+        text = raw_result
+    elif raw_result is not None:
+        text = json.dumps(raw_result, ensure_ascii=False, separators=(",", ":"))
+
+    return f"{name}: {text}"
+
+
+def _format_tool_results_for_replay(
+    items: list[dict],
+    *,
+    max_entry_chars: int = MAX_TOOL_REPLAY_ENTRY_CHARS,
+    max_total_chars: int = MAX_TOOL_REPLAY_TOTAL_CHARS,
+) -> str:
+    """Format accumulated ``function_result`` items compactly within character caps.
+
+    Unwraps ``result[0]["text"]`` directly so pre-serialized JSON is not
+    double-encoded, drops wrapper keys (``type``, ``call_id``, ``result``),
+    truncates oversized entries, and preserves the newest tool results first
+    when enforcing ``max_total_chars``.
+    """
+    header = _TOOL_REPLAY_HEADER
+    if max_total_chars <= len(header):
+        return header[: max(0, max_total_chars)]
+    if not items:
+        return header
+
+    remaining = max_total_chars - len(header)
+    kept_reversed: list[str] = []
+
+    for item in reversed(items):
+        line = _truncate_replay_text(_extract_tool_replay_line(item), max_entry_chars)
+        needed = 1 + len(line)  # leading newline + entry
+        if needed <= remaining:
+            kept_reversed.append(line)
+            remaining -= needed
+        elif not kept_reversed:
+            # Always retain at least a truncated version of the newest entry.
+            if remaining > 1:
+                clipped = _truncate_replay_text(line, remaining - 1)
+                if clipped:
+                    kept_reversed.append(clipped)
+                    remaining -= 1 + len(clipped)
+            break
+        else:
+            break
+
+    omitted_count = len(items) - len(kept_reversed)
+    lines = [header]
+    if omitted_count > 0:
+        noun = "result" if omitted_count == 1 else "results"
+        omission_note = f"[... {omitted_count} earlier tool {noun} omitted]"
+        if 1 + len(omission_note) <= remaining:
+            lines.append(omission_note)
+    lines.extend(reversed(kept_reversed))
+    return "\n".join(lines)
+
+
 def _append_user_parts(steps: list[dict], parts: list[dict]) -> None:
     """Append content parts to the trailing ``user_input`` step or start a new one."""
     if not parts:
@@ -246,6 +382,7 @@ def _build_stale_retry_input(
     exclude_message_id: int | None = None,
     fallback_prompt: str | None = None,
     image: dict[str, str] | None = None,
+    image_notice: str | None = None,
 ) -> list[dict]:
     """Rebuild May 2026 ``steps`` (user_input / model_output) from up to 12 DB messages.
 
@@ -284,6 +421,8 @@ def _build_stale_retry_input(
                 }
             ],
         )
+    elif image_notice:
+        _append_user_parts(steps, [{"type": "text", "text": image_notice}])
 
     if isinstance(current_input, str):
         _append_user_parts(steps, [{"type": "text", "text": current_input}])
@@ -303,9 +442,7 @@ def _build_stale_retry_input(
                 else:
                     steps.append(dict(item))
         else:
-            summary = "[Tool results from this turn]\n" + json.dumps(
-                current_input, ensure_ascii=False
-            )
+            summary = _format_tool_results_for_replay(current_input)
             _append_user_parts(steps, [{"type": "text", "text": summary}])
 
     return steps
@@ -359,12 +496,15 @@ def load_pending_confirmation_deltas(conversation: Conversation) -> list[dict[st
     for item in parsed:
         if not isinstance(item, dict):
             continue
+        delta_id = str(item.get("id") or "").strip()
         status_val = str(item.get("status") or "").strip()
         outcome_val = str(item.get("outcome") or "").strip()
         kind_val = str(item.get("kind") or "").strip()
         if not status_val and not outcome_val:
             continue
         entry: dict[str, str] = {"status": status_val or "resolved"}
+        if delta_id:
+            entry["id"] = delta_id
         if kind_val:
             entry["kind"] = kind_val
         if outcome_val:
@@ -379,10 +519,14 @@ def append_confirmation_delta(
     status: str,
     outcome: str | None,
     kind: str | None = None,
-) -> None:
+) -> str:
     """Append a compact, bounded confirmation outcome delta to the conversation."""
     deltas = load_pending_confirmation_deltas(conversation)
-    entry: dict[str, str] = {"status": status.strip() or "resolved"}
+    delta_id = uuid.uuid4().hex
+    entry: dict[str, str] = {
+        "id": delta_id,
+        "status": status.strip() or "resolved",
+    }
     if kind and kind.strip():
         entry["kind"] = kind.strip()
     clean_outcome = (outcome or "").strip()
@@ -393,11 +537,40 @@ def append_confirmation_delta(
     conversation.pending_deltas_json = json.dumps(
         deltas, ensure_ascii=False, separators=(",", ":")
     )
+    return delta_id
 
 
-def clear_pending_confirmation_deltas(conversation: Conversation) -> None:
-    """Clear any queued confirmation deltas on the conversation."""
-    conversation.pending_deltas_json = None
+def clear_pending_confirmation_deltas(
+    conversation: Conversation,
+    consumed_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+    *,
+    drop_unidentified: bool = False,
+) -> None:
+    """Remove consumed confirmation deltas, preserving any added concurrently."""
+    if consumed_ids is None:
+        conversation.pending_deltas_json = None
+        return
+    consumed = set(consumed_ids)
+    if not consumed and not drop_unidentified:
+        return
+    remaining = [
+        item
+        for item in load_pending_confirmation_deltas(conversation)
+        if ((item_id := item.get("id")) and item_id not in consumed)
+        or (not item.get("id") and not drop_unidentified)
+    ]
+    remaining = remaining[-MAX_PENDING_CONFIRMATION_DELTAS:]
+    conversation.pending_deltas_json = (
+        json.dumps(remaining, ensure_ascii=False, separators=(",", ":"))
+        if remaining
+        else None
+    )
+
+
+def _clear_interaction_state(conversation: Conversation) -> None:
+    """Atomically clear Gemini interaction ID and its owning model."""
+    conversation.gemini_interaction_id = None
+    conversation.gemini_interaction_model = None
 
 
 def format_confirmation_deltas(deltas: list[dict[str, str]]) -> str:
@@ -520,6 +693,10 @@ async def run_turn(
     base_input = _build_user_input(prompt_text)
 
     pending_deltas = load_pending_confirmation_deltas(conversation)
+    consumed_delta_ids: set[str] = {
+        delta_id for item in pending_deltas if (delta_id := item.get("id"))
+    }
+    consumed_unidentified_deltas = any(not item.get("id") for item in pending_deltas)
     if conversation.gemini_interaction_id and pending_deltas:
         delta_block = format_confirmation_deltas(pending_deltas)
         current_input: str | list[dict] = _build_user_input(
@@ -533,7 +710,6 @@ async def run_turn(
     if not conversation.gemini_interaction_id and _has_synced_history(
         session, conversation.id, exclude_message_id=persisted_user_msg_id
     ):
-        clear_pending_confirmation_deltas(conversation)
         current_input = _build_stale_retry_input(
             session,
             conversation.id,
@@ -547,6 +723,7 @@ async def run_turn(
     collected_options: list[str | dict[str, Any]] = []
     seen_options: set[str] = set()
     confirmations_summary: list[dict[str, Any]] = []
+    prepared_confirmations: list[dict[str, Any]] = []
     tool_trace: list[dict] = []
     turn_tool_results: list[dict] = []
     seen_calls: set[tuple[str, str]] = set()
@@ -569,6 +746,14 @@ async def run_turn(
                 base_input,
                 exclude_message_id=persisted_user_msg_id,
             )
+        retry_image = image
+        retry_image_notice: str | None = None
+        if (
+            image is not None
+            and _decoded_base64_size(image.get("data", "")) > MAX_RETRY_IMAGE_BYTES
+        ):
+            retry_image = None
+            retry_image_notice = _RETRY_IMAGE_OMITTED_NOTICE
         return _build_stale_retry_input(
             session,
             conversation.id,
@@ -579,7 +764,8 @@ async def run_turn(
                 if (persisted_user_msg_id is None or not conversation.id)
                 else None
             ),
-            image=image,
+            image=retry_image,
+            image_notice=retry_image_notice,
         )
 
     try:
@@ -594,6 +780,7 @@ async def run_turn(
                 system_instruction=system_instruction,
                 tools=round_tools,
                 previous_interaction_id=conversation.gemini_interaction_id,
+                previous_interaction_model=conversation.gemini_interaction_model,
                 fallback_input_builder=_build_fallback_input,
             ):
                 if event.kind == "text":
@@ -614,20 +801,20 @@ async def run_turn(
                             conversation.gemini_interaction_id,
                             conversation.id,
                         )
-                        conversation.gemini_interaction_id = None
-                        clear_pending_confirmation_deltas(conversation)
+                        _clear_interaction_state(conversation)
                         current_input = _build_fallback_input()
                         break
                     if confirmation_emitted:
-                        # The card is already on screen and its token is live:
-                        # finish the turn normally so the card is persisted with
-                        # the fallback "tap the button" text instead of an error.
+                        # A confirmation was prepared during tool rounds: finish
+                        # the turn normally so the card is persisted with the
+                        # fallback "tap the button" text, committed, and then
+                        # activated and streamed instead of erroring.
                         log.warning(
                             "Post-confirmation synthesis failed (%s) for conversation %s; keeping the confirmation",
                             event.text,
                             conversation.id,
                         )
-                        conversation.gemini_interaction_id = None
+                        _clear_interaction_state(conversation)
                         synthesis_failed = True
                         break
                     err_code = (
@@ -645,8 +832,16 @@ async def run_turn(
             if retry_stale:
                 continue
 
+            if result is not None and result.status not in HEALTHY_INTERACTION_STATUSES:
+                log.warning(
+                    "Gemini returned non-healthy completion status %r for conversation %s",
+                    result.status,
+                    conversation.id,
+                )
+                result = None
+
             if result is None and confirmation_emitted:
-                conversation.gemini_interaction_id = None
+                _clear_interaction_state(conversation)
                 synthesis_failed = True
 
             if synthesis_failed:
@@ -665,13 +860,17 @@ async def run_turn(
                     log.warning(
                         "Model requested tools during post-confirmation synthesis; ending turn cleanly"
                     )
-                    conversation.gemini_interaction_id = None
+                    _clear_interaction_state(conversation)
                 elif result.interaction_id:
                     conversation.gemini_interaction_id = result.interaction_id
+                    conversation.gemini_interaction_model = result.model
+                else:
+                    _clear_interaction_state(conversation)
                 break
 
             if result.interaction_id:
                 conversation.gemini_interaction_id = result.interaction_id
+                conversation.gemini_interaction_model = result.model
 
             if not result.needs_tools:
                 awaiting_function_results = False
@@ -771,16 +970,23 @@ async def run_turn(
                                     normalized_opt["prompt"] = normalized_opt["prompt"].strip()
                                 collected_options.append(normalized_opt)
 
-                # A prepared write becomes a card the user must click.
+                # A prepared write becomes a card the user must click. Defer
+                # token activation and SSE emission until after post-confirmation
+                # synthesis finishes and the assistant message commits.
                 if confirmation := output.pop("confirmation", None):
-                    _materialize_turn_state(commit=True, include_rate_limit=True)
                     confirmation_emitted = True
                     if isinstance(output.get("confirm_button_label"), str):
                         last_confirm_button_label = output["confirm_button_label"]
-                    token = pending.add(
-                        ctx.user.id or 0, conversation.id or 0, confirmation
-                    )
+                    token = uuid.uuid4().hex
                     public_payload = _public_confirmation(confirmation)
+                    prepared_confirmations.append(
+                        {
+                            "token": token,
+                            "confirmation": confirmation,
+                            "kind": confirmation["kind"],
+                            "payload": public_payload,
+                        }
+                    )
                     confirmations_summary.append(
                         {
                             "token": token,
@@ -789,12 +995,6 @@ async def run_turn(
                             "state": "pending",
                         }
                     )
-                    yield {
-                        "type": "confirmation",
-                        "token": token,
-                        "kind": confirmation["kind"],
-                        "payload": public_payload,
-                    }
 
                 yield {"type": "tool", "name": call.name, "status": "done"}
                 result_item = function_result_payload(call, output)
@@ -817,6 +1017,7 @@ async def run_turn(
                     system_instruction=system_instruction,
                     tools=None,
                     previous_interaction_id=conversation.gemini_interaction_id,
+                    previous_interaction_model=conversation.gemini_interaction_model,
                     fallback_input_builder=_build_fallback_input,
                 ):
                     if event.kind == "text":
@@ -837,11 +1038,10 @@ async def run_turn(
                                 conversation.gemini_interaction_id,
                                 conversation.id,
                             )
-                            conversation.gemini_interaction_id = None
+                            _clear_interaction_state(conversation)
                             wrap_input = _build_fallback_input()
                             break
-                        if event.text == "stale_interaction":
-                            conversation.gemini_interaction_id = None
+                        _clear_interaction_state(conversation)
                         wrap_result = None
                         break
                     elif event.kind == "complete":
@@ -851,8 +1051,33 @@ async def run_turn(
                     break
 
             awaiting_function_results = False
-            if wrap_result is not None and wrap_result.interaction_id:
+            if (
+                wrap_result is not None
+                and wrap_result.status not in HEALTHY_INTERACTION_STATUSES
+            ):
+                log.warning(
+                    "Gemini returned non-healthy wrap-up completion status %r for conversation %s",
+                    wrap_result.status,
+                    conversation.id,
+                )
+                if confirmation_emitted:
+                    _clear_interaction_state(conversation)
+                    wrap_result = None
+                else:
+                    session.rollback()
+                    turn_finished = True
+                    yield {"type": "error", "code": "assistant_error"}
+                    return
+
+            if (
+                wrap_result is not None
+                and not wrap_result.needs_tools
+                and wrap_result.interaction_id
+            ):
                 conversation.gemini_interaction_id = wrap_result.interaction_id
+                conversation.gemini_interaction_model = wrap_result.model
+            else:
+                _clear_interaction_state(conversation)
 
             if (
                 wrap_result is None
@@ -931,12 +1156,34 @@ async def run_turn(
                 )
             )
 
-        clear_pending_confirmation_deltas(conversation)
+        if conversation_committed and conversation.id is not None:
+            with session.no_autoflush:
+                session.refresh(conversation, attribute_names=["pending_deltas_json"])
+        clear_pending_confirmation_deltas(
+            conversation,
+            consumed_delta_ids,
+            drop_unidentified=consumed_unidentified_deltas,
+        )
         conversation.updated_at = utcnow()
         session.add(conversation)
         session.commit()
         conversation_committed = True
         turn_finished = True
+
+        for item in prepared_confirmations:
+            pending.add(
+                ctx.user.id or 0,
+                conversation.id or 0,
+                item["confirmation"],
+                token=item["token"],
+            )
+        for item in prepared_confirmations:
+            yield {
+                "type": "confirmation",
+                "token": item["token"],
+                "kind": item["kind"],
+                "payload": item["payload"],
+            }
 
         yield {"type": "done", "conversation_id": conversation.id}
     finally:
@@ -951,7 +1198,7 @@ async def run_turn(
                 conversation.gemini_interaction_id,
                 conversation.id,
             )
-            conversation.gemini_interaction_id = None
+            _clear_interaction_state(conversation)
             try:
                 session.add(conversation)
                 session.commit()

@@ -32,6 +32,17 @@
     "signIn": "Sign in",
     "share": "Share",
     "loadFailed": "Couldn't load this guide. Check your connection and try again.",
-    "mockupLoadFailed": "Couldn't load the visual preview."
+    "mockupLoadFailed": "Couldn't load the visual preview.",
+    "loadingPreview": "Loading preview",
+    "signInWithPlex": "Sign in with Plex",
+    "copyLink": "Copy link",
+    "linkCopied": "Link copied",
+    "linkCopiedBody": "Share this link to open this exact guide step.",
+    "copyLinkFailedTitle": "Couldn't copy link",
+    "copyLinkFailedBody": "Copy the address from your browser's address bar instead.",
+    "guestDiscordTitle": "Message {{owner}} on Discord",
+    "guestDiscordSub": "Open the server Discord invite for setup help",
+    "guestSignInTitle": "Sign in with Plex to ask Assistant",
+    "guestSignInSub": "Get personalized playback diagnostics after signing in"
   }
 }

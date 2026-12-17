@@ -21,8 +21,9 @@ from sqlmodel import Session, col, select
 
 from app import subtitles
 from app.auth.deps import get_current_user
+from app.config import settings
 from app.db import get_session
-from app.integrations.base import IntegrationError
+from app.integrations.base import IntegrationError, ServiceMaintenanceError
 from app.integrations.discord import discord
 from app.integrations.omnisub import OmnisubError, omnisub
 from app.integrations.tautulli import tautulli
@@ -74,6 +75,7 @@ def _item(body: TargetBody) -> dict:
 _STATUS_FOR_CODE = {
     "not_configured": status.HTTP_503_SERVICE_UNAVAILABLE,
     "unreachable": status.HTTP_503_SERVICE_UNAVAILABLE,
+    "maintenance": status.HTTP_503_SERVICE_UNAVAILABLE,
     # Not 404: the app-wide 404 handler flattens every 404 body to "Not found",
     # which would swallow the message the page shows.
     "not_in_library": status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -117,8 +119,7 @@ async def my_subtitle_requests(
             r for r in rows
             if r.status in subtitles.ACTIVE_REQUEST_STATUSES and ensure_utc(r.updated_at) < cutoff
         ][:_INLINE_REFRESH]
-        for row in stale:
-            await subtitles.refresh(session, row)
+        await subtitles.refresh_many(session, stale)
 
     groups = subtitles.group_rows(list(rows))
     items = [
@@ -265,7 +266,10 @@ async def request_subtitles(
     except subtitles.SubtitleError as exc:
         raise _refuse(exc.code, user, exc.extra) from exc
     except OmnisubError as exc:
-        log.warning("Subtitle request by %s failed: %s", user.username, exc)
+        if exc.code == "maintenance" or isinstance(exc, ServiceMaintenanceError):
+            log.info("Subtitle request by %s skipped (maintenance): %s", user.username, exc)
+        else:
+            log.warning("Subtitle request by %s failed: %s", user.username, exc)
         raise _refuse(exc.code, user, exc.extra) from exc
 
     return {
@@ -295,9 +299,8 @@ async def get_subtitle_request(
     row = _load_owned_request(session, request_id, user)
     rows = subtitles.batch_rows(session, row)
     if omnisub.configured:
-        for r in rows:
-            if r.status in subtitles.ACTIVE_REQUEST_STATUSES:
-                await subtitles.refresh(session, r)
+        active = [r for r in rows if r.status in subtitles.ACTIVE_REQUEST_STATUSES]
+        await subtitles.refresh_many(session, active)
     return {"request": subtitles.public_group(rows, subtitles.is_admin(user))}
 
 
@@ -314,7 +317,10 @@ async def cancel_subtitle_request(
     except subtitles.SubtitleError as exc:
         raise _refuse(exc.code, user, exc.extra) from exc
     except OmnisubError as exc:
-        log.warning("Subtitle cancel by %s failed: %s", user.username, exc)
+        if exc.code == "maintenance" or isinstance(exc, ServiceMaintenanceError):
+            log.info("Subtitle cancel by %s skipped (maintenance): %s", user.username, exc)
+        else:
+            log.warning("Subtitle cancel by %s failed: %s", user.username, exc)
         raise _refuse(exc.code, user, exc.extra) from exc
     return {
         "ok": True,
@@ -394,20 +400,26 @@ async def escalate_subtitle_request(
     session.commit()
     session.refresh(escalation)
 
+    owner = settings.owner_display_name
     el = user.locale == "el"
-    msg = (
-        "✓ Το μήνυμά σου στάλθηκε στον Thanos στο Discord."
-        if delivered and el
-        else (
-            "✓ Your message was sent to Thanos on Discord."
-            if delivered
-            else (
-                "✓ Η αναφορά σου καταγράφηκε για τον Thanos (η ειδοποίηση Discord δεν έφυγε)."
-                if el
-                else "✓ Your report was saved for Thanos (Discord notification did not go through)."
-            )
+    if delivered:
+        msg = (
+            f"✓ Το μήνυμά σου στάλθηκε στον {owner} στο Discord."
+            if el
+            else f"✓ Your message was sent to {owner} on Discord."
         )
-    )
+    elif not discord.configured:
+        msg = (
+            f"✓ Η αναφορά σου καταγράφηκε στο hub και θα τη δει ο {owner}."
+            if el
+            else f"✓ Your report was saved in the hub and {owner} will see it."
+        )
+    else:
+        msg = (
+            f"✓ Η αναφορά σου καταγράφηκε για τον {owner} (η ειδοποίηση Discord δεν έφυγε)."
+            if el
+            else f"✓ Your report was saved for {owner} (Discord notification did not go through)."
+        )
     return {
         "ok": True,
         "delivered": delivered,

@@ -136,6 +136,14 @@
     "showAllEpisodes": "Show all {{count}} episodes",
     "showLessEpisodes": "Show fewer episodes",
     "discordMessageLabel": "Message to admin",
-    "progressAria": "Subtitle progress for {{title}}"
+    "progressAria": "Subtitle progress for {{title}}",
+    "unconfiguredTitle": "Subtitle requests aren't switched on yet",
+    "unconfiguredAdminBlurb": "This server doesn't have the Greek subtitle service connected yet. Connect Omnisub in Admin to enable search and requests, or use Assistant for help.",
+    "unconfiguredMemberBlurb": "Greek subtitle requests aren't enabled on this server yet. You can still ask Assistant for help with subtitles or Plex playback.",
+    "openAdminSettings": "Open Admin settings",
+    "askAssistant": "Ask Assistant",
+    "messageOwner": "Report issue to {{owner}}",
+    "reportTitle": "Report issue to {{owner}}",
+    "reportSend": "Send report"
   }
 }

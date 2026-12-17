@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections.abc import Iterable
 from typing import Any
 
 from app.config import settings
@@ -33,6 +34,28 @@ ACTIVE_DOWNLOAD_STATES = {
     "forcedMetaDL",
     "allocating",
 }
+
+TORRENT_HASH_CHUNK_SIZE = 50
+NON_SEEDING_TORRENT_FILTERS = ("downloading", "paused", "errored")
+_PARSED_SCOPED_CACHE_MAXSIZE = 64
+
+
+def _normalize_hashes(hashes: Iterable[str] | None) -> tuple[str, ...] | None:
+    """Normalize a collection of torrent hashes into a sorted, deduplicated tuple.
+
+    Returns ``None`` when ``hashes`` is ``None`` (unfiltered), or a tuple of
+    lowercased, stripped, non-empty hashes (possibly empty ``()`` when an empty
+    collection was explicitly provided).
+    """
+    if hashes is None:
+        return None
+    items = (hashes,) if isinstance(hashes, str) else hashes
+    normalized = {
+        cleaned
+        for raw in items
+        if raw is not None and (cleaned := str(raw).strip().lower())
+    }
+    return tuple(sorted(normalized))
 
 NUM_EQUIV = {
     "1": "one",
@@ -216,6 +239,10 @@ class QBittorrentClient(ServiceClient):
         self._auth_lock: asyncio.Lock | None = None
         self._parsed_torrents_source: list[dict] | None = None
         self._parsed_torrents_cache: list[dict[str, Any]] | None = None
+        self._parsed_scoped_cache: dict[
+            tuple[str | None, tuple[str, ...] | None],
+            tuple[list[dict], list[dict[str, Any]]],
+        ] = {}
 
     @property
     def configured(self) -> bool:
@@ -256,6 +283,8 @@ class QBittorrentClient(ServiceClient):
                 data=data,
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
             )
+        except IntegrationError:
+            raise
         except Exception as exc:
             raise IntegrationError(
                 self.name,
@@ -349,6 +378,8 @@ class QBittorrentClient(ServiceClient):
                     json=json_body,
                     headers=headers,
                 )
+            except IntegrationError:
+                raise
             except Exception as exc:
                 raise IntegrationError(
                     self.name,
@@ -391,14 +422,65 @@ class QBittorrentClient(ServiceClient):
         data = await self.request_qb("GET", "/api/v2/transfer/info")
         return data if isinstance(data, dict) else {}
 
-    @async_ttl_cache(ttl=TTL_LIVE)
-    async def get_torrents(self, filter_status: str | None = None) -> list[dict]:
-        """Fetch torrents list, optionally filtered (e.g. 'downloading', 'all')."""
-        params = {}
+    async def _fetch_torrents_request(
+        self,
+        filter_status: str | None = None,
+        hashes: tuple[str, ...] | None = None,
+    ) -> list[dict]:
+        params: dict[str, str] = {}
         if filter_status:
             params["filter"] = filter_status
+        if hashes:
+            params["hashes"] = "|".join(hashes)
         data = await self.request_qb("GET", "/api/v2/torrents/info", params=params)
         return data if isinstance(data, list) else []
+
+    @async_ttl_cache(ttl=TTL_LIVE)
+    async def _get_torrents_cached(
+        self,
+        filter_status: str | None = None,
+        hashes: tuple[str, ...] | None = None,
+    ) -> list[dict]:
+        if not hashes or len(hashes) <= TORRENT_HASH_CHUNK_SIZE:
+            return await self._fetch_torrents_request(filter_status, hashes)
+
+        await self._ensure_auth()
+        chunks = [
+            hashes[i : i + TORRENT_HASH_CHUNK_SIZE]
+            for i in range(0, len(hashes), TORRENT_HASH_CHUNK_SIZE)
+        ]
+        batches = await asyncio.gather(
+            *(self._fetch_torrents_request(filter_status, chunk) for chunk in chunks)
+        )
+        merged: list[dict] = []
+        seen_hashes: set[str] = set()
+        for batch in batches:
+            for torrent in batch:
+                if not isinstance(torrent, dict):
+                    continue
+                h = str(torrent.get("hash") or "").strip().lower()
+                if h:
+                    if h in seen_hashes:
+                        continue
+                    seen_hashes.add(h)
+                merged.append(torrent)
+        return merged
+
+    async def get_torrents(
+        self,
+        filter_status: str | None = None,
+        hashes: Iterable[str] | None = None,
+    ) -> list[dict]:
+        """Fetch torrents list, optionally filtered by status and/or hash collection."""
+        norm_filter = (filter_status or "").strip() or None
+        norm_hashes = _normalize_hashes(hashes)
+        if norm_hashes is not None and not norm_hashes:
+            return []
+        return await self._get_torrents_cached(norm_filter, norm_hashes)
+
+    get_torrents.cache_clear = _get_torrents_cached.cache_clear  # type: ignore[attr-defined]
+    get_torrents.cache_get = _get_torrents_cached.cache_get  # type: ignore[attr-defined]
+    get_torrents.cache_set = _get_torrents_cached.cache_set  # type: ignore[attr-defined]
 
     def _parse_torrent(self, torrent: dict) -> dict[str, Any]:
         """Convert a raw qBittorrent torrent object into a sanitized, standardized dict."""
@@ -441,16 +523,29 @@ class QBittorrentClient(ServiceClient):
     async def get_download_telemetry(self) -> dict[str, Any]:
         """Full telemetry payload including active downloads and global transfer metrics."""
         await self._ensure_auth()
-        transfer, raw_torrents = await asyncio.gather(
+        transfer, *filtered_batches = await asyncio.gather(
             self.get_transfer_info(),
-            self.get_torrents(),
+            *(self.get_torrents(filter_status=status) for status in NON_SEEDING_TORRENT_FILTERS),
         )
 
         dl_speed = _safe_int(transfer.get("dl_info_speed"))
         up_speed = _safe_int(transfer.get("up_info_speed"))
 
+        raw_torrents: list[dict] = []
+        seen_hashes: set[str] = set()
+        for batch in filtered_batches:
+            for t in batch:
+                if not isinstance(t, dict):
+                    continue
+                h = str(t.get("hash") or "").strip().lower()
+                if h:
+                    if h in seen_hashes:
+                        continue
+                    seen_hashes.add(h)
+                raw_torrents.append(t)
+
         parsed_torrents = [
-            self._parse_torrent(t) for t in raw_torrents if isinstance(t, dict)
+            self._parse_torrent(t) for t in raw_torrents
         ]
 
         # Active downloads are torrents that are currently downloading, stalled, queued, checking, or pausedDL
@@ -483,6 +578,36 @@ class QBittorrentClient(ServiceClient):
             "connection_status": str(transfer.get("connection_status") or "unknown"),
             "downloads": active_downloads,
         }
+
+    async def get_torrents_summary(
+        self,
+        *,
+        filter_status: str | None = None,
+        hashes: Iterable[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return parsed summaries for a scoped subset of torrents.
+
+        Memoizes parsed dicts keyed by ``(norm_filter, norm_hashes)`` and the
+        exact raw list object returned by ``get_torrents()``, so repeated calls
+        within ``TTL_LIVE`` avoid re-parsing and ``get_torrents.cache_clear()``
+        automatically invalidates the cache. Callers must not mutate the
+        returned dicts in place.
+        """
+        norm_filter = (filter_status or "").strip() or None
+        norm_hashes = _normalize_hashes(hashes)
+        if norm_hashes is not None and not norm_hashes:
+            return []
+        raw = await self.get_torrents(filter_status=norm_filter, hashes=norm_hashes)
+        cache_key = (norm_filter, norm_hashes)
+        cached = self._parsed_scoped_cache.get(cache_key)
+        if cached is not None and cached[0] is raw:
+            return cached[1]
+        parsed = [self._parse_torrent(t) for t in raw if isinstance(t, dict)]
+        if len(self._parsed_scoped_cache) >= _PARSED_SCOPED_CACHE_MAXSIZE:
+            oldest_key = next(iter(self._parsed_scoped_cache))
+            self._parsed_scoped_cache.pop(oldest_key, None)
+        self._parsed_scoped_cache[cache_key] = (raw, parsed)
+        return parsed
 
     async def get_all_torrents_summary(self) -> list[dict[str, Any]]:
         """Return all torrents (active and completed) parsed.
@@ -584,6 +709,7 @@ class QBittorrentClient(ServiceClient):
     def _clear_torrent_caches(self) -> None:
         self._parsed_torrents_source = None
         self._parsed_torrents_cache = None
+        self._parsed_scoped_cache.clear()
         for attr in ("get_torrents", "get_transfer_info"):
             fn = getattr(self, attr, None)
             if fn is not None and hasattr(fn, "cache_clear"):

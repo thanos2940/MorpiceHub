@@ -37,6 +37,7 @@ _CONFIGURED_SECRET_ATTRS = (
     "discord_webhook_url",
     "session_secret",
     "smtp_password",
+    "auto_update_token",
 )
 
 

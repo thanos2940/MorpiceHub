@@ -1,0 +1,241 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import test from "node:test";
+
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { MemoryRouter } from "react-router-dom";
+import { createServer } from "vite";
+
+const server = await createServer({
+  server: { middlewareMode: true },
+  appType: "custom",
+  logLevel: "silent",
+});
+
+// Minimal browser globals for Vite SSR module loading
+if (!globalThis.window) {
+  globalThis.window = globalThis;
+}
+if (!globalThis.localStorage) {
+  const store = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+    clear: () => store.clear(),
+  };
+}
+
+const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
+const i18n = i18nMod.default;
+const { RequestCard, canKickstart } = await server.ssrLoadModule("./src/pages/Requests.tsx");
+
+test.after(() => server.close());
+
+function makeItem(overrides = {}) {
+  return {
+    id: "req-1",
+    title: "Dune: Part Two",
+    media_type: "movie",
+    year: 2024,
+    status: "stuck",
+    progress: 42,
+    in_library: true,
+    monitored: true,
+    needs_owner: false,
+    stuck_reason: "STALLED",
+    stuck_message: "Download has no active peers.",
+    stuck_for_seconds: 1800,
+    ...overrides,
+  };
+}
+
+async function renderCard(itemOverrides = {}, { lang = "en", props = {} } = {}) {
+  await i18n.loadNamespaces(["requests"]);
+  await i18n.changeLanguage(lang);
+  const item = makeItem(itemOverrides);
+  const noop = () => {};
+  return renderToStaticMarkup(
+    React.createElement(
+      MemoryRouter,
+      null,
+      React.createElement(RequestCard, {
+        item,
+        ratingKey: "rk-1",
+        lang,
+        searchingNow: false,
+        kickstartCooldown: false,
+        removingWatchlist: false,
+        subtitlesConfigured: false,
+        subBadge: null,
+        onSearchNow: noop,
+        onRemoveWatchlist: noop,
+        onAskAssistant: noop,
+        onCancel: noop,
+        ...props,
+      }),
+    ),
+  );
+}
+
+test("canKickstart allows soft stalls and blocks hard stalls requiring owner", () => {
+  assert.equal(canKickstart(makeItem({ status: "stuck", needs_owner: false, in_library: true })), true);
+  assert.equal(canKickstart(makeItem({ status: "stuck", needs_owner: undefined, in_library: true })), true);
+  assert.equal(canKickstart(makeItem({ status: "stuck", needs_owner: true, in_library: true })), false);
+  assert.equal(canKickstart(makeItem({ status: "stuck", needs_owner: false, in_library: false })), false);
+  assert.equal(
+    canKickstart(makeItem({ status: "stuck", needs_owner: false, in_library: true, held_reason: "pending_approval" })),
+    false,
+  );
+});
+
+test("hard-stuck card (needs_owner: true) renders owner escalation primary CTA and hides Search Now", async () => {
+  const html = await renderCard({
+    status: "stuck",
+    needs_owner: true,
+    stuck_reason: "DISK_FULL",
+    in_library: true,
+  });
+
+  const reportText = i18n.t("status.stuck.reportInApp", { owner: "Thanos" });
+  assert.match(html, /class="btn btn-filled btn-wrap min-w-\[180px\] flex-1 px-4"/);
+  assert.ok(html.includes(reportText), "Expected owner escalation primary CTA for needs_owner: true");
+  assert.ok(!html.includes(i18n.t("requests.searchNow")), "Must not render Search Now when needs_owner is true");
+  assert.ok(html.includes(i18n.t("common.moreActions")), "Expected More actions button");
+});
+
+test("soft-stuck card (needs_owner: false or undefined) promotes Search Now to filled primary CTA and omits owner escalation", async () => {
+  for (const needsOwnerVal of [false, undefined]) {
+    const html = await renderCard({
+      status: "stuck",
+      needs_owner: needsOwnerVal,
+      stuck_reason: "STALLED",
+      in_library: true,
+    });
+
+    assert.match(
+      html,
+      /aria-label="Search Now — Dune: Part Two" class="btn btn-filled btn-wrap min-w-\[180px\] flex-1 px-4"/,
+      `Expected promoted filled Search Now CTA for needs_owner=${String(needsOwnerVal)}`,
+    );
+    assert.ok(html.includes(">Search Now<"), "Expected Search Now label");
+    assert.ok(
+      !html.includes("Notify ") && !html.includes("Report to "),
+      "Must not render owner escalation CTA on soft stalls",
+    );
+    assert.ok(html.includes(i18n.t("common.moreActions")), "Expected More actions button for cancel");
+  }
+});
+
+test("promoted Search Now CTA respects searchingNow and kickstartCooldown states in EN and EL", async () => {
+  const enCooldown = await renderCard(
+    { status: "stuck", needs_owner: false, in_library: true },
+    { lang: "en", props: { kickstartCooldown: true } },
+  );
+  assert.ok(enCooldown.includes("disabled=\"\""), "Cooldown button must be disabled");
+  assert.ok(enCooldown.includes(i18n.t("requests.searchDispatched")), "Expected EN searchDispatched label");
+
+  const elSoft = await renderCard(
+    { status: "stuck", needs_owner: false, in_library: true },
+    { lang: "el" },
+  );
+  assert.ok(elSoft.includes("Αναζήτηση τώρα"), "Expected EL Search Now label");
+  assert.ok(elSoft.includes('aria-label="Αναζήτηση τώρα — Dune: Part Two"'), "Expected EL aria-label");
+});
+
+test("soft-stuck card without canSearchNow omits both primary CTAs but keeps More actions", async () => {
+  for (const overrides of [
+    { status: "stuck", needs_owner: false, in_library: false },
+    { status: "stuck", needs_owner: false, in_library: true, held_reason: "pending_approval" },
+  ]) {
+    const html = await renderCard(overrides);
+    assert.ok(!html.includes("btn-filled"), "Must not render any filled primary CTA");
+    assert.ok(!html.includes(i18n.t("requests.searchNow")), "Must not render Search Now");
+    assert.ok(html.includes(i18n.t("common.moreActions")), "Must keep More actions for cancel");
+  }
+});
+
+test("Unmonitored badge is hidden on completed and cancelled items and shown on active items", async () => {
+  const completedHtml = await renderCard({ status: "completed", monitored: false });
+  assert.ok(!completedHtml.includes(i18n.t("requests.unmonitored")), "Completed card must hide Unmonitored badge");
+  assert.ok(!completedHtml.includes(i18n.t("requests.unmonitoredNote")), "Completed card must hide Unmonitored note");
+
+  const cancelledHtml = await renderCard({ status: "cancelled", monitored: false });
+  assert.ok(!cancelledHtml.includes(i18n.t("requests.unmonitored")), "Cancelled card must hide Unmonitored badge");
+  assert.ok(!cancelledHtml.includes(i18n.t("requests.unmonitoredNote")), "Cancelled card must hide Unmonitored note");
+
+  const queuedHtml = await renderCard({ status: "queued", monitored: false });
+  assert.ok(queuedHtml.includes(i18n.t("requests.unmonitored")), "Queued unmonitored card must show Unmonitored badge");
+  assert.ok(queuedHtml.includes(i18n.t("requests.unmonitoredNote")), "Queued unmonitored card must show Unmonitored note");
+
+  const stuckHtml = await renderCard({ status: "stuck", monitored: false, needs_owner: false });
+  assert.ok(stuckHtml.includes(i18n.t("requests.unmonitored")), "Stuck unmonitored card must show Unmonitored badge");
+});
+
+test("Requests.tsx deduplicates Search Now from overflow Sheet, gates Discord escalation, and guards empty stuck footer", () => {
+  const src = fs.readFileSync("./src/pages/Requests.tsx", "utf-8");
+  const cardStart = src.indexOf("export const RequestCard = memo(function RequestCard(");
+  assert.ok(cardStart !== -1, "Must find RequestCard");
+  const cardSrc = src.slice(cardStart, src.indexOf("function LeavingSoonCard(", cardStart));
+
+  // Unmonitored badge uses showUnmonitoredNote rather than raw item.monitored === false
+  assert.ok(
+    !cardSrc.includes('{item.monitored === false && (\n              <span className="tag tag-gray">{t("requests.unmonitored")}</span>'),
+    "Unmonitored badge must not bypass showUnmonitoredNote",
+  );
+  assert.ok(
+    cardSrc.includes('{showUnmonitoredNote && (\n              <span className="tag tag-gray">{t("requests.unmonitored")}</span>'),
+    "Unmonitored badge must be guarded by showUnmonitoredNote",
+  );
+
+  // hasStuckOverflow gates Discord on showDiscordEscalation and excludes canSearchNow
+  const overflowMatch = cardSrc.match(/const hasStuckOverflow =([\s\S]*?);/);
+  assert.ok(overflowMatch, "Must define hasStuckOverflow");
+  assert.ok(!overflowMatch[1].includes("canSearchNow"), "hasStuckOverflow must not include canSearchNow");
+  assert.ok(
+    overflowMatch[1].includes("showDiscordEscalation"),
+    "hasStuckOverflow must gate Discord link on showDiscordEscalation",
+  );
+  assert.ok(
+    cardSrc.includes("const showDiscordEscalation = needsOwner && Boolean(discordInvite);"),
+    "showDiscordEscalation must require needsOwner && Boolean(discordInvite)",
+  );
+
+  // Stuck action row is guarded by hasStuckActions
+  assert.ok(
+    cardSrc.includes("const hasStuckActions = needsOwner || canSearchNow || hasStuckOverflow;"),
+    "Must compute hasStuckActions from needsOwner || canSearchNow || hasStuckOverflow",
+  );
+  assert.ok(
+    cardSrc.includes("{hasStuckActions && ("),
+    "Stuck action footer must only render when hasStuckActions is true",
+  );
+
+  // Overflow Sheet does not duplicate Search Now and gates Discord on showDiscordEscalation
+  const sheetMatch = cardSrc.match(/<Sheet[\s\S]*?<\/Sheet>/);
+  assert.ok(sheetMatch, "Must find stuck overflow Sheet");
+  assert.ok(!sheetMatch[0].includes("canSearchNow"), "Overflow Sheet must not duplicate canSearchNow");
+  assert.ok(!sheetMatch[0].includes("requests.searchNow"), "Overflow Sheet must not duplicate Search Now label");
+  assert.ok(
+    sheetMatch[0].includes("{showDiscordEscalation && ("),
+    "Overflow Sheet Discord link must be gated by showDiscordEscalation",
+  );
+});
+
+test("EN and EL i18n dictionaries define stuck escalation, search, and unmonitored keys", () => {
+  const keys = [
+    "requests.searchNow",
+    "requests.searchDispatched",
+    "requests.unmonitored",
+    "requests.unmonitoredNote",
+    "status.stuck.reportInApp",
+    "status.stuck.contactDiscord",
+  ];
+  for (const lang of ["en", "el"]) {
+    for (const key of keys) {
+      const value = i18n.getFixedT(lang)(key, { owner: "Thanos" });
+      assert.ok(typeof value === "string" && value.trim().length > 0 && value !== key, `Missing ${lang}:${key}`);
+    }
+  }
+});

@@ -78,6 +78,16 @@ def test_redact_secrets_scrubs_url_encoded_variants():
     assert "%26cmd%3Dget_activity" in cleaned
 
 
+def test_redact_secrets_scrubs_configured_auto_update_token(monkeypatch):
+    from app.config import settings
+
+    token = "ghp_configured_auto_update_token_98765"
+    monkeypatch.setattr(settings, "auto_update_token", token)
+    cleaned = redact_secrets(f"failed talking to github with {token} in body")
+    assert token not in cleaned
+    assert cleaned == "failed talking to github with [redacted] in body"
+
+
 def test_sanitize_error_message_strips_html_whitespace_and_bounds_length():
     html_body = (
         "<html><head><style>body { color: red; }</style>"

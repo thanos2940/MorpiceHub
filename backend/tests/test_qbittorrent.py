@@ -12,7 +12,11 @@ from sqlmodel import Session
 
 from app.agent.handlers import ToolContext, get_download_status
 from app.config import settings
-from app.integrations.base import IntegrationError, NotConfigured
+from app.integrations.base import (
+    IntegrationError,
+    NotConfigured,
+    ServiceMaintenanceError,
+)
 from app.integrations.qbittorrent import (
     QBittorrentClient,
     format_eta,
@@ -678,7 +682,6 @@ async def test_agent_tool_generic_queries(db: Session, viewer: User):
 
 def test_formatters_edge_cases():
     """Formatters must safely handle negative values, NaN, strings, and nulls."""
-    import math
 
     # format_speed
     assert format_speed(None) == "0 B/s"
@@ -1030,5 +1033,611 @@ async def test_get_all_torrents_summary_memoizes_parsed_output_and_invalidates_o
     assert third == first
     assert torrents_route.call_count == 2
     assert parse_calls == 2 * len(TORRENTS_DATA)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc",
+    [
+        IntegrationError("qbittorrent", "circuit breaker open (retry in 30s)"),
+        ServiceMaintenanceError("qbittorrent"),
+    ],
+)
+async def test_qbittorrent_login_preserves_integration_error(monkeypatch, exc: IntegrationError):
+    """_login must re-raise IntegrationError without re-wrapping or stripping status_code."""
+    client = QBittorrentClient(
+        base_url=MOCK_QB_URL,
+        username="admin",
+        password="secret",
+    )
+
+    async def fake_send(method: str, url: str, **kwargs):
+        raise exc
+
+    monkeypatch.setattr(client, "_send", fake_send)
+
+    with pytest.raises(IntegrationError) as exc_info:
+        await client._login()
+
+    assert exc_info.value is exc
+    assert exc_info.value.status_code == exc.status_code
+    assert "login request failed" not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc",
+    [
+        IntegrationError("qbittorrent", "circuit breaker open (retry in 30s)"),
+        ServiceMaintenanceError("qbittorrent"),
+    ],
+)
+async def test_qbittorrent_request_qb_retry_preserves_integration_error(
+    monkeypatch,
+    exc: IntegrationError,
+):
+    """request_qb re-login retry must re-raise IntegrationError without re-wrapping."""
+    client = QBittorrentClient(
+        base_url=MOCK_QB_URL,
+        username="admin",
+        password="secret",
+    )
+    client._sid = "stale-sid"
+
+    send_calls = 0
+
+    async def fake_send(method: str, url: str, **kwargs):
+        nonlocal send_calls
+        send_calls += 1
+        if send_calls == 1:
+            return httpx.Response(403, text="Forbidden")
+        raise exc
+
+    async def fake_login() -> bool:
+        client._sid = "fresh-sid"
+        return True
+
+    monkeypatch.setattr(client, "_send", fake_send)
+    monkeypatch.setattr(client, "_login", fake_login)
+
+    with pytest.raises(IntegrationError) as exc_info:
+        await client.request_qb("GET", "/api/v2/transfer/info")
+
+    assert send_calls == 2
+    assert exc_info.value is exc
+    assert exc_info.value.status_code == exc.status_code
+    assert "retry failed" not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_factory", "expected_suffix"),
+    [
+        (lambda svc: ServiceMaintenanceError(svc), "is in maintenance mode"),
+        (lambda svc: IntegrationError(svc, "HTTP 401: Unauthorized", status_code=401), "authentication failed"),
+        (lambda svc: IntegrationError(svc, "HTTP 403: Forbidden", status_code=403), "authentication failed"),
+        (lambda svc: IntegrationError(svc, "unreachable: connection refused"), "is not responding"),
+    ],
+)
+async def test_download_telemetry_classifies_service_unavailable_reasons(
+    monkeypatch,
+    error_factory,
+    expected_suffix: str,
+):
+    """get_filtered_download_telemetry classifies maintenance, auth, and unreachable errors."""
+    from unittest.mock import AsyncMock
+
+    from app.integrations import downloads as dl_mod
+    from app.integrations.arr import radarr, sonarr
+    from app.models import Role
+
+    viewer = User(
+        plex_uuid="uuid-viewer-classify",
+        plex_user_id="viewer-classify",
+        username="nikos",
+        role=Role.USER,
+        tautulli_user_id="1",
+    )
+
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr-test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "sonarr-key")
+
+    mock_transfer = AsyncMock(side_effect=error_factory("qbittorrent"))
+    mock_transfer.cache_clear = lambda: None
+    monkeypatch.setattr(qbittorrent, "get_transfer_info", mock_transfer)
+    mock_radarr_queue = AsyncMock(side_effect=error_factory("radarr"))
+    mock_radarr_queue.cache_clear = lambda: None
+    monkeypatch.setattr(radarr, "get_queue", mock_radarr_queue)
+    monkeypatch.setattr(
+        radarr,
+        "get_user_tag_ids",
+        AsyncMock(return_value={1}),
+    )
+    mock_sonarr_queue = AsyncMock(side_effect=error_factory("sonarr"))
+    mock_sonarr_queue.cache_clear = lambda: None
+    monkeypatch.setattr(sonarr, "get_queue", mock_sonarr_queue)
+    monkeypatch.setattr(
+        sonarr,
+        "get_user_tag_ids",
+        AsyncMock(return_value={1}),
+    )
+
+    telemetry = await dl_mod.get_filtered_download_telemetry(viewer)
+
+    assert telemetry["available"] is False
+    assert telemetry["reason"] == (
+        f"qBittorrent {expected_suffix}; "
+        f"Radarr {expected_suffix}; "
+        f"Sonarr {expected_suffix}"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exc", "expected_reason"),
+    [
+        (ServiceMaintenanceError("qbittorrent"), "qBittorrent is in maintenance mode"),
+        (IntegrationError("qbittorrent", "HTTP 401: Unauthorized", status_code=401), "qBittorrent authentication failed"),
+        (IntegrationError("qbittorrent", "HTTP 403: Forbidden", status_code=403), "qBittorrent authentication failed"),
+        (IntegrationError("qbittorrent", "unreachable: connection refused"), "qBittorrent is not responding"),
+    ],
+)
+async def test_download_telemetry_classifies_qbittorrent_torrents_summary_error(
+    monkeypatch,
+    exc: IntegrationError,
+    expected_reason: str,
+):
+    """Failure in get_all_torrents_summary also classifies the qBittorrent reason."""
+    from unittest.mock import AsyncMock
+
+    from app.integrations import downloads as dl_mod
+    from app.integrations.arr import radarr, sonarr
+    from app.models import Role
+
+    viewer = User(
+        plex_uuid="uuid-viewer-summary",
+        plex_user_id="viewer-summary",
+        username="nikos",
+        role=Role.USER,
+        tautulli_user_id="1",
+    )
+
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(sonarr, "api_key", None)
+
+    mock_transfer = AsyncMock(return_value={"connection_status": "connected"})
+    mock_transfer.cache_clear = lambda: None
+    monkeypatch.setattr(qbittorrent, "get_transfer_info", mock_transfer)
+    monkeypatch.setattr(
+        qbittorrent,
+        "get_all_torrents_summary",
+        AsyncMock(side_effect=exc),
+    )
+    mock_radarr_queue = AsyncMock(
+        return_value=[
+            {
+                "id": 1,
+                "title": "Dune.2021.1080p",
+                "status": "downloading",
+                "trackedDownloadStatus": "ok",
+                "trackedDownloadState": "downloading",
+                "size": 1000,
+                "sizeleft": 500,
+                "movie": {"id": 10, "title": "Dune", "year": 2021, "tags": [7]},
+            }
+        ]
+    )
+    mock_radarr_queue.cache_clear = lambda: None
+    monkeypatch.setattr(radarr, "get_queue", mock_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", AsyncMock(return_value={7}))
+
+    telemetry = await dl_mod.get_filtered_download_telemetry(viewer)
+
+    assert telemetry["available"] is True
+    assert telemetry["reason"] == expected_reason
+
+
+
+@pytest.mark.asyncio
+async def test_agent_tool_arr_only_returns_authorized_queue_with_stuck_verdicts(
+    db: Session, viewer: User, monkeypatch
+):
+    from app.integrations.arr import radarr, sonarr
+    from app.integrations.download_health import _tracker
+
+    _tracker.reset()
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test")
+    monkeypatch.setattr(sonarr, "api_key", "sonarr-key")
+
+    async def fake_radarr_queue():
+        return [
+            {
+                "id": 1,
+                "movieId": 101,
+                "title": "Dune.Part.Two.2024.1080p.WEB-DL",
+                "status": "completed",
+                "trackedDownloadStatus": "warning",
+                "trackedDownloadState": "importPending",
+                "statusMessages": [
+                    {"messages": ["Not enough free space in /mnt/media/movies"]}
+                ],
+                "size": 10_000_000_000,
+                "sizeleft": 0,
+                "movie": {"id": 101, "title": "Dune: Part Two", "year": 2024, "tags": [10]},
+            },
+            {
+                "id": 2,
+                "movieId": 102,
+                "title": "Other.User.Movie.2024.1080p",
+                "status": "downloading",
+                "size": 5_000_000_000,
+                "sizeleft": 2_500_000_000,
+                "movie": {"id": 102, "title": "Other User Movie", "year": 2024, "tags": [99]},
+            },
+        ]
+
+    async def fake_sonarr_queue():
+        return [
+            {
+                "id": 3,
+                "seriesId": 201,
+                "title": "Severance.S02E01.1080p.WEB-DL",
+                "status": "downloading",
+                "size": 4_000_000_000,
+                "sizeleft": 1_000_000_000,
+                "series": {"id": 201, "title": "Severance", "year": 2022, "tags": [20]},
+                "episode": {"seasonNumber": 2, "episodeNumber": 1},
+            }
+        ]
+
+    async def fake_radarr_tags(username):
+        return {10}
+
+    async def fake_sonarr_tags(username):
+        return {20}
+
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+    monkeypatch.setattr(sonarr, "get_queue", fake_sonarr_queue)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_sonarr_tags)
+
+    viewer.locale = "en"
+    ctx = ToolContext(user=viewer, session=db)
+    result = await get_download_status(ctx)
+
+    assert "error" not in result
+    assert result["count"] == 2
+    assert result["stuck_count"] == 1
+    assert result["total_download_speed"] is None
+
+    names = [d["name"] for d in result["active_downloads"]]
+    assert any("Dune: Part Two" in n for n in names)
+    assert any("Severance" in n for n in names)
+    assert not any("Other User Movie" in n for n in names)
+
+    stuck_item = next(d for d in result["active_downloads"] if d.get("stuck"))
+    assert stuck_item["stuck_reason"] == "no_space"
+    assert stuck_item["stuck_explanation"]
+    assert "/mnt/media/movies" not in stuck_item["stuck_explanation"]
+    assert stuck_item["needs_owner"] is True
+    assert stuck_item["download_speed"] is None
+    assert stuck_item["eta"] is None
+
+    widget = result["_widgets"][0]
+    assert widget["total_download_speed"] is None
+    assert all(item["speed"] is None for item in widget["items"])
+    assert any(item["stuck"] and item["needs_owner"] for item in widget["items"])
+
+    options = result.get("_options") or []
+    assert any("notify" in (opt.get("prompt") or "").lower() for opt in options)
+
+    # Specific query in Arr-only mode also returns cleaned speed/ETA and stuck verdict
+    queried = await get_download_status(ctx, query="Dune")
+    assert queried["found"] is True
+    assert queried["stuck"] is True
+    assert queried["stuck_reason"] == "no_space"
+    assert queried["needs_owner"] is True
+    assert queried["download_speed"] is None
+    assert queried["eta"] is None
+    assert queried["total_download_speed"] is None
+    assert any("notify" in (opt.get("prompt") or "").lower() for opt in queried.get("_options", []))
+
+
+@pytest.mark.asyncio
+async def test_agent_tool_unconfigured_returns_service_neutral_error(
+    db: Session, viewer: User, monkeypatch
+):
+    from app.integrations.arr import radarr, sonarr
+
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(sonarr, "base_url", None)
+
+    ctx = ToolContext(user=viewer, session=db)
+    result = await get_download_status(ctx)
+
+    assert "error" in result
+    assert "not configured" in result["error"].lower()
+    assert "qbittorrent" not in result["error"].lower()
+
+
+@pytest.mark.asyncio
+async def test_agent_tool_all_arr_services_down_returns_error_with_escalation(
+    db: Session, viewer: User, monkeypatch
+):
+    from app.integrations.arr import radarr, sonarr
+
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    monkeypatch.setattr(sonarr, "base_url", None)
+
+    async def fake_radarr_queue():
+        raise IntegrationError("radarr", "Radarr down at /var/lib/radarr")
+
+    async def fake_radarr_tags(username):
+        return {10}
+
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+
+    viewer.locale = "en"
+    ctx = ToolContext(user=viewer, session=db)
+    result = await get_download_status(ctx)
+
+    assert "error" in result
+    assert "active_downloads" not in result
+    assert "not responding" in result["error"].lower()
+    assert "qbittorrent" not in result["error"].lower()
+    assert "/var/lib/radarr" not in result["error"]
+    assert result.get("_options")
+    assert any("notify" in (opt.get("label") or "").lower() or "owner" in (opt.get("prompt") or "").lower() or "notify" in (opt.get("prompt") or "").lower() for opt in result["_options"])
+
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_torrents_hashes_normalizes_dedupes_sorts_and_shares_cache():
+    """Equivalent hash sets share one canonical TTL_LIVE cache entry and join with '|'."""
+    respx.post(f"{MOCK_QB_URL}/api/v2/auth/login").respond(
+        status_code=200,
+        text="Ok.",
+        headers={"set-cookie": "SID=sid-1; HttpOnly; path=/"},
+    )
+    route = respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").respond(
+        status_code=200,
+        json=[TORRENTS_DATA[0], TORRENTS_DATA[1]],
+    )
+
+    first = await qbittorrent.get_torrents(hashes=["  HASH2  ", "hash1", "HASH1", ""])
+    second = await qbittorrent.get_torrents(hashes=("hash1", "hash2"))
+
+    assert first == second
+    assert route.call_count == 1
+    assert route.calls[0].request.url.params["hashes"] == "hash1|hash2"
+
+    # Empty hash collection must short-circuit without calling qBittorrent.
+    empty = await qbittorrent.get_torrents(hashes=[])
+    assert empty == []
+    assert route.call_count == 1
+
+    # cache_clear() must invalidate hash-scoped entries too.
+    qbittorrent.get_torrents.cache_clear()
+    await qbittorrent.get_torrents(hashes=["hash1", "hash2"])
+    assert route.call_count == 2
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_torrents_chunks_large_hash_requests():
+    """Requests with more than TORRENT_HASH_CHUNK_SIZE hashes are chunked and merged."""
+    from app.integrations.qbittorrent import TORRENT_HASH_CHUNK_SIZE
+
+    respx.post(f"{MOCK_QB_URL}/api/v2/auth/login").respond(
+        status_code=200,
+        text="Ok.",
+        headers={"set-cookie": "SID=sid-1; HttpOnly; path=/"},
+    )
+
+    seen_chunks: list[list[str]] = []
+
+    def _responder(request):
+        hashes_param = request.url.params.get("hashes", "")
+        chunk = [h for h in hashes_param.split("|") if h]
+        seen_chunks.append(chunk)
+        payload = [
+            {
+                "hash": h,
+                "name": f"Torrent.{h}",
+                "progress": 0.5,
+                "dlspeed": 1024,
+                "upspeed": 0,
+                "eta": 60,
+                "state": "downloading",
+                "size": 1000,
+                "downloaded": 500,
+            }
+            for h in chunk
+        ]
+        return httpx.Response(200, json=payload)
+
+    respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").mock(side_effect=_responder)
+
+    total = TORRENT_HASH_CHUNK_SIZE * 2 + 7
+    requested = [f"h{i:04d}" for i in range(total)]
+    result = await qbittorrent.get_torrents(hashes=requested)
+
+    assert len(seen_chunks) == 3
+    assert [len(c) for c in seen_chunks] == [TORRENT_HASH_CHUNK_SIZE, TORRENT_HASH_CHUNK_SIZE, 7]
+    assert len(result) == total
+    assert {t["hash"] for t in result} == set(requested)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_torrents_summary_parses_scoped_only_and_invalidates_on_cache_clear(monkeypatch):
+    """get_torrents_summary parses only returned scoped torrents and memoizes until cache_clear()."""
+    respx.post(f"{MOCK_QB_URL}/api/v2/auth/login").respond(
+        status_code=200,
+        text="Ok.",
+        headers={"set-cookie": "SID=sid-1; HttpOnly; path=/"},
+    )
+    route = respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").respond(
+        status_code=200,
+        json=[TORRENTS_DATA[0]],
+    )
+
+    parse_calls = 0
+    orig_parse = qbittorrent._parse_torrent
+
+    def spy_parse(torrent: dict):
+        nonlocal parse_calls
+        parse_calls += 1
+        return orig_parse(torrent)
+
+    monkeypatch.setattr(qbittorrent, "_parse_torrent", spy_parse)
+
+    first = await qbittorrent.get_torrents_summary(hashes=["HASH1"])
+    second = await qbittorrent.get_torrents_summary(hashes=["hash1"])
+
+    assert first is second
+    assert len(first) == 1
+    assert route.call_count == 1
+    assert route.calls[0].request.url.params["hashes"] == "hash1"
+    assert parse_calls == 1
+
+    qbittorrent.get_torrents.cache_clear()
+    third = await qbittorrent.get_torrents_summary(hashes=["hash1"])
+    assert third is not first
+    assert third == first
+    assert route.call_count == 2
+    assert parse_calls == 2
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_download_telemetry_queries_only_non_seeding_filters_and_dedupes():
+    """get_download_telemetry must query downloading, paused, and errored filters (never unfiltered)."""
+    respx.post(f"{MOCK_QB_URL}/api/v2/auth/login").respond(
+        status_code=200,
+        text="Ok.",
+        headers={"set-cookie": "SID=sid-1; HttpOnly; path=/"},
+    )
+    respx.get(f"{MOCK_QB_URL}/api/v2/transfer/info").respond(
+        status_code=200,
+        json=TRANSFER_DATA,
+    )
+
+    seen_filters: list[str | None] = []
+    by_filter = {
+        "downloading": [
+            {
+                "hash": "dl-1",
+                "name": "Active.Movie.2024.1080p",
+                "progress": 0.6,
+                "dlspeed": 5242880,
+                "upspeed": 0,
+                "eta": 300,
+                "state": "downloading",
+                "size": 1000000000,
+                "downloaded": 600000000,
+            },
+            {
+                "hash": "stalled-1",
+                "name": "Stalled.Show.S01E01",
+                "progress": 0.2,
+                "dlspeed": 0,
+                "upspeed": 0,
+                "eta": 8640000,
+                "state": "stalledDL",
+                "size": 500000000,
+                "downloaded": 100000000,
+            },
+        ],
+        "paused": [
+            {
+                "hash": "paused-dl",
+                "name": "Paused.Movie.2024",
+                "progress": 0.4,
+                "dlspeed": 0,
+                "upspeed": 0,
+                "eta": 8640000,
+                "state": "pausedDL",
+                "size": 1000000000,
+                "downloaded": 400000000,
+            },
+            {
+                "hash": "stopped-dl",
+                "name": "Stopped.Movie.2025",
+                "progress": 0.3,
+                "dlspeed": 0,
+                "upspeed": 0,
+                "eta": 8640000,
+                "state": "stoppedDL",
+                "size": 1000000000,
+                "downloaded": 300000000,
+            },
+            {
+                "hash": "completed-paused",
+                "name": "Completed.Movie.2020",
+                "progress": 1.0,
+                "dlspeed": 0,
+                "upspeed": 0,
+                "eta": 8640000,
+                "state": "pausedUP",
+                "size": 1000000000,
+                "downloaded": 1000000000,
+            },
+        ],
+        "errored": [
+            {
+                "hash": "err-1",
+                "name": "Errored.Movie.2024",
+                "progress": 0.1,
+                "dlspeed": 0,
+                "upspeed": 0,
+                "eta": 8640000,
+                "state": "error",
+                "size": 1000000000,
+                "downloaded": 100000000,
+            },
+            # Overlap with downloading batch to verify deduplication by hash.
+            {
+                "hash": "DL-1",
+                "name": "Active.Movie.2024.1080p",
+                "progress": 0.6,
+                "dlspeed": 5242880,
+                "upspeed": 0,
+                "eta": 300,
+                "state": "downloading",
+                "size": 1000000000,
+                "downloaded": 600000000,
+            },
+        ],
+    }
+
+    def _responder(request):
+        flt = request.url.params.get("filter")
+        seen_filters.append(flt)
+        assert flt in by_filter, f"Unexpected unfiltered or unknown filter query: {flt!r}"
+        return httpx.Response(200, json=by_filter[flt])
+
+    respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").mock(side_effect=_responder)
+
+    telemetry = await qbittorrent.get_download_telemetry()
+    assert set(seen_filters) == {"downloading", "paused", "errored"}
+    assert len(seen_filters) == 3
+
+    returned_hashes = {d["hash"].lower() for d in telemetry["downloads"]}
+    assert returned_hashes == {"dl-1", "stalled-1", "paused-dl", "stopped-dl", "err-1"}
+    assert telemetry["active_count"] == 5
+
 
 

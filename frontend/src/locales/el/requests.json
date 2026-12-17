@@ -124,6 +124,11 @@
     "watchlistRemovedTitle": "Αφαιρέθηκε από το Watchlist",
     "watchlistRemovedToast": "Το «{{title}}» αφαιρέθηκε από το Plex Watchlist σου.",
     "watchlistRemoveFailed": "Δεν μπόρεσε να αφαιρεθεί από το Watchlist. Δοκίμασε ξανά.",
-    "alreadyCancelled": "Έχει ήδη ακυρωθεί."
+    "alreadyCancelled": "Έχει ήδη ακυρωθεί.",
+    "degradedWarning": "Ορισμένες υπηρεσίες δεν είναι διαθέσιμες προσωρινά ({{services}}). Εμφανίζονται τα διαθέσιμα δεδομένα — η λίστα μπορεί να είναι ελλιπής.",
+    "leavingDegradedWarning": "Η υπηρεσία εκκαθάρισης (Maintainerr) δεν είναι διαθέσιμη προσωρινά. Δεν ήταν δυνατή η φόρτωση των τίτλων προς αφαίρεση.",
+    "loadOlder": "Φόρτωση παλαιότερων αιτημάτων",
+    "loadingOlder": "Φόρτωση παλαιότερων αιτημάτων…",
+    "loadOlderFailed": "Δεν φορτώθηκαν τα παλαιότερα αιτήματα. Πάτα για επανάληψη."
   }
 }

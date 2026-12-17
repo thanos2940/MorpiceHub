@@ -17,7 +17,7 @@
     "afternoon": "Good afternoon, {{name}}",
     "evening": "Good evening, {{name}}",
     "question": "What do you need?",
-    "placeholder": "Say it in your own words…",
+    "placeholder": "Ask anything…",
     "lowQuality": "Low quality",
     "fix": "Fix it",
     "ask": "Ask",
@@ -38,7 +38,8 @@
       "tv_audio_transcodeBlurb": "Most smart TVs cannot play {{codec}} directly. If the title offers Dolby Digital (EAC3/AC3) or AAC under Audio tracks, picking that switches to Direct Play.",
       "openGuide": "Show 1-minute fix"
     },
-    "readyToHelp": "Ready to help"
+    "readyToHelp": "Ready to help",
+    "inputLabel": "Ask anything in your own words"
   },
   "push": {
     "title": "Notifications",
@@ -70,13 +71,14 @@
     "handoffBody": "Go back to the MorpiceHub app on your Home Screen — it finishes signing in on its own. You can close this window.",
     "signInHere": "Sign in in this browser instead",
     "openPlexAgain": "Open Plex Sign-In",
-    "freeAccountNote": "Sign in with the free Plex account that was invited to Morpice."
+    "freeAccountNote": "Sign in with the free Plex account that was invited to Morpice.",
+    "serverUnavailable": "The server couldn't complete Plex sign-in right now. Please try again."
   },
   "chat": {
     "title": "Assistant",
     "newChat": "New chat",
     "history": "History",
-    "placeholder": "Ask anything about the server…",
+    "placeholder": "Ask anything…",
     "send": "Send",
     "stop": "Stop",
     "jumpToLatest": "Jump to latest",
@@ -200,7 +202,8 @@
       "rescueTitle": "Keep this title on the server?",
       "rescueBlurb": "It will be excluded from automatic cleanup and stay on Plex.",
       "rescueConfirm": "Yes, keep it",
-      "closed": "Action closed."
+      "closed": "Action closed.",
+      "waitingForReply": "Wait for the assistant to finish replying…"
     },
     "widgets": {
       "movie": "Movie",
@@ -376,7 +379,8 @@
         "throughput_quota_until": "The translator has used up today's limit, so queued episodes are waiting. It continues automatically around {{until}} Greek time.",
         "throughput_paused": "Translations are paused for now; queued episodes will wait until they are resumed.",
         "throughput_stopped": "The translator is not running right now, so queued episodes are waiting for it to be started."
-      }
+      },
+      "serviceMaintenance": "Maintenance"
     },
     "errors": {
       "assistant_error": "Something went wrong. Please try again.",
@@ -393,7 +397,8 @@
       "rate_limited_countdown": "You've sent a lot of messages. Try again in {{time}}.",
       "cooldown_ready": "You can try again now.",
       "generation_stopped": "Response stopped before anything arrived.",
-      "retryIn": "Retry in {{time}}"
+      "retryIn": "Retry in {{time}}",
+      "signIn": "Sign in"
     },
     "thinking": "Thinking…",
     "replying": "Replying…",
@@ -408,13 +413,15 @@
     "copyFailed": "Copy failed",
     "historyEmpty": "Your conversations will show up here.",
     "historyEmptySheet": "No previous conversations",
-    "historySwipeHint": "Tap the delete button or swipe left to delete a conversation.",
+    "historySwipeHint": "Tap the delete button or swipe left to reveal Delete. You can undo within 5 seconds.",
     "delete": "Delete",
     "downloadsStuckPrompt": "Why are my downloads stuck?",
     "downloadsEtaPrompt": "When will the things being downloaded be ready?",
     "transcriptAria": "Chat messages",
     "assistantReplied": "Assistant replied: {{reply}}",
-    "assistantReplyReady": "Assistant reply ready."
+    "assistantReplyReady": "Assistant reply ready.",
+    "inputLabel": "Ask anything about the server",
+    "deletedToastTitle": "Conversation deleted"
   },
   "now": {
     "playingFine": "Playing normally",
@@ -443,7 +450,11 @@
     "discordSuccess": "{{owner}} has been notified on Discord and will look into it shortly!",
     "discordDefaultIssue": "Technical playback difficulty",
     "discordDefaultStream": "Stream",
-    "discordDefaultPlayer": "Player"
+    "discordDefaultPlayer": "Player",
+    "reportEscalate": "Still unresolved? Send a report to {{owner}}",
+    "reportCardTitle": "Report issue to {{owner}}",
+    "reportCardBlurb": "Save a diagnostic report with your playback details in the hub for {{owner}} to review.",
+    "reportSuccess": "Your report has been saved in the hub and {{owner}} will see it shortly."
   },
   "common": {
     "loading": "Loading…",
@@ -456,7 +467,10 @@
     "pullReleaseToRefresh": "Release to refresh",
     "pullRefreshing": "Refreshing…",
     "moreActions": "More actions",
-    "actionsSheetTitle": "{{title}} · Actions"
+    "actionsSheetTitle": "{{title}} · Actions",
+    "cancel": "Cancel",
+    "undo": "Undo",
+    "offlineBanner": "Can't reach the hub right now."
   },
   "errorBoundary": {
     "title": "Something broke on this screen",

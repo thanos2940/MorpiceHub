@@ -1,0 +1,820 @@
+"""Targeted unit tests for viewer fallback handlers in app.agent.handlers.
+
+Covers bilingual (EN/EL) degradation paths across:
+- get_my_requests (unlinked Plex watchlist fallback, Pulsarr errors, quota-exceeded chips)
+- check_media & _resolve_plex_url_from_hits (Plex-only fallback, Arr outages, held_by_limit chips)
+- get_media_tracks (TV episode lookup, S01E01 sampling, year-in-title stripping, missing Greek subs chip)
+- search_guides (cross-locale section-only lookup)
+- execute_contact_owner (Discord webhook success/failure copy, admin push resilience)
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+from sqlmodel import Session, select
+
+from app import push
+from app.agent import handlers
+from app.agent.handlers import (
+    ToolContext,
+    _resolve_plex_url_from_hits,
+    check_media,
+    execute_contact_owner,
+    get_media_tracks,
+    get_my_requests,
+    search_guides,
+)
+from app.config import settings
+from app.guides import get_guide
+from app.integrations.arr import radarr, sonarr
+from app.integrations.base import IntegrationError
+from app.integrations.discord import discord
+from app.integrations.omnisub import omnisub
+from app.integrations.plex import plex
+from app.integrations.plex_discover import plex_discover
+from app.integrations.pulsarr import pulsarr
+from app.integrations.qbittorrent import qbittorrent
+from app.models import Escalation, Role, User
+from app.security import encrypt_token
+
+
+@pytest.fixture(autouse=True)
+def hermetic_integrations(monkeypatch):
+    """Disable all live integrations by default so each test opts in explicitly."""
+    monkeypatch.setattr(plex, "base_url", None)
+    monkeypatch.setattr(plex, "token", None)
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(radarr, "api_key", None)
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(sonarr, "api_key", None)
+    monkeypatch.setattr(pulsarr, "base_url", None)
+    monkeypatch.setattr(pulsarr, "api_key", None)
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "username", None)
+    monkeypatch.setattr(qbittorrent, "password", None)
+    monkeypatch.setattr(omnisub, "base_url", None)
+    monkeypatch.setattr(omnisub, "api_key", None)
+    monkeypatch.setattr(discord, "webhook_url", None)
+    monkeypatch.setattr(settings, "plex_machine_id", None)
+    monkeypatch.setattr(settings, "owner_display_name", "Thanos")
+
+
+def _make_ctx(
+    db: Session,
+    *,
+    locale: str = "en",
+    pulsarr_user_id: str | None = "7",
+    with_plex_token: bool = True,
+    role: Role = Role.USER,
+) -> ToolContext:
+    user = User(
+        plex_uuid=f"uuid-{locale}-{pulsarr_user_id or 'unlinked'}",
+        plex_user_id="1001",
+        username="nikos",
+        tautulli_user_id="1001",
+        pulsarr_user_id=pulsarr_user_id,
+        plex_token_encrypted=encrypt_token("plex-token-secret") if with_plex_token else None,
+        locale=locale,
+        role=role,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return ToolContext(user=user, session=db, conversation_id=None)
+
+
+def _enable_plex(monkeypatch, machine_id: str = "machine-abc") -> None:
+    monkeypatch.setattr(plex, "base_url", "http://plex.local:32400")
+    monkeypatch.setattr(plex, "token", "plex-server-token")
+    monkeypatch.setattr(settings, "plex_machine_id", machine_id)
+
+
+def _enable_pulsarr(monkeypatch) -> None:
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.local:3003")
+    monkeypatch.setattr(pulsarr, "api_key", "pulsarr-key")
+
+
+def _enable_radarr(monkeypatch) -> None:
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.local:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+
+    async def _empty_tags():
+        return []
+
+    monkeypatch.setattr(radarr, "get_tags", _empty_tags)
+
+
+def _enable_sonarr(monkeypatch) -> None:
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.local:8989")
+    monkeypatch.setattr(sonarr, "api_key", "sonarr-key")
+
+    async def _empty_tags():
+        return []
+
+    monkeypatch.setattr(sonarr, "get_tags", _empty_tags)
+
+
+def _enable_omnisub(monkeypatch) -> None:
+    monkeypatch.setattr(omnisub, "base_url", "http://omnisub.local:8080")
+    monkeypatch.setattr(omnisub, "api_key", "omnisub-key")
+
+
+# ---------------------------------------------------------------------------
+# Requirement 4: get_my_requests fallbacks & bilingual quota-exceeded chips
+# ---------------------------------------------------------------------------
+
+
+async def test_get_my_requests_unconfigured_pulsarr(db: Session):
+    ctx = _make_ctx(db, locale="en")
+    res = await get_my_requests(ctx)
+    assert res == {"error": "The request system is not configured on this server."}
+
+
+async def test_get_my_requests_unlinked_plex_watchlist_fallback(db: Session, monkeypatch):
+    _enable_pulsarr(monkeypatch)
+    ctx = _make_ctx(db, locale="en", pulsarr_user_id=None, with_plex_token=True)
+
+    async def _no_pid(_user, _session):
+        return None
+
+    watchlist_items = [
+        {"rating_key": f"rk-{i}", "title": f"Movie {i}", "year": 2024, "media_type": "movie"}
+        for i in range(16)
+    ]
+
+    async def _get_wl(token: str):
+        assert token == "plex-token-secret"
+        return watchlist_items
+
+    async def _enrich(items):
+        return [
+            {
+                "title": it["title"],
+                "year": it["year"],
+                "media_type": it["media_type"],
+                "rating_key": it["rating_key"],
+                "on_server": False,
+                "status": "watchlisted",
+            }
+            for it in items
+        ]
+
+    monkeypatch.setattr(handlers, "ensure_pulsarr_user_id", _no_pid)
+    monkeypatch.setattr(plex_discover, "get_watchlist", _get_wl)
+    monkeypatch.setattr(handlers, "_enrich_watchlist_items", _enrich)
+
+    res = await get_my_requests(ctx)
+    assert res["requests"] == []
+    assert len(res["watchlist"]) == 15
+    assert res["watchlist_total"] == 16
+    assert res["_widgets"][0]["kind"] == "quota_watchlist"
+    assert "not yet linked" in res["note"]
+
+
+async def test_get_my_requests_unlinked_plex_watchlist_error_falls_back_to_note(
+    db: Session, monkeypatch
+):
+    _enable_pulsarr(monkeypatch)
+    ctx = _make_ctx(db, locale="en", pulsarr_user_id=None, with_plex_token=True)
+
+    async def _no_pid(_user, _session):
+        return None
+
+    async def _boom(_token: str):
+        raise IntegrationError("plex_discover", "plex.tv down")
+
+    monkeypatch.setattr(handlers, "ensure_pulsarr_user_id", _no_pid)
+    monkeypatch.setattr(plex_discover, "get_watchlist", _boom)
+
+    res = await get_my_requests(ctx)
+    assert res["requests"] == []
+    assert "not yet known to the request system" in res["note"]
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [IntegrationError("pulsarr", "pulsarr timeout"), RuntimeError("unexpected boom")],
+)
+async def test_get_my_requests_pulsarr_requests_error(db: Session, monkeypatch, exc):
+    _enable_pulsarr(monkeypatch)
+    ctx = _make_ctx(db, locale="en", pulsarr_user_id="7")
+
+    async def _get_pid(_user, _session):
+        return "7"
+
+    async def _fail_requests(_pid):
+        raise exc
+
+    async def _ok_limits(_pid):
+        return {}
+
+    monkeypatch.setattr(handlers, "ensure_pulsarr_user_id", _get_pid)
+    monkeypatch.setattr(pulsarr, "get_user_requests", _fail_requests)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", _ok_limits)
+
+    res = await get_my_requests(ctx)
+    assert res == {"error": "The request system is not responding right now."}
+
+
+async def test_get_my_requests_limit_error_uses_plex_watchlist_fallback_and_handles_error(
+    db: Session, monkeypatch
+):
+    _enable_pulsarr(monkeypatch)
+    ctx = _make_ctx(db, locale="en", pulsarr_user_id="7", with_plex_token=True)
+
+    async def _get_pid(_user, _session):
+        return "7"
+
+    async def _ok_requests(_pid):
+        return [{"title": "Dune", "media_type": "movie", "status": "approved"}]
+
+    async def _fail_limits(_pid):
+        raise IntegrationError("pulsarr", "limit endpoint down")
+
+    async def _fail_wl(_token):
+        raise IntegrationError("plex_discover", "plex discover down")
+
+    async def _enrich(items):
+        return items
+
+    monkeypatch.setattr(handlers, "ensure_pulsarr_user_id", _get_pid)
+    monkeypatch.setattr(pulsarr, "get_user_requests", _ok_requests)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", _fail_limits)
+    monkeypatch.setattr(plex_discover, "get_watchlist", _fail_wl)
+    monkeypatch.setattr(handlers, "_enrich_watchlist_items", _enrich)
+
+    res = await get_my_requests(ctx)
+    assert res["requests"] == [{"title": "Dune", "media_type": "movie", "status": "approved"}]
+    assert res["watchlist"] == []
+    assert res["_widgets"][0]["kind"] == "quota_watchlist"
+
+
+@pytest.mark.parametrize(
+    ("locale", "expected_remove_label", "expected_guide_label", "expected_escalate_substr"),
+    [
+        ("en", "Remove Dune", "Watchlist guide", "Notify Thanos about my request limit."),
+        (
+            "el",
+            "Αφαίρεση «Dune»",
+            "Οδηγός Watchlist",
+            "Ειδοποίησε τον Thanos για το όριο αιτημάτων μου.",
+        ),
+    ],
+)
+async def test_get_my_requests_any_exceeded_bilingual_chips(
+    db: Session,
+    monkeypatch,
+    locale: str,
+    expected_remove_label: str,
+    expected_guide_label: str,
+    expected_escalate_substr: str,
+):
+    _enable_pulsarr(monkeypatch)
+    ctx = _make_ctx(db, locale=locale, pulsarr_user_id="7", with_plex_token=True)
+
+    async def _get_pid(_user, _session):
+        return "7"
+
+    async def _ok_requests(_pid):
+        return [{"title": "Dune", "media_type": "movie", "status": "pending"}]
+
+    async def _exceeded_limits(_pid):
+        return {
+            "any_exceeded": True,
+            "movie": {"used": 5, "limit": 5, "remaining": 0, "exceeded": True},
+            "watchlist_items": [
+                {"title": "Dune", "year": 2021, "media_type": "movie", "rating_key": "rk-0"},
+                *[
+                    {
+                        "title": f"Extra {i}",
+                        "year": 2023,
+                        "media_type": "movie",
+                        "rating_key": f"rk-{i}",
+                    }
+                    for i in range(1, 16)
+                ],
+            ],
+        }
+
+    async def _enrich(items):
+        return [
+            {
+                **it,
+                "on_server": it["title"] == "Dune",
+                "status": "available" if it["title"] == "Dune" else "watchlisted",
+            }
+            for it in items
+        ]
+
+    monkeypatch.setattr(handlers, "ensure_pulsarr_user_id", _get_pid)
+    monkeypatch.setattr(pulsarr, "get_user_requests", _ok_requests)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", _exceeded_limits)
+    monkeypatch.setattr(handlers, "_enrich_watchlist_items", _enrich)
+
+    res = await get_my_requests(ctx)
+    assert "reached their request limit" in res["note"]
+    assert res["watchlist_total"] == 16
+    options = res["_options"]
+    labels = [opt["label"] for opt in options]
+    prompts = [opt["prompt"] for opt in options]
+    assert expected_remove_label in labels
+    assert expected_guide_label in labels
+    assert any(expected_escalate_substr in p for p in prompts)
+
+
+# ---------------------------------------------------------------------------
+# Requirement 5: _resolve_plex_url_from_hits and check_media fallbacks
+# ---------------------------------------------------------------------------
+
+
+async def test_resolve_plex_url_from_hits_direct_fallback_and_errors(monkeypatch):
+    # Unconfigured Plex returns None immediately.
+    assert await _resolve_plex_url_from_hits([], "Dune", 2021, "movie") is None
+
+    _enable_plex(monkeypatch, machine_id="machine-xyz")
+    assert await _resolve_plex_url_from_hits([], "", 2021, "movie") is None
+
+    # Filters out mismatched title, mismatched type, and year > 1 apart, then matches valid hit.
+    hits = [
+        {"title": "Other Film", "year": 2021, "media_type": "movie", "rating_key": "1"},
+        {"title": "Dune", "year": 2021, "media_type": "show", "rating_key": "2"},
+        {"title": "Dune", "year": 1984, "media_type": "movie", "rating_key": "3"},
+        {"title": "Dune", "year": 2021, "media_type": "movie", "rating_key": "42"},
+    ]
+    url = await _resolve_plex_url_from_hits(hits, "Dune", 2021, "movie")
+    assert url is not None and "42" in url and "machine-xyz" in url
+
+    # Secondary plex.search fallback when initial hits have no match.
+    async def _search_hit(title: str, limit: int = 5):
+        return [{"title": "Arrival", "year": 2016, "media_type": "movie", "rating_key": "99"}]
+
+    monkeypatch.setattr(plex, "search", _search_hit)
+    url2 = await _resolve_plex_url_from_hits([], "Arrival", 2016, "movie")
+    assert url2 is not None and "99" in url2
+
+    # Exception during secondary plex.search returns None cleanly.
+    async def _search_boom(title: str, limit: int = 5):
+        raise IntegrationError("plex", "plex timeout")
+
+    monkeypatch.setattr(plex, "search", _search_boom)
+    assert await _resolve_plex_url_from_hits([], "Arrival", 2016, "movie") is None
+
+
+async def test_check_media_blank_title_and_plex_only_fallback(db: Session, monkeypatch):
+    ctx = _make_ctx(db, locale="en")
+    assert await check_media(ctx, "   ") == {"error": "No title was provided."}
+
+    _enable_plex(monkeypatch, machine_id="machine-1")
+
+    async def _plex_search(title: str):
+        return [{"title": "Home Video", "year": 2020, "media_type": "movie", "rating_key": "777"}]
+
+    monkeypatch.setattr(plex, "search", _plex_search)
+
+    res = await check_media(ctx, "Home Video")
+    assert res["found"] is True
+    assert res["on_server"] is True
+    assert res["in_library"] is True
+    assert res["note"] == "Found directly in the Plex library."
+    widget = res["_widgets"][0]
+    assert widget["kind"] == "media_status"
+    assert widget["plex_url"] is not None and "777" in widget["plex_url"]
+
+
+@pytest.mark.parametrize(
+    ("locale", "expected_request_label", "expected_new_label", "expected_escalate_label"),
+    [
+        ("en", "Request Unknown Film", "What's new on Plex", "Notify Thanos"),
+        ("el", "Αίτημα «Unknown Film»", "Τι προστέθηκε πρόσφατα", "Ειδοποίησε τον Thanos"),
+    ],
+)
+async def test_check_media_radarr_and_sonarr_outages_not_found_bilingual_chips(
+    db: Session,
+    monkeypatch,
+    locale: str,
+    expected_request_label: str,
+    expected_new_label: str,
+    expected_escalate_label: str,
+):
+    _enable_radarr(monkeypatch)
+    _enable_sonarr(monkeypatch)
+    _enable_plex(monkeypatch)
+    ctx = _make_ctx(db, locale=locale)
+
+    async def _radarr_fail(_title):
+        raise IntegrationError("radarr", "radarr down")
+
+    async def _sonarr_fail(_title, _season=None):
+        raise IntegrationError("sonarr", "sonarr down")
+
+    async def _plex_fail(_title):
+        raise IntegrationError("plex", "plex down")
+
+    monkeypatch.setattr(radarr, "describe", _radarr_fail)
+    monkeypatch.setattr(sonarr, "describe", _sonarr_fail)
+    monkeypatch.setattr(plex, "search", _plex_fail)
+
+    res = await check_media(ctx, "Unknown Film")
+    assert res["found"] is False
+    assert "the movie manager and the series manager did not respond" in res["note"]
+    labels = [opt["label"] for opt in res["_options"]]
+    assert expected_request_label in labels
+    assert expected_new_label in labels
+    assert expected_escalate_label in labels
+
+
+async def test_check_media_partial_outage_resolves_plex_url_and_metadata(db: Session, monkeypatch):
+    _enable_radarr(monkeypatch)
+    _enable_sonarr(monkeypatch)
+    _enable_plex(monkeypatch, machine_id="machine-partial")
+    ctx = _make_ctx(db, locale="en")
+
+    async def _radarr_ok(_title):
+        return {
+            "title": "Dune",
+            "year": 2021,
+            "media_type": "movie",
+            "available": True,
+            "in_library": True,
+            "resolution": "4K",
+            "alternatives": [{"title": "Dune (1984)", "year": 1984}],
+            "tags": [],
+        }
+
+    async def _sonarr_fail(_title, _season=None):
+        raise IntegrationError("sonarr", "sonarr offline")
+
+    async def _plex_hits(_title):
+        return [{"title": "Dune", "year": 2021, "media_type": "movie", "rating_key": "555"}]
+
+    monkeypatch.setattr(radarr, "describe", _radarr_ok)
+    monkeypatch.setattr(sonarr, "describe", _sonarr_fail)
+    monkeypatch.setattr(plex, "search", _plex_hits)
+
+    res = await check_media(ctx, "Dune")
+    assert res["found"] is True
+    assert res["on_server"] is True
+    assert res["resolution"] == "4K"
+    assert res["alternatives"] == [{"title": "Dune (1984)", "year": 1984}]
+    assert res["partial"] == "the series manager did not respond."
+    assert res["_widgets"][0]["plex_url"] is not None
+    assert "555" in res["_widgets"][0]["plex_url"]
+
+
+@pytest.mark.parametrize(
+    ("locale", "match_via", "expected_requests_label", "expected_guide_label", "expected_prompt_sub"),
+    [
+        (
+            "en",
+            "pending",
+            "My requests & Watchlist",
+            "Watchlist guide",
+            "Notify Thanos about my request limit for Dune: Part Two.",
+        ),
+        (
+            "el",
+            "watchlist",
+            "Αιτήματα & Watchlist",
+            "Οδηγός Watchlist",
+            "Ειδοποίησε τον Thanos για το όριο αιτημάτων μου (Dune: Part Two).",
+        ),
+    ],
+)
+async def test_check_media_held_by_limit_bilingual_chips(
+    db: Session,
+    monkeypatch,
+    locale: str,
+    match_via: str,
+    expected_requests_label: str,
+    expected_guide_label: str,
+    expected_prompt_sub: str,
+):
+    _enable_radarr(monkeypatch)
+    _enable_pulsarr(monkeypatch)
+    ctx = _make_ctx(db, locale=locale)
+
+    async def _radarr_not_on_server(_title):
+        return {
+            "title": "Dune: Part Two",
+            "year": 2024,
+            "media_type": "movie",
+            "available": False,
+            "in_library": False,
+            "tags": [],
+        }
+
+    async def _limit_summary(_ctx):
+        if match_via == "pending":
+            return {
+                "pending_items": [{"title": "Dune: Part Two"}],
+                "watchlist_items": [],
+                "movie": {"exceeded": True},
+            }
+        return {
+            "pending_items": [],
+            "watchlist_items": [{"title": "Dune: Part Two"}],
+            "movie_exceeded": True,
+            "movie": {"exceeded": True},
+        }
+
+    monkeypatch.setattr(radarr, "describe", _radarr_not_on_server)
+    monkeypatch.setattr(handlers, "_fetch_limit_summary", _limit_summary)
+
+    res = await check_media(ctx, "Dune: Part Two", media_type="movie")
+    assert res["found"] is True
+    assert res["held_by_limit"] is True
+    assert "currently held because their request limit is reached" in res["note"]
+    assert res["_widgets"][0]["held_by_limit"] is True
+
+    options = res["_options"]
+    labels = [opt["label"] for opt in options]
+    prompts = [opt["prompt"] for opt in options]
+    assert expected_requests_label in labels
+    assert expected_guide_label in labels
+    assert any(expected_prompt_sub in p for p in prompts)
+
+
+# ---------------------------------------------------------------------------
+# Requirement 6: get_media_tracks TV lookup, S01E01 sampling, year strip, subs chip
+# ---------------------------------------------------------------------------
+
+
+async def test_get_media_tracks_guards_and_errors(db: Session, monkeypatch):
+    ctx = _make_ctx(db, locale="en")
+    assert await get_media_tracks(ctx, "Dune") == {
+        "error": "Plex is not configured on this server."
+    }
+
+    _enable_plex(monkeypatch)
+    assert await get_media_tracks(ctx, "  ") == {"error": "No title was provided."}
+
+    async def _search_err(_q: str, limit: int = 8):
+        raise IntegrationError("plex", "plex down")
+
+    monkeypatch.setattr(plex, "search", _search_err)
+    assert await get_media_tracks(ctx, "Dune") == {"error": "Plex is not responding right now."}
+
+    async def _search_empty(_q: str, limit: int = 8):
+        return []
+
+    monkeypatch.setattr(plex, "search", _search_empty)
+    not_found_en = await get_media_tracks(ctx, "Missing Movie")
+    assert not_found_en["found"] is False
+    assert not_found_en["_options"][0]["label"] == "Check Missing Movie"
+
+    ctx_el = _make_ctx(db, locale="el")
+    not_found_el = await get_media_tracks(ctx_el, "Missing Movie")
+    assert not_found_el["found"] is False
+    assert not_found_el["_options"][0]["label"] == "Έλεγχος «Missing Movie»"
+
+
+async def test_get_media_tracks_year_stripping_and_missing_greek_sub_chip_bilingual(
+    db: Session, monkeypatch
+):
+    _enable_plex(monkeypatch, machine_id="machine-tracks")
+    _enable_omnisub(monkeypatch)
+
+    seen_queries: list[str] = []
+
+    async def _search(q: str, limit: int = 8):
+        seen_queries.append(q)
+        if q == "Dune (2021)":
+            return []
+        return [{"title": "Dune", "year": 2021, "media_type": "movie", "rating_key": "rk-dune"}]
+
+    async def _tracks(rk: str):
+        assert rk == "rk-dune"
+        return {
+            "video": {"resolution": "4K", "hdr": True, "dovi": False, "codec": "hevc"},
+            "audio": [{"language": "English", "channels": 6, "codec": "eac3"}],
+            "subtitles": [{"language": "English", "language_code": "en", "codec": "srt"}],
+        }
+
+    monkeypatch.setattr(plex, "search", _search)
+    monkeypatch.setattr(plex, "get_media_tracks", _tracks)
+
+    ctx_en = _make_ctx(db, locale="en")
+    res_en = await get_media_tracks(ctx_en, "Dune (2021)")
+    assert seen_queries == ["Dune (2021)", "Dune"]
+    assert res_en["found"] is True
+    assert res_en["title"] == "Dune"
+    assert res_en["year"] == 2021
+    assert res_en["_options"][0]["label"] == "Check Greek subtitles"
+    assert res_en["_options"][0]["prompt"] == "Does Dune have Greek subtitles?"
+
+    ctx_el = _make_ctx(db, locale="el")
+    res_el = await get_media_tracks(ctx_el, "Dune (2021)")
+    assert res_el["found"] is True
+    assert res_el["_options"][0]["label"] == "Έλεγχος ελληνικών υποτίτλων"
+    assert res_el["_options"][0]["prompt"] == "Έχει ελληνικούς υπότιτλους το «Dune»;"
+
+
+async def test_get_media_tracks_tv_explicit_episode_paths(db: Session, monkeypatch):
+    _enable_plex(monkeypatch, machine_id="machine-tv")
+    ctx = _make_ctx(db, locale="en")
+
+    async def _search(_q: str, limit: int = 8):
+        return [
+            {"title": "Severance", "year": 2022, "media_type": "show", "rating_key": "rk-show"}
+        ]
+
+    monkeypatch.setattr(plex, "search", _search)
+
+    # 1. Explicit episode lookup succeeds (media_type inferred as "show" from season/episode).
+    async def _ep_ok(rk: str, s: int, eps: list[int]):
+        assert (rk, s, eps) == ("rk-show", 2, [3])
+        return ["rk-s02e03"]
+
+    async def _tracks_ok(rk: str):
+        assert rk == "rk-s02e03"
+        return {
+            "video": {"resolution": "1080p"},
+            "audio": [{"language": "English", "channels": 6}],
+            "subtitles": [{"language": "Greek", "language_code": "el"}],
+        }
+
+    monkeypatch.setattr(plex, "episode_keys", _ep_ok)
+    monkeypatch.setattr(plex, "get_media_tracks", _tracks_ok)
+
+    res = await get_media_tracks(ctx, "Severance", season=2, episode=3)
+    assert res["found"] is True
+    assert res["media_type"] == "show"
+    assert res["season"] == 2
+    assert res["episode"] == 3
+    assert "_options" not in res  # Greek subtitles present
+
+    # 2. Explicit episode not found in Plex.
+    async def _ep_missing(_rk: str, _s: int, _eps: list[int]):
+        return []
+
+    monkeypatch.setattr(plex, "episode_keys", _ep_missing)
+    res_missing = await get_media_tracks(ctx, "Severance", season=2, episode=99)
+    assert res_missing["found"] is False
+    assert "S02E99" in res_missing["note"]
+
+    # 3. episode_keys raises IntegrationError.
+    async def _ep_err(_rk: str, _s: int, _eps: list[int]):
+        raise IntegrationError("plex", "plex episode error")
+
+    monkeypatch.setattr(plex, "episode_keys", _ep_err)
+    res_err = await get_media_tracks(ctx, "Severance", season=2, episode=3)
+    assert res_err == {"error": "Plex could not load episode details right now."}
+
+
+async def test_get_media_tracks_tv_auto_s01e01_sampling_and_empty_fallbacks(
+    db: Session, monkeypatch
+):
+    _enable_plex(monkeypatch, machine_id="machine-tv")
+    ctx = _make_ctx(db, locale="en")
+
+    async def _search(_q: str, limit: int = 8):
+        return [{"title": "Andor", "year": 2022, "media_type": "show", "rating_key": "rk-andor"}]
+
+    monkeypatch.setattr(plex, "search", _search)
+
+    # 1. Auto-samples S01E01 when season/episode omitted.
+    async def _sample_ok(rk: str, s: int, eps: list[int]):
+        assert (rk, s, eps) == ("rk-andor", 1, [1])
+        return ["rk-andor-s01e01"]
+
+    async def _tracks_sample(rk: str):
+        assert rk == "rk-andor-s01e01"
+        return {
+            "video": {"resolution": "4K", "hdr": True},
+            "audio": [{"language": "English", "channels": 6}],
+            "subtitles": [{"language": "Greek", "language_code": "el"}],
+        }
+
+    monkeypatch.setattr(plex, "episode_keys", _sample_ok)
+    monkeypatch.setattr(plex, "get_media_tracks", _tracks_sample)
+
+    res = await get_media_tracks(ctx, "Andor", media_type="show")
+    assert res["found"] is True
+    assert res["season"] == 1
+    assert res["episode"] == 1
+    assert "Sampled S01E01" in res["note"]
+
+    # 2. Sampling fails with IntegrationError and show-level tracks are empty -> asks for season/episode.
+    async def _sample_fail(_rk: str, _s: int, _eps: list[int]):
+        raise IntegrationError("plex", "cannot list episodes")
+
+    async def _tracks_empty(_rk: str):
+        return {"video": None, "audio": [], "subtitles": []}
+
+    monkeypatch.setattr(plex, "episode_keys", _sample_fail)
+    monkeypatch.setattr(plex, "get_media_tracks", _tracks_empty)
+
+    res_empty = await get_media_tracks(ctx, "Andor", media_type="show")
+    assert res_empty["found"] is False
+    assert "Specify both season and episode" in res_empty["note"]
+
+    # 3. plex.get_media_tracks returns None.
+    async def _tracks_none(_rk: str):
+        return None
+
+    monkeypatch.setattr(plex, "get_media_tracks", _tracks_none)
+    res_none = await get_media_tracks(ctx, "Andor", media_type="show")
+    assert res_none["found"] is False
+    assert "Could not read media tracks" in res_none["note"]
+
+
+# ---------------------------------------------------------------------------
+# Requirement 7: search_guides cross-locale section-only lookup & execute_contact_owner
+# ---------------------------------------------------------------------------
+
+
+async def test_search_guides_section_only_same_and_cross_locale(db: Session, monkeypatch):
+    # 1. Same-locale section-only lookup (EN user requesting EN section heading).
+    ctx_en = _make_ctx(db, locale="en")
+    res_same = await search_guides(ctx_en, query="", section="Making Greek the default")
+    assert len(res_same["guides"]) == 1
+    assert res_same["guides"][0]["id"] == "subtitles"
+    assert res_same["guides"][0]["locale"] == "en"
+    assert "Making Greek the default" in res_same["guides"][0]["content"]
+
+    # 2. Cross-locale 1-to-1 section mapping: EL user passes EN section heading -> maps to EL section.
+    ctx_el = _make_ctx(db, locale="el")
+    res_cross = await search_guides(ctx_el, query="", section="Making Greek the default")
+    assert len(res_cross["guides"]) == 1
+    assert res_cross["guides"][0]["id"] == "subtitles"
+    assert res_cross["guides"][0]["locale"] == "el"
+    assert "Να τους κάνεις να ανοίγουν μόνοι τους" in res_cross["guides"][0]["content"]
+
+    # 3. Cross-locale mismatch in section counts -> falls back to the matched alternate-locale doc.
+    el_guide = get_guide("subtitles", "el")
+    assert el_guide is not None
+    truncated_el = replace(el_guide, sections=el_guide.sections[:-1])
+
+    def _fake_get_guide(guide_id: str, locale: str):
+        if guide_id == "subtitles" and locale == "el":
+            return truncated_el
+        return get_guide(guide_id, locale)
+
+    monkeypatch.setattr("app.guides.get_guide", _fake_get_guide)
+    res_mismatch = await search_guides(ctx_el, query="", section="Making Greek the default")
+    assert len(res_mismatch["guides"]) == 1
+    assert res_mismatch["guides"][0]["locale"] == "en"
+    assert "Making Greek the default" in res_mismatch["guides"][0]["content"]
+
+
+@pytest.mark.parametrize(
+    ("locale", "discord_ok", "expected_substr"),
+    [
+        ("en", True, "Thanos has been notified on Discord and will look into it shortly!"),
+        ("el", True, "Ο Thanos ενημερώθηκε στο Discord και θα το κοιτάξει σύντομα!"),
+        (
+            "en",
+            False,
+            "Your report has been saved and Thanos will see it. The automatic Discord notification did not go through",
+        ),
+        (
+            "el",
+            False,
+            "Η αναφορά σου καταγράφηκε και θα την δει ο Thanos. Η αυτόματη ειδοποίηση στο Discord δεν έφυγε",
+        ),
+    ],
+)
+async def test_execute_contact_owner_discord_and_admin_push_resilience(
+    db: Session,
+    monkeypatch,
+    locale: str,
+    discord_ok: bool,
+    expected_substr: str,
+):
+    ctx = _make_ctx(db, locale=locale)
+    monkeypatch.setattr(discord, "webhook_url", "https://discord.com/api/webhooks/test")
+
+    sent_payloads: list[dict] = []
+
+    async def _send_escalation(**kwargs):
+        sent_payloads.append(kwargs)
+        if not discord_ok:
+            raise IntegrationError("discord", "discord webhook 503")
+
+    async def _failing_admin_push(**kwargs):
+        raise RuntimeError("push service unreachable")
+
+    monkeypatch.setattr(discord, "send_escalation", _send_escalation)
+    monkeypatch.setattr(push, "notify_admins", _failing_admin_push)
+
+    res = await execute_contact_owner(
+        ctx,
+        {
+            "summary": "Playback buffering on 4K stream",
+            "severity": "warn",
+            "diagnostics": {"stream": "transcode"},
+            "transcript": "User reported buffering.",
+        },
+    )
+
+    assert res["ok"] is True
+    assert expected_substr in res["message"]
+    assert len(sent_payloads) == 1
+    assert sent_payloads[0]["summary"] == "Playback buffering on 4K stream"
+
+    # Escalation must always be persisted in the database even when Discord or admin push fails.
+    saved = db.exec(select(Escalation)).all()
+    assert len(saved) == 1
+    assert saved[0].summary == "Playback buffering on 4K stream"
