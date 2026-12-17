@@ -66,7 +66,7 @@ try {
   console.log("✓ refreshAll uses Promise.allSettled and is wired to handleManualRefresh and PullToRefresh");
 
   // 2e. Mutations call only fetchMyRequests()
-  for (const fnName of ["handleAutoSearch", "handleCreateRequest", "handleConfirmCancel", "handleRemoveWatchlist"]) {
+  for (const fnName of ["handleAutoSearch", "handleCreateRequest", "handleConfirmCancel", "commitWatchlistRemove"]) {
     const startIdx = src.indexOf(`const ${fnName} =`);
     assert(startIdx !== -1, `Must find ${fnName}`);
     const nextConstIdx = src.indexOf("\n  const ", startIdx + 10);
@@ -75,6 +75,15 @@ try {
     assert(!body.includes("refreshAll"), `${fnName} must NOT call refreshAll()`);
     assert(!body.includes("fetchMySubtitles"), `${fnName} must NOT call fetchMySubtitles()`);
     assert(!body.includes("fetchLeavingSoon"), `${fnName} must NOT call fetchLeavingSoon()`);
+  }
+  {
+    const startIdx = src.indexOf("const handleRemoveWatchlist =");
+    assert(startIdx !== -1, "Must find handleRemoveWatchlist");
+    const nextConstIdx = src.indexOf("\n  const ", startIdx + 10);
+    const body = src.slice(startIdx, nextConstIdx === -1 ? undefined : nextConstIdx);
+    assert(!body.includes("refreshAll"), "handleRemoveWatchlist must NOT call refreshAll()");
+    assert(!body.includes("fetchMySubtitles"), "handleRemoveWatchlist must NOT call fetchMySubtitles()");
+    assert(!body.includes("fetchLeavingSoon"), "handleRemoveWatchlist must NOT call fetchLeavingSoon()");
   }
   console.log("✓ All request mutations refresh only fetchMyRequests()");
 

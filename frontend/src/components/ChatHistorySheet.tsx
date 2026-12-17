@@ -136,8 +136,8 @@ export const ChatHistorySheet = memo(function ChatHistorySheet({
               {t("chat.historySwipeHint", {
                 defaultValue:
                   lang === "el"
-                    ? "Πάτησε το κουμπί διαγραφής ή σύρε αριστερά για να διαγράψεις μια συζήτηση."
-                    : "Tap the delete button or swipe left to delete a conversation.",
+                    ? "Πάτησε το κουμπί διαγραφής ή σύρε αριστερά για εμφάνιση της Διαγραφής. Μπορείς να αναιρέσεις μέσα σε 5 δευτερόλεπτα."
+                    : "Tap the delete button or swipe left to reveal Delete. You can undo within 5 seconds.",
               })}
             </p>
           )}

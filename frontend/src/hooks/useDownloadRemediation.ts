@@ -29,9 +29,18 @@ export interface UseDownloadRemediationOptions {
   onRefresh?: () => Promise<unknown> | void;
 }
 
+export interface RemediateOptions {
+  onError?: (message: string) => void;
+}
+
 export interface UseDownloadRemediationResult {
   busyActions: Record<string, boolean>;
-  remediate: (item: DownloadItem, action: DownloadRemediationAction) => Promise<void>;
+  /** Resolves true on success. Pass `onError` to surface failures inline instead of as a toast. */
+  remediate: (
+    item: DownloadItem,
+    action: DownloadRemediationAction,
+    options?: RemediateOptions,
+  ) => Promise<boolean>;
   isActionBusy: (
     item: Pick<DownloadItem, "hash" | "name">,
     action: DownloadRemediationAction,
@@ -61,14 +70,18 @@ export function useDownloadRemediation({
   }, []);
 
   const remediate = useCallback(
-    async (item: DownloadItem, action: DownloadRemediationAction) => {
+    async (
+      item: DownloadItem,
+      action: DownloadRemediationAction,
+      options?: RemediateOptions,
+    ): Promise<boolean> => {
       const cleanTitle = getCleanMediaTitle(item);
       const actionKey = getDownloadActionKey(item, action);
       setBusyActions((prev) => ({ ...prev, [actionKey]: true }));
       onToastRef.current(null);
       try {
         await api.remediateDownload(buildDownloadRemediatePayload(item, action, cleanTitle));
-        if (!mountedRef.current) return;
+        if (!mountedRef.current) return true;
         onToastRef.current({
           id: `remediate-${Date.now()}`,
           type: "success",
@@ -79,21 +92,28 @@ export function useDownloadRemediation({
           message: cleanTitle,
         });
         await onRefreshRef.current?.();
+        return true;
       } catch (err) {
-        if (!mountedRef.current) return;
-        onToastRef.current({
-          id: `remediate-err-${Date.now()}`,
-          type: "error",
-          title: t("admin.ops.remediateFailedTitle"),
-          message: cleanTitle,
-          // Prefer the localized admin.errors.<error_code> copy over the raw English detail.
-          diagnostic:
-            err instanceof ApiError && err.errorCode
-              ? t(`admin.errors.${err.errorCode}`, {
-                  defaultValue: resolveRemediationErrorDetail(err, t("common.error")),
-                })
-              : resolveRemediationErrorDetail(err, t("common.error")),
-        });
+        if (!mountedRef.current) return false;
+        // Prefer the localized admin.errors.<error_code> copy over the raw English detail.
+        const detail =
+          err instanceof ApiError && err.errorCode
+            ? t(`admin.errors.${err.errorCode}`, {
+                defaultValue: resolveRemediationErrorDetail(err, t("common.error")),
+              })
+            : resolveRemediationErrorDetail(err, t("common.error"));
+        if (options?.onError) {
+          options.onError(detail);
+        } else {
+          onToastRef.current({
+            id: `remediate-err-${Date.now()}`,
+            type: "error",
+            title: t("admin.ops.remediateFailedTitle"),
+            message: cleanTitle,
+            diagnostic: detail,
+          });
+        }
+        return false;
       } finally {
         if (mountedRef.current) {
           setBusyActions((prev) => {

@@ -17,6 +17,7 @@ import {
   type AdminRequest,
   type AdminSessionsResponse,
   type AdminUser,
+  type DownloadItem,
   type DownloadTelemetry,
   type GetRequestOptions,
   type IntegrationDiagnostic,
@@ -47,6 +48,7 @@ import { BarButton, NavBar } from "../components/NavBar";
 import { PullToRefresh } from "../components/PullToRefresh";
 import { QuotaMeterRow } from "../components/QuotaMeterRow";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
+import { ConfirmSheet } from "../components/Sheet";
 import { AdminCardSkeleton, RowsSkeleton } from "../components/Skeleton";
 import { useStuckCopy } from "../components/StuckNotice";
 import { Switch } from "../components/Switch";
@@ -77,6 +79,11 @@ type Tab =
   | "integrations";
 
 type EscalationFilter = "all" | "open" | "resolved";
+
+type PendingAdminConfirm =
+  | { kind: "reject_approval"; item: AdminApprovalItem }
+  | { kind: "blocklist_download"; item: DownloadItem; cleanTitle: string }
+  | { kind: "revert_mutation"; item: SharedMutationItem };
 
 const VALID_TABS: Tab[] = [
   "escalations",
@@ -255,6 +262,8 @@ export default function AdminPage() {
   const [replies, setReplies] = useState<Record<number, string>>({});
   const [savingId, setSavingId] = useState<number | null>(null);
   const [toast, setToast] = useState<ToastData | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingAdminConfirm | null>(null);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
 
   // Invite & onboarding state
   const [libraries, setLibraries] = useState<PlexLibrarySection[]>(
@@ -653,10 +662,12 @@ export default function AdminPage() {
   const handleApprovalDecision = async (
     item: AdminApprovalItem,
     decision: "approve" | "reject",
-  ) => {
+    inlineOnError = false,
+  ): Promise<boolean> => {
     const notes = (approvalNotes[item.id] ?? "").trim() || undefined;
     setDecidingApprovalId(item.id);
     setToast(null);
+    if (inlineOnError) setConfirmError(null);
     try {
       if (decision === "approve") {
         await api.approvePulsarrRequest(item.id, notes);
@@ -679,15 +690,21 @@ export default function AdminPage() {
         message: item.title,
       });
       void loadOverview();
+      return true;
     } catch (err) {
       const resolved = resolveAdminError(err, t, t("admin.ops.approvalFailed"));
-      setToast({
-        id: `appr-err-${Date.now()}-${item.id}`,
-        type: "error",
-        title: t("common.error"),
-        message: resolved.message,
-        diagnostic: resolved.diagnostic,
-      });
+      if (inlineOnError) {
+        setConfirmError(resolved.message);
+      } else {
+        setToast({
+          id: `appr-err-${Date.now()}-${item.id}`,
+          type: "error",
+          title: t("common.error"),
+          message: resolved.message,
+          diagnostic: resolved.diagnostic,
+        });
+      }
+      return false;
     } finally {
       setDecidingApprovalId(null);
     }
@@ -702,9 +719,13 @@ export default function AdminPage() {
     onRefresh: () => Promise.all([loadTab("downloads", true), loadOverview()]),
   });
 
-  const handleRevertMutation = async (item: SharedMutationItem) => {
+  const handleRevertMutation = async (
+    item: SharedMutationItem,
+    inlineOnError = false,
+  ): Promise<boolean> => {
     setRevertingId(item.id);
     setToast(null);
+    if (inlineOnError) setConfirmError(null);
     try {
       await api.revertSharedMutation(item.id);
       setToast({
@@ -714,17 +735,42 @@ export default function AdminPage() {
         message: item.title,
       });
       await loadTab("mutations", true);
+      return true;
     } catch (err) {
       const resolved = resolveAdminError(err, t, t("admin.ops.revertFailed"));
-      setToast({
-        id: `rev-err-${Date.now()}-${item.id}`,
-        type: "error",
-        title: t("common.error"),
-        message: resolved.message,
-        diagnostic: resolved.diagnostic,
-      });
+      if (inlineOnError) {
+        setConfirmError(resolved.message);
+      } else {
+        setToast({
+          id: `rev-err-${Date.now()}-${item.id}`,
+          type: "error",
+          title: t("common.error"),
+          message: resolved.message,
+          diagnostic: resolved.diagnostic,
+        });
+      }
+      return false;
     } finally {
       setRevertingId(null);
+    }
+  };
+
+  const handleConfirmAdminAction = async () => {
+    if (!pendingConfirm) return;
+    let ok = false;
+    if (pendingConfirm.kind === "reject_approval") {
+      ok = await handleApprovalDecision(pendingConfirm.item, "reject", true);
+    } else if (pendingConfirm.kind === "blocklist_download") {
+      setConfirmError(null);
+      ok = await handleDownloadAction(pendingConfirm.item, "blocklist_and_research", {
+        onError: setConfirmError,
+      });
+    } else if (pendingConfirm.kind === "revert_mutation") {
+      ok = await handleRevertMutation(pendingConfirm.item, true);
+    }
+    if (ok) {
+      setPendingConfirm(null);
+      setConfirmError(null);
     }
   };
 
@@ -1232,7 +1278,10 @@ export default function AdminPage() {
                             <button
                               type="button"
                               disabled={busy}
-                              onClick={() => void handleApprovalDecision(item, "reject")}
+                              onClick={() => {
+                                setConfirmError(null);
+                                setPendingConfirm({ kind: "reject_approval", item });
+                              }}
                               aria-label={`${t("admin.ops.reject")} — ${item.title}`}
                               className="btn btn-sm btn-destructive gap-1.5"
                             >
@@ -1327,9 +1376,12 @@ export default function AdminPage() {
                             <button
                               type="button"
                               disabled={itemBusy}
-                              onClick={() => void handleDownloadAction(item, "blocklist_and_research")}
+                              onClick={() => {
+                                setConfirmError(null);
+                                setPendingConfirm({ kind: "blocklist_download", item, cleanTitle });
+                              }}
                               aria-label={`${t("admin.ops.blocklistAndResearch")} — ${cleanTitle}`}
-                              className="btn btn-sm btn-filled gap-1.5"
+                              className="btn btn-sm btn-destructive gap-1.5"
                             >
                               {blocklisting && <Spinner className="h-3.5 w-3.5" />}
                               <span>{t("admin.ops.blocklistAndResearch")}</span>
@@ -1651,7 +1703,10 @@ export default function AdminPage() {
                               <button
                                 type="button"
                                 disabled={revertingId === item.id}
-                                onClick={() => void handleRevertMutation(item)}
+                                onClick={() => {
+                                  setConfirmError(null);
+                                  setPendingConfirm({ kind: "revert_mutation", item });
+                                }}
                                 aria-label={`${t("admin.ops.revertTiming")} — ${mutationTitle}`}
                                 className="btn btn-sm btn-tinted gap-1.5"
                               >
@@ -2130,6 +2185,50 @@ export default function AdminPage() {
           </div>
         )}
       </div>
+
+      <ConfirmSheet
+        open={pendingConfirm !== null}
+        onClose={() => {
+          setPendingConfirm(null);
+          setConfirmError(null);
+        }}
+        title={
+          pendingConfirm?.kind === "reject_approval"
+            ? t("admin.ops.confirmRejectTitle")
+            : pendingConfirm?.kind === "blocklist_download"
+              ? t("admin.ops.confirmBlocklistTitle")
+              : t("admin.ops.confirmRevertTitle")
+        }
+        message={
+          pendingConfirm?.kind === "reject_approval"
+            ? t("admin.ops.confirmRejectMessage", { title: pendingConfirm.item.title })
+            : pendingConfirm?.kind === "blocklist_download"
+              ? t("admin.ops.confirmBlocklistMessage", { title: pendingConfirm.cleanTitle })
+              : pendingConfirm?.kind === "revert_mutation"
+                ? t("admin.ops.confirmRevertMessage", { title: pendingConfirm.item.title })
+                : undefined
+        }
+        confirmLabel={
+          pendingConfirm?.kind === "reject_approval"
+            ? t("admin.ops.confirmRejectAction")
+            : pendingConfirm?.kind === "blocklist_download"
+              ? t("admin.ops.confirmBlocklistAction")
+              : t("admin.ops.confirmRevertAction")
+        }
+        cancelLabel={t("common.cancel")}
+        busy={
+          pendingConfirm?.kind === "reject_approval"
+            ? decidingApprovalId === pendingConfirm.item.id
+            : pendingConfirm?.kind === "blocklist_download"
+              ? isDownloadActionBusy(pendingConfirm.item, "blocklist_and_research")
+              : pendingConfirm?.kind === "revert_mutation"
+                ? revertingId === pendingConfirm.item.id
+                : false
+        }
+        destructive
+        error={confirmError}
+        onConfirm={() => void handleConfirmAdminAction()}
+      />
 
       <Toast toast={toast} showDiagnostics onClose={() => setToast(null)} />
     </div>

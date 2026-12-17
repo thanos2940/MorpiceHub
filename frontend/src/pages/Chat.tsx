@@ -617,6 +617,15 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   } = useChatRequestLifecycle();
   const [conversationId, setConversationId] = useState<number | null>(null);
   const [history, setHistory] = useState<ChatHistoryItem[]>([]);
+  const historyRef = useRef<ChatHistoryItem[]>(history);
+  historyRef.current = history;
+  const pendingDeleteRef = useRef<{
+    item: ChatHistoryItem;
+    index: number;
+    wasActive: boolean;
+    previousMessages: ChatMessage[];
+    previousConversationId: number | null;
+  } | null>(null);
   const [showHistory, setShowHistory] = useState(false);
   const [hasOpenedHistory, setHasOpenedHistory] = useState(false);
   const [showPWABanner, setShowPWABanner] = useState(false);
@@ -804,7 +813,12 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const loadHistory = useCallback(async () => {
     try {
       const { conversations } = await api.conversations();
-      setHistory(conversations);
+      const pendingId = pendingDeleteRef.current?.item.id;
+      setHistory(
+        pendingId != null
+          ? conversations.filter((c) => c.id !== pendingId)
+          : conversations,
+      );
     } catch {
       /* history is a convenience; failing to load it is not worth surfacing */
     }
@@ -1666,23 +1680,118 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     isCurrentRequest,
   ]);
 
-  const removeConversation = useCallback(
-    async (id: number) => {
+  const commitConversationDelete = useCallback(
+    async (pending: NonNullable<typeof pendingDeleteRef.current>) => {
       try {
-        await api.deleteConversation(id);
-        if (id === conversationIdRef.current) startNewChat();
-        await loadHistory();
+        await api.deleteConversation(pending.item.id);
+        if (mountedRef.current) {
+          void loadHistory();
+        }
       } catch {
+        if (!mountedRef.current) return;
+        setHistory((prev) => {
+          if (prev.some((c) => c.id === pending.item.id)) return prev;
+          const next = [...prev];
+          next.splice(Math.min(pending.index, next.length), 0, pending.item);
+          return next;
+        });
         setToast({
-          id: `delete-chat-${id}-${Date.now()}`,
+          id: `delete-chat-${pending.item.id}-${Date.now()}`,
           type: "error",
           title: t("chat.deleteFailedTitle"),
           message: t("chat.deleteFailedMessage"),
         });
       }
     },
-    [loadHistory, startNewChat, t],
+    [loadHistory, t],
   );
+
+  const flushPendingDelete = useCallback(() => {
+    const pending = pendingDeleteRef.current;
+    if (!pending) return;
+    pendingDeleteRef.current = null;
+    void commitConversationDelete(pending);
+  }, [commitConversationDelete]);
+
+  const flushPendingDeleteRef = useRef(flushPendingDelete);
+  flushPendingDeleteRef.current = flushPendingDelete;
+
+  useEffect(() => {
+    if (!active) {
+      flushPendingDelete();
+      setToast((cur) => (cur?.onUndo ? null : cur));
+    }
+  }, [active, flushPendingDelete]);
+
+  useEffect(() => {
+    return () => {
+      flushPendingDeleteRef.current();
+    };
+  }, []);
+
+  const undoConversationDelete = useCallback((id: number) => {
+    const pending = pendingDeleteRef.current;
+    if (!pending || pending.item.id !== id) return;
+    pendingDeleteRef.current = null;
+    setHistory((prev) => {
+      if (prev.some((c) => c.id === pending.item.id)) return prev;
+      const next = [...prev];
+      next.splice(Math.min(pending.index, next.length), 0, pending.item);
+      return next;
+    });
+    if (
+      pending.wasActive &&
+      conversationIdRef.current === null &&
+      messagesRef.current.length === 0
+    ) {
+      conversationIdRef.current = pending.previousConversationId;
+      setConversationId(pending.previousConversationId);
+      setMessages(pending.previousMessages);
+    }
+    setToast(null);
+  }, []);
+
+  const removeConversation = useCallback(
+    (id: number) => {
+      if (pendingDeleteRef.current) {
+        if (pendingDeleteRef.current.item.id === id) return;
+        flushPendingDelete();
+      }
+      const currentHistory = historyRef.current;
+      const index = currentHistory.findIndex((c) => c.id === id);
+      if (index === -1) return;
+      const item = currentHistory[index];
+      const wasActive = id === conversationIdRef.current;
+      const previousMessages = wasActive ? [...messagesRef.current] : [];
+
+      pendingDeleteRef.current = {
+        item,
+        index,
+        wasActive,
+        previousMessages,
+        previousConversationId: wasActive ? id : null,
+      };
+
+      setHistory((prev) => prev.filter((c) => c.id !== id));
+      if (wasActive) startNewChat();
+
+      setToast({
+        id: `undo-chat-${id}-${Date.now()}`,
+        type: "info",
+        title: t("chat.deletedToastTitle"),
+        message: item.title,
+        durationMs: 5000,
+        undoLabel: t("common.undo"),
+        onUndo: () => undoConversationDelete(id),
+      });
+    },
+    [flushPendingDelete, startNewChat, t, undoConversationDelete],
+  );
+
+  const handleToastClose = useCallback(() => {
+    flushPendingDelete();
+    setToast(null);
+  }, [flushPendingDelete]);
 
   const resolveConfirmation = useCallback(
     async (messageId: string, token: string, ratingKey?: string) => {
@@ -2515,7 +2624,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       </div>
       {hasShownToast && (
         <Suspense fallback={null}>
-          <LazyToast toast={toast} onClose={() => setToast(null)} />
+          <LazyToast toast={toast} onClose={handleToastClose} />
         </Suspense>
       )}
     </div>
