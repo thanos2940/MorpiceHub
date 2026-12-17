@@ -829,11 +829,10 @@ describe("Search, subtitle lookup, closeSelection, and page polling abort lifecy
     assert.equal(toastCount, 0);
   });
 
-  it("verifies Admin.tsx, Requests.tsx, Subtitles.tsx, Status.tsx, and Chat.tsx wire AbortSignal and ignore abort errors", () => {
+  it("verifies Admin.tsx, Requests.tsx, Subtitles.tsx, and Chat.tsx wire AbortSignal and ignore abort errors", () => {
     const adminSrc = fs.readFileSync("./src/pages/Admin.tsx", "utf-8");
     const requestsSrc = fs.readFileSync("./src/pages/Requests.tsx", "utf-8");
     const subtitlesSrc = fs.readFileSync("./src/pages/Subtitles.tsx", "utf-8");
-    const statusSrc = fs.readFileSync("./src/pages/Status.tsx", "utf-8");
     const chatSrc = fs.readFileSync("./src/pages/Chat.tsx", "utf-8");
 
     // Admin.tsx
@@ -866,10 +865,6 @@ describe("Search, subtitle lookup, closeSelection, and page polling abort lifecy
     assert.match(subtitlesSrc, /const closeSelection = \(\) => \{\s*lookupAbortRef\.current\?\.abort\(\);/, "closeSelection must abort lookupAbortRef");
     assert.match(subtitlesSrc, /api\.mySubtitles\([\s\S]*?signal/, "Subtitles.tsx polling must forward signal to api.mySubtitles");
 
-    // Status.tsx
-    assert.ok(statusSrc.includes("isAbortError"), "Status.tsx must import/use isAbortError");
-    assert.match(statusSrc, /api\.serverStatus\(opts\)[\s\S]*?api\.adminOverview\(opts\)[\s\S]*?api\.adminDownloads\(opts\)/, "Status.tsx polling must forward opts with signal to all 3 endpoints");
-    assert.ok(statusSrc.includes("if (signal?.aborted) return;"), "Status.tsx must skip error-state updates when aborted");
 
     // Chat.tsx
     assert.ok(chatSrc.includes("isAbortError"), "Chat.tsx must import/use isAbortError");

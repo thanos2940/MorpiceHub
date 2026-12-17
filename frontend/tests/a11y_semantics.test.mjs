@@ -91,9 +91,9 @@ test("Heading levels are normalized with no skipped ranks and no headings in Toa
 });
 
 test("Status indicators pair non-color icons with localized screen-reader text in EN and EL", () => {
-  const status = readSrc("pages/Status.tsx");
-  assert.match(status, /status\.integrationState\./, "Status.tsx must use localized integrationState text");
-  assert.match(status, /<span className="sr-only"> — \{statusText\}<\/span>/, "Status.tsx must expose sr-only integration state");
+  const status = readSrc("pages/Admin.tsx");
+  assert.match(status, /status\.integrationState\./, "Admin.tsx Server & Streams must use localized integrationState text");
+  assert.match(status, /<span className="sr-only"> — \{statusText\}<\/span>/, "Admin.tsx Server & Streams must expose sr-only integration state");
 
   const admin = readSrc("pages/Admin.tsx");
   assert.match(admin, /admin\.linkedState\.linked/, "Admin.tsx must use localized linkedState text");

@@ -422,8 +422,8 @@ describe("download remediation deduplication guards", () => {
     assert.deepEqual(callers, ["hooks/useDownloadRemediation.ts"]);
   });
 
-  it("ensures Admin.tsx and Status.tsx contain no inline eligibility or action key logic", () => {
-    for (const rel of ["pages/Admin.tsx", "pages/Status.tsx"]) {
+  it("ensures Admin.tsx contains no inline eligibility or action key logic", () => {
+    for (const rel of ["pages/Admin.tsx"]) {
       const content = fs.readFileSync(path.join(srcRoot, rel), "utf8");
       assert.doesNotMatch(content, /\bconst\s+canBlocklist\b/, `${rel} should not define inline canBlocklist`);
       assert.doesNotMatch(content, /\bconst\s+canResume\b/, `${rel} should not define inline canResume`);

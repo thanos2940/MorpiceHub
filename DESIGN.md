@@ -81,9 +81,8 @@ Core views (`frontend/src/pages/`):
 - **Chat (`Chat.tsx`)**: Streaming AI Concierge for media requests, playback troubleshooting, and subtitle help.
 - **Requests (`Requests.tsx`)**: Plex Watchlist / Pulsarr request tracking, live download telemetry, selective kickstart ("Search Now / Nudge"), and Discover search.
 - **Subtitles (`Subtitles.tsx`)**: On-demand Greek subtitle translation status via Omnisub.
-- **Status (`Status.tsx`)**: Live server health, active streams, and "Leaving Soon" items.
 - **Guides (`Guides.tsx`)**: Setup & playback guides with device mockups.
-- **Admin (`Admin.tsx`)**: Owner-only escalations, user management, approvals, downloads remediation, and diagnostics.
+- **Admin (`Admin.tsx`)**: Owner-only workspace in three groups — *Inbox* (escalations, approvals, requests), *Live server* (Server & Streams, downloads, integrations) and *Governance* (users, quotas, reverts). Server & Streams is the old Status page (`/status` redirects to `/admin?tab=streams`): a health hero (`role="alert"` only for outages; amber for maintenance and heavy load), service chips with sr-only state text, load stat cards, storage, and per-service Arr health with an error fallback. On desktop the sections live in the sidebar (`SidebarSlot`). On phones they collapse into one compact picker: a group eyebrow and the current section title with a chevron, over a transparent native `<select>` (one `<optgroup>` per group, counts in option text). The section's content therefore starts on the first screen, and an amber dot on the chevron flags escalations, approvals or stuck downloads waiting in another section.
 
 ---
 

@@ -123,7 +123,7 @@ export function SearchRowsSkeleton({ count = 4 }: { count?: number }) {
 }
 
 /**
- * Matches Status page's health summary card above the 2x2 mobile / 4-column desktop StatCard grid.
+ * Matches Admin's Server & Streams health summary card above the 2x2 mobile / 4-column desktop StatCard grid.
  */
 export function StatusGridSkeleton() {
   const { t } = useTranslation();

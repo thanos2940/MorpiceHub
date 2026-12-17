@@ -49,7 +49,7 @@ test("Owner navigation consolidates to one Admin entry and redirects /status to 
   );
 });
 
-test("Admin.tsx renders grouped SidebarSlot navigation, mobile wrapping selector, and removes KPI cards & scrollbar-none strip", () => {
+test("Admin.tsx renders grouped SidebarSlot navigation, compact mobile picker, and removes KPI cards & scrollbar-none strip", () => {
   const admin = readSrc("pages/Admin.tsx");
 
   assert.match(admin, /<SidebarSlot>/, "Admin.tsx must render grouped desktop sections via SidebarSlot");
@@ -91,16 +91,28 @@ test("Admin.tsx renders grouped SidebarSlot navigation, mobile wrapping selector
     assert.ok(admin.includes(groupKey), `Admin.tsx must render localized group header ${groupKey}`);
   }
 
-  // Mobile selector wraps below lg.
+  // Below lg the section switcher is one compact control: the current section's
+  // title doubles as a native <select> grouped by <optgroup>, so the picker never
+  // pushes the section's content below the first phone screen.
   assert.match(
     admin,
-    /className="mt-4 space-y-3 lg:hidden"/,
-    "Admin.tsx must render a mobile grouped selector below lg",
+    /<h2\s+id=\{`admin-tab-\$\{tab\}`\}/,
+    "Mobile picker heading must label the tabpanel",
   );
   assert.match(
     admin,
-    /className="flex flex-wrap gap-2"/,
-    "Mobile grouped selector must wrap pills without horizontal overflow",
+    /<select\s+aria-label=\{t\("admin\.tabsAria"\)\}\s+value=\{tab\}/,
+    "Mobile picker must be a labelled native select bound to the active tab",
+  );
+  assert.match(
+    admin,
+    /<optgroup key=\{group\.id\} label=\{group\.label\}>/,
+    "Mobile picker options must be grouped by section group",
+  );
+  assert.doesNotMatch(
+    admin,
+    /className="mt-4 space-y-3 lg:hidden"/,
+    "The tall wrapping pill selector must not return on mobile",
   );
 });
 
