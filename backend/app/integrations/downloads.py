@@ -752,6 +752,152 @@ async def get_filtered_download_telemetry(
     return result
 
 
+async def get_admin_stuck_downloads_summary() -> dict[str, Any]:
+    """Count stuck downloads for admin overview without full payload assembly.
+
+    Skips per-user tag lookups (admins see all queue records), avoids fetching
+    seeding torrents from qBittorrent by requesting only queue infohashes (plus
+    non-seeding downloading torrents when any queue record lacks a hash), and
+    counts stuck groups directly without building or sorting download dicts.
+    """
+    qb_configured = qbittorrent.configured
+    radarr_configured = radarr.configured
+    sonarr_configured = sonarr.configured
+
+    if not qb_configured and not radarr_configured and not sonarr_configured:
+        return {"stuck_count": 0, "degraded": {}}
+
+    # --- qBittorrent-only mode (neither Radarr nor Sonarr configured) --------
+    if not radarr_configured and not sonarr_configured:
+        try:
+            torrents = await qbittorrent.get_torrents_summary(filter_status="downloading")
+        except IntegrationError as exc:
+            log.warning("qBittorrent unavailable during stuck download count: %s", exc)
+            return {
+                "stuck_count": 0,
+                "degraded": {"qbittorrent": sanitize_error_message(exc)},
+            }
+        stuck_count = sum(
+            1
+            for torrent in torrents
+            if diagnose(identity=torrent.get("hash") or torrent["name"], torrent=torrent)
+        )
+        return {"stuck_count": stuck_count, "degraded": {}}
+
+    # --- Fetch *arr queues (no tag lookups) and lightweight qBittorrent status
+    async def _empty_list() -> list[dict]:
+        return []
+
+    async def _empty_dict() -> dict:
+        return {}
+
+    transfer_res, radarr_res, sonarr_res = await asyncio.gather(
+        qbittorrent.get_transfer_info() if qb_configured else _empty_dict(),
+        radarr.get_queue() if radarr_configured else _empty_list(),
+        sonarr.get_queue() if sonarr_configured else _empty_list(),
+        return_exceptions=True,
+    )
+
+    degraded: dict[str, str] = {}
+
+    if qb_configured:
+        if isinstance(transfer_res, IntegrationError):
+            log.warning(
+                "qBittorrent unavailable during stuck download count: %s", transfer_res
+            )
+            degraded["qbittorrent"] = sanitize_error_message(transfer_res)
+        elif isinstance(transfer_res, Exception):
+            raise transfer_res
+
+    radarr_queue: list[dict] = []
+    if isinstance(radarr_res, IntegrationError):
+        log.warning("Radarr unavailable during stuck download count: %s", radarr_res)
+        degraded["radarr"] = sanitize_error_message(radarr_res)
+    elif isinstance(radarr_res, Exception):
+        raise radarr_res
+    else:
+        radarr_queue = list(radarr_res or [])
+
+    sonarr_queue: list[dict] = []
+    if isinstance(sonarr_res, IntegrationError):
+        log.warning("Sonarr unavailable during stuck download count: %s", sonarr_res)
+        degraded["sonarr"] = sanitize_error_message(sonarr_res)
+    elif isinstance(sonarr_res, Exception):
+        raise sonarr_res
+    else:
+        sonarr_queue = list(sonarr_res or [])
+
+    queue_records: list[tuple[dict, str]] = []
+    for records, media_type in ((radarr_queue, "movie"), (sonarr_queue, "show")):
+        for record in records:
+            if isinstance(record, dict):
+                queue_records.append((record, media_type))
+
+    if not queue_records:
+        return {"stuck_count": 0, "degraded": degraded}
+
+    # --- Fetch only matching queue hashes (plus active torrents if hashless) -
+    torrents: list[dict[str, Any]] = []
+    if qb_configured and "qbittorrent" not in degraded:
+        queue_hashes: set[str] = set()
+        has_hashless = False
+        for record, _ in queue_records:
+            download_id = str(record.get("downloadId") or "").strip().lower()
+            if download_id:
+                queue_hashes.add(download_id)
+            else:
+                has_hashless = True
+
+        try:
+            if queue_hashes and has_hashless:
+                by_hash, active = await asyncio.gather(
+                    qbittorrent.get_torrents_summary(hashes=queue_hashes),
+                    qbittorrent.get_torrents_summary(filter_status="downloading"),
+                )
+                seen_hashes: set[str] = set()
+                for torrent in (*by_hash, *active):
+                    h = str(torrent.get("hash") or "").strip().lower()
+                    if h:
+                        if h in seen_hashes:
+                            continue
+                        seen_hashes.add(h)
+                    torrents.append(torrent)
+            elif queue_hashes:
+                torrents = await qbittorrent.get_torrents_summary(hashes=queue_hashes)
+            else:
+                torrents = await qbittorrent.get_torrents_summary(filter_status="downloading")
+        except IntegrationError as exc:
+            log.warning(
+                "qBittorrent unavailable, falling back to *arr queues only: %s", exc
+            )
+            degraded["qbittorrent"] = sanitize_error_message(exc)
+
+    torrent_index = _TorrentIndex(torrents)
+
+    # --- Group queue records and count stuck groups --------------------------
+    groups: dict[str, dict[str, Any]] = {}
+    for record, media_type in queue_records:
+        torrent = torrent_index.match(record)
+        if torrent and torrent.get("hash"):
+            key = torrent["hash"].lower()
+        else:
+            fallback_title = clean_torrent_name(str(record.get("title") or ""))
+            key = f"{media_type}:{_norm_key(record.get('title') or fallback_title)}"
+
+        group = groups.setdefault(key, {"records": [], "torrent": torrent})
+        group["records"].append(record)
+        if group["torrent"] is None and torrent is not None:
+            group["torrent"] = torrent
+
+    stuck_count = 0
+    for key, group in groups.items():
+        representative = select_worst_arr_record(group["records"])
+        if diagnose(identity=key, torrent=group["torrent"], arr_record=representative):
+            stuck_count += 1
+
+    return {"stuck_count": stuck_count, "degraded": degraded}
+
+
 async def find_user_download(
     user: User,
     query: str,

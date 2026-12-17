@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from app.config import settings
 from app.integrations.base import (
+    TTL_LIVE,
     TTL_METADATA,
     TTL_QUERY,
     IntegrationError,
@@ -275,6 +276,7 @@ class PulsarrClient(ServiceClient):
             )
         return pending
 
+    @async_ttl_cache(ttl=TTL_LIVE)
     async def get_approval_stats(self) -> dict[str, Any]:
         """Fetch summary approval statistics from Pulsarr."""
         if not self.configured:

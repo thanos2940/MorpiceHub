@@ -9,11 +9,11 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Body, Depends, HTTPException, status
 from pydantic import BaseModel, Field
-from sqlmodel import Session, col, desc, select
+from sqlmodel import Session, col, desc, func, select
 
 from app import push, subtitles, updater
 from app.auth.deps import require_admin
-from app.db import get_session
+from app.db import engine, get_session
 from app.integrations import onboarding
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
@@ -21,7 +21,10 @@ from app.integrations.base import (
     sanitize_error_message,
     set_service_maintenance,
 )
-from app.integrations.downloads import get_filtered_download_telemetry
+from app.integrations.downloads import (
+    get_admin_stuck_downloads_summary,
+    get_filtered_download_telemetry,
+)
 from app.integrations.omnisub import OmnisubError, omnisub
 from app.integrations.pulsarr import pulsarr
 from app.integrations.qbittorrent import qbittorrent
@@ -376,26 +379,67 @@ async def _empty_dict() -> dict:
     return {}
 
 
+def _extract_pending_approval_count(stats: Any) -> int | None:
+    """Extract a numeric pending-approval count from Pulsarr /v1/approval/stats."""
+    if not isinstance(stats, dict):
+        return None
+    candidates: list[dict[str, Any]] = [stats]
+    for nested_key in ("stats", "data", "counts", "summary"):
+        nested = stats.get(nested_key)
+        if isinstance(nested, dict):
+            candidates.append(nested)
+    for mapping in candidates:
+        for key in ("pending", "pendingCount", "pending_count", "totalPending", "total_pending"):
+            val = mapping.get(key)
+            if isinstance(val, bool) or val is None:
+                continue
+            if isinstance(val, int) and val >= 0:
+                return val
+            if isinstance(val, float) and val.is_integer() and val >= 0:
+                return int(val)
+            if isinstance(val, str):
+                text = val.strip()
+                if text.isdigit():
+                    return int(text)
+    return None
+
+
+async def _fetch_pending_approvals_count() -> int:
+    """Fetch pending approval count via /v1/approval/stats with full-list fallback."""
+    if not pulsarr.configured:
+        return 0
+    stats = await pulsarr.get_approval_stats()
+    count = _extract_pending_approval_count(stats)
+    if count is not None:
+        return count
+    pending = await pulsarr.get_all_pending_approvals()
+    return len(pending) if isinstance(pending, list) else 0
+
+
 @router.get("/overview")
 async def admin_overview(
-    admin: User = Depends(require_admin),
-    session: Session = Depends(get_session),
+    _: User = Depends(require_admin),
 ) -> dict[str, Any]:
     """Unified Owner Ops summary: escalations, approvals, downloads, streams, health, disks."""
-    open_escalations = len(
-        session.exec(
-            select(Escalation.id).where(Escalation.status == EscalationStatus.OPEN)
-        ).all()
-    )
-    unresolved_escalations = len(
-        session.exec(
-            select(Escalation.id).where(Escalation.status != EscalationStatus.RESOLVED)
-        ).all()
-    )
+    with Session(engine) as session:
+        open_escalations = int(
+            session.exec(
+                select(func.count())
+                .select_from(Escalation)
+                .where(Escalation.status == EscalationStatus.OPEN)
+            ).one()
+        )
+        unresolved_escalations = int(
+            session.exec(
+                select(func.count())
+                .select_from(Escalation)
+                .where(Escalation.status != EscalationStatus.RESOLVED)
+            ).one()
+        )
 
     approvals_res, downloads_res, activity_res, services_res, arr_health_res = await asyncio.gather(
-        pulsarr.get_all_pending_approvals() if pulsarr.configured else _empty_list(),
-        get_filtered_download_telemetry(admin)
+        _fetch_pending_approvals_count(),
+        get_admin_stuck_downloads_summary()
         if (qbittorrent.configured or radarr.configured or sonarr.configured)
         else _empty_dict(),
         tautulli.get_activity() if tautulli.configured else _empty_dict(),
@@ -442,7 +486,11 @@ async def admin_overview(
         for src, err_msg in arr_health_res["degraded"].items():
             degraded.setdefault(str(src), sanitize_error_message(err_msg))
 
-    pending_approvals = len(approvals_res) if isinstance(approvals_res, list) else 0
+    pending_approvals = (
+        approvals_res
+        if isinstance(approvals_res, int) and not isinstance(approvals_res, bool)
+        else 0
+    )
     stuck_downloads = (
         int(downloads_res.get("stuck_count") or 0)
         if isinstance(downloads_res, dict)
@@ -459,7 +507,7 @@ async def admin_overview(
         if isinstance(arr_health_res, dict)
         else {"radarr": [], "sonarr": [], "degraded": {}}
     )
-    disks = get_disk_metrics()
+    disks = await asyncio.to_thread(get_disk_metrics)
 
     return {
         "open_escalations": open_escalations,

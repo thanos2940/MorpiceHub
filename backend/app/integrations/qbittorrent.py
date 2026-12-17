@@ -392,11 +392,17 @@ class QBittorrentClient(ServiceClient):
         return data if isinstance(data, dict) else {}
 
     @async_ttl_cache(ttl=TTL_LIVE)
-    async def get_torrents(self, filter_status: str | None = None) -> list[dict]:
-        """Fetch torrents list, optionally filtered (e.g. 'downloading', 'all')."""
-        params = {}
+    async def get_torrents(
+        self,
+        filter_status: str | None = None,
+        hashes: tuple[str, ...] | None = None,
+    ) -> list[dict]:
+        """Fetch torrents list, optionally filtered by status and/or infohashes."""
+        params: dict[str, str] = {}
         if filter_status:
             params["filter"] = filter_status
+        if hashes:
+            params["hashes"] = "|".join(hashes)
         data = await self.request_qb("GET", "/api/v2/torrents/info", params=params)
         return data if isinstance(data, list) else []
 
@@ -483,6 +489,24 @@ class QBittorrentClient(ServiceClient):
             "connection_status": str(transfer.get("connection_status") or "unknown"),
             "downloads": active_downloads,
         }
+
+    async def get_torrents_summary(
+        self,
+        *,
+        filter_status: str | None = None,
+        hashes: list[str] | tuple[str, ...] | set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return parsed torrents filtered by status and/or infohashes."""
+        norm_hashes: tuple[str, ...] | None = None
+        if hashes is not None:
+            cleaned = sorted(
+                {str(h).strip().lower() for h in hashes if str(h or "").strip()}
+            )
+            if not cleaned:
+                return []
+            norm_hashes = tuple(cleaned)
+        raw = await self.get_torrents(filter_status=filter_status, hashes=norm_hashes)
+        return [self._parse_torrent(t) for t in raw if isinstance(t, dict)]
 
     async def get_all_torrents_summary(self) -> list[dict[str, Any]]:
         """Return all torrents (active and completed) parsed.
