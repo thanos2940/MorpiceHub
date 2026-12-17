@@ -15,7 +15,7 @@ from app.auth.deps import require_admin
 from app.db import get_session
 from app.errors import StructuredHTTPException
 from app.integrations import onboarding
-from app.integrations.base import IntegrationError, set_service_maintenance
+from app.integrations.base import IntegrationError, ServiceMaintenanceError, set_service_maintenance
 from app.integrations.pulsarr import pulsarr
 from app.models import (
     Escalation,
@@ -52,13 +52,20 @@ _ERROR_STATUS_MAP = {
 }
 
 
+def _upstream_error_code(exc: BaseException | None, default_code: str) -> str:
+    """Report maintenance-mode pauses with their own code instead of a generic failure."""
+    if isinstance(exc, ServiceMaintenanceError):
+        return "service_in_maintenance"
+    return default_code
+
+
 def _raise_http_error(exc: AdminOpsError, log_context: str | None = None) -> NoReturn:
     if log_context and (exc.cause is not None or exc.category == "upstream"):
         log.warning("%s: %s", log_context, exc.cause or exc.message)
     code = _ERROR_STATUS_MAP.get(exc.category, status.HTTP_502_BAD_GATEWAY)
     raise StructuredHTTPException(
         status_code=code,
-        error_code=exc.error_code or "error",
+        error_code=_upstream_error_code(exc.cause, exc.error_code or "error"),
         detail=exc.public_message,
     ) from (exc.cause or exc)
 
@@ -271,7 +278,7 @@ async def pulsarr_spec(_: User = Depends(require_admin)) -> dict:
         log.warning("Pulsarr OpenAPI lookup failed: %s", exc)
         raise StructuredHTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            error_code="pulsarr_spec_failed",
+            error_code=_upstream_error_code(exc, "pulsarr_spec_failed"),
             detail=exc.public_message,
         ) from exc
 
@@ -287,7 +294,7 @@ async def plex_libraries(_: User = Depends(require_admin)) -> dict:
         log.warning("Plex library listing failed: %s", exc)
         raise StructuredHTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            error_code="plex_libraries_failed",
+            error_code=_upstream_error_code(exc, "plex_libraries_failed"),
             detail=exc.public_message,
         ) from exc
     return {
@@ -508,7 +515,11 @@ async def admin_approve_request(
     except IntegrationError as exc:
         log.warning("Admin approve request %s failed: %s", request_id, exc)
         code = status.HTTP_404_NOT_FOUND if exc.status_code == 404 else status.HTTP_502_BAD_GATEWAY
-        err_code = "approval_not_found" if exc.status_code == 404 else "approval_action_failed"
+        err_code = (
+            "approval_not_found"
+            if exc.status_code == 404
+            else _upstream_error_code(exc, "approval_action_failed")
+        )
         raise StructuredHTTPException(
             status_code=code,
             error_code=err_code,
@@ -536,7 +547,11 @@ async def admin_reject_request(
     except IntegrationError as exc:
         log.warning("Admin reject request %s failed: %s", request_id, exc)
         code = status.HTTP_404_NOT_FOUND if exc.status_code == 404 else status.HTTP_502_BAD_GATEWAY
-        err_code = "approval_not_found" if exc.status_code == 404 else "approval_action_failed"
+        err_code = (
+            "approval_not_found"
+            if exc.status_code == 404
+            else _upstream_error_code(exc, "approval_action_failed")
+        )
         raise StructuredHTTPException(
             status_code=code,
             error_code=err_code,

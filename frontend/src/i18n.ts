@@ -687,6 +687,7 @@ export const en = {
     escalateSummary: "I followed the «{{guide}}» guide on {{device}} and still need help.",
     loadFailed: "Couldn't load this guide. Check your connection and try again.",
     mockupLoadFailed: "Couldn't load the visual preview.",
+    loadingPreview: "Loading preview",
   },
   triage: {
     whyTranscodingPrompt: "Why is my current video transcoding?",
@@ -760,6 +761,12 @@ export const en = {
       breakerResetClosed: "{{service}} circuit breaker reset",
       breakerResetUnreachable: "{{service}} circuit reset, still unreachable",
       breakerResetError: "Could not reset circuit breaker for {{service}}.",
+      errors: {
+        maintenance_mode: "Paused in maintenance mode.",
+        http_error: "The service returned an error response.",
+        http_error_status: "The service returned HTTP {{code}}.",
+        unreachable: "Could not reach this service.",
+      },
     },
     lastSeen: "Last seen",
     linkedState: {
@@ -792,6 +799,7 @@ export const en = {
     errors: {
       admin_required: "Admin access is required for this action.",
       escalation_not_found: "That escalation report could not be found.",
+      service_in_maintenance: "That service is currently paused in maintenance mode.",
       escalation_id_required: "The escalation ID is missing.",
       invalid_escalation_status: "The selected escalation status is invalid.",
       user_not_found: "That user could not be found.",
@@ -897,7 +905,10 @@ export const en = {
         maintainerr_rescue: "Keep media",
         auto_search: "Auto search",
         kickstart: "Search dispatch",
+        integration_maintenance: "Maintenance mode",
       },
+      maintenanceEnabledTitle: "{{service}} maintenance enabled",
+      maintenanceDisabledTitle: "{{service}} maintenance disabled",
       timingOffset: "Offset: {{offset}} ms",
       revertedMeta: "Reverted by {{user}} · {{date}}",
       revertTiming: "Revert Timing",
@@ -1887,6 +1898,7 @@ export const el: typeof en = {
     escalateSummary: "Ακολούθησα τον οδηγό «{{guide}}» σε {{device}} και χρειάζομαι ακόμη βοήθεια.",
     loadFailed: "Δεν ήταν δυνατή η φόρτωση του οδηγού. Έλεγξε τη σύνδεσή σου και δοκίμασε ξανά.",
     mockupLoadFailed: "Δεν ήταν δυνατή η φόρτωση της προεπισκόπησης.",
+    loadingPreview: "Φόρτωση προεπισκόπησης",
   },
   triage: {
     whyTranscodingPrompt: "Γιατί κολλάει το βίντεο που βλέπω τώρα;",
@@ -1960,6 +1972,12 @@ export const el: typeof en = {
       breakerResetClosed: "Το κύκλωμα του {{service}} επαναφέρθηκε",
       breakerResetUnreachable: "Το κύκλωμα του {{service}} επαναφέρθηκε, αλλά παραμένει μη προσβάσιμο",
       breakerResetError: "Αποτυχία επαναφοράς κυκλώματος για {{service}}.",
+      errors: {
+        maintenance_mode: "Η υπηρεσία βρίσκεται σε λειτουργία συντήρησης.",
+        http_error: "Η υπηρεσία επέστρεψε σφάλμα.",
+        http_error_status: "Η υπηρεσία επέστρεψε HTTP {{code}}.",
+        unreachable: "Δεν ήταν δυνατή η επικοινωνία με την υπηρεσία.",
+      },
     },
     lastSeen: "Τελευταία είσοδος",
     linkedState: {
@@ -1992,6 +2010,7 @@ export const el: typeof en = {
     errors: {
       admin_required: "Απαιτούνται δικαιώματα διαχειριστή για αυτή την ενέργεια.",
       escalation_not_found: "Αυτή η αναφορά δεν βρέθηκε.",
+      service_in_maintenance: "Η υπηρεσία βρίσκεται σε λειτουργία συντήρησης.",
       escalation_id_required: "Λείπει το αναγνωριστικό της αναφοράς.",
       invalid_escalation_status: "Η επιλεγμένη κατάσταση αναφοράς δεν είναι έγκυρη.",
       user_not_found: "Ο χρήστης δεν βρέθηκε.",
@@ -2097,7 +2116,10 @@ export const el: typeof en = {
         maintainerr_rescue: "Διατήρηση τίτλου",
         auto_search: "Αυτόματη αναζήτηση",
         kickstart: "Αποστολή αναζήτησης",
+        integration_maintenance: "Λειτουργία συντήρησης",
       },
+      maintenanceEnabledTitle: "Ενεργοποιήθηκε η συντήρηση για {{service}}",
+      maintenanceDisabledTitle: "Απενεργοποιήθηκε η συντήρηση για {{service}}",
       timingOffset: "Μετατόπιση: {{offset}} ms",
       revertedMeta: "Επαναφέρθηκε από {{user}} · {{date}}",
       revertTiming: "Επαναφορά συγχρονισμού",

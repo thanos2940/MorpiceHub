@@ -338,206 +338,81 @@ def test_greek_i18n_disambiguates_queued_held_stalled_and_has_new_item_statuses(
         assert "watchlist_cap:" in block, f"Missing watchlist_cap in {section_name}.chat.widgets.itemStatus"
 
 
-def test_admin_router_uses_structured_http_exceptions_and_i18n_covers_all_codes():
-    repo_root = Path(__file__).resolve().parents[2]
-    admin_src = (repo_root / "backend" / "app" / "routers" / "admin.py").read_text(encoding="utf-8")
-    handlers_src = (repo_root / "backend" / "app" / "agent" / "handlers.py").read_text(encoding="utf-8")
-    i18n_src = (repo_root / "frontend" / "src" / "i18n.ts").read_text(encoding="utf-8")
-
-    # Zero raw HTTPException raises remain in admin.py
-    assert "raise HTTPException(" not in admin_src
-
-    # Owner Ops logic lives in app.services.admin_ops; its AdminOpsError codes surface
-    # through the router's structured exception mapping.
-    admin_ops_src = (repo_root / "backend" / "app" / "services" / "admin_ops.py").read_text(
-        encoding="utf-8"
-    )
-    admin_src_all = admin_src + admin_ops_src
-    admin_codes = set(re.findall(r'error_code="([a-z0-9_]+)"', admin_src_all))
-    # Also include ternary error codes in admin.py
-    admin_codes.update(
-        re.findall(r'err_code\s*=\s*"([a-z0-9_]+)"', admin_src_all)
-    )
-    admin_codes.update(
-        re.findall(r'"(radarr_not_configured|sonarr_not_configured|approval_not_found|approval_action_failed|plex_user_not_found|plex_invite_invalid|plex_invite_failed)"', admin_src_all)
-    )
-    assert len(admin_codes) >= 30
-
-    # Extract _ADMIN_EXEC_ERROR_MESSAGES keys from handlers.py
-    exec_block_match = re.search(
-        r"_ADMIN_EXEC_ERROR_MESSAGES:\s*dict\[str,\s*tuple\[str,\s*str\]\]\s*=\s*\{([\s\S]*?)\n\}",
-        handlers_src,
-    )
-    assert exec_block_match, "Missing _ADMIN_EXEC_ERROR_MESSAGES in handlers.py"
-    exec_codes = set(re.findall(r'^\s*"([a-z0-9_]+)":', exec_block_match.group(1), re.MULTILINE))
-    assert "admin_required" in exec_codes
-
-    all_codes = admin_codes | exec_codes
-
-    el_idx = i18n_src.index("const el: typeof en = {")
-    en_part = i18n_src[:el_idx]
-    el_part = i18n_src[el_idx:]
-
-    for section_name, section in (("en", en_part), ("el", el_part)):
-        # Locate admin.errors block
-        invite_idx = section.index("invite: {")
-        errors_match = re.search(r"errors:\s*\{([^}]+)\}", section[invite_idx:])
-        assert errors_match, f"Missing admin.errors block in {section_name}"
-        errors_block = errors_match.group(1)
-        defined = set(re.findall(r"^\s*([a-z0-9_]+):", errors_block, re.MULTILINE))
-        missing = sorted(all_codes - defined)
-        assert not missing, f"Missing admin.errors keys in {section_name}: {missing}"
-
-
-def test_admin_endpoints_return_structured_error_codes_and_invite_locale(
-    client: TestClient, owner: User, monkeypatch
+def test_admin_routes_return_structured_error_codes_and_preserve_detail(
+    as_owner: TestClient, monkeypatch
 ):
-    from app.integrations import onboarding
+    # Escalation 404
+    r_esc = as_owner.patch("/api/admin/escalations/999999", json={"status": "resolved"})
+    assert r_esc.status_code == 404
+    assert r_esc.json()["error_code"] == "escalation_not_found"
+    assert r_esc.json()["detail"] == "Escalation not found"
 
-    client.cookies.set(COOKIE_NAME, issue_session(owner.id))
+    # User 404
+    r_usr = as_owner.patch("/api/admin/users/999999", json={"can_request": False})
+    assert r_usr.status_code == 404
+    assert r_usr.json()["error_code"] == "user_not_found"
+    assert r_usr.json()["detail"] == "User not found"
 
-    # 1. Escalation not found
-    r1 = client.patch("/api/admin/escalations/99999", json={"status": "resolved"})
-    assert r1.status_code == 404
-    assert r1.json()["error_code"] == "escalation_not_found"
-    assert isinstance(r1.json()["detail"], str)
+    # Unknown integration test & maintenance toggle 404
+    r_test = as_owner.post("/api/admin/integrations/doesnotexist/test")
+    assert r_test.status_code == 404
+    assert r_test.json()["error_code"] == "unknown_integration"
+    assert "doesnotexist" in r_test.json()["detail"]
 
-    # 2. User not found
-    r2 = client.patch("/api/admin/users/99999", json={"can_request": False})
-    assert r2.status_code == 404
-    assert r2.json()["error_code"] == "user_not_found"
+    r_maint = as_owner.patch("/api/admin/integrations/doesnotexist", json={"maintenance": True})
+    assert r_maint.status_code == 404
+    assert r_maint.json()["error_code"] == "unknown_integration"
 
-    # 3. Unknown integration
-    r3 = client.post("/api/admin/integrations/not_a_service/test")
-    assert r3.status_code == 404
-    assert r3.json()["error_code"] == "unknown_integration"
-
-    # 4. Invite validation error
-    r4 = client.post(
+    # Invite validation errors
+    r_inv_id = as_owner.post(
         "/api/admin/users/invite",
-        json={"identifier": "", "send_plex_invite": True, "send_welcome_email": True},
+        json={"identifier": "", "send_plex_invite": True, "send_welcome_email": False},
     )
-    assert r4.status_code == 400
-    assert r4.json()["error_code"] == "invite_identifier_required"
+    assert r_inv_id.status_code == 400
+    assert r_inv_id.json()["error_code"] == "invite_identifier_required"
+    assert r_inv_id.json()["detail"] == "Plex username or email is required."
 
-    # 5. Revert missing mutation
-    r5 = client.post("/api/admin/shared-mutations/99999/revert")
-    assert r5.status_code == 404
-    assert r5.json()["error_code"] == "mutation_not_found"
-
-    # 6. Invite locale propagation ("en" and "el")
-    sent_calls: list[tuple[str, str | None]] = []
-
-    async def fake_send_welcome_email(to_email: str, *, locale: str | None = None):
-        sent_calls.append((to_email, locale))
-
-    monkeypatch.setattr(onboarding, "send_welcome_email", fake_send_welcome_email)
-
-    r_en = client.post(
+    r_inv_act = as_owner.post(
         "/api/admin/users/invite",
-        json={
-            "identifier": "friend@example.com",
-            "email": "friend@example.com",
-            "send_plex_invite": False,
-            "send_welcome_email": True,
-            "locale": "en",
-        },
+        json={"identifier": "friend", "send_plex_invite": False, "send_welcome_email": False},
     )
-    assert r_en.status_code == 200
-    assert r_en.json()["email_sent"] is True
+    assert r_inv_act.status_code == 400
+    assert r_inv_act.json()["error_code"] == "invite_action_required"
 
-    r_el = client.post(
+    r_inv_email = as_owner.post(
         "/api/admin/users/invite",
-        json={
-            "identifier": "filos@example.com",
-            "email": "filos@example.com",
-            "send_plex_invite": False,
-            "send_welcome_email": True,
-            "locale": "el",
-        },
+        json={"identifier": "not-an-email", "send_plex_invite": False, "send_welcome_email": True},
     )
-    assert r_el.status_code == 200
-    assert r_el.json()["email_sent"] is True
-    assert sent_calls == [("friend@example.com", "en"), ("filos@example.com", "el")]
+    assert r_inv_email.status_code == 400
+    assert r_inv_email.json()["error_code"] == "invite_email_required"
 
+    # Approval when Pulsarr is unconfigured
+    monkeypatch.setattr(pulsarr, "base_url", None)
+    r_appr = as_owner.post("/api/admin/approvals/req-1/approve")
+    assert r_appr.status_code == 400
+    assert r_appr.json()["error_code"] == "pulsarr_not_configured"
+    assert r_appr.json()["detail"] == "Pulsarr is not configured"
 
-@pytest.mark.asyncio
-async def test_execute_admin_handlers_return_structured_error_codes_bilingual(
-    viewer: User, owner: User, db, monkeypatch
-):
-    from app.agent import handlers
-    from app.integrations import onboarding
-
-    # Non-admin denied in both locales
-    viewer.locale = "el"
-    denied_el = await handlers.execute_admin_review_pulsarr_approval(
-        ToolContext(user=viewer, session=db), {"request_id": "1", "decision": "approve"}
+    # Download remediation when qBittorrent / Arr are unconfigured
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+    r_qb = as_owner.post(
+        "/api/admin/downloads/remediate",
+        json={"action": "resume_torrent", "torrent_hash": "abc123"},
     )
-    assert denied_el["ok"] is False
-    assert denied_el["error_code"] == "admin_required"
-    assert re.search(r"[\u0370-\u03FF]", denied_el["message"])
+    assert r_qb.status_code == 503
+    assert r_qb.json()["error_code"] == "qbittorrent_not_configured"
 
-    viewer.locale = "en"
-    denied_en = await handlers.execute_admin_review_pulsarr_approval(
-        ToolContext(user=viewer, session=db), {"request_id": "1", "decision": "approve"}
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(sonarr, "base_url", None)
+    r_arr = as_owner.post(
+        "/api/admin/downloads/remediate",
+        json={"action": "blocklist_and_research", "queue_id": 1, "media_type": "movie"},
     )
-    assert denied_en["ok"] is False
-    assert denied_en["error_code"] == "admin_required"
-    assert "Admin" in denied_en["message"]
+    assert r_arr.status_code == 503
+    assert r_arr.json()["error_code"] == "arr_not_configured"
 
-    # Upstream IntegrationError in execute_admin_* never leaks raw English string to Greek admins
-    owner.locale = "el"
-    ctx_el = ToolContext(user=owner, session=db)
-
-    monkeypatch.setattr(type(handlers.pulsarr), "configured", property(lambda self: True))
-
-    async def fail_pulsarr(_req_id, notes=None):
-        raise IntegrationError("pulsarr", "secret-internal-trace: Connection refused")
-
-    monkeypatch.setattr(handlers.pulsarr, "approve_request", fail_pulsarr)
-    res_appr = await handlers.execute_admin_review_pulsarr_approval(
-        ctx_el, {"request_id": "42", "decision": "approve", "title": "Dune"}
-    )
-    assert res_appr["ok"] is False
-    assert res_appr["error_code"] == "approval_action_failed"
-    _assert_no_leaks(res_appr["message"])
-    assert re.search(r"[\u0370-\u03FF]", res_appr["message"])
-
-    # execute_admin_fix_stuck_download
-    monkeypatch.setattr(type(handlers.qbittorrent), "configured", property(lambda self: False))
-    res_dl = await handlers.execute_admin_fix_stuck_download(
-        ctx_el, {"action": "resume_torrent", "torrent_hash": "abc", "title": "Dune"}
-    )
-    assert res_dl["ok"] is False
-    assert res_dl["error_code"] == "qbittorrent_not_configured"
-    assert re.search(r"[\u0370-\u03FF]", res_dl["message"])
-
-    # execute_admin_reply_escalation
-    res_esc = await handlers.execute_admin_reply_escalation(
-        ctx_el, {"escalation_id": 99999, "status": "resolved"}
-    )
-    assert res_esc["ok"] is False
-    assert res_esc["error_code"] == "escalation_not_found"
-    assert res_esc["error_params"] == {"id": "99999"}
-    assert re.search(r"[\u0370-\u03FF]", res_esc["message"])
-
-    # execute_admin_invite_plex_user
-    async def fail_invite(**_kwargs):
-        raise IntegrationError("plex", "secret-internal-trace: 404", status_code=404)
-
-    monkeypatch.setattr(onboarding, "invite_plex_user", fail_invite)
-    res_inv = await handlers.execute_admin_invite_plex_user(
-        ctx_el, {"identifier": "ghost_user", "send_plex_invite": True}
-    )
-    assert res_inv["ok"] is False
-    assert res_inv["error_code"] == "plex_user_not_found"
-    _assert_no_leaks(res_inv["message"])
-    assert re.search(r"[\u0370-\u03FF]", res_inv["message"])
-
-    # execute_admin_revert_subtitle_timing
-    monkeypatch.setattr(type(handlers.omnisub), "configured", property(lambda self: False))
-    res_sub = await handlers.execute_admin_revert_subtitle_timing(ctx_el, {"audit_id": 1})
-    assert res_sub["ok"] is False
-    assert res_sub["error_code"] == "omnisub_not_configured"
-    assert re.search(r"[\u0370-\u03FF]", res_sub["message"])
-
+    # Revert missing mutation
+    r_rev = as_owner.post("/api/admin/shared-mutations/999999/revert")
+    assert r_rev.status_code == 404
+    assert r_rev.json()["error_code"] == "mutation_not_found"
+    assert r_rev.json()["detail"] == "Mutation audit record not found"

@@ -273,6 +273,12 @@ async def spa_fallback(request: Request, exc):
         or path.startswith("/assets/")
         or re.search(r"\.[a-zA-Z0-9]+$", path)
     ):
+        if isinstance(exc, StructuredHTTPException):
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"detail": exc.detail, "error_code": exc.error_code},
+                headers=exc.headers,
+            )
         return JSONResponse({"detail": "Not found"}, status_code=404)
 
     index = settings.static_dir / "index.html"

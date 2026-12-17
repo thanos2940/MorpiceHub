@@ -680,6 +680,7 @@ class ServiceClient:
                 "latency_ms": None,
                 "status_code": None,
                 "error": None,
+                "error_code": None,
                 "checked_at": checked_at,
                 "circuit_breaker": self.breaker.snapshot(),
             }
@@ -692,6 +693,7 @@ class ServiceClient:
                 "latency_ms": 0,
                 "status_code": 503,
                 "error": "Service is in maintenance mode",
+                "error_code": "maintenance_mode",
                 "checked_at": checked_at,
                 "circuit_breaker": self.breaker.snapshot(),
             }
@@ -707,6 +709,7 @@ class ServiceClient:
                 "latency_ms": latency_ms,
                 "status_code": 200,
                 "error": None,
+                "error_code": None,
                 "checked_at": checked_at,
                 "circuit_breaker": self.breaker.snapshot(),
             }
@@ -714,20 +717,31 @@ class ServiceClient:
             latency_ms = max(0, round((time.perf_counter() - started) * 1000))
             status_code = exc.status_code if isinstance(exc, IntegrationError) else None
             sanitized = sanitize_error_message(exc)
+            in_maintenance = is_service_in_maintenance(self.name) or isinstance(
+                exc, ServiceMaintenanceError
+            )
+            if in_maintenance:
+                error_code = "maintenance_mode"
+            elif status_code is not None:
+                error_code = "http_error"
+            else:
+                error_code = "unreachable"
             log.warning(
-                "%s health probe failed (status=%s, latency_ms=%s): %s",
+                "%s health probe failed (status=%s, error_code=%s, latency_ms=%s): %s",
                 self.name,
                 status_code,
+                error_code,
                 latency_ms,
                 sanitized,
             )
             return {
                 "configured": True,
                 "reachable": False,
-                "maintenance": is_service_in_maintenance(self.name),
+                "maintenance": in_maintenance,
                 "latency_ms": latency_ms,
                 "status_code": status_code,
                 "error": sanitized,
+                "error_code": error_code,
                 "checked_at": checked_at,
                 "circuit_breaker": self.breaker.snapshot(),
             }
