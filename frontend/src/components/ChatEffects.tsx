@@ -84,12 +84,7 @@ export function ThinkingPill({
   showLabel?: boolean;
 }) {
   return (
-    <div
-      role="status"
-      aria-live="polite"
-      aria-label={label}
-      className="chat-thinking-pill inline-flex items-center gap-2.5 rounded-full px-4 py-2.5 backdrop-blur-md animate-fade-in"
-    >
+    <div className="chat-thinking-pill inline-flex items-center gap-2.5 rounded-full px-4 py-2.5 backdrop-blur-md animate-fade-in">
       <span className="chat-thinking-glow" aria-hidden="true" />
       <SwirlDots size="md" className="relative z-[1]" />
       {showLabel && (
