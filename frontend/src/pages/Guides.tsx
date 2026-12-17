@@ -704,6 +704,7 @@ function InteractiveGuideViewer({
                 key={p.id}
                 type="button"
                 aria-pressed={platformId === p.id}
+                title={p.name[lang]}
                 onClick={() => {
                   setShowCelebration(false);
                   setSearchParams({ device: p.id, step: "1" }, { replace: true });
@@ -711,7 +712,7 @@ function InteractiveGuideViewer({
                 className="pill"
               >
                 <PlatformIcon icon={p.icon} className="h-4 w-4" />
-                <span>{p.name[lang]}</span>
+                <span>{p.shortName?.[lang] ?? p.name[lang]}</span>
               </button>
             ))}
           </ScrollFadeStrip>
