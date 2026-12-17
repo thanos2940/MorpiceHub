@@ -159,16 +159,31 @@ export function humanTimeLeft(seconds: number | null, lang: "el" | "en"): string
 
 /**
  * The requests API hands back an already-formatted countdown ("15m", "1h 10m",
- * "45s", "unknown") rather than seconds. Parse it back so it can be phrased the
- * same plain way as everywhere else instead of leaking "1h 10m" at the reader.
+ * "45s", "unknown") or a raw .NET TimeSpan ("00:15:32", "1.02:30:00",
+ * "00:15:32.5000000") rather than seconds. Parse it back so it can be phrased
+ * the same plain way as everywhere else instead of leaking raw ETAs.
  */
 export function humanEtaLabel(raw: string | null, lang: "el" | "en"): string | null {
-  if (!raw || raw === "unknown") return null;
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === "unknown") return null;
+
+  if (trimmed.includes(":")) {
+    const tsMatch = /^(?:(\d+)\.)?(\d+):(\d{2}):(\d{2})(?:\.\d+)?$/.exec(trimmed);
+    if (!tsMatch) return null;
+    const days = tsMatch[1] ? Number(tsMatch[1]) : 0;
+    const hours = Number(tsMatch[2]);
+    const minutes = Number(tsMatch[3]);
+    const secs = Number(tsMatch[4]);
+    if (minutes > 59 || secs > 59) return null;
+    const totalSeconds = days * 86400 + hours * 3600 + minutes * 60 + secs;
+    return totalSeconds > 0 ? humanTimeLeft(totalSeconds, lang) : null;
+  }
 
   let seconds = 0;
   const pattern = /(\d+)\s*([dhms])/g;
   let match: RegExpExecArray | null;
-  while ((match = pattern.exec(raw)) !== null) {
+  while ((match = pattern.exec(trimmed)) !== null) {
     const value = Number(match[1]);
     const unit = match[2];
     seconds +=
