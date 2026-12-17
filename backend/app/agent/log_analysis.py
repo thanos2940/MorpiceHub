@@ -32,21 +32,34 @@ LINE_RE = re.compile(
     r"(?P<message>.*)$"
 )
 TS_FORMAT = "%b %d, %Y %H:%M:%S.%f"
+_MONTHS = {
+    "Jan": 1,
+    "Feb": 2,
+    "Mar": 3,
+    "Apr": 4,
+    "May": 5,
+    "Jun": 6,
+    "Jul": 7,
+    "Aug": 8,
+    "Sep": 9,
+    "Oct": 10,
+    "Nov": 11,
+    "Dec": 12,
+}
+_MONTHS_LOWER = {k.lower(): v for k, v in _MONTHS.items()}
 
-# What actually explains a playback complaint.
+# What actually explains a playback complaint. Matched against lowercased messages.
 INTERESTING = re.compile(
     r"transcod|direct\s?play|direct\s?stream|buffer|throttl|bandwidth|"
     r"segment|stall|timeout|timed out|codec|hardware|subtitle|burn|"
-    r"terminat|insufficient|too slow|conversion",
-    re.IGNORECASE,
+    r"terminat|insufficient|too slow|conversion"
 )
 LOUD = {"ERROR", "FATAL", "WARN", "WARNING"}
 
-# Noise that matches INTERESTING but never explains anything.
+# Noise that matches INTERESTING but never explains anything. Matched against lowercased messages.
 BORING = re.compile(
-    r"Completed:|Request: (GET|POST) /:/timeline|/library/metadata/\d+/thumb|"
-    r"Statistics:|Plugin |Scanning |Refreshing |It's been \d+ seconds",
-    re.IGNORECASE,
+    r"completed:|request: (?:get|post) /:/timeline|/library/metadata/\d+/thumb|"
+    r"statistics:|plugin |scanning |refreshing |it's been \d+ seconds"
 )
 
 IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
@@ -79,15 +92,45 @@ def _redact_secrets_only(text: str) -> str:
 
 
 def _parse_timestamp(raw: str) -> datetime | None:
+    if (
+        len(raw) != 25
+        or raw[3] != " "
+        or raw[6:8] != ", "
+        or raw[12] != " "
+        or raw[15] != ":"
+        or raw[18] != ":"
+        or raw[21] != "."
+    ):
+        return None
+    month = _MONTHS.get(raw[:3])
+    if month is None:
+        month = _MONTHS_LOWER.get(raw[:3].lower())
+        if month is None:
+            return None
     try:
-        return datetime.strptime(raw, TS_FORMAT)
+        return datetime(
+            int(raw[8:12]),
+            month,
+            int(raw[4:6]),
+            int(raw[13:15]),
+            int(raw[16:18]),
+            int(raw[19:21]),
+            int(raw[22:25]) * 1000,
+        )
     except ValueError:
         return None
 
 
+def _normalize_markers(needles: Sequence[str]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(cleaned.lower() for n in needles if n and (cleaned := n.strip())))
+
+
 def _mentions(message: str, needles: Sequence[str]) -> bool:
+    normalized = _normalize_markers(needles)
+    if not normalized:
+        return False
     lowered = message.lower()
-    return any(n.strip() and n.strip().lower() in lowered for n in needles if n)
+    return any(n in lowered for n in normalized)
 
 
 def extract_relevant_lines(
@@ -115,8 +158,21 @@ def extract_relevant_lines(
     if not raw:
         return {"lines": [], "scanned": 0, "matched": 0, "truncated": False}
 
-    cutoff: datetime | None = None
     reference = now or datetime.now()
+    # Log timestamps carry no year-agnostic timezone info; compare
+    # naively against local time, which is what the server writes.
+    cutoff = reference - timedelta(minutes=within_minutes)
+
+    foreign_needles = (
+        _normalize_markers(foreign_markers)
+        if not admin_unfiltered and foreign_markers
+        else ()
+    )
+    own_needles = (
+        _normalize_markers(own_markers)
+        if not admin_unfiltered and own_markers
+        else ()
+    )
 
     lines = raw.splitlines()
     picked: list[str] = []
@@ -131,32 +187,25 @@ def extract_relevant_lines(
             continue
 
         stamp = _parse_timestamp(parsed["ts"])
-        if stamp is not None:
-            # Log timestamps carry no year-agnostic timezone info; compare
-            # naively against local time, which is what the server writes.
-            if cutoff is None:
-                cutoff = reference - timedelta(minutes=within_minutes)
-            if stamp < cutoff:
-                break
+        if stamp is not None and stamp < cutoff:
+            break
 
         message = parsed["message"]
-        if not admin_unfiltered and foreign_markers and _mentions(message, foreign_markers):
-            continue
-        if BORING.search(message):
+        lowered = message.lower()
+        if BORING.search(lowered):
             continue
 
-        level = parsed["level"].upper()
-        relevant = level in LOUD or INTERESTING.search(message)
-        if not relevant:
+        level = parsed["level"]
+        is_loud = level in LOUD
+        if not is_loud and not INTERESTING.search(lowered):
             continue
+
+        if foreign_needles and any(m in lowered for m in foreign_needles):
+            continue
+
         # A line that is merely "interesting" must also be about this user,
         # unless it is a genuine error (already scrubbed of foreign_markers above).
-        if (
-            not admin_unfiltered
-            and level not in LOUD
-            and own_markers
-            and not _mentions(message, own_markers)
-        ):
+        if not is_loud and own_needles and not any(m in lowered for m in own_needles):
             continue
 
         matched += 1
