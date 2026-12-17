@@ -2341,8 +2341,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                 className="min-h-0 flex-1 touch-pan-y overflow-y-auto overflow-x-hidden overscroll-contain [-webkit-overflow-scrolling:touch] sm:flex-none sm:overflow-visible"
               >
                 <div className="mx-auto flex w-full max-w-3xl flex-col gap-3.5 px-4 pb-4 pt-1.5 sm:gap-7 sm:px-0 sm:pb-0 sm:pt-0">
-                  <div className="px-0.5">
-                    <p className="text-subhead text-label-2 sm:text-body">{greeting}</p>
+                  <div className="min-w-0 px-0.5">
+                    <p className="break-words [overflow-wrap:anywhere] text-subhead text-label-2 sm:text-body">{greeting}</p>
                     <h2 className="headline-gradient mt-1 text-[calc(31px*var(--dt,1))] font-bold leading-[1.15] tracking-[-0.026em] sm:mt-1.5 sm:text-large md:text-[calc(44px*var(--dt,1))]">
                       {t("home.question")}
                     </h2>
@@ -3164,12 +3164,16 @@ function StatusCard({
           className={`row-press flex min-h-[44px] w-full flex-col justify-center gap-1.5 px-4 py-3 text-left sm:pr-5 ${session ? "sm:pl-[68px]" : "sm:pl-5"}`}
         >
           <span className="flex w-full flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 text-footnote">
-            <span className="min-w-0 break-words text-label">
+            <span
+              className={`min-w-0 break-words text-label ${downloads.length === 1 ? "line-clamp-2" : ""}`}
+            >
               {downloads.length === 1
                 ? leadTitle
                 : t("now.downloadingMany", { count: downloads.length })}
             </span>
-            <span className={`tabular-nums ${stuckCount > 0 ? "text-warning" : "text-label-2"}`}>
+            <span
+              className={`min-w-0 break-words tabular-nums ${stuckCount > 0 ? "text-warning" : "text-label-2"}`}
+            >
               {stuckCount > 0
                 ? stuckCount === 1
                   ? t("now.stuckOne")
