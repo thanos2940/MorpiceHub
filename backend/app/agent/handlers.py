@@ -2524,22 +2524,31 @@ def _format_download_message(
 ) -> str:
     if is_ok:
         if resolved_type == "show" and season is not None and episode is not None:
-            return (
+            base_msg = (
                 f"Ξεκίνησε νέα αναζήτηση για το «{title}» (S{season:02d}E{episode:02d})."
                 if el
                 else f"Started a new search for {title} (S{season:02d}E{episode:02d})."
             )
-        if resolved_type == "show" and season is not None:
-            return (
+        elif resolved_type == "show" and season is not None:
+            base_msg = (
                 f"Ξεκίνησε νέα αναζήτηση για το «{title}» (σεζόν {season})."
                 if el
                 else f"Started a new search for {title} (season {season})."
             )
-        return (
-            f"Ξεκίνησε νέα αναζήτηση για το «{title}»."
-            if el
-            else f"Started a new search for {title}."
-        )
+        else:
+            base_msg = (
+                f"Ξεκίνησε νέα αναζήτηση για το «{title}»."
+                if el
+                else f"Started a new search for {title}."
+            )
+        warning = res.get("warning")
+        if warning:
+            return (
+                f"{base_msg} Προειδοποίηση: {warning}"
+                if el
+                else f"{base_msg} Warning: {warning}"
+            )
+        return base_msg
     if res.get("not_in_library"):
         return (
             f"Το «{title}» δεν υπάρχει ακόμα στη βιβλιοθήκη του server — "
@@ -2616,6 +2625,8 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
 
         is_ok = bool(res.get("ok", True))
         has_file = bool(res.get("has_file"))
+        is_complete = has_file if resolved_type == "movie" else bool(res.get("is_complete"))
+        monitored_val = bool(res["monitored"]) if "monitored" in res else bool(is_ok)
         already_existed = bool(res.get("already_existed"))
         search_fired = bool(res.get("search_initiated", True)) and is_ok
         resolved_title = str(res.get("title") or title)
@@ -2635,11 +2646,20 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
                     title=resolved_title,
                     external_id=ext_id,
                     backend=service,
-                    result="completed" if has_file else "submitted",
+                    result="completed" if is_complete else "submitted",
                     detail=json.dumps(detail_obj),
                 )
             )
             ctx.session.commit()
+
+            from app.routers.requests import build_availability_index
+
+            if hasattr(build_availability_index, "cache_clear"):
+                build_availability_index.cache_clear()
+            if hasattr(radarr.get_queue, "cache_clear"):
+                radarr.get_queue.cache_clear()
+            if hasattr(sonarr.get_queue, "cache_clear"):
+                sonarr.get_queue.cache_clear()
 
         cmd_data = res.get("command")
         cmd_name = cmd_data.get("name") if isinstance(cmd_data, dict) else res.get("command_name")
@@ -2668,6 +2688,7 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
             "title": resolved_title,
             "year": res.get("year"),
             "has_file": has_file,
+            "is_complete": is_complete,
             "search_initiated": search_fired,
             "not_in_library": bool(res.get("not_in_library")),
             "message": localized_msg,
@@ -2676,9 +2697,13 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
             "already_present": already_existed,
             "search_fired": search_fired,
             "command_name": cmd_name if is_ok else None,
-            "monitored": bool(is_ok),
+            "monitored": monitored_val,
             "error_diagnosis": err_diag,
         }
+        if res.get("warning"):
+            out["warning"] = res["warning"]
+        if res.get("diagnostic"):
+            out["diagnostic"] = res["diagnostic"]
         if resolved_type != "movie":
             out["season"] = season
             out["episode"] = episode

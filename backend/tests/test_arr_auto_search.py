@@ -879,3 +879,142 @@ def test_endpoint_auto_search_db_error_safely_contained(client: TestClient, view
     assert "database error" in resp.json()["detail"].lower()
 
 
+@pytest.mark.asyncio
+async def test_execute_download_media_incomplete_tv_show_saves_submitted_audit(
+    viewer: User, db: Session, monkeypatch
+):
+    """execute_download_media uses is_complete (not has_file) for TV show RequestAudit.result."""
+    async def fake_add_or_search_series(term, **kwargs):
+        return {
+            "ok": True,
+            "status": "searched_existing",
+            "action": "searched_existing_season",
+            "already_existed": True,
+            "series_id": 5678,
+            "title": "Severance",
+            "year": 2022,
+            "season": 2,
+            "has_file": True,
+            "is_complete": False,
+            "monitored": True,
+            "search_initiated": True,
+            "message": "Initiated search for season 2 of 'Severance'.",
+        }
+
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "fake-key")
+    monkeypatch.setattr(sonarr, "add_or_search_series", fake_add_or_search_series)
+    stub_arr_lookup(monkeypatch, sonarr, in_library=True)
+
+    viewer.locale = "en"
+    ctx = ToolContext(user=viewer, session=db)
+    res = await download_media(ctx, title="Severance", media_type="show", season=2)
+
+    assert res["ok"] is True
+    assert res["has_file"] is True
+    assert res["is_complete"] is False
+    assert res["monitored"] is True
+
+    audit = db.exec(
+        select(RequestAudit).where(
+            RequestAudit.user_id == viewer.id,
+            RequestAudit.title == "Severance",
+        )
+    ).first()
+    assert audit is not None
+    assert audit.result == "submitted"
+
+
+@pytest.mark.asyncio
+async def test_execute_download_media_monitor_put_failure_propagates_monitored_false_and_warning(
+    viewer: User, db: Session, monkeypatch
+):
+    """When Radarr/Sonarr monitor PUT fails, execute_download_media returns monitored=False, warning, diagnostic, and warning message."""
+    async def fake_add_or_search_movie(term, **kwargs):
+        return {
+            "ok": True,
+            "status": "searched_existing",
+            "action": "searched_existing",
+            "already_existed": True,
+            "movie_id": 55,
+            "title": "Inception",
+            "year": 2010,
+            "has_file": False,
+            "is_complete": False,
+            "monitored": False,
+            "search_initiated": True,
+            "warning": "Failed to update monitored state: HTTP 500",
+            "diagnostic": "HTTP 500",
+            "message": "Initiated search for 'Inception'. Warning: Failed to update monitored state: HTTP 500",
+        }
+
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "fake-key")
+    monkeypatch.setattr(radarr, "add_or_search_movie", fake_add_or_search_movie)
+    stub_arr_lookup(monkeypatch, radarr, in_library=True)
+
+    # English locale
+    viewer.locale = "en"
+    ctx_en = ToolContext(user=viewer, session=db)
+    res_en = await download_media(ctx_en, title="Inception", media_type="movie")
+
+    assert res_en["ok"] is True
+    assert res_en["monitored"] is False
+    assert res_en["warning"] == "Failed to update monitored state: HTTP 500"
+    assert res_en["diagnostic"] == "HTTP 500"
+    assert "Warning: Failed to update monitored state: HTTP 500" in res_en["message"]
+
+    # Greek locale
+    viewer.locale = "el"
+    ctx_el = ToolContext(user=viewer, session=db)
+    res_el = await download_media(ctx_el, title="Inception", media_type="movie")
+
+    assert res_el["monitored"] is False
+    assert res_el["warning"] == "Failed to update monitored state: HTTP 500"
+    assert "Προειδοποίηση: Failed to update monitored state: HTTP 500" in res_el["message"]
+
+
+@pytest.mark.asyncio
+async def test_execute_download_media_clears_availability_and_queue_caches(
+    viewer: User, db: Session, monkeypatch
+):
+    """Successful chat kickstarts clear build_availability_index and *arr queue caches."""
+    from app.routers.requests import build_availability_index
+
+    cleared: list[str] = []
+
+    def track_clear(name: str):
+        def _clear():
+            cleared.append(name)
+        return _clear
+
+    async def fake_add_or_search_movie(term, **kwargs):
+        return {
+            "ok": True,
+            "status": "searched_existing",
+            "action": "searched_existing",
+            "already_existed": True,
+            "movie_id": 123,
+            "title": "Arrival",
+            "year": 2016,
+            "has_file": False,
+            "monitored": True,
+            "search_initiated": True,
+        }
+
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "fake-key")
+    monkeypatch.setattr(radarr, "add_or_search_movie", fake_add_or_search_movie)
+    monkeypatch.setattr(build_availability_index, "cache_clear", track_clear("availability"))
+    monkeypatch.setattr(radarr.get_queue.__func__, "cache_clear", track_clear("radarr_queue"))
+    monkeypatch.setattr(sonarr.get_queue.__func__, "cache_clear", track_clear("sonarr_queue"))
+    stub_arr_lookup(monkeypatch, radarr, in_library=True)
+
+    viewer.locale = "en"
+    ctx = ToolContext(user=viewer, session=db)
+    res = await download_media(ctx, title="Arrival", media_type="movie")
+    assert res["ok"] is True
+    assert set(cleared) == {"availability", "radarr_queue", "sonarr_queue"}
+
+
+
