@@ -224,7 +224,6 @@
   .animate-fade-down,
   .animate-fade-in,
   .animate-scale-in,
-  .animate-bubble-in,
   .animate-page-in,
   .animate-push-in {
     backface-visibility: hidden;
@@ -505,18 +504,6 @@
     -webkit-background-clip: text;
     background-clip: text;
     color: transparent;
-  }
-
-  /* A field that is open (focused) glows softly around its gradient rim. */
-  .glow-field {
-    padding: 1px;
-    border-radius: 30px;
-    background: linear-gradient(120deg, rgb(240 181 138 / 0.55), rgb(255 255 255 / 0.1) 40%, rgb(200 160 200 / 0.4));
-    transition: box-shadow 0.6s cubic-bezier(0.22, 1, 0.36, 1), background 0.6s ease;
-  }
-  .glow-field:focus-within {
-    background: linear-gradient(120deg, rgb(240 181 138 / 0.9), rgb(255 255 255 / 0.18) 40%, rgb(200 160 200 / 0.7));
-    box-shadow: 0 0 0 6px rgb(216 140 90 / 0.08), 0 12px 40px -12px rgb(216 140 90 / 0.45);
   }
 
   /* --- Gemini-Live-inspired Chat Composer Aura & Swirling Dots ------------- */

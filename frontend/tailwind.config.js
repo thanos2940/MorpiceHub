@@ -255,15 +255,11 @@ export default {
       keyframes: {
         "fade-up": {
           from: { opacity: "0", transform: "translateY(12px)" },
-          to: { opacity: "1", transform: "translateY(0)" },
+          to: { opacity: "1", transform: "none" },
         },
         "fade-down": {
           from: { opacity: "0", transform: "translateY(-10px)" },
-          to: { opacity: "1", transform: "translateY(0)" },
-        },
-        "slide-up-sheet": {
-          from: { transform: "translateY(100%)" },
-          to: { transform: "translateY(0)" },
+          to: { opacity: "1", transform: "none" },
         },
         "fade-in": {
           from: { opacity: "0" },
@@ -271,11 +267,7 @@ export default {
         },
         "scale-in": {
           from: { opacity: "0", transform: "scale(0.94)" },
-          to: { opacity: "1", transform: "scale(1)" },
-        },
-        "bubble-in": {
-          "0%": { opacity: "0", transform: "scale(0.97) translateY(6px)" },
-          "100%": { opacity: "1", transform: "scale(1) translateY(0)" },
+          to: { opacity: "1", transform: "none" },
         },
         "pulse-soft": {
           "0%, 100%": { opacity: "0.35" },
@@ -360,12 +352,10 @@ export default {
         },
       },
       animation: {
-        "fade-up": "fade-up 0.45s cubic-bezier(0.16, 1, 0.3, 1) both",
-        "fade-down": "fade-down 0.4s cubic-bezier(0.16, 1, 0.3, 1) both",
-        "slide-up-sheet": "slide-up-sheet 0.5s cubic-bezier(0.32, 0.72, 0, 1) both",
-        "fade-in": "fade-in 0.35s cubic-bezier(0.32, 0.72, 0, 1) both",
-        "scale-in": "scale-in 0.4s cubic-bezier(0.16, 1, 0.3, 1) both",
-        "bubble-in": "bubble-in 0.42s cubic-bezier(0.16, 1, 0.3, 1) both",
+        "fade-up": "fade-up 0.45s cubic-bezier(0.16, 1, 0.3, 1) backwards",
+        "fade-down": "fade-down 0.4s cubic-bezier(0.16, 1, 0.3, 1) backwards",
+        "fade-in": "fade-in 0.35s cubic-bezier(0.32, 0.72, 0, 1) backwards",
+        "scale-in": "scale-in 0.4s cubic-bezier(0.16, 1, 0.3, 1) backwards",
         "pulse-soft": "pulse-soft 2.2s cubic-bezier(0.4, 0, 0.6, 1) infinite",
         shimmer: "shimmer 2.5s ease-in-out infinite",
         // Entrances fill `backwards` only: once finished they leave no
@@ -384,7 +374,7 @@ export default {
         "dialog-in": "dialog-in 0.3s cubic-bezier(0.22, 1, 0.36, 1) backwards",
         "dialog-out": "dialog-out 0.2s cubic-bezier(0.32, 0.72, 0, 1) both",
         "fade-out": "fade-out 0.25s cubic-bezier(0.32, 0.72, 0, 1) both",
-        "banner-in": "banner-in 0.5s cubic-bezier(0.32, 0.72, 0, 1) both",
+        "banner-in": "banner-in 0.5s cubic-bezier(0.32, 0.72, 0, 1) backwards",
         "stagger-in": "stagger-in 0.32s cubic-bezier(0.22, 1, 0.36, 1) backwards",
         "toast-in": "toast-in 0.32s cubic-bezier(0.16, 1, 0.3, 1) backwards",
         "toast-out": "toast-out 0.24s cubic-bezier(0.32, 0.72, 0, 1) both",
