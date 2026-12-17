@@ -54,6 +54,92 @@ test("verify-i18n.mjs exits nonzero when a key is removed from en or el", () => 
   }
 });
 
+test("verify-i18n.mjs exits nonzero on duplicate keys, structure mismatches, empty strings, non-string leaves, and missing catalogs", () => {
+  const original = fs.readFileSync(i18nPath, "utf8");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "morpice-i18n-ast-test-"));
+
+  try {
+    // 1. Duplicate key at the same nesting level
+    const dupMatch = original.match(/^(\s*rescueTitle:\s*"[^"]*",\n)/m);
+    assert.ok(dupMatch, "Test fixture failed to locate en rescueTitle");
+    const duplicateKey = original.replace(dupMatch[1], `${dupMatch[1]}${dupMatch[1]}`);
+    const duplicateFile = path.join(tmpDir, "i18n-duplicate-key.ts");
+    fs.writeFileSync(duplicateFile, duplicateKey, "utf8");
+
+    const dupRes = spawnSync(process.execPath, [verifyScript, "--i18n-file", duplicateFile], {
+      cwd: frontendRoot,
+      encoding: "utf8",
+    });
+    assert.notEqual(dupRes.status, 0, "Expected nonzero exit on duplicate key");
+    assert.match(dupRes.stderr, /Duplicate key "chat\.confirm\.rescueTitle"/);
+
+    // 2. Structure mismatch (leaf string in en vs nested object in el)
+    const structureMismatch = original.replace(
+      /^(\s*)rescueTitle:\s*"Να σωθεί από διαγραφή;",\n/m,
+      '$1rescueTitle: { nested: "Να σωθεί από διαγραφή;" },\n',
+    );
+    assert.notEqual(structureMismatch, original, "Test fixture failed to create structure mismatch");
+    const structureFile = path.join(tmpDir, "i18n-structure-mismatch.ts");
+    fs.writeFileSync(structureFile, structureMismatch, "utf8");
+
+    const structRes = spawnSync(process.execPath, [verifyScript, "--i18n-file", structureFile], {
+      cwd: frontendRoot,
+      encoding: "utf8",
+    });
+    assert.notEqual(structRes.status, 0, "Expected nonzero exit on structure mismatch");
+    assert.match(structRes.stderr, /Structure mismatch for 'chat\.confirm\.rescueTitle'/);
+
+    // 3. Empty translation string
+    const emptyString = original.replace(
+      /^(\s*)rescueTitle:\s*"Να σωθεί από διαγραφή;",\n/m,
+      '$1rescueTitle: "   ",\n',
+    );
+    assert.notEqual(emptyString, original, "Test fixture failed to create empty translation string");
+    const emptyFile = path.join(tmpDir, "i18n-empty-string.ts");
+    fs.writeFileSync(emptyFile, emptyString, "utf8");
+
+    const emptyRes = spawnSync(process.execPath, [verifyScript, "--i18n-file", emptyFile], {
+      cwd: frontendRoot,
+      encoding: "utf8",
+    });
+    assert.notEqual(emptyRes.status, 0, "Expected nonzero exit on empty translation string");
+    assert.match(emptyRes.stderr, /Empty translation string for "chat\.confirm\.rescueTitle"/);
+
+    // 4. Non-string leaf value
+    const nonString = original.replace(
+      /^(\s*)rescueTitle:\s*"Να σωθεί από διαγραφή;",\n/m,
+      "$1rescueTitle: 42,\n",
+    );
+    assert.notEqual(nonString, original, "Test fixture failed to create non-string leaf");
+    const nonStringFile = path.join(tmpDir, "i18n-non-string.ts");
+    fs.writeFileSync(nonStringFile, nonString, "utf8");
+
+    const nonStringRes = spawnSync(process.execPath, [verifyScript, "--i18n-file", nonStringFile], {
+      cwd: frontendRoot,
+      encoding: "utf8",
+    });
+    assert.notEqual(nonStringRes.status, 0, "Expected nonzero exit on non-string leaf");
+    assert.match(nonStringRes.stderr, /Non-string leaf value for "chat\.confirm\.rescueTitle"/);
+
+    // 5. Missing locale declaration reports cleanly instead of crashing
+    const missingCatalogFile = path.join(tmpDir, "i18n-missing-el.ts");
+    fs.writeFileSync(missingCatalogFile, 'export const en = { nav: { chat: "Assistant" } };\n', "utf8");
+
+    const missingCatalogRes = spawnSync(
+      process.execPath,
+      [verifyScript, "--i18n-file", missingCatalogFile],
+      {
+        cwd: frontendRoot,
+        encoding: "utf8",
+      },
+    );
+    assert.notEqual(missingCatalogRes.status, 0, "Expected nonzero exit when el catalog is missing");
+    assert.match(missingCatalogRes.stderr, /Could not find 'el' catalog object literal/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test("PWA shell metadata aligns with lang=el and sw.js offline fallback is bilingual", () => {
   const indexHtml = fs.readFileSync(path.join(frontendRoot, "index.html"), "utf8");
   assert.match(indexHtml, /<html lang="el">/);
