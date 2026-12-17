@@ -39,10 +39,18 @@ test("Chat.tsx exposes mobile delete button (>=44px), updates swipe hint, and se
     chat,
     /\{message\.tools\.length > 0 && \(\s*<div role="status" aria-live="polite" className="flex flex-wrap gap-1\.5">/,
   );
-  assert.match(
-    chat,
-    /\{thinking && running\.length === 0 && \(\s*<div\s+role="status"\s+aria-live="polite"/,
-  );
+  if (/\{thinking && running\.length === 0 && \(\s*<ThinkingPill/.test(chat)) {
+    const chatEffects = readSrc("components/ChatEffects.tsx");
+    assert.match(
+      chatEffects,
+      /export function ThinkingPill[\s\S]*?<div\s+role="status"\s+aria-live="polite"/,
+    );
+  } else {
+    assert.match(
+      chat,
+      /\{thinking && running\.length === 0 && \(\s*<div\s+role="status"\s+aria-live="polite"/,
+    );
+  }
 
   // Swipe hint must not claim swiping is the only way
   assert.doesNotMatch(chat, /Swipe a conversation left to delete it\./);
