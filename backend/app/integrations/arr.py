@@ -13,6 +13,7 @@ write happens.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from datetime import datetime, timedelta, timezone
@@ -639,7 +640,19 @@ class RadarrClient(ArrClient):
 
         best = candidates[0]
         tmdb_id = best.get("tmdbId")
-        library = await self.get_by_external_id(tmdb_id) if tmdb_id else None
+        library: dict[str, Any] | None = None
+        queue_res: list[dict[str, Any]] | BaseException = []
+        if tmdb_id:
+            library_res, queue_res = await asyncio.gather(
+                self.get_by_external_id(tmdb_id),
+                self.get_queue(),
+                return_exceptions=True,
+            )
+            if isinstance(library_res, BaseException):
+                raise library_res
+            if isinstance(queue_res, BaseException) and not isinstance(queue_res, Exception):
+                raise queue_res
+            library = library_res
 
         result: dict[str, Any] = {
             "media_type": "movie",
@@ -671,7 +684,9 @@ class RadarrClient(ArrClient):
             )
 
             if not library.get("hasFile"):
-                for record in await self.get_queue():
+                if isinstance(queue_res, BaseException):
+                    raise queue_res
+                for record in queue_res:
                     if record.get("movieId") == library.get("id"):
                         result["download"] = {
                             "status": queue_status(record),
@@ -1078,7 +1093,19 @@ class SonarrClient(ArrClient):
 
         best = candidates[0]
         tvdb_id = best.get("tvdbId")
-        library = await self.get_by_external_id(tvdb_id) if tvdb_id else None
+        library: dict[str, Any] | None = None
+        queue_res: list[dict[str, Any]] | BaseException = []
+        if tvdb_id:
+            library_res, queue_res = await asyncio.gather(
+                self.get_by_external_id(tvdb_id),
+                self.get_queue(),
+                return_exceptions=True,
+            )
+            if isinstance(library_res, BaseException):
+                raise library_res
+            if isinstance(queue_res, BaseException) and not isinstance(queue_res, Exception):
+                raise queue_res
+            library = library_res
 
         result: dict[str, Any] = {
             "media_type": "show",
@@ -1128,8 +1155,10 @@ class SonarrClient(ArrClient):
                 else seasons
             )
 
+            if isinstance(queue_res, BaseException):
+                raise queue_res
             downloads = []
-            for record in await self.get_queue():
+            for record in queue_res:
                 if record.get("seriesId") != library.get("id"):
                     continue
                 episode = record.get("episode") or {}
