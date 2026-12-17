@@ -16,7 +16,7 @@ import httpx
 import pytest
 
 from app.agent.handlers import ToolContext, get_playback_logs
-from app.agent.log_analysis import extract_relevant_lines, redact
+from app.agent.log_analysis import _parse_timestamp, extract_relevant_lines, redact
 from app.integrations.base import IntegrationError
 from app.integrations.plex import PlexClient, _extract_server_log_tail
 from app.models import Role, User
@@ -352,4 +352,119 @@ async def test_get_playback_logs_offloads_to_worker_thread_and_keeps_event_loop_
     assert observed_threads.get("zip") != loop_thread_id, "ZIP extraction must run off the event loop"
     assert observed_threads.get("scan") != loop_thread_id, "log scanning must run off the event loop"
     assert ticks_during >= 3, f"event loop stalled during get_playback_logs (only {ticks_during} ticks)"
+
+
+# ---------------------------------------------------------------------------
+# Fast timestamp parsing, cutoff breaks, LOUD privacy, and marker scaling
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Jan 01, 2025 00:00:00.000", datetime(2025, 1, 1, 0, 0, 0, 0)),
+        ("Feb 29, 2024 12:34:56.005", datetime(2024, 2, 29, 12, 34, 56, 5_000)),
+        ("Mar 15, 2025 08:09:10.234", datetime(2025, 3, 15, 8, 9, 10, 234_000)),
+        ("Apr 30, 2025 23:59:59.999", datetime(2025, 4, 30, 23, 59, 59, 999_000)),
+        ("May 05, 2025 05:05:05.500", datetime(2025, 5, 5, 5, 5, 5, 500_000)),
+        ("Jun 09, 2025 13:45:01.234", datetime(2025, 6, 9, 13, 45, 1, 234_000)),
+        ("Jul 04, 2025 14:00:00.010", datetime(2025, 7, 4, 14, 0, 0, 10_000)),
+        ("Aug 19, 2025 16:20:30.400", datetime(2025, 8, 19, 16, 20, 30, 400_000)),
+        ("Sep 09, 2026 21:00:00.000", datetime(2026, 9, 9, 21, 0, 0, 0)),
+        ("Oct 31, 2025 18:30:00.123", datetime(2025, 10, 31, 18, 30, 0, 123_000)),
+        ("Nov 11, 2025 11:11:11.111", datetime(2025, 11, 11, 11, 11, 11, 111_000)),
+        ("Dec 31, 2025 23:59:59.999", datetime(2025, 12, 31, 23, 59, 59, 999_000)),
+        ("jun 09, 2025 13:45:01.234", datetime(2025, 6, 9, 13, 45, 1, 234_000)),
+        ("JUN 09, 2025 13:45:01.234", datetime(2025, 6, 9, 13, 45, 1, 234_000)),
+    ],
+)
+def test_parse_timestamp_valid_dates(raw: str, expected: datetime):
+    assert _parse_timestamp(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "not a timestamp",
+        "Foo 09, 2025 13:45:01.234",  # unknown month
+        "Feb 29, 2025 13:45:01.234",  # non-leap year
+        "Feb 30, 2024 13:45:01.234",  # invalid day
+        "Apr 31, 2025 13:45:01.234",  # invalid day
+        "Jun 00, 2025 13:45:01.234",  # day 0
+        "Jun 09, 2025 24:00:00.000",  # hour 24
+        "Jun 09, 2025 13:60:00.000",  # minute 60
+        "Jun 09, 2025 13:45:60.000",  # second 60
+        "Jun 09-2025 13:45:01.234",   # wrong separator
+        "Jun 09, 2025 13:45:01.23",   # truncated ms
+        "Jun 09, 2025 13:45:01.2345", # extra digit
+        "Jun xx, 2025 13:45:01.234",  # non-numeric day
+    ],
+)
+def test_parse_timestamp_invalid_returns_none(raw: str):
+    assert _parse_timestamp(raw) is None
+
+
+def test_cutoff_break_stops_scan_on_old_boring_line_and_skips_bad_timestamps():
+    raw = build(
+        line(120, "ERROR", "Transcoder very old error should never be scanned"),
+        line(60, "DEBUG", "Completed: GET /library/metadata/1/thumb"),  # old boring triggers break
+        "Foo 09, 2025 13:45:01.234 [0x7f00] ERROR - Transcoder error with bad month",
+        line(2, "ERROR", "Transcoder recent stall"),
+    )
+    out = extract_relevant_lines(raw, within_minutes=30, now=NOW)
+    assert len(out["lines"]) == 2
+    assert "bad month" in out["lines"][0]
+    assert "recent stall" in out["lines"][1]
+    # Stopped at the 60-minute-old boring line without scanning the 120-minute-old line.
+    assert out["scanned"] == 3
+
+
+@pytest.mark.parametrize("level", ["ERROR", "FATAL", "WARN", "WARNING"])
+def test_foreign_marker_drops_all_loud_levels_case_insensitively(level: str):
+    raw = build(
+        line(1, level, "Playback failure for MaRiA on Apple TV"),
+        line(1, level, "Server transcoder crashed"),
+    )
+    out = extract_relevant_lines(
+        raw,
+        own_markers=["  NiKoS  "],
+        foreign_markers=["", "   ", "  maria  ", "MARIA"],
+        now=NOW,
+    )
+    assert len(out["lines"]) == 1
+    assert "Server transcoder crashed" in out["lines"][0]
+    assert "maria" not in out["lines"][0].lower()
+
+
+def test_marker_scaling_preserves_output_across_marker_counts():
+    entries = []
+    for i in range(6_000):
+        minutes_ago = i % 25
+        if i % 1_000 == 0:
+            entries.append(line(minutes_ago, "DEBUG", "Transcoding Dune: Part Two for nikos"))
+        elif i % 1_000 == 500:
+            entries.append(line(minutes_ago, "ERROR", "Transcode failed for other_user_42"))
+        else:
+            entries.append(line(minutes_ago, "DEBUG", f"Completed: GET /library/metadata/{i}/thumb"))
+    raw = build(*entries)
+
+    out_60 = extract_relevant_lines(
+        raw,
+        own_markers=["nikos", "Dune: Part Two"],
+        foreign_markers=[f"other_user_{j}" for j in range(60)],
+        now=NOW,
+    )
+    out_120 = extract_relevant_lines(
+        raw,
+        own_markers=["nikos", "Dune: Part Two"],
+        foreign_markers=[f"other_user_{j}" for j in range(120)],
+        now=NOW,
+    )
+
+    assert out_60 == out_120
+    assert len(out_60["lines"]) == 6
+    assert out_60["scanned"] == 6_000
+    assert all("other_user_42" not in ln for ln in out_60["lines"])
+
 

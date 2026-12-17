@@ -2,11 +2,14 @@ import { Suspense, lazy, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 
-import { useAuth } from "./auth";
+import { hasSignedInHint, useAuth } from "./auth";
 import { Ambient } from "./components/Ambient";
 import ErrorBoundary from "./components/ErrorBoundary";
 import Layout, { BrandMark } from "./components/Layout";
+import { SkipToContentLink } from "./components/SkipToContentLink";
 import { Spinner } from "./components/Icons";
+import { OfflineBanner } from "./components/OfflineBanner";
+import { clearReturnPath, peekReturnPath, saveReturnPath } from "./utils/returnPath";
 // Split off route pages so signed-out visitors on /login or /guides never
 // download ChatPage, and signed-in users never download LoginPage, Guides,
 // or owner-only dashboards on initial load.
@@ -61,17 +64,49 @@ export function resolveRouteChunkKey(pathname: string): RouteChunkKey | null {
   return null;
 }
 
+const PUBLIC_ROUTE_CHUNK_KEYS = new Set<RouteChunkKey>(["login", "guides"]);
+
 export function prefetchRouteChunk(
   pathname: string,
   prefetchers: Partial<Record<RouteChunkKey, () => Promise<unknown>>> = ROUTE_PREFETCHERS,
+  signedInHint: boolean = hasSignedInHint(),
 ): Promise<unknown> | null {
   const key = resolveRouteChunkKey(pathname);
   if (!key) return null;
-  const loader = prefetchers[key];
+
+  let targetKey: RouteChunkKey | null = key;
+  if (!PUBLIC_ROUTE_CHUNK_KEYS.has(key) && !signedInHint) {
+    // Signed-out visits to "/" land on Login once /api/auth/me returns 401;
+    // skip Chat and other authenticated chunks to avoid bandwidth contention.
+    targetKey = key === "chat" ? "login" : null;
+  }
+  if (!targetKey) return null;
+
+  const loader = prefetchers[targetKey];
   if (!loader) return null;
   // Swallow network/offline rejections during speculative prefetch; React.lazy
   // and ErrorBoundary will handle real load failures once auth settles.
   return loader().catch(() => undefined);
+}
+
+function SignedOutLoginGate() {
+  const location = useLocation();
+
+  useEffect(() => {
+    saveReturnPath(`${location.pathname}${location.search}`);
+  }, [location.pathname, location.search]);
+
+  return <LoginPage />;
+}
+
+function AuthCallbackRedirect() {
+  const target = peekReturnPath() ?? "/";
+
+  useEffect(() => {
+    clearReturnPath();
+  }, []);
+
+  return <Navigate to={target} replace />;
 }
 
 function RouteFallback() {
@@ -118,23 +153,30 @@ export default function App() {
     // index.html, so starting the app reads as one continuous picture. The
     // spinner hangs below it without moving it off centre.
     return (
+      <>
+        <OfflineBanner />
         <div role="status" aria-live="polite" className="relative flex h-full items-center justify-center bg-canvas">
           <BrandMark size={72} />
           <Spinner className="absolute left-1/2 top-[calc(50%+68px)] h-5 w-5 -translate-x-1/2 text-label-3" />
           <span className="sr-only">{t("common.loading", { defaultValue: "Loading…" })}</span>
         </div>
+      </>
     );
   }
 
   if (!user) {
     return (
-        /* Signed-out screens have no shell, so they bring their own scroller
-         (the document itself never scrolls — see index.css). */
+      <>
+        <OfflineBanner />
+        {/* Signed-out screens have no shell, so they bring their own scroller
+         (the document itself never scrolls — see index.css). */}
         <div className="relative h-full overflow-hidden bg-canvas">
           <Ambient />
+          <SkipToContentLink />
           <main
             id="main-content"
-            className="relative z-[1] h-full overflow-y-auto overflow-x-hidden overscroll-contain"
+            tabIndex={-1}
+            className="relative z-[1] h-full overflow-y-auto overflow-x-hidden overscroll-contain focus:outline-none"
           >
           <ErrorBoundary resetKey={location.pathname}>
             <Suspense fallback={<RouteFallback />}>
@@ -143,12 +185,13 @@ export default function App() {
                     working yet still needs the setup guide. */}
                 <Route path="/guides" element={<GuidesPage />} />
                 <Route path="/guides/:guideId" element={<GuidesPage />} />
-                <Route path="*" element={<LoginPage />} />
+                <Route path="*" element={<SignedOutLoginGate />} />
               </Routes>
             </Suspense>
           </ErrorBoundary>
           </main>
         </div>
+      </>
     );
   }
 
@@ -160,15 +203,11 @@ export default function App() {
   const section = location.pathname.split("/")[1] ?? "";
 
   return (
+    <>
+      <OfflineBanner />
       <Layout>
       {shouldMountChat && (
-        <div
-          className={
-            onChat
-              ? "flex h-full min-h-0 flex-1 flex-col overflow-hidden animate-page-in"
-              : "hidden"
-          }
-        >
+        <div className={onChat ? "flex h-full min-h-0 flex-1 flex-col overflow-hidden" : "hidden"}>
           <ErrorBoundary resetKey={location.pathname}>
             <Suspense fallback={<RouteFallback />}>
               <ChatPage active={onChat} />
@@ -182,7 +221,7 @@ export default function App() {
           <Suspense fallback={<RouteFallback />}>
             {/* Keyed by section, not full path: moving within Guides keeps
                 its own state and animates its own steps. */}
-            <div key={section} className="flex min-h-full flex-col animate-page-in">
+            <div key={section} className="flex min-h-full flex-col">
               <Routes>
                 <Route path="/requests" element={<RequestsPage />} />
                 <Route path="/subtitles" element={<SubtitlesPage />} />
@@ -200,9 +239,10 @@ export default function App() {
                   path="/admin"
                   element={user.role === "admin" ? <AdminPage /> : <Navigate to="/" replace />}
                 />
-                {/* The Plex redirect lands here; the login page already claimed
-                    the session, so send them to the chat. */}
-                <Route path="/auth/callback" element={<Navigate to="/" replace />} />
+                {/* The Plex redirect lands here; restore any validated deep link
+                    saved before sign-in, or fall back to chat. */}
+                <Route path="/auth/callback" element={<AuthCallbackRedirect />} />
+                <Route path="/login" element={<AuthCallbackRedirect />} />
                 <Route path="*" element={<Navigate to="/" replace />} />
               </Routes>
             </div>
@@ -210,5 +250,6 @@ export default function App() {
         </ErrorBoundary>
       )}
       </Layout>
+    </>
   );
 }

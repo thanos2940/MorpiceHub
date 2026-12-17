@@ -63,6 +63,12 @@ checkHasDynamicImport(i18nSrc, "src/i18n.ts", "\\./locales/en", "English locale 
 checkNoStaticImport(
   chatSrc,
   "src/pages/Chat.tsx",
+  "\\.\\./components/Markdown",
+  "Markdown (../components/Markdown)",
+);
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
   "\\.\\./components/ChatWidgets",
   "ChatWidgets (../components/ChatWidgets)",
 );
@@ -71,6 +77,66 @@ checkNoStaticImport(
   "src/pages/Chat.tsx",
   "\\.\\./components/ChatConfirmationCards",
   "ChatConfirmationCards (../components/ChatConfirmationCards)",
+);
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./components/Toast",
+  "Toast (../components/Toast)",
+);
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./components/Sheet",
+  "Sheet (../components/Sheet)",
+);
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./components/Skeleton",
+  "Skeleton (../components/Skeleton)",
+);
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./components/ChatThreadSkeleton",
+  "ChatThreadSkeleton (../components/ChatThreadSkeleton)",
+);
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./components/ChatHistorySheet",
+  "ChatHistorySheet (../components/ChatHistorySheet)",
+);
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./components/PWAInstallPrompt",
+  "PWAInstallPrompt (../components/PWAInstallPrompt)",
+);
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./components/PWAInstallModal",
+  "PWAInstallModal (../components/PWAInstallModal)",
+);
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./utils/media",
+  "media helpers (../utils/media)",
+);
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./utils/statusMappers",
+  "statusMappers (../utils/statusMappers)",
+);
+checkHasLazyImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./components/Markdown",
+  "Markdown (../components/Markdown)",
 );
 checkHasLazyImport(
   chatSrc,
@@ -138,9 +204,20 @@ if (!fs.existsSync(assetsDir)) {
   const requiredAsyncChunks = [
     "Chat",
     "Login",
+    "Markdown",
     "ChatWidgets",
     "ChatConfirmationCards",
     "en",
+    "ChatHistorySheet",
+    "ChatThreadSkeleton",
+    "Sheet",
+    "useModalDialog",
+    "Skeleton",
+    "Toast",
+    "PWAInstallPrompt",
+    "PWAInstallModal",
+    "media",
+    "statusMappers",
     "Guides",
     "DeviceFrame",
     ...guideSceneChunks,
@@ -166,8 +243,32 @@ if (!fs.existsSync(assetsDir)) {
 
   if (foundChunks.Chat) {
     const chatCode = fs.readFileSync(path.join(assetsDir, foundChunks.Chat), "utf8");
-    for (const name of ["ChatWidgets", "ChatConfirmationCards"]) {
+    for (const name of [
+      "Markdown",
+      "ChatWidgets",
+      "ChatConfirmationCards",
+      "ChatHistorySheet",
+      "ChatThreadSkeleton",
+      "Sheet",
+      "useModalDialog",
+      "Skeleton",
+      "Toast",
+      "PWAInstallPrompt",
+      "PWAInstallModal",
+      "media",
+      "statusMappers",
+    ]) {
       checkNoStaticChunkEdge(`Chat chunk ${foundChunks.Chat}`, chatCode, name, foundChunks[name]);
+    }
+  }
+
+  const MAX_MARKDOWN_CHUNK_BYTES = 60 * 1024;
+  if (foundChunks.Markdown) {
+    const markdownBytes = fs.statSync(path.join(assetsDir, foundChunks.Markdown)).size;
+    if (markdownBytes > MAX_MARKDOWN_CHUNK_BYTES) {
+      failures.push(
+        `Markdown chunk ${foundChunks.Markdown} is ${(markdownBytes / 1024).toFixed(2)} kB raw, exceeding ${(MAX_MARKDOWN_CHUNK_BYTES / 1024).toFixed(0)} kB ceiling`,
+      );
     }
   }
 
@@ -200,5 +301,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  "Chunk split verification passed: Chat, Login, ChatWidgets, ChatConfirmationCards, en locale, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks.",
+  "Chunk split verification passed: Chat, Login, Markdown (<=60 kB raw), ChatWidgets, ChatConfirmationCards, en locale, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks.",
 );

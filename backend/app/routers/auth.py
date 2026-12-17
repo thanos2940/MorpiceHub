@@ -44,7 +44,7 @@ class PublicUser(BaseModel):
     can_request: bool
 
     @classmethod
-    def of(cls, user: User) -> "PublicUser":
+    def of(cls, user: User) -> PublicUser:
         return cls(
             id=user.id or 0,
             username=user.username,

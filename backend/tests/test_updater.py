@@ -145,6 +145,49 @@ async def test_check_for_update_handles_no_releases_404():
 
 
 @pytest.mark.asyncio
+async def test_check_for_update_uses_structured_timeout_and_redacts_token(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    import logging
+
+    from app.config import settings
+    from app.integrations.base import DEFAULT_CONNECT_TIMEOUT
+
+    secret_token = "ghp_super_secret_auto_update_token_12345"
+    monkeypatch.setattr(settings, "auto_update_token", secret_token)
+
+    recorded_timeouts: list[object] = []
+
+    class _FailingClient:
+        async def get(self, _url: str, **kwargs) -> httpx.Response:
+            recorded_timeouts.append(kwargs.get("timeout"))
+            raise httpx.ConnectError(
+                f"Connection failed with Authorization: Bearer {secret_token} raw={secret_token}"
+            )
+
+    async def fake_get_client():
+        return _FailingClient()
+
+    monkeypatch.setattr(updater, "get_http_client", fake_get_client)
+
+    with caplog.at_level(logging.WARNING, logger="app.updater"):
+        result = await updater.check_for_update()
+
+    assert len(recorded_timeouts) == 1
+    timeout = recorded_timeouts[0]
+    assert isinstance(timeout, httpx.Timeout)
+    assert timeout.read == 15.0
+    assert timeout.connect == DEFAULT_CONNECT_TIMEOUT
+
+    assert result["last_error"] is not None
+    assert secret_token not in result["last_error"]
+    assert "[redacted]" in result["last_error"]
+    assert secret_token not in (updater._state.last_error or "")
+    assert secret_token not in caplog.text
+    assert "[redacted]" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_trigger_update_blocks_on_dirty_tree_and_spawns_when_clean():
     updater._state.latest_tag = "v0.2.0"
     updater._state.update_available = True

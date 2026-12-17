@@ -33,5 +33,6 @@ async def public_config() -> dict:
         "app_name": settings.app_name,
         "owner_name": settings.owner_display_name,
         "discord_invite_url": settings.discord_invite_url,
+        "discord_configured": bool(settings.discord_webhook_url),
         "default_locale": settings.default_locale,
     }

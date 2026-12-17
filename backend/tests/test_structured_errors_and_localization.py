@@ -332,3 +332,83 @@ def test_greek_i18n_disambiguates_queued_held_stalled_and_has_new_item_statuses(
         block = m.group(1)
         assert "stuck:" in block, f"Missing stuck in {section_name}.chat.widgets.itemStatus"
         assert "watchlist_cap:" in block, f"Missing watchlist_cap in {section_name}.chat.widgets.itemStatus"
+
+
+def test_admin_routes_return_structured_error_codes_and_preserve_detail(
+    as_owner: TestClient, monkeypatch
+):
+    # Escalation 404
+    r_esc = as_owner.patch("/api/admin/escalations/999999", json={"status": "resolved"})
+    assert r_esc.status_code == 404
+    assert r_esc.json()["error_code"] == "escalation_not_found"
+    assert r_esc.json()["detail"] == "Escalation not found"
+
+    # User 404
+    r_usr = as_owner.patch("/api/admin/users/999999", json={"can_request": False})
+    assert r_usr.status_code == 404
+    assert r_usr.json()["error_code"] == "user_not_found"
+    assert r_usr.json()["detail"] == "User not found"
+
+    # Unknown integration test & maintenance toggle 404
+    r_test = as_owner.post("/api/admin/integrations/doesnotexist/test")
+    assert r_test.status_code == 404
+    assert r_test.json()["error_code"] == "unknown_integration"
+    assert "doesnotexist" in r_test.json()["detail"]
+
+    r_maint = as_owner.patch("/api/admin/integrations/doesnotexist", json={"maintenance": True})
+    assert r_maint.status_code == 404
+    assert r_maint.json()["error_code"] == "unknown_integration"
+
+    # Invite validation errors
+    r_inv_id = as_owner.post(
+        "/api/admin/users/invite",
+        json={"identifier": "", "send_plex_invite": True, "send_welcome_email": False},
+    )
+    assert r_inv_id.status_code == 400
+    assert r_inv_id.json()["error_code"] == "invite_identifier_required"
+    assert r_inv_id.json()["detail"] == "Plex username or email is required."
+
+    r_inv_act = as_owner.post(
+        "/api/admin/users/invite",
+        json={"identifier": "friend", "send_plex_invite": False, "send_welcome_email": False},
+    )
+    assert r_inv_act.status_code == 400
+    assert r_inv_act.json()["error_code"] == "invite_action_required"
+
+    r_inv_email = as_owner.post(
+        "/api/admin/users/invite",
+        json={"identifier": "not-an-email", "send_plex_invite": False, "send_welcome_email": True},
+    )
+    assert r_inv_email.status_code == 400
+    assert r_inv_email.json()["error_code"] == "invite_email_required"
+
+    # Approval when Pulsarr is unconfigured
+    monkeypatch.setattr(pulsarr, "base_url", None)
+    r_appr = as_owner.post("/api/admin/approvals/req-1/approve")
+    assert r_appr.status_code == 400
+    assert r_appr.json()["error_code"] == "pulsarr_not_configured"
+    assert r_appr.json()["detail"] == "Pulsarr is not configured"
+
+    # Download remediation when qBittorrent / Arr are unconfigured
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+    r_qb = as_owner.post(
+        "/api/admin/downloads/remediate",
+        json={"action": "resume_torrent", "torrent_hash": "abc123"},
+    )
+    assert r_qb.status_code == 503
+    assert r_qb.json()["error_code"] == "qbittorrent_not_configured"
+
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(sonarr, "base_url", None)
+    r_arr = as_owner.post(
+        "/api/admin/downloads/remediate",
+        json={"action": "blocklist_and_research", "queue_id": 1, "media_type": "movie"},
+    )
+    assert r_arr.status_code == 503
+    assert r_arr.json()["error_code"] == "arr_not_configured"
+
+    # Revert missing mutation
+    r_rev = as_owner.post("/api/admin/shared-mutations/999999/revert")
+    assert r_rev.status_code == 404
+    assert r_rev.json()["error_code"] == "mutation_not_found"
+    assert r_rev.json()["detail"] == "Mutation audit record not found"

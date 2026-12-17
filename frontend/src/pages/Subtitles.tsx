@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 
 import {
   api,
@@ -15,6 +15,7 @@ import {
   type SubtitleThroughput,
 } from "../api";
 import { useAppConfig } from "../appConfig";
+import { useAuth } from "../auth";
 import {
   AlertIcon,
   ChatIcon,
@@ -23,9 +24,10 @@ import {
   ChevronRight,
   ClockIcon,
   DiscordIcon,
-  FilmIcon,
   MoreHorizontalIcon,
+  RefreshIcon,
   SearchIcon,
+  SendIcon,
   Spinner,
   SubtitlesIcon,
   XIcon,
@@ -35,18 +37,20 @@ import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { BarButton, NavBar } from "../components/NavBar";
 import { NotifyPrompt } from "../components/Notifications";
+import { Poster } from "../components/Poster";
 import {
-  FadeImage,
   RequestCardSkeleton,
   RowsSkeleton,
   SearchRowsSkeleton,
 } from "../components/Skeleton";
 import { PullToRefresh } from "../components/PullToRefresh";
+import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { ConfirmSheet, Sheet } from "../components/Sheet";
 import { Toast, type ToastData } from "../components/Toast";
 import { usePolling } from "../hooks/usePolling";
 import { useSwipeBack } from "../hooks/useSwipeBack";
 import { useTabReselect } from "../hooks/useTabReselect";
+import { scrollElementIntoView } from "../utils/scroll";
 
 // A request in flight moves every few minutes per episode; nothing moving
 // means the list only changes when the user acts.
@@ -141,34 +145,6 @@ function StateBadge({ state, group = "state" }: { state: string; group?: "state"
   );
 }
 
-function Poster({ src, className }: { src: string | null; className: string }) {
-  return src ? (
-    <FadeImage src={src} className={`${className} ring-1 ring-white/10`} />
-  ) : (
-    <span className={`${className} flex shrink-0 items-center justify-center bg-fill-2 text-label-3`}>
-      <FilmIcon className="h-6 w-6" />
-    </span>
-  );
-}
-
-function RefreshGlyph({ className = "h-5 w-5" }: { className?: string }) {
-  return (
-    <svg
-      className={className}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.9"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-      <path d="M21 3v6h-6" />
-    </svg>
-  );
-}
-
 function normalizeTitleMatch(value: string): string {
   return value
     .toLowerCase()
@@ -203,7 +179,9 @@ export default function SubtitlesPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { owner_name: owner } = useAppConfig();
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin";
+  const { owner_name: owner, discord_configured: discordConfigured } = useAppConfig();
 
   const [mine, setMine] = useState<MySubtitles | null>(
     () => peekApiCache<MySubtitles>("/subtitles/me") ?? null,
@@ -769,6 +747,7 @@ export default function SubtitlesPage() {
   }, []);
 
   const allRequests = useMemo(() => mine?.requests ?? [], [mine]);
+  const showUnifiedUnconfigured = !configured && mine !== null && allRequests.length === 0;
   const { countInProgress, countCompleted, countFailed } = useMemo(() => {
     let inProgress = 0;
     let completed = 0;
@@ -828,17 +807,19 @@ export default function SubtitlesPage() {
         large
         trailing={
           <BarButton label={t("requests.refresh")} onClick={() => void handleManualRefresh()}>
-            <RefreshGlyph className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
+            <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
           </BarButton>
         }
       >
         <p className="mt-1.5 text-subhead text-label-2">{t("subtitles.blurb")}</p>
 
         {!configured ? (
-          <div role="alert" className="mt-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4">
-            <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
-            <p className="text-subhead text-label">{t("subtitles.notConfigured")}</p>
-          </div>
+          !showUnifiedUnconfigured ? (
+            <div role="alert" className="mt-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4">
+              <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+              <p className="text-subhead text-label">{t("subtitles.notConfigured")}</p>
+            </div>
+          ) : null
         ) : (
           <div className="relative mt-4 flex items-center">
             <SearchIcon className="pointer-events-none absolute left-3.5 h-5 w-5 text-label-3" />
@@ -882,7 +863,7 @@ export default function SubtitlesPage() {
         {configured && query.trim() && !selected && (
           <section className="animate-fade-in">
             {candidates.length > 0 ? (
-              <ul className="group-list stagger">
+              <ul className="group-list">
                 {candidates.map((c) => (
                   <li key={c.key}>
                     <button
@@ -957,7 +938,7 @@ export default function SubtitlesPage() {
               <span className="text-subhead font-semibold">{t("subtitles.back")}</span>
             </button>
 
-            <div className="relative mt-3 overflow-hidden rounded-[22px] bg-surface/60 p-4 ring-1 ring-inset ring-white/[0.07]">
+            <div className="relative mt-3 overflow-hidden rounded-[22px] bg-surface p-4 ring-1 ring-inset ring-white/[0.07]">
               <div
                 aria-hidden="true"
                 className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_top_left,rgb(216_140_90/0.14),transparent_62%),linear-gradient(135deg,rgb(255_246_236/0.04),transparent_55%)]"
@@ -979,7 +960,7 @@ export default function SubtitlesPage() {
             </div>
 
             {isShow && (
-              <div className="-mx-5 mt-5 flex gap-2 overflow-x-auto px-5 pb-1 scrollbar-none sm:-mx-6 sm:px-6 lg:-mx-8 lg:px-8">
+              <ScrollFadeStrip className="mt-5" scrollClassName="pb-1">
                 {downloadedSeasons.length > 1 && (
                   <button
                     type="button"
@@ -1001,7 +982,7 @@ export default function SubtitlesPage() {
                     {t("subtitles.season", { season: s.season })}
                   </button>
                 ))}
-              </div>
+              </ScrollFadeStrip>
             )}
 
             <div className="mt-5">
@@ -1053,7 +1034,7 @@ export default function SubtitlesPage() {
                           )}
                         </div>
                       )}
-                      <ul className="group-list stagger">
+                      <ul className="group-list">
                         {seasons.map((s) => {
                           const canSelect = redo
                             ? s.downloaded > 0
@@ -1096,7 +1077,7 @@ export default function SubtitlesPage() {
                         </div>
                       )}
 
-                      <ul className="group-list stagger">
+                      <ul className="group-list">
                         {episodes.map((e, i) => (
                           <EpisodeRow
                             key={`${e.season}-${e.episode}-${i}`}
@@ -1181,7 +1162,7 @@ export default function SubtitlesPage() {
               <h2 className="section-title mb-0">{t("subtitles.recentTitle")}</h2>
               <p className="mt-0.5 text-footnote text-label-2">{t("subtitles.recentSub")}</p>
             </div>
-            <ul className="group-list stagger">
+            <ul className="group-list">
               {recentItems.map((item) => (
                 <li key={item.key}>
                   <button
@@ -1211,9 +1192,36 @@ export default function SubtitlesPage() {
           </section>
         )}
 
-        {/* The user's own requests */}
-        <section>
-          <h2 className="section-title">{t("subtitles.myRequests")}</h2>
+        {/* The user's own requests — or a single unified notice when unconfigured with no history */}
+        {showUnifiedUnconfigured ? (
+          <section className="animate-fade-up">
+            <div className="card flex flex-col items-center px-6 py-12 text-center sm:px-8 sm:py-14">
+              <span className="flex h-14 w-14 items-center justify-center rounded-full border border-accent/25 bg-accent/15 text-accent-text">
+                <SubtitlesIcon className="h-6 w-6" />
+              </span>
+              <h2 className="mt-5 text-title3 font-semibold text-label">
+                {t("subtitles.unconfiguredTitle")}
+              </h2>
+              <p className="mt-2.5 max-w-[460px] text-subhead leading-relaxed text-label-2">
+                {isAdmin
+                  ? t("subtitles.unconfiguredAdminBlurb")
+                  : t("subtitles.unconfiguredMemberBlurb")}
+              </p>
+              <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
+                {isAdmin && (
+                  <Link to="/admin" className="btn btn-filled">
+                    {t("subtitles.openAdminSettings")}
+                  </Link>
+                )}
+                <Link to="/" className={isAdmin ? "btn btn-gray" : "btn btn-filled"}>
+                  {t("subtitles.askAssistant")}
+                </Link>
+              </div>
+            </div>
+          </section>
+        ) : (
+          <section>
+            <h2 className="section-title">{t("subtitles.myRequests")}</h2>
           <NotifyPrompt variant="subtitles" show={hasActive} />
 
           {mine !== null && mineError && (
@@ -1225,7 +1233,7 @@ export default function SubtitlesPage() {
           )}
 
           {mine !== null && allRequests.length > 0 && (
-            <div className="-mx-5 mb-4 flex gap-2 overflow-x-auto px-5 pb-1 scrollbar-none sm:-mx-6 sm:px-6 lg:-mx-8 lg:px-8">
+            <ScrollFadeStrip className="mb-4" scrollClassName="pb-1">
               {(
                 [
                   { key: "all", label: t("subtitles.filters.all"), count: allRequests.length },
@@ -1251,7 +1259,7 @@ export default function SubtitlesPage() {
                   </span>
                 </button>
               ))}
-            </div>
+            </ScrollFadeStrip>
           )}
 
           {mine === null ? (
@@ -1287,7 +1295,7 @@ export default function SubtitlesPage() {
                     type="button"
                     onClick={() => {
                       searchInputRef.current?.focus();
-                      searchInputRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+                      scrollElementIntoView(searchInputRef.current, { block: "center" });
                     }}
                     className="btn btn-filled"
                   >
@@ -1320,6 +1328,8 @@ export default function SubtitlesPage() {
                   <RequestCard
                     request={r}
                     retrying={retryingId === r.id}
+                    discordConfigured={discordConfigured}
+                    owner={owner}
                     onRetry={handleRetryRequest}
                     onCancel={handleCancelRequest}
                     onAskAi={askAi}
@@ -1329,7 +1339,8 @@ export default function SubtitlesPage() {
               ))}
             </div>
           )}
-        </section>
+          </section>
+        )}
       </div>
 
       <ConfirmSheet
@@ -1360,7 +1371,11 @@ export default function SubtitlesPage() {
             setDiscordError(null);
           }
         }}
-        title={t("subtitles.discordTitle")}
+        title={
+          discordConfigured
+            ? t("subtitles.discordTitle")
+            : t("subtitles.reportTitle", { owner })
+        }
         footer={
           <div className="flex flex-col gap-2 sm:flex-row-reverse">
             <button
@@ -1374,10 +1389,15 @@ export default function SubtitlesPage() {
                   <Spinner className="h-[18px] w-[18px]" />
                   <span>{t("subtitles.discordSending")}</span>
                 </>
-              ) : (
+              ) : discordConfigured ? (
                 <>
                   <DiscordIcon className="h-[18px] w-[18px]" />
                   <span>{t("subtitles.discordSend")}</span>
+                </>
+              ) : (
+                <>
+                  <SendIcon className="h-[18px] w-[18px]" />
+                  <span>{t("subtitles.reportSend")}</span>
                 </>
               )}
             </button>
@@ -1479,12 +1499,14 @@ function SeasonRow({
         onClick={onOpen}
         className={`row row-press flex-1 ${selectable ? "pl-1" : ""}`}
       >
-        <div className="min-w-0 flex-1">
-          <p className="text-body text-label">{t("subtitles.season", { season: season.season })}</p>
-          <p className="mt-0.5 text-footnote text-label-2">
+        <span className="block min-w-0 flex-1">
+          <span className="block text-body text-label">
+            {t("subtitles.season", { season: season.season })}
+          </span>
+          <span className="mt-0.5 block text-footnote text-label-2">
             {t("subtitles.seasonHave", { have: season.with_subtitle, downloaded: season.downloaded })}
-          </p>
-        </div>
+          </span>
+        </span>
         {missing > 0 ? (
           <span className={`tag ${WAITING_TONE}`}>{t("subtitles.seasonMissing", { count: missing })}</span>
         ) : (
@@ -1531,6 +1553,8 @@ const EpisodeRow = memo(function EpisodeRow({
     note = t(`subtitles.reason.${episode.detail}`, { defaultValue: "" });
   }
 
+  const deemphasized = redoMode && !selectable && episode.state !== "requestable";
+
   const body = (
     <>
       {selectable && (
@@ -1543,17 +1567,27 @@ const EpisodeRow = memo(function EpisodeRow({
           {checked && <CheckIcon className="h-3.5 w-3.5 [stroke-width:3]" />}
         </span>
       )}
-      <div className="min-w-0 flex-1">
-        {label && <p className="font-mono text-footnote text-label-2">{label}</p>}
-        <p className="truncate text-body text-label">{episode.title}</p>
-        {note && <p className="mt-0.5 text-footnote text-label-2">{note}</p>}
-      </div>
+      <span className="block min-w-0 flex-1">
+        {label && (
+          <span className={`block font-mono text-footnote ${deemphasized ? "text-label-3" : "text-label-2"}`}>
+            {label}
+          </span>
+        )}
+        <span className={`block truncate text-body ${deemphasized ? "text-label-2" : "text-label"}`}>
+          {episode.title}
+        </span>
+        {note && (
+          <span className={`mt-0.5 block text-footnote ${deemphasized ? "text-label-3" : "text-label-2"}`}>
+            {note}
+          </span>
+        )}
+      </span>
       <StateBadge state={episode.state} />
     </>
   );
 
   return (
-    <li className={redoMode && !selectable && episode.state !== "requestable" ? "opacity-60" : undefined}>
+    <li>
       {selectable ? (
         <button
           type="button"
@@ -1597,6 +1631,8 @@ function WaitNote({ throughput }: { throughput: SubtitleThroughput }) {
 const RequestCard = memo(function RequestCard({
   request,
   retrying = false,
+  discordConfigured = false,
+  owner,
   onRetry,
   onCancel,
   onAskAi,
@@ -1604,6 +1640,8 @@ const RequestCard = memo(function RequestCard({
 }: {
   request: SubtitleRequestItem;
   retrying?: boolean;
+  discordConfigured?: boolean;
+  owner: string;
   onRetry: (req: SubtitleRequestItem) => void;
   onCancel: (req: SubtitleRequestItem) => void;
   onAskAi: (req: SubtitleRequestItem) => void;
@@ -1840,7 +1878,7 @@ const RequestCard = memo(function RequestCard({
                   {retrying ? (
                     <Spinner className="h-4 w-4 shrink-0" />
                   ) : (
-                    <RefreshGlyph className="h-4 w-4 shrink-0" />
+                    <RefreshIcon className="h-4 w-4 shrink-0" />
                   )}
                   <span>{t("common.retry")}</span>
                 </button>
@@ -1892,8 +1930,16 @@ const RequestCard = memo(function RequestCard({
                     }}
                     className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
                   >
-                    <DiscordIcon className="h-4 w-4 shrink-0 text-label-2" />
-                    <span>{t("subtitles.messageDiscord")}</span>
+                    {discordConfigured ? (
+                      <DiscordIcon className="h-4 w-4 shrink-0 text-label-2" />
+                    ) : (
+                      <SendIcon className="h-4 w-4 shrink-0 text-label-2" />
+                    )}
+                    <span>
+                      {discordConfigured
+                        ? t("subtitles.messageDiscord")
+                        : t("subtitles.messageOwner", { owner })}
+                    </span>
                   </button>
                   {canCancel && (
                     <button

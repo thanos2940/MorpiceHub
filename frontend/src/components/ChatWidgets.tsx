@@ -11,7 +11,12 @@ import {
   type StuckReason,
 } from "../api";
 import { useAppConfig } from "../appConfig";
-import { humanEtaLabel, isGreekSubtitleTrack } from "../utils/media";
+import {
+  getActiveDownloadSpeed,
+  humanEtaLabel,
+  isGreekSubtitleTrack,
+  isIdleDownloadState,
+} from "../utils/media";
 import {
   mergeEscalationState,
   sliceWidgetItems,
@@ -37,9 +42,9 @@ import {
   ChevronRight,
   ChevronUp,
   DiscordIcon,
+  SendIcon,
   DownloadIcon,
   ExternalLinkIcon,
-  FilmIcon,
   HistoryIcon,
   LightbulbIcon,
   PlayIcon,
@@ -57,7 +62,8 @@ import {
   WrenchIcon,
   XIcon,
 } from "./Icons";
-import { FadeImage } from "./Skeleton";
+import { Poster } from "./Poster";
+import { QuotaMeterRow } from "./QuotaMeterRow";
 
 type MediaStatusData = Extract<ChatWidget, { kind: "media_status" }>;
 type QuotaWatchlistData = Extract<ChatWidget, { kind: "quota_watchlist" }>;
@@ -74,44 +80,6 @@ type AdminEscalationsData = Extract<ChatWidget, { kind: "admin_escalations" }>;
 type AdminQuotasData = Extract<ChatWidget, { kind: "admin_quotas" }>;
 
 export { isGreekSubtitleTrack };
-
-function formatResetDate(raw: string | null | undefined, lang: "el" | "en"): string | null {
-  if (!raw) return null;
-  const parsed = new Date(raw);
-  if (Number.isNaN(parsed.getTime())) return raw;
-  return parsed.toLocaleDateString(lang === "el" ? "el-GR" : "en-US", {
-    month: "short",
-    day: "numeric",
-  });
-}
-
-function progressToneClass(used: number, limit: number, exceeded: boolean): string {
-  if (exceeded || used >= limit) return "hub-progress-danger";
-  if (limit > 0 && used / limit >= 0.8) return "hub-progress-warn";
-  return "hub-progress-ok";
-}
-
-function PosterThumb({
-  src,
-  alt,
-  className = "h-24 w-16 rounded-[10px]",
-}: {
-  src: string | null | undefined;
-  alt: string;
-  className?: string;
-}) {
-  if (src) {
-    return <FadeImage src={src} alt={alt} className={`${className} ring-1 ring-white/10`} />;
-  }
-  return (
-    <span
-      aria-hidden="true"
-      className={`${className} flex shrink-0 items-center justify-center bg-fill-2 text-label-3`}
-    >
-      <FilmIcon className="h-5 w-5" />
-    </span>
-  );
-}
 
 export const ChatWidgets = memo(function ChatWidgets({
   widgets,
@@ -247,7 +215,7 @@ function MediaStatusWidget({
   disabled: boolean;
 }) {
   const { t, i18n } = useTranslation();
-  const { owner_name: ownerName } = useAppConfig();
+  const { owner_name: ownerName, discord_configured: discordConfigured } = useAppConfig();
   const getStuckCopy = useStuckCopy();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
 
@@ -270,12 +238,29 @@ function MediaStatusWidget({
       ? getStuckCopy(dl.stuck_reason as StuckReason | null | undefined, dl.stuck_explanation).blurb
       : null;
   const pct = dl ? Math.max(0, Math.min(100, Number(dl.progress_percent || 0))) : 0;
+  const isIdleDl = Boolean(
+    dl &&
+      isIdleDownloadState({
+        progress: dl.progress_percent,
+        speed: dl.speed,
+        stuck: dl.stuck,
+      }),
+  );
+  const activeSpeed = dl ? getActiveDownloadSpeed(dl.speed) : null;
 
   let statusTagClass = "tag-gray";
   let statusLabel = t("chat.widgets.statusNotOnServer");
   if (dl) {
-    statusTagClass = dl.stuck ? "tag-amber" : "tag-orange";
-    statusLabel = dl.stuck ? t("chat.widgets.stuckLabel") : t("chat.widgets.statusDownloading");
+    if (dl.stuck) {
+      statusTagClass = "tag-amber";
+      statusLabel = t("chat.widgets.stuckLabel");
+    } else if (isIdleDl) {
+      statusTagClass = "tag-gray";
+      statusLabel = t("requests.waitingToStart");
+    } else {
+      statusTagClass = "tag-orange";
+      statusLabel = t("chat.widgets.statusDownloading");
+    }
   } else if (widget.on_server) {
     statusTagClass = "tag-green";
     statusLabel = t("chat.widgets.statusAvailable");
@@ -290,7 +275,7 @@ function MediaStatusWidget({
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
       <div className="flex gap-3.5">
-        <PosterThumb src={widget.poster} alt={widget.title} />
+        <Poster src={widget.poster} alt={widget.title} iconClassName="h-5 w-5" />
 
         <div className="min-w-0 flex-1">
           <h2 className="line-clamp-2 text-body font-semibold text-label" title={widget.title}>
@@ -307,7 +292,7 @@ function MediaStatusWidget({
 
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
             <span className={`tag ${statusTagClass}`}>
-              {isDownloading && !dl?.stuck && (
+              {isDownloading && !dl?.stuck && !isIdleDl && (
                 <span
                   aria-hidden="true"
                   className="dot-live h-1.5 w-1.5 rounded-full bg-current"
@@ -326,8 +311,14 @@ function MediaStatusWidget({
         <div className="mt-3.5">
           <div className="flex items-baseline justify-between gap-3 text-footnote">
             <span className="min-w-0 truncate text-label-2">
-              {eta ? t("now.timeLeft", { time: eta }) : dlStateLabel}
-              {dl.speed && <span className="tabular-nums text-label-3"> · {dl.speed}</span>}
+              {isIdleDl
+                ? t("requests.waitingForDownload")
+                : eta
+                  ? t("now.timeLeft", { time: eta })
+                  : dlStateLabel}
+              {activeSpeed && (
+                <span className="tabular-nums text-label-3"> · {activeSpeed}</span>
+              )}
             </span>
             <span className="shrink-0 font-semibold tabular-nums text-label">
               {Math.round(pct)}%
@@ -352,7 +343,11 @@ function MediaStatusWidget({
               aria-label={`${t("chat.widgets.notifyOwner", { owner: ownerName })} — ${widget.title}`}
               className="btn btn-sm btn-gray mt-2.5 gap-1.5"
             >
-              <DiscordIcon className="h-3.5 w-3.5 shrink-0" />
+              {discordConfigured ? (
+                <DiscordIcon className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <SendIcon className="h-3.5 w-3.5 shrink-0" />
+              )}
               <span>{t("chat.widgets.notifyOwner", { owner: ownerName })}</span>
             </button>
           )}
@@ -436,60 +431,6 @@ function MediaStatusWidget({
         </div>
       )}
     </section>
-  );
-}
-
-function QuotaMeterRow({
-  label,
-  meter,
-  lang,
-}: {
-  label: string;
-  meter: QuotaMeter;
-  lang: "el" | "en";
-}) {
-  const { t } = useTranslation();
-  const resetText = formatResetDate(meter.reset_date, lang);
-  const hasLimit = meter.limit != null && meter.limit > 0;
-  const hasCap = meter.watchlist_cap != null && meter.watchlist_cap > 0;
-
-  return (
-    <div className="space-y-1.5">
-      <div className="flex flex-wrap items-baseline justify-between gap-2 text-footnote">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="font-semibold text-label">{label}</span>
-          {meter.pending_held > 0 && (
-            <span className="tag tag-amber">
-              {t("chat.widgets.pendingHeld", { count: meter.pending_held })}
-            </span>
-          )}
-        </div>
-        <div className="flex flex-wrap items-center gap-2 tabular-nums text-label-2">
-          <span>
-            {meter.limit != null
-              ? t("chat.widgets.quotaCount", { used: meter.used, limit: meter.limit })
-              : t("chat.widgets.quotaUsedUnlimited", { used: meter.used })}
-          </span>
-          {hasCap && meter.watchlist_usage != null && (
-            <span className="text-label-3">
-              · {t("chat.widgets.watchlistCapCount", { used: meter.watchlist_usage, limit: meter.watchlist_cap })}
-            </span>
-          )}
-          {resetText && (
-            <span className="text-label-3">· {t("chat.widgets.resetsOn", { date: resetText })}</span>
-          )}
-        </div>
-      </div>
-
-      {hasLimit && (
-        <progress
-          className={`hub-progress ${progressToneClass(meter.used, meter.limit!, meter.exceeded || meter.watchlist_cap_exceeded)}`}
-          value={Math.min(meter.used, meter.limit!)}
-          max={meter.limit!}
-          aria-label={`${label}: ${meter.used} / ${meter.limit}`}
-        />
-      )}
-    </div>
   );
 }
 
@@ -636,10 +577,11 @@ function QuotaWatchlistWidget({
               <li key={itemKey} className="px-3.5 py-2.5">
                 <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
                   <div className="flex min-w-0 flex-1 items-center gap-3">
-                    <PosterThumb
+                    <Poster
                       src={item.thumb}
                       alt={item.title}
                       className="h-12 w-8 rounded-md"
+                      iconClassName="h-5 w-5"
                     />
 
                     <div className="min-w-0 flex-1">
@@ -728,9 +670,10 @@ function DownloadsWidget({
   disabled: boolean;
 }) {
   const { t, i18n } = useTranslation();
-  const { owner_name: ownerName } = useAppConfig();
+  const { owner_name: ownerName, discord_configured: discordConfigured } = useAppConfig();
   const getStuckCopy = useStuckCopy();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
+  const totalSpeed = getActiveDownloadSpeed(widget.total_download_speed);
 
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
@@ -741,9 +684,9 @@ function DownloadsWidget({
           </span>
           <h2 className="text-body font-semibold text-label">{t("chat.widgets.downloadsTitle")}</h2>
         </div>
-        {widget.total_download_speed && (
+        {totalSpeed && (
           <span className="tag tag-gray tabular-nums">
-            {t("chat.widgets.totalSpeed", { speed: widget.total_download_speed })}
+            {t("chat.widgets.totalSpeed", { speed: totalSpeed })}
           </span>
         )}
       </div>
@@ -752,6 +695,7 @@ function DownloadsWidget({
         {widget.items.map((item, idx) => {
           const pct = Math.max(0, Math.min(100, Number(item.progress_percent || 0)));
           const eta = item.eta ? humanEtaLabel(item.eta, lang) : null;
+          const activeSpeed = getActiveDownloadSpeed(item.speed);
           const stateLabel = localizeDownloadState(item.state, t);
           const stuckBlurb =
             item.stuck || item.stuck_reason || item.stuck_explanation
@@ -776,7 +720,7 @@ function DownloadsWidget({
 
               <div className="mt-1.5 flex items-baseline justify-between gap-3 text-footnote">
                 <span className="min-w-0 truncate text-label-2">
-                  {[eta ? t("now.timeLeft", { time: eta }) : null, item.speed]
+                  {[eta ? t("now.timeLeft", { time: eta }) : null, activeSpeed]
                     .filter(Boolean)
                     .join(" · ") || stateLabel}
                 </span>
@@ -806,7 +750,11 @@ function DownloadsWidget({
                   aria-label={`${t("chat.widgets.notifyOwner", { owner: ownerName })} — ${item.title}`}
                   className="btn btn-sm btn-gray mt-2.5 gap-1.5"
                 >
-                  <DiscordIcon className="h-3.5 w-3.5 shrink-0" />
+                  {discordConfigured ? (
+                    <DiscordIcon className="h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <SendIcon className="h-3.5 w-3.5 shrink-0" />
+                  )}
                   <span>{t("chat.widgets.notifyOwner", { owner: ownerName })}</span>
                 </button>
               )}
@@ -921,7 +869,7 @@ function SubtitlesStatusWidget({
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
       <div className="flex gap-3.5">
-        <PosterThumb src={widget.poster} alt={widget.title} />
+        <Poster src={widget.poster} alt={widget.title} iconClassName="h-5 w-5" />
 
         <div className="min-w-0 flex-1">
           <h2 className="line-clamp-2 text-body font-semibold text-label" title={widget.title}>
@@ -1040,7 +988,12 @@ function MediaTracksWidget({
     <section className="rounded-card bg-surface p-4 animate-fade-up">
       <div className="flex items-start gap-3">
         {widget.poster ? (
-          <PosterThumb src={widget.poster} alt={widget.title} className="h-16 w-11 rounded-lg" />
+          <Poster
+            src={widget.poster}
+            alt={widget.title}
+            className="h-16 w-11 rounded-lg"
+            iconClassName="h-5 w-5"
+          />
         ) : (
           <span className="icon-tile tile-blue h-10 w-10 rounded-[11px]">
             <SlidersIcon className="h-[18px] w-[18px]" />
@@ -1093,9 +1046,9 @@ function MediaTracksWidget({
                   <li key={`${track.language ?? "aud"}-${idx}`}>
                     <span className={`tag ${track.selected ? "tag-green" : "tag-gray"}`}>
                       <span>{localizeTrackLabel(track, "audio", t)}</span>
-                      {meta && <span className="font-mono opacity-85">{meta}</span>}
+                      {meta && <span className="font-mono">{meta}</span>}
                       {track.selected && (
-                        <span className="opacity-85">
+                        <span>
                           · {t("chat.widgets.selectedTrack", { defaultValue: "Active" })}
                         </span>
                       )}
@@ -1131,7 +1084,7 @@ function MediaTracksWidget({
                   <li key={`${track.language ?? "sub"}-${idx}`}>
                     <span className={`tag ${track.selected ? "tag-green" : "tag-gray"}`}>
                       <span>{localizeTrackLabel(track, "subtitle", t)}</span>
-                      {details && <span className="opacity-85">({details})</span>}
+                      {details && <span>({details})</span>}
                     </span>
                   </li>
                 );
@@ -1346,14 +1299,23 @@ function AdminHealthWidget({ widget }: { widget: AdminHealthData }) {
   const radarrWarnings = widget.arr_health?.radarr ?? [];
   const sonarrWarnings = widget.arr_health?.sonarr ?? [];
   const counts = widget.counts;
+  const degradedMap: Record<string, string> = {
+    ...(widget.arr_health?.degraded ?? {}),
+    ...(widget.degraded ?? {}),
+  };
+  const degradedKeys = Object.keys(degradedMap);
+  const degradedNames = degradedKeys
+    .map((k) => (k.toLowerCase() === "qbittorrent" ? "qBittorrent" : k.charAt(0).toUpperCase() + k.slice(1)))
+    .join(", ");
 
+  const hasDegraded = degradedKeys.length > 0;
   const hasAlerts = radarrWarnings.length > 0 || sonarrWarnings.length > 0;
 
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2.5">
-          <span className={`icon-tile ${hasAlerts ? "tile-amber" : "tile-green"}`}>
+          <span className={`icon-tile ${hasAlerts || hasDegraded ? "tile-amber" : "tile-green"}`}>
             <ServerIcon className="h-[18px] w-[18px]" />
           </span>
           <h2 className="text-body font-semibold text-label">
@@ -1399,14 +1361,18 @@ function AdminHealthWidget({ widget }: { widget: AdminHealthData }) {
             {services.map(([name, info]) => {
               const tone = !info.configured
                 ? "tag-gray"
-                : info.reachable
-                  ? "tag-green"
-                  : "tag-red";
+                : info.maintenance
+                  ? "tag-amber"
+                  : info.reachable
+                    ? "tag-green"
+                    : "tag-red";
               const label = !info.configured
                 ? t("chat.widgets.serviceUnconfigured", { defaultValue: "Not configured" })
-                : info.reachable
-                  ? t("chat.widgets.serviceOnline", { defaultValue: "Online" })
-                  : t("chat.widgets.serviceOffline", { defaultValue: "Unreachable" });
+                : info.maintenance
+                  ? t("chat.widgets.serviceMaintenance", { defaultValue: "Maintenance" })
+                  : info.reachable
+                    ? t("chat.widgets.serviceOnline", { defaultValue: "Online" })
+                    : t("chat.widgets.serviceOffline", { defaultValue: "Unreachable" });
               return (
                 <li key={name}>
                   <span className={`tag ${tone}`}>
@@ -1459,6 +1425,15 @@ function AdminHealthWidget({ widget }: { widget: AdminHealthData }) {
         </div>
       )}
 
+      {hasDegraded && (
+        <div
+          role="alert"
+          className="mt-3.5 rounded-[14px] bg-warning/[0.12] p-3 text-footnote font-medium text-warning ring-1 ring-inset ring-warning/25"
+        >
+          {t("admin.degradedBannerTitle", { services: degradedNames })}
+        </div>
+      )}
+
       {hasAlerts ? (
         <div className="mt-3.5 space-y-1.5 rounded-[14px] bg-warning/[0.12] p-3 ring-1 ring-inset ring-warning/25">
           <p className="text-footnote font-semibold text-warning">
@@ -1478,6 +1453,7 @@ function AdminHealthWidget({ widget }: { widget: AdminHealthData }) {
           </ul>
         </div>
       ) : (
+        !hasDegraded &&
         services.length > 0 && (
           <p className="mt-3 text-footnote text-positive">
             {t("chat.widgets.allServicesHealthy", {
@@ -1578,10 +1554,11 @@ function AdminApprovalsWidget({
             return (
               <li key={itemKey} className="px-3.5 py-3">
                 <div className="flex items-start gap-3">
-                  <PosterThumb
+                  <Poster
                     src={item.thumb}
                     alt={item.title}
                     className="h-14 w-10 rounded-md"
+                    iconClassName="h-5 w-5"
                   />
 
                   <div className="min-w-0 flex-1">

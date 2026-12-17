@@ -58,6 +58,10 @@ _NON_TEXT_STEP_TYPES = _THOUGHT_KINDS | frozenset(
         "file_search_result",
     }
 )
+HEALTHY_INTERACTION_STATUSES = frozenset({"completed", "requires_action"})
+FAILURE_INTERACTION_STATUSES = frozenset(
+    {"failed", "cancelled", "incomplete", "budget_exceeded"}
+)
 
 
 class StreamingThoughtFilter:
@@ -134,7 +138,8 @@ class FunctionCall:
 @dataclass
 class InteractionResult:
     interaction_id: str | None = None
-    status: str = "unknown"
+    model: str | None = None
+    status: str = "completed"
     text: str = ""
     function_calls: list[FunctionCall] = field(default_factory=list)
     usage: dict[str, Any] = field(default_factory=dict)
@@ -149,10 +154,6 @@ class Event:
     kind: Literal["text", "thinking", "complete", "error"]
     text: str = ""
     result: InteractionResult | None = None
-
-
-class GeminiUnavailable(RuntimeError):
-    """The model layer is down or rate-limited. Callers degrade to guides."""
 
 
 from app.integrations.base import CircuitBreaker
@@ -359,17 +360,6 @@ class GeminiClient:
             self._sdk_key = key
         return self._sdk_client
 
-    async def close(self) -> None:
-        if self._httpx_client is not None and not self._httpx_client.is_closed:
-            try:
-                await self._httpx_client.aclose()
-            except Exception:
-                pass
-        self._httpx_client = None
-        self._sdk_client = None
-        self._sdk_key = None
-        self._loop = None
-
     async def stream(
         self,
         *,
@@ -377,16 +367,20 @@ class GeminiClient:
         system_instruction: str | None = None,
         tools: list[dict] | None = None,
         previous_interaction_id: str | None = None,
+        previous_interaction_model: str | None = None,
         thinking_level: str | None = None,
         fallback_input_builder: Callable[[], str | list[dict]] | None = None,
     ) -> AsyncIterator[Event]:
         """Run one interaction, yielding text/thinking events as they arrive.
 
-        Tries each configured model in turn on HTTP 429, 500, 503, or
-        model-not-found 404 before any ``text`` token is emitted. Drops
-        ``previous_interaction_id`` when switching to a fallback model so
-        cross-model state cannot reject the retry; if ``fallback_input_builder``
-        is supplied, invokes it lazily on that failover to rebuild context.
+        Tries the owning model first when ``previous_interaction_id`` is
+        present and that model is configured (treating legacy ``None`` as
+        ``self.models[0]``), then falls over across remaining configured models
+        on HTTP 429, 500, 503, or model-not-found 404 before any ``text`` token
+        is emitted. Passes ``previous_interaction_id`` only to the owning
+        model; when switching models (or when the stored owning model is no
+        longer configured), drops ``previous_interaction_id`` and lazily
+        invokes ``fallback_input_builder`` to rebuild context.
 
         Always finishes with exactly one ``complete`` or ``error`` event.
         """
@@ -408,14 +402,37 @@ class GeminiClient:
             last_fallback_reason: str | None = None
             fallback_input: str | list[dict] | None = None
 
-            for position, model in enumerate(self.models):
+            owner_model: str | None = None
+            if previous_interaction_id:
+                owner_model = previous_interaction_model or (
+                    self.models[0] if self.models else None
+                )
+                if owner_model in self.models:
+                    candidate_models = [owner_model] + [
+                        m for m in self.models if m != owner_model
+                    ]
+                else:
+                    log.info(
+                        "Stored interaction model %s is no longer configured (%s); dropping previous_interaction_id and rebuilding context",
+                        owner_model,
+                        self.models,
+                    )
+                    candidate_models = list(self.models)
+            else:
+                candidate_models = list(self.models)
+
+            for position, model in enumerate(candidate_models):
                 emitted = False
                 should_fallback = False
-                active_prev_id = previous_interaction_id if position == 0 else None
+                active_prev_id = (
+                    previous_interaction_id
+                    if previous_interaction_id and model == owner_model
+                    else None
+                )
                 active_input = user_input
                 if (
-                    position > 0
-                    and previous_interaction_id
+                    previous_interaction_id
+                    and active_prev_id is None
                     and fallback_input_builder is not None
                 ):
                     if fallback_input is None:
@@ -445,13 +462,13 @@ class GeminiClient:
                                     else "assistant_error"
                                 ),
                             )
-                            if not emitted and position + 1 < len(self.models):
+                            if not emitted and position + 1 < len(candidate_models):
                                 should_fallback = True
                                 log.warning(
                                     "Gemini model %s failed (%s); falling back to %s",
                                     model,
                                     event.text,
-                                    self.models[position + 1],
+                                    candidate_models[position + 1],
                                 )
                                 break
                             breaker.record_failure()
@@ -530,7 +547,7 @@ class GeminiClient:
             if previous_interaction_id:
                 kwargs["previous_interaction_id"] = previous_interaction_id
 
-            result = InteractionResult()
+            result = InteractionResult(status="unknown", model=model)
             pending_args: dict[int, str] = {}
             pending_meta: dict[int, dict[str, str]] = {}
             step_types: dict[int, str] = {}
@@ -658,13 +675,38 @@ class GeminiClient:
                             elif isinstance(step_args, str):
                                 pending_args[index] = step_args
 
-                    elif kind in {"interaction.completed", "interaction.failed"}:
+                    elif kind in {
+                        "interaction.completed",
+                        "interaction.failed",
+                        "interaction.cancelled",
+                    }:
                         interaction = _attr(ev, "interaction") or ev
-                        status_val = _attr(interaction, "status") or (
-                            "completed" if kind.endswith("completed") else "failed"
+                        default_status = (
+                            "completed"
+                            if kind == "interaction.completed"
+                            else "cancelled"
+                            if kind == "interaction.cancelled"
+                            else "failed"
                         )
+                        status_val = _attr(interaction, "status") or default_status
                         if status_val == "requires_continuation":
                             continue
+                        if (
+                            kind in {"interaction.failed", "interaction.cancelled"}
+                            or status_val in FAILURE_INTERACTION_STATUSES
+                            or status_val not in HEALTHY_INTERACTION_STATUSES
+                        ):
+                            log.warning(
+                                "Gemini interaction failed (%s, event=%s, status=%s, id=%s)",
+                                model,
+                                kind,
+                                status_val,
+                                _attr(interaction, "id") or result.interaction_id,
+                            )
+                            yield Event(
+                                kind="error", text="assistant_retryable_model_error"
+                            )
+                            return
                         result.interaction_id = (
                             _attr(interaction, "id") or result.interaction_id
                         )
@@ -683,6 +725,39 @@ class GeminiClient:
                         self._harvest_steps(
                             interaction, result, pending_args, pending_meta
                         )
+
+                    elif kind == "interaction.status_update":
+                        interaction = _attr(ev, "interaction") or ev
+                        status_val = (
+                            _attr(interaction, "status") or _attr(ev, "status") or ""
+                        )
+                        interaction_id = (
+                            _attr(ev, "interaction_id")
+                            or _attr(interaction, "id")
+                            or _attr(ev, "id")
+                        )
+                        if interaction_id:
+                            result.interaction_id = interaction_id
+                        if status_val == "requires_continuation":
+                            continue
+                        if status_val in FAILURE_INTERACTION_STATUSES:
+                            log.warning(
+                                "Gemini interaction status update failed (%s, status=%s, id=%s)",
+                                model,
+                                status_val,
+                                result.interaction_id,
+                            )
+                            yield Event(
+                                kind="error", text="assistant_retryable_model_error"
+                            )
+                            return
+                        if status_val in HEALTHY_INTERACTION_STATUSES:
+                            result.status = status_val
+                            usage = _to_dict(
+                                _attr(interaction, "usage") or _attr(ev, "usage")
+                            )
+                            if usage:
+                                result.usage = usage
 
                     elif kind == "error":
                         breaker.record_failure()
@@ -739,6 +814,13 @@ class GeminiClient:
                 breaker.record_failure()
                 log.exception("Unexpected Gemini failure")
                 yield Event(kind="error", text="assistant_error")
+                return
+
+            if result.status in FAILURE_INTERACTION_STATUSES or (
+                result.status != "unknown"
+                and result.status not in HEALTHY_INTERACTION_STATUSES
+            ):
+                yield Event(kind="error", text="assistant_retryable_model_error")
                 return
 
             if remaining := thought_filter.finalize():
@@ -854,7 +936,3 @@ def _safe_json(raw: str) -> dict | None:
 
 
 gemini = GeminiClient()
-
-
-async def close_gemini_client() -> None:
-    await gemini.close()

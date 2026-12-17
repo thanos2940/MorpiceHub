@@ -29,7 +29,6 @@ import pytest
 import respx
 from sqlmodel import Session, select
 
-from app.agent import handlers as handlers_module
 from app.agent import loop as loop_module
 from app.agent.gemini import Event, GeminiClient, InteractionResult, breaker
 from app.agent.handlers import (
@@ -46,7 +45,6 @@ from app.agent.handlers import (
 )
 from app.agent.tools import (
     ADMIN_TOOL_DECLARATIONS,
-    ALL_TOOL_DECLARATIONS,
     get_tools_for_user,
 )
 from app.config import settings
@@ -66,12 +64,10 @@ from app.models import (
     Conversation,
     Message,
     MessageRole,
-    RequestAudit,
-    Role,
     SharedMutationAudit,
     User,
 )
-from app.security import COOKIE_NAME, encrypt_token, issue_session
+from app.security import encrypt_token
 
 ENDPOINT = "https://generativelanguage.googleapis.com/v1/interactions"
 

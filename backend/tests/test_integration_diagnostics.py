@@ -141,6 +141,7 @@ def test_non_admin_forbidden_from_integration_controls(as_viewer: TestClient):
     assert as_viewer.get("/api/status/integrations").status_code == 403
     assert as_viewer.get("/api/status/integrations?force=true").status_code == 403
     assert as_viewer.post("/api/admin/integrations/radarr/test").status_code == 403
+    assert as_viewer.post("/api/admin/integrations/radarr/reset-breaker").status_code == 403
     assert as_viewer.patch("/api/admin/integrations/omnisub", json={"maintenance": True}).status_code == 403
 
 
@@ -188,7 +189,7 @@ def test_admin_overview_surfaces_degraded_sources_and_logs_warning(
 
     monkeypatch.setattr(
         pulsarr,
-        "get_all_pending_approvals",
+        "get_approval_stats",
         AsyncMock(side_effect=IntegrationError("pulsarr", "HTTP 503: unavailable", status_code=503)),
     )
     monkeypatch.setattr(
@@ -202,10 +203,9 @@ def test_admin_overview_surfaces_degraded_sources_and_logs_warning(
         AsyncMock(side_effect=IntegrationError("radarr", "HTTP 500: error", status_code=500)),
     )
     monkeypatch.setattr(radarr, "get_queue", AsyncMock(return_value=[]))
-    monkeypatch.setattr(radarr, "get_user_tag_ids", AsyncMock(return_value=set()))
     monkeypatch.setattr(
         qbittorrent,
-        "get_all_torrents_summary",
+        "get_torrents_summary",
         AsyncMock(side_effect=IntegrationError("qbittorrent", "unreachable: connection refused")),
     )
     monkeypatch.setattr(
@@ -297,3 +297,217 @@ async def test_maintenance_mode_persists_audits_and_short_circuits_clients(
     assert r_off.json()["maintenance"] is False
     reset_maintenance_state_cache()
     assert is_service_in_maintenance("omnisub") is False
+
+
+@respx.mock
+def test_integrations_status_exposes_circuit_breaker_for_all_eight_services(
+    as_owner: TestClient,
+):
+    r = as_owner.get("/api/status/integrations?force=true")
+    assert r.status_code == 200
+    data = r.json()
+    assert len(data) == 8
+    for name, diag in data.items():
+        assert "circuit_breaker" in diag, f"missing circuit_breaker for {name}"
+        cb = diag["circuit_breaker"]
+        assert set(cb.keys()) == {"state", "failures", "threshold", "retry_after_seconds"}
+        assert cb["state"] in {"closed", "open", "half_open"}
+        assert isinstance(cb["failures"], int)
+        assert isinstance(cb["threshold"], int) and cb["threshold"] > 0
+        assert isinstance(cb["retry_after_seconds"], int) and cb["retry_after_seconds"] >= 0
+
+
+@respx.mock
+def test_admin_test_resets_open_and_half_open_breaker_and_skips_in_maintenance(
+    as_owner: TestClient,
+    monkeypatch,
+):
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key-123")
+
+    route = respx.get("http://radarr.test:7878/api/v3/system/status").mock(
+        return_value=httpx.Response(200, json={"version": "5.0.0"})
+    )
+
+    # Trip radarr's breaker to open with active cooldown.
+    for _ in range(radarr.breaker.threshold):
+        radarr.breaker.record_failure()
+    assert radarr.breaker.state == "open"
+    assert radarr.breaker.retry_after() > 0
+
+    # Manual Test Now resets the open breaker and runs a live upstream probe.
+    resp = as_owner.post("/api/admin/integrations/radarr/test")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["reachable"] is True
+    assert body["status_code"] == 200
+    assert body["circuit_breaker"]["state"] == "closed"
+    assert body["circuit_breaker"]["failures"] == 0
+    assert radarr.breaker.state == "closed"
+    assert route.call_count == 1
+
+    # Half-open breaker is also reset by manual Test Now.
+    for _ in range(radarr.breaker.threshold):
+        radarr.breaker.record_failure()
+    radarr.breaker._state = "half_open"
+    resp_ho = as_owner.post("/api/admin/integrations/radarr/test")
+    assert resp_ho.status_code == 200
+    assert resp_ho.json()["reachable"] is True
+    assert resp_ho.json()["circuit_breaker"]["state"] == "closed"
+    assert route.call_count == 2
+
+    # When in maintenance mode, manual Test Now does not reset an open breaker.
+    for _ in range(radarr.breaker.threshold):
+        radarr.breaker.record_failure()
+    assert radarr.breaker.state == "open"
+    r_maint = as_owner.patch("/api/admin/integrations/radarr", json={"maintenance": True})
+    assert r_maint.status_code == 200
+    assert radarr.breaker.state == "open"
+
+    resp_maint = as_owner.post("/api/admin/integrations/radarr/test")
+    assert resp_maint.status_code == 200
+    assert resp_maint.json()["maintenance"] is True
+    assert resp_maint.json()["circuit_breaker"]["state"] == "open"
+    assert radarr.breaker.state == "open"
+    assert route.call_count == 2
+
+
+@respx.mock
+def test_maintenance_unpause_resets_open_breaker_and_probes_live(
+    as_owner: TestClient,
+    monkeypatch,
+):
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key-123")
+
+    route = respx.get("http://radarr.test:7878/api/v3/system/status").mock(
+        return_value=httpx.Response(200, json={"version": "5.0.0"})
+    )
+
+    # Breaker opens before maintenance mode is enabled.
+    for _ in range(radarr.breaker.threshold):
+        radarr.breaker.record_failure()
+    assert radarr.breaker.state == "open"
+    assert radarr.breaker.retry_after() > 0
+
+    r_on = as_owner.patch("/api/admin/integrations/radarr", json={"maintenance": True})
+    assert r_on.status_code == 200
+    assert radarr.breaker.state == "open"
+    assert route.call_count == 0
+
+    # Disabling maintenance resets the breaker and completes a live probe immediately.
+    r_off = as_owner.patch("/api/admin/integrations/radarr", json={"maintenance": False})
+    assert r_off.status_code == 200
+    payload = r_off.json()
+    assert payload["maintenance"] is False
+    assert payload["status"]["reachable"] is True
+    assert payload["status"]["status_code"] == 200
+    assert payload["status"]["circuit_breaker"]["state"] == "closed"
+    assert payload["status"]["circuit_breaker"]["failures"] == 0
+    assert radarr.breaker.state == "closed"
+    assert route.call_count == 1
+
+
+@respx.mock
+def test_reset_breaker_endpoint_resets_audits_and_refreshes_cache(
+    as_owner: TestClient,
+    db: Session,
+    monkeypatch,
+):
+    # Unknown service returns 404.
+    assert as_owner.post("/api/admin/integrations/unknown/reset-breaker").status_code == 404
+
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key-123")
+
+    # Trip breaker and populate status cache while breaker is open.
+    for _ in range(radarr.breaker.threshold):
+        radarr.breaker.record_failure()
+    assert radarr.breaker.state == "open"
+
+    route = respx.get("http://radarr.test:7878/api/v3/system/status").mock(
+        return_value=httpx.Response(200, json={"version": "5.0.0"})
+    )
+
+    r_cached_before = as_owner.get("/api/status/integrations?force=true")
+    assert r_cached_before.status_code == 200
+    assert r_cached_before.json()["radarr"]["reachable"] is False
+    assert r_cached_before.json()["radarr"]["circuit_breaker"]["state"] == "open"
+    assert route.call_count == 0
+
+    # Explicit reset-breaker closes the breaker, records an audit entry, probes live, and refreshes cache.
+    r_reset = as_owner.post("/api/admin/integrations/radarr/reset-breaker")
+    assert r_reset.status_code == 200
+    body = r_reset.json()
+    assert body["ok"] is True
+    assert body["service"] == "radarr"
+    assert body["previous_state"] == "open"
+    assert body["status"]["reachable"] is True
+    assert body["status"]["circuit_breaker"]["state"] == "closed"
+    assert body["status"]["circuit_breaker"]["failures"] == 0
+    assert radarr.breaker.state == "closed"
+    assert route.call_count == 1
+
+    # Verify SharedMutationAudit entry was persisted.
+    audits = db.exec(
+        select(SharedMutationAudit).where(SharedMutationAudit.kind == "integration_breaker_reset")
+    ).all()
+    assert len(audits) == 1
+    assert "radarr" in audits[0].title
+
+    # Subsequent cached GET returns the refreshed healthy/closed state without re-probing.
+    r_cached_after = as_owner.get("/api/status/integrations")
+    assert r_cached_after.status_code == 200
+    assert r_cached_after.json()["radarr"]["reachable"] is True
+    assert r_cached_after.json()["radarr"]["circuit_breaker"]["state"] == "closed"
+    assert route.call_count == 1
+
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_probe_emits_structured_error_codes(monkeypatch):
+    # 1. Unconfigured -> error_code is None
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(radarr, "api_key", None)
+    unconf = await radarr.probe()
+    assert unconf["configured"] is False
+    assert unconf["error_code"] is None
+    assert unconf["error"] is None
+
+    # 2. Healthy -> error_code is None
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    respx.get("http://radarr.test:7878/api/v3/system/status").respond(200, json={"version": "5.0"})
+    healthy = await radarr.probe()
+    assert healthy["reachable"] is True
+    assert healthy["error_code"] is None
+    assert healthy["error"] is None
+
+    # 3. HTTP error -> error_code == "http_error" alongside sanitized error
+    respx.get("http://radarr.test:7878/api/v3/system/status").respond(502, text="bad gateway")
+    http_err = await radarr.probe()
+    assert http_err["reachable"] is False
+    assert http_err["status_code"] == 502
+    assert http_err["error_code"] == "http_error"
+    assert http_err["error"] is not None
+
+    # 4. Network unreachable -> error_code == "unreachable"
+    respx.get("http://radarr.test:7878/api/v3/system/status").mock(
+        side_effect=httpx.ConnectError("connection refused")
+    )
+    unreach = await radarr.probe()
+    assert unreach["reachable"] is False
+    assert unreach["status_code"] is None
+    assert unreach["error_code"] == "unreachable"
+    assert unreach["error"] is not None
+
+    # 5. Maintenance mode -> error_code == "maintenance_mode"
+    monkeypatch.setattr("app.integrations.base.is_service_in_maintenance", lambda _name: True)
+    maint = await radarr.probe()
+    assert maint["maintenance"] is True
+    assert maint["reachable"] is False
+    assert maint["status_code"] == 503
+    assert maint["error_code"] == "maintenance_mode"
+    assert maint["error"] == "Service is in maintenance mode"

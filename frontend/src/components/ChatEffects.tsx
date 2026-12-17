@@ -6,9 +6,9 @@ export type ChatComposerState = "idle" | "focused" | "typing" | "replying";
  * Gemini-Live-inspired luminous stage around a chat composer.
  *
  * Renders three compositor-only swirling radial-gradient light orbs behind the
- * pill, a rotating conic-gradient 1.5px rim, and a gliding top-edge light
- * ribbon. Responds smoothly to focus, active typing, and assistant replying
- * states without ever shifting layout geometry.
+ * pill, a lightweight opacity-pulsed 1.5px gradient rim, and a gliding top-edge
+ * light ribbon. Responds smoothly to focus, active typing, and assistant
+ * replying states without ever shifting layout geometry.
  */
 export function ComposerAuraShell({
   state,
@@ -88,7 +88,7 @@ export function ThinkingPill({
       role="status"
       aria-live="polite"
       aria-label={label}
-      className="chat-thinking-pill inline-flex items-center gap-2.5 rounded-full px-4 py-2.5 backdrop-blur-md animate-fade-in"
+      className="chat-thinking-pill inline-flex items-center gap-2.5 rounded-full px-4 py-2.5 animate-fade-in"
     >
       <span className="chat-thinking-glow" aria-hidden="true" />
       <SwirlDots size="md" className="relative z-[1]" />

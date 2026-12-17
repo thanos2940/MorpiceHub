@@ -30,7 +30,7 @@ import re
 import unicodedata
 import uuid
 from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlmodel import Session, col, select
@@ -60,6 +60,10 @@ LANGUAGE_NAMES = {"el": ("Greek", "Ελληνικά")}
 _DEFAULT_MAX_EPISODES = 30
 # The "partly ready, waiting for the daily limit" push: at most this often.
 _PROGRESS_PUSH_EVERY = timedelta(hours=20)
+# Conservative concurrency bounds so remote SMB probes do not overload Omnisub or Plex.
+_OMNISUB_READ_CONCURRENCY = 5
+_OMNISUB_SUBMIT_CONCURRENCY = 4
+_PLEX_REFRESH_CONCURRENCY = 5
 
 
 class SubtitleError(Exception):
@@ -314,6 +318,40 @@ async def _plex_key(item: dict) -> str | None:
     return None
 
 
+def _build_request_row(
+    user: User,
+    item: dict,
+    season: int | None,
+    response: dict,
+    *,
+    retranslate: bool,
+    batch_id: str | None,
+    plex_rating_key: str | None,
+) -> SubtitleRequest:
+    status = response.get("status") or IN_PROGRESS
+    return SubtitleRequest(
+        user_id=user.id or 0,
+        omnisub_id=str(response.get("id") or ""),
+        media_type=item["media_type"],
+        title=response.get("title") or item.get("title") or "?",
+        year=response.get("year") or item.get("year"),
+        tmdb_id=item.get("tmdb_id"),
+        tvdb_id=item.get("tvdb_id"),
+        season=season,
+        poster=item.get("poster"),
+        language=response.get("language") or omnisub.language,
+        status=status,
+        episodes_json=json.dumps(response.get("episodes") or [], ensure_ascii=False),
+        error=_extract_error(response),
+        logs_json=_logs_json(response),
+        throughput_json=_throughput_json(response),
+        plex_rating_key=plex_rating_key,
+        retranslate=retranslate,
+        batch_id=batch_id,
+        completed_at=None if status in ACTIVE_REQUEST_STATUSES else utcnow(),
+    )
+
+
 async def submit(
     session: Session,
     user: User,
@@ -348,27 +386,15 @@ async def submit(
         "client_ref": str(user.id),
     })
 
-    status = response.get("status") or IN_PROGRESS
-    row = SubtitleRequest(
-        user_id=user.id or 0,
-        omnisub_id=str(response.get("id") or ""),
-        media_type=item["media_type"],
-        title=response.get("title") or item.get("title") or "?",
-        year=response.get("year") or item.get("year"),
-        tmdb_id=item.get("tmdb_id"),
-        tvdb_id=item.get("tvdb_id"),
-        season=season,
-        poster=item.get("poster"),
-        language=response.get("language") or omnisub.language,
-        status=status,
-        episodes_json=json.dumps(response.get("episodes") or [], ensure_ascii=False),
-        error=_extract_error(response),
-        logs_json=_logs_json(response),
-        throughput_json=_throughput_json(response),
-        plex_rating_key=plex_rating_key or await _plex_key(item),
+    resolved_plex_key = plex_rating_key or await _plex_key(item)
+    row = _build_request_row(
+        user,
+        item,
+        season,
+        response,
         retranslate=retranslate,
         batch_id=batch_id,
-        completed_at=None if status in ACTIVE_REQUEST_STATUSES else utcnow(),
+        plex_rating_key=resolved_plex_key,
     )
     session.add(row)
     session.commit()
@@ -423,22 +449,36 @@ async def submit_show(
         raise SubtitleError("not_configured")
     if item.get("media_type") != "show":
         raise SubtitleError("bad_request")
-    plan = await show_plan(item, retranslate)
+
+    plan, cap, plex_key = await asyncio.gather(
+        show_plan(item, retranslate),
+        max_episodes(),
+        _plex_key(item),
+    )
     if seasons:
         wanted_seasons = set(seasons)
         plan = [p for p in plan if p["season"] in wanted_seasons]
     if not plan:
         raise SubtitleError("nothing_to_do")
 
-    cap = await max_episodes()
-    batch_id = uuid.uuid4().hex
-    plex_key = await _plex_key(item)
-    rows: list[SubtitleRequest] = []
-    responses: list[dict | None] = []
+    read_sem = asyncio.Semaphore(_OMNISUB_READ_CONCURRENCY)
+
+    async def _lookup_season(season_num: int) -> dict:
+        async with read_sem:
+            return await lookup(item, season_num)
+
+    large_seasons = [entry["season"] for entry in plan if entry["downloaded"] > cap]
+    season_details: dict[int, dict] = {}
+    if large_seasons:
+        details = await asyncio.gather(*(_lookup_season(s) for s in large_seasons))
+        season_details = dict(zip(large_seasons, details, strict=True))
+
+    work_items: list[tuple[int, list[int] | None]] = []
     for entry in plan:
+        season_num = entry["season"]
         chunks: list[list[int] | None] = [None]
-        if entry["downloaded"] > cap:
-            detail = await lookup(item, entry["season"])
+        if season_num in season_details:
+            detail = season_details[season_num]
             wanted = [
                 e["episode"] for e in detail.get("episodes") or []
                 if e.get("episode") is not None and (
@@ -447,12 +487,74 @@ async def submit_show(
             ]
             chunks = [wanted[i:i + cap] for i in range(0, len(wanted), cap)] or [None]
         for chunk in chunks:
-            row, response = await submit(
-                session, user, item, entry["season"], chunk, retranslate,
-                batch_id=batch_id, plex_rating_key=plex_key,
+            work_items.append((season_num, chunk))
+
+    resolved: dict[int, tuple[SubtitleRequest, dict | None]] = {}
+    to_submit: list[tuple[int, int, list[int] | None]] = []
+    for idx, (season_num, chunk) in enumerate(work_items):
+        if duplicate := _find_duplicate(session, user, item, season_num, chunk, retranslate):
+            resolved[idx] = (duplicate, None)
+        else:
+            to_submit.append((idx, season_num, chunk))
+
+    if to_submit:
+        batch_id = uuid.uuid4().hex
+        submit_sem = asyncio.Semaphore(_OMNISUB_SUBMIT_CONCURRENCY)
+        base_query = omnisub_query(item)
+        requested_by = user.username
+        client_ref = str(user.id)
+
+        async def _submit_chunk(season_num: int, chunk: list[int] | None) -> dict:
+            async with submit_sem:
+                return await omnisub.request_subtitles({
+                    **base_query,
+                    "season": season_num,
+                    "episodes": sorted(set(chunk)) if chunk else None,
+                    "retranslate": retranslate,
+                    "requested_by": requested_by,
+                    "client_ref": client_ref,
+                })
+
+        submit_results = await asyncio.gather(
+            *(_submit_chunk(season_num, chunk) for _, season_num, chunk in to_submit),
+            return_exceptions=True,
+        )
+
+        first_error: BaseException | None = None
+        created_rows: list[tuple[SubtitleRequest, dict]] = []
+        for (idx, season_num, _chunk), result in zip(to_submit, submit_results, strict=True):
+            if isinstance(result, BaseException):
+                if first_error is None:
+                    first_error = result
+                continue
+            row = _build_request_row(
+                user,
+                item,
+                season_num,
+                result,
+                retranslate=retranslate,
+                batch_id=batch_id,
+                plex_rating_key=plex_key,
             )
-            rows.append(row)
-            responses.append(response)
+            session.add(row)
+            created_rows.append((row, result))
+            resolved[idx] = (row, result)
+
+        if created_rows:
+            session.commit()
+            for row, response in created_rows:
+                session.refresh(row)
+                log.info(
+                    "Subtitle request %s (%s) filed for %s%s: %s",
+                    row.id, row.omnisub_id, user.username, " (retranslate)" if retranslate else "",
+                    response.get("summary"),
+                )
+
+        if first_error is not None:
+            raise first_error
+
+    rows = [resolved[i][0] for i in range(len(work_items))]
+    responses = [resolved[i][1] for i in range(len(work_items))]
     return rows, responses
 
 
@@ -497,55 +599,95 @@ def _throughput(row: SubtitleRequest) -> dict:
     return value if isinstance(value, dict) else {"reason": None, "paused_until": None}
 
 
+async def refresh_many(session: Session, rows: list[SubtitleRequest]) -> list[SubtitleRequest]:
+    """Pull the latest state from Omnisub for a batch of rows concurrently,
+    applying all row updates in one transaction before refreshing Plex and notifying.
+    """
+    if not rows:
+        return []
+
+    read_sem = asyncio.Semaphore(_OMNISUB_READ_CONCURRENCY)
+
+    async def _fetch(omnisub_id: str) -> dict:
+        async with read_sem:
+            return await omnisub.get_request(omnisub_id)
+
+    omnisub_ids = [row.omnisub_id for row in rows]
+    results = await asyncio.gather(
+        *(_fetch(oid) for oid in omnisub_ids),
+        return_exceptions=True,
+    )
+
+    dirty = False
+    plex_pending: list[tuple[SubtitleRequest, list[dict]]] = []
+    notify_pending: list[SubtitleRequest] = []
+    progress_pending: list[SubtitleRequest] = []
+
+    for row, result in zip(rows, results, strict=True):
+        if isinstance(result, OmnisubError):
+            if result.status_code == 404:
+                # Omnisub no longer knows it (its database was reset). Nothing will
+                # ever finish, so stop presenting it as in progress.
+                was = row.status
+                row.status = "failed"
+                row.error = row.error or "Request not found in translator"
+                row.completed_at = row.completed_at or utcnow()
+                row.updated_at = utcnow()
+                session.add(row)
+                dirty = True
+                if was in ACTIVE_REQUEST_STATUSES:
+                    notify_pending.append(row)
+            else:
+                log.info("Could not refresh subtitle request %s: %s", row.id, result)
+            continue
+        if isinstance(result, BaseException):
+            raise result
+
+        data = result
+        previous = {
+            e.get("episode_name"): e.get("state") for e in json.loads(row.episodes_json or "[]")
+        }
+        episodes = data.get("episodes") or []
+        newly_done = [
+            e for e in episodes
+            if e.get("state") in ("completed", "complete")
+            and previous.get(e.get("episode_name")) not in ("completed", "complete")
+        ]
+
+        was = row.status
+        row.status = data.get("status") or row.status
+        row.episodes_json = json.dumps(episodes, ensure_ascii=False)
+        row.error = _extract_error(data) or row.error
+        row.logs_json = _logs_json(data) or row.logs_json
+        row.throughput_json = _throughput_json(data) or row.throughput_json
+        row.updated_at = utcnow()
+        if row.status not in ACTIVE_REQUEST_STATUSES and row.completed_at is None:
+            row.completed_at = utcnow()
+        session.add(row)
+        dirty = True
+
+        if newly_done:
+            plex_pending.append((row, newly_done))
+        if was in ACTIVE_REQUEST_STATUSES and row.status not in ACTIVE_REQUEST_STATUSES:
+            notify_pending.append(row)
+        elif row.status in ACTIVE_REQUEST_STATUSES:
+            progress_pending.append(row)
+
+    if dirty:
+        session.commit()
+
+    if plex_pending:
+        await _refresh_plex_many(session, plex_pending)
+    for row in notify_pending:
+        await _notify(session, row)
+    for row in progress_pending:
+        await _maybe_progress_push(session, row)
+    return rows
+
+
 async def refresh(session: Session, row: SubtitleRequest) -> SubtitleRequest:
     """Pull the latest state from Omnisub; refresh Plex for newly finished episodes."""
-    try:
-        data = await omnisub.get_request(row.omnisub_id)
-    except OmnisubError as exc:
-        if exc.status_code == 404:
-            # Omnisub no longer knows it (its database was reset). Nothing will
-            # ever finish, so stop presenting it as in progress.
-            was = row.status
-            row.status = "failed"
-            row.error = row.error or "Request not found in translator"
-            row.completed_at = row.completed_at or utcnow()
-            row.updated_at = utcnow()
-            session.add(row)
-            session.commit()
-            if was in ACTIVE_REQUEST_STATUSES:
-                await _notify(session, row)
-        else:
-            log.info("Could not refresh subtitle request %s: %s", row.id, exc)
-        return row
-
-    previous = {
-        e.get("episode_name"): e.get("state") for e in json.loads(row.episodes_json or "[]")
-    }
-    episodes = data.get("episodes") or []
-    newly_done = [
-        e for e in episodes
-        if e.get("state") in ("completed", "complete")
-        and previous.get(e.get("episode_name")) not in ("completed", "complete")
-    ]
-
-    was = row.status
-    row.status = data.get("status") or row.status
-    row.episodes_json = json.dumps(episodes, ensure_ascii=False)
-    row.error = _extract_error(data) or row.error
-    row.logs_json = _logs_json(data) or row.logs_json
-    row.throughput_json = _throughput_json(data) or row.throughput_json
-    row.updated_at = utcnow()
-    if row.status not in ACTIVE_REQUEST_STATUSES and row.completed_at is None:
-        row.completed_at = utcnow()
-    session.add(row)
-    session.commit()
-
-    if newly_done:
-        await _refresh_plex(session, row, newly_done)
-    if was in ACTIVE_REQUEST_STATUSES and row.status not in ACTIVE_REQUEST_STATUSES:
-        await _notify(session, row)
-    elif row.status in ACTIVE_REQUEST_STATUSES:
-        await _maybe_progress_push(session, row)
+    await refresh_many(session, [row])
     return row
 
 
@@ -636,36 +778,101 @@ async def _maybe_progress_push(session: Session, row: SubtitleRequest) -> None:
     await push.notify_subtitles(lead.user_id, "progress", lead.title, scope, lead.id, done=done, total=total)
 
 
-async def _refresh_plex(session: Session, row: SubtitleRequest, episodes: list[dict]) -> None:
-    if not plex.configured:
+async def _refresh_plex_many(
+    session: Session,
+    pending: list[tuple[SubtitleRequest, list[dict]]],
+) -> None:
+    if not plex.configured or not pending:
         return
-    if not row.plex_rating_key:
-        # The item may have reached Plex after the request was filed.
-        row.plex_rating_key = await _plex_key({
-            "title": row.title, "year": row.year, "media_type": row.media_type,
-        })
-        if not row.plex_rating_key:
-            return
-        session.add(row)
-        session.commit()
 
-    try:
-        keys = [row.plex_rating_key]
-        if row.media_type == "show":
+    plex_sem = asyncio.Semaphore(_PLEX_REFRESH_CONCURRENCY)
+
+    missing_key_rows: list[tuple[SubtitleRequest, dict]] = [
+        (row, {"title": row.title, "year": row.year, "media_type": row.media_type})
+        for row, _ in pending
+        if not row.plex_rating_key
+    ]
+    if missing_key_rows:
+        async def _lookup_key(item_info: dict) -> str | None:
+            async with plex_sem:
+                return await _plex_key(item_info)
+
+        found_keys = await asyncio.gather(
+            *(_lookup_key(info) for _, info in missing_key_rows),
+        )
+        updated_keys = False
+        for (row, _), found_key in zip(missing_key_rows, found_keys, strict=True):
+            if found_key:
+                row.plex_rating_key = found_key
+                session.add(row)
+                updated_keys = True
+        if updated_keys:
+            session.commit()
+
+    # Extract pure values before concurrent Plex I/O so Session is never touched concurrently.
+    targets: list[tuple[int | None, str, str, list[dict]]] = [
+        (row.id, row.plex_rating_key, row.media_type, episodes)
+        for row, episodes in pending
+        if row.plex_rating_key
+    ]
+    if not targets:
+        return
+
+    async def _resolve_row_keys(
+        row_id: int | None,
+        rating_key: str,
+        media_type: str,
+        episodes: list[dict],
+    ) -> list[str]:
+        try:
+            if media_type != "show":
+                return [rating_key]
             by_season: dict[int, list[int]] = {}
             for e in episodes:
                 if e.get("season") is not None and e.get("episode") is not None:
                     by_season.setdefault(e["season"], []).append(e["episode"])
-            episode_keys: list[str] = []
-            for number, wanted in by_season.items():
-                episode_keys += await plex.episode_keys(row.plex_rating_key, number, wanted)
-            keys = episode_keys or keys
-        for key in keys:
+            if not by_season:
+                return [rating_key]
+            season_results = await asyncio.gather(
+                *(plex.episode_keys(rating_key, number, wanted) for number, wanted in by_season.items()),
+            )
+            episode_keys = [k for batch in season_results for k in batch]
+            return episode_keys or [rating_key]
+        except IntegrationError as exc:
+            # The subtitle is on disk regardless; Plex's next scheduled scan finds it.
+            log.warning("Plex refresh after subtitle request %s failed: %s", row_id, exc)
+            return []
+
+    resolved_batches = await asyncio.gather(
+        *(_resolve_row_keys(row_id, rk, mtype, eps) for row_id, rk, mtype, eps in targets),
+    )
+    unique_keys = list(dict.fromkeys(k for batch in resolved_batches for k in batch))
+    if not unique_keys:
+        return
+
+    async def _refresh_one(key: str) -> None:
+        async with plex_sem:
             await plex.refresh_item(key)
-        log.info("Refreshed %d Plex item(s) for subtitle request %s", len(keys), row.id)
-    except IntegrationError as exc:
-        # The subtitle is on disk regardless; Plex's next scheduled scan finds it.
-        log.warning("Plex refresh after subtitle request %s failed: %s", row.id, exc)
+
+    refresh_results = await asyncio.gather(
+        *(_refresh_one(key) for key in unique_keys),
+        return_exceptions=True,
+    )
+    refreshed_count = 0
+    row_ids = [row_id for row_id, _, _, _ in targets]
+    for key, res in zip(unique_keys, refresh_results, strict=True):
+        if isinstance(res, IntegrationError):
+            log.warning("Plex refresh for item %s (subtitle requests %s) failed: %s", key, row_ids, res)
+        elif isinstance(res, BaseException):
+            raise res
+        else:
+            refreshed_count += 1
+    if refreshed_count:
+        log.info("Refreshed %d Plex item(s) for subtitle request(s) %s", refreshed_count, row_ids)
+
+
+async def _refresh_plex(session: Session, row: SubtitleRequest, episodes: list[dict]) -> None:
+    await _refresh_plex_many(session, [(row, episodes)])
 
 
 async def cancel_request(session: Session, row: SubtitleRequest) -> list[SubtitleRequest]:
@@ -677,14 +884,28 @@ async def cancel_request(session: Session, row: SubtitleRequest) -> list[Subtitl
             return rows
         raise SubtitleError("already_finished")
 
-    now = utcnow()
-    for r in active:
-        if r.omnisub_id:
+    cancel_sem = asyncio.Semaphore(_OMNISUB_READ_CONCURRENCY)
+
+    async def _cancel_remote(omnisub_id: str) -> None:
+        async with cancel_sem:
             try:
-                await omnisub.cancel_request(r.omnisub_id)
+                await omnisub.cancel_request(omnisub_id)
             except OmnisubError as exc:
                 if exc.status_code != 404:
                     raise
+
+    remote_ids = [r.omnisub_id for r in active if r.omnisub_id]
+    if remote_ids:
+        cancel_results = await asyncio.gather(
+            *(_cancel_remote(oid) for oid in remote_ids),
+            return_exceptions=True,
+        )
+        for res in cancel_results:
+            if isinstance(res, BaseException):
+                raise res
+
+    now = utcnow()
+    for r in active:
         episodes = json.loads(r.episodes_json or "[]")
         for ep in episodes:
             if ep.get("state") in ACTIVE_STATES or ep.get("state") == IN_PROGRESS:
@@ -704,11 +925,10 @@ async def poll_once() -> int:
     if not omnisub.configured:
         return 0
     with Session(engine, expire_on_commit=False) as session:
-        rows = session.exec(
+        rows = list(session.exec(
             select(SubtitleRequest).where(col(SubtitleRequest.status).in_(ACTIVE_REQUEST_STATUSES))
-        ).all()
-        for row in rows:
-            await refresh(session, row)
+        ).all())
+        await refresh_many(session, rows)
         return len(rows)
 
 
@@ -720,7 +940,7 @@ async def poll_loop() -> None:
             await poll_once()
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001 - a bad poll must not end the loop
+        except Exception:  # a bad poll must not end the loop
             log.exception("Subtitle request poll failed")
 
 
@@ -759,7 +979,7 @@ def _finished_unseen(session: Session, user: User) -> list[SubtitleRequest]:
             SubtitleRequest.user_id == user.id,
             ~col(SubtitleRequest.status).in_(ACTIVE_REQUEST_STATUSES),
             SubtitleRequest.status != "cancelled",
-            SubtitleRequest.seen_at == None,  # noqa: E711 - SQL IS NULL
+            SubtitleRequest.seen_at == None,  # SQL IS NULL
         )
     ).all())
 
@@ -1069,9 +1289,9 @@ def local_time(iso: str | None) -> str | None:
     except ValueError:
         return None
     if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
+        moment = moment.replace(tzinfo=UTC)
     local = athens(moment)
-    today = athens(datetime.now(timezone.utc)).date()
+    today = athens(datetime.now(UTC)).date()
     return local.strftime("%H:%M") if local.date() == today else local.strftime("%a %H:%M")
 
 
@@ -1081,10 +1301,10 @@ def athens(moment: datetime) -> datetime:
     EU rule: UTC+3 from the last Sunday of March 01:00 UTC to the last Sunday
     of October 01:00 UTC, UTC+2 otherwise.
     """
-    utc = moment.astimezone(timezone.utc)
+    utc = moment.astimezone(UTC)
 
     def last_sunday(month: int) -> datetime:
-        day = datetime(utc.year, month, 31, 1, tzinfo=timezone.utc)
+        day = datetime(utc.year, month, 31, 1, tzinfo=UTC)
         return day - timedelta(days=(day.weekday() + 1) % 7)
 
     summer = last_sunday(3) <= utc < last_sunday(10)

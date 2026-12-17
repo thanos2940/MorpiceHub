@@ -8,18 +8,23 @@ import logging
 import re
 import shutil
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from sqlmodel import Session, select
+from sqlmodel import Session, col, desc, select
 
 from app import push
 from app.config import settings
 from app.db import engine, prune_old_rate_limit_events
 from app.integrations.arr import radarr, sonarr
-from app.integrations.base import get_http_client
+from app.integrations.base import (
+    ServiceMaintenanceError,
+    get_http_client,
+    is_service_in_maintenance,
+)
 from app.integrations.discord import discord
 from app.integrations.downloads import (
     get_filtered_download_telemetry,
@@ -31,14 +36,18 @@ from app.integrations.plex import plex
 from app.integrations.pulsarr import pulsarr
 from app.integrations.qbittorrent import qbittorrent
 from app.integrations.tautulli import tautulli
-from app.models import RequestAudit, Role, User, WatchdogStateEntry, utcnow
+from app.models import PushSubscription, RequestAudit, Role, User, WatchdogStateEntry, utcnow
 
 log = logging.getLogger(__name__)
 
 WATCHDOG_INTERVAL_SECONDS = 300
 THROTTLE_POLL_SECONDS = 60
+THROTTLE_INITIAL_DELAY_SECONDS = 45
+HEALTH_INITIAL_DELAY_SECONDS = 45
 ARR_TAG_SYNC_INTERVAL_SECONDS = 3600
+ARR_TAG_SYNC_INITIAL_DELAY_SECONDS = 180
 QUALITY_COACH_INTERVAL_SECONDS = 24 * 3600
+QUALITY_COACH_INITIAL_DELAY_SECONDS = 600
 QUALITY_COACH_COOLDOWN_DAYS = 30
 QUALITY_COACH_MIN_PLAYS = 3
 BACKUP_STATUS_PATH = Path(r"C:\ServerTools\Scripts\last_backup_status.json")
@@ -46,6 +55,12 @@ BACKUP_MAX_AGE_HOURS = 26.0
 STRIKES_BEFORE_ALERT = 2
 DISK_REALERT_SECONDS = 24 * 3600
 LEAVING_SOON_ALERT_DAYS = 7
+LEAVING_SOON_AUDIT_LOOKBACK_DAYS = 365
+LEAVING_SOON_AUDIT_LIMIT = 5000
+HOUSEKEEPING_CONCURRENCY = 5
+
+_TITLE_YEAR_RE = re.compile(r"[\(\[]\s*(?:19|20)\d{2}\s*[\)\]]")
+_TITLE_NON_WORD_RE = re.compile(r"[^\w\s]")
 
 _DISK_THRESHOLDS_GB: tuple[tuple[str, float, float], ...] = (
     ("C:\\", 10.0, 12.0),
@@ -128,6 +143,33 @@ def _set_kv(key: str, value: str) -> None:
         log.debug("Watchdog state persist skipped for %s: %s", key, exc)
 
 
+def _set_kv_many(entries: dict[str, str]) -> None:
+    if not entries:
+        return
+    try:
+        now = utcnow()
+        with Session(engine) as session:
+            existing = {
+                row.key: row
+                for row in session.exec(
+                    select(WatchdogStateEntry).where(
+                        col(WatchdogStateEntry.key).in_(list(entries.keys()))
+                    )
+                ).all()
+            }
+            for key, value in entries.items():
+                row = existing.get(key)
+                if row is None:
+                    row = WatchdogStateEntry(key=key, value=value, updated_at=now)
+                else:
+                    row.value = value
+                    row.updated_at = now
+                session.add(row)
+            session.commit()
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Watchdog batch state persist skipped for %d keys: %s", len(entries), exc)
+
+
 def load_persisted_state(state: WatchdogState) -> None:
     """Restore alert cooldowns from SQLite so service restarts never re-spam Discord."""
     raw = _get_kv("alerts_v1")
@@ -183,7 +225,9 @@ async def _probe_services() -> dict[str, bool]:
         "maintainerr": maintainerr,
     }
     probes: dict[str, Any] = {
-        name: client.ping() for name, client in clients.items() if client.configured
+        name: client.ping()
+        for name, client in clients.items()
+        if client.configured and not is_service_in_maintenance(name)
     }
     for name, url in _LOCAL_HTTP_SERVICES:
         probes[name] = _ping_http(url)
@@ -204,12 +248,17 @@ def _default_disk_usage(path: str) -> tuple[int, int, int] | None:
 
 
 def _norm_title(title: str | None) -> str:
-    cleaned = re.sub(r"[\(\[]\s*(?:19|20)\d{2}\s*[\)\]]", "", title or "")
-    return re.sub(r"[^\w\s]", " ", cleaned.lower()).strip()
+    cleaned = _TITLE_YEAR_RE.sub("", title or "")
+    return _TITLE_NON_WORD_RE.sub(" ", cleaned.lower()).strip()
 
 
 async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
-    if not (radarr.configured or sonarr.configured or qbittorrent.configured):
+    active_download_services = (
+        (radarr.configured and not is_service_in_maintenance("radarr"))
+        or (sonarr.configured and not is_service_in_maintenance("sonarr"))
+        or (qbittorrent.configured and not is_service_in_maintenance("qbittorrent"))
+    )
+    if not active_download_services:
         return 0
     sent = 0
     try:
@@ -300,13 +349,15 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
                         reason,
                     )
         state.notified_user_stuck &= active_user_stuck
+    except ServiceMaintenanceError:
+        log.debug("Watchdog stuck download notification pass skipped (maintenance mode)")
     except Exception as exc:  # noqa: BLE001
         log.warning("Watchdog stuck download notification pass failed: %s", exc)
     return sent
 
 
 async def _check_pending_approvals_notifications(state: WatchdogState) -> int:
-    if not pulsarr.configured:
+    if not pulsarr.configured or is_service_in_maintenance("pulsarr"):
         return 0
     sent = 0
     try:
@@ -354,13 +405,15 @@ async def _check_pending_approvals_notifications(state: WatchdogState) -> int:
                     )
                 except Exception as exc:  # noqa: BLE001
                     log.warning("Watchdog approval Discord alert failed: %s", exc)
+    except ServiceMaintenanceError:
+        log.debug("Watchdog approval notification pass skipped (maintenance mode)")
     except Exception as exc:  # noqa: BLE001
         log.warning("Watchdog approval notification pass failed: %s", exc)
     return sent
 
 
 async def _check_leaving_soon_notifications(state: WatchdogState) -> int:
-    if not maintainerr.configured:
+    if not maintainerr.configured or is_service_in_maintenance("maintainerr"):
         return 0
     sent = 0
     try:
@@ -374,25 +427,51 @@ async def _check_leaving_soon_notifications(state: WatchdogState) -> int:
             state.notified_user_leaving.clear()
             return 0
 
+        expiring_entries: list[tuple[str, str, str, int]] = []
+        for item in expiring:
+            item_title = str(item.get("title") or "").strip()
+            norm = _norm_title(item_title)
+            if not norm:
+                continue
+            ms_id = str(item.get("media_server_id") or norm)
+            expiring_entries.append((item_title, norm, ms_id, int(item["days_left"])))
+
+        if not expiring_entries:
+            state.notified_user_leaving.clear()
+            return 0
+
+        audit_cutoff = utcnow() - timedelta(days=LEAVING_SOON_AUDIT_LOOKBACK_DAYS)
         with Session(engine) as session:
-            all_users = session.exec(select(User)).all()
-            audits = session.exec(
-                select(RequestAudit).where(RequestAudit.result != "cancelled")
+            user_rows = [
+                (uid, pulsarr_uid)
+                for uid, pulsarr_uid in session.exec(
+                    select(User.id, User.pulsarr_user_id)
+                ).all()
+                if uid is not None
+            ]
+            audit_rows = session.exec(
+                select(RequestAudit.user_id, RequestAudit.title)
+                .where(
+                    RequestAudit.result != "cancelled",
+                    RequestAudit.created_at >= audit_cutoff,
+                )
+                .order_by(desc(RequestAudit.created_at))
+                .limit(LEAVING_SOON_AUDIT_LIMIT)
             ).all()
 
         titles_by_user: dict[int, set[str]] = {}
-        for audit in audits:
-            if audit.user_id is not None and audit.title:
-                titles_by_user.setdefault(audit.user_id, set()).add(_norm_title(audit.title))
+        for user_id, title in audit_rows:
+            if user_id is not None and title:
+                titles_by_user.setdefault(user_id, set()).add(_norm_title(title))
 
-        active_leaving: set[str] = set()
-        for u in all_users:
-            if u.id is None:
-                continue
-            user_titles = set(titles_by_user.get(u.id, set()))
-            if pulsarr.configured and u.pulsarr_user_id:
+        sem = asyncio.Semaphore(HOUSEKEEPING_CONCURRENCY)
+
+        async def _process_user(user_id: int, pulsarr_user_id: str | None) -> tuple[set[str], int]:
+            user_titles = set(titles_by_user.get(user_id, set()))
+            if pulsarr.configured and not is_service_in_maintenance("pulsarr") and pulsarr_user_id:
                 try:
-                    wl = await pulsarr.get_user_watchlist(u.pulsarr_user_id)
+                    async with sem:
+                        wl = await pulsarr.get_user_watchlist(pulsarr_user_id)
                     for w in wl or []:
                         wt = w.get("title") or w.get("contentTitle")
                         if wt:
@@ -400,23 +479,52 @@ async def _check_leaving_soon_notifications(state: WatchdogState) -> int:
                 except Exception:  # noqa: BLE001
                     pass
             if not user_titles:
-                continue
+                return set(), 0
 
-            for item in expiring:
-                item_title = str(item.get("title") or "").strip()
-                norm = _norm_title(item_title)
-                if not norm or norm not in user_titles:
+            user_active: set[str] = set()
+            to_notify: list[tuple[str, int]] = []
+            for item_title, norm, ms_id, days_left in expiring_entries:
+                if norm not in user_titles:
                     continue
-                ms_id = str(item.get("media_server_id") or norm)
-                lkey = f"{u.id}:{ms_id}"
-                active_leaving.add(lkey)
+                lkey = f"{user_id}:{ms_id}"
+                user_active.add(lkey)
                 if lkey not in state.notified_user_leaving:
                     state.notified_user_leaving.add(lkey)
-                    sent += await push.notify_user_leaving_soon(
-                        u.id, item_title, int(item["days_left"])
-                    )
+                    to_notify.append((item_title, days_left))
+
+            user_sent = 0
+            if to_notify:
+                async def _notify_one(title_str: str, days: int) -> int:
+                    async with sem:
+                        return await push.notify_user_leaving_soon(user_id, title_str, days)
+
+                push_results = await asyncio.gather(
+                    *(_notify_one(title_str, days) for title_str, days in to_notify),
+                    return_exceptions=True,
+                )
+                for res in push_results:
+                    if isinstance(res, Exception):
+                        log.warning("Watchdog leaving-soon push failed for user %s: %s", user_id, res)
+                    else:
+                        user_sent += int(res)
+            return user_active, user_sent
+
+        active_leaving: set[str] = set()
+        results = await asyncio.gather(
+            *(_process_user(uid, puid) for uid, puid in user_rows),
+            return_exceptions=True,
+        )
+        for res in results:
+            if isinstance(res, Exception):
+                log.warning("Watchdog leaving-soon user pass failed: %s", res)
+                continue
+            user_active, user_sent = res
+            active_leaving |= user_active
+            sent += user_sent
 
         state.notified_user_leaving &= active_leaving
+    except ServiceMaintenanceError:
+        log.debug("Watchdog leaving-soon notification pass skipped (maintenance mode)")
     except Exception as exc:  # noqa: BLE001
         log.warning("Watchdog leaving-soon notification pass failed: %s", exc)
     return sent
@@ -436,7 +544,18 @@ async def watchdog_check_once(
     newly_down: list[str] = []
     recovered: list[str] = []
 
+    # Quietly clear strikes/down-alert state for any service currently in maintenance
+    # so enabling maintenance never fires outage or false recovery alerts.
+    for tracked in list(set(state.failures) | set(state.alerted_down)):
+        if is_service_in_maintenance(tracked):
+            state.failures[tracked] = 0
+            state.alerted_down.discard(tracked)
+
     for name, ok in statuses.items():
+        if is_service_in_maintenance(name):
+            state.failures[name] = 0
+            state.alerted_down.discard(name)
+            continue
         if ok:
             state.failures[name] = 0
             if name in state.alerted_down:
@@ -546,17 +665,20 @@ async def watchdog_check_once(
 
 async def sync_plex_qbit_throttle(state: WatchdogState) -> dict[str, Any]:
     """Dynamically toggle qBittorrent Alt Speed Limits based on active remote Plex streams."""
-    if not qbittorrent.configured or not (plex.configured or tautulli.configured):
+    qb_active = qbittorrent.configured and not is_service_in_maintenance("qbittorrent")
+    plex_active = plex.configured and not is_service_in_maintenance("plex")
+    tautulli_active = tautulli.configured and not is_service_in_maintenance("tautulli")
+    if not qb_active or not (plex_active or tautulli_active):
         return {"skipped": True, "remote_streams": 0, "changed": False}
 
     remote_streams: int | None = None
-    if plex.configured:
+    if plex_active:
         try:
             remote_streams = await plex.get_remote_session_count()
         except Exception as exc:  # noqa: BLE001
             log.debug("Plex remote session check failed, falling back to Tautulli: %s", exc)
 
-    if remote_streams is None and tautulli.configured:
+    if remote_streams is None and tautulli_active:
         try:
             activity = await tautulli.get_activity()
             sessions = (activity or {}).get("sessions") or []
@@ -587,6 +709,8 @@ async def sync_plex_qbit_throttle(state: WatchdogState) -> dict[str, Any]:
                 "ON" if want_alt else "OFF",
             )
             return {"skipped": False, "remote_streams": remote_streams, "alt_speed": want_alt, "changed": True}
+    except ServiceMaintenanceError:
+        log.debug("Plex-aware qBittorrent throttle skipped (maintenance mode)")
     except Exception as exc:  # noqa: BLE001 - safe if qBit is temporarily unreachable
         log.warning("Plex-aware qBittorrent throttle update failed: %s", exc)
     return {"skipped": False, "remote_streams": remote_streams, "alt_speed": state.qbit_alt_speed_active, "changed": False}
@@ -598,7 +722,7 @@ async def sync_qbit_vpn_interface() -> dict[str, Any]:
     Zero IP-leak guarantee: only rebinds when ProtonVPN is configured and actively
     present in qBittorrent's live networkInterfaceList; never falls back to Any/Ethernet.
     """
-    if not qbittorrent.configured:
+    if not qbittorrent.configured or is_service_in_maintenance("qbittorrent"):
         return {"skipped": True, "rebound": False}
 
     try:
@@ -648,6 +772,9 @@ async def sync_qbit_vpn_interface() -> dict[str, Any]:
             "old_interface": cur_id,
             "new_interface": live_id,
         }
+    except ServiceMaintenanceError:
+        log.debug("qBittorrent VPN interface check skipped (maintenance mode)")
+        return {"skipped": True, "rebound": False}
     except Exception as exc:  # noqa: BLE001 - safe if qBit is temporarily unreachable
         log.warning("qBittorrent VPN interface check failed: %s", exc)
         return {"skipped": True, "rebound": False}
@@ -681,9 +808,9 @@ async def check_backup_freshness(
                 if not raw_ts:
                     problem = "Backup status missing timestamp"
                 else:
-                    dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                    dt = datetime.fromisoformat(raw_ts)
                     if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=timezone.utc)
+                        dt = dt.replace(tzinfo=UTC)
                     age_hours = max(0.0, (now_ts - dt.timestamp()) / 3600.0)
                     if age_hours > BACKUP_MAX_AGE_HOURS:
                         problem = f"Last successful backup is {age_hours:.1f}h old (limit {BACKUP_MAX_AGE_HOURS:.0f}h)"
@@ -753,38 +880,74 @@ async def check_quality_coach_once(
     now_utc: datetime | None = None,
 ) -> int:
     """Daily check: send a one-time Greek Web Push (30d cooldown) to users repeatedly hitting 720p caps or SRT burn-in."""
-    if not tautulli.configured:
+    if not tautulli.configured or is_service_in_maintenance("tautulli"):
         return 0
     now = now_utc or utcnow()
     cooldown_cutoff = now - timedelta(days=QUALITY_COACH_COOLDOWN_DAYS)
     history_cutoff_ts = (now - timedelta(days=30)).timestamp()
-    sent = 0
 
     with Session(engine) as session:
-        users = session.exec(select(User).where(User.tautulli_user_id != None)).all()  # noqa: E711
+        user_rows = session.exec(
+            select(User.id, User.username, User.tautulli_user_id).where(
+                User.tautulli_user_id != None
+            )
+        ).all()
+        candidate_users = [
+            (uid, uname, str(tid))
+            for uid, uname, tid in user_rows
+            if uid is not None and tid
+        ]
+        if not candidate_users:
+            return 0
 
-    for u in users:
-        if u.id is None or not u.tautulli_user_id:
+        candidate_ids = [uid for uid, _, _ in candidate_users]
+        subscribed_ids = set(
+            session.exec(
+                select(PushSubscription.user_id)
+                .where(col(PushSubscription.user_id).in_(candidate_ids))
+                .distinct()
+            ).all()
+        )
+        if not subscribed_ids:
+            return 0
+
+        kv_keys = [f"quality_coach:{uid}" for uid in subscribed_ids]
+        cooldown_rows = session.exec(
+            select(WatchdogStateEntry.key, WatchdogStateEntry.value).where(
+                col(WatchdogStateEntry.key).in_(kv_keys)
+            )
+        ).all()
+        cooldown_by_key = {key: value for key, value in cooldown_rows}
+
+    eligible: list[tuple[int, str, str, str]] = []
+    for uid, uname, tid in candidate_users:
+        if uid not in subscribed_ids:
             continue
-        if not push.has_subscriptions(u.id):
-            continue
-        kv_key = f"quality_coach:{u.id}"
-        last_raw = _get_kv(kv_key)
+        kv_key = f"quality_coach:{uid}"
+        last_raw = cooldown_by_key.get(kv_key)
         if last_raw:
             try:
-                last_dt = datetime.fromisoformat(last_raw.replace("Z", "+00:00"))
+                last_dt = datetime.fromisoformat(last_raw)
                 if last_dt.tzinfo is None:
-                    last_dt = last_dt.replace(tzinfo=timezone.utc)
+                    last_dt = last_dt.replace(tzinfo=UTC)
                 if last_dt >= cooldown_cutoff:
                     continue
             except ValueError:
                 pass
+        eligible.append((uid, uname, tid, kv_key))
 
-        try:
-            history = await tautulli.get_user_history(str(u.tautulli_user_id), length=20)
-        except Exception as exc:  # noqa: BLE001
-            log.debug("Quality coach history fetch failed for %s: %s", u.username, exc)
-            continue
+    if not eligible:
+        return 0
+
+    sem = asyncio.Semaphore(HOUSEKEEPING_CONCURRENCY)
+
+    async def _check_user(uid: int, uname: str, tid: str, kv_key: str) -> str | None:
+        async with sem:
+            try:
+                history = await tautulli.get_user_history(tid, length=20)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("Quality coach history fetch failed for %s: %s", uname, exc)
+                return None
 
         cap_count = 0
         sub_count = 0
@@ -805,63 +968,126 @@ async def check_quality_coach_once(
 
         if cap_count >= QUALITY_COACH_MIN_PLAYS or sub_count >= QUALITY_COACH_MIN_PLAYS:
             reason = "cap" if cap_count >= sub_count else "subtitle_burn"
-            delivered = await push.notify_user_quality_coach(u.id, reason=reason)
+            async with sem:
+                delivered = await push.notify_user_quality_coach(uid, reason=reason)
             if delivered > 0:
-                _set_kv(kv_key, now.isoformat())
-                sent += 1
-    return sent
+                return kv_key
+        return None
+
+    results = await asyncio.gather(
+        *(_check_user(uid, uname, tid, kv_key) for uid, uname, tid, kv_key in eligible),
+        return_exceptions=True,
+    )
+    notified_keys: list[str] = []
+    for res in results:
+        if isinstance(res, Exception):
+            log.debug("Quality coach user task failed: %s", res)
+        elif isinstance(res, str):
+            notified_keys.append(res)
+
+    if notified_keys:
+        _set_kv_many({key: now.isoformat() for key in notified_keys})
+    return len(notified_keys)
 
 
 async def ensure_arr_searchable_tags_once() -> dict[str, int]:
     """Ensure monitored or missing-file Arr items carry an anime/non-anime tag."""
     counts = {"radarr": 0, "sonarr": 0}
-    for name, client in (("radarr", radarr), ("sonarr", sonarr)):
-        if not client.configured:
-            continue
+    configured_clients = [
+        (name, client)
+        for name, client in (("radarr", radarr), ("sonarr", sonarr))
+        if client.configured and not is_service_in_maintenance(name)
+    ]
+    if not configured_clients:
+        return counts
+
+    async def _sync_one(name: str, client: Any) -> tuple[str, int]:
         try:
-            counts[name] = await client.ensure_library_searchable_tags()
+            return name, await client.ensure_library_searchable_tags()
+        except ServiceMaintenanceError:
+            log.debug("Searchable tag sync skipped for %s (maintenance mode)", name)
+            return name, 0
         except Exception as exc:  # noqa: BLE001 - periodic housekeeping must not crash loop
             log.warning("Searchable tag sync failed for %s: %s", name, exc)
+            return name, 0
+
+    results = await asyncio.gather(
+        *(_sync_one(name, client) for name, client in configured_clients)
+    )
+    for name, count in results:
+        counts[name] = count
     return counts
 
 
-async def watchdog_loop() -> None:
-    """Background loop: 60s Plex-aware qBit throttler, 5m health/disk/backup alerts, 1h housekeeping, 24h quality coach."""
+async def throttle_loop() -> None:
+    """Dedicated 60s background loop for Plex-aware qBit throttling and VPN LUID rebinding."""
     state = WatchdogState()
-    load_persisted_state(state)
-    last_health_at: float | None = None
-    last_tag_sync_at: float | None = None
-    last_coach_at: float | None = None
-    await asyncio.sleep(45)
+    if THROTTLE_INITIAL_DELAY_SECONDS > 0:
+        await asyncio.sleep(THROTTLE_INITIAL_DELAY_SECONDS)
     while True:
         try:
             await sync_plex_qbit_throttle(state)
             await sync_qbit_vpn_interface()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Throttle/VPN loop iteration failed: %s", exc)
+        await asyncio.sleep(THROTTLE_POLL_SECONDS)
 
-            now = time.monotonic()
-            if last_health_at is None or (now - last_health_at) >= WATCHDOG_INTERVAL_SECONDS:
+
+async def housekeeping_loop() -> None:
+    """Background housekeeping loop: 5m health/disk/backup alerts, 1h Arr tag sync & pruning, 24h quality coach."""
+    state = WatchdogState()
+    load_persisted_state(state)
+    boot = time.monotonic()
+    next_health_at = boot + HEALTH_INITIAL_DELAY_SECONDS
+    next_tag_sync_at = boot + ARR_TAG_SYNC_INITIAL_DELAY_SECONDS
+    next_coach_at = boot + QUALITY_COACH_INITIAL_DELAY_SECONDS
+
+    while True:
+        next_due = min(next_health_at, next_tag_sync_at, next_coach_at)
+        delay = max(0.0, next_due - time.monotonic())
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+        now = time.monotonic()
+        if now >= next_health_at:
+            try:
                 await watchdog_check_once(state)
                 await check_backup_freshness(state)
                 save_persisted_state(state)
-                last_health_at = now
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Watchdog health/backup pass failed: %s", exc)
+            next_health_at = time.monotonic() + WATCHDOG_INTERVAL_SECONDS
 
-            if last_tag_sync_at is None or (now - last_tag_sync_at) >= ARR_TAG_SYNC_INTERVAL_SECONDS:
+        now = time.monotonic()
+        if now >= next_tag_sync_at:
+            try:
                 if radarr.configured or sonarr.configured:
                     await ensure_arr_searchable_tags_once()
                 try:
                     prune_old_rate_limit_events(days=7)
                 except Exception as exc:  # noqa: BLE001
                     log.warning("RateLimitEvent pruning failed: %s", exc)
-                last_tag_sync_at = now
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Watchdog Arr tag sync pass failed: %s", exc)
+            next_tag_sync_at = time.monotonic() + ARR_TAG_SYNC_INTERVAL_SECONDS
 
-            if last_coach_at is None or (now - last_coach_at) >= QUALITY_COACH_INTERVAL_SECONDS:
-                try:
-                    await check_quality_coach_once(state)
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("Quality coach pass failed: %s", exc)
-                last_coach_at = now
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            log.warning("Watchdog check iteration failed: %s", exc)
-        await asyncio.sleep(THROTTLE_POLL_SECONDS)
+        now = time.monotonic()
+        if now >= next_coach_at:
+            try:
+                await check_quality_coach_once(state)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Quality coach pass failed: %s", exc)
+            next_coach_at = time.monotonic() + QUALITY_COACH_INTERVAL_SECONDS
+
+
+async def watchdog_loop() -> None:
+    """Backward-compatible alias for the decoupled housekeeping loop."""
+    await housekeeping_loop()

@@ -8,11 +8,16 @@ from typing import Any
 import httpx
 import pytest
 
-from app.integrations.base import IntegrationError
+from app.integrations.base import (
+    IntegrationError,
+    ServiceMaintenanceError,
+    async_ttl_cache,
+)
 from app.integrations.discord import DiscordClient
 from app.integrations.maintainerr import MaintainerrClient
 from app.integrations.plex import PlexClient
 from app.integrations.tautulli import TautulliClient
+from app.models import Role, User
 
 
 # ---------------------------------------------------------------------------
@@ -265,3 +270,155 @@ async def test_tautulli_concurrent_404_root_discovery_relative_redirect(monkeypa
     assert discovery_calls == 1
     assert ("http://tautulli:8181/tautulli", "get_activity") in api_calls
     assert ("http://tautulli:8181/tautulli", "get_server_friendly_name") in api_calls
+
+
+# ---------------------------------------------------------------------------
+# async_ttl_cache / PlexClient / status reason classification
+# ---------------------------------------------------------------------------
+
+
+async def test_async_ttl_cache_cache_none_option():
+    no_none_calls = 0
+
+    @async_ttl_cache(ttl=60, cache_none=False)
+    async def fetch_skip_none(key: str) -> dict | None:
+        nonlocal no_none_calls
+        no_none_calls += 1
+        if no_none_calls == 1:
+            return None
+        return {"key": key, "call": no_none_calls}
+
+    assert await fetch_skip_none("a") is None
+    assert no_none_calls == 1
+
+    # None was not cached, so the next call executes again and caches the dict.
+    second = await fetch_skip_none("a")
+    assert second == {"key": "a", "call": 2}
+    assert no_none_calls == 2
+
+    third = await fetch_skip_none("a")
+    assert third == {"key": "a", "call": 2}
+    assert no_none_calls == 2
+
+    # Default cache_none=True preserves existing negative-caching behavior.
+    default_calls = 0
+
+    @async_ttl_cache(ttl=60)
+    async def fetch_default(key: str) -> dict | None:
+        nonlocal default_calls
+        default_calls += 1
+        return None
+
+    assert await fetch_default("b") is None
+    assert await fetch_default("b") is None
+    assert default_calls == 1
+
+
+async def test_plex_get_metadata_recovers_after_transient_error(monkeypatch):
+    client = PlexClient()
+    client.base_url = "http://plex:32400"
+    client.token = "secret-token"
+    client.get_metadata.cache_clear()
+
+    calls = 0
+
+    async def fake_get(path: str, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        assert path == "/library/metadata/42"
+        if calls == 1:
+            raise IntegrationError("plex", "timed out")
+        return {
+            "MediaContainer": {
+                "Metadata": [
+                    {
+                        "ratingKey": "42",
+                        "title": "Dune",
+                        "year": 2021,
+                        "type": "movie",
+                    }
+                ]
+            }
+        }
+
+    monkeypatch.setattr(client, "get", fake_get)
+
+    assert await client.get_metadata("42") is None
+    assert calls == 1
+
+    recovered = await client.get_metadata("42")
+    assert recovered is not None
+    assert recovered["title"] == "Dune"
+    assert recovered["year"] == 2021
+    assert calls == 2
+
+    # Subsequent lookup hits the cache once valid metadata is returned.
+    cached = await client.get_metadata("42")
+    assert cached == recovered
+    assert calls == 2
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        IntegrationError("plex", "circuit breaker open (retry in 30s)"),
+        ServiceMaintenanceError("plex"),
+        IntegrationError("plex", "HTTP 401: Unauthorized", status_code=401),
+    ],
+)
+async def test_plex_get_server_log_preserves_integration_error(monkeypatch, exc: IntegrationError):
+    client = PlexClient()
+    client.base_url = "http://plex:32400"
+    client.token = "secret-token"
+    client.get_server_log.cache_clear()
+
+    async def fake_send(method: str, url: str, **kwargs: Any) -> httpx.Response:
+        raise exc
+
+    monkeypatch.setattr(client, "_send", fake_send)
+
+    with pytest.raises(IntegrationError) as exc_info:
+        await client.get_server_log()
+
+    assert exc_info.value is exc
+    assert exc_info.value.status_code == exc.status_code
+    assert "log download failed" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_reason"),
+    [
+        (ServiceMaintenanceError("tautulli"), "Tautulli is in maintenance mode"),
+        (IntegrationError("tautulli", "HTTP 401: Unauthorized", status_code=401), "Tautulli authentication failed"),
+        (IntegrationError("tautulli", "HTTP 403: Forbidden", status_code=403), "Tautulli authentication failed"),
+        (IntegrationError("tautulli", "unreachable: connection refused"), "Tautulli is not responding"),
+    ],
+)
+async def test_server_status_classifies_tautulli_unavailable_reasons(
+    monkeypatch,
+    exc: IntegrationError,
+    expected_reason: str,
+):
+    from app.routers import status as status_router
+
+    monkeypatch.setattr(status_router.tautulli, "base_url", "http://tautulli:8181")
+    monkeypatch.setattr(status_router.tautulli, "api_key", "test-key")
+
+    async def fake_load() -> dict:
+        raise exc
+
+    monkeypatch.setattr(status_router.tautulli, "get_server_load", fake_load)
+
+    viewer = User(
+        plex_uuid="uuid-viewer-1",
+        plex_user_id="viewer-1",
+        username="nikos",
+        role=Role.USER,
+        tautulli_user_id="1",
+    )
+    payload = await status_router.server_status(user=viewer)
+
+    assert payload["available"] is False
+    assert payload["is_online"] is False
+    assert payload["reason"] == expected_reason
+
