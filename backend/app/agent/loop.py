@@ -404,6 +404,12 @@ def clear_pending_confirmation_deltas(conversation: Conversation) -> None:
     conversation.pending_deltas_json = None
 
 
+def _clear_interaction_state(conversation: Conversation) -> None:
+    """Atomically clear Gemini interaction ID and its owning model."""
+    conversation.gemini_interaction_id = None
+    conversation.gemini_interaction_model = None
+
+
 def format_confirmation_deltas(deltas: list[dict[str, str]]) -> str:
     """Format queued confirmation outcomes as a concise context block."""
     if not deltas:
@@ -598,6 +604,7 @@ async def run_turn(
                 system_instruction=system_instruction,
                 tools=round_tools,
                 previous_interaction_id=conversation.gemini_interaction_id,
+                previous_interaction_model=conversation.gemini_interaction_model,
                 fallback_input_builder=_build_fallback_input,
             ):
                 if event.kind == "text":
@@ -618,7 +625,7 @@ async def run_turn(
                             conversation.gemini_interaction_id,
                             conversation.id,
                         )
-                        conversation.gemini_interaction_id = None
+                        _clear_interaction_state(conversation)
                         clear_pending_confirmation_deltas(conversation)
                         current_input = _build_fallback_input()
                         break
@@ -631,7 +638,7 @@ async def run_turn(
                             event.text,
                             conversation.id,
                         )
-                        conversation.gemini_interaction_id = None
+                        _clear_interaction_state(conversation)
                         synthesis_failed = True
                         break
                     err_code = (
@@ -658,7 +665,7 @@ async def run_turn(
                 result = None
 
             if result is None and confirmation_emitted:
-                conversation.gemini_interaction_id = None
+                _clear_interaction_state(conversation)
                 synthesis_failed = True
 
             if synthesis_failed:
@@ -677,13 +684,17 @@ async def run_turn(
                     log.warning(
                         "Model requested tools during post-confirmation synthesis; ending turn cleanly"
                     )
-                    conversation.gemini_interaction_id = None
+                    _clear_interaction_state(conversation)
                 elif result.interaction_id:
                     conversation.gemini_interaction_id = result.interaction_id
+                    conversation.gemini_interaction_model = result.model
+                else:
+                    _clear_interaction_state(conversation)
                 break
 
             if result.interaction_id:
                 conversation.gemini_interaction_id = result.interaction_id
+                conversation.gemini_interaction_model = result.model
 
             if not result.needs_tools:
                 awaiting_function_results = False
@@ -829,6 +840,7 @@ async def run_turn(
                     system_instruction=system_instruction,
                     tools=None,
                     previous_interaction_id=conversation.gemini_interaction_id,
+                    previous_interaction_model=conversation.gemini_interaction_model,
                     fallback_input_builder=_build_fallback_input,
                 ):
                     if event.kind == "text":
@@ -849,11 +861,10 @@ async def run_turn(
                                 conversation.gemini_interaction_id,
                                 conversation.id,
                             )
-                            conversation.gemini_interaction_id = None
+                            _clear_interaction_state(conversation)
                             wrap_input = _build_fallback_input()
                             break
-                        if event.text == "stale_interaction":
-                            conversation.gemini_interaction_id = None
+                        _clear_interaction_state(conversation)
                         wrap_result = None
                         break
                     elif event.kind == "complete":
@@ -873,7 +884,7 @@ async def run_turn(
                     conversation.id,
                 )
                 if confirmation_emitted:
-                    conversation.gemini_interaction_id = None
+                    _clear_interaction_state(conversation)
                     wrap_result = None
                 else:
                     session.rollback()
@@ -881,8 +892,15 @@ async def run_turn(
                     yield {"type": "error", "code": "assistant_error"}
                     return
 
-            if wrap_result is not None and wrap_result.interaction_id:
+            if (
+                wrap_result is not None
+                and not wrap_result.needs_tools
+                and wrap_result.interaction_id
+            ):
                 conversation.gemini_interaction_id = wrap_result.interaction_id
+                conversation.gemini_interaction_model = wrap_result.model
+            else:
+                _clear_interaction_state(conversation)
 
             if (
                 wrap_result is None
@@ -981,7 +999,7 @@ async def run_turn(
                 conversation.gemini_interaction_id,
                 conversation.id,
             )
-            conversation.gemini_interaction_id = None
+            _clear_interaction_state(conversation)
             try:
                 session.add(conversation)
                 session.commit()
