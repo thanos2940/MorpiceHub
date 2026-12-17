@@ -134,6 +134,7 @@ class FunctionCall:
 @dataclass
 class InteractionResult:
     interaction_id: str | None = None
+    model: str | None = None
     status: str = "unknown"
     text: str = ""
     function_calls: list[FunctionCall] = field(default_factory=list)
@@ -377,16 +378,20 @@ class GeminiClient:
         system_instruction: str | None = None,
         tools: list[dict] | None = None,
         previous_interaction_id: str | None = None,
+        previous_interaction_model: str | None = None,
         thinking_level: str | None = None,
         fallback_input_builder: Callable[[], str | list[dict]] | None = None,
     ) -> AsyncIterator[Event]:
         """Run one interaction, yielding text/thinking events as they arrive.
 
-        Tries each configured model in turn on HTTP 429, 500, 503, or
-        model-not-found 404 before any ``text`` token is emitted. Drops
-        ``previous_interaction_id`` when switching to a fallback model so
-        cross-model state cannot reject the retry; if ``fallback_input_builder``
-        is supplied, invokes it lazily on that failover to rebuild context.
+        Tries the owning model first when ``previous_interaction_id`` is
+        present and that model is configured (treating legacy ``None`` as
+        ``self.models[0]``), then falls over across remaining configured models
+        on HTTP 429, 500, 503, or model-not-found 404 before any ``text`` token
+        is emitted. Passes ``previous_interaction_id`` only to the owning
+        model; when switching models (or when the stored owning model is no
+        longer configured), drops ``previous_interaction_id`` and lazily
+        invokes ``fallback_input_builder`` to rebuild context.
 
         Always finishes with exactly one ``complete`` or ``error`` event.
         """
@@ -408,14 +413,37 @@ class GeminiClient:
             last_fallback_reason: str | None = None
             fallback_input: str | list[dict] | None = None
 
-            for position, model in enumerate(self.models):
+            owner_model: str | None = None
+            if previous_interaction_id:
+                owner_model = previous_interaction_model or (
+                    self.models[0] if self.models else None
+                )
+                if owner_model in self.models:
+                    candidate_models = [owner_model] + [
+                        m for m in self.models if m != owner_model
+                    ]
+                else:
+                    log.info(
+                        "Stored interaction model %s is no longer configured (%s); dropping previous_interaction_id and rebuilding context",
+                        owner_model,
+                        self.models,
+                    )
+                    candidate_models = list(self.models)
+            else:
+                candidate_models = list(self.models)
+
+            for position, model in enumerate(candidate_models):
                 emitted = False
                 should_fallback = False
-                active_prev_id = previous_interaction_id if position == 0 else None
+                active_prev_id = (
+                    previous_interaction_id
+                    if previous_interaction_id and model == owner_model
+                    else None
+                )
                 active_input = user_input
                 if (
-                    position > 0
-                    and previous_interaction_id
+                    previous_interaction_id
+                    and active_prev_id is None
                     and fallback_input_builder is not None
                 ):
                     if fallback_input is None:
@@ -445,13 +473,13 @@ class GeminiClient:
                                     else "assistant_error"
                                 ),
                             )
-                            if not emitted and position + 1 < len(self.models):
+                            if not emitted and position + 1 < len(candidate_models):
                                 should_fallback = True
                                 log.warning(
                                     "Gemini model %s failed (%s); falling back to %s",
                                     model,
                                     event.text,
-                                    self.models[position + 1],
+                                    candidate_models[position + 1],
                                 )
                                 break
                             breaker.record_failure()
@@ -530,7 +558,7 @@ class GeminiClient:
             if previous_interaction_id:
                 kwargs["previous_interaction_id"] = previous_interaction_id
 
-            result = InteractionResult()
+            result = InteractionResult(model=model)
             pending_args: dict[int, str] = {}
             pending_meta: dict[int, dict[str, str]] = {}
             step_types: dict[int, str] = {}
