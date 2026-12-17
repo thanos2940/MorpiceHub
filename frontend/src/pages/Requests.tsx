@@ -1554,7 +1554,7 @@ const STATUS_TAG: Record<UserRequestItem["status"], string> = {
   cancelled: "tag-red",
 };
 
-const RequestCard = memo(function RequestCard({
+export const RequestCard = memo(function RequestCard({
   item,
   ratingKey,
   lang,
@@ -1604,15 +1604,17 @@ const RequestCard = memo(function RequestCard({
   const showAskAssistant = Boolean(item.held_reason) || isQueued;
   const showRemoveWatchlist = Boolean(isCompleted && ratingKey);
   const showCancel = !isCompleted && !isCancelled;
+  const needsOwner = Boolean(item.needs_owner);
   const canSearchNow = canKickstart(item);
   const stuckSummary = t("requests.stuckCardSummary", { title: item.title });
+  const showDiscordEscalation = needsOwner && Boolean(discordInvite);
   const hasStuckOverflow =
-    canSearchNow ||
-    Boolean(discordInvite) ||
+    showDiscordEscalation ||
     showCancel ||
     showRemoveWatchlist ||
     showSubtitlesAction ||
     showPlexLink;
+  const hasStuckActions = needsOwner || canSearchNow || hasStuckOverflow;
 
   const subtitlesDeepLink = `/subtitles?title=${encodeURIComponent(item.title)}&type=${encodeURIComponent(
     item.media_type === "movie" ? "movie" : "show",
@@ -1684,7 +1686,7 @@ const RequestCard = memo(function RequestCard({
             {subBadge === "available" && (
               <span className="tag tag-green">{t("requests.subtitlesReadyBadge")}</span>
             )}
-            {item.monitored === false && (
+            {showUnmonitoredNote && (
               <span className="tag tag-gray">{t("requests.unmonitored")}</span>
             )}
             {item.held_reason && (
@@ -1780,29 +1782,53 @@ const RequestCard = memo(function RequestCard({
             summary={stuckSummary}
             hideActions
           />
-          <div className="mt-4 flex flex-wrap items-stretch gap-2 border-t border-sep pt-3">
-            <button
-              type="button"
-              onClick={() => navigate("/", { state: { escalate: stuckSummary } })}
-              className="btn btn-filled btn-wrap min-w-[180px] flex-1 px-4"
-            >
-              <DiscordIcon className="h-4 w-4 shrink-0" />
-              <span>{t("status.stuck.reportInApp", { owner })}</span>
-            </button>
-            {hasStuckOverflow && (
-              <button
-                type="button"
-                onClick={() => setActionsOpen(true)}
-                aria-haspopup="dialog"
-                aria-expanded={actionsOpen}
-                aria-label={`${t("common.moreActions")} — ${item.title}`}
-                className="btn btn-gray btn-wrap flex-1 px-4 sm:flex-none"
-              >
-                <MoreHorizontalIcon className="h-4 w-4 shrink-0" />
-                <span>{t("common.moreActions")}</span>
-              </button>
-            )}
-          </div>
+          {hasStuckActions && (
+            <div className="mt-4 flex flex-wrap items-stretch gap-2 border-t border-sep pt-3">
+              {needsOwner && (
+                <button
+                  type="button"
+                  onClick={() => navigate("/", { state: { escalate: stuckSummary } })}
+                  className="btn btn-filled btn-wrap min-w-[180px] flex-1 px-4"
+                >
+                  <DiscordIcon className="h-4 w-4 shrink-0" />
+                  <span>{t("status.stuck.reportInApp", { owner })}</span>
+                </button>
+              )}
+              {!needsOwner && canSearchNow && (
+                <button
+                  type="button"
+                  disabled={searchingNow || kickstartCooldown}
+                  onClick={() => onSearchNow(item, ratingKey)}
+                  aria-label={`${t("requests.searchNow")} — ${item.title}`}
+                  className="btn btn-filled btn-wrap min-w-[180px] flex-1 px-4"
+                >
+                  {searchingNow ? (
+                    <Spinner className="h-4 w-4 shrink-0" />
+                  ) : kickstartCooldown ? (
+                    <CheckIcon className="h-4 w-4 shrink-0" />
+                  ) : (
+                    <SearchIcon className="h-4 w-4 shrink-0" />
+                  )}
+                  <span>
+                    {kickstartCooldown ? t("requests.searchDispatched") : t("requests.searchNow")}
+                  </span>
+                </button>
+              )}
+              {hasStuckOverflow && (
+                <button
+                  type="button"
+                  onClick={() => setActionsOpen(true)}
+                  aria-haspopup="dialog"
+                  aria-expanded={actionsOpen}
+                  aria-label={`${t("common.moreActions")} — ${item.title}`}
+                  className="btn btn-gray btn-wrap flex-1 px-4 sm:flex-none"
+                >
+                  <MoreHorizontalIcon className="h-4 w-4 shrink-0" />
+                  <span>{t("common.moreActions")}</span>
+                </button>
+              )}
+            </div>
+          )}
           {hasStuckOverflow && (
             <Sheet
               open={actionsOpen}
@@ -1810,28 +1836,6 @@ const RequestCard = memo(function RequestCard({
               title={t("common.actionsSheetTitle", { title: item.title })}
             >
               <div className="flex flex-col gap-2.5 pt-1">
-                {canSearchNow && (
-                  <button
-                    type="button"
-                    disabled={searchingNow || kickstartCooldown}
-                    onClick={() => {
-                      setActionsOpen(false);
-                      onSearchNow(item, ratingKey);
-                    }}
-                    className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
-                  >
-                    {searchingNow ? (
-                      <Spinner className="h-4 w-4 shrink-0" />
-                    ) : kickstartCooldown ? (
-                      <CheckIcon className="h-4 w-4 shrink-0 text-positive" />
-                    ) : (
-                      <SearchIcon className="h-4 w-4 shrink-0 text-label-2" />
-                    )}
-                    <span>
-                      {kickstartCooldown ? t("requests.searchDispatched") : t("requests.searchNow")}
-                    </span>
-                  </button>
-                )}
                 {showPlexLink && (
                   <a
                     href={item.plex_url!}
@@ -1857,9 +1861,9 @@ const RequestCard = memo(function RequestCard({
                     </span>
                   </Link>
                 )}
-                {discordInvite && (
+                {showDiscordEscalation && (
                   <a
-                    href={discordInvite}
+                    href={discordInvite!}
                     target="_blank"
                     rel="noreferrer noopener"
                     onClick={() => setActionsOpen(false)}
