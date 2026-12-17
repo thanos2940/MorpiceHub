@@ -74,12 +74,16 @@ test("all non-text UI control pairings meet WCAG 2.1 AA SC 1.4.11 (>= 3.0:1)", (
   const surfaceSolid = parseColor(colors.surface.solid);
   const surfaceSolid90 = composite([surfaceSolid[0], surfaceSolid[1], surfaceSolid[2], 0.9], canvas);
   const landingBg = composite([26, 22, 20, 0.78], canvas);
+  const landingPillBg = composite([26, 22, 20, 0.88], canvas);
+  const activePillBg = composite([27, 24, 22, 0.94], canvas);
   const fill2OnCanvas = composite(parseColor(colors.fill[2]), canvas);
   const fill3OnCanvas = composite(parseColor(colors.fill[3]), canvas);
   const fill2OnSurface = composite(parseColor(colors.fill[2]), surface);
   const fill3OnSurface = composite(parseColor(colors.fill[3]), surface);
   const fillOnSurface = composite(parseColor(colors.fill.DEFAULT), surface);
   const positive = parseColor(colors.positive);
+  const label = parseColor(colors.label.DEFAULT);
+  const controlThumb = parseColor(colors.control.thumb);
   const controlBorder = parseColor(colors.control.border);
   const focusRing = parseColor(colors["focus-ring"]);
 
@@ -93,13 +97,25 @@ test("all non-text UI control pairings meet WCAG 2.1 AA SC 1.4.11 (>= 3.0:1)", (
     ["Admin .field focus ring on surface card", focusRing, fill3OnSurface],
     ["Chat active composer focus ring over surface-solid/90", focusRing, surfaceSolid90],
     ["Chat landing composer focus ring over landing glass", focusRing, landingBg],
+    ["Chat landing composer resting border over landing pill", composite(controlBorder, landingPillBg), landingPillBg],
+    ["Chat landing composer resting border against canvas", composite(controlBorder, landingPillBg), canvas],
+    ["Chat active composer resting border over active pill", composite(controlBorder, activePillBg), activePillBg],
+    ["Chat active composer resting border against canvas", composite(controlBorder, activePillBg), canvas],
+    ["Chat landing composer focus ring over landing pill", focusRing, landingPillBg],
+    ["Chat active composer focus ring over active pill", focusRing, activePillBg],
+    ["Segmented track border over fill-2", composite(controlBorder, fill2OnCanvas), fill2OnCanvas],
+    ["Segmented track border against canvas", composite(controlBorder, fill2OnCanvas), canvas],
+    ["Segmented active thumb border over fill-2", composite(controlBorder, controlThumb), fill2OnCanvas],
     ["Subtitles report textarea resting border", composite(controlBorder, fillOnSurface), fillOnSurface],
   ];
 
-  for (const [label, fg, bg] of cases) {
+  for (const [labelText, fg, bg] of cases) {
     const ratio = contrastRatio(fg, bg);
-    assert.ok(ratio >= 3.0, `${label} contrast ${ratio.toFixed(2)}:1 is below 3.0:1`);
+    assert.ok(ratio >= 3.0, `${labelText} contrast ${ratio.toFixed(2)}:1 is below 3.0:1`);
   }
+
+  const thumbLabelRatio = contrastRatio(label, controlThumb);
+  assert.ok(thumbLabelRatio >= 4.5, `Segmented active label on control-thumb contrast ${thumbLabelRatio.toFixed(2)}:1 is below 4.5:1`);
 });
 
 test("interactive UI controls reference semantic control-border and focus-ring tokens", () => {
@@ -109,9 +125,20 @@ test("interactive UI controls reference semantic control-border and focus-ring t
   assert.match(indexCss, /\.search-field:focus,\s*\.field:focus\s*\{[\s\S]*?2px var\(--color-focus-ring\)/);
 
   const chatTsx = fs.readFileSync(path.join(frontendDir, "src/pages/Chat.tsx"), "utf8");
+  const composerBorderMatches = chatTsx.match(/ring-1 ring-inset ring-control-border/g) ?? [];
+  assert.ok(composerBorderMatches.length >= 2, "Both landing and active chat composers should use resting control-border");
   const focusRingMatches = chatTsx.match(/focus-within:ring-2 focus-within:ring-focus-ring/g) ?? [];
   assert.ok(focusRingMatches.length >= 2, "Both landing and active chat composers should use 2px focus-ring");
   assert.doesNotMatch(chatTsx, /focus-within:ring-1 focus-within:ring-accent\/45/);
+
+  const segmentedTsx = fs.readFileSync(path.join(frontendDir, "src/components/Segmented.tsx"), "utf8");
+  const segmentedBorderMatches = segmentedTsx.match(/ring-1 ring-inset ring-control-border/g) ?? [];
+  assert.ok(segmentedBorderMatches.length >= 2, "Segmented track and active thumb should use ring-control-border");
+  assert.doesNotMatch(segmentedTsx, /ring-white\/\[0\.05\]/);
+  assert.doesNotMatch(segmentedTsx, /ring-white\/\[0\.1\]/);
+  assert.match(segmentedTsx, /bg-control-thumb/);
+  assert.match(segmentedTsx, /text-label/);
+  assert.doesNotMatch(segmentedTsx, /outline-none/);
 
   const switchTsx = fs.readFileSync(path.join(frontendDir, "src/components/Switch.tsx"), "utf8");
   assert.match(switchTsx, /ring-1 ring-inset ring-control-border/);
