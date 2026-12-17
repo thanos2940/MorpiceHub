@@ -267,3 +267,196 @@ async def test_admin_get_all_quotas_emits_admin_quotas_widget(db, monkeypatch):
         ToolContext(user=admin, session=db)
     )
     assert res_el["_widgets"][0]["title"] == "Όρια αιτημάτων χρηστών"
+
+
+@pytest.mark.asyncio
+async def test_get_whats_new_and_upcoming_compacts_llm_payload_and_keeps_full_widget(
+    db, monkeypatch
+):
+    user = User(
+        plex_user_id="u-wn-compact",
+        plex_uuid="uuid-wn-compact",
+        username="alex",
+        role=Role.USER,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+
+    monkeypatch.setattr(type(handlers.plex), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(handlers.radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(handlers.sonarr), "configured", property(lambda self: True))
+
+    async def fake_recent(limit=12):
+        return [
+            {
+                "title": f"Movie {i}",
+                "media_type": "movie",
+                "year": 2024,
+                "added_at": 1730000000 + i,
+            }
+            for i in range(12)
+        ]
+
+    async def fake_radarr_cal(days=14):
+        return [
+            {
+                "title": f"Upcoming Movie {i}",
+                "year": 2026,
+                "digitalRelease": f"2026-12-{10 + i:02d}T00:00:00Z",
+                "hasFile": i == 0,
+            }
+            for i in range(8)
+        ]
+
+    async def fake_sonarr_cal(days=14):
+        return [
+            {
+                "series": {"title": f"Show {i}", "year": 2025},
+                "title": f"Episode Title {i}",
+                "seasonNumber": 2,
+                "episodeNumber": i + 1,
+                "airDateUtc": f"2026-12-{18 + i:02d}T00:00:00Z",
+                "hasFile": False,
+            }
+            for i in range(7)
+        ]
+
+    monkeypatch.setattr(handlers.plex, "get_recently_added", fake_recent)
+    monkeypatch.setattr(handlers.radarr, "get_calendar", fake_radarr_cal)
+    monkeypatch.setattr(handlers.sonarr, "get_calendar", fake_sonarr_cal)
+
+    ctx = ToolContext(user=user, session=db)
+    res = await handlers.get_whats_new_and_upcoming(ctx, kind="both")
+
+    assert res["recently_added_count"] == 12
+    assert len(res["recently_added"]) == 5
+    assert res["recently_added_truncated"] is True
+    assert res["recently_added"][0]["title"] == "Movie 0"
+    assert "added_at" not in res["recently_added"][0]
+
+    assert res["upcoming_count"] == 15
+    assert len(res["upcoming"]) == 5
+    assert res["upcoming_truncated"] is True
+    assert res["upcoming"][0]["title"] == "Upcoming Movie 0"
+    assert res["upcoming"][0]["release_date"] == "2026-12-10"
+    assert res["upcoming"][0]["has_file"] is True
+
+    # Full uncompacted lists remain in _widgets[0]
+    w = res["_widgets"][0]
+    assert len(w["recently_added"]) == 12
+    assert "added_at" in w["recently_added"][0]
+    assert len(w["upcoming"]) == 15
+    assert w["upcoming"][-1]["episode_title"] == "Episode Title 6"
+
+    # Lists within the cap omit truncation flags
+    async def fake_small_recent(limit=12):
+        return [{"title": "Only One", "media_type": "movie", "year": 2024}]
+
+    async def fake_small_cal(days=14):
+        return []
+
+    monkeypatch.setattr(handlers.plex, "get_recently_added", fake_small_recent)
+    monkeypatch.setattr(handlers.radarr, "get_calendar", fake_small_cal)
+    monkeypatch.setattr(handlers.sonarr, "get_calendar", fake_small_cal)
+
+    small_res = await handlers.get_whats_new_and_upcoming(ctx, kind="both")
+    assert small_res["recently_added_count"] == 1
+    assert "recently_added_truncated" not in small_res
+    assert small_res["upcoming_count"] == 0
+    assert "upcoming_truncated" not in small_res
+
+
+@pytest.mark.asyncio
+async def test_get_my_playback_history_compacts_llm_payload_prioritizing_transcodes(
+    db, monkeypatch
+):
+    user = User(
+        plex_user_id="u-ph-compact",
+        plex_uuid="uuid-ph-compact",
+        username="maria",
+        tautulli_user_id="99",
+        role=Role.USER,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+
+    monkeypatch.setattr(type(handlers.tautulli), "configured", property(lambda self: True))
+
+    async def fake_history(user_id=None, length=8):
+        rows = [
+            {
+                "title": f"Direct Movie {i}",
+                "media_type": "movie",
+                "player": "Apple TV",
+                "transcode_decision": "direct play",
+                "percent_complete": 100,
+                "stopped": 1730000000 - i * 100,
+            }
+            for i in range(6)
+        ]
+        rows.extend(
+            [
+                {
+                    "title": "Transcoded Film A",
+                    "media_type": "movie",
+                    "player": "Samsung TV",
+                    "transcode_decision": "transcode",
+                    "video_decision": "transcode",
+                    "audio_decision": "copy",
+                    "percent_complete": 70,
+                    "stopped": 1729990000,
+                },
+                {
+                    "title": "Transcoded Film B",
+                    "media_type": "movie",
+                    "player": "Chrome",
+                    "transcode_decision": "transcode",
+                    "subtitle_decision": "burn",
+                    "percent_complete": 45,
+                    "stopped": 1729980000,
+                },
+            ]
+        )
+        return rows
+
+    from app.routers import status as status_router
+
+    async def fake_checkup(_uid):
+        return None
+
+    monkeypatch.setattr(handlers.tautulli, "get_history", fake_history, raising=False)
+    monkeypatch.setattr(status_router, "_compute_playback_checkup", fake_checkup)
+
+    ctx = ToolContext(user=user, session=db)
+    res = await handlers.get_my_playback_history(ctx, limit=8)
+
+    assert res["count"] == 8
+    assert res["transcode_count"] == 2
+    assert res["history_truncated"] is True
+    assert len(res["history"]) == 5
+    # Transcodes are prioritized first in the compact LLM slice
+    assert res["history"][0]["title"] == "Transcoded Film A"
+    assert res["history"][0]["is_transcoding"] is True
+    assert res["history"][0]["video_decision"] == "transcode"
+    assert res["history"][1]["title"] == "Transcoded Film B"
+    assert res["history"][1]["subtitle_decision"] == "burn"
+    assert "watched_at" not in res["history"][0]
+    assert "percent_complete" not in res["history"][2]
+    assert "transcode_decision" not in res["history"][2]
+
+    # Full uncompacted items remain in _widgets[0]["items"] in original order
+    w = res["_widgets"][0]
+    assert len(w["items"]) == 8
+    assert w["items"][0]["title"] == "Direct Movie 0"
+    assert "watched_at" in w["items"][0]
+    assert w["items"][0]["percent_complete"] == 100
+
+    # Small history omits history_truncated
+    small_res = await handlers.get_my_playback_history(ctx, limit=3)
+    assert small_res["count"] == 3
+    assert small_res["transcode_count"] == 0
+    assert "history_truncated" not in small_res
+    assert small_res["history"][0]["title"] == "Direct Movie 0"
+

@@ -119,9 +119,114 @@ async def test_admin_get_server_health_handles_upstream_failures(owner, db, monk
 
     res = await admin_get_server_health(ToolContext(user=owner, session=db))
     assert res["services"] == {}
+    assert res["healthy_services_count"] == 0
+    assert res["unhealthy_services"] == []
     assert res["arr_health"] == {"radarr": [], "sonarr": []}
     assert res["counts"]["pending_approvals"] == 0
     assert res["counts"]["stuck_downloads"] == 0
+
+
+@pytest.mark.asyncio
+async def test_admin_get_server_health_compacts_llm_payload_and_keeps_raw_widget(
+    owner, db, monkeypatch
+):
+    monkeypatch.setattr(type(handlers.pulsarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(
+        type(handlers.qbittorrent), "configured", property(lambda self: False)
+    )
+    monkeypatch.setattr(type(handlers.radarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(handlers.sonarr), "configured", property(lambda self: False))
+
+    raw_services = {
+        "plex": {
+            "configured": True,
+            "reachable": True,
+            "maintenance": False,
+            "latency_ms": 14,
+            "status_code": 200,
+            "error": None,
+            "checked_at": "2026-12-17T09:55:00+00:00",
+        },
+        "radarr": {
+            "configured": True,
+            "reachable": False,
+            "maintenance": False,
+            "latency_ms": 502,
+            "status_code": 502,
+            "error": "Bad Gateway",
+            "checked_at": "2026-12-17T09:55:00+00:00",
+        },
+        "omnisub": {
+            "configured": False,
+            "reachable": False,
+            "maintenance": False,
+            "latency_ms": None,
+            "status_code": None,
+            "error": None,
+            "checked_at": "2026-12-17T09:55:00+00:00",
+        },
+    }
+    raw_arr_health = {
+        "radarr": [
+            {
+                "type": "warning",
+                "message": f"Radarr warning {i}",
+                "source": "IndexerCheck",
+                "wiki_url": f"https://wiki.servarr.com/radarr#{i}",
+            }
+            for i in range(7)
+        ],
+        "sonarr": [
+            {
+                "type": "warning",
+                "message": "Sonarr warning 0",
+                "source": "DownloadClientCheck",
+                "wiki_url": "https://wiki.servarr.com/sonarr#0",
+            }
+        ],
+        "degraded": {},
+    }
+
+    async def fake_probe():
+        return raw_services
+
+    async def fake_arr_health():
+        return raw_arr_health
+
+    monkeypatch.setattr(status_router, "_probe_integrations", fake_probe)
+    monkeypatch.setattr(status_router, "get_arr_health_summary", fake_arr_health)
+    monkeypatch.setattr(status_router, "get_disk_metrics", lambda: [{"path": "/media", "free_gb": 500}])
+
+    res = await admin_get_server_health(ToolContext(user=owner, session=db))
+
+    # Top-level services strip checked_at and null error/status_code/latency_ms
+    assert "checked_at" not in res["services"]["plex"]
+    assert "error" not in res["services"]["plex"]
+    assert res["services"]["plex"]["status_code"] == 200
+    assert res["services"]["radarr"]["error"] == "Bad Gateway"
+    assert res["services"]["radarr"]["status_code"] == 502
+    assert "status_code" not in res["services"]["omnisub"]
+    assert "error" not in res["services"]["omnisub"]
+    assert res["healthy_services_count"] == 1
+    assert res["unhealthy_services"] == ["radarr"]
+
+    # Top-level arr_health strips wiki_url, caps at 5, adds totals and truncation flags
+    assert len(res["arr_health"]["radarr"]) == 5
+    assert res["arr_health"]["radarr_total"] == 7
+    assert res["arr_health"]["radarr_truncated"] is True
+    assert all("wiki_url" not in w for w in res["arr_health"]["radarr"])
+    assert len(res["arr_health"]["sonarr"]) == 1
+    assert res["arr_health"]["sonarr_total"] == 1
+    assert "sonarr_truncated" not in res["arr_health"]
+    assert "wiki_url" not in res["arr_health"]["sonarr"][0]
+    assert "degraded" not in res["arr_health"]
+
+    # Raw payloads remain intact inside _widgets[0]
+    w = res["_widgets"][0]
+    assert w["services"] == raw_services
+    assert w["arr_health"] == raw_arr_health
+    assert len(w["arr_health"]["radarr"]) == 7
+    assert w["arr_health"]["radarr"][0]["wiki_url"] == "https://wiki.servarr.com/radarr#0"
 
 
 # ---------------------------------------------------------------------------
