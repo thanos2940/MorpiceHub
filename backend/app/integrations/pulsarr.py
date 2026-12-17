@@ -38,6 +38,11 @@ log = logging.getLogger(__name__)
 _RESOLVED_STATES = {"approved", "auto_approved", "rejected", "expired"}
 _PENDING_WATCHLIST_STATUSES = {"pending_approval", "pending", "held", "quota_exceeded"}
 _TMDB_THUMB_BASE = "https://image.tmdb.org/t/p/w342"
+_BULK_FALLBACK_CONCURRENCY = 4
+
+
+class _EmptyBulkQuotaResult(Exception):
+    """Internal sentinel preventing async_ttl_cache from caching empty fallback results."""
 
 
 def _normalize_media_type(raw_type: Any) -> str:
@@ -216,6 +221,7 @@ class PulsarrClient(ServiceClient):
             "get_user_watchlist",
             "get_quota_status",
             "get_pending_held_count",
+            "_get_bulk_quota_status_cached",
         ):
             fn = getattr(self, attr, None)
             if fn is not None and hasattr(fn, "cache_clear"):
@@ -308,22 +314,46 @@ class PulsarrClient(ServiceClient):
         """Fetch quota status for multiple Pulsarr users via bulk endpoint with per-user fallback."""
         if not self.configured or not user_ids:
             return {}
-        clean_ids = [str(uid).strip() for uid in dict.fromkeys(user_ids) if uid is not None and str(uid).strip()]
+        clean_ids = tuple(
+            sorted(
+                {
+                    str(uid).strip()
+                    for uid in user_ids
+                    if uid is not None and str(uid).strip()
+                }
+            )
+        )
         if not clean_ids:
             return {}
+        try:
+            cached = await self._get_bulk_quota_status_cached(clean_ids)
+        except _EmptyBulkQuotaResult:
+            return {}
+        return dict(cached)
 
+    @async_ttl_cache(ttl=TTL_QUERY)
+    async def _get_bulk_quota_status_cached(
+        self,
+        clean_ids: tuple[str, ...],
+    ) -> dict[str, dict[str, Any]]:
         int_ids = [int(uid) for uid in clean_ids if uid.isdigit()]
         if int_ids:
             try:
                 payload = await self.post("/v1/quota/users/status/bulk", json={"userIds": int_ids})
-                parsed = self._parse_bulk_quota_response(payload, clean_ids)
+                parsed = self._parse_bulk_quota_response(payload, list(clean_ids))
                 if parsed:
                     return parsed
             except IntegrationError as exc:
                 log.debug("Pulsarr bulk quota endpoint unavailable (%s); falling back per user", exc)
 
+        sem = asyncio.Semaphore(_BULK_FALLBACK_CONCURRENCY)
+
+        async def _fetch_one(uid: str) -> dict[str, Any]:
+            async with sem:
+                return await self.get_user_limit_summary(uid, include_watchlist=False)
+
         results = await asyncio.gather(
-            *(self.get_user_limit_summary(uid) for uid in clean_ids),
+            *(_fetch_one(uid) for uid in clean_ids),
             return_exceptions=True,
         )
         out: dict[str, dict[str, Any]] = {}
@@ -332,6 +362,8 @@ class PulsarrClient(ServiceClient):
                 out[uid] = res
             else:
                 log.warning("Pulsarr quota fallback failed for user %s: %s", uid, res)
+        if not out:
+            raise _EmptyBulkQuotaResult
         return out
 
     @staticmethod
@@ -456,15 +488,28 @@ class PulsarrClient(ServiceClient):
 
         return combined
 
-    async def get_user_limit_summary(self, pulsarr_user_id: str) -> dict[str, Any]:
-        """Fetch per-type quota meters, held counts, and normalized watchlist state."""
-        movie_q_res, show_q_res, held_res, watchlist_res = await asyncio.gather(
-            self.get_quota_status(pulsarr_user_id, content_type="movie"),
-            self.get_quota_status(pulsarr_user_id, content_type="show"),
-            self.get_pending_held_count(pulsarr_user_id),
-            self.get_user_watchlist(pulsarr_user_id),
-            return_exceptions=True,
-        )
+    async def get_user_limit_summary(
+        self,
+        pulsarr_user_id: str,
+        include_watchlist: bool = True,
+    ) -> dict[str, Any]:
+        """Fetch per-type quota meters, held counts, and optionally normalized watchlist state."""
+        if include_watchlist:
+            movie_q_res, show_q_res, held_res, watchlist_res = await asyncio.gather(
+                self.get_quota_status(pulsarr_user_id, content_type="movie"),
+                self.get_quota_status(pulsarr_user_id, content_type="show"),
+                self.get_pending_held_count(pulsarr_user_id),
+                self.get_user_watchlist(pulsarr_user_id),
+                return_exceptions=True,
+            )
+        else:
+            movie_q_res, show_q_res, held_res = await asyncio.gather(
+                self.get_quota_status(pulsarr_user_id, content_type="movie"),
+                self.get_quota_status(pulsarr_user_id, content_type="show"),
+                self.get_pending_held_count(pulsarr_user_id),
+                return_exceptions=True,
+            )
+            watchlist_res = []
 
         if isinstance(movie_q_res, Exception):
             log.warning("Pulsarr movie quota fetch failed for %s: %s", pulsarr_user_id, movie_q_res)

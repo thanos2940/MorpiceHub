@@ -35,6 +35,12 @@ from app.services.admin_ops import AdminOpsError
 
 log = logging.getLogger(__name__)
 router = APIRouter(tags=["admin"])
+_MISSING_HELD_CONCURRENCY = admin_ops.MISSING_HELD_CONCURRENCY
+
+
+def _no_session() -> None:
+    """Placeholder dependency so admin_quotas does not hold a DB session across upstream awaits."""
+    return None
 
 _ERROR_STATUS_MAP = {
     "bad_request": status.HTTP_400_BAD_REQUEST,
@@ -492,10 +498,10 @@ async def admin_reject_request(
 @router.get("/quotas")
 async def admin_quotas(
     _: User = Depends(require_admin),
-    session: Session = Depends(get_session),
+    _session: Any = Depends(_no_session),
 ) -> dict[str, Any]:
     """Per-user Pulsarr quota meters and pending-held counts across registered users."""
-    return await admin_ops.get_quotas(session)
+    return await admin_ops.get_quotas()
 
 
 @router.get("/downloads")

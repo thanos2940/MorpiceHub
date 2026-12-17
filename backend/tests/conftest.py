@@ -163,6 +163,8 @@ def fresh_upstream_caches():
 
         for entry in cached:
             entry.cache_clear()
+        pulsarr._clear_approval_caches()
+        pulsarr.list_users.cache_clear()
         for svc in clients:
             svc.breaker.reset()
         gemini_client.clear_google_search_capability_cache()
