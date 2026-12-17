@@ -11,17 +11,18 @@ function readSrc(relPath) {
   return fs.readFileSync(path.join(SRC, relPath), "utf8");
 }
 
-test("Chat.tsx exposes mobile delete button (>=44px), updates swipe hint, and sets role=log + sr-only live region", () => {
+test("Chat.tsx and ChatHistorySheet.tsx expose mobile delete button (>=44px), updates swipe hint, and sets role=log + sr-only live region", () => {
   const chat = readSrc("pages/Chat.tsx");
+  const historySheet = readSrc("components/ChatHistorySheet.tsx");
 
   // Delete button must not be hidden on non-hover devices
   assert.equal(
-    chat.includes("hidden h-12 w-12 shrink-0 items-center justify-center text-label-3 transition-colors hover:text-danger [@media(hover:hover)]:flex"),
+    historySheet.includes("hidden h-12 w-12 shrink-0 items-center justify-center text-label-3 transition-colors hover:text-danger [@media(hover:hover)]:flex"),
     false,
     "Mobile history delete button must not be hidden on non-hover viewports",
   );
   assert.match(
-    chat,
+    historySheet,
     /className="flex h-12 w-12 shrink-0 items-center justify-center text-label-3 transition-colors hover:text-danger"/,
   );
 
@@ -39,13 +40,16 @@ test("Chat.tsx exposes mobile delete button (>=44px), updates swipe hint, and se
     chat,
     /\{message\.tools\.length > 0 && \(\s*<div role="status" aria-live="polite" className="flex flex-wrap gap-1\.5">/,
   );
+  const chatEffects = readSrc("components/ChatEffects.tsx");
+  assert.match(chat, /\{thinking && running\.length === 0 && \(\s*<ThinkingPill\b/);
   assert.match(
-    chat,
-    /\{thinking && running\.length === 0 && \(\s*<div\s+role="status"\s+aria-live="polite"/,
+    chatEffects,
+    /export function ThinkingPill[\s\S]*?<div\s+role="status"\s+aria-live="polite"/,
   );
 
   // Swipe hint must not claim swiping is the only way
   assert.doesNotMatch(chat, /Swipe a conversation left to delete it\./);
+  assert.doesNotMatch(historySheet, /Swipe a conversation left to delete it\./);
 });
 
 test("SwipeRow.tsx keeps reveal button out of tab order and accessibility tree to prevent duplicate delete buttons", () => {
