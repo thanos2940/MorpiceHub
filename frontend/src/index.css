@@ -601,8 +601,8 @@
   .chat-composer-shell {
     position: relative;
     z-index: 1;
-    padding: 1.5px;
-    border-radius: 29.5px;
+    padding: 2px;
+    border-radius: 30px;
     overflow: hidden;
     background-color: rgb(255 248 240 / 0.085);
     box-shadow:
@@ -617,6 +617,9 @@
       0 0 0 2px var(--color-focus-ring),
       0 0 0 6px rgb(216 140 90 / 0.14),
       0 14px 36px -12px rgb(216 140 90 / 0.38);
+  }
+  .chat-composer-stage[data-chat-state="replying"] .chat-composer-shell:focus-within {
+    background-color: var(--color-focus-ring);
   }
 
   .chat-rim-spinner {

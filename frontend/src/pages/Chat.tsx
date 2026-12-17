@@ -2490,7 +2490,7 @@ export const ChatComposer = memo(
           }}
           className={`relative z-[1] flex w-full items-end gap-1.5 rounded-[28px] ${
             isLanding
-              ? "min-h-[60px] bg-[rgb(26_22_20/0.94)] p-2"
+              ? "min-h-[60px] bg-surface-composer/[0.94] p-2"
               : "bg-surface-composer/[0.94] p-1.5"
           }`}
         >
@@ -2564,7 +2564,7 @@ export const ChatComposer = memo(
                   ? "touch-pan-y overflow-y-auto overscroll-contain"
                   : isLanding
                     ? "overflow-y-hidden overscroll-none"
-                    : "touch-none overflow-y-hidden overscroll-none"
+                    : "overflow-y-hidden overscroll-none"
               }`}
             />
           </div>
