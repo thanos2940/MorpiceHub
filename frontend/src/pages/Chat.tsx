@@ -38,6 +38,19 @@ import { useAppConfig } from "../appConfig";
 import { useAuth } from "../auth";
 import { localizeStreamTitle } from "../utils/statusMappers";
 import {
+  applyScrollEvent,
+  createChatScrollFollowState,
+  jumpToLatestState,
+  openConversationScrollState,
+  pinToBottomState,
+  requestFollowState,
+  resetThreadScrollState,
+  resolveTabReturnScroll,
+  smoothScrollToBottomState,
+  syncTabReturnScrollState,
+  type ChatScrollFollowState,
+} from "../utils/chatScrollFollow";
+import {
   AlertIcon,
   ArrowDownIcon,
   ArrowUpIcon,
@@ -492,17 +505,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   // reports a zero scroll height, so these remember where the reader was.
   const activeRef = useRef(active);
   activeRef.current = active;
-  const savedScrollRef = useRef(0);
-  const nearBottomRef = useRef(true);
   // Tracks whether streaming output should keep pinning the viewport to the
-  // newest token. Disengaged the instant the reader scrolls upward so tokens
-  // never fight their finger, and re-engaged at the bottom or on send.
-  const autoFollowRef = useRef(true);
-  const lastScrollTopRef = useRef(0);
-  const programmaticScrollUntilRef = useRef(0);
-  // Set when the user themselves adds to the thread (sending, tapping an
-  // option, escalating): the view follows them down even from far up.
-  const followRef = useRef(false);
+  // newest token, plus the saved scroll position across hidden tabs and
+  // explicit follow requests when the user sends/escalates.
+  const scrollFollowRef = useRef<ChatScrollFollowState>(createChatScrollFollowState());
 
   // Read by callbacks that need the current state without changing identity
   // when it updates, preserving React.memo bail-out on MessageBubble and history views.
@@ -796,10 +802,15 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       return;
     }
     if (!el) return;
-    el.scrollTop =
-      messagesRef.current.length > 0 && nearBottomRef.current
-        ? el.scrollHeight
-        : savedScrollRef.current;
+    const restore = resolveTabReturnScroll(scrollFollowRef.current, {
+      hasMessages: messagesRef.current.length > 0,
+      scrollHeight: el.scrollHeight,
+    });
+    el.scrollTop = restore.targetScrollTop;
+    scrollFollowRef.current = syncTabReturnScrollState(scrollFollowRef.current, {
+      restoredScrollTop: el.scrollTop,
+      pinnedToBottom: restore.pinnedToBottom,
+    });
   }, [active, cancelScheduledTextFlush, flushPendingText]);
 
   useLayoutEffect(() => {
@@ -807,10 +818,15 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     pendingScrollRestoreRef.current = false;
     const el = scrollRef.current;
     if (!el) return;
-    el.scrollTop =
-      messagesRef.current.length > 0 && nearBottomRef.current
-        ? el.scrollHeight
-        : savedScrollRef.current;
+    const restore = resolveTabReturnScroll(scrollFollowRef.current, {
+      hasMessages: messagesRef.current.length > 0,
+      scrollHeight: el.scrollHeight,
+    });
+    el.scrollTop = restore.targetScrollTop;
+    scrollFollowRef.current = syncTabReturnScrollState(scrollFollowRef.current, {
+      restoredScrollTop: el.scrollTop,
+      pinnedToBottom: restore.pinnedToBottom,
+    });
   }, [messages]);
 
   // Keep the thread pinned to the bottom when the scroll pane resizes (soft
@@ -821,10 +837,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     if (!el || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => {
       if (!activeRef.current || messagesRef.current.length === 0) return;
-      if (autoFollowRef.current) {
-        programmaticScrollUntilRef.current = performance.now() + 140;
+      if (scrollFollowRef.current.autoFollow) {
         el.scrollTop = el.scrollHeight;
-        lastScrollTopRef.current = el.scrollTop;
+        scrollFollowRef.current = pinToBottomState(scrollFollowRef.current, el.scrollTop);
       }
     });
     ro.observe(el);
@@ -835,7 +850,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   // reader if they intentionally scroll up mid-reply.
   useEffect(() => {
     if (!activeRef.current || messages.length === 0) return;
-    if (!followRef.current && !autoFollowRef.current) {
+    if (!scrollFollowRef.current.follow && !scrollFollowRef.current.autoFollow) {
       if (!showJumpToLatestRef.current) {
         setShowJumpToLatest(true);
       }
@@ -848,27 +863,29 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       autoScrollRafRef.current = null;
       const el = scrollRef.current;
       if (!el || !activeRef.current || messagesRef.current.length === 0) return;
-      if (!followRef.current && !autoFollowRef.current) {
+      if (!scrollFollowRef.current.follow && !scrollFollowRef.current.autoFollow) {
         if (!showJumpToLatestRef.current) {
           setShowJumpToLatest(true);
         }
         return;
       }
       const { scrollHeight } = el;
-      if (followRef.current) {
-        followRef.current = false;
-        autoFollowRef.current = true;
-        nearBottomRef.current = true;
-        programmaticScrollUntilRef.current = performance.now() + 480;
+      if (scrollFollowRef.current.follow) {
+        scrollFollowRef.current = smoothScrollToBottomState(
+          scrollFollowRef.current,
+          el.scrollTop,
+        );
         el.scrollTo({ top: scrollHeight, behavior: "smooth" });
         setShowJumpToLatest((prev) => (prev ? false : prev));
-      } else if (autoFollowRef.current) {
-        nearBottomRef.current = true;
-        programmaticScrollUntilRef.current = performance.now() + (isBusy() ? 120 : 380);
+      } else if (scrollFollowRef.current.autoFollow) {
         if (isBusy()) {
           el.scrollTop = scrollHeight;
-          lastScrollTopRef.current = el.scrollTop;
+          scrollFollowRef.current = pinToBottomState(scrollFollowRef.current, el.scrollTop);
         } else {
+          scrollFollowRef.current = smoothScrollToBottomState(
+            scrollFollowRef.current,
+            el.scrollTop,
+          );
           el.scrollTo({
             top: scrollHeight,
             behavior: "smooth",
@@ -893,23 +910,17 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       scrollRafRef.current = null;
       const el = scrollRef.current;
       if (!el || !activeRef.current) return;
-      const scrollTop = el.scrollTop;
-      const distance = el.scrollHeight - scrollTop - el.clientHeight;
-      const scrolledUp = scrollTop < lastScrollTopRef.current - 3;
-      lastScrollTopRef.current = scrollTop;
-      savedScrollRef.current = scrollTop;
-
-      if (scrolledUp && performance.now() > programmaticScrollUntilRef.current) {
-        autoFollowRef.current = false;
-      } else if (distance <= 48) {
-        autoFollowRef.current = true;
-      }
-
-      nearBottomRef.current = autoFollowRef.current || distance < 120;
-      const nextAtTop = scrollTop < 4;
-      const nextShowJump = distance > 160 && messagesRef.current.length > 0;
-      setAtTop((prev) => (prev === nextAtTop ? prev : nextAtTop));
-      setShowJumpToLatest((prev) => (prev === nextShowJump ? prev : nextShowJump));
+      const result = applyScrollEvent(scrollFollowRef.current, {
+        scrollTop: el.scrollTop,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+        hasMessages: messagesRef.current.length > 0,
+      });
+      scrollFollowRef.current = result.state;
+      setAtTop((prev) => (prev === result.atTop ? prev : result.atTop));
+      setShowJumpToLatest((prev) =>
+        prev === result.showJumpToLatest ? prev : result.showJumpToLatest,
+      );
     });
   }, []);
 
@@ -927,8 +938,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     setImageError(null);
     setShowHistory(false);
     setShowJumpToLatest(false);
-    nearBottomRef.current = true;
-    savedScrollRef.current = 0;
+    scrollFollowRef.current = resetThreadScrollState();
     scrollRef.current?.scrollTo({ top: 0 });
     landingScrollRef.current?.scrollTo({ top: 0 });
     setAtTop(true);
@@ -981,7 +991,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const jumpToLatest = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    nearBottomRef.current = true;
+    scrollFollowRef.current = jumpToLatestState(scrollFollowRef.current, el.scrollTop);
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     setShowJumpToLatest(false);
   }, []);
@@ -1172,6 +1182,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         pendingTextRef.current = null;
         conversationIdRef.current = null;
         setConversationId(null);
+        setShowJumpToLatest(false);
+        scrollFollowRef.current = resetThreadScrollState();
       }
 
       const streamToAttach =
@@ -1207,7 +1219,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         setImageError(null);
       }
       setShowHistory(false);
-      followRef.current = true;
+      scrollFollowRef.current = requestFollowState(scrollFollowRef.current);
       warmMarkdown();
       warmChatWidgets();
       warmConfirmationCards();
@@ -1320,9 +1332,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     cancelScheduledTextFlush();
     pendingTextRef.current = null;
     setShowHistory(false);
+    setShowJumpToLatest(false);
     setPendingImage(null);
     setImageError(null);
     setLoadingConversation(true);
+    scrollFollowRef.current = openConversationScrollState();
     ensureChatHistoryEntry();
     warmMarkdown();
     warmChatWidgets();
@@ -1332,6 +1346,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       if (!isCurrentRequest(epoch)) return;
       conversationIdRef.current = id;
       setConversationId(id);
+      setShowJumpToLatest(false);
+      scrollFollowRef.current = openConversationScrollState();
       setMessages(
         conversation.messages.map((m) => ({
           id: nextId(),
@@ -1531,6 +1547,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         pendingTextRef.current = null;
         conversationIdRef.current = null;
         setConversationId(null);
+        setShowJumpToLatest(false);
+        scrollFollowRef.current = resetThreadScrollState();
       }
       setShowHistory(false);
       ensureChatHistoryEntry();
@@ -1551,7 +1569,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         if (!isCurrentRequest(epoch) || signal.aborted) return;
         conversationIdRef.current = resp.conversation_id;
         setConversationId(resp.conversation_id);
-        followRef.current = true;
+        scrollFollowRef.current = requestFollowState(scrollFollowRef.current);
         const confirmation: Confirmation = {
           token: resp.token,
           kind: "contact_owner",
@@ -1580,7 +1598,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         void loadHistory();
       } catch {
         if (!isCurrentRequest(epoch) || signal.aborted) return;
-        followRef.current = true;
+        scrollFollowRef.current = requestFollowState(scrollFollowRef.current);
         const retryEscalation: RetryEscalationPayload = { summary, forceNew };
         if (retryMessageId) {
           patchMessageById(retryMessageId, (m) => ({
