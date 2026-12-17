@@ -64,6 +64,8 @@ class AdminOpsError(Exception):
         *,
         public_message: str | None = None,
         code: str | None = None,
+        error_code: str | None = None,
+        error_params: dict[str, str] | None = None,
         extra: dict[str, Any] | None = None,
         cause: Exception | None = None,
     ) -> None:
@@ -72,6 +74,9 @@ class AdminOpsError(Exception):
         self.message = message
         self.public_message = public_message or message
         self.code = code
+        # Stable client-facing code, localized by the frontend via admin.errors.*.
+        self.error_code = error_code
+        self.error_params = error_params or {}
         self.extra = extra or {}
         self.cause = cause
 
@@ -319,6 +324,7 @@ async def get_live_sessions() -> dict[str, Any]:
             str(exc),
             public_message=exc.public_message,
             cause=exc,
+            error_code="sessions_load_failed",
         ) from exc
 
     sessions = [
@@ -366,6 +372,7 @@ async def get_pulsarr_approvals(
             str(approvals_res),
             public_message=approvals_res.public_message,
             cause=approvals_res,
+            error_code="approvals_load_failed",
         ) from approvals_res
     if isinstance(approvals_res, Exception):
         raise AdminOpsError(
@@ -373,6 +380,7 @@ async def get_pulsarr_approvals(
             redact_secrets(str(approvals_res)),
             public_message="[pulsarr] request failed",
             cause=approvals_res,
+            error_code="approvals_load_failed",
         ) from approvals_res
 
     stats = stats_res if isinstance(stats_res, dict) else {}
@@ -405,7 +413,10 @@ async def remediate_download(
     norm_action = (action or "").strip().lower()
     if norm_action in {"resume_torrent", "reannounce_torrent"}:
         if not qbittorrent.configured:
-            raise AdminOpsError("unavailable", "qBittorrent is not configured")
+            raise AdminOpsError(
+                "unavailable", "qBittorrent is not configured",
+                error_code="qbittorrent_not_configured",
+            )
 
         resolved_hash = (torrent_hash or "").strip().lower()
         if not resolved_hash and title:
@@ -417,11 +428,13 @@ async def remediate_download(
                     str(exc),
                     public_message=exc.public_message,
                     cause=exc,
+                    error_code="qbittorrent_action_failed",
                 ) from exc
             resolved_hash = str((found or {}).get("hash") or "").strip().lower()
         if not resolved_hash:
             raise AdminOpsError(
-                "bad_request", "torrent_hash or matching title is required"
+                "bad_request", "torrent_hash or matching title is required",
+                error_code="torrent_target_required",
             )
 
         try:
@@ -436,20 +449,30 @@ async def remediate_download(
                 str(exc),
                 public_message=exc.public_message,
                 cause=exc,
+                error_code="qbittorrent_action_failed",
             ) from exc
         if not ok:
-            raise AdminOpsError("upstream", f"qBittorrent {norm_action} failed")
+            raise AdminOpsError(
+                "upstream", f"qBittorrent {norm_action} failed",
+                error_code="qbittorrent_action_failed",
+            )
         return {"ok": True, "action": norm_action, "hash": resolved_hash}
 
     # blocklist_and_research
     if not radarr.configured and not sonarr.configured:
-        raise AdminOpsError("unavailable", "Radarr and Sonarr are not configured")
+        raise AdminOpsError(
+            "unavailable", "Radarr and Sonarr are not configured",
+            error_code="arr_not_configured",
+        )
 
     if queue_id is not None and media_type in {"movie", "show"}:
         client = radarr if media_type == "movie" else sonarr
         if not client.configured:
             raise AdminOpsError(
-                "unavailable", f"{client.name.capitalize()} is not configured"
+                "unavailable", f"{client.name.capitalize()} is not configured",
+                error_code=(
+                    "radarr_not_configured" if client.name == "radarr" else "sonarr_not_configured"
+                ),
             )
         qids = [int(q) for q in (queue_ids or [queue_id]) if q is not None]
         if not qids:
@@ -471,9 +494,13 @@ async def remediate_download(
                 str(exc),
                 public_message=exc.public_message,
                 cause=exc,
+                error_code="blocklist_failed",
             ) from exc
         if not res.get("ok"):
-            raise AdminOpsError("upstream", "Failed to blocklist queue item")
+            raise AdminOpsError(
+                "upstream", "Failed to blocklist queue item",
+                error_code="blocklist_failed",
+            )
         return {
             "ok": True,
             "action": norm_action,
@@ -483,7 +510,10 @@ async def remediate_download(
         }
 
     if not allow_queue_lookup:
-        raise AdminOpsError("bad_request", "Missing Arr queue id or media type.")
+        raise AdminOpsError(
+            "bad_request", "Missing Arr queue id or media type.",
+            error_code="queue_item_missing_id",
+        )
 
     # Resolve matching queue record(s) from Radarr/Sonarr by queue_id, torrent_hash, or title.
     target_hash = (torrent_hash or "").strip().lower()
@@ -523,6 +553,7 @@ async def remediate_download(
             detail,
             public_message=detail,
             cause=arr_errors[0],
+            error_code="arr_queue_load_failed",
         ) from arr_errors[0]
 
     matched: list[tuple[Any, str, dict[str, Any]]] = []
@@ -541,13 +572,19 @@ async def remediate_download(
                 matched.append((client, mtype, rec))
 
     if not matched:
-        raise AdminOpsError("not_found", "Matching queue item not found")
+        raise AdminOpsError(
+            "not_found", "Matching queue item not found",
+            error_code="queue_item_not_found",
+        )
 
     primary_client, primary_type, first_rec = matched[0]
     same_client = [(c, r) for c, _, r in matched if c is primary_client]
     qids = [int(r["id"]) for _, r in same_client if r.get("id") is not None]
     if not qids:
-        raise AdminOpsError("not_found", "Queue item has no id")
+        raise AdminOpsError(
+            "not_found", "Queue item has no id",
+            error_code="queue_item_missing_id",
+        )
 
     resolved_item_id = item_id
     if resolved_item_id is None:
@@ -584,10 +621,14 @@ async def remediate_download(
             str(exc),
             public_message=exc.public_message,
             cause=exc,
+            error_code="blocklist_failed",
         ) from exc
 
     if not res.get("ok"):
-        raise AdminOpsError("upstream", "Failed to blocklist queue item")
+        raise AdminOpsError(
+            "upstream", "Failed to blocklist queue item",
+            error_code="blocklist_failed",
+        )
     return {
         "ok": True,
         "action": norm_action,
@@ -616,11 +657,15 @@ async def invite_plex_user_and_welcome(
     explicit_email = (email or "").strip() or None
 
     if send_plex_invite and not clean_identifier:
-        raise AdminOpsError("bad_request", "Plex username or email is required.")
+        raise AdminOpsError(
+            "bad_request", "Plex username or email is required.",
+            error_code="invite_identifier_required",
+        )
     if not send_plex_invite and not send_welcome_email:
         raise AdminOpsError(
             "bad_request",
             "Select at least one action (Plex invite or welcome email).",
+            error_code="invite_action_required",
         )
 
     plex_invited = False
@@ -651,6 +696,13 @@ async def invite_plex_user_and_welcome(
                 str(exc),
                 public_message=exc.public_message,
                 cause=exc,
+                error_code=(
+                    "plex_user_not_found"
+                    if exc.status_code == 404
+                    else "plex_invite_invalid"
+                    if exc.status_code == 422
+                    else "plex_invite_failed"
+                ),
             ) from exc
 
         plex_invited = True
@@ -670,6 +722,7 @@ async def invite_plex_user_and_welcome(
                 raise AdminOpsError(
                     "bad_request",
                     "A valid email address is required to send the welcome guide.",
+                    error_code="invite_email_required",
                 )
         else:
             try:
@@ -688,6 +741,7 @@ async def invite_plex_user_and_welcome(
                         str(exc),
                         public_message=exc.public_message,
                         cause=exc,
+                        error_code="welcome_email_failed",
                     ) from exc
 
     return {
@@ -721,6 +775,8 @@ async def reply_to_escalation(
             "not_found",
             f"Escalation #{escalation_id} was not found.",
             public_message="Escalation not found",
+            error_code="escalation_not_found",
+            error_params={"id": str(escalation_id)},
         )
 
     if isinstance(status, EscalationStatus):
@@ -729,7 +785,10 @@ async def reply_to_escalation(
         try:
             new_status = EscalationStatus(str(status or "").strip().lower())
         except ValueError as exc:
-            raise AdminOpsError("bad_request", "Invalid escalation status.") from exc
+            raise AdminOpsError(
+                "bad_request", "Invalid escalation status.",
+                error_code="invalid_escalation_status",
+            ) from exc
 
     previous = escalation.status
     clean_reply = (reply or "").strip()
@@ -780,30 +839,34 @@ def validate_subtitle_timing_revert(
     require_offset: bool = True,
 ) -> dict[str, Any]:
     """Read-only validation and metadata extraction for reverting a subtitle timing audit."""
-    if not omnisub.configured:
-        raise AdminOpsError(
-            "unavailable",
-            "Omnisub is not configured on this server",
-            code="omnisub_unconfigured",
-        )
-
     audit = session.get(SharedMutationAudit, int(audit_id))
     if audit is None:
         raise AdminOpsError(
             "not_found",
             f"SharedMutationAudit #{audit_id} was not found.",
             public_message="Mutation audit record not found",
+            error_code="mutation_not_found",
         )
     if audit.reverted_at is not None:
         raise AdminOpsError(
             "bad_request",
             f"Mutation #{audit_id} has already been reverted.",
             public_message="This mutation has already been reverted",
+            error_code="mutation_already_reverted",
         )
     if audit.kind != "subtitle_timing":
         raise AdminOpsError(
             "bad_request",
             f"Automatic revert is not supported for '{audit.kind}' mutations",
+            error_code="mutation_revert_unsupported",
+        )
+
+    if not omnisub.configured:
+        raise AdminOpsError(
+            "unavailable",
+            "Omnisub is not configured on this server",
+            code="omnisub_unconfigured",
+            error_code="omnisub_not_configured",
         )
 
     data = {
@@ -827,6 +890,7 @@ def validate_subtitle_timing_revert(
         raise AdminOpsError(
             "bad_request",
             "Audit record is missing offset_ms / amount_ms metadata",
+            error_code="mutation_missing_offset",
         )
     else:
         orig_offset = 0
@@ -903,6 +967,7 @@ async def revert_subtitle_timing(
             code=exc.code,
             extra=exc.extra,
             cause=exc,
+            error_code="subtitle_revert_failed",
         ) from exc
 
     audit.reverted_at = utcnow()
@@ -1122,6 +1187,7 @@ async def get_downloads(admin: User) -> dict[str, Any]:
             str(telemetry),
             public_message=telemetry.public_message,
             cause=telemetry,
+            error_code="downloads_load_failed",
         ) from telemetry
     if isinstance(telemetry, Exception):
         raise AdminOpsError(
@@ -1129,6 +1195,7 @@ async def get_downloads(admin: User) -> dict[str, Any]:
             redact_secrets(str(telemetry)),
             public_message="[downloads] request failed",
             cause=telemetry,
+            error_code="downloads_load_failed",
         ) from telemetry
 
     rad_records = rad_queue if isinstance(rad_queue, list) else []

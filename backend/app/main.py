@@ -250,6 +250,9 @@ async def structured_http_exception_handler(
 async def spa_fallback(request: Request, exc):
     """Unknown /api paths stay 404 JSON; everything else hands back index.html
     so React Router owns client-side routes on a hard refresh."""
+    if isinstance(exc, StructuredHTTPException):
+        return await structured_http_exception_handler(request, exc)
+
     path = request.scope.get("path", request.url.path)
     prefixes = ["/hub"]
     if settings.url_prefix and settings.url_prefix not in prefixes:

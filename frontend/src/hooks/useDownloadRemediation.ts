@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { api, type DownloadItem } from "../api";
+import { api, ApiError, type DownloadItem } from "../api";
 import type { ToastData } from "../components/Toast";
 import {
   buildDownloadRemediatePayload,
@@ -86,7 +86,13 @@ export function useDownloadRemediation({
           type: "error",
           title: t("admin.ops.remediateFailedTitle"),
           message: cleanTitle,
-          diagnostic: resolveRemediationErrorDetail(err, t("common.error")),
+          // Prefer the localized admin.errors.<error_code> copy over the raw English detail.
+          diagnostic:
+            err instanceof ApiError && err.errorCode
+              ? t(`admin.errors.${err.errorCode}`, {
+                  defaultValue: resolveRemediationErrorDetail(err, t("common.error")),
+                })
+              : resolveRemediationErrorDetail(err, t("common.error")),
         });
       } finally {
         if (mountedRef.current) {

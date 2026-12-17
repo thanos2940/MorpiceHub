@@ -6,13 +6,14 @@ import json
 import logging
 from typing import Any, Literal, NoReturn
 
-from fastapi import APIRouter, Body, Depends, HTTPException, status
+from fastapi import APIRouter, Body, Depends, status
 from pydantic import BaseModel, Field
 from sqlmodel import Session, col, desc, select
 
 from app import updater
 from app.auth.deps import require_admin
 from app.db import get_session
+from app.errors import StructuredHTTPException
 from app.integrations import onboarding
 from app.integrations.base import IntegrationError, set_service_maintenance
 from app.integrations.pulsarr import pulsarr
@@ -55,7 +56,11 @@ def _raise_http_error(exc: AdminOpsError, log_context: str | None = None) -> NoR
     if log_context and (exc.cause is not None or exc.category == "upstream"):
         log.warning("%s: %s", log_context, exc.cause or exc.message)
     code = _ERROR_STATUS_MAP.get(exc.category, status.HTTP_502_BAD_GATEWAY)
-    raise HTTPException(code, exc.public_message) from (exc.cause or exc)
+    raise StructuredHTTPException(
+        status_code=code,
+        error_code=exc.error_code or "error",
+        detail=exc.public_message,
+    ) from (exc.cause or exc)
 
 
 class EscalationUpdate(BaseModel):
@@ -220,7 +225,11 @@ async def update_user(
     """Enable or disable content request permissions for a Hub user."""
     target = session.get(User, user_id)
     if target is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            error_code="user_not_found",
+            detail="User not found",
+        )
     target.can_request = bool(payload.can_request)
     session.add(target)
     session.commit()
@@ -251,12 +260,20 @@ async def pulsarr_spec(_: User = Depends(require_admin)) -> dict:
     confirm they match your installed version rather than trusting a comment.
     """
     if not pulsarr.configured:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Pulsarr is not configured")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="pulsarr_not_configured",
+            detail="Pulsarr is not configured",
+        )
     try:
         spec = await pulsarr.fetch_openapi()
     except IntegrationError as exc:
         log.warning("Pulsarr OpenAPI lookup failed: %s", exc)
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, exc.public_message) from exc
+        raise StructuredHTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            error_code="pulsarr_spec_failed",
+            detail=exc.public_message,
+        ) from exc
 
     return {"paths": sorted(spec.get("paths", {}).keys())}
 
@@ -268,7 +285,11 @@ async def plex_libraries(_: User = Depends(require_admin)) -> dict:
         libraries = await onboarding.get_plex_libraries()
     except IntegrationError as exc:
         log.warning("Plex library listing failed: %s", exc)
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, exc.public_message) from exc
+        raise StructuredHTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            error_code="plex_libraries_failed",
+            detail=exc.public_message,
+        ) from exc
     return {
         "libraries": libraries,
         "email_configured": onboarding.welcome_email_configured(),
@@ -337,7 +358,11 @@ async def admin_test_integration(
     """Run an on-demand live probe for a single integration and refresh its cache."""
     key = service.strip().lower()
     if key not in INTEGRATION_CLIENTS:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Unknown integration: {service}")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            error_code="unknown_integration",
+            detail=f"Unknown integration: {service}",
+        )
     result = await probe_single_integration(key, reset_breaker=True)
     return {"ok": True, "service": key, **result}
 
@@ -351,7 +376,11 @@ async def admin_reset_integration_breaker(
     """Reset a tripped circuit breaker for one integration, audit the action, and refresh status."""
     key = service.strip().lower()
     if key not in INTEGRATION_CLIENTS:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Unknown integration: {service}")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            error_code="unknown_integration",
+            detail=f"Unknown integration: {service}",
+        )
 
     client = INTEGRATION_CLIENTS[key]
     previous = client.breaker.snapshot()
@@ -392,7 +421,11 @@ async def admin_update_integration(
     """Toggle persisted maintenance mode for one integration and record an audit entry."""
     key = service.strip().lower()
     if key not in INTEGRATION_CLIENTS:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Unknown integration: {service}")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            error_code="unknown_integration",
+            detail=f"Unknown integration: {service}",
+        )
 
     previous = set_service_maintenance(
         key,
@@ -464,14 +497,23 @@ async def admin_approve_request(
 ) -> dict[str, Any]:
     """Approve a held Pulsarr request."""
     if not pulsarr.configured:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Pulsarr is not configured")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="pulsarr_not_configured",
+            detail="Pulsarr is not configured",
+        )
     notes = payload.notes.strip() if payload and payload.notes else None
     try:
         res = await pulsarr.approve_request(request_id, notes=notes)
     except IntegrationError as exc:
         log.warning("Admin approve request %s failed: %s", request_id, exc)
         code = status.HTTP_404_NOT_FOUND if exc.status_code == 404 else status.HTTP_502_BAD_GATEWAY
-        raise HTTPException(code, exc.public_message) from exc
+        err_code = "approval_not_found" if exc.status_code == 404 else "approval_action_failed"
+        raise StructuredHTTPException(
+            status_code=code,
+            error_code=err_code,
+            detail=exc.public_message,
+        ) from exc
     return {"ok": True, "request_id": request_id, "decision": "approved", "result": res}
 
 
@@ -483,14 +525,23 @@ async def admin_reject_request(
 ) -> dict[str, Any]:
     """Reject a held Pulsarr request."""
     if not pulsarr.configured:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Pulsarr is not configured")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="pulsarr_not_configured",
+            detail="Pulsarr is not configured",
+        )
     notes = payload.notes.strip() if payload and payload.notes else None
     try:
         res = await pulsarr.reject_request(request_id, notes=notes)
     except IntegrationError as exc:
         log.warning("Admin reject request %s failed: %s", request_id, exc)
         code = status.HTTP_404_NOT_FOUND if exc.status_code == 404 else status.HTTP_502_BAD_GATEWAY
-        raise HTTPException(code, exc.public_message) from exc
+        err_code = "approval_not_found" if exc.status_code == 404 else "approval_action_failed"
+        raise StructuredHTTPException(
+            status_code=code,
+            error_code=err_code,
+            detail=exc.public_message,
+        ) from exc
     return {"ok": True, "request_id": request_id, "decision": "rejected", "result": res}
 
 

@@ -1,10 +1,12 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
 import {
   api,
   ApiError,
+  NetworkError,
   peekApiCache,
   subscribeApiCache,
   type AdminApprovalItem,
@@ -139,12 +141,16 @@ export function formatDateOnly(iso: string | null | undefined, lang: "el" | "en"
   return fmt.format(d);
 }
 
-function errorMessage(err: unknown, fallback: string): string {
-  if (err instanceof ApiError && typeof err.detail === "string" && err.detail) {
-    return err.detail;
+export function resolveAdminErrorMessage(
+  err: unknown,
+  t: TFunction,
+  fallback: string,
+): string {
+  if (err instanceof NetworkError) {
+    return t("common.offline");
   }
-  if (err instanceof Error && err.message && err.message !== "network_unavailable") {
-    return err.message;
+  if (err instanceof ApiError && err.errorCode) {
+    return t(`admin.errors.${err.errorCode}`, { defaultValue: fallback });
   }
   return fallback;
 }
@@ -280,11 +286,19 @@ export default function AdminPage() {
   const [inviteIdentifier, setInviteIdentifier] = useState("");
   const [inviteEmail, setInviteEmail] = useState("");
   const [sendWelcome, setSendWelcome] = useState(true);
+  const [inviteLocale, setInviteLocale] = useState<"el" | "en">(lang);
+  const [inviteLocaleTouched, setInviteLocaleTouched] = useState(false);
   const [inviting, setInviting] = useState(false);
   const [inviteFeedback, setInviteFeedback] = useState<{
     tone: "success" | "warn" | "error";
     text: string;
   } | null>(null);
+
+  useEffect(() => {
+    if (!inviteLocaleTouched) {
+      setInviteLocale(lang);
+    }
+  }, [lang, inviteLocaleTouched]);
 
   useEffect(() => {
     return subscribeApiCache<AdminOverview>("/admin/overview", (ov) => {
@@ -364,7 +378,7 @@ export default function AdminPage() {
         }
         setLoadedTabs((prev) => (prev.has(targetTab) ? prev : new Set([...prev, targetTab])));
       } catch (err) {
-        const msg = errorMessage(err, t("admin.loadError"));
+        const msg = resolveAdminErrorMessage(err, t, t("admin.loadError"));
         setTabErrors((prev) => ({ ...prev, [targetTab]: msg }));
         if (force) {
           setToast({
@@ -412,7 +426,7 @@ export default function AdminPage() {
         id: `int-refresh-err-${Date.now()}`,
         type: "error",
         title: t("common.error"),
-        message: errorMessage(err, t("admin.loadError")),
+        message: resolveAdminErrorMessage(err, t, t("admin.loadError")),
       });
     } finally {
       setForceRefreshingIntegrations(false);
@@ -460,7 +474,7 @@ export default function AdminPage() {
         id: `int-test-err-${service}-${Date.now()}`,
         type: "error",
         title: t("common.error"),
-        message: errorMessage(err, t("admin.loadError")),
+        message: resolveAdminErrorMessage(err, t, t("admin.loadError")),
       });
     } finally {
       setTestingService(null);
@@ -489,7 +503,7 @@ export default function AdminPage() {
         id: `int-maint-err-${service}-${Date.now()}`,
         type: "error",
         title: t("admin.integrationDiag.maintenanceError", { service: label }),
-        message: errorMessage(err, t("admin.loadError")),
+        message: resolveAdminErrorMessage(err, t, t("admin.loadError")),
       });
     } finally {
       setTogglingMaintenance(null);
@@ -532,7 +546,7 @@ export default function AdminPage() {
         id: `int-reset-err-${service}-${Date.now()}`,
         type: "error",
         title: t("admin.integrationDiag.breakerResetError", { service: label }),
-        message: errorMessage(err, t("admin.loadError")),
+        message: resolveAdminErrorMessage(err, t, t("admin.loadError")),
       });
     } finally {
       setResettingBreaker(null);
@@ -587,7 +601,7 @@ export default function AdminPage() {
           id: `esc-err-${Date.now()}-${id}`,
           type: "error",
           title: t("common.error"),
-          message: errorMessage(err, t("admin.escalationUpdateFailed")),
+          message: resolveAdminErrorMessage(err, t, t("admin.escalationUpdateFailed")),
         });
       } finally {
         setSavingId((cur) => (cur === id ? null : cur));
@@ -637,7 +651,7 @@ export default function AdminPage() {
         id: `appr-err-${Date.now()}-${item.id}`,
         type: "error",
         title: t("common.error"),
-        message: errorMessage(err, t("admin.ops.approvalFailed")),
+        message: resolveAdminErrorMessage(err, t, t("admin.ops.approvalFailed")),
       });
     } finally {
       setDecidingApprovalId(null);
@@ -670,7 +684,7 @@ export default function AdminPage() {
         id: `rev-err-${Date.now()}-${item.id}`,
         type: "error",
         title: t("common.error"),
-        message: errorMessage(err, t("admin.ops.revertFailed")),
+        message: resolveAdminErrorMessage(err, t, t("admin.ops.revertFailed")),
       });
     } finally {
       setRevertingId(null);
@@ -696,7 +710,7 @@ export default function AdminPage() {
         id: `user-err-${Date.now()}-${target.id}`,
         type: "error",
         title: t("common.error"),
-        message: errorMessage(err, t("admin.ops.userUpdateFailed")),
+        message: resolveAdminErrorMessage(err, t, t("admin.ops.userUpdateFailed")),
       });
     } finally {
       setUpdatingUserId(null);
@@ -728,6 +742,7 @@ export default function AdminPage() {
         library_section_ids: selectedLibs.size > 0 ? [...selectedLibs] : null,
         send_plex_invite: mode === "full",
         send_welcome_email: mode === "emailOnly" ? true : sendWelcome && emailConfigured,
+        locale: inviteLocale,
       });
 
       const target = res.resolved_username || res.resolved_email || cleanId;
@@ -765,10 +780,7 @@ export default function AdminPage() {
         setInviteEmail("");
       }
     } catch (err) {
-      const detail =
-        err instanceof ApiError && typeof err.detail === "string" && err.detail
-          ? err.detail
-          : t("admin.invite.errorGeneric");
+      const detail = resolveAdminErrorMessage(err, t, t("admin.invite.errorGeneric"));
       setInviteFeedback({ tone: "error", text: detail });
     } finally {
       setInviting(false);
@@ -1676,15 +1688,42 @@ export default function AdminPage() {
                     )}
 
                     {emailConfigured && (
-                      <label className="flex min-h-[44px] cursor-pointer items-center gap-2.5 py-2 text-subhead text-label-2">
-                        <input
-                          type="checkbox"
-                          checked={sendWelcome}
-                          onChange={(e) => setSendWelcome(e.target.checked)}
-                          className="hit-44 h-4 w-4 shrink-0 accent-accent"
-                        />
-                        <span>{t("admin.invite.sendWelcomeToggle")}</span>
-                      </label>
+                      <div className="space-y-2.5">
+                        <label className="flex min-h-[44px] cursor-pointer items-center gap-2.5 py-2 text-subhead text-label-2">
+                          <input
+                            type="checkbox"
+                            checked={sendWelcome}
+                            onChange={(e) => setSendWelcome(e.target.checked)}
+                            className="hit-44 h-4 w-4 shrink-0 accent-accent"
+                          />
+                          <span>{t("admin.invite.sendWelcomeToggle")}</span>
+                        </label>
+
+                        <div>
+                          <p className="mb-2 text-footnote font-medium text-label-2">
+                            {t("admin.invite.localeLabel")}
+                          </p>
+                          <div className="flex flex-wrap gap-2">
+                            {(["el", "en"] as const).map((loc) => {
+                              const active = inviteLocale === loc;
+                              return (
+                                <button
+                                  key={loc}
+                                  type="button"
+                                  aria-pressed={active}
+                                  onClick={() => {
+                                    setInviteLocale(loc);
+                                    setInviteLocaleTouched(true);
+                                  }}
+                                  className="pill"
+                                >
+                                  {t(`admin.invite.localeOption.${loc}`)}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
                     )}
 
                     {inviteFeedback && (
