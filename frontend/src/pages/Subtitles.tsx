@@ -929,7 +929,7 @@ export default function SubtitlesPage() {
               <span className="text-subhead font-semibold">{t("subtitles.back")}</span>
             </button>
 
-            <div className="relative mt-3 overflow-hidden rounded-[22px] bg-surface/60 p-4 ring-1 ring-inset ring-white/[0.07]">
+            <div className="relative mt-3 overflow-hidden rounded-[22px] bg-surface p-4 ring-1 ring-inset ring-white/[0.07]">
               <div
                 aria-hidden="true"
                 className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_top_left,rgb(216_140_90/0.14),transparent_62%),linear-gradient(135deg,rgb(255_246_236/0.04),transparent_55%)]"
