@@ -4,8 +4,6 @@ import test from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { StaticRouter } from "react-router-dom/server.js";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import { createServer } from "vite";
 
 const server = await createServer({
@@ -269,13 +267,136 @@ test("Markdown preserves direct-child .prose-hub.prose-chat DOM, cross-block ref
   );
 });
 
-test("streaming benchmark: block-memoized parsing achieves O(N) scaling and <250ms for 4,000 chars over 200 chunks", () => {
-  const plugins = [remarkGfm];
+test("Markdown renders GFM tables, strikethrough, autolinks, nested lists, and ordered list start", () => {
+  const gfmDoc = [
+    "Check ~~old setting~~ and visit https://example.com/status or <http://docs.example.com>.",
+    "",
+    "| Column A | Column B | Column C |",
+    "| :--- | :---: | ---: |",
+    "| **Bold** | *Italic* | `code` |",
+    "",
+    "3. Third item",
+    "   - Nested tight bullet",
+    "4. Fourth item",
+    "",
+    "- Loose item 1",
+    "",
+    "  Continuation paragraph",
+    "",
+    "- Loose item 2",
+  ].join("\n");
 
-  function parseChunkWithReactMarkdown(markdown) {
-    return renderToStaticMarkup(
-      React.createElement(ReactMarkdown, { remarkPlugins: plugins }, markdown),
-    );
+  const html = renderMarkdownHtml(gfmDoc);
+
+  // Strikethrough & autolinks
+  assert.ok(html.includes("<del>old setting</del>"));
+  assert.ok(
+    html.includes(
+      '<a href="https://example.com/status" target="_blank" rel="noopener noreferrer">https://example.com/status</a>',
+    ),
+  );
+  assert.ok(
+    html.includes(
+      '<a href="http://docs.example.com" target="_blank" rel="noopener noreferrer">http://docs.example.com</a>',
+    ),
+  );
+
+  // GFM table with column alignments
+  assert.ok(html.includes('<th style="text-align:left">Column A</th>'));
+  assert.ok(html.includes('<th style="text-align:center">Column B</th>'));
+  assert.ok(html.includes('<th style="text-align:right">Column C</th>'));
+  assert.ok(html.includes('<td style="text-align:left"><strong>Bold</strong></td>'));
+  assert.ok(html.includes('<td style="text-align:center"><em>Italic</em></td>'));
+  assert.ok(html.includes('<td style="text-align:right"><code>code</code></td>'));
+
+  // Ordered list with custom start & nested tight bullet list
+  assert.ok(html.includes('<ol start="3">'));
+  assert.ok(html.includes("<li>Third item<ul><li>Nested tight bullet</li></ul></li>"));
+  assert.ok(html.includes("<li>Fourth item</li>"));
+
+  // Loose list preserves paragraph children inside <li>
+  assert.ok(html.includes("<li><p>Loose item 1</p><p>Continuation paragraph</p></li>"));
+  assert.ok(html.includes("<li><p>Loose item 2</p></li>"));
+});
+
+test("Markdown neutralizes raw HTML and blocks unsafe URL schemes", () => {
+  const xssDoc = [
+    "<script>alert(1)</script>",
+    "",
+    "<div onclick=\"alert(1)\">injected</div>",
+    "",
+    "Inline <b>html</b> and <img src=x onerror=alert(1)> stay safe.",
+    "",
+    "[click js](javascript:alert(1))",
+    "[click mixed](  JaVaScRiPt:alert(2))",
+    "[click data](data:text/html,<script>alert(3)</script>)",
+    "[click vbs](vbscript:msgbox(1))",
+    "[click proto-rel](//evil.example.com/phish)",
+  ].join("\n");
+
+  const html = renderMarkdownHtml(xssDoc);
+
+  assert.ok(!html.includes("<script"), "Must not emit <script> tags");
+  assert.ok(!html.includes("onerror"), "Must not emit raw HTML event handlers");
+  assert.ok(!html.includes("onclick"), "Must not emit raw HTML onclick attributes");
+  assert.ok(!html.includes("<b"), "Must not inject raw inline HTML tags");
+  assert.ok(!html.includes("<img"), "Must not inject raw HTML <img> tags");
+  assert.ok(!html.includes("javascript:"), "Must block javascript: URLs");
+  assert.ok(!html.includes("JaVaScRiPt:"), "Must block mixed-case javascript: URLs");
+  assert.ok(!html.includes("data:text/html"), "Must block data: URLs");
+  assert.ok(!html.includes("vbscript:"), "Must block vbscript: URLs");
+  assert.ok(!html.includes("//evil.example.com"), "Must block protocol-relative URLs");
+  assert.ok(html.includes("<span>click js</span>"));
+  assert.ok(html.includes("<span>click mixed</span>"));
+  assert.ok(html.includes("<span>click data</span>"));
+  assert.ok(html.includes("<span>click vbs</span>"));
+  assert.ok(html.includes("<span>click proto-rel</span>"));
+});
+
+test("Markdown decodes and escapes entities accurately without double-escaping", () => {
+  const entityDoc = [
+    'Text with a < b & c > d, "quotes", \'single\', and &amp; &lt;tag&gt; &#39;.',
+    "",
+    "Escaped \\<tag\\> \\& \\*not italic\\*.",
+    "",
+    "Inline code `a < b & c > d &amp; \"q\"`.",
+    "",
+    "```ts",
+    "const ok = a < b && c > d ? \"yes\" : '&amp;';",
+    "```",
+  ].join("\n");
+
+  const html = renderMarkdownHtml(entityDoc);
+
+  // Text token: single-escaped (no &amp;amp; or &amp;lt;)
+  assert.ok(
+    html.includes(
+      "<p>Text with a &lt; b &amp; c &gt; d, &quot;quotes&quot;, &#x27;single&#x27;, and &amp; &lt;tag&gt; &#x27;.</p>",
+    ),
+    `Unexpected text entity HTML: ${html}`,
+  );
+  // Escape token
+  assert.ok(
+    html.includes("<p>Escaped &lt;tag&gt; &amp; *not italic*.</p>"),
+    `Unexpected escape HTML: ${html}`,
+  );
+  // Codespan preserves literal &amp; without over-decoding or double-escaping <, >
+  assert.ok(
+    html.includes("<code>a &lt; b &amp; c &gt; d &amp;amp; &quot;q&quot;</code>"),
+    `Unexpected codespan HTML: ${html}`,
+  );
+  // Fenced code block preserves literal source
+  assert.ok(
+    html.includes(
+      '<pre><code class="language-ts">const ok = a &lt; b &amp;&amp; c &gt; d ? &quot;yes&quot; : &#x27;&amp;amp;&#x27;;</code></pre>',
+    ),
+    `Unexpected fenced code HTML: ${html}`,
+  );
+});
+
+test("streaming benchmark: block-memoized parsing achieves O(N) scaling and <250ms for 4,000 chars over 200 chunks", () => {
+  function parseChunkWithMarked(markdown) {
+    return renderMarkdownHtml(markdown, { compact: true, streaming: false });
   }
 
   function runFullDocumentBenchmark(doc, chunks) {
@@ -285,7 +406,7 @@ test("streaming benchmark: block-memoized parsing achieves O(N) scaling and <250
     for (let i = 1; i <= chunks; i += 1) {
       const slice = doc.slice(0, Math.round(i * step));
       const f0 = performance.now();
-      parseChunkWithReactMarkdown(slice);
+      parseChunkWithMarked(slice);
       perFrame.push(performance.now() - f0);
     }
     return { totalMs: performance.now() - t0, perFrame };
@@ -303,20 +424,20 @@ test("streaming benchmark: block-memoized parsing achieves O(N) scaling and <250
       for (let b = 0; b < completed.length; b += 1) {
         const block = completed[b];
         if (memoCache.get(b) !== block) {
-          parseChunkWithReactMarkdown(block);
+          parseChunkWithMarked(block);
           memoCache.set(b, block);
         }
       }
       if (tail) {
-        parseChunkWithReactMarkdown(tail);
+        parseChunkWithMarked(tail);
       }
       perFrame.push(performance.now() - f0);
     }
     return { totalMs: performance.now() - t0, perFrame };
   }
 
-  // Warm up V8 / unified pipeline before timing
-  parseChunkWithReactMarkdown(buildRealisticMarkdown(400));
+  // Warm up V8 / marked lexer pipeline before timing
+  parseChunkWithMarked(buildRealisticMarkdown(400));
 
   const sizes = [
     { chars: 500, chunks: 25 },

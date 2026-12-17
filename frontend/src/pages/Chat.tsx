@@ -68,10 +68,10 @@ import {
   TrashIcon,
   XIcon,
 } from "../components/Icons";
-// react-markdown and remark-gfm are ~48kB gzipped and the landing screen — the
-// most-visited view in the app — renders no markdown at all. Deferred so the
-// first paint doesn't pay for it, and warmed on send so it has almost always
-// arrived by the time the first token does.
+// The marked-backed Markdown renderer is kept in an async chunk because the
+// landing screen — the most-visited view in the app — renders no markdown at
+// all. Deferred so the first paint doesn't pay for it, and warmed on send so
+// it has almost always arrived by the time the first token does.
 const Markdown = lazy(() => import("../components/Markdown"));
 const warmMarkdown = () => void import("../components/Markdown");
 // ChatWidgets and the confirmation cards only render once a reply arrives;
