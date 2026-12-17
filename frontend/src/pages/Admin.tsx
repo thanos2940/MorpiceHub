@@ -44,6 +44,7 @@ import { EmptyState } from "../components/EmptyState";
 import { BarButton, NavBar } from "../components/NavBar";
 import { PullToRefresh } from "../components/PullToRefresh";
 import { QuotaMeterRow } from "../components/QuotaMeterRow";
+import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { AdminCardSkeleton, RowsSkeleton } from "../components/Skeleton";
 import { useStuckCopy } from "../components/StuckNotice";
 import { Switch } from "../components/Switch";
@@ -990,10 +991,10 @@ export default function AdminPage() {
           );
         })()}
 
-        <div
+        <ScrollFadeStrip
+          className="mt-4"
           role="tablist"
           aria-label={t("admin.tabsAria")}
-          className="-mx-5 mt-4 flex gap-2 overflow-x-auto px-5 scrollbar-none sm:-mx-6 sm:px-6 lg:-mx-8 lg:px-8"
         >
           {tabs.map(({ key, label, count }, index) => {
             const selected = tab === key;
@@ -1022,7 +1023,7 @@ export default function AdminPage() {
               </button>
             );
           })}
-        </div>
+        </ScrollFadeStrip>
       </NavBar>
 
       <div
@@ -1279,7 +1280,7 @@ export default function AdminPage() {
                                 </>
                               )}
                               {item.stuck_detail && (
-                                <p className={`${stuckCopy ? "mt-1.5" : ""} break-all font-mono text-caption text-label-3`}>
+                                <p className={`${stuckCopy ? "mt-1.5" : ""} break-words font-mono text-caption text-label-3`}>
                                   {item.stuck_detail}
                                 </p>
                               )}
