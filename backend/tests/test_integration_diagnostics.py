@@ -297,3 +297,51 @@ async def test_maintenance_mode_persists_audits_and_short_circuits_clients(
     assert r_off.json()["maintenance"] is False
     reset_maintenance_state_cache()
     assert is_service_in_maintenance("omnisub") is False
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_probe_emits_structured_error_codes(monkeypatch):
+    # 1. Unconfigured -> error_code is None
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(radarr, "api_key", None)
+    unconf = await radarr.probe()
+    assert unconf["configured"] is False
+    assert unconf["error_code"] is None
+    assert unconf["error"] is None
+
+    # 2. Healthy -> error_code is None
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    respx.get("http://radarr.test:7878/api/v3/system/status").respond(200, json={"version": "5.0"})
+    healthy = await radarr.probe()
+    assert healthy["reachable"] is True
+    assert healthy["error_code"] is None
+    assert healthy["error"] is None
+
+    # 3. HTTP error -> error_code == "http_error" alongside sanitized error
+    respx.get("http://radarr.test:7878/api/v3/system/status").respond(502, text="bad gateway")
+    http_err = await radarr.probe()
+    assert http_err["reachable"] is False
+    assert http_err["status_code"] == 502
+    assert http_err["error_code"] == "http_error"
+    assert http_err["error"] is not None
+
+    # 4. Network unreachable -> error_code == "unreachable"
+    respx.get("http://radarr.test:7878/api/v3/system/status").mock(
+        side_effect=httpx.ConnectError("connection refused")
+    )
+    unreach = await radarr.probe()
+    assert unreach["reachable"] is False
+    assert unreach["status_code"] is None
+    assert unreach["error_code"] == "unreachable"
+    assert unreach["error"] is not None
+
+    # 5. Maintenance mode -> error_code == "maintenance_mode"
+    monkeypatch.setattr("app.integrations.base.is_service_in_maintenance", lambda _name: True)
+    maint = await radarr.probe()
+    assert maint["maintenance"] is True
+    assert maint["reachable"] is False
+    assert maint["status_code"] == 503
+    assert maint["error_code"] == "maintenance_mode"
+    assert maint["error"] == "Service is in maintenance mode"

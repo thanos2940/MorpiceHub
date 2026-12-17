@@ -1,4 +1,5 @@
 import { Suspense, lazy, type ComponentType } from "react";
+import { useTranslation } from "react-i18next";
 
 import type { GuideId, GuideLang, PlexSceneId } from "../data/guidesTypes";
 import type { SceneRendererProps } from "./plexMockups/playbackQualityScenes";
@@ -71,11 +72,13 @@ export function warmMockupScenes(guideId: GuideId): void {
   void SCENE_LOADERS[guideId]().catch(() => {});
 }
 
-function MockupFallback() {
+export function MockupFallback() {
+  const { t } = useTranslation();
+
   return (
     <div
       role="status"
-      aria-label="Loading preview"
+      aria-label={t("guides.loadingPreview")}
       className="flex min-h-[225px] sm:min-h-[268px] w-full flex-col justify-between bg-[#181A1C] p-4"
     >
       <div className="flex items-center justify-between gap-3">

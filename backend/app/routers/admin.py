@@ -7,22 +7,24 @@ import json
 import logging
 from typing import Any, Literal
 
-from fastapi import APIRouter, Body, Depends, HTTPException, status
+from fastapi import APIRouter, Body, Depends, status
 from pydantic import BaseModel, Field
 from sqlmodel import Session, col, desc, select
 
 from app import push, subtitles, updater
 from app.auth.deps import require_admin
 from app.db import get_session
+from app.errors import StructuredHTTPException
 from app.integrations import onboarding
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
     IntegrationError,
+    ServiceMaintenanceError,
     sanitize_error_message,
     set_service_maintenance,
 )
 from app.integrations.downloads import get_filtered_download_telemetry
-from app.integrations.omnisub import OmnisubError, omnisub
+from app.integrations.omnisub import OmnisubError, OmnisubMaintenanceError, omnisub
 from app.integrations.pulsarr import pulsarr
 from app.integrations.qbittorrent import qbittorrent
 from app.integrations.tautulli import normalise_session, tautulli
@@ -47,6 +49,12 @@ from app.routers.status import (
 
 log = logging.getLogger(__name__)
 router = APIRouter(tags=["admin"])
+
+
+def _upstream_error_code(exc: Exception, default_code: str) -> str:
+    if isinstance(exc, (ServiceMaintenanceError, OmnisubMaintenanceError)):
+        return "service_in_maintenance"
+    return default_code
 
 
 class EscalationUpdate(BaseModel):
@@ -128,7 +136,11 @@ async def update_escalation(
 ) -> dict:
     escalation = session.get(Escalation, escalation_id)
     if escalation is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Escalation not found")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            error_code="escalation_not_found",
+            detail="Escalation not found",
+        )
 
     previous = escalation.status
     escalation.status = payload.status
@@ -230,7 +242,11 @@ async def update_user(
     """Enable or disable content request permissions for a Hub user."""
     target = session.get(User, user_id)
     if target is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            error_code="user_not_found",
+            detail="User not found",
+        )
     target.can_request = bool(payload.can_request)
     session.add(target)
     session.commit()
@@ -261,12 +277,20 @@ async def pulsarr_spec(_: User = Depends(require_admin)) -> dict:
     confirm they match your installed version rather than trusting a comment.
     """
     if not pulsarr.configured:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Pulsarr is not configured")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="pulsarr_not_configured",
+            detail="Pulsarr is not configured",
+        )
     try:
         spec = await pulsarr.fetch_openapi()
     except IntegrationError as exc:
         log.warning("Pulsarr OpenAPI lookup failed: %s", exc)
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, exc.public_message) from exc
+        raise StructuredHTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            error_code=_upstream_error_code(exc, "pulsarr_unavailable"),
+            detail=exc.public_message,
+        ) from exc
 
     return {"paths": sorted(spec.get("paths", {}).keys())}
 
@@ -278,7 +302,11 @@ async def plex_libraries(_: User = Depends(require_admin)) -> dict:
         libraries = await onboarding.get_plex_libraries()
     except IntegrationError as exc:
         log.warning("Plex library listing failed: %s", exc)
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, exc.public_message) from exc
+        raise StructuredHTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            error_code=_upstream_error_code(exc, "plex_unavailable"),
+            detail=exc.public_message,
+        ) from exc
     return {
         "libraries": libraries,
         "email_configured": onboarding.welcome_email_configured(),
@@ -295,14 +323,16 @@ async def invite_user(
     explicit_email = (payload.email or "").strip() or None
 
     if payload.send_plex_invite and not identifier:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            "Plex username or email is required.",
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="invite_identifier_required",
+            detail="Plex username or email is required.",
         )
     if not payload.send_plex_invite and not payload.send_welcome_email:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            "Select at least one action (Plex invite or welcome email).",
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="invite_action_required",
+            detail="Select at least one action (Plex invite or welcome email).",
         )
 
     plex_invited = False
@@ -318,14 +348,20 @@ async def invite_user(
             )
         except IntegrationError as exc:
             log.warning("Plex invite failed for %s: %s", identifier, exc)
-            code = (
-                status.HTTP_404_NOT_FOUND
-                if exc.status_code == 404
-                else status.HTTP_422_UNPROCESSABLE_ENTITY
-                if exc.status_code == 422
-                else status.HTTP_502_BAD_GATEWAY
-            )
-            raise HTTPException(code, exc.public_message) from exc
+            if exc.status_code == 404:
+                code = status.HTTP_404_NOT_FOUND
+                err_code = "invite_user_not_found"
+            elif exc.status_code == 422:
+                code = status.HTTP_422_UNPROCESSABLE_ENTITY
+                err_code = "invite_invalid_target"
+            else:
+                code = status.HTTP_502_BAD_GATEWAY
+                err_code = _upstream_error_code(exc, "invite_plex_failed")
+            raise StructuredHTTPException(
+                status_code=code,
+                error_code=err_code,
+                detail=exc.public_message,
+            ) from exc
 
         plex_invited = True
         plex_status = invite_res.get("status")
@@ -340,9 +376,10 @@ async def invite_user(
         if not resolved_email or "@" not in resolved_email:
             email_reason = "missing_email"
             if not payload.send_plex_invite:
-                raise HTTPException(
-                    status.HTTP_400_BAD_REQUEST,
-                    "A valid email address is required to send the welcome guide.",
+                raise StructuredHTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    error_code="invite_email_required",
+                    detail="A valid email address is required to send the welcome guide.",
                 )
         else:
             try:
@@ -355,7 +392,11 @@ async def invite_user(
                 log.warning("Welcome email send failed for %s: %s", resolved_email, exc)
                 email_reason = "send_failed"
                 if not payload.send_plex_invite:
-                    raise HTTPException(status.HTTP_502_BAD_GATEWAY, exc.public_message) from exc
+                    raise StructuredHTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        error_code=_upstream_error_code(exc, "invite_email_failed"),
+                        detail=exc.public_message,
+                    ) from exc
 
     return {
         "ok": True,
@@ -482,7 +523,11 @@ async def admin_test_integration(
     """Run an on-demand live probe for a single integration and refresh its cache."""
     key = service.strip().lower()
     if key not in INTEGRATION_CLIENTS:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Unknown integration: {service}")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            error_code="unknown_integration",
+            detail=f"Unknown integration: {service}",
+        )
     result = await probe_single_integration(key)
     return {"ok": True, "service": key, **result}
 
@@ -497,7 +542,11 @@ async def admin_update_integration(
     """Toggle persisted maintenance mode for one integration and record an audit entry."""
     key = service.strip().lower()
     if key not in INTEGRATION_CLIENTS:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Unknown integration: {service}")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            error_code="unknown_integration",
+            detail=f"Unknown integration: {service}",
+        )
 
     previous = set_service_maintenance(
         key,
@@ -554,7 +603,11 @@ async def admin_sessions(_: User = Depends(require_admin)) -> dict[str, Any]:
         )
     except IntegrationError as exc:
         log.warning("Admin sessions lookup failed: %s", exc)
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, exc.public_message) from exc
+        raise StructuredHTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            error_code=_upstream_error_code(exc, "sessions_unavailable"),
+            detail=exc.public_message,
+        ) from exc
 
     sessions = [
         normalise_session(s, include_identity=True)
@@ -576,15 +629,19 @@ async def admin_approvals(_: User = Depends(require_admin)) -> dict[str, Any]:
     )
     if isinstance(approvals_res, IntegrationError):
         log.warning("Admin approvals lookup failed: %s", approvals_res)
-        raise HTTPException(
-            status.HTTP_502_BAD_GATEWAY, approvals_res.public_message
+        raise StructuredHTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            error_code=_upstream_error_code(approvals_res, "approvals_unavailable"),
+            detail=approvals_res.public_message,
         ) from approvals_res
     if isinstance(approvals_res, Exception):
         log.warning(
             "Admin approvals lookup failed: %s", redact_secrets(str(approvals_res))
         )
-        raise HTTPException(
-            status.HTTP_502_BAD_GATEWAY, "[pulsarr] request failed"
+        raise StructuredHTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            error_code="approvals_unavailable",
+            detail="[pulsarr] request failed",
         ) from approvals_res
 
     stats = stats_res if isinstance(stats_res, dict) else {}
@@ -599,14 +656,27 @@ async def admin_approve_request(
 ) -> dict[str, Any]:
     """Approve a held Pulsarr request."""
     if not pulsarr.configured:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Pulsarr is not configured")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="pulsarr_not_configured",
+            detail="Pulsarr is not configured",
+        )
     notes = payload.notes.strip() if payload and payload.notes else None
     try:
         res = await pulsarr.approve_request(request_id, notes=notes)
     except IntegrationError as exc:
         log.warning("Admin approve request %s failed: %s", request_id, exc)
-        code = status.HTTP_404_NOT_FOUND if exc.status_code == 404 else status.HTTP_502_BAD_GATEWAY
-        raise HTTPException(code, exc.public_message) from exc
+        if exc.status_code == 404:
+            code = status.HTTP_404_NOT_FOUND
+            err_code = "approval_not_found"
+        else:
+            code = status.HTTP_502_BAD_GATEWAY
+            err_code = _upstream_error_code(exc, "approval_action_failed")
+        raise StructuredHTTPException(
+            status_code=code,
+            error_code=err_code,
+            detail=exc.public_message,
+        ) from exc
     return {"ok": True, "request_id": request_id, "decision": "approved", "result": res}
 
 
@@ -618,14 +688,27 @@ async def admin_reject_request(
 ) -> dict[str, Any]:
     """Reject a held Pulsarr request."""
     if not pulsarr.configured:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Pulsarr is not configured")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="pulsarr_not_configured",
+            detail="Pulsarr is not configured",
+        )
     notes = payload.notes.strip() if payload and payload.notes else None
     try:
         res = await pulsarr.reject_request(request_id, notes=notes)
     except IntegrationError as exc:
         log.warning("Admin reject request %s failed: %s", request_id, exc)
-        code = status.HTTP_404_NOT_FOUND if exc.status_code == 404 else status.HTTP_502_BAD_GATEWAY
-        raise HTTPException(code, exc.public_message) from exc
+        if exc.status_code == 404:
+            code = status.HTTP_404_NOT_FOUND
+            err_code = "approval_not_found"
+        else:
+            code = status.HTTP_502_BAD_GATEWAY
+            err_code = _upstream_error_code(exc, "approval_action_failed")
+        raise StructuredHTTPException(
+            status_code=code,
+            error_code=err_code,
+            detail=exc.public_message,
+        ) from exc
     return {"ok": True, "request_id": request_id, "decision": "rejected", "result": res}
 
 
@@ -769,15 +852,19 @@ async def admin_downloads(admin: User = Depends(require_admin)) -> dict[str, Any
     )
     if isinstance(telemetry, IntegrationError):
         log.warning("Admin downloads lookup failed: %s", telemetry)
-        raise HTTPException(
-            status.HTTP_502_BAD_GATEWAY, telemetry.public_message
+        raise StructuredHTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            error_code=_upstream_error_code(telemetry, "downloads_unavailable"),
+            detail=telemetry.public_message,
         ) from telemetry
     if isinstance(telemetry, Exception):
         log.warning(
             "Admin downloads lookup failed: %s", redact_secrets(str(telemetry))
         )
-        raise HTTPException(
-            status.HTTP_502_BAD_GATEWAY, "[downloads] request failed"
+        raise StructuredHTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            error_code="downloads_unavailable",
+            detail="[downloads] request failed",
         ) from telemetry
 
     rad_records = rad_queue if isinstance(rad_queue, list) else []
@@ -834,16 +921,28 @@ async def admin_remediate_download(
     """Remediate a stuck download: blocklist & re-search in Arr, or resume/reannounce in qBittorrent."""
     if payload.action in {"resume_torrent", "reannounce_torrent"}:
         if not qbittorrent.configured:
-            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "qBittorrent is not configured")
+            raise StructuredHTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                error_code="qbittorrent_not_configured",
+                detail="qBittorrent is not configured",
+            )
         torrent_hash = (payload.torrent_hash or "").strip().lower()
         if not torrent_hash and payload.title:
             try:
                 found = await qbittorrent.find_download(payload.title)
             except IntegrationError as exc:
-                raise HTTPException(status.HTTP_502_BAD_GATEWAY, exc.public_message) from exc
+                raise StructuredHTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    error_code=_upstream_error_code(exc, "remediate_failed"),
+                    detail=exc.public_message,
+                ) from exc
             torrent_hash = str((found or {}).get("hash") or "").strip().lower()
         if not torrent_hash:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "torrent_hash or matching title is required")
+            raise StructuredHTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                error_code="torrent_identifier_required",
+                detail="torrent_hash or matching title is required",
+            )
 
         try:
             ok = (
@@ -852,21 +951,34 @@ async def admin_remediate_download(
                 else await qbittorrent.reannounce_torrent(torrent_hash)
             )
         except IntegrationError as exc:
-            raise HTTPException(status.HTTP_502_BAD_GATEWAY, exc.public_message) from exc
+            raise StructuredHTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                error_code=_upstream_error_code(exc, "remediate_failed"),
+                detail=exc.public_message,
+            ) from exc
         if not ok:
-            raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"qBittorrent {payload.action} failed")
+            raise StructuredHTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                error_code="remediate_failed",
+                detail=f"qBittorrent {payload.action} failed",
+            )
         return {"ok": True, "action": payload.action, "hash": torrent_hash}
 
     # blocklist_and_research
     if not radarr.configured and not sonarr.configured:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Radarr and Sonarr are not configured")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            error_code="arr_not_configured",
+            detail="Radarr and Sonarr are not configured",
+        )
 
     if payload.queue_id is not None and payload.media_type in {"movie", "show"}:
         client = radarr if payload.media_type == "movie" else sonarr
         if not client.configured:
-            raise HTTPException(
-                status.HTTP_503_SERVICE_UNAVAILABLE,
-                f"{client.name.capitalize()} is not configured",
+            raise StructuredHTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                error_code="arr_not_configured",
+                detail=f"{client.name.capitalize()} is not configured",
             )
         try:
             res = await client.blocklist_and_research(
@@ -876,9 +988,17 @@ async def admin_remediate_download(
             )
         except IntegrationError as exc:
             log.warning("Admin blocklist_and_research failed: %s", exc)
-            raise HTTPException(status.HTTP_502_BAD_GATEWAY, exc.public_message) from exc
+            raise StructuredHTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                error_code=_upstream_error_code(exc, "remediate_failed"),
+                detail=exc.public_message,
+            ) from exc
         if not res.get("ok"):
-            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Failed to blocklist queue item")
+            raise StructuredHTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                error_code="remediate_failed",
+                detail="Failed to blocklist queue item",
+            )
         return {"ok": True, "action": payload.action, "service": client.name, **res}
 
     # Resolve matching queue record(s) from Radarr/Sonarr by queue_id, torrent_hash, or title.
@@ -910,7 +1030,11 @@ async def admin_remediate_download(
 
     if arr_queries and len(arr_errors) == len(arr_queries):
         detail = "; ".join(exc.public_message for exc in arr_errors)
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, detail) from arr_errors[0]
+        raise StructuredHTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            error_code=_upstream_error_code(arr_errors[0], "remediate_failed"),
+            detail=detail,
+        ) from arr_errors[0]
 
     matched: list[tuple[Any, str, dict[str, Any]]] = []
     for client, mtype, rec in candidates:
@@ -925,13 +1049,21 @@ async def admin_remediate_download(
                 matched.append((client, mtype, rec))
 
     if not matched:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Matching queue item not found")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            error_code="queue_item_not_found",
+            detail="Matching queue item not found",
+        )
 
     primary_client, primary_type, first_rec = matched[0]
     same_client = [(c, r) for c, _, r in matched if c is primary_client]
     qids = [int(r["id"]) for _, r in same_client if r.get("id") is not None]
     if not qids:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Queue item has no id")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            error_code="queue_item_not_found",
+            detail="Queue item has no id",
+        )
 
     item_id = payload.item_id
     if item_id is None:
@@ -960,10 +1092,18 @@ async def admin_remediate_download(
         )
     except IntegrationError as exc:
         log.warning("Admin queue remediation failed: %s", exc)
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, exc.public_message) from exc
+        raise StructuredHTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            error_code=_upstream_error_code(exc, "remediate_failed"),
+            detail=exc.public_message,
+        ) from exc
 
     if not res.get("ok"):
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Failed to blocklist queue item")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            error_code="remediate_failed",
+            detail="Failed to blocklist queue item",
+        )
     return {
         "ok": True,
         "action": payload.action,
@@ -1037,18 +1177,28 @@ async def admin_revert_shared_mutation(
     """Revert an audited shared-state mutation (e.g. negate a subtitle timing shift)."""
     audit = session.get(SharedMutationAudit, audit_id)
     if audit is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Mutation audit record not found")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            error_code="mutation_not_found",
+            detail="Mutation audit record not found",
+        )
     if audit.reverted_at is not None:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "This mutation has already been reverted")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="mutation_already_reverted",
+            detail="This mutation has already been reverted",
+        )
     if audit.kind != "subtitle_timing":
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            f"Automatic revert is not supported for '{audit.kind}' mutations",
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="mutation_revert_unsupported",
+            detail=f"Automatic revert is not supported for '{audit.kind}' mutations",
         )
     if not omnisub.configured:
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE,
-            "Omnisub is not configured on this server",
+        raise StructuredHTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            error_code="omnisub_not_configured",
+            detail="Omnisub is not configured on this server",
         )
 
     def _parse(raw: str | None) -> dict[str, Any]:
@@ -1073,9 +1223,10 @@ async def admin_revert_shared_mutation(
         else:
             orig_offset = amt
     else:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            "Audit record is missing offset_ms / amount_ms metadata",
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="mutation_missing_metadata",
+            detail="Audit record is missing offset_ms / amount_ms metadata",
         )
 
     revert_offset = -orig_offset
@@ -1094,7 +1245,11 @@ async def admin_revert_shared_mutation(
         result = await subtitles.shift_timing(item, season, episode, revert_offset)
     except OmnisubError as exc:
         log.warning("Admin revert shared mutation %s failed: %s", audit_id, exc)
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, exc.public_message) from exc
+        raise StructuredHTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            error_code=_upstream_error_code(exc, "mutation_revert_failed"),
+            detail=exc.public_message,
+        ) from exc
 
     audit.reverted_at = utcnow()
     audit.reverted_by_user_id = admin.id

@@ -80,6 +80,7 @@ export interface IntegrationDiagnostic {
   latency_ms?: number | null;
   status_code?: number | null;
   error?: string | null;
+  error_code?: string | null;
   checked_at?: string | null;
 }
 

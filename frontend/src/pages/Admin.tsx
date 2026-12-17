@@ -4,7 +4,6 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
 import {
   api,
-  ApiError,
   peekApiCache,
   subscribeApiCache,
   type AdminApprovalItem,
@@ -44,8 +43,15 @@ import { EmptyState } from "../components/EmptyState";
 import { BarButton, NavBar } from "../components/NavBar";
 import { PullToRefresh } from "../components/PullToRefresh";
 import { AdminCardSkeleton, RowsSkeleton } from "../components/Skeleton";
+import { useStuckCopy } from "../components/StuckNotice";
 import { Switch } from "../components/Switch";
 import { Toast, type ToastData } from "../components/Toast";
+import {
+  formatMutationTitle,
+  resolveAdminError,
+  resolveProbeError,
+  type ResolvedAdminError,
+} from "../utils/adminLocalization";
 import { getCleanMediaTitle } from "../utils/media";
 
 type Tab =
@@ -134,18 +140,9 @@ export function formatDateOnly(iso: string | null | undefined, lang: "el" | "en"
   return fmt.format(d);
 }
 
-function errorMessage(err: unknown, fallback: string): string {
-  if (err instanceof ApiError && typeof err.detail === "string" && err.detail) {
-    return err.detail;
-  }
-  if (err instanceof Error && err.message && err.message !== "network_unavailable") {
-    return err.message;
-  }
-  return fallback;
-}
-
 export default function AdminPage() {
   const { t, i18n } = useTranslation();
+  const getStuckCopy = useStuckCopy();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
@@ -247,7 +244,7 @@ export default function AdminPage() {
     return initial;
   });
   const [tabLoading, setTabLoading] = useState(false);
-  const [tabErrors, setTabErrors] = useState<Partial<Record<Tab, string>>>({});
+  const [tabErrors, setTabErrors] = useState<Partial<Record<Tab, ResolvedAdminError>>>({});
   const [refreshing, setRefreshing] = useState(false);
 
   const [replies, setReplies] = useState<Record<number, string>>({});
@@ -276,6 +273,7 @@ export default function AdminPage() {
   const [inviteFeedback, setInviteFeedback] = useState<{
     tone: "success" | "warn" | "error";
     text: string;
+    diagnostic?: string;
   } | null>(null);
 
   useEffect(() => {
@@ -355,14 +353,15 @@ export default function AdminPage() {
         }
         setLoadedTabs((prev) => (prev.has(targetTab) ? prev : new Set([...prev, targetTab])));
       } catch (err) {
-        const msg = errorMessage(err, t("admin.loadError"));
-        setTabErrors((prev) => ({ ...prev, [targetTab]: msg }));
+        const resolved = resolveAdminError(err, t, t("admin.loadError"));
+        setTabErrors((prev) => ({ ...prev, [targetTab]: resolved }));
         if (force) {
           setToast({
             id: `admin-load-err-${Date.now()}`,
             type: "error",
             title: t("common.error"),
-            message: msg,
+            message: resolved.message,
+            diagnostic: resolved.diagnostic,
           });
         }
       } finally {
@@ -399,11 +398,13 @@ export default function AdminPage() {
       setLoadedTabs((prev) => new Set([...prev, "integrations"]));
       void loadOverview();
     } catch (err) {
+      const resolved = resolveAdminError(err, t, t("admin.loadError"));
       setToast({
         id: `int-refresh-err-${Date.now()}`,
         type: "error",
         title: t("common.error"),
-        message: errorMessage(err, t("admin.loadError")),
+        message: resolved.message,
+        diagnostic: resolved.diagnostic,
       });
     } finally {
       setForceRefreshingIntegrations(false);
@@ -422,6 +423,7 @@ export default function AdminPage() {
         latency_ms: res.latency_ms,
         status_code: res.status_code,
         error: res.error,
+        error_code: res.error_code,
         checked_at: res.checked_at,
       };
       setIntegrations((prev) => ({ ...prev, [service]: updated }));
@@ -437,20 +439,24 @@ export default function AdminPage() {
               : t("admin.integrationDiag.testSuccessNoLatency", { service: label }),
         });
       } else {
+        const probeErr = resolveProbeError(res, t);
         setToast({
           id: `int-test-fail-${service}-${Date.now()}`,
           type: "error",
           title: t("admin.integrationDiag.testFailed", { service: label }),
-          message: res.error ?? t("admin.unreachable"),
+          message: probeErr.message,
+          diagnostic: probeErr.diagnostic,
         });
       }
       void loadOverview();
     } catch (err) {
+      const resolved = resolveAdminError(err, t, t("admin.loadError"));
       setToast({
         id: `int-test-err-${service}-${Date.now()}`,
         type: "error",
         title: t("common.error"),
-        message: errorMessage(err, t("admin.loadError")),
+        message: resolved.message,
+        diagnostic: resolved.diagnostic,
       });
     } finally {
       setTestingService(null);
@@ -475,11 +481,13 @@ export default function AdminPage() {
       void loadOverview();
     } catch (err) {
       const label = service.charAt(0).toUpperCase() + service.slice(1);
+      const resolved = resolveAdminError(err, t, t("admin.loadError"));
       setToast({
         id: `int-maint-err-${service}-${Date.now()}`,
         type: "error",
         title: t("admin.integrationDiag.maintenanceError", { service: label }),
-        message: errorMessage(err, t("admin.loadError")),
+        message: resolved.message,
+        diagnostic: resolved.diagnostic,
       });
     } finally {
       setTogglingMaintenance(null);
@@ -530,11 +538,13 @@ export default function AdminPage() {
         });
         void loadOverview();
       } catch (err) {
+        const resolved = resolveAdminError(err, t, t("admin.escalationUpdateFailed"));
         setToast({
           id: `esc-err-${Date.now()}-${id}`,
           type: "error",
           title: t("common.error"),
-          message: errorMessage(err, t("admin.escalationUpdateFailed")),
+          message: resolved.message,
+          diagnostic: resolved.diagnostic,
         });
       } finally {
         setSavingId((cur) => (cur === id ? null : cur));
@@ -580,11 +590,13 @@ export default function AdminPage() {
       });
       void loadOverview();
     } catch (err) {
+      const resolved = resolveAdminError(err, t, t("admin.ops.approvalFailed"));
       setToast({
         id: `appr-err-${Date.now()}-${item.id}`,
         type: "error",
         title: t("common.error"),
-        message: errorMessage(err, t("admin.ops.approvalFailed")),
+        message: resolved.message,
+        diagnostic: resolved.diagnostic,
       });
     } finally {
       setDecidingApprovalId(null);
@@ -620,11 +632,13 @@ export default function AdminPage() {
       });
       await Promise.all([loadTab("downloads", true), loadOverview()]);
     } catch (err) {
+      const resolved = resolveAdminError(err, t, cleanTitle);
       setToast({
         id: `dl-err-${Date.now()}`,
         type: "error",
         title: t("admin.ops.remediateFailedTitle"),
-        message: errorMessage(err, cleanTitle),
+        message: resolved.message,
+        diagnostic: resolved.diagnostic,
       });
     } finally {
       setBusyDownloadAction(null);
@@ -644,11 +658,13 @@ export default function AdminPage() {
       });
       await loadTab("mutations", true);
     } catch (err) {
+      const resolved = resolveAdminError(err, t, t("admin.ops.revertFailed"));
       setToast({
         id: `rev-err-${Date.now()}-${item.id}`,
         type: "error",
         title: t("common.error"),
-        message: errorMessage(err, t("admin.ops.revertFailed")),
+        message: resolved.message,
+        diagnostic: resolved.diagnostic,
       });
     } finally {
       setRevertingId(null);
@@ -670,11 +686,13 @@ export default function AdminPage() {
           : t("admin.ops.canRequestDisabled"),
       });
     } catch (err) {
+      const resolved = resolveAdminError(err, t, t("admin.ops.userUpdateFailed"));
       setToast({
         id: `user-err-${Date.now()}-${target.id}`,
         type: "error",
         title: t("common.error"),
-        message: errorMessage(err, t("admin.ops.userUpdateFailed")),
+        message: resolved.message,
+        diagnostic: resolved.diagnostic,
       });
     } finally {
       setUpdatingUserId(null);
@@ -743,11 +761,12 @@ export default function AdminPage() {
         setInviteEmail("");
       }
     } catch (err) {
-      const detail =
-        err instanceof ApiError && typeof err.detail === "string" && err.detail
-          ? err.detail
-          : t("admin.invite.errorGeneric");
-      setInviteFeedback({ tone: "error", text: detail });
+      const resolved = resolveAdminError(err, t, t("admin.invite.errorGeneric"));
+      setInviteFeedback({
+        tone: "error",
+        text: resolved.message,
+        diagnostic: resolved.diagnostic?.detail,
+      });
     } finally {
       setInviting(false);
     }
@@ -992,7 +1011,14 @@ export default function AdminPage() {
               <AlertIcon className="h-6 w-6" />
             </span>
             <p className="mt-3 text-body font-semibold text-label">{t("admin.loadError")}</p>
-            <p className="mt-1 text-subhead text-label-2">{currentTabError}</p>
+            {currentTabError.message !== t("admin.loadError") && (
+              <p className="mt-1 text-subhead text-label-2">{currentTabError.message}</p>
+            )}
+            {currentTabError.diagnostic?.detail && (
+              <p className="mt-2 max-w-full break-words rounded-[10px] bg-surface-2 px-3 py-1.5 font-mono text-caption text-label-3">
+                {currentTabError.diagnostic.detail}
+              </p>
+            )}
             <button
               type="button"
               onClick={() => void loadTab(tab, true)}
@@ -1217,11 +1243,27 @@ export default function AdminPage() {
                           aria-label={t("chat.widgets.progressLabel", { title: cleanTitle })}
                         />
 
-                        {(item.stuck_message || item.stuck_detail) && (
-                          <p className="mt-2.5 break-all rounded-[10px] bg-surface-2 px-3 py-2 font-mono text-footnote text-label-2">
-                            {item.stuck_detail || item.stuck_message}
-                          </p>
-                        )}
+                        {(item.stuck || item.stuck_reason || item.stuck_message || item.stuck_detail) && (() => {
+                          const stuckCopy =
+                            item.stuck || item.stuck_reason || item.stuck_message
+                              ? getStuckCopy(item.stuck_reason, item.stuck_message)
+                              : null;
+                          return (
+                            <div className="mt-2.5 rounded-[10px] bg-surface-2 px-3 py-2 text-footnote text-label-2">
+                              {stuckCopy && (
+                                <>
+                                  <p className="font-semibold text-label">{stuckCopy.title}</p>
+                                  <p className="mt-0.5 text-label-2">{stuckCopy.blurb}</p>
+                                </>
+                              )}
+                              {item.stuck_detail && (
+                                <p className={`${stuckCopy ? "mt-1.5" : ""} break-all font-mono text-caption text-label-3`}>
+                                  {item.stuck_detail}
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })()}
 
                         <div className="mt-3 flex flex-wrap gap-2 border-t border-sep pt-3">
                           {canBlocklist && (
@@ -1477,11 +1519,12 @@ export default function AdminPage() {
                         : typeof detail.amount_ms === "number"
                           ? detail.amount_ms
                           : null;
+                    const mutationTitle = formatMutationTitle(item, t);
                     return (
                       <article key={item.id} className="rounded-card bg-surface p-4 sm:p-5">
                         <div className="flex items-start justify-between gap-3">
                           <div className="min-w-0 flex-1">
-                            <h2 className="text-body font-semibold text-label">{item.title}</h2>
+                            <h2 className="text-body font-semibold text-label">{mutationTitle}</h2>
                             <p className="mt-0.5 text-footnote text-label-2">
                               {item.username} · {formatDateTime(item.created_at, lang)}
                             </p>
@@ -1521,7 +1564,7 @@ export default function AdminPage() {
                                 type="button"
                                 disabled={revertingId === item.id}
                                 onClick={() => void handleRevertMutation(item)}
-                                aria-label={`${t("admin.ops.revertTiming")} — ${item.title}`}
+                                aria-label={`${t("admin.ops.revertTiming")} — ${mutationTitle}`}
                                 className="btn btn-sm btn-tinted gap-1.5"
                               >
                                 {revertingId === item.id && <Spinner className="h-3.5 w-3.5" />}
@@ -1648,7 +1691,12 @@ export default function AdminPage() {
                               : "bg-danger/[0.12] text-danger"
                         }`}
                       >
-                        {inviteFeedback.text}
+                        <p>{inviteFeedback.text}</p>
+                        {inviteFeedback.diagnostic && (
+                          <p className="mt-1.5 break-words font-mono text-caption text-label-2">
+                            {t("requests.diagnosticLabel")}: {inviteFeedback.diagnostic}
+                          </p>
+                        )}
                       </div>
                     )}
 
@@ -1836,17 +1884,25 @@ export default function AdminPage() {
                             </div>
                           </div>
 
-                          {state.error && (
-                            <p
-                              className={`rounded-[10px] border px-3 py-2 text-footnote break-words ${
-                                inMaintenance
-                                  ? "border-warning/25 bg-warning/[0.09] text-warning"
-                                  : "border-danger/25 bg-danger/[0.09] text-danger"
-                              }`}
-                            >
-                              {state.error}
-                            </p>
-                          )}
+                          {(inMaintenance || state.error_code || state.error) && (() => {
+                            const probeErr = resolveProbeError(state, t);
+                            return (
+                              <div
+                                className={`rounded-[10px] border px-3 py-2 text-footnote break-words ${
+                                  inMaintenance
+                                    ? "border-warning/25 bg-warning/[0.09] text-warning"
+                                    : "border-danger/25 bg-danger/[0.09] text-danger"
+                                }`}
+                              >
+                                <p>{probeErr.message}</p>
+                                {probeErr.diagnostic?.detail && (
+                                  <p className="mt-1 break-words font-mono text-caption text-label-2">
+                                    {probeErr.diagnostic.detail}
+                                  </p>
+                                )}
+                              </div>
+                            );
+                          })()}
 
                           <div className="flex flex-wrap items-center justify-between gap-3">
                             <span className="text-caption text-label-3 tabular-nums">
