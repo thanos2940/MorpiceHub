@@ -735,29 +735,55 @@ async def check_media(
     results: list[dict] = []
     errors: list[str] = []
 
-    if media_type in (None, "movie") and radarr.configured:
-        try:
-            if found := await radarr.describe(title):
-                results.append(found)
-        except IntegrationError as exc:
-            log.warning("Radarr lookup failed for %r: %s", title, exc)
-            errors.append("the movie manager")
+    want_radarr = media_type in (None, "movie") and radarr.configured
+    want_sonarr = media_type in (None, "show") and sonarr.configured
+    want_plex = plex.configured
 
-    if media_type in (None, "show") and sonarr.configured:
-        try:
-            if found := await sonarr.describe(title, season):
-                results.append(found)
-        except IntegrationError as exc:
-            log.warning("Sonarr lookup failed for %r: %s", title, exc)
+    tasks: list[tuple[str, Any]] = []
+    if want_radarr:
+        tasks.append(("radarr", radarr.describe(title)))
+    if want_sonarr:
+        tasks.append(("sonarr", sonarr.describe(title, season)))
+    if want_plex:
+        tasks.append(("plex", plex.search(title)))
+
+    raw_outcomes = (
+        await asyncio.gather(*(coro for _, coro in tasks), return_exceptions=True)
+        if tasks
+        else []
+    )
+    outcomes = dict(zip((name for name, _ in tasks), raw_outcomes))
+
+    if want_radarr:
+        radarr_res = outcomes["radarr"]
+        if isinstance(radarr_res, IntegrationError):
+            log.warning("Radarr lookup failed for %r: %s", title, radarr_res)
+            errors.append("the movie manager")
+        elif isinstance(radarr_res, BaseException):
+            raise radarr_res
+        elif radarr_res:
+            results.append(radarr_res)
+
+    if want_sonarr:
+        sonarr_res = outcomes["sonarr"]
+        if isinstance(sonarr_res, IntegrationError):
+            log.warning("Sonarr lookup failed for %r: %s", title, sonarr_res)
             errors.append("the series manager")
+        elif isinstance(sonarr_res, BaseException):
+            raise sonarr_res
+        elif sonarr_res:
+            results.append(sonarr_res)
 
     # Plex is authoritative for anything added by hand, outside the *arrs.
     plex_hits: list[dict] = []
-    if plex.configured:
-        try:
-            plex_hits = await plex.search(title)
-        except IntegrationError as exc:
-            log.warning("Plex search failed for %r: %s", title, exc)
+    if want_plex:
+        plex_res = outcomes["plex"]
+        if isinstance(plex_res, IntegrationError):
+            log.warning("Plex search failed for %r: %s", title, plex_res)
+        elif isinstance(plex_res, BaseException):
+            raise plex_res
+        else:
+            plex_hits = plex_res
 
     if not results:
         if plex_hits:
@@ -2956,13 +2982,35 @@ async def prepare_download_media(
                 )
             ],
         }
+    inferred_candidates: dict[str, list[dict[str, Any]] | IntegrationError] = {}
     resolved_type = media_type
     if not resolved_type:
         if season is not None or episode is not None:
             resolved_type = "show"
         else:
-            rad_cand = await radarr.lookup(title) if radarr.configured else []
-            son_cand = await sonarr.lookup(title) if sonarr.configured else []
+            lookup_tasks: list[tuple[str, Any]] = []
+            if radarr.configured:
+                lookup_tasks.append(("radarr", radarr.lookup(title)))
+            if sonarr.configured:
+                lookup_tasks.append(("sonarr", sonarr.lookup(title)))
+
+            raw_lookups = (
+                await asyncio.gather(*(coro for _, coro in lookup_tasks), return_exceptions=True)
+                if lookup_tasks
+                else []
+            )
+            lookup_outcomes = dict(zip((name for name, _ in lookup_tasks), raw_lookups))
+
+            rad_res = lookup_outcomes.get("radarr", [])
+            son_res = lookup_outcomes.get("sonarr", [])
+            for svc_name, res in (("radarr", rad_res), ("sonarr", son_res)):
+                if isinstance(res, BaseException) and not isinstance(res, IntegrationError):
+                    raise res
+                if svc_name in lookup_outcomes:
+                    inferred_candidates[svc_name] = res
+
+            rad_cand = [] if isinstance(rad_res, IntegrationError) else rad_res
+            son_cand = [] if isinstance(son_res, IntegrationError) else son_res
             resolved_type = "show" if son_cand and not rad_cand else "movie"
 
     if resolved_type == "movie":
@@ -2973,10 +3021,16 @@ async def prepare_download_media(
     if not client.configured:
         return _download_failure(service, title, f"{service.title()} is not configured on this server.")
 
-    try:
-        candidates = await client.lookup(title)
-    except IntegrationError as exc:
-        return _download_failure(service, title, str(exc))
+    if service in inferred_candidates:
+        cached_lookup = inferred_candidates[service]
+        if isinstance(cached_lookup, IntegrationError):
+            return _download_failure(service, title, str(cached_lookup))
+        candidates = cached_lookup
+    else:
+        try:
+            candidates = await client.lookup(title)
+        except IntegrationError as exc:
+            return _download_failure(service, title, str(exc))
 
     if year:
         exact = [c for c in candidates if c.get("year") == year]
