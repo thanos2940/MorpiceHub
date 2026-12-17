@@ -2287,71 +2287,10 @@ export const ChatComposer = memo(
           ? "focused"
           : "idle";
 
-    if (variant === "landing") {
-      return (
-        <ComposerAuraShell state={composerState}>
-          <form
-            onSubmit={(event) => {
-              event.preventDefault();
-              submitCurrent();
-            }}
-            onFocus={() => setFocused(true)}
-            onBlur={(event) => {
-              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-                setFocused(false);
-              }
-            }}
-            className="relative z-[1] flex min-h-[60px] items-end gap-1.5 rounded-[28px] bg-[rgb(26_22_20/0.88)] py-2 pl-2 pr-2 backdrop-blur-xl transition-shadow duration-300 focus-within:ring-2 focus-within:ring-focus-ring"
-          >
-            <ComposerTopRibbon />
-            <button
-              type="button"
-              onClick={onAttachImageClick}
-              aria-label={attachLabel}
-              title={attachLabel}
-              className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-colors duration-200 active:scale-90 ${
-                hasPendingImage ? "bg-accent/[0.16] text-accent-text" : "text-label-3 hover:text-label"
-              }`}
-            >
-              <ImageAttachIcon className="h-5 w-5" />
-            </button>
-            <textarea
-              ref={textareaRef}
-              value={input}
-              rows={1}
-              onChange={(event) => {
-                setInput(event.target.value);
-                syncAutosize(event.target);
-              }}
-              onPaste={onPaste}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-                  event.preventDefault();
-                  submitCurrent();
-                }
-              }}
-              onBlur={onBlur}
-              placeholder={t("home.placeholder")}
-              enterKeyHint="send"
-              aria-label={t("home.question")}
-              className={`max-h-[160px] min-h-[44px] min-w-0 flex-1 resize-none select-text bg-transparent py-[11px] text-callout text-label outline-none placeholder:text-label-3 sm:py-2.5 sm:text-body ${
-                textareaOverflow
-                  ? "touch-pan-y overflow-y-auto overscroll-contain"
-                  : "overflow-y-hidden overscroll-none"
-              }`}
-            />
-            <button
-              type="submit"
-              disabled={input.trim().length === 0 && !hasPendingImage}
-              aria-label={t("chat.send")}
-              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-accent-grad-from to-accent-grad-to text-accent-on shadow-[0_6px_18px_-6px_rgb(216_140_90/0.8)] transition-[transform,opacity,filter] duration-500 ease-spring active:scale-90 disabled:opacity-40 disabled:saturate-50"
-            >
-              <ArrowUpIcon className="h-5 w-5 [stroke-width:2.4]" />
-            </button>
-          </form>
-        </ComposerAuraShell>
-      );
-    }
+    const isLanding = variant === "landing";
+    const placeholderText = isLanding ? t("home.placeholder") : t("chat.placeholder");
+    const textareaAriaLabel = isLanding ? t("home.inputLabel") : t("chat.inputLabel");
+    const iconSizeClass = isLanding ? "h-5 w-5" : "h-[19px] w-[19px]";
 
     return (
       <ComposerAuraShell state={composerState}>
@@ -2366,10 +2305,14 @@ export const ChatComposer = memo(
               setFocused(false);
             }
           }}
-          className="relative z-[1] flex w-full items-end gap-1.5 rounded-[28px] bg-surface-composer/[0.94] py-1.5 pl-1.5 pr-1.5 backdrop-blur-xl transition-shadow duration-300 focus-within:ring-2 focus-within:ring-focus-ring"
+          className={`relative z-[1] flex w-full items-end gap-1.5 rounded-[28px] backdrop-blur-xl ${
+            isLanding
+              ? "min-h-[60px] bg-[rgb(26_22_20/0.88)] p-2"
+              : "bg-surface-composer/[0.94] p-1.5"
+          }`}
         >
           <ComposerTopRibbon />
-          {(attachedStream || activeSession) && (
+          {!isLanding && (attachedStream || activeSession) && (
             <button
               type="button"
               onClick={onToggleStream}
@@ -2403,33 +2346,45 @@ export const ChatComposer = memo(
               hasPendingImage ? "bg-accent/[0.16] text-accent-text" : "text-label-3 hover:text-label"
             }`}
           >
-            <ImageAttachIcon className="h-[19px] w-[19px]" />
+            <ImageAttachIcon className={iconSizeClass} />
           </button>
-          <textarea
-            ref={textareaRef}
-            value={input}
-            rows={1}
-            onChange={(event) => {
-              setInput(event.target.value);
-              syncAutosize(event.target);
-            }}
-            onPaste={onPaste}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-                event.preventDefault();
-                submitCurrent();
-              }
-            }}
-            placeholder={t("chat.placeholder")}
-            enterKeyHint="send"
-            aria-label={t("chat.placeholder")}
-            className={`max-h-[160px] min-h-[44px] min-w-0 flex-1 resize-none select-text bg-transparent py-2.5 text-body text-label outline-none placeholder:text-label-3 ${
-              textareaOverflow
-                ? "touch-pan-y overflow-y-auto overscroll-contain"
-                : "touch-none overflow-y-hidden overscroll-none"
-            }`}
-          />
-          {busy ? (
+          <div className="relative flex min-w-0 flex-1 items-center">
+            {input.length === 0 && (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-0 top-1/2 block -translate-y-1/2 select-none overflow-hidden text-ellipsis whitespace-nowrap text-body text-label-3"
+              >
+                {placeholderText}
+              </span>
+            )}
+            <textarea
+              ref={textareaRef}
+              value={input}
+              rows={1}
+              onChange={(event) => {
+                setInput(event.target.value);
+                syncAutosize(event.target);
+              }}
+              onPaste={onPaste}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  submitCurrent();
+                }
+              }}
+              onBlur={onBlur}
+              enterKeyHint="send"
+              aria-label={textareaAriaLabel}
+              className={`block max-h-[160px] min-h-[44px] w-full min-w-0 resize-none select-text bg-transparent py-2.5 text-body text-label outline-none ${
+                textareaOverflow
+                  ? "touch-pan-y overflow-y-auto overscroll-contain"
+                  : isLanding
+                    ? "overflow-y-hidden overscroll-none"
+                    : "touch-none overflow-y-hidden overscroll-none"
+              }`}
+            />
+          </div>
+          {!isLanding && busy ? (
             <button
               type="button"
               onClick={onStop}
@@ -2443,8 +2398,12 @@ export const ChatComposer = memo(
             <button
               type="submit"
               disabled={input.trim().length === 0 && !hasPendingImage}
-              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-accent-grad-from to-accent-grad-to text-accent-on shadow-[0_6px_18px_-6px_rgb(216_140_90/0.75)] transition-[transform,background-color,color,opacity,box-shadow] duration-300 active:scale-90 disabled:bg-fill-2 disabled:bg-none disabled:text-label-3 disabled:shadow-none"
               aria-label={t("chat.send")}
+              className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-accent-grad-from to-accent-grad-to text-accent-on active:scale-90 ${
+                isLanding
+                  ? "shadow-[0_6px_18px_-6px_rgb(216_140_90/0.8)] transition-[transform,opacity,filter] duration-500 ease-spring disabled:opacity-40 disabled:saturate-50"
+                  : "shadow-[0_6px_18px_-6px_rgb(216_140_90/0.75)] transition-[transform,background-color,color,opacity,box-shadow] duration-300 disabled:bg-fill-2 disabled:bg-none disabled:text-label-3 disabled:shadow-none"
+              }`}
             >
               <ArrowUpIcon className="h-5 w-5 [stroke-width:2.4]" />
             </button>

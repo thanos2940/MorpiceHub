@@ -70,7 +70,7 @@ test("playback checkup card and quick-prompt chips preserve 44px minimum tap tar
 test("Greek landing composer placeholder is concise enough for single-line mobile rendering", () => {
   assert.match(
     i18nSrc,
-    /placeholder:\s*"Γράψε με δικά σου λόγια…"/,
+    /placeholder:\s*"Ρώτα ό,τι θες…"/,
     "Greek home.placeholder should use concise single-line phrasing",
   );
 });

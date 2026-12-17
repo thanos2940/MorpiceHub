@@ -108,16 +108,19 @@ test("interactive UI controls reference semantic control-border and focus-ring t
   assert.match(indexCss, /\.field\s*\{[\s\S]*?var\(--color-control-border\)/);
   assert.match(indexCss, /\.search-field:focus,\s*\.field:focus\s*\{[\s\S]*?2px var\(--color-focus-ring\)/);
 
+  assert.match(indexCss, /\.chat-composer-shell:focus-within[\s\S]*?2px var\(--color-focus-ring\)/);
+
   const chatTsx = fs.readFileSync(path.join(frontendDir, "src/pages/Chat.tsx"), "utf8");
-  const composerShellMatches = chatTsx.match(/<ComposerAuraShell state=\{composerState\}>/g) ?? [];
-  assert.ok(
-    composerShellMatches.length >= 2,
-    "Both landing and active chat composers should use ComposerAuraShell focus styling",
-  );
-  assert.match(
-    indexCss,
-    /\.chat-composer-stage\[data-chat-state="focused"\]\s+\.chat-composer-shell/,
-  );
+  const composerSectionMatch = chatTsx.match(/export const ChatComposer = memo\([\s\S]*?export const ChatHistorySidebar/);
+  assert.ok(composerSectionMatch, "ChatComposer definition should exist in Chat.tsx");
+  const composerSection = composerSectionMatch[0];
+  const shellMatches = composerSection.match(/<ComposerAuraShell\b/g) ?? [];
+  const formMatches = composerSection.match(/<form\b/g) ?? [];
+  const textareaMatches = composerSection.match(/<textarea\b/g) ?? [];
+  assert.equal(shellMatches.length, 1, "ChatComposer should share a single ComposerAuraShell");
+  assert.equal(formMatches.length, 1, "ChatComposer should share a single <form>");
+  assert.equal(textareaMatches.length, 1, "ChatComposer should share a single <textarea>");
+  assert.match(composerSection, /overflow-hidden text-ellipsis whitespace-nowrap/);
   assert.doesNotMatch(chatTsx, /focus-within:ring-1 focus-within:ring-accent\/45/);
 
   const switchTsx = fs.readFileSync(path.join(frontendDir, "src/components/Switch.tsx"), "utf8");

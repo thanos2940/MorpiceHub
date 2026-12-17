@@ -606,6 +606,14 @@
       0 16px 42px -10px rgb(216 140 90 / 0.36),
       0 8px 30px -10px rgb(150 182 221 / 0.32);
   }
+  /* Crisp 2px outer focus ring (>= 3.0:1 WCAG AA) rendered outside overflow: hidden. */
+  .chat-composer-shell:focus-within,
+  .chat-composer-stage[data-chat-state] .chat-composer-shell:focus-within {
+    box-shadow:
+      0 0 0 2px var(--color-focus-ring),
+      0 0 0 6px rgb(216 140 90 / 0.14),
+      0 14px 36px -12px rgb(216 140 90 / 0.38);
+  }
 
   .chat-rim-spinner {
     position: absolute;
