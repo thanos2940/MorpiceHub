@@ -111,6 +111,12 @@ Core views (`frontend/src/pages/`):
   - `settling` → `idle` — the stage fades back to the normal ambient over 1.6s and then unmounts, so an idle chat costs nothing.
   - The thread composer bar turns clear while the stage is active so the light runs unbroken behind it.
   - Rules: animate only `transform`/`opacity` (no `filter`/`backdrop-filter` on the stage); keep the top of the thread calm with the canvas fade so earlier messages stay readable; spatial motion and sparks are opt-in under `prefers-reduced-motion: no-preference`, so reduced-motion users get a static colour wash that only fades.
+- **Thinking pill & flowing replies**:
+  - The `ThinkingPill` settles in just after the question (`chat-pill-in`), its label breathes and a soft `accent-glow` light sweeps across it. When the first words arrive it crossfades out in place (`data-leaving`, 420ms via `hooks/usePresence.ts`) because the pill and the answer share one grid cell, so the text never jumps.
+  - Streamed text is paced by `hooks/useSmoothReveal.ts`: words are released on animation frames at ≥26 words/s, speeding up so the reveal is never more than ~0.9s behind the network, always on word boundaries.
+  - While revealing, `Markdown` (`animate`) wraps each word in `.chat-word` inside `.prose-reveal`: new words rise 0.38em and fade in with a warm `accent-glow` tint that cools to the body colour (`chat-word-in`, 560ms); new blocks ease in (`chat-block-in`). Words keep positional keys and the streaming tail is keyed by its future index, so only fresh words animate.
+  - `.chat-word` is `inline-block` with `line-height: 1`, so the final unanimated render (swapped in 650ms after the last word) has identical line metrics. Copy appears only once the reveal is done.
+  - Reduced motion: the full text shows at once, with no word spans animating and no pill motion.
 
 ---
 

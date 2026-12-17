@@ -763,6 +763,36 @@
       inset 0 1px 0 rgb(255 255 255 / 0.09),
       0 10px 28px -12px rgb(216 140 90 / 0.25);
   }
+  /* Light sweep across the thinking pill (static and invisible by default;
+     it only moves under prefers-reduced-motion: no-preference). */
+  .chat-thinking-pill::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    opacity: 0;
+    background: linear-gradient(
+      100deg,
+      transparent 30%,
+      color-mix(in oklab, var(--color-accent-glow) 22%, transparent) 50%,
+      transparent 70%
+    );
+    transform: translate3d(-100%, 0, 0);
+  }
+  /* While leaving, the pill crossfades away over the first words of the
+     reply that take its place. */
+  .chat-thinking-pill[data-leaving] {
+    opacity: 0;
+    transform: translate3d(0, -6px, 0) scale(0.96);
+    transition:
+      opacity 420ms cubic-bezier(0.32, 0.72, 0, 1),
+      transform 420ms cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  .chat-thinking-label {
+    color: var(--color-label-2);
+  }
+
   .chat-thinking-glow {
     position: absolute;
     inset: -20% -10%;
@@ -857,6 +887,89 @@
 
     .chat-thinking-glow {
       animation: chat-orb-sway-c 4.2s ease-in-out infinite;
+    }
+
+    /* Thinking pill: settles in just after the question, breathes, and a soft
+       light sweeps across it while the Assistant works. */
+    .chat-thinking-pill {
+      animation: chat-pill-in 620ms cubic-bezier(0.22, 1, 0.36, 1) 140ms backwards;
+    }
+    .chat-thinking-pill::before {
+      animation: chat-pill-sheen 2.8s cubic-bezier(0.45, 0, 0.25, 1) 0.6s infinite;
+    }
+    .chat-thinking-label {
+      animation: chat-label-breathe 2.4s ease-in-out infinite;
+    }
+
+    /* Streaming reply: each new word rises and fades in with a warm tint that
+       cools to the body colour; each new block eases in. Words already shown
+       keep their element, so only fresh words animate. */
+    .prose-reveal .chat-word {
+      /* inline-block lets each word move on its own; line-height 1 keeps the
+         word inside the paragraph's strut so lines are exactly as tall as the
+         final, unwrapped text and nothing shifts when the reply settles. */
+      display: inline-block;
+      line-height: 1;
+      animation: chat-word-in 560ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+    }
+    .prose-reveal > p,
+    .prose-reveal > ul,
+    .prose-reveal > ol,
+    .prose-reveal > pre,
+    .prose-reveal > blockquote,
+    .prose-reveal > table,
+    .prose-reveal > hr,
+    .prose-reveal > h1,
+    .prose-reveal > h2,
+    .prose-reveal > h3,
+    .prose-reveal > h4 {
+      animation: chat-block-in 480ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+    }
+  }
+
+  @keyframes chat-pill-in {
+    from {
+      opacity: 0;
+      transform: translate3d(0, 10px, 0) scale(0.92);
+    }
+  }
+  @keyframes chat-pill-sheen {
+    0% {
+      opacity: 0;
+      transform: translate3d(-100%, 0, 0);
+    }
+    20% {
+      opacity: 1;
+    }
+    70%,
+    100% {
+      opacity: 0;
+      transform: translate3d(100%, 0, 0);
+    }
+  }
+  @keyframes chat-label-breathe {
+    0%,
+    100% {
+      opacity: 0.7;
+    }
+    50% {
+      opacity: 1;
+    }
+  }
+  @keyframes chat-word-in {
+    from {
+      opacity: 0;
+      transform: translate3d(0, 0.38em, 0);
+      color: var(--color-accent-glow);
+    }
+    45% {
+      opacity: 1;
+    }
+  }
+  @keyframes chat-block-in {
+    from {
+      opacity: 0;
+      transform: translate3d(0, 4px, 0);
     }
   }
 

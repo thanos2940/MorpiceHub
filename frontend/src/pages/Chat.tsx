@@ -110,6 +110,8 @@ import { BarButton, NavBar } from "../components/NavBar";
 import { SidebarSlot } from "../components/SidebarSlot";
 import { useChatRequestLifecycle } from "../hooks/useChatRequestLifecycle";
 import { useChatStagePhase } from "../hooks/useChatStagePhase";
+import { useSmoothReveal } from "../hooks/useSmoothReveal";
+import { usePresence } from "../hooks/usePresence";
 import { usePolling } from "../hooks/usePolling";
 import { useTabReselect } from "../hooks/useTabReselect";
 import { evaluatePWAInstallBanner } from "../utils/pwaInstall";
@@ -1018,6 +1020,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       }
     });
     ro.observe(el);
+    // Also follow the thread content itself: a smoothly revealed reply keeps
+    // growing for a moment after the last streamed chunk.
+    if (el.firstElementChild) ro.observe(el.firstElementChild);
     return () => ro.disconnect();
   }, []);
 
@@ -3308,6 +3313,24 @@ export const MessageBubble = memo(function MessageBubble({
     onRetry?.(message);
   }, [onRetry, message]);
 
+  // Streamed text flows in at a steady pace, word by word, rather than in
+  // network-sized bursts. History and reduced-motion users get it at once.
+  const isStreaming = Boolean(isLatestAssistant && isBusy);
+  const { shown: shownContent, revealing } = useSmoothReveal(cleanContent, isStreaming);
+
+  const hasError = Boolean(message.error || message.errorText);
+  const confirmations = message.confirmations ?? [];
+  const running = message.tools.filter((tool) => tool.status === "running");
+  const thinking =
+    message.role === "assistant" &&
+    Boolean(isLatestAssistant && isBusy) &&
+    message.content.length === 0 &&
+    !hasError &&
+    confirmations.length === 0 &&
+    (!message.widgets || message.widgets.length === 0);
+  // The pill lingers briefly once the answer starts so it can crossfade out.
+  const thinkingPill = usePresence(thinking && running.length === 0, 420);
+
   if (message.role === "user") {
     return (
       <div className="flex origin-bottom-right flex-col items-end gap-1.5 animate-bubble-user">
@@ -3339,28 +3362,21 @@ export const MessageBubble = memo(function MessageBubble({
     );
   }
 
-  const running = message.tools.filter((tool) => tool.status === "running");
   const effectiveOptions: ChatOption[] =
     message.options && message.options.length > 0 ? message.options : parsedOptions;
-  const confirmations = message.confirmations ?? [];
   const hasPendingConfirmation = confirmations.some(
     (c) => c.state === "pending" || c.state === "sending",
   );
-  const hasError = Boolean(message.error || message.errorText);
-  const thinking =
-    Boolean(isLatestAssistant && isBusy) &&
-    message.content.length === 0 &&
-    !hasError &&
-    confirmations.length === 0 &&
-    (!message.widgets || message.widgets.length === 0);
   const canRetry = Boolean(
     message.error &&
       (message.retryPayload ||
         message.retryOpenConversationId != null ||
         message.retryEscalation != null),
   );
-  const isStreaming = Boolean(isLatestAssistant && isBusy);
-  const showCopy = Boolean(cleanContent) && !isStreaming;
+  const showCopy = Boolean(cleanContent) && !revealing;
+  const thinkingLabel = message.isThinking
+    ? t("chat.thinking", { defaultValue: "Thinking…" })
+    : t("common.loading");
 
   return (
     <div className="min-w-0 space-y-3 animate-bubble-assistant">
@@ -3394,42 +3410,46 @@ export const MessageBubble = memo(function MessageBubble({
         </div>
       )}
 
-      {/* Typing / thinking indicator */}
-      {thinking && running.length === 0 && (
-        <ThinkingPill
-          label={
-            message.isThinking
-              ? t("chat.thinking", { defaultValue: "Thinking…" })
-              : t("common.loading")
-          }
-          showLabel={Boolean(message.isThinking)}
-        />
-      )}
-
-      {cleanContent && (
-        // The fallback is the same text unstyled, so a slow chunk shows the
-        // answer rather than a gap.
-        <div className="space-y-2">
-          <Suspense
-            fallback={
-              <div className="prose-hub prose-chat whitespace-pre-wrap">{cleanContent}</div>
-            }
-          >
-            <Markdown compact streaming={isStreaming}>
-              {cleanContent}
-            </Markdown>
-          </Suspense>
-          {isLatestAssistant && isBusy && running.length === 0 && (
-            <div
-              role="status"
-              aria-live="polite"
-              aria-label={t("chat.replying", { defaultValue: "Replying…" })}
-              className="flex items-center gap-2 pt-0.5 animate-fade-in"
-            >
-              <SwirlDots size="sm" />
+      {/* Thinking pill and answer share one grid cell, so the pill crossfades
+          away over the first words of the reply instead of the text jumping up
+          when it unmounts. */}
+      {(thinkingPill.mounted || cleanContent) && (
+        <div className="grid">
+          {thinking && running.length === 0 && (
+            <ThinkingPill label={thinkingLabel} showLabel={Boolean(message.isThinking)} />
+          )}
+          {thinkingPill.leaving && (
+            <div className="pointer-events-none [grid-area:1/1]">
+              <ThinkingPill label={thinkingLabel} showLabel={Boolean(message.isThinking)} leaving />
             </div>
           )}
-          {showCopy && <CopyMessageButton text={cleanContent} />}
+
+          {cleanContent && (
+            // The fallback is the same text unstyled, so a slow chunk shows the
+            // answer rather than a gap.
+            <div className="min-w-0 space-y-2 [grid-area:1/1]">
+              <Suspense
+                fallback={
+                  <div className="prose-hub prose-chat whitespace-pre-wrap">{shownContent}</div>
+                }
+              >
+                <Markdown compact streaming={revealing} animate={revealing}>
+                  {shownContent}
+                </Markdown>
+              </Suspense>
+              {isLatestAssistant && isBusy && running.length === 0 && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  aria-label={t("chat.replying", { defaultValue: "Replying…" })}
+                  className="flex items-center gap-2 pt-0.5 animate-fade-in"
+                >
+                  <SwirlDots size="sm" />
+                </div>
+              )}
+              {showCopy && <CopyMessageButton text={cleanContent} />}
+            </div>
+          )}
         </div>
       )}
 

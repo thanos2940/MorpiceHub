@@ -76,25 +76,34 @@ export function SwirlDots({
 
 /**
  * Living thinking/loading pill shown while the concierge prepares its answer.
+ *
+ * It settles in just after the question, breathes, and a soft light sweeps
+ * across it. With `leaving`, it stays mounted briefly and crossfades away
+ * (lifting slightly) while the first words of the reply fade in beneath it;
+ * a leaving pill is hidden from assistive tech so it is not announced again.
  */
 export function ThinkingPill({
   label,
   showLabel = false,
+  leaving = false,
 }: {
   label: string;
   showLabel?: boolean;
+  leaving?: boolean;
 }) {
   return (
     <div
-      role="status"
-      aria-live="polite"
-      aria-label={label}
-      className="chat-thinking-pill inline-flex items-center gap-2.5 rounded-full px-4 py-2.5 animate-fade-in"
+      role={leaving ? undefined : "status"}
+      aria-live={leaving ? undefined : "polite"}
+      aria-label={leaving ? undefined : label}
+      aria-hidden={leaving || undefined}
+      data-leaving={leaving || undefined}
+      className="chat-thinking-pill inline-flex items-center gap-2.5 rounded-full px-4 py-2.5"
     >
       <span className="chat-thinking-glow" aria-hidden="true" />
       <SwirlDots size="md" className="relative z-[1]" />
       {showLabel && (
-        <span className="relative z-[1] text-footnote font-medium text-label-2">
+        <span className="chat-thinking-label relative z-[1] text-footnote font-medium">
           {label}
         </span>
       )}
