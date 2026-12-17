@@ -140,6 +140,7 @@ def fresh_upstream_caches():
         maintainerr.get_leaving_soon,
         plex.search,
         plex.get_metadata,
+        plex.show_leaves,
         tautulli.get_stream_data,
         qbittorrent.get_transfer_info,
         qbittorrent.get_torrents,
