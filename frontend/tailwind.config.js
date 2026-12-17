@@ -32,6 +32,8 @@ export default {
           3: "rgb(255 246 236 / 0.13)",
           solid: "#1d1a18",
           "solid-2": "#2a2623",
+          bubble: "#443026", // user chat message bubble fill
+          composer: "#1b1816", // active chat composer shell fill
         },
         label: {
           DEFAULT: "#ebe5de", // label
@@ -50,6 +52,14 @@ export default {
           active: "#c97f50", // active press state for filled accent controls
           text: "#eba676", // tinted text and glyphs on dark
           on: "#24170f", // text sitting on an accent fill (6.8:1)
+          "grad-from": "#f0b58a", // warm amber gradient highlight stop (send buttons)
+          "grad-to": "#c9763f", // deep amber gradient shadow stop (send buttons)
+          glow: "#f0c090", // luminous progress bar tail stop
+        },
+        headline: {
+          from: "#fff5ec", // warm cream headline gradient start
+          via: "#f3c39c", // warm peach headline gradient midpoint
+          to: "#d9a6c4", // muted rose headline gradient end
         },
         // Status hues, desaturated so a screen full of them still rests the eye.
         positive: "#92c7a4",
@@ -60,6 +70,7 @@ export default {
         },
         info: "#96b6dd",
         violet: "#b1a7e3",
+        teal: "#86c5bf",
         // Control surfaces for segmented thumbs, toggle switch knobs, borders, and focus rings.
         control: {
           thumb: "#5a4c41",
@@ -82,6 +93,7 @@ export default {
           400: "#917761",
         },
         tangerine: {
+          DEFAULT: "#f27212", // Plex Radiant Tangerine
           950: "#431407",
           900: "#7c2d12",
           800: "#9a3412",

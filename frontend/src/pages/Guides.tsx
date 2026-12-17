@@ -83,16 +83,18 @@ function PlatformIcon({ icon, className }: { icon: string; className: string }) 
 
 /** Fixed-height placeholder matching DeviceFrame bezels to prevent layout shift. */
 function DeviceFramePlaceholder({ deviceType }: { deviceType: DeviceType }) {
+  const { t } = useTranslation();
+
   if (deviceType === "mobile") {
     return (
       <div
         role="status"
-        aria-label="Loading preview"
+        aria-label={t("guides.loadingPreview")}
         className="flex w-full justify-center select-none"
       >
         <div className="w-full max-w-[304px]">
-          <div className="mx-auto min-h-[420px] rounded-[36px] border-[2.5px] border-white/[0.1] bg-[#0D0F12] p-2 shadow-2xl shadow-black/50">
-            <div className="h-[396px] w-full rounded-[28px] border border-white/[0.06] bg-[#181A1C] p-4">
+          <div className="mx-auto min-h-[420px] rounded-[36px] border-[2.5px] border-sep bg-canvas p-2 shadow-2xl shadow-black/50">
+            <div className="h-[396px] w-full rounded-[28px] border border-sep bg-surface-solid p-4">
               <div className="skeleton mx-auto h-3 w-16 rounded-full" />
               <div className="skeleton mt-6 h-4 w-3/4" />
               <div className="skeleton mt-3 h-3 w-1/2" />
@@ -108,12 +110,12 @@ function DeviceFramePlaceholder({ deviceType }: { deviceType: DeviceType }) {
   return (
     <div
       role="status"
-      aria-label="Loading preview"
+      aria-label={t("guides.loadingPreview")}
       className="flex w-full justify-center select-none"
     >
       <div className="w-full max-w-xl">
-        <div className="mx-auto min-h-[268px] sm:min-h-[312px] rounded-2xl sm:rounded-3xl border border-white/[0.1] bg-[#0D0F12] p-2 sm:p-2.5 shadow-2xl shadow-black/50">
-          <div className="flex min-h-[225px] sm:min-h-[268px] w-full flex-col justify-between rounded-xl sm:rounded-2xl border border-white/[0.06] bg-[#181A1C] p-4">
+        <div className="mx-auto min-h-[268px] sm:min-h-[312px] rounded-2xl sm:rounded-3xl border border-sep bg-canvas p-2 sm:p-2.5 shadow-2xl shadow-black/50">
+          <div className="flex min-h-[225px] sm:min-h-[268px] w-full flex-col justify-between rounded-xl sm:rounded-2xl border border-sep bg-surface-solid p-4">
             <div className="flex items-center justify-between gap-3">
               <div className="skeleton h-3.5 w-24" />
               <div className="skeleton h-3.5 w-16" />

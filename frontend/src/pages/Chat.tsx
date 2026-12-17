@@ -226,7 +226,9 @@ async function compressImageFile(file: File): Promise<PendingImage> {
     canvas.height = Math.max(1, Math.round(height * scale));
     const ctx = canvas.getContext("2d");
     if (!ctx) throw new Error("canvas_unavailable");
-    ctx.fillStyle = "#141211";
+    ctx.fillStyle =
+      getComputedStyle(document.documentElement).getPropertyValue("--color-canvas").trim() ||
+      "rgb(20, 18, 17)";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
@@ -2287,7 +2289,7 @@ export const ChatComposer = memo(
               type="submit"
               disabled={input.trim().length === 0 && !hasPendingImage}
               aria-label={t("chat.send")}
-              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#f0b58a] to-[#c9763f] text-accent-on shadow-[0_6px_18px_-6px_rgb(216_140_90/0.8)] transition-[transform,opacity,filter] duration-500 ease-spring active:scale-90 disabled:opacity-40 disabled:saturate-50"
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-accent-grad-from to-accent-grad-to text-accent-on shadow-[0_6px_18px_-6px_rgb(216_140_90/0.8)] transition-[transform,opacity,filter] duration-500 ease-spring active:scale-90 disabled:opacity-40 disabled:saturate-50"
             >
               <ArrowUpIcon className="h-5 w-5 [stroke-width:2.4]" />
             </button>
@@ -2309,7 +2311,7 @@ export const ChatComposer = memo(
               setFocused(false);
             }
           }}
-          className="relative z-[1] flex w-full items-end gap-1.5 rounded-[28px] bg-[#1b1816]/[0.94] py-1.5 pl-1.5 pr-1.5 backdrop-blur-xl"
+          className="relative z-[1] flex w-full items-end gap-1.5 rounded-[28px] bg-surface-composer/[0.94] py-1.5 pl-1.5 pr-1.5 backdrop-blur-xl"
         >
           <ComposerTopRibbon />
           {(attachedStream || activeSession) && (
@@ -2386,7 +2388,7 @@ export const ChatComposer = memo(
             <button
               type="submit"
               disabled={input.trim().length === 0 && !hasPendingImage}
-              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#f0b58a] to-[#c9763f] text-accent-on shadow-[0_6px_18px_-6px_rgb(216_140_90/0.75)] transition-[transform,background-color,color,opacity,box-shadow] duration-300 active:scale-90 disabled:bg-fill-2 disabled:bg-none disabled:text-label-3 disabled:shadow-none"
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-accent-grad-from to-accent-grad-to text-accent-on shadow-[0_6px_18px_-6px_rgb(216_140_90/0.75)] transition-[transform,background-color,color,opacity,box-shadow] duration-300 active:scale-90 disabled:bg-fill-2 disabled:bg-none disabled:text-label-3 disabled:shadow-none"
               aria-label={t("chat.send")}
             >
               <ArrowUpIcon className="h-5 w-5 [stroke-width:2.4]" />
@@ -2798,7 +2800,7 @@ function StatusCard({
               className={`block h-full rounded-full transition-[width] duration-1000 ease-smooth ${
                 lead.stuck
                   ? "bg-warning/70"
-                  : "bg-gradient-to-r from-accent to-[#f0c090] shadow-[0_0_8px_rgb(240_180_130/0.6)]"
+                  : "bg-gradient-to-r from-accent to-accent-glow shadow-[0_0_8px_rgb(240_180_130/0.6)]"
               }`}
               style={{ width: `${progress}%` }}
             />
@@ -2882,7 +2884,7 @@ export const MessageBubble = memo(function MessageBubble({
           />
         )}
         {message.content && (
-          <div className="max-w-[82%] whitespace-pre-wrap rounded-[22px] rounded-br-[8px] bg-[#443026] px-4 py-3 text-body text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.1),0_4px_16px_-6px_rgb(0_0_0/0.35)] [overflow-wrap:anywhere] sm:max-w-[75%]">
+          <div className="max-w-[82%] whitespace-pre-wrap rounded-[22px] rounded-br-[8px] bg-surface-bubble px-4 py-3 text-body text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.1),0_4px_16px_-6px_rgb(0_0_0/0.35)] [overflow-wrap:anywhere] sm:max-w-[75%]">
             {message.content}
           </div>
         )}
