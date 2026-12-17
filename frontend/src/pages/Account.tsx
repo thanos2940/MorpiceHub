@@ -13,9 +13,10 @@ import {
 } from "../components/Icons";
 import { NavBar } from "../components/NavBar";
 import { NotificationSettings } from "../components/Notifications";
-import { PWAInstallModal, usePWAInstall } from "../components/PWAInstallPrompt";
+import { PWAInstallModal } from "../components/PWAInstallModal";
 import { Segmented } from "../components/Segmented";
 import { ConfirmSheet } from "../components/Sheet";
+import { usePWAInstall } from "../utils/pwaInstall";
 
 /**
  * Profile, laid out like iOS Settings: who you are, your one preference, the

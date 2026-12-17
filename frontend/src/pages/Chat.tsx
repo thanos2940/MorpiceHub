@@ -15,7 +15,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useNavigationType } from "react-router-dom";
 
-import { Toast, type ToastData } from "../components/Toast";
+import type { ToastData } from "../components/Toast";
 
 import {
   api,
@@ -35,7 +35,6 @@ import {
 } from "../api";
 import { useAppConfig } from "../appConfig";
 import { useAuth } from "../auth";
-import { localizeStreamTitle } from "../utils/statusMappers";
 import {
   AlertIcon,
   ArrowDownIcon,
@@ -68,7 +67,21 @@ const ChatWidgets = lazy(() =>
 const warmChatWidgets = () => void import("../components/ChatWidgets");
 const ConfirmationCard = lazy(() => import("../components/ChatConfirmationCards"));
 const warmConfirmationCards = () => void import("../components/ChatConfirmationCards");
+const LazyToast = lazy(() =>
+  import("../components/Toast").then((m) => ({ default: m.Toast })),
+);
+const ChatHistorySheet = lazy(() =>
+  import("../components/ChatHistorySheet").then((m) => ({ default: m.ChatHistorySheet })),
+);
+const ChatThreadSkeleton = lazy(() =>
+  import("../components/ChatThreadSkeleton").then((m) => ({ default: m.ChatThreadSkeleton })),
+);
+const warmChatThreadSkeleton = () => void import("../components/ChatThreadSkeleton");
+const PWAInstallBanner = lazy(() =>
+  import("../components/PWAInstallPrompt").then((m) => ({ default: m.PWAInstallBanner })),
+);
 import type { Confirmation } from "../components/ChatConfirmationCards";
+import type { ChatHistoryItem } from "../components/ChatHistorySheet";
 import {
   ComposerAuraShell,
   ComposerTopRibbon,
@@ -77,15 +90,11 @@ import {
   type ChatComposerState,
 } from "../components/ChatEffects";
 import { BarButton, NavBar } from "../components/NavBar";
-import { PWAInstallBanner } from "../components/PWAInstallPrompt";
-import { Sheet } from "../components/Sheet";
-import { ChatThreadSkeleton } from "../components/Skeleton";
-import { SwipeRow } from "../components/SwipeRow";
 import { SidebarSlot } from "../components/SidebarSlot";
 import { useChatRequestLifecycle } from "../hooks/useChatRequestLifecycle";
 import { usePolling } from "../hooks/usePolling";
 import { useTabReselect } from "../hooks/useTabReselect";
-import { getCleanMediaTitle, humanTimeLeft, parseOptions } from "../utils/media";
+import { evaluatePWAInstallBanner } from "../utils/pwaInstall";
 import {
   classifyOptionIntent,
   resolveEscalationPrompt,
@@ -380,24 +389,43 @@ function dismissReplyStorage(esc: UserEscalation): void {
   }
 }
 
-interface ChatHistoryItem {
-  id: number;
-  title: string;
-  updated_at: string;
+type MediaHelpers = Pick<
+  typeof import("../utils/media"),
+  "getCleanMediaTitle" | "humanTimeLeft" | "parseOptions"
+>;
+let cachedMediaHelpers: MediaHelpers | null = null;
+let mediaHelpersPromise: Promise<MediaHelpers> | null = null;
+function loadMediaHelpers(): Promise<MediaHelpers> {
+  if (cachedMediaHelpers) return Promise.resolve(cachedMediaHelpers);
+  if (!mediaHelpersPromise) {
+    mediaHelpersPromise = import("../utils/media").then((mod) => {
+      cachedMediaHelpers = mod;
+      return mod;
+    });
+  }
+  return mediaHelpersPromise;
+}
+
+type StatusMapperHelpers = Pick<
+  typeof import("../utils/statusMappers"),
+  "localizeStreamTitle"
+>;
+let cachedStatusMappers: StatusMapperHelpers | null = null;
+let statusMappersPromise: Promise<StatusMapperHelpers> | null = null;
+function loadStatusMappers(): Promise<StatusMapperHelpers> {
+  if (cachedStatusMappers) return Promise.resolve(cachedStatusMappers);
+  if (!statusMappersPromise) {
+    statusMappersPromise = import("../utils/statusMappers").then((mod) => {
+      cachedStatusMappers = mod;
+      return mod;
+    });
+  }
+  return statusMappersPromise;
 }
 
 export interface ChatComposerHandle {
   focus: () => void;
   clear: () => void;
-}
-
-function formatWhen(iso: string, lang: "el" | "en"): string {
-  return new Date(iso).toLocaleDateString(lang === "el" ? "el-GR" : "en-US", {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
 }
 
 function autosizeTextarea(el: HTMLTextAreaElement | null): void {
@@ -441,11 +469,22 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const [conversationId, setConversationId] = useState<number | null>(null);
   const [history, setHistory] = useState<ChatHistoryItem[]>([]);
   const [showHistory, setShowHistory] = useState(false);
+  const [hasOpenedHistory, setHasOpenedHistory] = useState(false);
+  const [showPWABanner, setShowPWABanner] = useState(false);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const [atTop, setAtTop] = useState(true);
   const [toast, setToast] = useState<ToastData | null>(null);
+  const [hasShownToast, setHasShownToast] = useState(false);
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
   const pendingDoneAnnounceIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setShowPWABanner(evaluatePWAInstallBanner());
+  }, []);
+
+  useEffect(() => {
+    if (toast) setHasShownToast(true);
+  }, [toast]);
 
   // Live Stream Telemetry & Active Downloads State
   const [activeSession, setActiveSession] = useState<PlaybackSession | null>(null);
@@ -1085,28 +1124,35 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     pendingDoneAnnounceIdRef.current = null;
     const completed = messages.find((m) => m.id === targetId);
     if (!completed || completed.error) return;
-    const { cleanContent } = parseOptions(completed.content);
-    const trimmedReply = cleanContent.trim();
-    if (trimmedReply) {
-      setLiveAnnouncement(
-        t("chat.assistantReplied", {
-          reply: trimmedReply,
-          defaultValue:
-            lang === "el"
-              ? `Απάντηση βοηθού: ${trimmedReply}`
-              : `Assistant replied: ${trimmedReply}`,
-        }),
-      );
-    } else if (completed.widgets?.length || completed.confirmations?.length) {
-      setLiveAnnouncement(
-        t("chat.assistantReplyReady", {
-          defaultValue:
-            lang === "el"
-              ? "Η απάντηση του βοηθού είναι έτοιμη."
-              : "Assistant reply ready.",
-        }),
-      );
-    }
+    let cancelled = false;
+    void loadMediaHelpers().then(({ parseOptions }) => {
+      if (cancelled) return;
+      const { cleanContent } = parseOptions(completed.content);
+      const trimmedReply = cleanContent.trim();
+      if (trimmedReply) {
+        setLiveAnnouncement(
+          t("chat.assistantReplied", {
+            reply: trimmedReply,
+            defaultValue:
+              lang === "el"
+                ? `Απάντηση βοηθού: ${trimmedReply}`
+                : `Assistant replied: ${trimmedReply}`,
+          }),
+        );
+      } else if (completed.widgets?.length || completed.confirmations?.length) {
+        setLiveAnnouncement(
+          t("chat.assistantReplyReady", {
+            defaultValue:
+              lang === "el"
+                ? "Η απάντηση του βοηθού είναι έτοιμη."
+                : "Assistant reply ready.",
+          }),
+        );
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [busy, messages, t, lang]);
 
   const send = useCallback(
@@ -1188,6 +1234,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       warmMarkdown();
       warmChatWidgets();
       warmConfirmationCards();
+      warmChatThreadSkeleton();
+      void loadMediaHelpers();
 
       const assistantId = extra?.retryMessageId ?? nextId();
       if (extra?.retryMessageId) {
@@ -1304,6 +1352,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     warmMarkdown();
     warmChatWidgets();
     warmConfirmationCards();
+    warmChatThreadSkeleton();
+    void loadMediaHelpers();
     try {
       const conversation = await api.conversation(id);
       if (!isCurrentRequest(epoch)) return;
@@ -1706,7 +1756,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     [isBusy, openConversation, send, triggerDiscordEscalation],
   );
 
-  const openHistory = useCallback(() => setShowHistory(true), []);
+  const openHistory = useCallback(() => {
+    setHasOpenedHistory(true);
+    setShowHistory(true);
+  }, []);
   const closeHistory = useCallback(() => setShowHistory(false), []);
   const handleAttachImageClick = useCallback(() => {
     fileInputRef.current?.click();
@@ -1825,16 +1878,20 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       )}
 
       {/* History sheet (phones and tablets) */}
-      <ChatHistorySheet
-        open={showHistory}
-        onClose={closeHistory}
-        history={history}
-        conversationId={conversationId}
-        lang={lang}
-        onNewChat={startNewChat}
-        onOpenConversation={openConversation}
-        onRemoveConversation={removeConversation}
-      />
+      {hasOpenedHistory && (
+        <Suspense fallback={null}>
+          <ChatHistorySheet
+            open={showHistory}
+            onClose={closeHistory}
+            history={history}
+            conversationId={conversationId}
+            lang={lang}
+            onNewChat={startNewChat}
+            onOpenConversation={openConversation}
+            onRemoveConversation={removeConversation}
+          />
+        </Suspense>
+      )}
 
       <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
         {liveAnnouncement}
@@ -1868,7 +1925,13 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       >
         <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col px-5 pb-6 pt-2 sm:px-6 lg:px-8">
           {loadingConversation ? (
-            <ChatThreadSkeleton />
+            <Suspense
+              fallback={
+                <div role="status" aria-label={t("common.loading")} className="space-y-6 pb-2 pt-3" />
+              }
+            >
+              <ChatThreadSkeleton />
+            </Suspense>
           ) : messages.length === 0 ? (
             <div className="stagger flex flex-1 flex-col justify-center gap-7 pb-6 pt-4">
               <div>
@@ -2024,7 +2087,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                     </button>
                   ))}
                 </div>
-                <PWAInstallBanner />
+                {showPWABanner && (
+                  <Suspense fallback={null}>
+                    <PWAInstallBanner />
+                  </Suspense>
+                )}
               </div>
             </div>
           ) : (
@@ -2142,7 +2209,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           lang={lang}
         />
       </div>
-      <Toast toast={toast} onClose={() => setToast(null)} />
+      {hasShownToast && (
+        <Suspense fallback={null}>
+          <LazyToast toast={toast} onClose={() => setToast(null)} />
+        </Suspense>
+      )}
     </div>
   );
 });
@@ -2478,133 +2549,6 @@ export const ChatHistorySidebar = memo(function ChatHistorySidebar({
   );
 });
 
-const SHEET_EXIT_MS = 300;
-
-export const ChatHistorySheet = memo(function ChatHistorySheet({
-  open,
-  onClose,
-  history,
-  conversationId,
-  lang,
-  onNewChat,
-  onOpenConversation,
-  onRemoveConversation,
-}: {
-  open: boolean;
-  onClose: () => void;
-  history: ChatHistoryItem[];
-  conversationId: number | null;
-  lang: "el" | "en";
-  onNewChat: () => void;
-  onOpenConversation: (id: number) => void;
-  onRemoveConversation: (id: number) => void;
-}) {
-  const { t } = useTranslation();
-  // Keep children mounted only while open or during Sheet's 300 ms exit
-  // animation so closed sheets never run history.map or formatWhen.
-  const [keepContent, setKeepContent] = useState(open);
-
-  useEffect(() => {
-    if (open) {
-      setKeepContent(true);
-      return;
-    }
-    if (!keepContent) return;
-    const timer = window.setTimeout(() => setKeepContent(false), SHEET_EXIT_MS);
-    return () => window.clearTimeout(timer);
-  }, [open, keepContent]);
-
-  const showContent = open || keepContent;
-
-  return (
-    <Sheet open={open} onClose={onClose} title={t("chat.history")}>
-      {showContent ? (
-        <>
-          <div className="group-list">
-            <button
-              type="button"
-              onClick={() => {
-                onClose();
-                onNewChat();
-              }}
-              className="row row-press text-accent-text"
-            >
-              <ComposeIcon className="h-[22px] w-[22px] shrink-0" />
-              <span className="text-body font-medium">{t("chat.newChat")}</span>
-            </button>
-          </div>
-
-          {history.length === 0 ? (
-            <p className="px-4 py-10 text-center text-subhead text-label-2">
-              {t("chat.historyEmptySheet", {
-                defaultValue:
-                  lang === "el"
-                    ? "Δεν υπάρχουν προηγούμενες συνομιλίες"
-                    : "No previous conversations",
-              })}
-            </p>
-          ) : (
-            <div className="group-list mt-5">
-              {history.map((conversation) => {
-                const current = conversationId === conversation.id;
-                return (
-                  <SwipeRow
-                    key={conversation.id}
-                    actionLabel={t("chat.delete", {
-                      defaultValue: lang === "el" ? "Διαγραφή" : "Delete",
-                    })}
-                    onAction={() => onRemoveConversation(conversation.id)}
-                    contentClassName="flex items-center bg-surface-solid-2"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onClose();
-                        onOpenConversation(conversation.id);
-                      }}
-                      className="row row-press min-w-0 flex-1 pr-1"
-                    >
-                      <span className="min-w-0 flex-1">
-                        <span
-                          className={`block truncate text-body ${current ? "font-semibold text-accent-text" : "text-label"}`}
-                        >
-                          {conversation.title}
-                        </span>
-                        <span className="block text-footnote text-label-2">
-                          {formatWhen(conversation.updated_at, lang)}
-                        </span>
-                      </span>
-                    </button>
-                    {/* Always visible so keyboard and screen reader users on touch devices can delete rows without swiping. */}
-                    <button
-                      type="button"
-                      onClick={() => onRemoveConversation(conversation.id)}
-                      className="flex h-12 w-12 shrink-0 items-center justify-center text-label-3 transition-colors hover:text-danger"
-                      aria-label={`${t("chat.delete", { defaultValue: lang === "el" ? "Διαγραφή" : "Delete" })} ${conversation.title}`}
-                    >
-                      <TrashIcon className="h-[18px] w-[18px]" />
-                    </button>
-                  </SwipeRow>
-                );
-              })}
-            </div>
-          )}
-          {history.length > 0 && (
-            <p className="group-footer [@media(hover:hover)]:hidden">
-              {t("chat.historySwipeHint", {
-                defaultValue:
-                  lang === "el"
-                    ? "Πάτησε το κουμπί διαγραφής ή σύρε αριστερά για να διαγράψεις μια συζήτηση."
-                    : "Tap the delete button or swipe left to delete a conversation.",
-              })}
-            </p>
-          )}
-        </>
-      ) : null}
-    </Sheet>
-  );
-});
-
 function ImageAttachmentPreview({
   image,
   error,
@@ -2685,6 +2629,18 @@ function StatusCard({
   onAsk: (prompt: string, stream?: PlaybackSession | null) => void;
 }) {
   const { t } = useTranslation();
+  const [mediaHelpers, setMediaHelpers] = useState<MediaHelpers | null>(() => cachedMediaHelpers);
+
+  useEffect(() => {
+    if (downloads.length === 0 || mediaHelpers) return;
+    let cancelled = false;
+    void loadMediaHelpers().then((mod) => {
+      if (!cancelled) setMediaHelpers(mod);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [downloads.length, mediaHelpers]);
 
   const struggling = Boolean(
     session &&
@@ -2695,7 +2651,13 @@ function StatusCard({
   // Stuck items sort first server-side, so the lead decides what this says.
   const stuckCount = downloads.filter((d) => d.stuck).length;
   const lead = downloads[0];
-  const leadTime = lead && !lead.stuck ? humanTimeLeft(lead.eta, lang) : null;
+  const leadTime =
+    lead && !lead.stuck && mediaHelpers ? mediaHelpers.humanTimeLeft(lead.eta, lang) : null;
+  const leadTitle = lead
+    ? mediaHelpers
+      ? mediaHelpers.getCleanMediaTitle(lead)
+      : lead.clean_title || lead.title || lead.name
+    : "";
   const progress = lead ? Math.max(2, Math.min(100, lead.progress)) : 0;
 
   return (
@@ -2769,7 +2731,7 @@ function StatusCard({
           <span className="flex w-full items-baseline justify-between gap-3 text-footnote">
             <span className="min-w-0 truncate text-label">
               {downloads.length === 1
-                ? getCleanMediaTitle(lead)
+                ? leadTitle
                 : t("now.downloadingMany", { count: downloads.length })}
             </span>
             <span className={`shrink-0 tabular-nums ${stuckCount > 0 ? "text-warning" : "text-label-2"}`}>
@@ -2788,7 +2750,7 @@ function StatusCard({
             aria-label={t("chat.widgets.progressLabel", {
               title:
                 downloads.length === 1
-                  ? getCleanMediaTitle(lead)
+                  ? leadTitle
                   : t("now.downloadingMany", { count: downloads.length }),
             })}
             className="block h-[3px] w-full overflow-hidden rounded-full bg-fill-2"
@@ -2846,13 +2808,47 @@ export const MessageBubble = memo(function MessageBubble({
   isBusy?: boolean;
 }) {
   const { t } = useTranslation();
+  const [mediaHelpers, setMediaHelpers] = useState<MediaHelpers | null>(() => cachedMediaHelpers);
+  const [statusMappers, setStatusMappers] = useState<StatusMapperHelpers | null>(
+    () => cachedStatusMappers,
+  );
+
+  useEffect(() => {
+    if (message.role !== "assistant" || mediaHelpers) return;
+    let cancelled = false;
+    void loadMediaHelpers().then((mod) => {
+      if (!cancelled) setMediaHelpers(mod);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [message.role, mediaHelpers]);
+
+  const hasStreamLabel = Boolean(message.attachedStream || attachedStreamContext);
+  useEffect(() => {
+    if (!hasStreamLabel || statusMappers) return;
+    let cancelled = false;
+    void loadStatusMappers().then((mod) => {
+      if (!cancelled) setStatusMappers(mod);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasStreamLabel, statusMappers]);
+
+  const formatStreamTitle = (title: string | null | undefined) =>
+    statusMappers
+      ? statusMappers.localizeStreamTitle(title, t)
+      : title?.trim() || t("chat.attachedStream.defaultTitle");
 
   const { cleanContent, options: parsedOptions } = useMemo(
     () =>
       message.role === "assistant"
-        ? parseOptions(message.content)
+        ? mediaHelpers
+          ? mediaHelpers.parseOptions(message.content)
+          : { cleanContent: message.content, options: [] }
         : { cleanContent: "", options: [] },
-    [message.role, message.content],
+    [message.role, message.content, mediaHelpers],
   );
 
   const handleRetry = useCallback(() => {
@@ -2866,7 +2862,7 @@ export const MessageBubble = memo(function MessageBubble({
           <div className="flex max-w-[85%] items-center gap-1.5 text-footnote text-label-2">
             <FilmIcon className="h-3.5 w-3.5 shrink-0 text-warning" />
             <span className="truncate">
-              {localizeStreamTitle(message.attachedStream.title, t)}
+              {formatStreamTitle(message.attachedStream.title)}
               {" · "}
               {message.attachedStream.diagnosis.is_transcoding
                 ? t("chat.attachedStream.transcoding")
@@ -2920,7 +2916,7 @@ export const MessageBubble = memo(function MessageBubble({
           <FilmIcon className="h-3.5 w-3.5 shrink-0 text-warning" />
           <span className="truncate">
             {t("chat.attachedStream.analyzedForStream", {
-              title: localizeStreamTitle(attachedStreamContext.title, t),
+              title: formatStreamTitle(attachedStreamContext.title),
             })}
           </span>
         </div>

@@ -2,7 +2,7 @@ import { Suspense, lazy, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 
-import { useAuth } from "./auth";
+import { hasSignedInHint, useAuth } from "./auth";
 import { Ambient } from "./components/Ambient";
 import ErrorBoundary from "./components/ErrorBoundary";
 import Layout, { BrandMark } from "./components/Layout";
@@ -61,13 +61,25 @@ export function resolveRouteChunkKey(pathname: string): RouteChunkKey | null {
   return null;
 }
 
+const PUBLIC_ROUTE_CHUNK_KEYS = new Set<RouteChunkKey>(["login", "guides"]);
+
 export function prefetchRouteChunk(
   pathname: string,
   prefetchers: Partial<Record<RouteChunkKey, () => Promise<unknown>>> = ROUTE_PREFETCHERS,
+  signedInHint: boolean = hasSignedInHint(),
 ): Promise<unknown> | null {
   const key = resolveRouteChunkKey(pathname);
   if (!key) return null;
-  const loader = prefetchers[key];
+
+  let targetKey: RouteChunkKey | null = key;
+  if (!PUBLIC_ROUTE_CHUNK_KEYS.has(key) && !signedInHint) {
+    // Signed-out visits to "/" land on Login once /api/auth/me returns 401;
+    // skip Chat and other authenticated chunks to avoid bandwidth contention.
+    targetKey = key === "chat" ? "login" : null;
+  }
+  if (!targetKey) return null;
+
+  const loader = prefetchers[targetKey];
   if (!loader) return null;
   // Swallow network/offline rejections during speculative prefetch; React.lazy
   // and ErrorBoundary will handle real load failures once auth settles.

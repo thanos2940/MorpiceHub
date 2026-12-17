@@ -61,6 +61,60 @@ checkNoStaticImport(
   "\\.\\./components/ChatConfirmationCards",
   "ChatConfirmationCards (../components/ChatConfirmationCards)",
 );
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./components/Toast",
+  "Toast (../components/Toast)",
+);
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./components/Sheet",
+  "Sheet (../components/Sheet)",
+);
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./components/Skeleton",
+  "Skeleton (../components/Skeleton)",
+);
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./components/ChatThreadSkeleton",
+  "ChatThreadSkeleton (../components/ChatThreadSkeleton)",
+);
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./components/ChatHistorySheet",
+  "ChatHistorySheet (../components/ChatHistorySheet)",
+);
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./components/PWAInstallPrompt",
+  "PWAInstallPrompt (../components/PWAInstallPrompt)",
+);
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./components/PWAInstallModal",
+  "PWAInstallModal (../components/PWAInstallModal)",
+);
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./utils/media",
+  "media helpers (../utils/media)",
+);
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./utils/statusMappers",
+  "statusMappers (../utils/statusMappers)",
+);
 checkHasLazyImport(
   chatSrc,
   "src/pages/Chat.tsx",
@@ -129,6 +183,16 @@ if (!fs.existsSync(assetsDir)) {
     "Login",
     "ChatWidgets",
     "ChatConfirmationCards",
+    "ChatHistorySheet",
+    "ChatThreadSkeleton",
+    "Sheet",
+    "useModalDialog",
+    "Skeleton",
+    "Toast",
+    "PWAInstallPrompt",
+    "PWAInstallModal",
+    "media",
+    "statusMappers",
     "Guides",
     "DeviceFrame",
     ...guideSceneChunks,
@@ -154,7 +218,20 @@ if (!fs.existsSync(assetsDir)) {
 
   if (foundChunks.Chat) {
     const chatCode = fs.readFileSync(path.join(assetsDir, foundChunks.Chat), "utf8");
-    for (const name of ["ChatWidgets", "ChatConfirmationCards"]) {
+    for (const name of [
+      "ChatWidgets",
+      "ChatConfirmationCards",
+      "ChatHistorySheet",
+      "ChatThreadSkeleton",
+      "Sheet",
+      "useModalDialog",
+      "Skeleton",
+      "Toast",
+      "PWAInstallPrompt",
+      "PWAInstallModal",
+      "media",
+      "statusMappers",
+    ]) {
       checkNoStaticChunkEdge(`Chat chunk ${foundChunks.Chat}`, chatCode, name, foundChunks[name]);
     }
   }

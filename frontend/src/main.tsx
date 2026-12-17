@@ -6,6 +6,7 @@ import App from "./App";
 import { AuthProvider } from "./auth";
 import "./i18n";
 import "./index.css";
+import "./utils/pwaInstall";
 
 /**
  * Follow the reader's text-size preference, as native apps do.

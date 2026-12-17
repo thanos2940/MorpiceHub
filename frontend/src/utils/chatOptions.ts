@@ -1,5 +1,12 @@
 import type { ChatOption } from "../api";
-import { stripDiacritics } from "./media";
+
+/**
+ * Strip combining diacritical marks (e.g. Greek tonos) via Unicode NFD
+ * decomposition. Kept local so Chat.tsx does not statically pull in utils/media.ts.
+ */
+function stripDiacritics(value: string): string {
+  return value.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+}
 
 export type ResolvedChipIntent = "escalate" | "other" | "solved" | "failed" | "prompt";
 
