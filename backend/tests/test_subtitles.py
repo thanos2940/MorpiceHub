@@ -412,14 +412,14 @@ async def test_check_subtitles_reports_origin_and_my_waiting_requests(viewer, db
 
 
 def test_greek_time_follows_the_eu_summer_rule():
-    from datetime import datetime, timezone
+    from datetime import UTC, datetime
 
-    assert subtitles.athens(datetime(2026, 7, 1, 12, tzinfo=timezone.utc)).hour == 15
-    assert subtitles.athens(datetime(2026, 1, 1, 12, tzinfo=timezone.utc)).hour == 14
+    assert subtitles.athens(datetime(2026, 7, 1, 12, tzinfo=UTC)).hour == 15
+    assert subtitles.athens(datetime(2026, 1, 1, 12, tzinfo=UTC)).hour == 14
     # The switch: last Sunday of October 2026 is the 25th, at 01:00 UTC.
-    assert subtitles.athens(datetime(2026, 10, 25, 0, 59, tzinfo=timezone.utc)).hour == 3
-    assert subtitles.athens(datetime(2026, 10, 25, 1, 0, tzinfo=timezone.utc)).hour == 3
-    assert subtitles.athens(datetime(2026, 10, 25, 1, 0, tzinfo=timezone.utc)).minute == 0
+    assert subtitles.athens(datetime(2026, 10, 25, 0, 59, tzinfo=UTC)).hour == 3
+    assert subtitles.athens(datetime(2026, 10, 25, 1, 0, tzinfo=UTC)).hour == 3
+    assert subtitles.athens(datetime(2026, 10, 25, 1, 0, tzinfo=UTC)).minute == 0
 
 
 async def test_check_subtitles_without_omnisub_points_at_the_guides(viewer, db):

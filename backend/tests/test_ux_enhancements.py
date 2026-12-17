@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 import respx
@@ -26,7 +26,7 @@ def test_leaving_soon_and_rescue_flow(as_viewer, monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(plex, "token", "plex-tok")
     monkeypatch.setattr(settings, "plex_machine_id", "machine123")
 
-    add_date = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+    add_date = (datetime.now(UTC) - timedelta(days=10)).isoformat()
     respx.get("http://maintainerr.test:6246/api/collections").respond(
         json=[
             {

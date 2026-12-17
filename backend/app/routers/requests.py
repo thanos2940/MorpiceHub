@@ -14,7 +14,7 @@ import json
 import logging
 import re
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Any
 
@@ -345,7 +345,7 @@ def _extract_timestamp(item: dict | None, *keys: str) -> str | None:
             return ensure_utc(val).isoformat()
         if isinstance(val, (int, float)):
             if val > 0:
-                return datetime.fromtimestamp(val, tz=timezone.utc).isoformat()
+                return datetime.fromtimestamp(val, tz=UTC).isoformat()
             continue
         if isinstance(val, str):
             text = val.strip()

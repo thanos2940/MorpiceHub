@@ -26,7 +26,7 @@ from __future__ import annotations
 import math
 import re
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 # --- Reason codes -----------------------------------------------------------
@@ -301,9 +301,9 @@ def _parse_timestamp(value: Any) -> float | None:
         if not raw:
             return None
         try:
-            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            dt = datetime.fromisoformat(raw)
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
+                dt = dt.replace(tzinfo=UTC)
             ts = dt.timestamp()
             return ts if math.isfinite(ts) and ts > 0 else None
         except ValueError:

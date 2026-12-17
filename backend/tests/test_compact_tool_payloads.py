@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 import respx
@@ -494,7 +494,7 @@ async def test_admin_get_escalations_caps_rows_omits_nulls_and_truncates_text(
     db.commit()
     db.refresh(conv)
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     for i in range(50):
         is_resolved = i % 2 == 0
         esc = Escalation(

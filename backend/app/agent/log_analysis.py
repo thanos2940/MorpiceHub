@@ -38,7 +38,7 @@ INTERESTING = re.compile(
     r"transcod|direct\s?play|direct\s?stream|buffer|throttl|bandwidth|"
     r"segment|stall|timeout|timed out|codec|hardware|subtitle|burn|"
     r"terminat|insufficient|too slow|conversion",
-    re.I,
+    re.IGNORECASE,
 )
 LOUD = {"ERROR", "FATAL", "WARN", "WARNING"}
 
@@ -46,11 +46,11 @@ LOUD = {"ERROR", "FATAL", "WARN", "WARNING"}
 BORING = re.compile(
     r"Completed:|Request: (GET|POST) /:/timeline|/library/metadata/\d+/thumb|"
     r"Statistics:|Plugin |Scanning |Refreshing |It's been \d+ seconds",
-    re.I,
+    re.IGNORECASE,
 )
 
 IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-IPV6 = re.compile(r"\b(?:[0-9a-f]{1,4}:){4,7}[0-9a-f]{0,4}\b", re.I)
+IPV6 = re.compile(r"\b(?:[0-9a-f]{1,4}:){4,7}[0-9a-f]{0,4}\b", re.IGNORECASE)
 EMAIL = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.]+\b")
 # Keep the filename, drop the directory tree it sits in.
 # Media directories routinely contain brackets, ampersands and punctuation

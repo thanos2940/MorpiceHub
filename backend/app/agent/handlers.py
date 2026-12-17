@@ -17,7 +17,7 @@ import logging
 import re
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlmodel import Session, col, desc, select
@@ -426,13 +426,13 @@ def _format_unix_iso(raw: Any) -> str | None:
         return None
     if isinstance(raw, (int, float)):
         try:
-            return datetime.fromtimestamp(float(raw), tz=timezone.utc).isoformat()
+            return datetime.fromtimestamp(float(raw), tz=UTC).isoformat()
         except (OSError, OverflowError, ValueError):
             return None
     text = str(raw).strip()
     if text.isdigit():
         try:
-            return datetime.fromtimestamp(float(text), tz=timezone.utc).isoformat()
+            return datetime.fromtimestamp(float(text), tz=UTC).isoformat()
         except (OSError, OverflowError, ValueError):
             return text
     return text or None
