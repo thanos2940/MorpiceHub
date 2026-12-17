@@ -167,6 +167,38 @@ async def test_notify_user_survives_a_network_error(viewer: User, db: Session):
     assert await push.notify_user(viewer.id, "t", "b") == 0
 
 
+async def test_deliver_uses_structured_timeout(monkeypatch: pytest.MonkeyPatch):
+    from app.integrations.base import DEFAULT_CONNECT_TIMEOUT
+
+    recorded_timeouts: list[object] = []
+
+    class _StubClient:
+        async def post(self, _url: str, **kwargs) -> httpx.Response:
+            recorded_timeouts.append(kwargs.get("timeout"))
+            return httpx.Response(201)
+
+    async def fake_get_client():
+        return _StubClient()
+
+    monkeypatch.setattr(push, "get_http_client", fake_get_client)
+
+    body = _subscription_body("https://fcm.googleapis.com/fcm/send/timeout-check")
+    sub = PushSubscription(
+        user_id=1,
+        endpoint=body["endpoint"],
+        p256dh=body["keys"]["p256dh"],
+        auth=body["keys"]["auth"],
+    )
+    status_code, detail = await push._deliver(sub, {"title": "Hi", "body": "Test"})
+    assert status_code == 201
+    assert detail == ""
+    assert len(recorded_timeouts) == 1
+    timeout = recorded_timeouts[0]
+    assert isinstance(timeout, httpx.Timeout)
+    assert timeout.read == 15.0
+    assert timeout.connect == DEFAULT_CONNECT_TIMEOUT
+
+
 async def test_has_greek_subtitles_checks_seasons_for_series(monkeypatch: pytest.MonkeyPatch):
     from app.integrations.omnisub import omnisub
 
