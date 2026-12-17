@@ -104,4 +104,52 @@ test("useModalDialog uses a shared stack and clears #root inert before restoring
     clearInertIdx < restoreFocusIdx,
     "Cleanup must clear #root inert before calling restoreFocusRef.current.focus()",
   );
+
+  // Disabled and hidden form controls must be excluded from focus trapping.
+  assert.match(src, /textarea:not\(\[disabled\]\)/);
+  assert.match(src, /input:not\(\[disabled\]\):not\(\[type="hidden"\]\)/);
+  assert.match(src, /select:not\(\[disabled\]\)/);
+
+  // Disconnected trigger restoration must fall back to #main-content.
+  assert.match(src, /restoreFocusRef\.current\?\.isConnected/);
+  assert.match(src, /document\.getElementById\("main-content"\)/);
+});
+
+test("scroll helper switches smooth to auto when prefers-reduced-motion: reduce matches", async () => {
+  const prevWindow = globalThis.window;
+  try {
+    const scrollMod = await server.ssrLoadModule("./src/utils/scroll.ts");
+
+    let reduced = false;
+    globalThis.window = {
+      matchMedia: (query) => ({
+        matches: query === "(prefers-reduced-motion: reduce)" && reduced,
+      }),
+    };
+
+    assert.equal(scrollMod.getScrollBehavior("smooth"), "smooth");
+    const calls = [];
+    const fakeEl = {
+      scrollTo: (opts) => calls.push(["scrollTo", opts]),
+      scrollIntoView: (opts) => calls.push(["scrollIntoView", opts]),
+    };
+    scrollMod.scrollElementTo(fakeEl, { top: 0 });
+    scrollMod.scrollElementIntoView(fakeEl, { block: "center" });
+    assert.deepEqual(calls, [
+      ["scrollTo", { top: 0, behavior: "smooth" }],
+      ["scrollIntoView", { block: "center", behavior: "smooth" }],
+    ]);
+
+    reduced = true;
+    calls.length = 0;
+    assert.equal(scrollMod.getScrollBehavior("smooth"), "auto");
+    scrollMod.scrollElementTo(fakeEl, { top: 120 });
+    scrollMod.scrollElementIntoView(fakeEl, { block: "center" });
+    assert.deepEqual(calls, [
+      ["scrollTo", { top: 120, behavior: "auto" }],
+      ["scrollIntoView", { block: "center", behavior: "auto" }],
+    ]);
+  } finally {
+    globalThis.window = prevWindow;
+  }
 });

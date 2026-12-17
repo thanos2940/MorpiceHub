@@ -24,10 +24,12 @@ import { usePolling } from "../hooks/usePolling";
 import { announceTabReselect } from "../hooks/useTabReselect";
 import { setOwnerNameVariable } from "../i18n";
 import { syncPush } from "../utils/push";
+import { scrollElementTo } from "../utils/scroll";
 import { Ambient } from "./Ambient";
 import { Avatar } from "./Avatar";
 import { BookIcon, BookmarkIcon, ChatIcon, ServerIcon, ShieldIcon, SubtitlesIcon } from "./Icons";
 import { SidebarSlotProvider } from "./SidebarSlot";
+import { SkipToContentLink } from "./SkipToContentLink";
 
 type Tab = {
   to: string;
@@ -165,7 +167,7 @@ export default function Layout({ children }: { children: ReactNode }) {
   const onTabClick = (to: string) => (event: MouseEvent<HTMLAnchorElement>) => {
     if (location.pathname !== to) return;
     event.preventDefault();
-    mainRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+    scrollElementTo(mainRef.current, { top: 0 });
     announceTabReselect(to);
   };
 
@@ -177,16 +179,7 @@ export default function Layout({ children }: { children: ReactNode }) {
       style={{ paddingLeft: "var(--safe-left)", paddingRight: "var(--safe-right)" }}
     >
       <Ambient />
-      <a
-        href="#main-content"
-        onClick={(event) => {
-          event.preventDefault();
-          mainRef.current?.focus();
-        }}
-        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-[80] focus:rounded-full focus:bg-accent focus:px-4 focus:py-2.5 focus:text-subhead focus:font-semibold focus:text-accent-on focus:shadow-lg"
-      >
-        {t("nav.skipToContent")}
-      </a>
+      <SkipToContentLink targetRef={mainRef} />
       {/* ---------------------------------------------------------------
           Desktop sidebar. Replaces the tab bar from `lg` up: a bottom bar is
           a thumb pattern, and on a mouse-driven screen it puts navigation as

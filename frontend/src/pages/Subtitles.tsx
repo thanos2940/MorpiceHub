@@ -47,6 +47,7 @@ import { Toast, type ToastData } from "../components/Toast";
 import { usePolling } from "../hooks/usePolling";
 import { useSwipeBack } from "../hooks/useSwipeBack";
 import { useTabReselect } from "../hooks/useTabReselect";
+import { scrollElementIntoView } from "../utils/scroll";
 
 // A request in flight moves every few minutes per episode; nothing moving
 // means the list only changes when the user acts.
@@ -1287,7 +1288,7 @@ export default function SubtitlesPage() {
                     type="button"
                     onClick={() => {
                       searchInputRef.current?.focus();
-                      searchInputRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+                      scrollElementIntoView(searchInputRef.current, { block: "center" });
                     }}
                     className="btn btn-filled"
                   >
@@ -1479,12 +1480,14 @@ function SeasonRow({
         onClick={onOpen}
         className={`row row-press flex-1 ${selectable ? "pl-1" : ""}`}
       >
-        <div className="min-w-0 flex-1">
-          <p className="text-body text-label">{t("subtitles.season", { season: season.season })}</p>
-          <p className="mt-0.5 text-footnote text-label-2">
+        <span className="block min-w-0 flex-1">
+          <span className="block text-body text-label">
+            {t("subtitles.season", { season: season.season })}
+          </span>
+          <span className="mt-0.5 block text-footnote text-label-2">
             {t("subtitles.seasonHave", { have: season.with_subtitle, downloaded: season.downloaded })}
-          </p>
-        </div>
+          </span>
+        </span>
         {missing > 0 ? (
           <span className={`tag ${WAITING_TONE}`}>{t("subtitles.seasonMissing", { count: missing })}</span>
         ) : (
@@ -1543,11 +1546,11 @@ const EpisodeRow = memo(function EpisodeRow({
           {checked && <CheckIcon className="h-3.5 w-3.5 [stroke-width:3]" />}
         </span>
       )}
-      <div className="min-w-0 flex-1">
-        {label && <p className="font-mono text-footnote text-label-2">{label}</p>}
-        <p className="truncate text-body text-label">{episode.title}</p>
-        {note && <p className="mt-0.5 text-footnote text-label-2">{note}</p>}
-      </div>
+      <span className="block min-w-0 flex-1">
+        {label && <span className="block font-mono text-footnote text-label-2">{label}</span>}
+        <span className="block truncate text-body text-label">{episode.title}</span>
+        {note && <span className="mt-0.5 block text-footnote text-label-2">{note}</span>}
+      </span>
       <StateBadge state={episode.state} />
     </>
   );

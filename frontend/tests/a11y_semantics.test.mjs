@@ -12,13 +12,18 @@ function readSrc(relPath) {
 }
 
 test("Landmarks, skip link, and mobile Profile aria-current are wired", () => {
+  const skipLink = readSrc("components/SkipToContentLink.tsx");
+  assert.match(skipLink, /targetId\s*=\s*"main-content"/, "SkipToContentLink should default to #main-content");
+  assert.match(skipLink, /href=\{`#\$\{targetId\}`\}/, "SkipToContentLink should render an anchor targeting targetId");
+
   const layout = readSrc("components/Layout.tsx");
-  assert.match(layout, /href="#main-content"/, "Layout.tsx should render a skip-to-content link");
+  assert.match(layout, /<SkipToContentLink\b/, "Layout.tsx should render SkipToContentLink");
   assert.match(layout, /<main[\s\S]*?id="main-content"[\s\S]*?tabIndex=\{-1\}/, "Layout.tsx <main> must be focusable via #main-content");
   assert.match(layout, /aria-current=\{accountActive \? "page" : undefined\}/, "Mobile Profile NavLink must set aria-current when accountActive");
 
   const app = readSrc("App.tsx");
-  assert.match(app, /<main[\s\S]*?id="main-content"/, "Signed-out App routes must render inside a <main> landmark");
+  assert.match(app, /<SkipToContentLink\b/, "Signed-out App routes must render SkipToContentLink");
+  assert.match(app, /<main[\s\S]*?id="main-content"[\s\S]*?tabIndex=\{-1\}/, "Signed-out App routes must render focusable <main id=\"main-content\" tabIndex={-1}>");
 });
 
 test("Discord escalation textarea has an explicit associated label", () => {
@@ -112,4 +117,98 @@ test("Status indicators pair non-color icons with localized screen-reader text i
   ]) {
     assert.ok(i18n.includes(token), `i18n.ts must contain bilingual string: ${token}`);
   }
+});
+
+test("Zero raw behavior: smooth literals remain in frontend/src and scroll helper is used", () => {
+  function walk(dir) {
+    const files = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        files.push(...walk(full));
+      } else if (/\.(ts|tsx)$/.test(entry.name)) {
+        files.push(full);
+      }
+    }
+    return files;
+  }
+
+  for (const file of walk(srcDir)) {
+    const content = fs.readFileSync(file, "utf8");
+    assert.doesNotMatch(
+      content,
+      /behavior:\s*["']smooth["']/,
+      `${path.relative(srcDir, file)} must use utils/scroll.ts instead of raw behavior: "smooth"`,
+    );
+  }
+
+  assert.match(readSrc("components/Layout.tsx"), /scrollElementTo\(/);
+  assert.match(readSrc("pages/Chat.tsx"), /scrollElementTo\(/);
+  assert.match(readSrc("pages/Subtitles.tsx"), /scrollElementIntoView\(/);
+});
+
+test("ChatHistorySidebar and ChatHistorySheet expose aria-current and touch-safe delete control", () => {
+  const chat = readSrc("pages/Chat.tsx");
+  const sidebarStart = chat.indexOf("export const ChatHistorySidebar");
+  const sheetStart = chat.indexOf("export const ChatHistorySheet");
+  assert.ok(sidebarStart !== -1 && sheetStart !== -1 && sidebarStart < sheetStart);
+
+  const sidebarSrc = chat.slice(sidebarStart, sheetStart);
+  const sheetSrc = chat.slice(sheetStart, sheetStart + 4500);
+
+  assert.match(
+    sidebarSrc,
+    /aria-current=\{current \? "(?:true|page)" : undefined\}/,
+    "ChatHistorySidebar active conversation button must set aria-current",
+  );
+  assert.match(
+    sidebarSrc,
+    /hit-44[\s\S]*?\[@media\(hover:none\)\]:opacity-100/,
+    "ChatHistorySidebar delete button must use .hit-44 and remain visible on hover-none touch devices",
+  );
+  assert.match(
+    sheetSrc,
+    /aria-current=\{current \? "(?:true|page)" : undefined\}/,
+    "ChatHistorySheet active conversation button must set aria-current",
+  );
+});
+
+test("Subtitles SeasonRow and EpisodeRow buttons contain only phrasing content", () => {
+  const subtitles = readSrc("pages/Subtitles.tsx");
+  const seasonStart = subtitles.indexOf("function SeasonRow(");
+  const episodeStart = subtitles.indexOf("const EpisodeRow = memo(");
+  const waitNoteStart = subtitles.indexOf("function WaitNote(");
+  assert.ok(seasonStart !== -1 && episodeStart !== -1 && waitNoteStart !== -1);
+
+  const seasonSrc = subtitles.slice(seasonStart, episodeStart);
+  const episodeSrc = subtitles.slice(episodeStart, waitNoteStart);
+
+  // Extract SeasonRow's row button (second button, after optional checkbox button)
+  const seasonButtons = [...seasonSrc.matchAll(/<button\b[\s\S]*?<\/button>/g)].map((m) => m[0]);
+  assert.ok(seasonButtons.length >= 1);
+  for (const btn of seasonButtons) {
+    assert.doesNotMatch(btn, /<(?:div|p)\b/, "SeasonRow <button> must not contain block <div> or <p>");
+  }
+
+  // Extract EpisodeRow's shared body rendered inside <button>
+  const bodyMatch = episodeSrc.match(/const body = \(([\s\S]*?)\);/);
+  assert.ok(bodyMatch, "EpisodeRow must define body");
+  assert.doesNotMatch(
+    bodyMatch[1],
+    /<(?:div|p)\b/,
+    "EpisodeRow button body must not contain block <div> or <p>",
+  );
+});
+
+test("Admin degraded-service banner button meets 44px touch target floor", () => {
+  const admin = readSrc("pages/Admin.tsx");
+  const bannerBtnMatch = admin.match(
+    /<button[\s\S]*?onClick=\{\(\) => selectTab\("integrations"\)\}[\s\S]*?<\/button>/,
+  );
+  assert.ok(bannerBtnMatch, "Admin.tsx must render the degraded-service banner button");
+  assert.match(
+    bannerBtnMatch[0],
+    /\b(?:hit-44|min-h-\[44px\])\b/,
+    "Admin degraded-service banner button must include hit-44 or min-h-[44px]",
+  );
 });

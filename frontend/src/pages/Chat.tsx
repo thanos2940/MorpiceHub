@@ -35,6 +35,7 @@ import {
 } from "../api";
 import { useAppConfig } from "../appConfig";
 import { useAuth } from "../auth";
+import { scrollElementTo } from "../utils/scroll";
 import { localizeStreamTitle } from "../utils/statusMappers";
 import {
   AlertIcon,
@@ -839,7 +840,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         autoFollowRef.current = true;
         nearBottomRef.current = true;
         programmaticScrollUntilRef.current = performance.now() + 480;
-        el.scrollTo({ top: scrollHeight, behavior: "smooth" });
+        scrollElementTo(el, { top: scrollHeight });
         setShowJumpToLatest((prev) => (prev ? false : prev));
       } else if (autoFollowRef.current) {
         nearBottomRef.current = true;
@@ -848,10 +849,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           el.scrollTop = scrollHeight;
           lastScrollTopRef.current = el.scrollTop;
         } else {
-          el.scrollTo({
-            top: scrollHeight,
-            behavior: "smooth",
-          });
+          scrollElementTo(el, { top: scrollHeight });
         }
       }
     });
@@ -951,7 +949,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     if (messagesRef.current.length > 0 || loadingConversationRef.current) {
       startNewChat();
     } else {
-      scrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+      scrollElementTo(scrollRef.current, { top: 0 });
     }
   });
 
@@ -959,7 +957,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     const el = scrollRef.current;
     if (!el) return;
     nearBottomRef.current = true;
-    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    scrollElementTo(el, { top: el.scrollHeight });
     setShowJumpToLatest(false);
   }, []);
 
@@ -1721,7 +1719,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     }
   }, []);
   const handleLandingBlur = useCallback(() => {
-    scrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+    scrollElementTo(scrollRef.current, { top: 0 });
   }, []);
   const handleComposerSubmit = useCallback(
     (text: string) => {
@@ -2443,34 +2441,38 @@ export const ChatHistorySidebar = memo(function ChatHistorySidebar({
               })}
             </p>
           ) : (
-            history.map((conversation) => (
-              <div
-                key={conversation.id}
-                className={[
-                  "group flex items-center gap-1 rounded-xl pr-1 transition-colors",
-                  conversationId === conversation.id
-                    ? "bg-fill-2 text-label"
-                    : "text-label-2 hover:bg-fill hover:text-label",
-                ].join(" ")}
-              >
-                <button
-                  type="button"
-                  onClick={() => onOpenConversation(conversation.id)}
-                  className="min-w-0 flex-1 truncate px-3 py-2.5 text-left text-subhead"
-                  title={conversation.title}
+            history.map((conversation) => {
+              const current = conversationId === conversation.id;
+              return (
+                <div
+                  key={conversation.id}
+                  className={[
+                    "group flex items-center gap-1 rounded-xl pr-1 transition-colors",
+                    current
+                      ? "bg-fill-2 text-label"
+                      : "text-label-2 hover:bg-fill hover:text-label",
+                  ].join(" ")}
                 >
-                  {conversation.title}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onRemoveConversation(conversation.id)}
-                  className="shrink-0 rounded-lg p-2 text-label-3 opacity-0 transition-all hover:text-danger focus-visible:opacity-100 group-hover:opacity-100"
-                  aria-label={`${t("chat.delete", { defaultValue: lang === "el" ? "Διαγραφή" : "Delete" })} ${conversation.title}`}
-                >
-                  <TrashIcon className="h-4 w-4" />
-                </button>
-              </div>
-            ))
+                  <button
+                    type="button"
+                    aria-current={current ? "true" : undefined}
+                    onClick={() => onOpenConversation(conversation.id)}
+                    className="min-w-0 flex-1 truncate px-3 py-2.5 text-left text-subhead"
+                    title={conversation.title}
+                  >
+                    {conversation.title}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onRemoveConversation(conversation.id)}
+                    className="hit-44 shrink-0 rounded-lg p-2 text-label-3 opacity-0 transition-all hover:text-danger focus-visible:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100"
+                    aria-label={`${t("chat.delete", { defaultValue: lang === "el" ? "Διαγραφή" : "Delete" })} ${conversation.title}`}
+                  >
+                    <TrashIcon className="h-4 w-4" />
+                  </button>
+                </div>
+              );
+            })
           )}
         </div>
       </div>
@@ -2558,6 +2560,7 @@ export const ChatHistorySheet = memo(function ChatHistorySheet({
                   >
                     <button
                       type="button"
+                      aria-current={current ? "true" : undefined}
                       onClick={() => {
                         onClose();
                         onOpenConversation(conversation.id);
