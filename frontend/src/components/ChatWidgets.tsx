@@ -11,7 +11,12 @@ import {
   type StuckReason,
 } from "../api";
 import { useAppConfig } from "../appConfig";
-import { humanEtaLabel, isGreekSubtitleTrack } from "../utils/media";
+import {
+  getActiveDownloadSpeed,
+  humanEtaLabel,
+  isGreekSubtitleTrack,
+  isIdleDownloadState,
+} from "../utils/media";
 import {
   mergeEscalationState,
   sliceWidgetItems,
@@ -270,12 +275,29 @@ function MediaStatusWidget({
       ? getStuckCopy(dl.stuck_reason as StuckReason | null | undefined, dl.stuck_explanation).blurb
       : null;
   const pct = dl ? Math.max(0, Math.min(100, Number(dl.progress_percent || 0))) : 0;
+  const isIdleDl = Boolean(
+    dl &&
+      isIdleDownloadState({
+        progress: dl.progress_percent,
+        speed: dl.speed,
+        stuck: dl.stuck,
+      }),
+  );
+  const activeSpeed = dl ? getActiveDownloadSpeed(dl.speed) : null;
 
   let statusTagClass = "tag-gray";
   let statusLabel = t("chat.widgets.statusNotOnServer");
   if (dl) {
-    statusTagClass = dl.stuck ? "tag-amber" : "tag-orange";
-    statusLabel = dl.stuck ? t("chat.widgets.stuckLabel") : t("chat.widgets.statusDownloading");
+    if (dl.stuck) {
+      statusTagClass = "tag-amber";
+      statusLabel = t("chat.widgets.stuckLabel");
+    } else if (isIdleDl) {
+      statusTagClass = "tag-gray";
+      statusLabel = t("requests.waitingToStart");
+    } else {
+      statusTagClass = "tag-orange";
+      statusLabel = t("chat.widgets.statusDownloading");
+    }
   } else if (widget.on_server) {
     statusTagClass = "tag-green";
     statusLabel = t("chat.widgets.statusAvailable");
@@ -307,7 +329,7 @@ function MediaStatusWidget({
 
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
             <span className={`tag ${statusTagClass}`}>
-              {isDownloading && !dl?.stuck && (
+              {isDownloading && !dl?.stuck && !isIdleDl && (
                 <span
                   aria-hidden="true"
                   className="dot-live h-1.5 w-1.5 rounded-full bg-current"
@@ -326,8 +348,14 @@ function MediaStatusWidget({
         <div className="mt-3.5">
           <div className="flex items-baseline justify-between gap-3 text-footnote">
             <span className="min-w-0 truncate text-label-2">
-              {eta ? t("now.timeLeft", { time: eta }) : dlStateLabel}
-              {dl.speed && <span className="tabular-nums text-label-3"> · {dl.speed}</span>}
+              {isIdleDl
+                ? t("requests.waitingForDownload")
+                : eta
+                  ? t("now.timeLeft", { time: eta })
+                  : dlStateLabel}
+              {activeSpeed && (
+                <span className="tabular-nums text-label-3"> · {activeSpeed}</span>
+              )}
             </span>
             <span className="shrink-0 font-semibold tabular-nums text-label">
               {Math.round(pct)}%
@@ -731,6 +759,7 @@ function DownloadsWidget({
   const { owner_name: ownerName } = useAppConfig();
   const getStuckCopy = useStuckCopy();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
+  const totalSpeed = getActiveDownloadSpeed(widget.total_download_speed);
 
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
@@ -741,9 +770,9 @@ function DownloadsWidget({
           </span>
           <h2 className="text-body font-semibold text-label">{t("chat.widgets.downloadsTitle")}</h2>
         </div>
-        {widget.total_download_speed && (
+        {totalSpeed && (
           <span className="tag tag-gray tabular-nums">
-            {t("chat.widgets.totalSpeed", { speed: widget.total_download_speed })}
+            {t("chat.widgets.totalSpeed", { speed: totalSpeed })}
           </span>
         )}
       </div>
@@ -752,6 +781,7 @@ function DownloadsWidget({
         {widget.items.map((item, idx) => {
           const pct = Math.max(0, Math.min(100, Number(item.progress_percent || 0)));
           const eta = item.eta ? humanEtaLabel(item.eta, lang) : null;
+          const activeSpeed = getActiveDownloadSpeed(item.speed);
           const stateLabel = localizeDownloadState(item.state, t);
           const stuckBlurb =
             item.stuck || item.stuck_reason || item.stuck_explanation
@@ -776,7 +806,7 @@ function DownloadsWidget({
 
               <div className="mt-1.5 flex items-baseline justify-between gap-3 text-footnote">
                 <span className="min-w-0 truncate text-label-2">
-                  {[eta ? t("now.timeLeft", { time: eta }) : null, item.speed]
+                  {[eta ? t("now.timeLeft", { time: eta }) : null, activeSpeed]
                     .filter(Boolean)
                     .join(" · ") || stateLabel}
                 </span>

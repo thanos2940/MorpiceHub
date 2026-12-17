@@ -5,7 +5,7 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useAuth } from "../auth";
 import { usePolling } from "../hooks/usePolling";
 import { useAppConfig } from "../appConfig";
-import { humanEtaLabel } from "../utils/media";
+import { getActiveDownloadSpeed, humanEtaLabel, isIdleDownloadSpeed } from "../utils/media";
 
 import {
   api,
@@ -138,18 +138,6 @@ export function matchSubtitleStatusForCard(
     }
   }
   return hasDone ? "available" : null;
-}
-
-function isIdleDownloadSpeed(speed: string | number | null | undefined): boolean {
-  if (speed == null) return true;
-  if (typeof speed === "number") return !Number.isFinite(speed) || speed <= 0;
-  const trimmed = speed.trim();
-  if (!trimmed) return true;
-  const match = trimmed.match(/^([+-]?\d+(?:\.\d+)?)/);
-  if (match) {
-    return Number(match[1]) <= 0;
-  }
-  return false;
 }
 
 /** A download that has not moved yet: 0% and no transfer speed ("Waiting to start"). */
@@ -1594,6 +1582,7 @@ const RequestCard = memo(function RequestCard({
   const isQueued = item.status === "queued";
   const showUnmonitoredNote = item.monitored === false && !isCompleted && !isCancelled;
   const eta = humanEtaLabel(item.eta, lang);
+  const activeSpeed = getActiveDownloadSpeed(item.download_speed);
   const progress = Math.max(0, Math.min(100, Number(item.progress || 0)));
   const showSyncingHint = !item.in_library && !isCompleted && !isCancelled && !item.held_reason;
   const showSubtitlesAction =
@@ -1713,8 +1702,8 @@ const RequestCard = memo(function RequestCard({
                 : eta
                   ? t("now.timeLeft", { time: eta })
                   : t("requests.status.downloading")}
-              {item.download_speed && (
-                <span className="tabular-nums text-label-3"> · {item.download_speed}</span>
+              {activeSpeed && (
+                <span className="tabular-nums text-label-3"> · {activeSpeed}</span>
               )}
             </span>
             <span className="shrink-0 font-semibold tabular-nums text-label">

@@ -9,9 +9,14 @@ const server = await createServer({
   appType: "custom",
   logLevel: "silent",
 });
-const { isGreekSubtitleTrack, parseOptions, stripDiacritics } = await server.ssrLoadModule(
-  "./src/utils/media.ts",
-);
+const {
+  getActiveDownloadSpeed,
+  isGreekSubtitleTrack,
+  isIdleDownloadSpeed,
+  isIdleDownloadState,
+  parseOptions,
+  stripDiacritics,
+} = await server.ssrLoadModule("./src/utils/media.ts");
 const { classifyOptionIntent, isOtherOption, matchesOwnerOption, resolveEscalationPrompt } =
   await server.ssrLoadModule("./src/utils/chatOptions.ts");
 const {
@@ -273,4 +278,53 @@ test("sliceWidgetItems previews up to 8 items and expands all items when toggled
   assert.equal(expanded.visibleItems.length, 25);
   assert.equal(expanded.hiddenCount, 0);
   assert.equal(expanded.hasOverflow, true);
+});
+
+test("isIdleDownloadSpeed treats zero, negative, empty, null, and invalid speeds as idle", () => {
+  assert.equal(isIdleDownloadSpeed("0 B/s"), true);
+  assert.equal(isIdleDownloadSpeed("0.0 KB/s"), true);
+  assert.equal(isIdleDownloadSpeed("0.00 MB/s"), true);
+  assert.equal(isIdleDownloadSpeed("  0 B/s  "), true);
+  assert.equal(isIdleDownloadSpeed("-1.5 KB/s"), true);
+  assert.equal(isIdleDownloadSpeed(0), true);
+  assert.equal(isIdleDownloadSpeed(-10), true);
+  assert.equal(isIdleDownloadSpeed(Number.NaN), true);
+  assert.equal(isIdleDownloadSpeed(null), true);
+  assert.equal(isIdleDownloadSpeed(undefined), true);
+  assert.equal(isIdleDownloadSpeed(""), true);
+  assert.equal(isIdleDownloadSpeed("   "), true);
+
+  assert.equal(isIdleDownloadSpeed("1 B/s"), false);
+  assert.equal(isIdleDownloadSpeed("0.5 MB/s"), false);
+  assert.equal(isIdleDownloadSpeed("  12.4 MB/s  "), false);
+  assert.equal(isIdleDownloadSpeed(512), false);
+});
+
+test("getActiveDownloadSpeed returns trimmed positive speeds and null for zero or missing values", () => {
+  assert.equal(getActiveDownloadSpeed("0 B/s"), null);
+  assert.equal(getActiveDownloadSpeed("0.0 KB/s"), null);
+  assert.equal(getActiveDownloadSpeed("   "), null);
+  assert.equal(getActiveDownloadSpeed(0), null);
+  assert.equal(getActiveDownloadSpeed(null), null);
+  assert.equal(getActiveDownloadSpeed(undefined), null);
+
+  assert.equal(getActiveDownloadSpeed("4.2 MB/s"), "4.2 MB/s");
+  assert.equal(getActiveDownloadSpeed("  850 KB/s  "), "850 KB/s");
+});
+
+test("isIdleDownloadState detects 0% non-stuck idle downloads without overriding stuck or mid-transfer states", () => {
+  assert.equal(isIdleDownloadState({ progress: 0, speed: "0 B/s", stuck: false }), true);
+  assert.equal(isIdleDownloadState({ progress: 0, speed: "0.0 KB/s" }), true);
+  assert.equal(isIdleDownloadState({ progress: 0, speed: 0, stuck: false }), true);
+  assert.equal(isIdleDownloadState({ progress: 0, speed: null, stuck: false }), true);
+
+  // Stuck downloads at 0% must keep the stuck badge instead of switching to idle
+  assert.equal(isIdleDownloadState({ progress: 0, speed: "0 B/s", stuck: true }), false);
+
+  // Stalled mid-transfer downloads (progress > 0) are not idle
+  assert.equal(isIdleDownloadState({ progress: 25, speed: "0 B/s", stuck: false }), false);
+
+  // Actively transferring downloads are not idle even at 0%
+  assert.equal(isIdleDownloadState({ progress: 0, speed: "1.2 MB/s", stuck: false }), false);
+  assert.equal(isIdleDownloadState({ progress: 42, speed: "5.8 MB/s", stuck: false }), false);
 });
