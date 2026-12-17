@@ -602,7 +602,6 @@ async def run_turn(
     image: dict[str, str] | None = None,
 ) -> AsyncIterator[dict]:
     """Drive one user turn to completion, yielding SSE-shaped events."""
-    session = ctx.session
     if conversation is None:
         conversation = Conversation(user_id=ctx.user.id or 0)
     system_instruction = build_system_instruction(ctx.user)
@@ -618,25 +617,34 @@ async def run_turn(
     else:
         persisted_content = user_input
 
+    prev_pending_user_message = ctx.pending_user_message
+    ctx.pending_user_message = persisted_content if persist_user_message else None
+
     user_msg_created_at = utcnow()
     persisted_user_msg_id: int | None = None
     conversation_committed = conversation.id is not None
     user_msg_added = False
     rate_limit_added = False
 
+    def _persist_conversation(s: Session) -> None:
+        if conversation.id is None or s is ctx.session:
+            s.add(conversation)
+        else:
+            s.merge(conversation)
+
     def _materialize_turn_state(
-        *, commit: bool = False, include_rate_limit: bool = False
+        s: Session, *, commit: bool = False, include_rate_limit: bool = False
     ) -> None:
         nonlocal persisted_user_msg_id, conversation_committed, user_msg_added, rate_limit_added
         if conversation.id is None:
             if persist_user_message and conversation.title == "New conversation":
                 conversation.title = persisted_content[:60]
-            session.add(conversation)
-            session.flush()
+            s.add(conversation)
+            s.flush()
             ctx.conversation_id = conversation.id
         elif persist_user_message and conversation.title == "New conversation":
             conversation.title = persisted_content[:60]
-            session.add(conversation)
+            _persist_conversation(s)
 
         if persist_user_message and not user_msg_added:
             user_msg = Message(
@@ -645,19 +653,20 @@ async def run_turn(
                 content=persisted_content,
                 created_at=user_msg_created_at,
             )
-            session.add(user_msg)
-            session.flush()
+            s.add(user_msg)
+            s.flush()
             persisted_user_msg_id = user_msg.id
             user_msg_added = True
+            ctx.pending_user_message = None
 
         if include_rate_limit and record_rate_limit and not rate_limit_added:
-            record_usage(session, ctx.user, commit=False)
+            record_usage(s, ctx.user, commit=False)
             rate_limit_added = True
 
         if commit:
             conversation.updated_at = utcnow()
-            session.add(conversation)
-            session.commit()
+            _persist_conversation(s)
+            s.commit()
             conversation_committed = True
 
     prompt_text = clean_user_text or (
@@ -707,15 +716,17 @@ async def run_turn(
 
     # When interaction state was reset (e.g. after a mid-turn abort or stale
     # interaction), replay recent DB history including confirmation outcomes.
-    if not conversation.gemini_interaction_id and _has_synced_history(
-        session, conversation.id, exclude_message_id=persisted_user_msg_id
-    ):
-        current_input = _build_stale_retry_input(
-            session,
-            conversation.id,
-            base_input,
-            exclude_message_id=persisted_user_msg_id,
-        )
+    if not conversation.gemini_interaction_id and conversation.id:
+        with ctx.db_session() as s:
+            if _has_synced_history(
+                s, conversation.id, exclude_message_id=persisted_user_msg_id
+            ):
+                current_input = _build_stale_retry_input(
+                    s,
+                    conversation.id,
+                    base_input,
+                    exclude_message_id=persisted_user_msg_id,
+                )
 
     collected_text: list[str] = []
     collected_widgets: list[dict] = []
@@ -737,36 +748,37 @@ async def run_turn(
     round_index = 0
 
     def _build_fallback_input() -> list[dict]:
-        if round_index == 0:
-            # Seed with the bare prompt: queued confirmation deltas are already
-            # in the DB transcript this rebuilds from.
+        with ctx.db_session() as s:
+            if round_index == 0:
+                # Seed with the bare prompt: queued confirmation deltas are already
+                # in the DB transcript this rebuilds from.
+                return _build_stale_retry_input(
+                    s,
+                    conversation.id,
+                    base_input,
+                    exclude_message_id=persisted_user_msg_id,
+                )
+            retry_image = image
+            retry_image_notice: str | None = None
+            if (
+                image is not None
+                and _decoded_base64_size(image.get("data", "")) > MAX_RETRY_IMAGE_BYTES
+            ):
+                retry_image = None
+                retry_image_notice = _RETRY_IMAGE_OMITTED_NOTICE
             return _build_stale_retry_input(
-                session,
+                s,
                 conversation.id,
-                base_input,
-                exclude_message_id=persisted_user_msg_id,
+                turn_tool_results or current_input,
+                exclude_message_id=None,
+                fallback_prompt=(
+                    prompt_text
+                    if (persisted_user_msg_id is None or not conversation.id)
+                    else None
+                ),
+                image=retry_image,
+                image_notice=retry_image_notice,
             )
-        retry_image = image
-        retry_image_notice: str | None = None
-        if (
-            image is not None
-            and _decoded_base64_size(image.get("data", "")) > MAX_RETRY_IMAGE_BYTES
-        ):
-            retry_image = None
-            retry_image_notice = _RETRY_IMAGE_OMITTED_NOTICE
-        return _build_stale_retry_input(
-            session,
-            conversation.id,
-            turn_tool_results or current_input,
-            exclude_message_id=None,
-            fallback_prompt=(
-                prompt_text
-                if (persisted_user_msg_id is None or not conversation.id)
-                else None
-            ),
-            image=retry_image,
-            image_notice=retry_image_notice,
-        )
 
     try:
         while round_index < MAX_TOOL_ROUNDS:
@@ -822,7 +834,8 @@ async def run_turn(
                         if event.text == "stale_interaction"
                         else event.text
                     )
-                    session.rollback()
+                    if ctx.session is not None:
+                        ctx.session.rollback()
                     turn_finished = True
                     yield {"type": "error", "code": err_code}
                     return
@@ -849,7 +862,8 @@ async def run_turn(
                 break
 
             if result is None:
-                session.rollback()
+                if ctx.session is not None:
+                    ctx.session.rollback()
                 turn_finished = True
                 yield {"type": "error", "code": "assistant_error"}
                 return
@@ -919,9 +933,6 @@ async def run_turn(
                 call_outputs[idx] = await _dispatch(
                     ctx, calls[idx].name, calls[idx].arguments
                 )
-
-            if serial_indices:
-                _materialize_turn_state(commit=False)
 
             for idx in serial_indices:
                 call_outputs[idx] = await _dispatch(
@@ -1064,7 +1075,8 @@ async def run_turn(
                     _clear_interaction_state(conversation)
                     wrap_result = None
                 else:
-                    session.rollback()
+                    if ctx.session is not None:
+                        ctx.session.rollback()
                     turn_finished = True
                     yield {"type": "error", "code": "assistant_error"}
                     return
@@ -1115,8 +1127,6 @@ async def run_turn(
         if emitted_options:
             yield {"type": "options", "options": emitted_options}
 
-        _materialize_turn_state(commit=False, include_rate_limit=True)
-
         text = "".join(collected_text).strip()
         if not (text or collected_widgets or confirmations_summary or emitted_options):
             log.warning(
@@ -1133,40 +1143,48 @@ async def run_turn(
             text = fallback
             yield {"type": "text", "text": fallback}
 
-        if text or collected_widgets or confirmations_summary or emitted_options:
-            session.add(
-                Message(
-                    conversation_id=conversation.id or 0,
-                    role=MessageRole.ASSISTANT,
-                    content=text,
-                    tool_calls_json=json.dumps(tool_trace, ensure_ascii=False)
-                    if tool_trace
-                    else None,
-                    widgets_json=json.dumps(collected_widgets, ensure_ascii=False)
-                    if collected_widgets
-                    else None,
-                    options_json=json.dumps(emitted_options, ensure_ascii=False)
-                    if emitted_options
-                    else None,
-                    confirmations_json=json.dumps(
-                        confirmations_summary, ensure_ascii=False
-                    )
-                    if confirmations_summary
-                    else None,
-                )
-            )
+        with ctx.db_session() as s:
+            _materialize_turn_state(s, commit=False, include_rate_limit=True)
 
-        if conversation_committed and conversation.id is not None:
-            with session.no_autoflush:
-                session.refresh(conversation, attribute_names=["pending_deltas_json"])
-        clear_pending_confirmation_deltas(
-            conversation,
-            consumed_delta_ids,
-            drop_unidentified=consumed_unidentified_deltas,
-        )
-        conversation.updated_at = utcnow()
-        session.add(conversation)
-        session.commit()
+            if text or collected_widgets or confirmations_summary or emitted_options:
+                s.add(
+                    Message(
+                        conversation_id=conversation.id or 0,
+                        role=MessageRole.ASSISTANT,
+                        content=text,
+                        tool_calls_json=json.dumps(tool_trace, ensure_ascii=False)
+                        if tool_trace
+                        else None,
+                        widgets_json=json.dumps(collected_widgets, ensure_ascii=False)
+                        if collected_widgets
+                        else None,
+                        options_json=json.dumps(emitted_options, ensure_ascii=False)
+                        if emitted_options
+                        else None,
+                        confirmations_json=json.dumps(
+                            confirmations_summary, ensure_ascii=False
+                        )
+                        if confirmations_summary
+                        else None,
+                    )
+                )
+
+            if conversation_committed and conversation.id is not None:
+                if s is ctx.session:
+                    with s.no_autoflush:
+                        s.refresh(conversation, attribute_names=["pending_deltas_json"])
+                else:
+                    db_conv = s.get(Conversation, conversation.id)
+                    if db_conv is not None:
+                        conversation.pending_deltas_json = db_conv.pending_deltas_json
+            clear_pending_confirmation_deltas(
+                conversation,
+                consumed_delta_ids,
+                drop_unidentified=consumed_unidentified_deltas,
+            )
+            conversation.updated_at = utcnow()
+            _persist_conversation(s)
+            s.commit()
         conversation_committed = True
         turn_finished = True
 
@@ -1187,6 +1205,7 @@ async def run_turn(
 
         yield {"type": "done", "conversation_id": conversation.id}
     finally:
+        ctx.pending_user_message = prev_pending_user_message
         if (
             not turn_finished
             and awaiting_function_results
@@ -1200,15 +1219,17 @@ async def run_turn(
             )
             _clear_interaction_state(conversation)
             try:
-                session.add(conversation)
-                session.commit()
+                with ctx.db_session() as s:
+                    _persist_conversation(s)
+                    s.commit()
             except Exception:
                 pass
         elif not turn_finished and not conversation_committed:
-            try:
-                session.rollback()
-            except Exception:
-                pass
+            if ctx.session is not None:
+                try:
+                    ctx.session.rollback()
+                except Exception:
+                    pass
 
 
 def _public_confirmation(confirmation: dict) -> dict:

@@ -277,6 +277,7 @@ async def stream_chat(
 
     if gemini.configured and breaker.is_open:
         retry_after = breaker.retry_after()
+        session.close()
 
         async def unavailable_generator() -> AsyncIterator[str]:
             yield _sse({"type": "error", "code": f"assistant_unavailable:{retry_after}"})
@@ -292,17 +293,21 @@ async def stream_chat(
             },
         )
 
+    # Release the dependency-scoped SQLite session back to QueuePool before
+    # entering the long-lived SSE stream.
+    session.close()
+
     async def generator() -> AsyncIterator[str]:
-        # A dedicated session: FastAPI closes dependency-scoped ones before a
-        # streaming body finishes, which would detach these ORM objects.
-        with Session(engine, expire_on_commit=False) as own_session:
-            own_user = own_session.get(User, user_id)
+        # Load detached User/Conversation snapshots in a short-lived session
+        # that closes before any Gemini, tool, or keepalive await.
+        with Session(engine, expire_on_commit=False) as init_session:
+            own_user = init_session.get(User, user_id)
             if own_user is None:
                 yield _sse({"type": "error", "code": "assistant_error"})
                 return
 
             if existing_conversation_id is not None:
-                own_conversation = own_session.get(
+                own_conversation = init_session.get(
                     Conversation, existing_conversation_id
                 )
                 if own_conversation is None:
@@ -311,61 +316,61 @@ async def stream_chat(
             else:
                 own_conversation = Conversation(user_id=own_user.id or 0)
 
-            ctx = ToolContext(
-                user=own_user,
-                session=own_session,
-                conversation_id=own_conversation.id,
-            )
+        ctx = ToolContext(
+            user=own_user,
+            session=None,
+            conversation_id=own_conversation.id,
+        )
 
-            turn_iter = run_turn(
-                ctx,
-                own_conversation,
-                payload.message,
-                record_rate_limit=True,
-                model_context=model_context,
-                image=image,
-            ).__aiter__()
-            next_task: asyncio.Task[dict] | None = asyncio.create_task(
-                turn_iter.__anext__()
-            )
-            try:
-                while next_task is not None:
-                    done, _ = await asyncio.wait(
-                        {next_task}, timeout=SSE_KEEPALIVE_SECONDS
-                    )
-                    if not done:
-                        yield ": ping\n\n"
-                        continue
-                    try:
-                        event = next_task.result()
-                    except StopAsyncIteration:
-                        next_task = None
-                        break
-                    yield _sse(event)
-                    next_task = asyncio.create_task(turn_iter.__anext__())
-            except asyncio.CancelledError:
-                raise
-            except _UNREACHABLE_ERRORS:
-                log.warning(
-                    "Chat turn unreachable for %s", own_user.username, exc_info=True
+        turn_iter = run_turn(
+            ctx,
+            own_conversation,
+            payload.message,
+            record_rate_limit=True,
+            model_context=model_context,
+            image=image,
+        ).__aiter__()
+        next_task: asyncio.Task[dict] | None = asyncio.create_task(
+            turn_iter.__anext__()
+        )
+        try:
+            while next_task is not None:
+                done, _ = await asyncio.wait(
+                    {next_task}, timeout=SSE_KEEPALIVE_SECONDS
                 )
-                yield _sse({"type": "error", "code": "assistant_unreachable"})
-            except Exception:  # never break the stream contract
-                log.exception("Chat turn failed for %s", own_user.username)
-                yield _sse({"type": "error", "code": "assistant_error"})
-            finally:
-                if next_task is not None and not next_task.done():
-                    next_task.cancel()
-                    try:
-                        await next_task
-                    except (asyncio.CancelledError, StopAsyncIteration, Exception):
-                        pass
-                aclose = getattr(turn_iter, "aclose", None)
-                if callable(aclose):
-                    try:
-                        await aclose()
-                    except Exception:
-                        pass
+                if not done:
+                    yield ": ping\n\n"
+                    continue
+                try:
+                    event = next_task.result()
+                except StopAsyncIteration:
+                    next_task = None
+                    break
+                yield _sse(event)
+                next_task = asyncio.create_task(turn_iter.__anext__())
+        except asyncio.CancelledError:
+            raise
+        except _UNREACHABLE_ERRORS:
+            log.warning(
+                "Chat turn unreachable for %s", own_user.username, exc_info=True
+            )
+            yield _sse({"type": "error", "code": "assistant_unreachable"})
+        except Exception:  # never break the stream contract
+            log.exception("Chat turn failed for %s", own_user.username)
+            yield _sse({"type": "error", "code": "assistant_error"})
+        finally:
+            if next_task is not None and not next_task.done():
+                next_task.cancel()
+                try:
+                    await next_task
+                except (asyncio.CancelledError, StopAsyncIteration, Exception):
+                    pass
+            aclose = getattr(turn_iter, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                except Exception:
+                    pass
 
     return StreamingResponse(
         generator(),

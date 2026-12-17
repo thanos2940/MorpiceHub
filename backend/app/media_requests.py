@@ -909,7 +909,7 @@ def _is_method_overridden(obj: Any, attr: str) -> bool:
 
 async def is_library_item_research_allowed(
     user: User,
-    session: Session,
+    session: Session | None,
     *,
     client: Any,
     resolved_type: str,
@@ -919,6 +919,7 @@ async def is_library_item_research_allowed(
     plex_token: str | None = None,
     request_id: int | None = None,
     rating_key: str | None = None,
+    session_factory: Callable[[], Any] | None = None,
 ) -> bool:
     """Allow non-admin re-search if item is missing & monitored OR owned by caller.
 
@@ -948,7 +949,20 @@ async def is_library_item_research_allowed(
     # 3. Owned by caller via RequestAudit
     lib_id_str = str(library_item.get("id")) if library_item.get("id") is not None else None
     if user.id is not None:
-        audits = session.exec(select(RequestAudit).where(RequestAudit.user_id == user.id)).all()
+        if session is not None:
+            audits = session.exec(select(RequestAudit).where(RequestAudit.user_id == user.id)).all()
+        else:
+            from app.db import engine
+
+            ctx_mgr = (
+                session_factory()
+                if session_factory is not None
+                else Session(engine, expire_on_commit=False)
+            )
+            with ctx_mgr as short_session:
+                audits = short_session.exec(
+                    select(RequestAudit).where(RequestAudit.user_id == user.id)
+                ).all()
         for audit in audits:
             if audit.result in {"cancelled", "rejected"}:
                 continue
