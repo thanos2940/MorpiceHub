@@ -43,6 +43,7 @@ import {
 import { EmptyState } from "../components/EmptyState";
 import { BarButton, NavBar } from "../components/NavBar";
 import { PullToRefresh } from "../components/PullToRefresh";
+import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { AdminCardSkeleton, RowsSkeleton } from "../components/Skeleton";
 import { Switch } from "../components/Switch";
 import { Toast, type ToastData } from "../components/Toast";
@@ -943,10 +944,10 @@ export default function AdminPage() {
           );
         })()}
 
-        <div
+        <ScrollFadeStrip
+          className="mt-4"
           role="tablist"
           aria-label={t("admin.tabsAria")}
-          className="-mx-5 mt-4 flex gap-2 overflow-x-auto px-5 scrollbar-none sm:-mx-6 sm:px-6 lg:-mx-8 lg:px-8"
         >
           {tabs.map(({ key, label, count }, index) => {
             const selected = tab === key;
@@ -975,7 +976,7 @@ export default function AdminPage() {
               </button>
             );
           })}
-        </div>
+        </ScrollFadeStrip>
       </NavBar>
 
       <div
@@ -1218,7 +1219,7 @@ export default function AdminPage() {
                         />
 
                         {(item.stuck_message || item.stuck_detail) && (
-                          <p className="mt-2.5 break-all rounded-[10px] bg-surface-2 px-3 py-2 font-mono text-footnote text-label-2">
+                          <p className="mt-2.5 break-words rounded-[10px] bg-surface-2 px-3 py-2 font-mono text-footnote text-label-2">
                             {item.stuck_detail || item.stuck_message}
                           </p>
                         )}

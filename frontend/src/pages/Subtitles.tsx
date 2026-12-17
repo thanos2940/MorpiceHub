@@ -42,6 +42,7 @@ import {
   SearchRowsSkeleton,
 } from "../components/Skeleton";
 import { PullToRefresh } from "../components/PullToRefresh";
+import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { ConfirmSheet, Sheet } from "../components/Sheet";
 import { Toast, type ToastData } from "../components/Toast";
 import { usePolling } from "../hooks/usePolling";
@@ -979,7 +980,7 @@ export default function SubtitlesPage() {
             </div>
 
             {isShow && (
-              <div className="-mx-5 mt-5 flex gap-2 overflow-x-auto px-5 pb-1 scrollbar-none sm:-mx-6 sm:px-6 lg:-mx-8 lg:px-8">
+              <ScrollFadeStrip className="mt-5" scrollClassName="pb-1">
                 {downloadedSeasons.length > 1 && (
                   <button
                     type="button"
@@ -1001,7 +1002,7 @@ export default function SubtitlesPage() {
                     {t("subtitles.season", { season: s.season })}
                   </button>
                 ))}
-              </div>
+              </ScrollFadeStrip>
             )}
 
             <div className="mt-5">
@@ -1225,7 +1226,7 @@ export default function SubtitlesPage() {
           )}
 
           {mine !== null && allRequests.length > 0 && (
-            <div className="-mx-5 mb-4 flex gap-2 overflow-x-auto px-5 pb-1 scrollbar-none sm:-mx-6 sm:px-6 lg:-mx-8 lg:px-8">
+            <ScrollFadeStrip className="mb-4" scrollClassName="pb-1">
               {(
                 [
                   { key: "all", label: t("subtitles.filters.all"), count: allRequests.length },
@@ -1251,7 +1252,7 @@ export default function SubtitlesPage() {
                   </span>
                 </button>
               ))}
-            </div>
+            </ScrollFadeStrip>
           )}
 
           {mine === null ? (

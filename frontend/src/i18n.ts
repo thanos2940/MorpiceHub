@@ -1909,7 +1909,7 @@ export const el: typeof en = {
       noDownloadsBlurb: "Ενεργές λήψεις από Radarr και Sonarr θα εμφανίζονται εδώ όταν κατεβαίνει νέο περιεχόμενο.",
       streamsUnavailableBlurb: "Δεν ήταν δυνατή η επικοινωνία με το Plex. Κάνε ανανέωση για να ελέγξεις ξανά τις ζωντανές προβολές.",
       noActiveStreamsBlurb: "Όσοι βλέπουν κάτι αυτή τη στιγμή στο Plex θα εμφανίζονται εδώ σε πραγματικό χρόνο.",
-      approvalNotesPlaceholder: "Προαιρετική σημείωση διαχειριστή…",
+      approvalNotesPlaceholder: "Προαιρετική σημείωση…",
       approve: "Έγκριση",
       reject: "Απόρριψη",
       approvedToast: "Το αίτημα εγκρίθηκε",

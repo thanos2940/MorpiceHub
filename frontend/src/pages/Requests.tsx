@@ -43,6 +43,7 @@ import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { AnimatedProgress } from "../components/Motion";
 import { BarButton, NavBar } from "../components/NavBar";
+import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { NotifyPrompt } from "../components/Notifications";
 import { PullToRefresh } from "../components/PullToRefresh";
 import { FadeImage, RequestCardSkeleton, SearchRowsSkeleton } from "../components/Skeleton";
@@ -1049,33 +1050,6 @@ export default function RequestsPage() {
       (leavingConfigured && leavingItems.length > 0) ||
       activeTab !== "all");
 
-  const tabsScrollRef = useRef<HTMLDivElement | null>(null);
-  const [tabsScrollCue, setTabsScrollCue] = useState({ left: false, right: false });
-
-  const updateTabsScrollCue = useCallback(() => {
-    const el = tabsScrollRef.current;
-    if (!el) return;
-    const left = el.scrollLeft > 2;
-    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
-    setTabsScrollCue((prev) =>
-      prev.left === left && prev.right === right ? prev : { left, right },
-    );
-  }, []);
-
-  useEffect(() => {
-    updateTabsScrollCue();
-    const el = tabsScrollRef.current;
-    if (!el) return;
-    if (typeof ResizeObserver === "undefined") {
-      window.addEventListener("resize", updateTabsScrollCue);
-      return () => window.removeEventListener("resize", updateTabsScrollCue);
-    }
-    const ro = new ResizeObserver(() => updateTabsScrollCue());
-    ro.observe(el);
-    return () => ro.disconnect();
-  // The strip unmounts while searching or when hidden, so re-attach on return.
-  }, [updateTabsScrollCue, tabs.length, lang, showFilters, searchActive]);
-
   const hasQuotaLimits = Boolean(
     quota &&
       (quota.any_exceeded ||
@@ -1303,50 +1277,32 @@ export default function RequestsPage() {
           <>
             {/* Filters */}
             {showFilters && (
-              <div className="relative -mx-5 sm:-mx-6 lg:-mx-8">
-                <div
-                  ref={tabsScrollRef}
-                  onScroll={updateTabsScrollCue}
-                  className="flex gap-2 overflow-x-auto px-5 pb-1 scrollbar-none sm:px-6 lg:px-8"
-                >
-                  {tabs.map((tab) => (
-                    <button
-                      key={tab.key}
-                      type="button"
-                      aria-pressed={activeTab === tab.key}
-                      onClick={() => selectTab(tab.key)}
-                      className="pill"
-                    >
-                      {tab.live && (
-                        <span className="relative flex h-2 w-2">
-                          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-accent opacity-70" />
-                          <span className="relative inline-flex h-2 w-2 rounded-full bg-accent" />
-                        </span>
-                      )}
-                      <span>{tab.label}</span>
-                      <span
-                        className={`tabular-nums font-normal ${
-                          activeTab === tab.key ? "" : "text-label-3"
-                        }`}
-                      >
-                        {tab.count}
+              <ScrollFadeStrip scrollClassName="pb-1">
+                {tabs.map((tab) => (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    aria-pressed={activeTab === tab.key}
+                    onClick={() => selectTab(tab.key)}
+                    className="pill"
+                  >
+                    {tab.live && (
+                      <span className="relative flex h-2 w-2">
+                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-accent opacity-70" />
+                        <span className="relative inline-flex h-2 w-2 rounded-full bg-accent" />
                       </span>
-                    </button>
-                  ))}
-                </div>
-                <div
-                  aria-hidden="true"
-                  className={`pointer-events-none absolute inset-y-0 left-0 w-10 bg-gradient-to-r from-canvas via-canvas/80 to-transparent transition-opacity duration-200 ${
-                    tabsScrollCue.left ? "opacity-100" : "opacity-0"
-                  }`}
-                />
-                <div
-                  aria-hidden="true"
-                  className={`pointer-events-none absolute inset-y-0 right-0 w-10 bg-gradient-to-l from-canvas via-canvas/80 to-transparent transition-opacity duration-200 ${
-                    tabsScrollCue.right ? "opacity-100" : "opacity-0"
-                  }`}
-                />
-              </div>
+                    )}
+                    <span>{tab.label}</span>
+                    <span
+                      className={`tabular-nums font-normal ${
+                        activeTab === tab.key ? "" : "text-label-3"
+                      }`}
+                    >
+                      {tab.count}
+                    </span>
+                  </button>
+                ))}
+              </ScrollFadeStrip>
             )}
 
             <div className="mt-5">
