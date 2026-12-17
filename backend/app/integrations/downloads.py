@@ -641,8 +641,19 @@ async def get_filtered_download_telemetry(
     # what is wrong.
     torrents: list[dict] = []
     if qb_configured and "qbittorrent" not in degraded:
+        requested_hashes: list[str] = []
+        all_have_hash = True
+        for record, _media_type in authorized_records:
+            download_id = str(record.get("downloadId") or "").strip().lower()
+            if download_id:
+                requested_hashes.append(download_id)
+            else:
+                all_have_hash = False
         try:
-            torrents = await qbittorrent.get_all_torrents_summary()
+            if all_have_hash and requested_hashes:
+                torrents = await qbittorrent.get_torrents_summary(hashes=requested_hashes)
+            else:
+                torrents = await qbittorrent.get_all_torrents_summary()
         except IntegrationError as exc:
             log.warning("qBittorrent unavailable, falling back to *arr queues only: %s", exc)
             degraded_reasons.append("qBittorrent is not responding")

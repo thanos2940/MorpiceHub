@@ -65,7 +65,7 @@ async def test_download_telemetry_parallelizes_qb_and_arr(perf_user: User, monke
     list is fetched only once authorized queue records exist (one extra stage)."""
     delay = 0.10
 
-    async def slow_torrents():
+    async def slow_torrents(*_args, **_kwargs):
         await asyncio.sleep(delay)
         return [
             {
@@ -112,6 +112,7 @@ async def test_download_telemetry_parallelizes_qb_and_arr(perf_user: User, monke
     monkeypatch.setattr(type(qbittorrent), "configured", property(lambda self: True))
     monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
     monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(qbittorrent, "get_torrents_summary", slow_torrents)
     monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", slow_torrents)
     monkeypatch.setattr(qbittorrent, "get_transfer_info", slow_transfer)
     monkeypatch.setattr(radarr, "get_queue", slow_radarr_queue)
@@ -136,7 +137,7 @@ async def test_download_telemetry_preserves_qb_integration_error_fallback(
     perf_user: User, monkeypatch
 ):
     """When qBittorrent raises IntegrationError, *arr queues still return degraded telemetry."""
-    async def failing_torrents():
+    async def failing_torrents(*_args, **_kwargs):
         raise IntegrationError("qbittorrent", "qBittorrent timed out")
 
     async def ok_transfer():
@@ -159,6 +160,7 @@ async def test_download_telemetry_preserves_qb_integration_error_fallback(
     monkeypatch.setattr(type(qbittorrent), "configured", property(lambda self: True))
     monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
     monkeypatch.setattr(type(sonarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(qbittorrent, "get_torrents_summary", failing_torrents)
     monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", failing_torrents)
     monkeypatch.setattr(qbittorrent, "get_transfer_info", ok_transfer)
     monkeypatch.setattr(radarr, "get_queue", ok_radarr_queue)
@@ -205,7 +207,7 @@ async def test_get_my_requests_two_stage_latency_and_unmatched_dls_warming(
         plex_cache[title] = res
         return res
 
-    async def slow_torrents():
+    async def slow_torrents(*_args, **_kwargs):
         await asyncio.sleep(delay)
         return [
             {
@@ -283,6 +285,7 @@ async def test_get_my_requests_two_stage_latency_and_unmatched_dls_warming(
     monkeypatch.setattr(type(pulsarr), "configured", property(lambda self: True))
     monkeypatch.setattr(type(plex), "configured", property(lambda self: True))
 
+    monkeypatch.setattr(qbittorrent, "get_torrents_summary", slow_torrents)
     monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", slow_torrents)
     monkeypatch.setattr(qbittorrent, "get_transfer_info", slow_transfer)
     monkeypatch.setattr(radarr, "get_queue", slow_radarr_queue)

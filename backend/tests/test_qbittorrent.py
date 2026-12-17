@@ -1032,3 +1032,242 @@ async def test_get_all_torrents_summary_memoizes_parsed_output_and_invalidates_o
     assert parse_calls == 2 * len(TORRENTS_DATA)
 
 
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_torrents_hashes_normalizes_dedupes_sorts_and_shares_cache():
+    """Equivalent hash sets share one canonical TTL_LIVE cache entry and join with '|'."""
+    respx.post(f"{MOCK_QB_URL}/api/v2/auth/login").respond(
+        status_code=200,
+        text="Ok.",
+        headers={"set-cookie": "SID=sid-1; HttpOnly; path=/"},
+    )
+    route = respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").respond(
+        status_code=200,
+        json=[TORRENTS_DATA[0], TORRENTS_DATA[1]],
+    )
+
+    first = await qbittorrent.get_torrents(hashes=["  HASH2  ", "hash1", "HASH1", ""])
+    second = await qbittorrent.get_torrents(hashes=("hash1", "hash2"))
+
+    assert first == second
+    assert route.call_count == 1
+    assert route.calls[0].request.url.params["hashes"] == "hash1|hash2"
+
+    # Empty hash collection must short-circuit without calling qBittorrent.
+    empty = await qbittorrent.get_torrents(hashes=[])
+    assert empty == []
+    assert route.call_count == 1
+
+    # cache_clear() must invalidate hash-scoped entries too.
+    qbittorrent.get_torrents.cache_clear()
+    await qbittorrent.get_torrents(hashes=["hash1", "hash2"])
+    assert route.call_count == 2
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_torrents_chunks_large_hash_requests():
+    """Requests with more than TORRENT_HASH_CHUNK_SIZE hashes are chunked and merged."""
+    from app.integrations.qbittorrent import TORRENT_HASH_CHUNK_SIZE
+
+    respx.post(f"{MOCK_QB_URL}/api/v2/auth/login").respond(
+        status_code=200,
+        text="Ok.",
+        headers={"set-cookie": "SID=sid-1; HttpOnly; path=/"},
+    )
+
+    seen_chunks: list[list[str]] = []
+
+    def _responder(request):
+        hashes_param = request.url.params.get("hashes", "")
+        chunk = [h for h in hashes_param.split("|") if h]
+        seen_chunks.append(chunk)
+        payload = [
+            {
+                "hash": h,
+                "name": f"Torrent.{h}",
+                "progress": 0.5,
+                "dlspeed": 1024,
+                "upspeed": 0,
+                "eta": 60,
+                "state": "downloading",
+                "size": 1000,
+                "downloaded": 500,
+            }
+            for h in chunk
+        ]
+        return httpx.Response(200, json=payload)
+
+    respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").mock(side_effect=_responder)
+
+    total = TORRENT_HASH_CHUNK_SIZE * 2 + 7
+    requested = [f"h{i:04d}" for i in range(total)]
+    result = await qbittorrent.get_torrents(hashes=requested)
+
+    assert len(seen_chunks) == 3
+    assert [len(c) for c in seen_chunks] == [TORRENT_HASH_CHUNK_SIZE, TORRENT_HASH_CHUNK_SIZE, 7]
+    assert len(result) == total
+    assert {t["hash"] for t in result} == set(requested)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_torrents_summary_parses_scoped_only_and_invalidates_on_cache_clear(monkeypatch):
+    """get_torrents_summary parses only returned scoped torrents and memoizes until cache_clear()."""
+    respx.post(f"{MOCK_QB_URL}/api/v2/auth/login").respond(
+        status_code=200,
+        text="Ok.",
+        headers={"set-cookie": "SID=sid-1; HttpOnly; path=/"},
+    )
+    route = respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").respond(
+        status_code=200,
+        json=[TORRENTS_DATA[0]],
+    )
+
+    parse_calls = 0
+    orig_parse = qbittorrent._parse_torrent
+
+    def spy_parse(torrent: dict):
+        nonlocal parse_calls
+        parse_calls += 1
+        return orig_parse(torrent)
+
+    monkeypatch.setattr(qbittorrent, "_parse_torrent", spy_parse)
+
+    first = await qbittorrent.get_torrents_summary(hashes=["HASH1"])
+    second = await qbittorrent.get_torrents_summary(hashes=["hash1"])
+
+    assert first is second
+    assert len(first) == 1
+    assert route.call_count == 1
+    assert route.calls[0].request.url.params["hashes"] == "hash1"
+    assert parse_calls == 1
+
+    qbittorrent.get_torrents.cache_clear()
+    third = await qbittorrent.get_torrents_summary(hashes=["hash1"])
+    assert third is not first
+    assert third == first
+    assert route.call_count == 2
+    assert parse_calls == 2
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_download_telemetry_queries_only_non_seeding_filters_and_dedupes():
+    """get_download_telemetry must query downloading, paused, and errored filters (never unfiltered)."""
+    respx.post(f"{MOCK_QB_URL}/api/v2/auth/login").respond(
+        status_code=200,
+        text="Ok.",
+        headers={"set-cookie": "SID=sid-1; HttpOnly; path=/"},
+    )
+    respx.get(f"{MOCK_QB_URL}/api/v2/transfer/info").respond(
+        status_code=200,
+        json=TRANSFER_DATA,
+    )
+
+    seen_filters: list[str | None] = []
+    by_filter = {
+        "downloading": [
+            {
+                "hash": "dl-1",
+                "name": "Active.Movie.2024.1080p",
+                "progress": 0.6,
+                "dlspeed": 5242880,
+                "upspeed": 0,
+                "eta": 300,
+                "state": "downloading",
+                "size": 1000000000,
+                "downloaded": 600000000,
+            },
+            {
+                "hash": "stalled-1",
+                "name": "Stalled.Show.S01E01",
+                "progress": 0.2,
+                "dlspeed": 0,
+                "upspeed": 0,
+                "eta": 8640000,
+                "state": "stalledDL",
+                "size": 500000000,
+                "downloaded": 100000000,
+            },
+        ],
+        "paused": [
+            {
+                "hash": "paused-dl",
+                "name": "Paused.Movie.2024",
+                "progress": 0.4,
+                "dlspeed": 0,
+                "upspeed": 0,
+                "eta": 8640000,
+                "state": "pausedDL",
+                "size": 1000000000,
+                "downloaded": 400000000,
+            },
+            {
+                "hash": "stopped-dl",
+                "name": "Stopped.Movie.2025",
+                "progress": 0.3,
+                "dlspeed": 0,
+                "upspeed": 0,
+                "eta": 8640000,
+                "state": "stoppedDL",
+                "size": 1000000000,
+                "downloaded": 300000000,
+            },
+            {
+                "hash": "completed-paused",
+                "name": "Completed.Movie.2020",
+                "progress": 1.0,
+                "dlspeed": 0,
+                "upspeed": 0,
+                "eta": 8640000,
+                "state": "pausedUP",
+                "size": 1000000000,
+                "downloaded": 1000000000,
+            },
+        ],
+        "errored": [
+            {
+                "hash": "err-1",
+                "name": "Errored.Movie.2024",
+                "progress": 0.1,
+                "dlspeed": 0,
+                "upspeed": 0,
+                "eta": 8640000,
+                "state": "error",
+                "size": 1000000000,
+                "downloaded": 100000000,
+            },
+            # Overlap with downloading batch to verify deduplication by hash.
+            {
+                "hash": "DL-1",
+                "name": "Active.Movie.2024.1080p",
+                "progress": 0.6,
+                "dlspeed": 5242880,
+                "upspeed": 0,
+                "eta": 300,
+                "state": "downloading",
+                "size": 1000000000,
+                "downloaded": 600000000,
+            },
+        ],
+    }
+
+    def _responder(request):
+        flt = request.url.params.get("filter")
+        seen_filters.append(flt)
+        assert flt in by_filter, f"Unexpected unfiltered or unknown filter query: {flt!r}"
+        return httpx.Response(200, json=by_filter[flt])
+
+    respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").mock(side_effect=_responder)
+
+    telemetry = await qbittorrent.get_download_telemetry()
+    assert set(seen_filters) == {"downloading", "paused", "errored"}
+    assert len(seen_filters) == 3
+
+    returned_hashes = {d["hash"].lower() for d in telemetry["downloads"]}
+    assert returned_hashes == {"dl-1", "stalled-1", "paused-dl", "stopped-dl", "err-1"}
+    assert telemetry["active_count"] == 5
+
+
+
