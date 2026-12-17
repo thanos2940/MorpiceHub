@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from app.config import settings
@@ -368,7 +368,7 @@ class ArrClient(ServiceClient):
         """Fetch upcoming releases/episodes over the next `days` UTC days."""
         if not self.configured:
             return []
-        start = datetime.now(timezone.utc)
+        start = datetime.now(UTC)
         end = start + timedelta(days=max(1, int(days)))
         params: dict[str, Any] = {
             "start": start.strftime("%Y-%m-%dT%H:%M:%SZ"),

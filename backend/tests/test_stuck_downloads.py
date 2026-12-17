@@ -696,7 +696,7 @@ async def test_season_pack_surfaces_worst_severity_over_first_flagged_episode(vi
 
 def test_restart_safe_grace_anchoring_uses_upstream_timestamps():
     import time
-    from datetime import datetime, timedelta, timezone
+    from datetime import UTC, datetime, timedelta
 
     now = int(time.time())
 
@@ -763,7 +763,7 @@ def test_restart_safe_grace_anchoring_uses_upstream_timestamps():
 
     health._tracker.reset()
     added_iso = (
-        datetime.now(timezone.utc)
+        datetime.now(UTC)
         - timedelta(seconds=health.GRACE_SECONDS[health.IMPORT_STUCK] + 90)
     ).strftime("%Y-%m-%dT%H:%M:%SZ")
     imp_arr_verdict = health.diagnose(

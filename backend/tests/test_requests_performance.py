@@ -22,7 +22,7 @@ import asyncio
 import json
 import sqlite3
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -561,7 +561,7 @@ def test_get_my_requests_optional_limit_param(
 ):
     """GET /api/requests/me?limit=N bounds RequestAudit reads while omitting limit returns all."""
     requests_router.build_availability_index.cache_clear()
-    base_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    base_time = datetime(2026, 1, 1, tzinfo=UTC)
     for i in range(10):
         db.add(
             RequestAudit(

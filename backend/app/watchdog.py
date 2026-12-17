@@ -8,10 +8,11 @@ import logging
 import re
 import shutil
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from sqlmodel import Session, select
 
@@ -681,9 +682,9 @@ async def check_backup_freshness(
                 if not raw_ts:
                     problem = "Backup status missing timestamp"
                 else:
-                    dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                    dt = datetime.fromisoformat(raw_ts)
                     if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=timezone.utc)
+                        dt = dt.replace(tzinfo=UTC)
                     age_hours = max(0.0, (now_ts - dt.timestamp()) / 3600.0)
                     if age_hours > BACKUP_MAX_AGE_HOURS:
                         problem = f"Last successful backup is {age_hours:.1f}h old (limit {BACKUP_MAX_AGE_HOURS:.0f}h)"
@@ -772,9 +773,9 @@ async def check_quality_coach_once(
         last_raw = _get_kv(kv_key)
         if last_raw:
             try:
-                last_dt = datetime.fromisoformat(last_raw.replace("Z", "+00:00"))
+                last_dt = datetime.fromisoformat(last_raw)
                 if last_dt.tzinfo is None:
-                    last_dt = last_dt.replace(tzinfo=timezone.utc)
+                    last_dt = last_dt.replace(tzinfo=UTC)
                 if last_dt >= cooldown_cutoff:
                     continue
             except ValueError:

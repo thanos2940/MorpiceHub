@@ -30,7 +30,7 @@ import re
 import unicodedata
 import uuid
 from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlmodel import Session, col, select
@@ -1069,9 +1069,9 @@ def local_time(iso: str | None) -> str | None:
     except ValueError:
         return None
     if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
+        moment = moment.replace(tzinfo=UTC)
     local = athens(moment)
-    today = athens(datetime.now(timezone.utc)).date()
+    today = athens(datetime.now(UTC)).date()
     return local.strftime("%H:%M") if local.date() == today else local.strftime("%a %H:%M")
 
 
@@ -1081,10 +1081,10 @@ def athens(moment: datetime) -> datetime:
     EU rule: UTC+3 from the last Sunday of March 01:00 UTC to the last Sunday
     of October 01:00 UTC, UTC+2 otherwise.
     """
-    utc = moment.astimezone(timezone.utc)
+    utc = moment.astimezone(UTC)
 
     def last_sunday(month: int) -> datetime:
-        day = datetime(utc.year, month, 31, 1, tzinfo=timezone.utc)
+        day = datetime(utc.year, month, 31, 1, tzinfo=UTC)
         return day - timedelta(days=(day.weekday() + 1) % 7)
 
     summer = last_sunday(3) <= utc < last_sunday(10)

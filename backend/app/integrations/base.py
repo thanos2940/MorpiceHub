@@ -20,7 +20,7 @@ import re
 import threading
 import time
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, TypeVar
 
 import httpx
@@ -604,7 +604,7 @@ class ServiceClient:
 
     async def probe(self) -> dict[str, Any]:
         """Structured reachability probe for diagnostics. Never raises."""
-        checked_at = datetime.now(timezone.utc).isoformat()
+        checked_at = datetime.now(UTC).isoformat()
         maintenance = is_service_in_maintenance(self.name)
 
         if not self.configured:

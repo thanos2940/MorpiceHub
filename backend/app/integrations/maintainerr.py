@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from app.config import settings
@@ -18,8 +18,8 @@ def _parse_iso(raw: str | None) -> datetime | None:
     if not raw:
         return None
     try:
-        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+        dt = datetime.fromisoformat(raw)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
     except ValueError:
         return None
 
@@ -43,7 +43,7 @@ class MaintainerrClient(ServiceClient):
         if not isinstance(collections, list):
             return []
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         pending: list[dict[str, Any]] = []
         for coll in collections:
             if not isinstance(coll, dict) or not coll.get("isActive"):

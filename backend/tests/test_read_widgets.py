@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -175,7 +175,7 @@ async def test_admin_get_escalations_emits_admin_escalations_widget(db):
         user_id=reporter.id or 1,
         summary="Greek subtitles out of sync on Dune",
         status=EscalationStatus.OPEN,
-        created_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
     )
     db.add(esc)
     db.commit()
