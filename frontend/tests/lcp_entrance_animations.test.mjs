@@ -55,7 +55,6 @@ test("Secondary pages do not apply .stagger on primary above-the-fold containers
   const pages = [
     "./src/pages/Guides.tsx",
     "./src/pages/Account.tsx",
-    "./src/pages/Status.tsx",
     "./src/pages/Requests.tsx",
     "./src/pages/Subtitles.tsx",
     "./src/pages/Admin.tsx",

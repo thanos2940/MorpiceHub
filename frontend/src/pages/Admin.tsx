@@ -35,7 +35,9 @@ import {
   DownloadIcon,
   FilmIcon,
   FlameIcon,
+  ChevronDown,
   HistoryIcon,
+  InfoIcon,
   PlayIcon,
   RefreshIcon,
   SendIcon,
@@ -49,7 +51,7 @@ import { PullToRefresh } from "../components/PullToRefresh";
 import { QuotaMeterRow } from "../components/QuotaMeterRow";
 import { ConfirmSheet } from "../components/Sheet";
 import { SidebarSlot } from "../components/SidebarSlot";
-import { AdminCardSkeleton, RowsSkeleton } from "../components/Skeleton";
+import { AdminCardSkeleton, RowsSkeleton, StatusGridSkeleton } from "../components/Skeleton";
 import { useStuckCopy } from "../components/StuckNotice";
 import { Switch } from "../components/Switch";
 import { Toast, type ToastData } from "../components/Toast";
@@ -67,6 +69,11 @@ import {
   type ResolvedAdminError,
 } from "../utils/adminLocalization";
 import { getCleanMediaTitle } from "../utils/media";
+import {
+  formatIntegrationName,
+  resolveArrServiceState,
+  resolveTelemetryState,
+} from "../utils/statusMappers";
 
 type Tab =
   | "escalations"
@@ -489,6 +496,9 @@ export default function AdminPage() {
     [t],
   );
 
+  const downloadsDegradedServices = Object.keys(downloads?.degraded ?? {})
+    .map(formatIntegrationName)
+    .join(", ");
   const isLiveTab = LIVE_TABS.has(tab);
   const tabRef = useRef(tab);
   tabRef.current = tab;
@@ -1090,6 +1100,16 @@ export default function AdminPage() {
   const tabIndexByKey = new Map<Tab, number>(tabs.map((item, idx) => [item.key, idx]));
   const activeSectionLabel = tabs.find((item) => item.key === tab)?.label ?? t("admin.escalations");
 
+  const activeGroupLabel =
+    sectionGroups.find((group) => group.items.some((item) => item.key === tab))?.label ?? "";
+  // Escalations, approvals and stuck downloads waiting outside the open section:
+  // the compact mobile picker hides the other sections, so it badges this total.
+  const attentionElsewhere = tabs.reduce(
+    (sum, item) =>
+      item.key !== tab && item.tone && item.tone !== "neutral" ? sum + (item.count ?? 0) : sum,
+    0,
+  );
+
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   const moveTabFocus = (targetIndex: number) => {
@@ -1203,7 +1223,50 @@ export default function AdminPage() {
           </BarButton>
         }
       >
-        <h2 className="mt-1.5 text-title3 font-semibold text-label">{activeSectionLabel}</h2>
+        {isDesktop ? (
+          <h2 className="mt-1.5 text-title3 font-semibold text-label">{activeSectionLabel}</h2>
+        ) : (
+          <div className="relative mt-1 -mx-2 rounded-[14px] px-2 py-1 transition-colors active:bg-fill has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-accent lg:hidden">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-label-3">
+              {activeGroupLabel}
+            </p>
+            <h2
+              id={`admin-tab-${tab}`}
+              className="flex min-w-0 items-center gap-1.5 text-title3 font-semibold text-label"
+            >
+              <span className="truncate">{activeSectionLabel}</span>
+              <span className="relative shrink-0">
+                <ChevronDown className="h-5 w-5 text-label-3 [stroke-width:2.2]" />
+                {attentionElsewhere > 0 && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute -right-1 -top-0.5 h-2 w-2 rounded-full bg-warning ring-2 ring-canvas"
+                  />
+                )}
+              </span>
+            </h2>
+            <select
+              aria-label={t("admin.tabsAria")}
+              value={tab}
+              onChange={(event) => selectTab(event.target.value as Tab)}
+              className="absolute inset-0 h-full w-full cursor-pointer appearance-none opacity-0"
+            >
+              {sectionGroups.map((group) => (
+                <optgroup key={group.id} label={group.label}>
+                  {group.items.map(({ key, label, count, degraded }) => (
+                    <option key={key} value={key}>
+                      {degraded
+                        ? `${label} · ${t("admin.unavailable")}`
+                        : count != null && count > 0
+                          ? `${label} · ${count}`
+                          : label}
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+          </div>
+        )}
 
         {degradedKeys.length > 0 && (
           <div
@@ -1226,56 +1289,6 @@ export default function AdminPage() {
           </div>
         )}
 
-        {!isDesktop && (
-          <div
-            role="tablist"
-            aria-label={t("admin.tabsAria")}
-            className="mt-4 space-y-3 lg:hidden"
-          >
-            {sectionGroups.map((group) => (
-              <div key={group.id}>
-                <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-label-3">
-                  {group.label}
-                </p>
-                <div className="flex flex-wrap gap-2">
-                  {group.items.map(({ key, label, count, degraded }) => {
-                    const selected = tab === key;
-                    const index = tabIndexByKey.get(key) ?? 0;
-                    return (
-                      <button
-                        key={key}
-                        ref={(el) => {
-                          tabRefs.current[index] = el;
-                        }}
-                        id={`admin-tab-${key}`}
-                        type="button"
-                        role="tab"
-                        aria-selected={selected}
-                        aria-controls={`admin-panel-${key}`}
-                        tabIndex={selected ? 0 : -1}
-                        onClick={() => selectTab(key)}
-                        onKeyDown={handleTabKeyDown(index)}
-                        className="pill"
-                      >
-                        <span>{label}</span>
-                        {degraded ? (
-                          <span className="inline-flex items-center text-warning">
-                            <AlertIcon className="h-3.5 w-3.5" />
-                            <span className="sr-only">{t("admin.unavailable")}</span>
-                          </span>
-                        ) : count != null && count > 0 ? (
-                          <span className={`tabular-nums font-normal ${selected ? "" : "text-label-3"}`}>
-                            {count}
-                          </span>
-                        ) : null}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
       </NavBar>
 
       <div
@@ -1285,7 +1298,13 @@ export default function AdminPage() {
         className="mx-auto w-full max-w-3xl px-5 sm:px-6 lg:px-8"
       >
         {tabLoading && !loadedTabs.has(tab) ? (
-          CARD_TABS.has(tab) ? <AdminCardSkeleton /> : <RowsSkeleton />
+          tab === "streams" ? (
+            <StatusGridSkeleton />
+          ) : CARD_TABS.has(tab) ? (
+            <AdminCardSkeleton />
+          ) : (
+            <RowsSkeleton />
+          )
         ) : currentTabError && !loadedTabs.has(tab) ? (
           <div role="alert" className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
             <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
@@ -1471,7 +1490,30 @@ export default function AdminPage() {
 
             {tab === "downloads" && (
               <div className="space-y-3">
-                {!downloads || !downloads.available || downloads.downloads.length === 0 ? (
+                {downloadsDegradedServices && downloads?.available !== false && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-3 rounded-[14px] border border-warning/25 bg-warning/[0.1] px-4 py-3 text-footnote text-label"
+                  >
+                    <AlertIcon className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
+                    <p className="min-w-0 flex-1">
+                      {t("status.downloadsPartialWarning", { services: downloadsDegradedServices })}
+                    </p>
+                  </div>
+                )}
+                {downloads && !downloads.available ? (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-3 rounded-card border border-warning/25 bg-warning/[0.1] px-4 py-4 text-subhead text-label"
+                  >
+                    <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+                    <p className="min-w-0 flex-1">
+                      {downloadsDegradedServices
+                        ? t("status.downloadsUnavailableServices", { services: downloadsDegradedServices })
+                        : t("status.downloadsUnavailable")}
+                    </p>
+                  </div>
+                ) : !downloads || downloads.downloads.length === 0 ? (
                   <EmptyState
                     framed
                     icon={<DownloadIcon className="h-7 w-7" />}
@@ -1582,17 +1624,29 @@ export default function AdminPage() {
             {tab === "streams" && (() => {
               const serverLoad = sessionsData?.server_load ?? null;
               const streamsUnreachable = Boolean(tabErrors.streams) && !sessionsData;
-              const isOnline =
-                !streamsUnreachable &&
-                sessionsData?.available !== false &&
-                serverLoad?.available !== false &&
-                serverLoad?.is_online !== false;
-              const isDegraded = isOnline && serverLoad?.load === "heavy";
-              const tone = !isOnline ? "red" : isDegraded ? "amber" : "green";
+              const isMaintenance = !streamsUnreachable && Boolean(serverLoad?.maintenance);
+              const telemetryState = resolveTelemetryState(serverLoad, streamsUnreachable);
+              const heroIsAlert =
+                !isMaintenance &&
+                (telemetryState === "unreachable" ||
+                  telemetryState === "error" ||
+                  telemetryState === "offline");
+              const isDegraded = !isMaintenance && telemetryState === "degraded";
+              const isUnconfigured = !isMaintenance && telemetryState === "unconfigured";
+              const tone = isMaintenance
+                ? "amber"
+                : heroIsAlert
+                  ? "red"
+                  : isUnconfigured
+                    ? "gray"
+                    : isDegraded
+                      ? "amber"
+                      : "green";
               const toneTile = {
                 red: "tile-red",
                 amber: "tile-amber",
                 green: "tile-green",
+                gray: "tile-gray",
               }[tone];
               const loadLabel =
                 serverLoad?.load === "heavy"
@@ -1606,23 +1660,77 @@ export default function AdminPage() {
                   : serverLoad?.load === "moderate"
                     ? "text-warning"
                     : "text-positive";
+              const heroPillLabel =
+                telemetryState === "unreachable"
+                  ? t("status.pillUnreachable")
+                  : isMaintenance
+                    ? t("status.pillMaintenance")
+                    : telemetryState === "unconfigured"
+                      ? t("status.telemetryUnconfiguredPill")
+                      : telemetryState === "error"
+                        ? t("status.telemetryErrorPill")
+                        : telemetryState === "offline"
+                          ? t("status.pillOffline")
+                          : isDegraded
+                            ? t("status.pillBusy")
+                            : t("status.pillOnline");
+              const heroTitle =
+                telemetryState === "unreachable"
+                  ? t("status.hubUnreachable")
+                  : isMaintenance
+                    ? t("status.serverMaintenance")
+                    : telemetryState === "unconfigured"
+                      ? t("status.telemetryUnconfiguredTitle")
+                      : telemetryState === "error"
+                        ? t("status.telemetryErrorTitle")
+                        : telemetryState === "offline"
+                          ? t("status.serverUnavailable")
+                          : isDegraded
+                            ? t("status.serverDegraded")
+                            : t("status.serverOperational");
+              const heroSubtext =
+                telemetryState === "unreachable"
+                  ? t("status.hubUnreachableSub")
+                  : isMaintenance
+                    ? t("status.maintenanceSub")
+                    : telemetryState === "unconfigured"
+                      ? t("status.telemetryUnconfiguredSub")
+                      : telemetryState === "error"
+                        ? t("status.telemetryErrorSub")
+                        : telemetryState === "offline"
+                          ? t("status.unavailable")
+                          : isDegraded
+                            ? `${loadLabel} · ${t("status.transcodesCount", { count: serverLoad?.transcode_count ?? 0 })}`
+                            : t("status.serverOperationalSub");
               const disks = overview?.disks ?? serverLoad?.disks ?? [];
               const arrHealth = overview?.arr_health ?? serverLoad?.arr_health ?? { radarr: [], sonarr: [] };
               const arrWarnings = [
                 ...arrHealth.radarr.map((w) => ({ service: "Radarr", ...w })),
                 ...arrHealth.sonarr.map((w) => ({ service: "Sonarr", ...w })),
               ];
+              const serviceEntries = Object.entries(overview?.services ?? {});
+              const arrServices = (["radarr", "sonarr"] as const).map((key) => ({
+                key,
+                name: formatIntegrationName(key),
+                state: resolveArrServiceState(arrHealth, key, overview?.services),
+                warningCount: arrHealth[key]?.length ?? 0,
+                errorDetail: arrHealth.degraded?.[key],
+              }));
+              const arrErrors = arrServices.filter((s) => s.state === "error");
+              const allArrUnconfigured = arrServices.every((s) => s.state === "unconfigured");
 
               return (
                 <div className="space-y-4">
                   {/* Server Health Summary */}
                   <div
-                    role={streamsUnreachable || !isOnline ? "alert" : "status"}
+                    role={heroIsAlert ? "alert" : "status"}
                     className="rounded-card bg-surface p-4 sm:p-5"
                   >
                     <div className="flex items-center gap-4">
                       <span className={`icon-tile h-12 w-12 rounded-[14px] ${toneTile}`}>
-                        {!isOnline || isDegraded ? (
+                        {isUnconfigured ? (
+                          <InfoIcon className="h-6 w-6 [stroke-width:2]" />
+                        ) : heroIsAlert || isDegraded || isMaintenance ? (
                           <AlertIcon className="h-6 w-6 [stroke-width:2]" />
                         ) : (
                           <CheckIcon className="h-6 w-6 [stroke-width:2.6]" />
@@ -1635,38 +1743,64 @@ export default function AdminPage() {
                               ? "text-danger"
                               : tone === "amber"
                                 ? "text-warning"
-                                : "text-positive"
+                                : tone === "gray"
+                                  ? "text-label-2"
+                                  : "text-positive"
                           }`}
                         >
-                          {streamsUnreachable
-                            ? t("status.pillUnreachable")
-                            : !isOnline
-                              ? t("status.pillOffline")
-                              : isDegraded
-                                ? t("status.pillBusy")
-                                : t("status.pillOnline")}
+                          {heroPillLabel}
                         </p>
-                        <h2 className="text-title3 font-semibold text-label">
-                          {streamsUnreachable
-                            ? t("status.hubUnreachable")
-                            : !isOnline
-                              ? t("status.serverUnavailable")
-                              : isDegraded
-                                ? t("status.serverDegraded")
-                                : t("status.serverOperational")}
-                        </h2>
+                        <h2 className="text-title3 font-semibold text-label">{heroTitle}</h2>
                       </div>
                     </div>
 
-                    <p className="mt-3 text-subhead text-label-2">
-                      {streamsUnreachable
-                        ? t("status.hubUnreachableSub")
-                        : !isOnline
-                          ? t("status.unavailable")
-                          : isDegraded
-                            ? `${loadLabel} · ${t("status.transcodesCount", { count: serverLoad?.transcode_count ?? 0 })}`
-                            : t("status.serverOperationalSub")}
-                    </p>
+                    <p className="mt-3 text-subhead text-label-2">{heroSubtext}</p>
+
+                    {serviceEntries.length > 0 && (
+                      <div className="mt-4 flex flex-wrap gap-2 border-t border-sep pt-3.5">
+                        {serviceEntries.map(([name, state]) => {
+                          const displayName = formatIntegrationName(name);
+                          const statusKey = !state.configured
+                            ? "unconfigured"
+                            : state.maintenance
+                              ? "maintenance"
+                              : state.reachable
+                                ? "reachable"
+                                : "unreachable";
+                          const statusText = t(`status.integrationState.${statusKey}`);
+                          return (
+                            <span
+                              key={name}
+                              title={`${displayName} — ${statusText}`}
+                              className={`tag h-7 gap-1.5 px-2.5 ${
+                                !state.configured
+                                  ? "tag-gray"
+                                  : state.maintenance
+                                    ? "tag-amber"
+                                    : state.reachable
+                                      ? "tag-green"
+                                      : "tag-red"
+                              }`}
+                            >
+                              {!state.configured || state.maintenance ? (
+                                <span
+                                  aria-hidden="true"
+                                  className={`h-2 w-2 shrink-0 rounded-full bg-current ${
+                                    state.configured ? "" : "opacity-60"
+                                  }`}
+                                />
+                              ) : state.reachable ? (
+                                <CheckIcon className="h-3.5 w-3.5 shrink-0 [stroke-width:2.5]" />
+                              ) : (
+                                <AlertIcon className="h-3.5 w-3.5 shrink-0 [stroke-width:2.2]" />
+                              )}
+                              <span>{displayName}</span>
+                              <span className="sr-only"> — {statusText}</span>
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
 
                   {/* Live Load Metrics */}
@@ -1753,10 +1887,56 @@ export default function AdminPage() {
                     <div className="rounded-card bg-surface p-4 sm:p-5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <p className="text-subhead font-semibold text-label">{t("status.arrHealthTitle")}</p>
-                        {arrWarnings.length === 0 && (
-                          <span className="tag tag-green tag-wrap">{t("status.arrHealthClean")}</span>
-                        )}
+                        <div className="flex flex-wrap items-center gap-2">
+                          {arrServices.map(({ key, name, state, warningCount }) => {
+                            const stateLabel =
+                              state === "warnings"
+                                ? t("status.arrServiceState.warnings", { count: warningCount })
+                                : t(`status.arrServiceState.${state}`);
+                            const tagTone =
+                              state === "healthy"
+                                ? "tag-green"
+                                : state === "warnings"
+                                  ? "tag-amber"
+                                  : state === "error"
+                                    ? "tag-red"
+                                    : "tag-gray";
+                            return (
+                              <span key={key} className={`tag tag-wrap ${tagTone}`}>
+                                {state === "healthy" ? (
+                                  <CheckIcon className="h-3.5 w-3.5 shrink-0 [stroke-width:2.5]" />
+                                ) : state === "warnings" || state === "error" ? (
+                                  <AlertIcon className="h-3.5 w-3.5 shrink-0 [stroke-width:2.2]" />
+                                ) : null}
+                                <span>{t("status.arrServiceBadge", { service: name, state: stateLabel })}</span>
+                              </span>
+                            );
+                          })}
+                        </div>
                       </div>
+                      {allArrUnconfigured && arrErrors.length === 0 && arrWarnings.length === 0 && (
+                        <p className="mt-2.5 text-footnote text-label-2">
+                          {t("status.arrHealthUnconfiguredSub")}
+                        </p>
+                      )}
+                      {arrErrors.length > 0 && (
+                        <ul className="mt-3 space-y-2">
+                          {arrErrors.map((err) => (
+                            <li
+                              key={`${err.key}-error`}
+                              className="flex items-start gap-2.5 rounded-[12px] bg-danger/[0.1] px-3.5 py-2.5 text-footnote"
+                            >
+                              <AlertIcon className="mt-0.5 h-4 w-4 shrink-0 text-danger" />
+                              <div className="min-w-0 flex-1">
+                                <span className="font-semibold text-label">{err.name}</span>
+                                <p className="mt-0.5 text-label-2">
+                                  {err.errorDetail || t("status.arrHealthErrorFallback")}
+                                </p>
+                              </div>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
                       {arrWarnings.length > 0 && (
                         <ul className="mt-3 space-y-2">
                           {arrWarnings.map((w, idx) => (

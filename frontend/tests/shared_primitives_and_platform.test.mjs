@@ -54,7 +54,7 @@ test("RefreshGlyph is consolidated into RefreshIcon from Icons.tsx", () => {
     "Icons.tsx must export RefreshIcon with strokeWidth='1.9'",
   );
 
-  for (const rel of ["pages/Admin.tsx", "pages/Requests.tsx", "pages/Status.tsx", "pages/Subtitles.tsx"]) {
+  for (const rel of ["pages/Admin.tsx", "pages/Requests.tsx", "pages/Subtitles.tsx"]) {
     const content = readSrc(rel);
     assert.doesNotMatch(content, /\bRefreshGlyph\b/, `${rel} must not define or use RefreshGlyph`);
     assert.match(content, /\bRefreshIcon\b/, `${rel} must import and use RefreshIcon`);

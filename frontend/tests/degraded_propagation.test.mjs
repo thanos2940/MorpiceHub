@@ -10,7 +10,8 @@ const SRC_DIR = path.resolve(__dirname, "../src");
 test("frontend pages and types propagate degraded state consistently", () => {
   const apiSrc = readFileSync(path.join(SRC_DIR, "api.ts"), "utf8");
   const adminSrc = readFileSync(path.join(SRC_DIR, "pages/Admin.tsx"), "utf8");
-  const statusSrc = readFileSync(path.join(SRC_DIR, "pages/Status.tsx"), "utf8");
+  // The former Status page now lives in Admin › Server & Streams / Downloads.
+  const statusSrc = adminSrc;
   const requestsSrc = readFileSync(path.join(SRC_DIR, "pages/Requests.tsx"), "utf8");
   const widgetsSrc = readFileSync(path.join(SRC_DIR, "components/ChatWidgets.tsx"), "utf8");
 
@@ -23,7 +24,7 @@ test("frontend pages and types propagate degraded state consistently", () => {
   assert.match(adminSrc, /quotasDegraded/);
   assert.match(adminSrc, /admin\.quotasDegradedBanner/);
 
-  // Status page maps arrHealth.degraded to an explicit per-service error state and separates !downloads.available / downloads.degraded
+  // Server & Streams maps arrHealth.degraded to an explicit per-service error state and separates !downloads.available / downloads.degraded
   assert.match(statusSrc, /arrHealth\.degraded\?\.\[key\]/);
   assert.match(statusSrc, /status\.arrHealthErrorFallback/);
   assert.match(statusSrc, /status\.downloadsUnavailable/);

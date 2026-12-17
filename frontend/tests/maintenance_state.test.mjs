@@ -69,9 +69,10 @@ test("AdminHealthWidget renders tag-amber maintenance pill in EN and EL while ke
   assert.match(elHtml, /tag tag-red"><span class="capitalize">sonarr<\/span><span class="font-normal">· Μη προσβάσιμη<\/span>/);
 });
 
-test("Status.tsx renders tag-amber maintenance pills and localized maintenance status copy", () => {
-  const statusSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Status.tsx"), "utf8");
-  assert.match(statusSrc, /maintenance\?: boolean/);
+test("Admin Server & Streams renders tag-amber maintenance pills and localized maintenance status copy", () => {
+  const statusSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Admin.tsx"), "utf8");
+  const apiSrc = fs.readFileSync(path.join(frontendRoot, "src/api.ts"), "utf8");
+  assert.match(apiSrc, /maintenance\?: boolean/);
   assert.match(statusSrc, /state\.maintenance\s*\?\s*"maintenance"/);
   assert.match(statusSrc, /state\.maintenance\s*\?\s*"tag-amber"/);
   assert.match(statusSrc, /status\.pillMaintenance/);

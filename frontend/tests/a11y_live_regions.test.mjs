@@ -91,8 +91,9 @@ test("All 13 error and loading banners across 8 files expose role=alert or role=
   const inlineErr = readSrc("components/InlineErrorBanner.tsx");
   assert.match(inlineErr, /role="alert"/);
 
-  const status = readSrc("pages/Status.tsx");
-  assert.match(status, /role=\{heroIsAlert \? "alert" : "status"\}/);
+  // Admin › Server & Streams (the former Status page) announces an outage as an alert.
+  const serverHero = readSrc("pages/Admin.tsx");
+  assert.match(serverHero, /role=\{heroIsAlert \? "alert" : "status"\}/);
 
   const requests = readSrc("pages/Requests.tsx");
   assert.match(requests, /searchError \? \(\s*<div role="alert"/);
