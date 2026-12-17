@@ -41,7 +41,12 @@ test("Chat.tsx exposes mobile delete button (>=44px), updates swipe hint, and se
   );
   assert.match(
     chat,
-    /\{thinking && running\.length === 0 && \(\s*<div\s+role="status"\s+aria-live="polite"/,
+    /\{thinking && running\.length === 0 && \(\s*<ThinkingPill/,
+  );
+  const chatEffects = readSrc("components/ChatEffects.tsx");
+  assert.match(
+    chatEffects,
+    /export function ThinkingPill[\s\S]*?<div\s+role="status"\s+aria-live="polite"/,
   );
 
   // Swipe hint must not claim swiping is the only way
