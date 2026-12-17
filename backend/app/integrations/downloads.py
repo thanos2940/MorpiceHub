@@ -19,7 +19,11 @@ import re
 from typing import Any
 
 from app.integrations.arr import queue_status, radarr, sonarr
-from app.integrations.base import IntegrationError, sanitize_error_message
+from app.integrations.base import (
+    IntegrationError,
+    format_service_unavailable_reason,
+    sanitize_error_message,
+)
 from app.integrations.download_health import (
     diagnose,
     select_worst_arr_record,
@@ -573,7 +577,7 @@ async def get_filtered_download_telemetry(
     if qb_configured:
         if isinstance(transfer_res, IntegrationError):
             log.warning("qBittorrent unavailable, falling back to *arr queues only: %s", transfer_res)
-            degraded_reasons.append("qBittorrent is not responding")
+            degraded_reasons.append(format_service_unavailable_reason("qBittorrent", transfer_res))
             degraded["qbittorrent"] = sanitize_error_message(transfer_res)
             failed_services += 1
         elif isinstance(transfer_res, Exception):
@@ -585,7 +589,7 @@ async def get_filtered_download_telemetry(
     radarr_user_tags: set[int] = set()
     if isinstance(radarr_res, IntegrationError):
         log.warning("Radarr unavailable during download telemetry: %s", radarr_res)
-        degraded_reasons.append("Radarr is not responding")
+        degraded_reasons.append(format_service_unavailable_reason("Radarr", radarr_res))
         degraded["radarr"] = sanitize_error_message(radarr_res)
         failed_services += 1
     elif isinstance(radarr_res, Exception):
@@ -597,7 +601,7 @@ async def get_filtered_download_telemetry(
     sonarr_user_tags: set[int] = set()
     if isinstance(sonarr_res, IntegrationError):
         log.warning("Sonarr unavailable during download telemetry: %s", sonarr_res)
-        degraded_reasons.append("Sonarr is not responding")
+        degraded_reasons.append(format_service_unavailable_reason("Sonarr", sonarr_res))
         degraded["sonarr"] = sanitize_error_message(sonarr_res)
         failed_services += 1
     elif isinstance(sonarr_res, Exception):
@@ -645,7 +649,7 @@ async def get_filtered_download_telemetry(
             torrents = await qbittorrent.get_all_torrents_summary()
         except IntegrationError as exc:
             log.warning("qBittorrent unavailable, falling back to *arr queues only: %s", exc)
-            degraded_reasons.append("qBittorrent is not responding")
+            degraded_reasons.append(format_service_unavailable_reason("qBittorrent", exc))
             degraded["qbittorrent"] = sanitize_error_message(exc)
             failed_services += 1
             combined_reason = "; ".join(degraded_reasons) if degraded_reasons else None

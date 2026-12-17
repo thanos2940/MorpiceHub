@@ -24,6 +24,7 @@ from app.integrations.base import (
     ServiceClient,
     TTL_METADATA,
     async_ttl_cache,
+    format_service_unavailable_reason,
     sanitize_error_message,
 )
 from app.integrations.maintainerr import maintainerr
@@ -146,7 +147,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
             "available": False,
             "is_online": False,
             "app_name": settings.app_name,
-            "reason": "Tautulli is not responding",
+            "reason": format_service_unavailable_reason("Tautulli", exc),
         }
         if is_admin:
             payload["sessions"] = []

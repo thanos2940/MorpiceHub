@@ -12,7 +12,11 @@ from sqlmodel import Session
 
 from app.agent.handlers import ToolContext, get_download_status
 from app.config import settings
-from app.integrations.base import IntegrationError, NotConfigured
+from app.integrations.base import (
+    IntegrationError,
+    NotConfigured,
+    ServiceMaintenanceError,
+)
 from app.integrations.qbittorrent import (
     QBittorrentClient,
     format_eta,
@@ -1030,5 +1034,212 @@ async def test_get_all_torrents_summary_memoizes_parsed_output_and_invalidates_o
     assert third == first
     assert torrents_route.call_count == 2
     assert parse_calls == 2 * len(TORRENTS_DATA)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc",
+    [
+        IntegrationError("qbittorrent", "circuit breaker open (retry in 30s)"),
+        ServiceMaintenanceError("qbittorrent"),
+    ],
+)
+async def test_qbittorrent_login_preserves_integration_error(monkeypatch, exc: IntegrationError):
+    """_login must re-raise IntegrationError without re-wrapping or stripping status_code."""
+    client = QBittorrentClient(
+        base_url=MOCK_QB_URL,
+        username="admin",
+        password="secret",
+    )
+
+    async def fake_send(method: str, url: str, **kwargs):
+        raise exc
+
+    monkeypatch.setattr(client, "_send", fake_send)
+
+    with pytest.raises(IntegrationError) as exc_info:
+        await client._login()
+
+    assert exc_info.value is exc
+    assert exc_info.value.status_code == exc.status_code
+    assert "login request failed" not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc",
+    [
+        IntegrationError("qbittorrent", "circuit breaker open (retry in 30s)"),
+        ServiceMaintenanceError("qbittorrent"),
+    ],
+)
+async def test_qbittorrent_request_qb_retry_preserves_integration_error(
+    monkeypatch,
+    exc: IntegrationError,
+):
+    """request_qb re-login retry must re-raise IntegrationError without re-wrapping."""
+    client = QBittorrentClient(
+        base_url=MOCK_QB_URL,
+        username="admin",
+        password="secret",
+    )
+    client._sid = "stale-sid"
+
+    send_calls = 0
+
+    async def fake_send(method: str, url: str, **kwargs):
+        nonlocal send_calls
+        send_calls += 1
+        if send_calls == 1:
+            return httpx.Response(403, text="Forbidden")
+        raise exc
+
+    async def fake_login() -> bool:
+        client._sid = "fresh-sid"
+        return True
+
+    monkeypatch.setattr(client, "_send", fake_send)
+    monkeypatch.setattr(client, "_login", fake_login)
+
+    with pytest.raises(IntegrationError) as exc_info:
+        await client.request_qb("GET", "/api/v2/transfer/info")
+
+    assert send_calls == 2
+    assert exc_info.value is exc
+    assert exc_info.value.status_code == exc.status_code
+    assert "retry failed" not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_factory", "expected_suffix"),
+    [
+        (lambda svc: ServiceMaintenanceError(svc), "is in maintenance mode"),
+        (lambda svc: IntegrationError(svc, "HTTP 401: Unauthorized", status_code=401), "authentication failed"),
+        (lambda svc: IntegrationError(svc, "HTTP 403: Forbidden", status_code=403), "authentication failed"),
+        (lambda svc: IntegrationError(svc, "unreachable: connection refused"), "is not responding"),
+    ],
+)
+async def test_download_telemetry_classifies_service_unavailable_reasons(
+    monkeypatch,
+    error_factory,
+    expected_suffix: str,
+):
+    """get_filtered_download_telemetry classifies maintenance, auth, and unreachable errors."""
+    from unittest.mock import AsyncMock
+
+    from app.integrations import downloads as dl_mod
+    from app.integrations.arr import radarr, sonarr
+    from app.models import Role
+
+    viewer = User(
+        plex_uuid="uuid-viewer-classify",
+        plex_user_id="viewer-classify",
+        username="nikos",
+        role=Role.USER,
+        tautulli_user_id="1",
+    )
+
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr-test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "sonarr-key")
+
+    mock_transfer = AsyncMock(side_effect=error_factory("qbittorrent"))
+    mock_transfer.cache_clear = lambda: None
+    monkeypatch.setattr(qbittorrent, "get_transfer_info", mock_transfer)
+    mock_radarr_queue = AsyncMock(side_effect=error_factory("radarr"))
+    mock_radarr_queue.cache_clear = lambda: None
+    monkeypatch.setattr(radarr, "get_queue", mock_radarr_queue)
+    monkeypatch.setattr(
+        radarr,
+        "get_user_tag_ids",
+        AsyncMock(return_value={1}),
+    )
+    mock_sonarr_queue = AsyncMock(side_effect=error_factory("sonarr"))
+    mock_sonarr_queue.cache_clear = lambda: None
+    monkeypatch.setattr(sonarr, "get_queue", mock_sonarr_queue)
+    monkeypatch.setattr(
+        sonarr,
+        "get_user_tag_ids",
+        AsyncMock(return_value={1}),
+    )
+
+    telemetry = await dl_mod.get_filtered_download_telemetry(viewer)
+
+    assert telemetry["available"] is False
+    assert telemetry["reason"] == (
+        f"qBittorrent {expected_suffix}; "
+        f"Radarr {expected_suffix}; "
+        f"Sonarr {expected_suffix}"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exc", "expected_reason"),
+    [
+        (ServiceMaintenanceError("qbittorrent"), "qBittorrent is in maintenance mode"),
+        (IntegrationError("qbittorrent", "HTTP 401: Unauthorized", status_code=401), "qBittorrent authentication failed"),
+        (IntegrationError("qbittorrent", "HTTP 403: Forbidden", status_code=403), "qBittorrent authentication failed"),
+        (IntegrationError("qbittorrent", "unreachable: connection refused"), "qBittorrent is not responding"),
+    ],
+)
+async def test_download_telemetry_classifies_qbittorrent_torrents_summary_error(
+    monkeypatch,
+    exc: IntegrationError,
+    expected_reason: str,
+):
+    """Failure in get_all_torrents_summary also classifies the qBittorrent reason."""
+    from unittest.mock import AsyncMock
+
+    from app.integrations import downloads as dl_mod
+    from app.integrations.arr import radarr, sonarr
+    from app.models import Role
+
+    viewer = User(
+        plex_uuid="uuid-viewer-summary",
+        plex_user_id="viewer-summary",
+        username="nikos",
+        role=Role.USER,
+        tautulli_user_id="1",
+    )
+
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(sonarr, "api_key", None)
+
+    mock_transfer = AsyncMock(return_value={"connection_status": "connected"})
+    mock_transfer.cache_clear = lambda: None
+    monkeypatch.setattr(qbittorrent, "get_transfer_info", mock_transfer)
+    monkeypatch.setattr(
+        qbittorrent,
+        "get_all_torrents_summary",
+        AsyncMock(side_effect=exc),
+    )
+    mock_radarr_queue = AsyncMock(
+        return_value=[
+            {
+                "id": 1,
+                "title": "Dune.2021.1080p",
+                "status": "downloading",
+                "trackedDownloadStatus": "ok",
+                "trackedDownloadState": "downloading",
+                "size": 1000,
+                "sizeleft": 500,
+                "movie": {"id": 10, "title": "Dune", "year": 2021, "tags": [7]},
+            }
+        ]
+    )
+    mock_radarr_queue.cache_clear = lambda: None
+    monkeypatch.setattr(radarr, "get_queue", mock_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", AsyncMock(return_value={7}))
+
+    telemetry = await dl_mod.get_filtered_download_telemetry(viewer)
+
+    assert telemetry["available"] is True
+    assert telemetry["reason"] == expected_reason
+
 
 

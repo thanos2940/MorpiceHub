@@ -256,6 +256,8 @@ class QBittorrentClient(ServiceClient):
                 data=data,
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
             )
+        except IntegrationError:
+            raise
         except Exception as exc:
             raise IntegrationError(
                 self.name,
@@ -349,6 +351,8 @@ class QBittorrentClient(ServiceClient):
                     json=json_body,
                     headers=headers,
                 )
+            except IntegrationError:
+                raise
             except Exception as exc:
                 raise IntegrationError(
                     self.name,
