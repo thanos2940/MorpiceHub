@@ -39,7 +39,6 @@ import {
   DiscordIcon,
   DownloadIcon,
   ExternalLinkIcon,
-  FilmIcon,
   HistoryIcon,
   LightbulbIcon,
   PlayIcon,
@@ -57,7 +56,8 @@ import {
   WrenchIcon,
   XIcon,
 } from "./Icons";
-import { FadeImage } from "./Skeleton";
+import { Poster } from "./Poster";
+import { QuotaMeterRow } from "./QuotaMeterRow";
 
 type MediaStatusData = Extract<ChatWidget, { kind: "media_status" }>;
 type QuotaWatchlistData = Extract<ChatWidget, { kind: "quota_watchlist" }>;
@@ -74,44 +74,6 @@ type AdminEscalationsData = Extract<ChatWidget, { kind: "admin_escalations" }>;
 type AdminQuotasData = Extract<ChatWidget, { kind: "admin_quotas" }>;
 
 export { isGreekSubtitleTrack };
-
-function formatResetDate(raw: string | null | undefined, lang: "el" | "en"): string | null {
-  if (!raw) return null;
-  const parsed = new Date(raw);
-  if (Number.isNaN(parsed.getTime())) return raw;
-  return parsed.toLocaleDateString(lang === "el" ? "el-GR" : "en-US", {
-    month: "short",
-    day: "numeric",
-  });
-}
-
-function progressToneClass(used: number, limit: number, exceeded: boolean): string {
-  if (exceeded || used >= limit) return "hub-progress-danger";
-  if (limit > 0 && used / limit >= 0.8) return "hub-progress-warn";
-  return "hub-progress-ok";
-}
-
-function PosterThumb({
-  src,
-  alt,
-  className = "h-24 w-16 rounded-[10px]",
-}: {
-  src: string | null | undefined;
-  alt: string;
-  className?: string;
-}) {
-  if (src) {
-    return <FadeImage src={src} alt={alt} className={`${className} ring-1 ring-white/10`} />;
-  }
-  return (
-    <span
-      aria-hidden="true"
-      className={`${className} flex shrink-0 items-center justify-center bg-fill-2 text-label-3`}
-    >
-      <FilmIcon className="h-5 w-5" />
-    </span>
-  );
-}
 
 export const ChatWidgets = memo(function ChatWidgets({
   widgets,
@@ -290,7 +252,7 @@ function MediaStatusWidget({
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
       <div className="flex gap-3.5">
-        <PosterThumb src={widget.poster} alt={widget.title} />
+        <Poster src={widget.poster} alt={widget.title} iconClassName="h-5 w-5" />
 
         <div className="min-w-0 flex-1">
           <h2 className="line-clamp-2 text-body font-semibold text-label" title={widget.title}>
@@ -439,60 +401,6 @@ function MediaStatusWidget({
   );
 }
 
-function QuotaMeterRow({
-  label,
-  meter,
-  lang,
-}: {
-  label: string;
-  meter: QuotaMeter;
-  lang: "el" | "en";
-}) {
-  const { t } = useTranslation();
-  const resetText = formatResetDate(meter.reset_date, lang);
-  const hasLimit = meter.limit != null && meter.limit > 0;
-  const hasCap = meter.watchlist_cap != null && meter.watchlist_cap > 0;
-
-  return (
-    <div className="space-y-1.5">
-      <div className="flex flex-wrap items-baseline justify-between gap-2 text-footnote">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="font-semibold text-label">{label}</span>
-          {meter.pending_held > 0 && (
-            <span className="tag tag-amber">
-              {t("chat.widgets.pendingHeld", { count: meter.pending_held })}
-            </span>
-          )}
-        </div>
-        <div className="flex flex-wrap items-center gap-2 tabular-nums text-label-2">
-          <span>
-            {meter.limit != null
-              ? t("chat.widgets.quotaCount", { used: meter.used, limit: meter.limit })
-              : t("chat.widgets.quotaUsedUnlimited", { used: meter.used })}
-          </span>
-          {hasCap && meter.watchlist_usage != null && (
-            <span className="text-label-3">
-              · {t("chat.widgets.watchlistCapCount", { used: meter.watchlist_usage, limit: meter.watchlist_cap })}
-            </span>
-          )}
-          {resetText && (
-            <span className="text-label-3">· {t("chat.widgets.resetsOn", { date: resetText })}</span>
-          )}
-        </div>
-      </div>
-
-      {hasLimit && (
-        <progress
-          className={`hub-progress ${progressToneClass(meter.used, meter.limit!, meter.exceeded || meter.watchlist_cap_exceeded)}`}
-          value={Math.min(meter.used, meter.limit!)}
-          max={meter.limit!}
-          aria-label={`${label}: ${meter.used} / ${meter.limit}`}
-        />
-      )}
-    </div>
-  );
-}
-
 function QuotaWatchlistWidget({
   widget,
   disabled,
@@ -636,10 +544,11 @@ function QuotaWatchlistWidget({
               <li key={itemKey} className="px-3.5 py-2.5">
                 <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
                   <div className="flex min-w-0 flex-1 items-center gap-3">
-                    <PosterThumb
+                    <Poster
                       src={item.thumb}
                       alt={item.title}
                       className="h-12 w-8 rounded-md"
+                      iconClassName="h-5 w-5"
                     />
 
                     <div className="min-w-0 flex-1">
@@ -921,7 +830,7 @@ function SubtitlesStatusWidget({
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
       <div className="flex gap-3.5">
-        <PosterThumb src={widget.poster} alt={widget.title} />
+        <Poster src={widget.poster} alt={widget.title} iconClassName="h-5 w-5" />
 
         <div className="min-w-0 flex-1">
           <h2 className="line-clamp-2 text-body font-semibold text-label" title={widget.title}>
@@ -1040,7 +949,12 @@ function MediaTracksWidget({
     <section className="rounded-card bg-surface p-4 animate-fade-up">
       <div className="flex items-start gap-3">
         {widget.poster ? (
-          <PosterThumb src={widget.poster} alt={widget.title} className="h-16 w-11 rounded-lg" />
+          <Poster
+            src={widget.poster}
+            alt={widget.title}
+            className="h-16 w-11 rounded-lg"
+            iconClassName="h-5 w-5"
+          />
         ) : (
           <span className="icon-tile tile-blue h-10 w-10 rounded-[11px]">
             <SlidersIcon className="h-[18px] w-[18px]" />
@@ -1601,10 +1515,11 @@ function AdminApprovalsWidget({
             return (
               <li key={itemKey} className="px-3.5 py-3">
                 <div className="flex items-start gap-3">
-                  <PosterThumb
+                  <Poster
                     src={item.thumb}
                     alt={item.title}
                     className="h-14 w-10 rounded-md"
+                    iconClassName="h-5 w-5"
                   />
 
                   <div className="min-w-0 flex-1">

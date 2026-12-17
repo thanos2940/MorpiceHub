@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
+import { isIOS as detectIOS, isStandalone as detectStandalone } from "../utils/platform";
 import { PhoneIcon, PlusIcon, ShareIcon, XIcon } from "./Icons";
 import { Sheet } from "./Sheet";
 
@@ -40,19 +41,8 @@ export function usePWAInstall() {
   const [isIOS, setIsIOS] = useState(false);
 
   useEffect(() => {
-    // Check if already running as standalone PWA
-    const checkStandalone =
-      window.matchMedia("(display-mode: standalone)").matches ||
-      (window.navigator as unknown as { standalone?: boolean }).standalone === true;
-    setIsStandalone(Boolean(checkStandalone));
-
-    // Detect iOS (including iPadOS where userAgent reports as Macintosh with multi-touch)
-    const userAgent = window.navigator.userAgent.toLowerCase();
-    const isIosDevice =
-      (/iphone|ipad|ipod/.test(userAgent) ||
-        (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)) &&
-      !(window as unknown as { MSStream?: unknown }).MSStream;
-    setIsIOS(isIosDevice);
+    setIsStandalone(detectStandalone());
+    setIsIOS(detectIOS());
 
     promptSubscribers.add(setDeferredPrompt);
     setDeferredPrompt(capturedPrompt);

@@ -34,6 +34,7 @@ import {
   FlameIcon,
   HistoryIcon,
   PlayIcon,
+  RefreshIcon,
   SendIcon,
   SlidersIcon,
   Spinner,
@@ -42,6 +43,7 @@ import {
 import { EmptyState } from "../components/EmptyState";
 import { BarButton, NavBar } from "../components/NavBar";
 import { PullToRefresh } from "../components/PullToRefresh";
+import { QuotaMeterRow } from "../components/QuotaMeterRow";
 import { AdminCardSkeleton, RowsSkeleton } from "../components/Skeleton";
 import { useStuckCopy } from "../components/StuckNotice";
 import { Switch } from "../components/Switch";
@@ -93,24 +95,6 @@ const CARD_TABS = new Set<Tab>([
   "quotas",
   "mutations",
 ]);
-
-function RefreshGlyph({ className = "h-5 w-5" }: { className?: string }) {
-  return (
-    <svg
-      className={className}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.9"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-      <path d="M21 3v6h-6" />
-    </svg>
-  );
-}
 
 const dateTimeFormatters = new Map<string, Intl.DateTimeFormat>();
 const dateOnlyFormatters = new Map<string, Intl.DateTimeFormat>();
@@ -875,7 +859,7 @@ export default function AdminPage() {
         back={{ label: t("nav.account"), onClick: () => navigate("/account"), desktop: false }}
         trailing={
           <BarButton label={t("requests.refresh")} onClick={() => void handleManualRefresh()}>
-            <RefreshGlyph className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
+            <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
           </BarButton>
         }
       >
@@ -1550,10 +1534,12 @@ export default function AdminPage() {
                             <QuotaMeterRow
                               label={t("chat.widgets.moviesQuota")}
                               meter={movieMeter}
+                              variant="card"
                             />
                             <QuotaMeterRow
                               label={t("chat.widgets.showsQuota")}
                               meter={showMeter}
+                              variant="card"
                             />
                           </div>
                         )}
@@ -1917,7 +1903,7 @@ export default function AdminPage() {
                       onClick={() => void handleForceRefreshIntegrations()}
                       className="btn btn-sm btn-gray inline-flex min-h-[40px] items-center gap-2"
                     >
-                      <RefreshGlyph
+                      <RefreshIcon
                         className={`h-4 w-4 ${forceRefreshingIntegrations ? "animate-spin text-accent-text" : ""}`}
                       />
                       <span>
@@ -2052,7 +2038,7 @@ export default function AdminPage() {
                                   {isResetting ? (
                                     <Spinner className="h-3.5 w-3.5" />
                                   ) : (
-                                    <RefreshGlyph className="h-3.5 w-3.5" />
+                                    <RefreshIcon className="h-3.5 w-3.5" />
                                   )}
                                   <span>
                                     {isResetting
@@ -2077,7 +2063,7 @@ export default function AdminPage() {
                                 {isTesting ? (
                                   <Spinner className="h-3.5 w-3.5" />
                                 ) : (
-                                  <RefreshGlyph className="h-3.5 w-3.5" />
+                                  <RefreshIcon className="h-3.5 w-3.5" />
                                 )}
                                 <span>
                                   {isTesting
@@ -2126,58 +2112,6 @@ function extractFallbackMeter(
     return nested as QuotaMeter;
   }
   return null;
-}
-
-function QuotaMeterRow({
-  label,
-  meter,
-}: {
-  label: string;
-  meter: QuotaMeter | null;
-}) {
-  const { t } = useTranslation();
-  if (!meter) {
-    return (
-      <div className="rounded-[12px] bg-surface-2 px-3 py-2.5 text-footnote text-label-3">
-        {label}: —
-      </div>
-    );
-  }
-  const hasLimit = meter.limit != null && meter.limit > 0;
-  return (
-    <div className="space-y-1.5 rounded-[12px] bg-surface-2 px-3 py-2.5">
-      <div className="flex items-center justify-between gap-2 text-footnote">
-        <span className="font-medium text-label">{label}</span>
-        <span className="tabular-nums text-label-2">
-          {hasLimit
-            ? t("chat.widgets.quotaCount", { used: meter.used, limit: meter.limit })
-            : t("chat.widgets.quotaUsedUnlimited", { used: meter.used })}
-        </span>
-      </div>
-      {hasLimit && meter.limit != null && (
-        <progress
-          className={`hub-progress ${
-            meter.exceeded || meter.watchlist_cap_exceeded
-              ? "hub-progress-danger"
-              : meter.used / meter.limit >= 0.8
-                ? "hub-progress-warn"
-                : "hub-progress-ok"
-          }`}
-          value={Math.min(meter.used, meter.limit)}
-          max={meter.limit}
-          aria-label={label}
-        />
-      )}
-      {meter.watchlist_cap != null && meter.watchlist_cap > 0 && meter.watchlist_usage != null && (
-        <p className="text-caption text-label-3 tabular-nums">
-          {t("chat.widgets.watchlistCapCount", {
-            used: meter.watchlist_usage,
-            limit: meter.watchlist_cap,
-          })}
-        </p>
-      )}
-    </div>
-  );
 }
 
 const EscalationCard = memo(function EscalationCard({
