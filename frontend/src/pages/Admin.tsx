@@ -220,6 +220,9 @@ export default function AdminPage() {
   const [quotasConfigured, setQuotasConfigured] = useState(
     () => cachedQuotas?.configured ?? true,
   );
+  const [quotasDegraded, setQuotasDegraded] = useState<Record<string, string>>(
+    () => cachedQuotas?.degraded ?? {},
+  );
 
   const [mutations, setMutations] = useState<SharedMutationItem[]>(
     () => cachedMutations?.mutations ?? [],
@@ -325,6 +328,7 @@ export default function AdminPage() {
           const q = await api.adminQuotas(opts);
           setQuotasConfigured(q.configured);
           setQuotas(q.users ?? []);
+          setQuotasDegraded(q.degraded ?? {});
         } else if (targetTab === "mutations") {
           const m = await api.adminSharedMutations(opts);
           setMutations(m.mutations ?? []);
@@ -1400,6 +1404,35 @@ export default function AdminPage() {
 
             {tab === "quotas" && (
               <div className="stagger space-y-3">
+                {quotasConfigured && Object.keys(quotasDegraded).length > 0 && (
+                  <div
+                    role="alert"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-warning/30 bg-warning/[0.11] px-3.5 py-2.5 text-footnote text-warning"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <AlertIcon className="h-4 w-4 shrink-0" />
+                      <span className="min-w-0 break-words font-medium">
+                        {t("admin.quotasDegradedBanner")}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void loadTab("quotas", true)}
+                        className="rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-colors hover:bg-warning/30"
+                      >
+                        {t("common.retry")}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => selectTab("integrations")}
+                        className="rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-colors hover:bg-warning/30"
+                      >
+                        {t("admin.degradedBannerAction")}
+                      </button>
+                    </div>
+                  </div>
+                )}
                 {!quotasConfigured ? (
                   <EmptyState
                     framed

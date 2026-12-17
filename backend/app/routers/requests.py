@@ -26,7 +26,7 @@ from app.db import get_session
 from app.errors import StructuredHTTPException
 from app.integrations.arr import arr_poster as _arr_poster
 from app.integrations.arr import radarr, sonarr
-from app.integrations.base import IntegrationError, NotConfigured
+from app.integrations.base import IntegrationError, NotConfigured, sanitize_error_message
 from app.integrations.downloads import (
     get_filtered_download_telemetry,
     is_arr_record_downloading,
@@ -217,13 +217,14 @@ def _extract_timestamp(item: dict | None, *keys: str) -> str | None:
 async def leaving_soon(_: User = Depends(get_current_user)) -> dict[str, Any]:
     """Items currently scheduled for Maintainerr cleanup."""
     if not maintainerr.configured:
-        return {"configured": False, "items": []}
+        return {"configured": False, "items": [], "degraded": {}}
     try:
         items = await maintainerr.get_leaving_soon()
-        return {"configured": True, "items": items}
+        return {"configured": True, "items": items, "degraded": {}}
     except IntegrationError as exc:
-        log.warning("Maintainerr leaving-soon fetch failed: %s", exc)
-        return {"configured": True, "items": []}
+        sanitized = sanitize_error_message(exc)
+        log.warning("Maintainerr leaving-soon fetch failed: %s", sanitized)
+        return {"configured": True, "items": [], "degraded": {"maintainerr": sanitized}}
 
 
 @router.post("/leaving-soon/rescue")
@@ -313,11 +314,15 @@ async def upcoming_and_recent(
         return_exceptions=True,
     )
 
+    degraded: dict[str, str] = {}
+
     recently_added: list[dict[str, Any]] = []
     if isinstance(recent_res, list):
         recently_added = recent_res
     elif isinstance(recent_res, Exception):
-        log.warning("Plex recently added failed: %s", recent_res)
+        sanitized = sanitize_error_message(recent_res)
+        log.warning("Plex recently added failed: %s", sanitized)
+        degraded["plex"] = sanitized
 
     movies_upcoming: list[dict[str, Any]] = []
     if isinstance(radarr_res, list):
@@ -342,7 +347,9 @@ async def upcoming_and_recent(
                 }
             )
     elif isinstance(radarr_res, Exception):
-        log.warning("Radarr calendar failed: %s", radarr_res)
+        sanitized = sanitize_error_message(radarr_res)
+        log.warning("Radarr calendar failed: %s", sanitized)
+        degraded["radarr"] = sanitized
 
     shows_upcoming: list[dict[str, Any]] = []
     if isinstance(sonarr_res, list):
@@ -368,7 +375,9 @@ async def upcoming_and_recent(
                 }
             )
     elif isinstance(sonarr_res, Exception):
-        log.warning("Sonarr calendar failed: %s", sonarr_res)
+        sanitized = sanitize_error_message(sonarr_res)
+        log.warning("Sonarr calendar failed: %s", sanitized)
+        degraded["sonarr"] = sanitized
 
     upcoming = sorted(
         [*movies_upcoming, *shows_upcoming],
@@ -379,6 +388,7 @@ async def upcoming_and_recent(
         "upcoming": upcoming,
         "movies_upcoming": movies_upcoming,
         "shows_upcoming": shows_upcoming,
+        "degraded": degraded,
     }
 
 
@@ -519,19 +529,22 @@ async def get_my_requests(
     limit_summary: dict[str, Any] | None = None
     resolved_pulsarr_uid: str | None = None
 
-    async def _fetch_pulsarr_quota() -> tuple[str | None, dict[str, Any] | None]:
+    degraded: dict[str, str] = {}
+
+    async def _fetch_pulsarr_quota() -> tuple[str | None, dict[str, Any] | None, str | None]:
         # Session-free lookup: this runs inside the gather below, so the
         # discovered id is persisted on `session` only after the gather.
         pid = existing_pulsarr_uid or await resolve_pulsarr_user_id(user)
         discovered_pid = pid if pid and not existing_pulsarr_uid else None
         if not pid:
-            return None, None
+            return None, None, None
         try:
             summary = await pulsarr.get_user_limit_summary(pid)
         except Exception as exc:  # noqa: BLE001
-            log.warning("Failed to fetch quota for %s: %s", user.username, exc)
-            return discovered_pid, None
-        return discovered_pid, summary
+            sanitized = sanitize_error_message(exc)
+            log.warning("Failed to fetch quota for %s: %s", user.username, sanitized)
+            return discovered_pid, None, sanitized
+        return discovered_pid, summary, None
 
     tasks: list[Any] = [get_filtered_download_telemetry(user)]
     task_keys: list[str] = ["downloads"]
@@ -554,15 +567,49 @@ async def get_my_requests(
         tasks.append(_fetch_pulsarr_quota())
         task_keys.append("quota")
 
+    _task_source_map = {
+        "radarr_queue": "radarr",
+        "radarr_user_tags": "radarr",
+        "sonarr_queue": "sonarr",
+        "sonarr_user_tags": "sonarr",
+        "watchlist": "plex_discover",
+        "quota": "pulsarr",
+    }
+
     results = await asyncio.gather(*tasks, return_exceptions=True)
     for key, res in zip(task_keys, results):
         if isinstance(res, Exception):
+            sanitized = sanitize_error_message(res)
             if key == "downloads":
-                log.warning("Download telemetry unavailable for %s: %s", user.username, res)
+                log.warning("Download telemetry unavailable for %s: %s", user.username, sanitized)
+                source = (
+                    res.service
+                    if isinstance(res, IntegrationError) and res.service
+                    else "downloads"
+                )
+            elif key == "availability":
+                log.warning("Failed to fetch availability for %s: %s", user.username, sanitized)
+                source = (
+                    res.service
+                    if isinstance(res, IntegrationError) and res.service
+                    else "availability"
+                )
             else:
-                log.warning("Failed to fetch %s for %s: %s", key, user.username, res)
+                log.warning("Failed to fetch %s for %s: %s", key, user.username, sanitized)
+                source = _task_source_map.get(key, key)
+            degraded.setdefault(source, sanitized)
             continue
         if key == "downloads" and isinstance(res, dict):
+            if isinstance(res.get("degraded"), dict):
+                for src, err_msg in res["degraded"].items():
+                    degraded.setdefault(str(src), sanitize_error_message(err_msg))
+            elif res.get("available") is False and (
+                qbittorrent.configured or radarr.configured or sonarr.configured
+            ):
+                degraded.setdefault(
+                    "downloads",
+                    sanitize_error_message(res.get("reason") or "Download telemetry unavailable"),
+                )
             if res.get("available"):
                 active_downloads = res.get("downloads", [])
         elif key == "radarr_queue" and isinstance(res, list):
@@ -575,14 +622,19 @@ async def get_my_requests(
             sonarr_user_tags = res
         elif key == "availability":
             availability = res
+            if availability is not None and isinstance(getattr(availability, "degraded", None), dict):
+                for src, err_msg in availability.degraded.items():
+                    degraded.setdefault(str(src), sanitize_error_message(err_msg))
         elif key == "watchlist" and isinstance(res, list):
             watchlist_items = res
         elif key == "quota" and isinstance(res, tuple):
-            discovered_pid, summary = res
+            discovered_pid, summary, quota_err = res
             if discovered_pid:
                 resolved_pulsarr_uid = discovered_pid
             if isinstance(summary, dict):
                 limit_summary = summary
+            if quota_err:
+                degraded.setdefault("pulsarr", quota_err)
 
     if resolved_pulsarr_uid:
         try:
@@ -1043,7 +1095,7 @@ async def get_my_requests(
         for it in items:
             it["plex_url"] = None
 
-    return {"requests": items, "quota": limit_summary}
+    return {"requests": items, "quota": limit_summary, "degraded": degraded}
 
 
 @router.post("/search")
@@ -1054,7 +1106,7 @@ async def search_media(
     """Search Plex Discover for movies and TV shows to request."""
     plex_token = decrypt_token(user.plex_token_encrypted)
     if not plex_token:
-        return {"candidates": []}
+        return {"candidates": [], "degraded": {}}
 
     try:
         candidates = await plex_discover.search(
@@ -1063,10 +1115,11 @@ async def search_media(
             media_type=payload.media_type,
             limit=10,
         )
-        return {"candidates": candidates}
+        return {"candidates": candidates, "degraded": {}}
     except Exception as exc:
-        log.warning("Plex Discover search failed: %s", exc)
-        return {"candidates": []}
+        sanitized = sanitize_error_message(exc)
+        log.warning("Plex Discover search failed: %s", sanitized)
+        return {"candidates": [], "degraded": {"plex_discover": sanitized}}
 
 
 @router.post("/create")

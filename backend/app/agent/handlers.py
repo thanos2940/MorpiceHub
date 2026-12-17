@@ -28,7 +28,7 @@ from app.async_utils import empty_list
 from app.config import settings
 from app.guides import search_guides as search_guide_docs
 from app.integrations.arr import radarr, sonarr
-from app.integrations.base import IntegrationError
+from app.integrations.base import IntegrationError, sanitize_error_message
 from app.integrations.maintainerr import maintainerr
 from app.integrations.omnisub import OmnisubError, omnisub
 from app.integrations.plex import plex
@@ -1597,8 +1597,36 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
             "_options": [_escalate_option(ctx.locale)],
         }
 
+    raw_degraded = telemetry.get("degraded")
+    degraded: dict[str, str] = (
+        {
+            str(src): sanitize_error_message(err_msg)
+            for src, err_msg in raw_degraded.items()
+        }
+        if isinstance(raw_degraded, dict)
+        else {}
+    )
+
+    if telemetry.get("available") is False:
+        reason = telemetry.get("reason")
+        sanitized_reason = sanitize_error_message(reason) if reason else ""
+        error_msg = (
+            f"Download telemetry is currently unavailable ({sanitized_reason})."
+            if sanitized_reason
+            else "Download telemetry is currently unavailable because the download services are not responding."
+        )
+        out_unavail: dict[str, Any] = {
+            "error": error_msg,
+            "available": False,
+            "_options": [_escalate_option(ctx.locale)],
+        }
+        if degraded:
+            out_unavail["degraded"] = degraded
+        return out_unavail
+
     downloads = telemetry.get("downloads", [])
     total_dl_speed = telemetry.get("total_download_speed_human")
+    degraded_sources_text = ", ".join(sorted(degraded.keys()))
 
     clean_q = query.strip().lower() if query else ""
     if clean_q in GENERIC_DOWNLOAD_QUERIES:
@@ -1627,18 +1655,25 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
                     }
                 ],
             }
+            if degraded:
+                out["degraded"] = degraded
             if stuck_info.get("stuck"):
                 out["note"] = _stuck_note([match])
                 out["_options"] = _stuck_download_options(ctx.locale, [match])
             return out
         clean_missing_q = query.strip()
+        missing_note = (
+            f"No download matching '{query}' was found, but download telemetry is partially degraded ({degraded_sources_text} unavailable)."
+            if degraded
+            else f"No download matching '{query}' was found for your requests."
+        )
         out_missing: dict[str, Any] = {
             "found": False,
             "query": query,
             "active_downloads_count": len(downloads),
             "active_downloads": [d.get("title") or d["name"] for d in downloads[:5]],
             "total_download_speed": total_dl_speed,
-            "note": f"No download matching '{query}' was found for your requests.",
+            "note": missing_note,
             "_options": [
                 _opt(
                     f"Έλεγχος «{clean_missing_q}»" if el else f"Check {clean_missing_q}",
@@ -1656,6 +1691,8 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
                 ),
             ],
         }
+        if degraded:
+            out_missing["degraded"] = degraded
         if downloads:
             out_missing["_widgets"] = [
                 {
@@ -1667,14 +1704,24 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         return out_missing
 
     if not downloads:
-        return {
+        empty_note = (
+            f"Download telemetry is partially degraded ({degraded_sources_text} unavailable), so active downloads may be incomplete."
+            if degraded
+            else (
+                "You have no active downloads in progress right now."
+                if getattr(ctx.user, "role", None) != Role.ADMIN
+                else "There are no active downloads in progress right now."
+            )
+        )
+        out_empty: dict[str, Any] = {
             "active_downloads": [],
             "count": 0,
             "total_download_speed": total_dl_speed or "0 B/s",
-            "note": "You have no active downloads in progress right now."
-            if getattr(ctx.user, "role", None) != Role.ADMIN
-            else "There are no active downloads in progress right now.",
+            "note": empty_note,
         }
+        if degraded:
+            out_empty["degraded"] = degraded
+        return out_empty
 
     stuck = [d for d in downloads if d.get("stuck")]
     _max_non_stuck = 5
@@ -1710,6 +1757,8 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
             }
         ],
     }
+    if degraded:
+        payload["degraded"] = degraded
     if len(downloads) > len(llm_downloads):
         payload["omitted_active_count"] = len(downloads) - len(llm_downloads)
     if stuck:
@@ -3974,6 +4023,7 @@ async def admin_get_server_health(ctx: ToolContext) -> dict:
     services = health["services"]
     disks = health["disks"]
     arr_health = health["arr_health"]
+    degraded = health.get("degraded") or {}
     counts = {
         "open_escalations": health["open_escalations"],
         "unresolved_escalations": health["unresolved_escalations"],
@@ -3987,6 +4037,7 @@ async def admin_get_server_health(ctx: ToolContext) -> dict:
         "disks": disks,
         "arr_health": arr_health,
         "counts": counts,
+        "degraded": degraded,
         "_widgets": [
             {
                 "kind": "admin_health",
@@ -3995,6 +4046,7 @@ async def admin_get_server_health(ctx: ToolContext) -> dict:
                 "disks": disks,
                 "arr_health": arr_health,
                 "counts": counts,
+                "degraded": degraded,
             }
         ],
     }

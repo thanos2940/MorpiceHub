@@ -23,7 +23,7 @@ from app.async_utils import empty_list
 from app.config import settings
 from app.integrations.arr import arr_poster as _arr_poster
 from app.integrations.arr import radarr, sonarr
-from app.integrations.base import TTL_QUERY, IntegrationError
+from app.integrations.base import TTL_QUERY, IntegrationError, sanitize_error_message
 from app.integrations.plex import plex
 from app.integrations.plex_discover import plex_discover
 from app.integrations.pulsarr import ensure_pulsarr_user_id, is_limited_for, pulsarr
@@ -230,7 +230,7 @@ class _AvailabilityIndex:
     which rows it is asked about.
     """
 
-    __slots__ = ("_by_tmdb", "_by_tvdb", "_by_word", "_meta", "_rows", "_seasons")
+    __slots__ = ("_by_tmdb", "_by_tvdb", "_by_word", "_meta", "_rows", "_seasons", "degraded")
 
     def __init__(self) -> None:
         self._rows: list[tuple[str, int | None, str, bool, bool | None]] = []
@@ -239,6 +239,7 @@ class _AvailabilityIndex:
         self._by_word: dict[str, list[int]] = {}
         self._by_tmdb: dict[int, list[int]] = {}
         self._by_tvdb: dict[int, list[int]] = {}
+        self.degraded: dict[str, str] = {}
 
     def add(
         self,
@@ -509,6 +510,7 @@ async def build_availability_index() -> _AvailabilityIndex:
     )
 
     degraded = False
+    degraded_sources: dict[str, str] = {}
     failures: list[Exception] = []
     movies: list[dict] = []
     series: list[dict] = []
@@ -517,7 +519,9 @@ async def build_availability_index() -> _AvailabilityIndex:
         if radarr_configured:
             degraded = True
             failures.append(movies_res)
-            log.warning("Radarr library unavailable for availability index: %s", movies_res)
+            sanitized = sanitize_error_message(movies_res)
+            degraded_sources["radarr"] = sanitized
+            log.warning("Radarr library unavailable for availability index: %s", sanitized)
     elif isinstance(movies_res, list):
         movies = movies_res
 
@@ -525,7 +529,9 @@ async def build_availability_index() -> _AvailabilityIndex:
         if sonarr_configured:
             degraded = True
             failures.append(series_res)
-            log.warning("Sonarr library unavailable for availability index: %s", series_res)
+            sanitized = sanitize_error_message(series_res)
+            degraded_sources["sonarr"] = sanitized
+            log.warning("Sonarr library unavailable for availability index: %s", sanitized)
     elif isinstance(series_res, list):
         series = series_res
 
@@ -534,6 +540,7 @@ async def build_availability_index() -> _AvailabilityIndex:
         raise failures[0]
 
     index = _AvailabilityIndex()
+    index.degraded = degraded_sources
 
     for movie in movies:
         index.add(
