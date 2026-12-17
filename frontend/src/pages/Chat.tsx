@@ -3595,6 +3595,7 @@ function ErrorNotice({
   disabled?: boolean;
 }) {
   const { t, i18n } = useTranslation();
+  const { requireSignIn } = useAuth();
   const base = code ? code.split(":")[0] : "";
   const isCooldown = !rawMessage && isCooldownErrorCode(code);
   const initialSeconds = useMemo(
@@ -3652,6 +3653,7 @@ function ErrorNotice({
       base === "rate_limited");
   const showRetry =
     Boolean(onRetry) && base !== "assistant_not_configured" && base !== "unauthorized";
+  const showSignIn = !rawMessage && base === "unauthorized";
   const retryLabel = isCoolingDown
     ? t("chat.errors.retryIn", { time: countdownLabel })
     : base === "escalation_failed"
@@ -3667,7 +3669,7 @@ function ErrorNotice({
         <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
         <p className="text-subhead text-label">{text}</p>
       </div>
-      {(showHelp || showRetry) && (
+      {(showHelp || showRetry || showSignIn) && (
         <div className="flex flex-wrap items-center justify-end gap-2.5">
           {showHelp && (
             <Link
@@ -3686,6 +3688,15 @@ function ErrorNotice({
             >
               <RefreshIcon className="h-3.5 w-3.5" />
               <span>{retryLabel}</span>
+            </button>
+          )}
+          {showSignIn && (
+            <button
+              type="button"
+              onClick={requireSignIn}
+              className="btn btn-sm btn-filled shrink-0"
+            >
+              {t("chat.errors.signIn")}
             </button>
           )}
         </div>

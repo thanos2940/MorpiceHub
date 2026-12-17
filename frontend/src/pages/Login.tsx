@@ -12,10 +12,15 @@ import { isStandalone } from "../utils/platform";
 // "handoff": Plex approved the sign-in in a browser that did not start it —
 // typically Safari, when the sign-in began in the home-screen app. The app
 // itself completes the login; this window only needs to say so.
-type Phase = "idle" | "waiting" | "denied" | "failed" | "handoff";
+type Phase = "idle" | "waiting" | "denied" | "failed" | "unavailable" | "handoff";
 
 const POLL_INTERVAL = 2000;
 const POLL_TIMEOUT = 5 * 60 * 1000;
+export const MAX_CONSECUTIVE_SERVER_ERRORS = 3;
+
+export function isServerErrorStatus(status: number): boolean {
+  return status >= 500 && status < 600;
+}
 
 export default function LoginPage() {
   const { t, i18n } = useTranslation();
@@ -24,6 +29,7 @@ export default function LoginPage() {
   const [authUrl, setAuthUrl] = useState<string | null>(null);
   const timer = useRef<number | null>(null);
   const cancelled = useRef(false);
+  const inFlight = useRef(false);
   const tickNow = useRef<(() => void) | null>(null);
   const onCallback = window.location.pathname.endsWith("/auth/callback");
 
@@ -51,9 +57,10 @@ export default function LoginPage() {
     stopPolling();
     cancelled.current = false;
     const startedAt = Date.now();
+    let consecutiveServerErrors = 0;
 
     const tick = async () => {
-      if (cancelled.current) return;
+      if (cancelled.current || inFlight.current) return;
 
       if (Date.now() - startedAt > POLL_TIMEOUT) {
         stopPolling();
@@ -61,15 +68,19 @@ export default function LoginPage() {
         return;
       }
 
+      inFlight.current = true;
+      let shouldScheduleNext = false;
       try {
         const result = await api.claimLogin();
         if (cancelled.current) return;
+        consecutiveServerErrors = 0;
         if (result !== PIN_PENDING) {
           stopPolling();
           await refresh();
           return;
         }
         // PIN_PENDING: the user has not approved in Plex yet. Keep waiting.
+        shouldScheduleNext = true;
       } catch (error) {
         if (cancelled.current) return;
         // A dropped connection mid-flow is not a rejected login — the Plex tab
@@ -87,10 +98,21 @@ export default function LoginPage() {
             setPhase(onCallback ? "handoff" : "failed");
             return;
           }
+          if (isServerErrorStatus(error.status)) {
+            consecutiveServerErrors += 1;
+            if (consecutiveServerErrors >= MAX_CONSECUTIVE_SERVER_ERRORS) {
+              stopPolling();
+              setPhase("unavailable");
+              return;
+            }
+          }
         }
+        shouldScheduleNext = true;
+      } finally {
+        inFlight.current = false;
       }
 
-      if (cancelled.current) return;
+      if (cancelled.current || !shouldScheduleNext) return;
       timer.current = window.setTimeout(() => void tick(), POLL_INTERVAL);
     };
 
@@ -98,6 +120,7 @@ export default function LoginPage() {
     // PIN is usually already approved, and waiting 2s to find that out reads
     // as the app being slow.
     tickNow.current = () => {
+      if (cancelled.current || inFlight.current) return;
       if (timer.current !== null) window.clearTimeout(timer.current);
       timer.current = null;
       void tick();
@@ -177,6 +200,13 @@ export default function LoginPage() {
           <div role="alert" className="mb-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4 text-left animate-fade-down">
             <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
             <p className="text-subhead text-label">{t("login.failed")}</p>
+          </div>
+        )}
+
+        {phase === "unavailable" && (
+          <div role="alert" className="mb-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4 text-left animate-fade-down">
+            <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+            <p className="text-subhead text-label">{t("login.serverUnavailable")}</p>
           </div>
         )}
 

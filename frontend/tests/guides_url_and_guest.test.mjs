@@ -43,11 +43,11 @@ async function renderGuidesRoute(url, lang = "en") {
       I18nextProvider,
       { i18n },
       React.createElement(
-        AuthProvider,
-        null,
+        StaticRouter,
+        { location: url },
         React.createElement(
-          StaticRouter,
-          { location: url },
+          AuthProvider,
+          null,
           React.createElement(
             Routes,
             null,
