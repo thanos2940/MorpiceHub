@@ -91,7 +91,7 @@ Core views (`frontend/src/pages/`):
 
 ### Color & Surface Philosophy
 - **Warm Roasted Espresso Canvas (`#141211`)**: Lifted off pure black to reduce OLED glare while maintaining ~14:1 contrast with `#ebe5de` primary text.
-- **Translucent Glass Surfaces (`surface`, `surface-2`, `surface-3`)**: Warm-tinted translucent layers over the ambient background (`Ambient.tsx`). Use `surface-solid` / `surface-solid-2` when hiding content underneath (bottom sheets, swipe-to-reveal rows), `surface-composer` (`#1b1816`) for the active chat composer shell, `surface-pill` (`#231f1c`) for the opaque chat thinking pill, and `surface-bubble` (`#443026`) for user chat message bubbles.
+- **Translucent Glass Surfaces (`surface`, `surface-2`, `surface-3`)**: Warm-tinted translucent layers over the ambient background (`Ambient.tsx`). Use `surface-solid` / `surface-solid-2` when hiding content underneath (bottom sheets, swipe-to-reveal rows), `surface-composer` (`#1b1816`) for the active chat composer shell, `surface-pill` (`#231f1c`) for small opaque pills, and `surface-bubble` (`#443026`) for user chat message bubbles.
 - **Restrained Accent (`accent: #d88c5a`, `accent-hover: #e39a69`, `accent-active: #c97f50`, `accent-text: #eba676`, `accent-on: #24170f`, `accent-grad-from: #f0b58a`, `accent-grad-to: #c9763f`, `accent-glow: #f0c090`)**: Softened tangerine reserved for the primary action on a screen, send/progress gradients, and active states; `headline-from` (`#fff5ec`), `headline-via` (`#f3c39c`), and `headline-to` (`#d9a6c4`) drive warm display gradient headlines.
 - **Desaturated Status Hues**: `positive`, `warning`, `danger` (with `danger-text: #f0a9a3` for tinted danger tags/buttons on nested dark surfaces and `danger-on: #2a1614` for destructive-on-fill text), `info`, `violet`, `teal` (`#86c5bf`) — readable without visual fatigue when many badges appear on one screen.
 - **Control Surfaces & CSS Custom Properties**: `control-thumb` (`#5a4c41`), `control-knob` (`#f4efe9`), `control-border` (`rgb(235 229 222 / 0.45)`), and `focus-ring` (`#eba676`) back segmented pills, toggle switches, resting input boundaries, and keyboard/pointer focus rings at >= 3.0:1 WCAG AA non-text contrast; all semantic palette tokens are mirrored as `--color-*` custom properties in `:root` (`frontend/src/index.css`) for native elements such as `progress.hub-progress`.
@@ -105,6 +105,20 @@ Core views (`frontend/src/pages/`):
 - **Asymmetric ease-out curves** (`cubic-bezier(0.16, 1, 0.3, 1)` default, `350ms`) — quick departure, smooth settle.
 - **No sticky hover on touch**: `future.hoverOnlyWhenSupported: true` is enabled in Tailwind.
 - **Transform hygiene**: Page/sheet entrance animations end on `transform: none` (`fill-mode: backwards`) so `position: fixed` descendants and swipe-back gestures are never trapped.
+- **Immersive Assistant stage: Horizon Glow** (`ChatStage` in `components/ChatEffects.tsx`, phases from `hooks/useChatStagePhase.ts`): modelled on Gemini Live, the chat page reacts to the request lifecycle with light that rises only from the bottom edge.
+  - **Lights:** five wide, flat ellipses (`tangerine`, `headline-to`, `violet`, `accent-glow`, `info`) whose centres sit *below* the screen, each with a gaussian-like `color-mix(in oklab, …)` falloff, so no edge or bright point is ever visible. They screen-blend, drift sideways along the horizon, and a vertical mask plus fine grain keeps the top soft and free of banding.
+  - **Dots:** a halftone dot field (`ChatStageDots`, drawn on one canvas by `utils/chatDots.ts`) sits over the glow. Dots are largest at the bottom and sides and shrink to nothing as they rise. Two wandering vortices bend the rows into slow swirls, and the dots are white tinted by the palette tokens.
+  - `thinking`: on send the horizon swells up (`chat-glow-swell`), then breathes; the dots grow in.
+  - `answering`: once text streams in, the glow sinks to half height and 50% opacity and the dots dim to 42%, so the words lead.
+  - `settling` → `idle`: everything fades over 1.6s and unmounts, so an idle chat costs nothing.
+  - The thread composer bar turns clear while the stage is active so the light runs unbroken behind it. The composer keeps only its soft warm gradient outline and glow: no blobs or moving ribbon.
+  - Rules: no floating blobs, sparks, edge bars or dot rows. Animate only `transform`/`opacity` (no `filter`/`backdrop-filter`). Motion is opt-in under `prefers-reduced-motion: no-preference`; reduced-motion users get a still glow and a still dot pattern that only fade.
+- **Thinking indicator & flowing replies**:
+  - `ThinkingPill` is the gradient `AssistantSparkle` (turning gently) beside a status line with a soft light passing through it (`chat-label-shimmer`). It has no pill surface and no dots. It settles in just after the question (`chat-thinking-in`). When the first words arrive it crossfades out in place (`data-leaving`, 420ms via `hooks/usePresence.ts`), because the indicator and the answer share one grid cell, so the text never jumps. A small sparkle also marks a reply that is still streaming.
+  - Streamed text is paced by `hooks/useSmoothReveal.ts`: words are released on animation frames at ≥26 words/s, speeding up so the reveal is never more than ~0.9s behind the network, always on word boundaries.
+  - While revealing, `Markdown` (`animate`) wraps each word in `.chat-word` inside `.prose-reveal`: new words rise 0.38em and fade in with a warm `accent-glow` tint that cools to the body colour (`chat-word-in`, 560ms); new blocks ease in (`chat-block-in`). Words keep positional keys and the streaming tail is keyed by its future index, so only fresh words animate.
+  - `.chat-word` is `inline-block` with `line-height: 1`, so the final unanimated render (swapped in 650ms after the last word) has identical line metrics. Copy appears only once the reveal is done.
+  - Reduced motion: the full text shows at once, with no word or indicator motion.
 
 ---
 

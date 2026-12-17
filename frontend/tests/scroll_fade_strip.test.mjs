@@ -24,11 +24,10 @@ test("ScrollFadeStrip encapsulates scroll-fade overlays, observers, and ARIA pas
   assert.match(strip, /aria-hidden="true"[\s\S]*?data-scroll-fade="right"[\s\S]*?pointer-events-none[\s\S]*?bg-gradient-to-l from-canvas/, "Right fade overlay must be pointer-events-none and aria-hidden");
 });
 
-test("All five mobile pill strips use ScrollFadeStrip instead of raw overflow-x-auto containers", () => {
+test("Mobile horizontal pill strips use ScrollFadeStrip instead of raw overflow-x-auto containers", () => {
   for (const relPath of [
     "pages/Requests.tsx",
     "pages/Subtitles.tsx",
-    "pages/Admin.tsx",
     "pages/Guides.tsx",
   ]) {
     const content = readSrc(relPath);
@@ -52,11 +51,13 @@ test("All five mobile pill strips use ScrollFadeStrip instead of raw overflow-x-
     "Subtitles.tsx must wrap both the season selector and request filter bars with ScrollFadeStrip",
   );
 
+  // Admin.tsx uses a grouped desktop SidebarSlot and wrapping mobile selector
+  // rather than a horizontally scrolling pill strip, so it must not have raw overflow-x-auto.
   const admin = readSrc("pages/Admin.tsx");
-  assert.match(
+  assert.doesNotMatch(
     admin,
-    /<ScrollFadeStrip[\s\S]*?role="tablist"[\s\S]*?aria-label=\{t\("admin\.tabsAria"\)\}/,
-    "Admin.tsx must pass role=tablist and aria-label through ScrollFadeStrip",
+    /overflow-x-auto/,
+    "Admin.tsx must not render raw overflow-x-auto pill containers",
   );
 });
 

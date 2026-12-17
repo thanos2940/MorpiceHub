@@ -433,9 +433,11 @@
   }
 
   /* --- Ambient background ------------------------------------------------- */
-  /* Static warm light behind the whole app: multi-stop radial gradients with a
-     bottom fade painted once so idle frames never invalidate backdrop-filter
-     glass layers. */
+  /* Static warm light behind the whole app. Two very wide, soft washes whose
+     centres sit above the top edge (no visible circle, edge or bright point),
+     with a gaussian-like falloff, then a fade into the canvas towards the
+     bottom. Painted once so idle frames never invalidate backdrop-filter glass
+     layers. */
   .ambient {
     position: absolute;
     inset: 0;
@@ -443,10 +445,32 @@
     pointer-events: none;
     z-index: 0;
     background:
-      linear-gradient(180deg, rgb(20 18 17 / 0) 0%, rgb(20 18 17 / 0.4) 55%, rgb(20 18 17 / 0.88) 100%),
-      radial-gradient(230px circle at 90px 70px, rgb(216 140 90 / 0.42) 0%, rgb(216 140 90 / 0) 68%),
-      radial-gradient(210px circle at calc(100% - 30px) 370px, rgb(150 110 170 / 0.3) 0%, rgb(150 110 170 / 0) 68%),
-      radial-gradient(180px circle at 100px calc(100% - 220px), rgb(110 150 150 / 0.2) 0%, rgb(110 150 150 / 0) 68%);
+      linear-gradient(
+        180deg,
+        transparent 0%,
+        color-mix(in oklab, var(--color-canvas) 40%, transparent) 55%,
+        color-mix(in oklab, var(--color-canvas) 88%, transparent) 100%
+      ),
+      radial-gradient(
+        ellipse 95% 62% at 18% -22%,
+        color-mix(in oklab, var(--color-accent) 26.0%, transparent) 0%,
+        color-mix(in oklab, var(--color-accent) 21.3%, transparent) 16%,
+        color-mix(in oklab, var(--color-accent) 14.3%, transparent) 34%,
+        color-mix(in oklab, var(--color-accent) 7.8%, transparent) 52%,
+        color-mix(in oklab, var(--color-accent) 3.4%, transparent) 70%,
+        color-mix(in oklab, var(--color-accent) 1.0%, transparent) 86%,
+        transparent 100%
+      ),
+      radial-gradient(
+        ellipse 85% 55% at 88% -26%,
+        color-mix(in oklab, var(--color-violet) 12.0%, transparent) 0%,
+        color-mix(in oklab, var(--color-violet) 9.8%, transparent) 16%,
+        color-mix(in oklab, var(--color-violet) 6.6%, transparent) 34%,
+        color-mix(in oklab, var(--color-violet) 3.6%, transparent) 52%,
+        color-mix(in oklab, var(--color-violet) 1.6%, transparent) 70%,
+        color-mix(in oklab, var(--color-violet) 0.5%, transparent) 86%,
+        transparent 100%
+      );
   }
 
   /* Children rise into place one after another. */
@@ -502,10 +526,9 @@
     color: transparent;
   }
 
-  /* --- Gemini-Live-inspired Chat Composer Aura & Swirling Dots ------------- */
-  /* Strictly compositor-only (transform + opacity) and gated behind
-     prefers-reduced-motion: no-preference so reduced-motion users get a calm
-     static luminous focus/replying cue without spatial movement. */
+  /* --- Assistant composer ------------------------------------------------- */
+  /* A calm warm outline and soft shadow that respond to focus, typing and
+     replying. Compositor-only (opacity on a static box-shadow layer). */
   .chat-composer-stage {
     position: relative;
   }
@@ -532,71 +555,6 @@
   }
   .chat-composer-stage[data-chat-state="replying"]::after {
     opacity: 1;
-  }
-
-  .chat-aura-bloom {
-    position: absolute;
-    inset: -16px -8px -12px;
-    z-index: 0;
-    pointer-events: none;
-    border-radius: 38px;
-    overflow: hidden;
-    opacity: 0;
-    transform: translate3d(0, 6px, 0) scale(0.95);
-    transition:
-      opacity 480ms cubic-bezier(0.22, 1, 0.36, 1),
-      transform 520ms cubic-bezier(0.16, 1, 0.3, 1);
-  }
-  .chat-composer-stage[data-chat-state="focused"] .chat-aura-bloom {
-    opacity: 0.72;
-    transform: translate3d(0, 0, 0) scale(1);
-  }
-  .chat-composer-stage[data-chat-state="typing"] .chat-aura-bloom {
-    opacity: 0.92;
-    transform: translate3d(0, -1px, 0) scale(1.015);
-  }
-  .chat-composer-stage[data-chat-state="replying"] .chat-aura-bloom {
-    opacity: 1;
-    transform: translate3d(0, -2px, 0) scale(1.025);
-  }
-
-  .chat-aura-orb {
-    position: absolute;
-    top: 50%;
-    height: 155%;
-    width: 56%;
-    border-radius: 9999px;
-    pointer-events: none;
-  }
-  .chat-aura-orb-warm {
-    left: 2%;
-    margin-top: -22%;
-    background: radial-gradient(
-      closest-side,
-      rgb(235 166 118 / 0.42) 0%,
-      rgb(242 114 18 / 0.16) 46%,
-      transparent 78%
-    );
-  }
-  .chat-aura-orb-violet {
-    left: 22%;
-    margin-top: -22%;
-    background: radial-gradient(
-      closest-side,
-      rgb(177 167 227 / 0.36) 0%,
-      rgb(150 110 170 / 0.14) 48%,
-      transparent 78%
-    );
-  }
-  .chat-aura-orb-sky {
-    right: 2%;
-    margin-top: -22%;
-    background: radial-gradient(
-      closest-side,
-      rgb(150 182 221 / 0.34) 0%,
-      rgb(146 199 164 / 0.12) 48%,
-      transparent 78%
-    );
   }
 
   .chat-composer-shell {
@@ -650,130 +608,200 @@
     opacity: 1;
   }
 
-  .chat-top-ribbon {
-    position: absolute;
-    inset: 0;
-    border-radius: inherit;
-    pointer-events: none;
-    overflow: hidden;
-    opacity: 0;
-    transition: opacity 420ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-  .chat-composer-stage[data-chat-state="focused"] .chat-top-ribbon {
-    opacity: 0.65;
-  }
-  .chat-composer-stage[data-chat-state="typing"] .chat-top-ribbon {
-    opacity: 0.88;
-  }
-  .chat-composer-stage[data-chat-state="replying"] .chat-top-ribbon {
-    opacity: 1;
-  }
-  .chat-top-ribbon-beam {
-    position: absolute;
-    top: 0;
-    left: 0;
-    height: 1.5px;
-    width: 44%;
-    border-radius: 9999px;
-    background: linear-gradient(
-      90deg,
-      transparent 0%,
-      rgb(235 166 118 / 0.85) 28%,
-      rgb(177 167 227 / 0.9) 55%,
-      rgb(150 182 221 / 0.8) 78%,
-      transparent 100%
-    );
-  }
 
-  /* Swirling luminous dots (Gemini Live inspired orbital figure-8 ribbon). */
-  .swirl-dots {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 44px;
-    height: 18px;
-    flex-shrink: 0;
-  }
-  .swirl-dots-sm {
-    width: 34px;
-    height: 14px;
-  }
-  .swirl-dot {
-    position: absolute;
-    width: 6.5px;
-    height: 6.5px;
-    border-radius: 9999px;
-  }
-  .swirl-dots-sm .swirl-dot {
-    width: 5px;
-    height: 5px;
-  }
-  .swirl-dot-1 {
-    background: radial-gradient(
-      circle at 35% 35%,
-      var(--color-headline-from),
-      var(--color-accent-text) 58%,
-      var(--color-accent)
-    );
-    box-shadow: 0 0 10px 1px rgb(235 166 118 / 0.65);
-    transform: translate3d(-13px, 0, 0);
-  }
-  .swirl-dot-2 {
-    background: radial-gradient(
-      circle at 35% 35%,
-      color-mix(in srgb, var(--color-tangerine) 16%, white),
-      var(--color-tangerine) 62%,
-      color-mix(in srgb, var(--color-tangerine) 82%, black)
-    );
-    box-shadow: 0 0 10px 1px rgb(242 114 18 / 0.55);
-    transform: translate3d(-4.5px, 0, 0);
-  }
-  .swirl-dot-3 {
-    background: radial-gradient(
-      circle at 35% 35%,
-      color-mix(in srgb, var(--color-violet) 16%, white),
-      var(--color-violet) 60%,
-      color-mix(in srgb, var(--color-violet) 80%, black)
-    );
-    box-shadow: 0 0 10px 1px rgb(177 167 227 / 0.65);
-    transform: translate3d(4.5px, 0, 0);
-  }
-  .swirl-dot-4 {
-    background: radial-gradient(
-      circle at 35% 35%,
-      color-mix(in srgb, var(--color-info) 16%, white),
-      var(--color-info) 60%,
-      color-mix(in srgb, var(--color-info) 78%, black)
-    );
-    box-shadow: 0 0 10px 1px rgb(150 182 221 / 0.6);
-    transform: translate3d(13px, 0, 0);
-  }
-  .swirl-dots-sm .swirl-dot-1 { transform: translate3d(-10px, 0, 0); }
-  .swirl-dots-sm .swirl-dot-2 { transform: translate3d(-3.3px, 0, 0); }
-  .swirl-dots-sm .swirl-dot-3 { transform: translate3d(3.3px, 0, 0); }
-  .swirl-dots-sm .swirl-dot-4 { transform: translate3d(10px, 0, 0); }
-
+  /* --- Thinking indicator -------------------------------------------------- */
+  /* A gradient sparkle beside a status line with a soft light passing through
+     it: no pill, no dots. It settles in after the question and, with
+     data-leaving, crossfades out over the first words of the reply. */
   .chat-thinking-pill {
     position: relative;
-    overflow: hidden;
-    background: var(--color-surface-pill);
-    box-shadow:
-      inset 0 0 0 1px rgb(255 248 240 / 0.09),
-      inset 0 1px 0 rgb(255 255 255 / 0.09),
-      0 10px 28px -12px rgb(216 140 90 / 0.25);
   }
-  .chat-thinking-glow {
+  .chat-thinking-pill[data-leaving] {
+    opacity: 0;
+    transform: translate3d(0, -6px, 0);
+    transition:
+      opacity 420ms cubic-bezier(0.32, 0.72, 0, 1),
+      transform 420ms cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  .chat-thinking-label {
+    color: var(--color-label-2);
+  }
+  .chat-sparkle {
+    flex: none;
+    display: block;
+  }
+
+  /* --- Immersive chat stage: Horizon Glow ---------------------------------- */
+  /* Page-level light behind the Assistant thread (ChatStage in
+     components/ChatEffects.tsx), modelled on Gemini Live: light only rises
+     from the bottom edge. Each colour is a wide, flat ellipse whose centre sits
+     below the screen with a gaussian-like falloff, so no edge or bright point
+     is ever visible; colours blend additively and drift sideways; fine grain
+     prevents banding. A canvas of halftone dots (ChatStageDots) swirls over
+     it. On send the horizon swells up and breathes while thinking; while the
+     answer streams it sinks to half and dims; then it fades away.
+     Compositor-only (transform + opacity); motion is opt-in under
+     prefers-reduced-motion: no-preference. */
+  .chat-stage {
     position: absolute;
-    inset: -20% -10%;
+    inset: 0;
+    z-index: -1;
+    overflow: hidden;
     pointer-events: none;
-    opacity: 0.7;
-    background: radial-gradient(
-      closest-side,
-      rgb(235 166 118 / 0.2) 0%,
-      rgb(177 167 227 / 0.14) 55%,
+    contain: strict;
+    opacity: 1;
+    transition: opacity 1600ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .chat-stage[data-phase="settling"] {
+    opacity: 0;
+  }
+  .chat-stage-glow {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: min(68svh, 640px);
+    transform-origin: 50% 100%;
+    transform: scale3d(1, 1, 1);
+    opacity: 1;
+    transition:
+      transform 1800ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 1600ms cubic-bezier(0.22, 1, 0.36, 1);
+    -webkit-mask-image: linear-gradient(
+      to top,
+      black 0%,
+      black 22%,
+      rgb(0 0 0 / 0.72) 44%,
+      rgb(0 0 0 / 0.32) 66%,
+      rgb(0 0 0 / 0.08) 84%,
       transparent 100%
     );
+    mask-image: linear-gradient(
+      to top,
+      black 0%,
+      black 22%,
+      rgb(0 0 0 / 0.72) 44%,
+      rgb(0 0 0 / 0.32) 66%,
+      rgb(0 0 0 / 0.08) 84%,
+      transparent 100%
+    );
+  }
+  .chat-stage[data-phase="answering"] .chat-stage-glow {
+    transform: scale3d(1, 0.5, 1);
+    opacity: 0.5;
+  }
+  .chat-stage[data-phase="settling"] .chat-stage-glow {
+    transform: scale3d(1, 0.35, 1);
+  }
+  .chat-stage-swell,
+  .chat-stage-breath {
+    position: absolute;
+    inset: 0;
+    transform-origin: 50% 100%;
+  }
+  .chat-stage-breath {
+    isolation: isolate;
+  }
+  .chat-stage-lobe {
+    position: absolute;
+    bottom: -58%;
+    border-radius: 50%;
+    mix-blend-mode: screen;
+  }
+  .chat-stage-lobe-1 {
+    left: -30%;
+    width: 95%;
+    height: 120%;
+    background: radial-gradient(
+      closest-side,
+      color-mix(in oklab, var(--color-tangerine) 95.0%, transparent) 0%,
+      color-mix(in oklab, var(--color-tangerine) 81.7%, transparent) 14%,
+      color-mix(in oklab, var(--color-tangerine) 58.9%, transparent) 30%,
+      color-mix(in oklab, var(--color-tangerine) 36.1%, transparent) 46%,
+      color-mix(in oklab, var(--color-tangerine) 18.1%, transparent) 62%,
+      color-mix(in oklab, var(--color-tangerine) 6.7%, transparent) 78%,
+      color-mix(in oklab, var(--color-tangerine) 1.9%, transparent) 90%,
+      transparent 100%
+    );
+  }
+  .chat-stage-lobe-2 {
+    left: 5%;
+    width: 90%;
+    height: 105%;
+    background: radial-gradient(
+      closest-side,
+      color-mix(in oklab, var(--color-headline-to) 80.0%, transparent) 0%,
+      color-mix(in oklab, var(--color-headline-to) 68.8%, transparent) 14%,
+      color-mix(in oklab, var(--color-headline-to) 49.6%, transparent) 30%,
+      color-mix(in oklab, var(--color-headline-to) 30.4%, transparent) 46%,
+      color-mix(in oklab, var(--color-headline-to) 15.2%, transparent) 62%,
+      color-mix(in oklab, var(--color-headline-to) 5.6%, transparent) 78%,
+      color-mix(in oklab, var(--color-headline-to) 1.6%, transparent) 90%,
+      transparent 100%
+    );
+  }
+  .chat-stage-lobe-3 {
+    left: 35%;
+    width: 100%;
+    height: 118%;
+    background: radial-gradient(
+      closest-side,
+      color-mix(in oklab, var(--color-violet) 85.0%, transparent) 0%,
+      color-mix(in oklab, var(--color-violet) 73.1%, transparent) 14%,
+      color-mix(in oklab, var(--color-violet) 52.7%, transparent) 30%,
+      color-mix(in oklab, var(--color-violet) 32.3%, transparent) 46%,
+      color-mix(in oklab, var(--color-violet) 16.1%, transparent) 62%,
+      color-mix(in oklab, var(--color-violet) 6.0%, transparent) 78%,
+      color-mix(in oklab, var(--color-violet) 1.7%, transparent) 90%,
+      transparent 100%
+    );
+  }
+  .chat-stage-lobe-4 {
+    left: -5%;
+    width: 70%;
+    height: 80%;
+    background: radial-gradient(
+      closest-side,
+      color-mix(in oklab, var(--color-accent-glow) 72.0%, transparent) 0%,
+      color-mix(in oklab, var(--color-accent-glow) 62.0%, transparent) 14%,
+      color-mix(in oklab, var(--color-accent-glow) 44.6%, transparent) 30%,
+      color-mix(in oklab, var(--color-accent-glow) 27.4%, transparent) 46%,
+      color-mix(in oklab, var(--color-accent-glow) 13.6%, transparent) 62%,
+      color-mix(in oklab, var(--color-accent-glow) 5.0%, transparent) 78%,
+      color-mix(in oklab, var(--color-accent-glow) 1.4%, transparent) 90%,
+      transparent 100%
+    );
+  }
+  .chat-stage-lobe-5 {
+    left: 55%;
+    width: 80%;
+    height: 95%;
+    background: radial-gradient(
+      closest-side,
+      color-mix(in oklab, var(--color-info) 75.0%, transparent) 0%,
+      color-mix(in oklab, var(--color-info) 64.5%, transparent) 14%,
+      color-mix(in oklab, var(--color-info) 46.5%, transparent) 30%,
+      color-mix(in oklab, var(--color-info) 28.5%, transparent) 46%,
+      color-mix(in oklab, var(--color-info) 14.2%, transparent) 62%,
+      color-mix(in oklab, var(--color-info) 5.3%, transparent) 78%,
+      color-mix(in oklab, var(--color-info) 1.5%, transparent) 90%,
+      transparent 100%
+    );
+  }
+  .chat-stage-grain {
+    position: absolute;
+    inset: 0;
+    opacity: 0.07;
+    mix-blend-mode: overlay;
+    background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='180' height='180'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 .9 0'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>");
+    background-size: 180px 180px;
+  }
+  .chat-stage-dots {
+    position: absolute;
+    left: 0;
+    bottom: 0;
+    width: 100%;
+    height: min(50svh, 420px);
   }
 
   @media (prefers-reduced-motion: no-preference) {
@@ -789,37 +817,6 @@
     .chat-composer-stage[data-chat-state="replying"]::after {
       transform: translate3d(0, -1.5px, 0);
     }
-
-    .chat-composer-stage[data-chat-state="focused"] .chat-aura-orb-warm {
-      animation: chat-orb-sway-a 8.4s ease-in-out infinite;
-    }
-    .chat-composer-stage[data-chat-state="focused"] .chat-aura-orb-violet {
-      animation: chat-orb-sway-b 9.6s ease-in-out infinite;
-    }
-    .chat-composer-stage[data-chat-state="focused"] .chat-aura-orb-sky {
-      animation: chat-orb-sway-c 8.8s ease-in-out infinite;
-    }
-
-    .chat-composer-stage[data-chat-state="typing"] .chat-aura-orb-warm {
-      animation: chat-orb-sway-a 6.2s ease-in-out infinite;
-    }
-    .chat-composer-stage[data-chat-state="typing"] .chat-aura-orb-violet {
-      animation: chat-orb-sway-b 7.2s ease-in-out infinite;
-    }
-    .chat-composer-stage[data-chat-state="typing"] .chat-aura-orb-sky {
-      animation: chat-orb-sway-c 6.6s ease-in-out infinite;
-    }
-
-    .chat-composer-stage[data-chat-state="replying"] .chat-aura-orb-warm {
-      animation: chat-orb-sway-a 4.6s ease-in-out infinite;
-    }
-    .chat-composer-stage[data-chat-state="replying"] .chat-aura-orb-violet {
-      animation: chat-orb-sway-b 5.4s ease-in-out infinite;
-    }
-    .chat-composer-stage[data-chat-state="replying"] .chat-aura-orb-sky {
-      animation: chat-orb-sway-c 5s ease-in-out infinite;
-    }
-
     .chat-composer-stage[data-chat-state="focused"] .chat-rim-spinner {
       animation: chat-rim-pulse-focused 5.2s ease-in-out infinite;
     }
@@ -830,60 +827,80 @@
       animation: chat-rim-pulse-replying 2.4s ease-in-out infinite;
     }
 
-    .chat-composer-stage[data-chat-state="focused"] .chat-top-ribbon-beam {
-      animation: chat-ribbon-glide 6.5s ease-in-out infinite;
+    .chat-thinking-pill {
+      animation: chat-thinking-in 600ms cubic-bezier(0.22, 1, 0.36, 1) 260ms backwards;
     }
-    .chat-composer-stage[data-chat-state="typing"] .chat-top-ribbon-beam {
-      animation: chat-ribbon-glide 4.8s ease-in-out infinite;
+    .chat-sparkle {
+      animation: chat-sparkle-turn 3.2s cubic-bezier(0.45, 0, 0.25, 1) infinite;
     }
-    .chat-composer-stage[data-chat-state="replying"] .chat-top-ribbon-beam {
-      animation: chat-ribbon-glide 3.4s ease-in-out infinite;
+    .chat-thinking-label {
+      background: linear-gradient(
+        100deg,
+        var(--color-label-2) 0%,
+        var(--color-label-2) 38%,
+        var(--color-headline-from) 50%,
+        var(--color-label-2) 62%,
+        var(--color-label-2) 100%
+      );
+      background-size: 260% 100%;
+      background-position: 100% 0;
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+      animation: chat-label-shimmer 2.4s cubic-bezier(0.45, 0, 0.25, 1) infinite;
     }
 
-    .swirl-dot {
-      animation: chat-dot-swirl 3.6s linear infinite;
+    /* Streaming reply: each new word rises and fades in with a warm tint that
+       cools to the body colour; each new block eases in. Words already shown
+       keep their element, so only fresh words animate. */
+    .prose-reveal .chat-word {
+      /* inline-block lets each word move on its own; line-height 1 keeps the
+         word inside the paragraph's strut so lines are exactly as tall as the
+         final, unwrapped text and nothing shifts when the reply settles. */
+      display: inline-block;
+      line-height: 1;
+      animation: chat-word-in 560ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
     }
-    .swirl-dots-sm .swirl-dot {
-      animation: chat-dot-swirl-sm 3.2s linear infinite;
+    .prose-reveal > p,
+    .prose-reveal > ul,
+    .prose-reveal > ol,
+    .prose-reveal > pre,
+    .prose-reveal > blockquote,
+    .prose-reveal > table,
+    .prose-reveal > hr,
+    .prose-reveal > h1,
+    .prose-reveal > h2,
+    .prose-reveal > h3,
+    .prose-reveal > h4 {
+      animation: chat-block-in 480ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
     }
-    .swirl-dot-1 { animation-delay: 0s; }
-    .swirl-dot-2 { animation-delay: -0.9s; }
-    .swirl-dot-3 { animation-delay: -1.8s; }
-    .swirl-dot-4 { animation-delay: -2.7s; }
-    .swirl-dots-sm .swirl-dot-1 { animation-delay: 0s; }
-    .swirl-dots-sm .swirl-dot-2 { animation-delay: -0.8s; }
-    .swirl-dots-sm .swirl-dot-3 { animation-delay: -1.6s; }
-    .swirl-dots-sm .swirl-dot-4 { animation-delay: -2.4s; }
 
-    .chat-thinking-glow {
-      animation: chat-orb-sway-c 4.2s ease-in-out infinite;
+    .chat-stage {
+      animation: chat-stage-in 700ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+    }
+    .chat-stage-swell {
+      animation: chat-glow-swell 2s cubic-bezier(0.22, 1, 0.36, 1) backwards;
+    }
+    .chat-stage[data-phase="thinking"] .chat-stage-breath {
+      animation: chat-glow-breathe 5.5s ease-in-out 2s infinite alternate;
+    }
+    .chat-stage-lobe-1 {
+      animation: chat-lobe-a 13s ease-in-out infinite alternate;
+    }
+    .chat-stage-lobe-2 {
+      animation: chat-lobe-b 11s ease-in-out infinite alternate;
+    }
+    .chat-stage-lobe-3 {
+      animation: chat-lobe-c 15s ease-in-out infinite alternate;
+    }
+    .chat-stage-lobe-4 {
+      animation: chat-lobe-d 9s ease-in-out infinite alternate;
+    }
+    .chat-stage-lobe-5 {
+      animation: chat-lobe-e 12s ease-in-out infinite alternate;
     }
   }
 
-  @keyframes chat-orb-sway-a {
-    0%, 100% {
-      transform: translate3d(-12%, 2px, 0) scale(0.96);
-    }
-    50% {
-      transform: translate3d(52%, -4px, 0) scale(1.1);
-    }
-  }
-  @keyframes chat-orb-sway-b {
-    0%, 100% {
-      transform: translate3d(26%, -3px, 0) scale(1.06);
-    }
-    50% {
-      transform: translate3d(-34%, 3px, 0) scale(0.92);
-    }
-  }
-  @keyframes chat-orb-sway-c {
-    0%, 100% {
-      transform: translate3d(14%, 3px, 0) scale(0.95);
-    }
-    50% {
-      transform: translate3d(-48%, -3px, 0) scale(1.08);
-    }
-  }
   @keyframes chat-rim-pulse-focused {
     0%, 100% {
       opacity: 0.54;
@@ -908,90 +925,88 @@
       opacity: 1;
     }
   }
-  @keyframes chat-ribbon-glide {
-    0%, 100% {
-      transform: translate3d(-15%, 0, 0);
-      opacity: 0.45;
+  @keyframes chat-thinking-in {
+    from {
+      opacity: 0;
+      transform: translate3d(0, 8px, 0);
+    }
+  }
+  @keyframes chat-sparkle-turn {
+    0%,
+    100% {
+      transform: rotate(0deg) scale(0.9);
+      opacity: 0.78;
     }
     50% {
-      transform: translate3d(145%, 0, 0);
+      transform: rotate(90deg) scale(1.08);
       opacity: 1;
     }
   }
-  @keyframes chat-dot-swirl {
-    0% {
-      transform: translate3d(-15px, 0, 0) scale(0.76);
-      opacity: 0.65;
-    }
-    12.5% {
-      transform: translate3d(-10px, -3.5px, 0) scale(0.96);
-      opacity: 0.92;
-    }
-    25% {
-      transform: translate3d(0, 0, 0) scale(1.16);
-      opacity: 1;
-    }
-    37.5% {
-      transform: translate3d(10px, 3.5px, 0) scale(0.96);
-      opacity: 0.9;
-    }
-    50% {
-      transform: translate3d(15px, 0, 0) scale(0.74);
-      opacity: 0.62;
-    }
-    62.5% {
-      transform: translate3d(10px, -3.5px, 0) scale(0.92);
-      opacity: 0.86;
-    }
-    75% {
-      transform: translate3d(0, 0, 0) scale(1.04);
-      opacity: 0.96;
-    }
-    87.5% {
-      transform: translate3d(-10px, 3.5px, 0) scale(0.9);
-      opacity: 0.84;
-    }
-    100% {
-      transform: translate3d(-15px, 0, 0) scale(0.76);
-      opacity: 0.65;
+  @keyframes chat-label-shimmer {
+    to {
+      background-position: -60% 0;
     }
   }
-  @keyframes chat-dot-swirl-sm {
-    0% {
-      transform: translate3d(-11px, 0, 0) scale(0.76);
-      opacity: 0.65;
+  @keyframes chat-word-in {
+    from {
+      opacity: 0;
+      transform: translate3d(0, 0.38em, 0);
+      color: var(--color-accent-glow);
     }
-    12.5% {
-      transform: translate3d(-7px, -2.5px, 0) scale(0.96);
-      opacity: 0.92;
-    }
-    25% {
-      transform: translate3d(0, 0, 0) scale(1.15);
+    45% {
       opacity: 1;
     }
-    37.5% {
-      transform: translate3d(7px, 2.5px, 0) scale(0.96);
-      opacity: 0.9;
+  }
+  @keyframes chat-block-in {
+    from {
+      opacity: 0;
+      transform: translate3d(0, 4px, 0);
     }
-    50% {
-      transform: translate3d(11px, 0, 0) scale(0.74);
-      opacity: 0.62;
+  }
+  @keyframes chat-stage-in {
+    from {
+      opacity: 0;
     }
-    62.5% {
-      transform: translate3d(7px, -2.5px, 0) scale(0.92);
-      opacity: 0.86;
+  }
+  @keyframes chat-glow-swell {
+    0% {
+      transform: scale3d(1, 0.2, 1);
     }
-    75% {
-      transform: translate3d(0, 0, 0) scale(1.04);
-      opacity: 0.96;
-    }
-    87.5% {
-      transform: translate3d(-7px, 2.5px, 0) scale(0.9);
-      opacity: 0.84;
+    45% {
+      transform: scale3d(1, 1.14, 1);
     }
     100% {
-      transform: translate3d(-11px, 0, 0) scale(0.76);
-      opacity: 0.65;
+      transform: scale3d(1, 1, 1);
+    }
+  }
+  @keyframes chat-glow-breathe {
+    to {
+      transform: scale3d(1, 1.08, 1);
+    }
+  }
+  @keyframes chat-lobe-a {
+    to {
+      transform: translate3d(22%, 0, 0) scale3d(1.08, 1, 1);
+    }
+  }
+  @keyframes chat-lobe-b {
+    to {
+      transform: translate3d(-18%, 0, 0) scale3d(1, 1.1, 1);
+    }
+  }
+  @keyframes chat-lobe-c {
+    to {
+      transform: translate3d(-24%, 0, 0) scale3d(0.92, 1, 1);
+    }
+  }
+  @keyframes chat-lobe-d {
+    to {
+      transform: translate3d(30%, 0, 0) scale3d(1, 0.9, 1);
+    }
+  }
+  @keyframes chat-lobe-e {
+    to {
+      transform: translate3d(-14%, 0, 0) scale3d(1.1, 1, 1);
     }
   }
 

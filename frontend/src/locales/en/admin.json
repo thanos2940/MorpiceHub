@@ -1,6 +1,11 @@
 {
   "admin": {
     "title": "Admin",
+    "groups": {
+      "inbox": "Inbox",
+      "liveServer": "Live server",
+      "governance": "Governance"
+    },
     "escalations": "Escalations",
     "requests": "Requests",
     "users": "Users",
@@ -104,6 +109,7 @@
     "ops": {
       "approvalsTab": "Approvals",
       "downloadsTab": "Downloads",
+      "serverStreamsTab": "Server & Streams",
       "quotasTab": "Quotas",
       "mutationsTab": "Reverts",
       "stuckLabel": "Stuck",

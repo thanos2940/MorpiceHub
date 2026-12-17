@@ -24,9 +24,6 @@ const SubtitlesPage = lazy(() =>
 const GuidesPage = lazy(() =>
   Promise.all([import("./pages/Guides"), loadNamespaces(["guides"])]).then(([mod]) => mod),
 );
-const StatusPage = lazy(() =>
-  Promise.all([import("./pages/Status"), loadNamespaces(["status", "admin"])]).then(([mod]) => mod),
-);
 const AdminPage = lazy(() =>
   Promise.all([import("./pages/Admin"), loadNamespaces(["admin", "status"])]).then(([mod]) => mod),
 );
@@ -40,7 +37,6 @@ export type RouteChunkKey =
   | "requests"
   | "subtitles"
   | "account"
-  | "status"
   | "admin"
   | "guides";
 
@@ -50,7 +46,6 @@ const ROUTE_PREFETCHERS: Record<RouteChunkKey, () => Promise<unknown>> = {
   requests: () => Promise.all([import("./pages/Requests"), loadNamespaces(["requests"])]),
   subtitles: () => Promise.all([import("./pages/Subtitles"), loadNamespaces(["subtitles"])]),
   account: () => Promise.all([import("./pages/Account"), loadNamespaces(["account"])]),
-  status: () => Promise.all([import("./pages/Status"), loadNamespaces(["status", "admin"])]),
   admin: () => Promise.all([import("./pages/Admin"), loadNamespaces(["admin", "status"])]),
   guides: () => Promise.all([import("./pages/Guides"), loadNamespaces(["guides"])]),
 };
@@ -70,7 +65,7 @@ export function resolveRouteChunkKey(pathname: string): RouteChunkKey | null {
   if (normalized === "/requests") return "requests";
   if (normalized === "/subtitles") return "subtitles";
   if (normalized === "/account") return "account";
-  if (normalized === "/status") return "status";
+  if (normalized === "/status") return "admin";
   if (normalized === "/admin") return "admin";
   if (normalized === "/guides" || normalized.startsWith("/guides/")) return "guides";
   return null;
@@ -238,12 +233,17 @@ export default function App() {
                 <Route path="/requests" element={<RequestsPage />} />
                 <Route path="/subtitles" element={<SubtitlesPage />} />
                 <Route path="/account" element={<AccountPage />} />
-                {/* Owner-only: for everyone else this page was a "server is
-                    fine" banner plus their own stream and downloads, which
-                    they already have on the chat landing and under Requests. */}
+                {/* Consolidated owner operations: saved /status bookmarks redirect
+                    to the Server & Streams view inside /admin. */}
                 <Route
                   path="/status"
-                  element={user.role === "admin" ? <StatusPage /> : <Navigate to="/" replace />}
+                  element={
+                    user.role === "admin" ? (
+                      <Navigate to="/admin?tab=streams" replace />
+                    ) : (
+                      <Navigate to="/" replace />
+                    )
+                  }
                 />
                 <Route path="/guides" element={<GuidesPage />} />
                 <Route path="/guides/:guideId" element={<GuidesPage />} />

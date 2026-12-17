@@ -46,8 +46,8 @@ import { EmptyState } from "../components/EmptyState";
 import { BarButton, NavBar } from "../components/NavBar";
 import { PullToRefresh } from "../components/PullToRefresh";
 import { QuotaMeterRow } from "../components/QuotaMeterRow";
-import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { ConfirmSheet } from "../components/Sheet";
+import { SidebarSlot } from "../components/SidebarSlot";
 import { AdminCardSkeleton, RowsSkeleton } from "../components/Skeleton";
 import { useStuckCopy } from "../components/StuckNotice";
 import { Switch } from "../components/Switch";
@@ -58,6 +58,7 @@ import {
   getDownloadItemKey,
   useDownloadRemediation,
 } from "../hooks/useDownloadRemediation";
+import { usePolling } from "../hooks/usePolling";
 import {
   formatMutationTitle,
   resolveAdminError,
@@ -104,6 +105,33 @@ const CARD_TABS = new Set<Tab>([
   "quotas",
   "mutations",
 ]);
+
+const LIVE_TABS = new Set<Tab>(["streams", "downloads", "integrations"]);
+const LIVE_ACTIVE_POLL_MS = 10_000;
+const LIVE_IDLE_POLL_MS = 45_000;
+
+function useIsDesktop(): boolean {
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(min-width: 1024px)").matches
+      : true,
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(min-width: 1024px)");
+    setIsDesktop(mq.matches);
+    const onChange = (event: MediaQueryListEvent) => setIsDesktop(event.matches);
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onChange);
+      return () => mq.removeEventListener("change", onChange);
+    }
+    mq.addListener(onChange);
+    return () => mq.removeListener(onChange);
+  }, []);
+
+  return isDesktop;
+}
 
 const dateTimeFormatters = new Map<string, Intl.DateTimeFormat>();
 const dateOnlyFormatters = new Map<string, Intl.DateTimeFormat>();
@@ -169,9 +197,7 @@ export default function AdminPage() {
 
   const selectTab = (next: Tab) => {
     setTab(next);
-    if (searchParams.has("tab")) {
-      setSearchParams({ tab: next }, { replace: true });
-    }
+    setSearchParams({ tab: next }, { replace: true });
   };
 
   const cachedOverview = peekApiCache<AdminOverview>("/admin/overview");
@@ -303,10 +329,11 @@ export default function AdminPage() {
     });
   }, []);
 
-  const loadOverview = useCallback(async (force = false) => {
+  const loadOverview = useCallback(async (force = false, signal?: AbortSignal) => {
     try {
-      const ov = await api.adminOverview(force ? { force: true } : undefined);
-      setOverview(ov);
+      const opts = force || signal ? { force: force || undefined, signal } : undefined;
+      const ov = await api.adminOverview(opts);
+      if (!signal?.aborted) setOverview(ov);
     } catch {
       /* Overview bar is supplementary; tab requests surface explicit errors. */
     }
@@ -316,22 +343,34 @@ export default function AdminPage() {
   const tabReqIdRef = useRef(0);
 
   const loadTab = useCallback(
-    async (targetTab: Tab, force = false) => {
+    async (targetTab: Tab, force = false, signal?: AbortSignal, silent = false) => {
       tabAbortRef.current?.abort();
       const controller = new AbortController();
       tabAbortRef.current = controller;
       const reqId = ++tabReqIdRef.current;
+
+      const onExternalAbort = () => controller.abort();
+      if (signal) {
+        if (signal.aborted) {
+          controller.abort();
+        } else {
+          signal.addEventListener("abort", onExternalAbort, { once: true });
+        }
+      }
+
       const opts: GetRequestOptions = force
         ? { force: true, signal: controller.signal }
         : { signal: controller.signal };
       const isStale = () => reqId !== tabReqIdRef.current || controller.signal.aborted;
 
-      setTabLoading(true);
-      setTabErrors((prev) => {
-        const next = { ...prev };
-        delete next[targetTab];
-        return next;
-      });
+      if (!silent) {
+        setTabLoading(true);
+        setTabErrors((prev) => {
+          const next = { ...prev };
+          delete next[targetTab];
+          return next;
+        });
+      }
       try {
         if (targetTab === "escalations") {
           const e = await api.escalations(opts);
@@ -343,13 +382,33 @@ export default function AdminPage() {
           setApprovalsConfigured(a.configured);
           setApprovals(a.approvals ?? []);
         } else if (targetTab === "downloads") {
-          const d = await api.adminDownloads(opts);
+          const [dRes, ovRes] = await Promise.allSettled([
+            api.adminDownloads(opts),
+            api.adminOverview(opts),
+          ]);
           if (isStale()) return;
-          setDownloads(d);
+          if (ovRes.status === "fulfilled") {
+            setOverview(ovRes.value);
+          }
+          if (dRes.status === "fulfilled") {
+            setDownloads(dRes.value);
+          } else if (!isAbortError(dRes.reason)) {
+            throw dRes.reason;
+          }
         } else if (targetTab === "streams") {
-          const s = await api.adminSessions(opts);
+          const [sRes, ovRes] = await Promise.allSettled([
+            api.adminSessions(opts),
+            api.adminOverview(opts),
+          ]);
           if (isStale()) return;
-          setSessionsData(s);
+          if (ovRes.status === "fulfilled") {
+            setOverview(ovRes.value);
+          }
+          if (sRes.status === "fulfilled") {
+            setSessionsData(sRes.value);
+          } else if (!isAbortError(sRes.reason)) {
+            throw sRes.reason;
+          }
         } else if (targetTab === "quotas") {
           const q = await api.adminQuotas(opts);
           if (isStale()) return;
@@ -395,6 +454,12 @@ export default function AdminPage() {
         }
         if (isStale()) return;
         setLoadedTabs((prev) => (prev.has(targetTab) ? prev : new Set([...prev, targetTab])));
+        setTabErrors((prev) => {
+          if (!(targetTab in prev)) return prev;
+          const next = { ...prev };
+          delete next[targetTab];
+          return next;
+        });
       } catch (err) {
         if (isAbortError(err) || isStale()) return;
         const resolved = resolveAdminError(err, t, t("admin.loadError"));
@@ -409,22 +474,42 @@ export default function AdminPage() {
           });
         }
       } finally {
+        signal?.removeEventListener("abort", onExternalAbort);
         if (tabAbortRef.current === controller) {
           tabAbortRef.current = null;
         }
-        if (reqId === tabReqIdRef.current && !controller.signal.aborted) {
-          setTabLoading(false);
+        if (!silent) {
+          if (reqId === tabReqIdRef.current && !controller.signal.aborted) {
+            setTabLoading(false);
+          }
         }
       }
     },
     [t],
   );
 
+  const isLiveTab = LIVE_TABS.has(tab);
+  const tabRef = useRef(tab);
+  tabRef.current = tab;
+  const loadedTabsRef = useRef(loadedTabs);
+  loadedTabsRef.current = loadedTabs;
+
   useEffect(() => {
     void loadOverview();
   }, [loadOverview]);
 
+  const prevTabRef = useRef<Tab | null>(null);
   useEffect(() => {
+    const prev = prevTabRef.current;
+    prevTabRef.current = tab;
+    if (LIVE_TABS.has(tab)) {
+      // Switching directly between two live tabs keeps `usePolling` enabled,
+      // so trigger an immediate fetch for the newly selected live tab.
+      if (prev !== null && prev !== tab && LIVE_TABS.has(prev)) {
+        void loadTab(tab);
+      }
+      return;
+    }
     void loadTab(tab);
     return () => {
       tabReqIdRef.current += 1;
@@ -432,6 +517,28 @@ export default function AdminPage() {
       tabAbortRef.current = null;
     };
   }, [tab, loadTab]);
+
+  const pollLiveTab = useCallback(
+    async (signal: AbortSignal) => {
+      const current = tabRef.current;
+      if (!LIVE_TABS.has(current)) return;
+      await loadTab(current, false, signal, loadedTabsRef.current.has(current));
+    },
+    [loadTab],
+  );
+
+  const isLiveActive =
+    (tab === "streams" &&
+      ((sessionsData?.sessions.length ?? 0) > 0 ||
+        (sessionsData?.server_load?.stream_count ?? 0) > 0)) ||
+    (tab === "downloads" && (downloads?.downloads.length ?? 0) > 0);
+
+  usePolling(pollLiveTab, {
+    activeMs: LIVE_ACTIVE_POLL_MS,
+    idleMs: LIVE_IDLE_POLL_MS,
+    isActive: isLiveActive,
+    enabled: isLiveTab,
+  });
 
   const handleManualRefresh = async () => {
     if (refreshing) return;
@@ -891,23 +998,100 @@ export default function AdminPage() {
     return escalations.filter((e) => e.status === "resolved");
   }, [escalations, escalationFilter]);
 
-  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
-  const tabs: { key: Tab; label: string; count?: number }[] = [
-    { key: "escalations", label: t("admin.escalations"), count: overview?.open_escalations },
-    { key: "approvals", label: t("admin.ops.approvalsTab"), count: overview?.pending_approvals },
-    { key: "downloads", label: t("admin.ops.downloadsTab"), count: overview?.stuck_downloads },
-    { key: "streams", label: t("status.streams"), count: overview?.active_streams },
-    { key: "quotas", label: t("admin.ops.quotasTab") },
-    { key: "users", label: t("admin.users") },
-    { key: "mutations", label: t("admin.ops.mutationsTab") },
-    { key: "requests", label: t("admin.requests") },
-    { key: "integrations", label: t("admin.integrations") },
+  const isDesktop = useIsDesktop();
+  const degradedMap = overview
+    ? Object.fromEntries(
+        Object.entries(overview.degraded ?? {}).filter(
+          ([key]) => !overview.services?.[key]?.maintenance,
+        ),
+      )
+    : {};
+  const degradedKeys = Object.keys(degradedMap);
+  const degradedNames = degradedKeys
+    .map((k) => k.charAt(0).toUpperCase() + k.slice(1))
+    .join(", ");
+  const approvalsDegraded = "pulsarr" in degradedMap;
+  const downloadsDegraded =
+    "downloads" in degradedMap ||
+    "radarr" in degradedMap ||
+    "sonarr" in degradedMap ||
+    "qbittorrent" in degradedMap;
+  const streamsDegraded = "tautulli" in degradedMap;
+
+  type SectionItem = {
+    key: Tab;
+    label: string;
+    count?: number;
+    degraded?: boolean;
+    tone?: "warning" | "accent" | "danger" | "neutral";
+  };
+
+  type SectionGroup = {
+    id: string;
+    label: string;
+    items: SectionItem[];
+  };
+
+  const sectionGroups: SectionGroup[] = [
+    {
+      id: "inbox",
+      label: t("admin.groups.inbox"),
+      items: [
+        {
+          key: "escalations",
+          label: t("admin.escalations"),
+          count: overview?.open_escalations,
+          tone: "warning",
+        },
+        {
+          key: "approvals",
+          label: t("admin.ops.approvalsTab"),
+          count: overview?.pending_approvals,
+          degraded: approvalsDegraded,
+          tone: "accent",
+        },
+        { key: "requests", label: t("admin.requests") },
+      ],
+    },
+    {
+      id: "live-server",
+      label: t("admin.groups.liveServer"),
+      items: [
+        {
+          key: "streams",
+          label: t("admin.ops.serverStreamsTab"),
+          count: overview?.active_streams,
+          degraded: streamsDegraded,
+          tone: "neutral",
+        },
+        {
+          key: "downloads",
+          label: t("admin.ops.downloadsTab"),
+          count: overview?.stuck_downloads,
+          degraded: downloadsDegraded,
+          tone: "danger",
+        },
+        { key: "integrations", label: t("admin.integrations") },
+      ],
+    },
+    {
+      id: "governance",
+      label: t("admin.groups.governance"),
+      items: [
+        { key: "users", label: t("admin.users") },
+        { key: "quotas", label: t("admin.ops.quotasTab") },
+        { key: "mutations", label: t("admin.ops.mutationsTab") },
+      ],
+    },
   ];
 
-  const moveTabFocusAndSelect = (targetIndex: number) => {
-    const nextTab = tabs[targetIndex];
-    if (!nextTab) return;
-    selectTab(nextTab.key);
+  const tabs: SectionItem[] = sectionGroups.flatMap((group) => group.items);
+  const tabIndexByKey = new Map<Tab, number>(tabs.map((item, idx) => [item.key, idx]));
+  const activeSectionLabel = tabs.find((item) => item.key === tab)?.label ?? t("admin.escalations");
+
+  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
+
+  const moveTabFocus = (targetIndex: number) => {
     tabRefs.current[targetIndex]?.focus();
   };
 
@@ -915,16 +1099,16 @@ export default function AdminPage() {
     if (tabs.length === 0) return;
     if (event.key === "ArrowRight" || event.key === "ArrowDown") {
       event.preventDefault();
-      moveTabFocusAndSelect((index + 1) % tabs.length);
+      moveTabFocus((index + 1) % tabs.length);
     } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
       event.preventDefault();
-      moveTabFocusAndSelect((index - 1 + tabs.length) % tabs.length);
+      moveTabFocus((index - 1 + tabs.length) % tabs.length);
     } else if (event.key === "Home") {
       event.preventDefault();
-      moveTabFocusAndSelect(0);
+      moveTabFocus(0);
     } else if (event.key === "End") {
       event.preventDefault();
-      moveTabFocusAndSelect(tabs.length - 1);
+      moveTabFocus(tabs.length - 1);
     }
   };
 
@@ -932,6 +1116,81 @@ export default function AdminPage() {
 
   return (
     <div className="pb-tabbar">
+      {isDesktop && (
+        <SidebarSlot>
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className="mx-4 border-t border-sep" />
+            <div
+              role="tablist"
+              aria-orientation="vertical"
+              aria-label={t("admin.tabsAria")}
+              className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 pb-3 pt-3"
+            >
+              {sectionGroups.map((group) => (
+                <div key={group.id}>
+                  <p className="mb-1 px-3 text-[10px] font-semibold uppercase tracking-wider text-label-3">
+                    {group.label}
+                  </p>
+                  <div className="space-y-0.5">
+                    {group.items.map(({ key, label, count, degraded, tone }) => {
+                      const selected = tab === key;
+                      const index = tabIndexByKey.get(key) ?? 0;
+                      const badgeToneClass = selected
+                        ? "bg-accent/20 text-accent-text"
+                        : tone === "danger"
+                          ? "bg-danger/[0.15] text-danger"
+                          : tone === "warning"
+                            ? "bg-warning/[0.15] text-warning"
+                            : tone === "accent"
+                              ? "bg-accent/[0.15] text-accent-text"
+                              : "bg-fill-2 text-label-2";
+                      return (
+                        <button
+                          key={key}
+                          ref={(el) => {
+                            tabRefs.current[index] = el;
+                          }}
+                          id={`admin-tab-${key}`}
+                          type="button"
+                          role="tab"
+                          aria-selected={selected}
+                          aria-controls={`admin-panel-${key}`}
+                          tabIndex={selected ? 0 : -1}
+                          onClick={() => selectTab(key)}
+                          onKeyDown={handleTabKeyDown(index)}
+                          className={`flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-left text-[13px] font-medium transition-colors ${
+                            selected
+                              ? "border-accent/25 bg-accent/[0.12] text-accent-text"
+                              : "border-transparent text-label-2 hover:bg-fill hover:text-label"
+                          }`}
+                        >
+                          <span className="truncate">{label}</span>
+                          {degraded ? (
+                            <span
+                              className="inline-flex shrink-0 items-center text-warning"
+                              title={t("admin.unavailable")}
+                            >
+                              <AlertIcon className="h-3.5 w-3.5" />
+                              <span className="sr-only">{t("admin.unavailable")}</span>
+                            </span>
+                          ) : count != null && count > 0 ? (
+                            <span
+                              className={`shrink-0 rounded-full px-1.5 py-0.5 text-[11px] font-semibold leading-none tabular-nums ${badgeToneClass}`}
+                            >
+                              {count}
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </SidebarSlot>
+      )}
+
       <PullToRefresh onRefresh={() => Promise.all([loadOverview(true), loadTab(tab, true)])} />
       <NavBar
         title={t("admin.title")}
@@ -943,166 +1202,79 @@ export default function AdminPage() {
           </BarButton>
         }
       >
-        {overview && (() => {
-          const rawDegradedMap = overview.degraded ?? {};
-          const degradedMap = Object.fromEntries(
-            Object.entries(rawDegradedMap).filter(
-              ([key]) => !overview.services?.[key]?.maintenance,
-            ),
-          );
-          const degradedKeys = Object.keys(degradedMap);
-          const degradedNames = degradedKeys
-            .map((k) => k.charAt(0).toUpperCase() + k.slice(1))
-            .join(", ");
-          const approvalsDegraded = "pulsarr" in degradedMap;
-          const downloadsDegraded =
-            "downloads" in degradedMap ||
-            "radarr" in degradedMap ||
-            "sonarr" in degradedMap ||
-            "qbittorrent" in degradedMap;
-          const streamsDegraded = "tautulli" in degradedMap;
+        <h2 className="mt-1.5 text-title3 font-semibold text-label">{activeSectionLabel}</h2>
 
-          return (
-            <>
-              {degradedKeys.length > 0 && (
-                <div
-                  role="status"
-                  className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-warning/30 bg-warning/[0.11] px-3.5 py-2.5 text-footnote text-warning"
-                >
-                  <div className="flex min-w-0 items-center gap-2">
-                    <AlertIcon className="h-4 w-4 shrink-0" />
-                    <span className="truncate font-medium">
-                      {t("admin.degradedBannerTitle", { services: degradedNames })}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => selectTab("integrations")}
-                    className="hit-44 shrink-0 rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-colors hover:bg-warning/30"
-                  >
-                    {t("admin.degradedBannerAction")}
-                  </button>
+        {degradedKeys.length > 0 && (
+          <div
+            role="status"
+            className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-warning/30 bg-warning/[0.11] px-3.5 py-2.5 text-footnote text-warning"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <AlertIcon className="h-4 w-4 shrink-0" />
+              <span className="truncate font-medium">
+                {t("admin.degradedBannerTitle", { services: degradedNames })}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => selectTab("integrations")}
+              className="hit-44 shrink-0 rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-colors hover:bg-warning/30"
+            >
+              {t("admin.degradedBannerAction")}
+            </button>
+          </div>
+        )}
+
+        {!isDesktop && (
+          <div
+            role="tablist"
+            aria-label={t("admin.tabsAria")}
+            className="mt-4 space-y-3 lg:hidden"
+          >
+            {sectionGroups.map((group) => (
+              <div key={group.id}>
+                <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-label-3">
+                  {group.label}
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {group.items.map(({ key, label, count, degraded }) => {
+                    const selected = tab === key;
+                    const index = tabIndexByKey.get(key) ?? 0;
+                    return (
+                      <button
+                        key={key}
+                        ref={(el) => {
+                          tabRefs.current[index] = el;
+                        }}
+                        id={`admin-tab-${key}`}
+                        type="button"
+                        role="tab"
+                        aria-selected={selected}
+                        aria-controls={`admin-panel-${key}`}
+                        tabIndex={selected ? 0 : -1}
+                        onClick={() => selectTab(key)}
+                        onKeyDown={handleTabKeyDown(index)}
+                        className="pill"
+                      >
+                        <span>{label}</span>
+                        {degraded ? (
+                          <span className="inline-flex items-center text-warning">
+                            <AlertIcon className="h-3.5 w-3.5" />
+                            <span className="sr-only">{t("admin.unavailable")}</span>
+                          </span>
+                        ) : count != null && count > 0 ? (
+                          <span className={`tabular-nums font-normal ${selected ? "" : "text-label-3"}`}>
+                            {count}
+                          </span>
+                        ) : null}
+                      </button>
+                    );
+                  })}
                 </div>
-              )}
-
-              <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
-                <button
-                  type="button"
-                  onClick={() => selectTab("escalations")}
-                  className="rounded-[14px] bg-surface px-3 py-2.5 text-left transition-colors hover:bg-surface-2"
-                >
-                  <span className="block text-caption text-label-2">{t("admin.escalations")}</span>
-                  <span
-                    className={`mt-0.5 block text-title3 font-bold tabular-nums ${
-                      overview.open_escalations > 0 ? "text-warning" : "text-label"
-                    }`}
-                  >
-                    {overview.open_escalations}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => selectTab(approvalsDegraded ? "integrations" : "approvals")}
-                  className={`rounded-[14px] bg-surface px-3 py-2.5 text-left transition-colors hover:bg-surface-2 ${
-                    approvalsDegraded ? "ring-1 ring-warning/35" : ""
-                  }`}
-                >
-                  <span className="block text-caption text-label-2">{t("admin.ops.approvalsTab")}</span>
-                  {approvalsDegraded ? (
-                    <span className="mt-1 inline-flex items-center gap-1 text-footnote font-semibold text-warning">
-                      <AlertIcon className="h-3.5 w-3.5 shrink-0" />
-                      {t("admin.unavailable")}
-                    </span>
-                  ) : (
-                    <span
-                      className={`mt-0.5 block text-title3 font-bold tabular-nums ${
-                        overview.pending_approvals > 0 ? "text-accent-text" : "text-label"
-                      }`}
-                    >
-                      {overview.pending_approvals}
-                    </span>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => selectTab(downloadsDegraded ? "integrations" : "downloads")}
-                  className={`rounded-[14px] bg-surface px-3 py-2.5 text-left transition-colors hover:bg-surface-2 ${
-                    downloadsDegraded ? "ring-1 ring-warning/35" : ""
-                  }`}
-                >
-                  <span className="block text-caption text-label-2">{t("admin.ops.stuckLabel")}</span>
-                  {downloadsDegraded ? (
-                    <span className="mt-1 inline-flex items-center gap-1 text-footnote font-semibold text-warning">
-                      <AlertIcon className="h-3.5 w-3.5 shrink-0" />
-                      {t("admin.unavailable")}
-                    </span>
-                  ) : (
-                    <span
-                      className={`mt-0.5 block text-title3 font-bold tabular-nums ${
-                        overview.stuck_downloads > 0 ? "text-danger" : "text-label"
-                      }`}
-                    >
-                      {overview.stuck_downloads}
-                    </span>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => selectTab(streamsDegraded ? "integrations" : "streams")}
-                  className={`rounded-[14px] bg-surface px-3 py-2.5 text-left transition-colors hover:bg-surface-2 ${
-                    streamsDegraded ? "ring-1 ring-warning/35" : ""
-                  }`}
-                >
-                  <span className="block text-caption text-label-2">{t("status.streams")}</span>
-                  {streamsDegraded ? (
-                    <span className="mt-1 inline-flex items-center gap-1 text-footnote font-semibold text-warning">
-                      <AlertIcon className="h-3.5 w-3.5 shrink-0" />
-                      {t("admin.unavailable")}
-                    </span>
-                  ) : (
-                    <span className="mt-0.5 block text-title3 font-bold tabular-nums text-label">
-                      {overview.active_streams}
-                    </span>
-                  )}
-                </button>
               </div>
-            </>
-          );
-        })()}
-
-        <ScrollFadeStrip
-          className="mt-4"
-          role="tablist"
-          aria-label={t("admin.tabsAria")}
-        >
-          {tabs.map(({ key, label, count }, index) => {
-            const selected = tab === key;
-            return (
-              <button
-                key={key}
-                ref={(el) => {
-                  tabRefs.current[index] = el;
-                }}
-                id={`admin-tab-${key}`}
-                type="button"
-                role="tab"
-                aria-selected={selected}
-                aria-controls={`admin-panel-${key}`}
-                tabIndex={selected ? 0 : -1}
-                onClick={() => selectTab(key)}
-                onKeyDown={handleTabKeyDown(index)}
-                className="pill"
-              >
-                <span>{label}</span>
-                {count != null && count > 0 && (
-                  <span className={`tabular-nums font-normal ${selected ? "" : "text-label-3"}`}>
-                    {count}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </ScrollFadeStrip>
+            ))}
+          </div>
+        )}
       </NavBar>
 
       <div
@@ -1406,135 +1578,332 @@ export default function AdminPage() {
               </div>
             )}
 
-            {tab === "streams" && (
-              <div className="space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-card bg-surface px-4 py-3">
-                  <div className="flex flex-wrap items-center gap-2 text-subhead text-label-2">
-                    <span className="font-medium text-label">
-                      {t("status.allStreamsTitle")}
-                    </span>
-                    {sessionsData?.server_load && (
-                      <span className="tag tag-gray tabular-nums">
-                        {sessionsData.server_load.total_bandwidth_mbps} Mbps ·{" "}
-                        {t("status.transcodes")}: {sessionsData.server_load.transcode_count}
-                      </span>
-                    )}
-                  </div>
-                  <Link to="/status" className="btn btn-sm btn-gray">
-                    {t("account.serverStatus")}
-                  </Link>
-                </div>
+            {tab === "streams" && (() => {
+              const serverLoad = sessionsData?.server_load ?? null;
+              const streamsUnreachable = Boolean(tabErrors.streams) && !sessionsData;
+              const isOnline =
+                !streamsUnreachable &&
+                sessionsData?.available !== false &&
+                serverLoad?.available !== false &&
+                serverLoad?.is_online !== false;
+              const isDegraded = isOnline && serverLoad?.load === "heavy";
+              const tone = !isOnline ? "red" : isDegraded ? "amber" : "green";
+              const toneTile = {
+                red: "tile-red",
+                amber: "tile-amber",
+                green: "tile-green",
+              }[tone];
+              const loadLabel =
+                serverLoad?.load === "heavy"
+                  ? t("status.loadHeavy")
+                  : serverLoad?.load === "moderate"
+                    ? t("status.loadModerate")
+                    : t("status.loadLight");
+              const loadTone =
+                serverLoad?.load === "heavy"
+                  ? "text-danger"
+                  : serverLoad?.load === "moderate"
+                    ? "text-warning"
+                    : "text-positive";
+              const disks = overview?.disks ?? serverLoad?.disks ?? [];
+              const arrHealth = overview?.arr_health ?? serverLoad?.arr_health ?? { radarr: [], sonarr: [] };
+              const arrWarnings = [
+                ...arrHealth.radarr.map((w) => ({ service: "Radarr", ...w })),
+                ...arrHealth.sonarr.map((w) => ({ service: "Sonarr", ...w })),
+              ];
 
-                {!sessionsData?.available ? (
-                  <EmptyState
-                    framed
-                    tone="amber"
-                    icon={<AlertIcon className="h-7 w-7" />}
-                    title={t("status.unavailable")}
-                    blurb={t("admin.ops.streamsUnavailableBlurb")}
-                  />
-                ) : sessionsData.sessions.length === 0 ? (
-                  <EmptyState
-                    framed
-                    icon={<PlayIcon className="h-7 w-7" />}
-                    title={t("status.noActiveStreams")}
-                    blurb={t("admin.ops.noActiveStreamsBlurb")}
-                  />
-                ) : (
-                  sessionsData.sessions.map((session) => {
-                    const isDirect = !session.diagnosis.is_transcoding;
-                    const mbps = session.bandwidth_kbps
-                      ? `${(session.bandwidth_kbps / 1000).toFixed(1)} Mbps`
-                      : null;
-                    return (
-                      <article
-                        key={session.session_key}
-                        className={`rounded-card bg-surface p-4 sm:p-5 ${
-                          isDirect ? "" : "ring-1 ring-inset ring-warning/25"
-                        }`}
-                      >
-                        <div className="flex items-start gap-3">
-                          <span
-                            className={`icon-tile h-10 w-10 rounded-[11px] ${
-                              isDirect ? "tile-green" : "tile-amber"
+              return (
+                <div className="space-y-4">
+                  {/* Server Health Summary */}
+                  <div
+                    role={streamsUnreachable || !isOnline ? "alert" : "status"}
+                    className="rounded-card bg-surface p-4 sm:p-5"
+                  >
+                    <div className="flex items-center gap-4">
+                      <span className={`icon-tile h-12 w-12 rounded-[14px] ${toneTile}`}>
+                        {!isOnline || isDegraded ? (
+                          <AlertIcon className="h-6 w-6 [stroke-width:2]" />
+                        ) : (
+                          <CheckIcon className="h-6 w-6 [stroke-width:2.6]" />
+                        )}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <p
+                          className={`text-footnote font-semibold ${
+                            tone === "red"
+                              ? "text-danger"
+                              : tone === "amber"
+                                ? "text-warning"
+                                : "text-positive"
+                          }`}
+                        >
+                          {streamsUnreachable
+                            ? t("status.pillUnreachable")
+                            : !isOnline
+                              ? t("status.pillOffline")
+                              : isDegraded
+                                ? t("status.pillBusy")
+                                : t("status.pillOnline")}
+                        </p>
+                        <h2 className="text-title3 font-semibold text-label">
+                          {streamsUnreachable
+                            ? t("status.hubUnreachable")
+                            : !isOnline
+                              ? t("status.serverUnavailable")
+                              : isDegraded
+                                ? t("status.serverDegraded")
+                                : t("status.serverOperational")}
+                        </h2>
+                      </div>
+                    </div>
+
+                    <p className="mt-3 text-subhead text-label-2">
+                      {streamsUnreachable
+                        ? t("status.hubUnreachableSub")
+                        : !isOnline
+                          ? t("status.unavailable")
+                          : isDegraded
+                            ? `${loadLabel} · ${t("status.transcodesCount", { count: serverLoad?.transcode_count ?? 0 })}`
+                            : t("status.serverOperationalSub")}
+                    </p>
+                  </div>
+
+                  {/* Live Load Metrics */}
+                  {serverLoad && serverLoad.available !== false && (
+                    <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+                      <ServerStatCard
+                        label={t("status.streams")}
+                        value={String(serverLoad.stream_count)}
+                        subtext={
+                          serverLoad.direct_play_count > 0
+                            ? t("status.directPlayCount", { count: serverLoad.direct_play_count })
+                            : undefined
+                        }
+                      />
+                      <ServerStatCard
+                        label={t("status.transcodes")}
+                        value={String(serverLoad.transcode_count)}
+                        tone={serverLoad.transcode_count > 2 ? "text-warning" : undefined}
+                        subtext={
+                          serverLoad.transcode_count > 0
+                            ? t("status.activeTranscoding")
+                            : t("status.gpuIdle")
+                        }
+                      />
+                      <ServerStatCard
+                        label={t("status.bandwidth")}
+                        value={`${serverLoad.total_bandwidth_mbps}`}
+                        unit="Mbps"
+                        subtext={t("status.throughput")}
+                      />
+                      <ServerStatCard
+                        label={t("status.load")}
+                        value={loadLabel}
+                        tone={loadTone}
+                        subtext={
+                          serverLoad.buffering_count > 0
+                            ? `${serverLoad.buffering_count} ${t("status.buffering")}`
+                            : t("status.normalOps")
+                        }
+                      />
+                    </div>
+                  )}
+
+                  {/* Storage & Arr Health */}
+                  {disks.length > 0 && (
+                    <div className="rounded-card bg-surface p-4 sm:p-5">
+                      <p className="text-subhead font-semibold text-label">{t("status.disksTitle")}</p>
+                      <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        {disks.map((disk) => {
+                          const pct =
+                            disk.total_gb > 0
+                              ? Math.min(100, Math.max(0, Math.round((disk.used_gb / disk.total_gb) * 100)))
+                              : 0;
+                          return (
+                            <div key={disk.path} className="space-y-1.5 rounded-[14px] bg-surface-2 p-3">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="min-w-0 break-words font-mono text-subhead font-semibold text-label">
+                                  {disk.path}
+                                </span>
+                                <span className={`tag tag-wrap ${disk.low ? "tag-red" : "tag-gray"} tabular-nums`}>
+                                  {t("status.diskFree", { free: disk.free_gb, total: disk.total_gb })}
+                                </span>
+                              </div>
+                              <progress
+                                className={`hub-progress ${
+                                  disk.low
+                                    ? "hub-progress-danger"
+                                    : pct >= 85
+                                      ? "hub-progress-warn"
+                                      : "hub-progress-ok"
+                                }`}
+                                value={pct}
+                                max={100}
+                                aria-label={t("status.diskUsageAria", { path: disk.path, pct })}
+                              />
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {(overview || serverLoad) && (
+                    <div className="rounded-card bg-surface p-4 sm:p-5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-subhead font-semibold text-label">{t("status.arrHealthTitle")}</p>
+                        {arrWarnings.length === 0 && (
+                          <span className="tag tag-green tag-wrap">{t("status.arrHealthClean")}</span>
+                        )}
+                      </div>
+                      {arrWarnings.length > 0 && (
+                        <ul className="mt-3 space-y-2">
+                          {arrWarnings.map((w, idx) => (
+                            <li
+                              key={`${w.service}-${idx}`}
+                              className="flex items-start gap-2.5 rounded-[12px] bg-warning/[0.1] px-3.5 py-2.5 text-footnote"
+                            >
+                              <AlertIcon className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
+                              <div className="min-w-0 flex-1">
+                                <span className="font-semibold text-label">{w.service}</span>
+                                {w.source && <span className="text-label-3"> · {w.source}</span>}
+                                <p className="mt-0.5 text-label-2">{w.message}</p>
+                              </div>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Active Streams */}
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-1">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <h2 className="section-title pb-0">{t("status.allStreamsTitle")}</h2>
+                        {(sessionsData?.sessions.length ?? 0) > 0 && (
+                          <span className="tag tag-orange shrink-0 tabular-nums">
+                            {sessionsData?.sessions.length}
+                          </span>
+                        )}
+                      </div>
+                      <Link to="/guides/playback-quality" className="btn btn-plain text-subhead">
+                        {t("status.qualityGuide")}
+                      </Link>
+                    </div>
+
+                    {!sessionsData?.available ? (
+                      <EmptyState
+                        framed
+                        tone="amber"
+                        icon={<AlertIcon className="h-7 w-7" />}
+                        title={t("status.unavailable")}
+                        blurb={t("admin.ops.streamsUnavailableBlurb")}
+                      />
+                    ) : sessionsData.sessions.length === 0 ? (
+                      <EmptyState
+                        framed
+                        icon={<PlayIcon className="h-7 w-7" />}
+                        title={t("status.noActiveStreams")}
+                        blurb={t("admin.ops.noActiveStreamsBlurb")}
+                      />
+                    ) : (
+                      sessionsData.sessions.map((session) => {
+                        const isDirect = !session.diagnosis.is_transcoding;
+                        const mbps = session.bandwidth_kbps
+                          ? `${(session.bandwidth_kbps / 1000).toFixed(1)} Mbps`
+                          : null;
+                        return (
+                          <article
+                            key={session.session_key}
+                            className={`rounded-card bg-surface p-4 sm:p-5 ${
+                              isDirect ? "" : "ring-1 ring-inset ring-warning/25"
                             }`}
                           >
-                            <PlayIcon className="h-5 w-5 fill-current [stroke-width:1.5]" />
-                          </span>
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="tag tag-gray font-semibold text-label">
-                                {session.user || t("chat.widgets.unknownUser")}
+                            <div className="flex items-start gap-3">
+                              <span
+                                className={`icon-tile h-10 w-10 rounded-[11px] ${
+                                  isDirect ? "tile-green" : "tile-amber"
+                                }`}
+                              >
+                                <PlayIcon className="h-5 w-5 fill-current [stroke-width:1.5]" />
                               </span>
-                              <p className="min-w-0 truncate text-body font-semibold text-label">
-                                {session.title || "Plex"}
-                              </p>
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="tag tag-gray font-semibold text-label">
+                                    {session.user || t("chat.widgets.unknownUser")}
+                                  </span>
+                                  <p className="min-w-0 truncate text-body font-semibold text-label">
+                                    {session.title || "Plex"}
+                                  </p>
+                                </div>
+                                <p className="mt-0.5 truncate text-subhead text-label-2">
+                                  {[session.player, session.product, session.location?.toUpperCase(), mbps]
+                                    .filter(Boolean)
+                                    .join(" · ")}
+                                </p>
+                                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                                  <span className={`tag ${isDirect ? "tag-green" : "tag-amber"}`}>
+                                    {isDirect ? (
+                                      <CheckIcon className="h-3.5 w-3.5 [stroke-width:2.6]" />
+                                    ) : (
+                                      <FlameIcon className="h-3.5 w-3.5" />
+                                    )}
+                                    {isDirect ? t("status.directPlay") : t("status.transcoding")}
+                                  </span>
+                                  {session.source_resolution && (
+                                    <span className="tag tag-gray font-mono">
+                                      {session.source_resolution}
+                                      {session.stream_resolution &&
+                                      session.stream_resolution !== session.source_resolution
+                                        ? ` → ${session.stream_resolution}`
+                                        : ""}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
                             </div>
-                            <p className="mt-0.5 truncate text-subhead text-label-2">
-                              {[session.player, session.product, session.location?.toUpperCase(), mbps]
-                                .filter(Boolean)
-                                .join(" · ")}
-                            </p>
-                            <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                              <span className={`tag ${isDirect ? "tag-green" : "tag-amber"}`}>
-                                {isDirect ? (
-                                  <CheckIcon className="h-3.5 w-3.5 [stroke-width:2.6]" />
-                                ) : (
-                                  <FlameIcon className="h-3.5 w-3.5" />
-                                )}
-                                {isDirect ? t("status.directPlay") : t("status.transcoding")}
-                              </span>
-                              {session.source_resolution && (
-                                <span className="tag tag-gray font-mono">
-                                  {session.source_resolution}
-                                  {session.stream_resolution &&
-                                  session.stream_resolution !== session.source_resolution
-                                    ? ` → ${session.stream_resolution}`
-                                    : ""}
-                                </span>
-                              )}
+                            <progress
+                              className={`hub-progress mt-3 ${
+                                isDirect ? "hub-progress-ok" : "hub-progress-warn"
+                              }`}
+                              value={Math.max(0, Math.min(100, session.progress_percent))}
+                              max={100}
+                              aria-label={t("status.watchedPercent", { percent: session.progress_percent })}
+                            />
+                            <div className="mt-4 flex flex-wrap gap-2 border-t border-sep pt-3.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  navigate("/", {
+                                    state: {
+                                      attachedStream: session,
+                                      prompt: isDirect
+                                        ? t("status.askAboutAdminStreamPrompt", {
+                                            user: session.user || t("chat.widgets.unknownUser"),
+                                            title: session.title || "Plex",
+                                          })
+                                        : t("status.askAboutAdminTranscodePrompt", {
+                                            user: session.user || t("chat.widgets.unknownUser"),
+                                            title: session.title || "Plex",
+                                          }),
+                                    },
+                                  })
+                                }
+                                className="btn btn-sm btn-gray btn-wrap gap-1.5"
+                              >
+                                <ChatIcon className="h-4 w-4 shrink-0" />
+                                <span>{t("status.askAboutIt")}</span>
+                              </button>
                             </div>
-                          </div>
-                        </div>
-                        <progress
-                          className={`hub-progress mt-3 ${
-                            isDirect ? "hub-progress-ok" : "hub-progress-warn"
-                          }`}
-                          value={Math.max(0, Math.min(100, session.progress_percent))}
-                          max={100}
-                          aria-label={t("status.watchedPercent", { percent: session.progress_percent })}
-                        />
-                        <div className="mt-4 flex flex-wrap gap-2 border-t border-sep pt-3.5">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              navigate("/", {
-                                state: {
-                                  attachedStream: session,
-                                  prompt: isDirect
-                                    ? t("status.askAboutAdminStreamPrompt", {
-                                        user: session.user || t("chat.widgets.unknownUser"),
-                                        title: session.title || "Plex",
-                                      })
-                                    : t("status.askAboutAdminTranscodePrompt", {
-                                        user: session.user || t("chat.widgets.unknownUser"),
-                                        title: session.title || "Plex",
-                                      }),
-                                },
-                              })
-                            }
-                            className="btn btn-sm btn-gray btn-wrap gap-1.5"
-                          >
-                            <ChatIcon className="h-4 w-4 shrink-0" />
-                            <span>{t("status.askAboutIt")}</span>
-                          </button>
-                        </div>
-                      </article>
-                    );
-                  })
-                )}
-              </div>
-            )}
+                          </article>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
 
             {tab === "quotas" && (
               <div className="space-y-3">
@@ -2230,6 +2599,33 @@ export default function AdminPage() {
       />
 
       <Toast toast={toast} showDiagnostics onClose={() => setToast(null)} />
+    </div>
+  );
+}
+
+function ServerStatCard({
+  label,
+  value,
+  unit,
+  tone,
+  subtext,
+}: {
+  label: string;
+  value: string;
+  unit?: string;
+  tone?: string;
+  subtext?: string;
+}) {
+  return (
+    <div className="min-w-0 rounded-card bg-surface p-4">
+      <p className="break-words text-footnote font-medium text-label-2">{label}</p>
+      <p className={`mt-1 break-words text-title1 font-bold tabular-nums ${tone ?? "text-label"}`}>
+        {value}
+        {unit && <span className="ml-1 text-subhead font-medium text-label-2">{unit}</span>}
+      </p>
+      {subtext && (
+        <p className="mt-0.5 line-clamp-2 break-words text-footnote text-label-3">{subtext}</p>
+      )}
     </div>
   );
 }

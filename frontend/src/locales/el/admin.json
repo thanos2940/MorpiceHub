@@ -1,6 +1,11 @@
 {
   "admin": {
     "title": "Διαχείριση",
+    "groups": {
+      "inbox": "Εισερχόμενα",
+      "liveServer": "Ζωντανός server",
+      "governance": "Διακυβέρνηση"
+    },
     "escalations": "Αναφορές",
     "requests": "Αιτήματα",
     "users": "Χρήστες",
@@ -104,6 +109,7 @@
     "ops": {
       "approvalsTab": "Εγκρίσεις",
       "downloadsTab": "Λήψεις",
+      "serverStreamsTab": "Server & Προβολές",
       "quotasTab": "Όρια",
       "mutationsTab": "Αλλαγές",
       "stuckLabel": "Κολλημένες",
