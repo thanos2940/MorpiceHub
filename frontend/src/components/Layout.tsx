@@ -26,7 +26,7 @@ import { setOwnerNameVariable } from "../i18n";
 import { syncPush } from "../utils/push";
 import { Ambient } from "./Ambient";
 import { Avatar } from "./Avatar";
-import { BookIcon, BookmarkIcon, ChatIcon, ServerIcon, ShieldIcon, SubtitlesIcon } from "./Icons";
+import { BookIcon, BookmarkIcon, ChatIcon, ShieldIcon, SubtitlesIcon } from "./Icons";
 import { SidebarSlotProvider } from "./SidebarSlot";
 
 type Tab = {
@@ -136,9 +136,7 @@ export default function Layout({ children }: { children: ReactNode }) {
     { to: "/guides", icon: BookIcon, label: t("nav.guides"), end: false },
   ];
   const sidebarLinks: Tab[] = [
-    ...tabs.slice(0, 3),
-    ...(isAdmin ? [{ to: "/status", icon: ServerIcon, label: t("nav.status"), end: false }] : []),
-    tabs[3],
+    ...tabs,
     ...(isAdmin ? [{ to: "/admin", icon: ShieldIcon, label: t("nav.admin"), end: false }] : []),
   ];
 
