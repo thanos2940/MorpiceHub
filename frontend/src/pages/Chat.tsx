@@ -2232,7 +2232,10 @@ export const ChatComposer = memo(
 
     if (variant === "landing") {
       return (
-        <ComposerAuraShell state={composerState}>
+        <ComposerAuraShell
+          state={composerState}
+          className="rounded-[29.5px] focus-within:ring-2 focus-within:ring-focus-ring"
+        >
           <form
             onSubmit={(event) => {
               event.preventDefault();
@@ -2297,7 +2300,10 @@ export const ChatComposer = memo(
     }
 
     return (
-      <ComposerAuraShell state={composerState}>
+      <ComposerAuraShell
+        state={composerState}
+        className="rounded-[29.5px] focus-within:ring-2 focus-within:ring-focus-ring"
+      >
         <form
           onSubmit={(event) => {
             event.preventDefault();
