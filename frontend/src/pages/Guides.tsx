@@ -788,7 +788,9 @@ function InteractiveGuideViewer({
               <div className="skeleton h-4 w-5/6" />
             </div>
             <div className="mt-6 flex w-full justify-center">
-              <DeviceFramePlaceholder deviceType={activePlatformIndex.deviceType} />
+              <DeviceFramePlaceholder
+                deviceType={activePlatformIndex.deviceType}
+              />
             </div>
           </div>
         ) : (
@@ -841,7 +843,11 @@ function InteractiveGuideViewer({
                   errorMessage={t("guides.mockupLoadFailed")}
                 >
                   <Suspense
-                    fallback={<DeviceFramePlaceholder deviceType={activePlatformIndex.deviceType} />}
+                    fallback={
+                      <DeviceFramePlaceholder
+                        deviceType={activePlatformIndex.deviceType}
+                      />
+                    }
                   >
                     <DeviceFrame
                       deviceType={activePlatformIndex.deviceType}
