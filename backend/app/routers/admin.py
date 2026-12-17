@@ -13,7 +13,7 @@ from sqlmodel import Session, col, desc, select
 
 from app import push, subtitles, updater
 from app.auth.deps import require_admin
-from app.db import get_session
+from app.db import engine, get_session
 from app.integrations import onboarding
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
@@ -47,6 +47,12 @@ from app.routers.status import (
 
 log = logging.getLogger(__name__)
 router = APIRouter(tags=["admin"])
+_MISSING_HELD_CONCURRENCY = 6
+
+
+def _no_session() -> None:
+    """Placeholder dependency so admin_quotas does not hold a DB session across upstream awaits."""
+    return None
 
 
 class EscalationUpdate(BaseModel):
@@ -632,27 +638,41 @@ async def admin_reject_request(
 @router.get("/quotas")
 async def admin_quotas(
     _: User = Depends(require_admin),
-    session: Session = Depends(get_session),
+    _session: Any = Depends(_no_session),
 ) -> dict[str, Any]:
     """Per-user Pulsarr quota meters and pending-held counts across registered users."""
-    db_users = session.exec(select(User).order_by(col(User.username))).all()
+    with Session(engine, expire_on_commit=False) as db:
+        db_users = list(db.exec(select(User).order_by(col(User.username))).all())
+
+    user_snapshots = [
+        {
+            "id": u.id,
+            "username": u.username,
+            "role": u.role,
+            "plex_uuid": u.plex_uuid,
+            "pulsarr_user_id": u.pulsarr_user_id,
+            "can_request": bool(getattr(u, "can_request", True)),
+        }
+        for u in db_users
+    ]
+
     if not pulsarr.configured:
         return {
             "configured": False,
             "users": [
                 {
-                    "user_id": u.id,
-                    "username": u.username,
-                    "pulsarr_user_id": u.pulsarr_user_id,
-                    "can_request": bool(getattr(u, "can_request", True)),
+                    "user_id": u["id"],
+                    "username": u["username"],
+                    "pulsarr_user_id": u["pulsarr_user_id"],
+                    "can_request": u["can_request"],
                     "quota": None,
                 }
-                for u in db_users
+                for u in user_snapshots
             ],
         }
 
     # Lazily map any unmapped Hub users in a single list_users() call.
-    unmapped = [u for u in db_users if not u.pulsarr_user_id]
+    unmapped = [u for u in user_snapshots if not u["pulsarr_user_id"]]
     if unmapped:
         try:
             p_users = await pulsarr.list_users()
@@ -669,21 +689,27 @@ async def admin_quotas(
                     val = str(pu.get(field_name) or "").strip().lower()
                     if val:
                         by_name.setdefault(val, str(pu["id"]))
-            changed = False
+            updates: dict[int, str] = {}
             for u in unmapped:
-                matched_id = by_uuid.get((u.plex_uuid or "").strip().lower()) or by_name.get(
-                    (u.username or "").strip().lower()
+                matched_id = by_uuid.get((u["plex_uuid"] or "").strip().lower()) or by_name.get(
+                    (u["username"] or "").strip().lower()
                 )
                 if matched_id:
-                    u.pulsarr_user_id = matched_id
-                    session.add(u)
-                    changed = True
-            if changed:
-                session.commit()
+                    u["pulsarr_user_id"] = matched_id
+                    if u["id"] is not None:
+                        updates[u["id"]] = matched_id
+            if updates:
+                with Session(engine, expire_on_commit=False) as db:
+                    for uid, matched_id in updates.items():
+                        db_user = db.get(User, uid)
+                        if db_user is not None:
+                            db_user.pulsarr_user_id = matched_id
+                            db.add(db_user)
+                    db.commit()
         except Exception as exc:  # noqa: BLE001
             log.warning("Could not refresh Pulsarr user mappings: %s", exc)
 
-    pids = [str(u.pulsarr_user_id) for u in db_users if u.pulsarr_user_id]
+    pids = [str(u["pulsarr_user_id"]) for u in user_snapshots if u["pulsarr_user_id"]]
     bulk_map: dict[str, dict[str, Any]] = {}
     if pids:
         try:
@@ -706,8 +732,14 @@ async def admin_quotas(
     ]
     held_by_pid: dict[str, dict[str, int]] = {}
     if missing_held_pids:
+        sem = asyncio.Semaphore(_MISSING_HELD_CONCURRENCY)
+
+        async def _fetch_held(pid: str) -> dict[str, int]:
+            async with sem:
+                return await pulsarr.get_pending_held_count(pid)
+
         held_results = await asyncio.gather(
-            *(pulsarr.get_pending_held_count(pid) for pid in missing_held_pids),
+            *(_fetch_held(pid) for pid in missing_held_pids),
             return_exceptions=True,
         )
         for pid, hres in zip(missing_held_pids, held_results, strict=True):
@@ -718,8 +750,8 @@ async def admin_quotas(
                 }
 
     items: list[dict[str, Any]] = []
-    for u in db_users:
-        pid = str(u.pulsarr_user_id) if u.pulsarr_user_id else None
+    for u in user_snapshots:
+        pid = str(u["pulsarr_user_id"]) if u["pulsarr_user_id"] else None
         raw_q = bulk_map.get(pid) if pid else None
         if isinstance(raw_q, dict) and (
             isinstance(raw_q.get("movie"), dict) or isinstance(raw_q.get("show"), dict)
@@ -737,11 +769,11 @@ async def admin_quotas(
 
         items.append(
             {
-                "user_id": u.id,
-                "username": u.username,
-                "role": u.role,
+                "user_id": u["id"],
+                "username": u["username"],
+                "role": u["role"],
                 "pulsarr_user_id": pid,
-                "can_request": bool(getattr(u, "can_request", True)),
+                "can_request": u["can_request"],
                 "quota": raw_q,
                 "pending_held": held,
             }
