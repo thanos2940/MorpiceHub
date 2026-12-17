@@ -2780,7 +2780,7 @@ export const ChatComposer = memo(
               setFocused(false);
             }
           }}
-          className={`relative z-[1] flex w-full items-end gap-1.5 rounded-[28px] ${
+          className={`relative z-[1] flex w-full items-end gap-1.5 rounded-[28px] ring-1 ring-inset ring-control-border ${
             isLanding
               ? "min-h-[60px] bg-surface-composer/[0.94] p-2"
               : "bg-surface-composer/[0.94] p-1.5"
