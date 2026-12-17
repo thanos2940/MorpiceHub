@@ -5,6 +5,7 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import {
   api,
   ApiError,
+  isAbortError,
   peekApiCache,
   subscribeApiCache,
   type AdminApprovalItem,
@@ -18,6 +19,7 @@ import {
   type AdminUser,
   type DownloadItem,
   type DownloadTelemetry,
+  type GetRequestOptions,
   type IntegrationDiagnostic,
   type PlaybackSession,
   type PlexLibrarySection,
@@ -293,9 +295,20 @@ export default function AdminPage() {
     }
   }, []);
 
+  const tabAbortRef = useRef<AbortController | null>(null);
+  const tabReqIdRef = useRef(0);
+
   const loadTab = useCallback(
     async (targetTab: Tab, force = false) => {
-      const opts = force ? { force: true } : undefined;
+      tabAbortRef.current?.abort();
+      const controller = new AbortController();
+      tabAbortRef.current = controller;
+      const reqId = ++tabReqIdRef.current;
+      const opts: GetRequestOptions = force
+        ? { force: true, signal: controller.signal }
+        : { signal: controller.signal };
+      const isStale = () => reqId !== tabReqIdRef.current || controller.signal.aborted;
+
       setTabLoading(true);
       setTabErrors((prev) => {
         const next = { ...prev };
@@ -305,32 +318,40 @@ export default function AdminPage() {
       try {
         if (targetTab === "escalations") {
           const e = await api.escalations(opts);
+          if (isStale()) return;
           setEscalations(e.escalations);
         } else if (targetTab === "approvals") {
           const a = await api.adminApprovals(opts);
+          if (isStale()) return;
           setApprovalsConfigured(a.configured);
           setApprovals(a.approvals ?? []);
         } else if (targetTab === "downloads") {
           const d = await api.adminDownloads(opts);
+          if (isStale()) return;
           setDownloads(d);
         } else if (targetTab === "streams") {
           const s = await api.adminSessions(opts);
+          if (isStale()) return;
           setSessionsData(s);
         } else if (targetTab === "quotas") {
           const q = await api.adminQuotas(opts);
+          if (isStale()) return;
           setQuotasConfigured(q.configured);
           setQuotas(q.users ?? []);
         } else if (targetTab === "mutations") {
           const m = await api.adminSharedMutations(opts);
+          if (isStale()) return;
           setMutations(m.mutations ?? []);
         } else if (targetTab === "requests") {
           const r = await api.requestAudit(opts);
+          if (isStale()) return;
           setRequests(r.requests);
         } else if (targetTab === "users") {
           const [uRes, lRes] = await Promise.allSettled([
             api.adminUsers(opts),
             api.plexLibraries(opts),
           ]);
+          if (isStale()) return;
           if (uRes.status === "fulfilled") {
             setUsers(uRes.value.users);
           } else {
@@ -350,11 +371,14 @@ export default function AdminPage() {
             );
           }
         } else if (targetTab === "integrations") {
-          const i = await api.integrations(force);
+          const i = await api.integrations(force, controller.signal);
+          if (isStale()) return;
           setIntegrations(i);
         }
+        if (isStale()) return;
         setLoadedTabs((prev) => (prev.has(targetTab) ? prev : new Set([...prev, targetTab])));
       } catch (err) {
+        if (isAbortError(err) || isStale()) return;
         const msg = errorMessage(err, t("admin.loadError"));
         setTabErrors((prev) => ({ ...prev, [targetTab]: msg }));
         if (force) {
@@ -366,7 +390,12 @@ export default function AdminPage() {
           });
         }
       } finally {
-        setTabLoading(false);
+        if (tabAbortRef.current === controller) {
+          tabAbortRef.current = null;
+        }
+        if (reqId === tabReqIdRef.current && !controller.signal.aborted) {
+          setTabLoading(false);
+        }
       }
     },
     [t],
@@ -378,6 +407,11 @@ export default function AdminPage() {
 
   useEffect(() => {
     void loadTab(tab);
+    return () => {
+      tabReqIdRef.current += 1;
+      tabAbortRef.current?.abort();
+      tabAbortRef.current = null;
+    };
   }, [tab, loadTab]);
 
   const handleManualRefresh = async () => {
