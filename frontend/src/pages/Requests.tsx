@@ -29,10 +29,10 @@ import {
   ClockIcon,
   DiscordIcon,
   ExternalLinkIcon,
-  FilmIcon,
   HeartIcon,
   MoreHorizontalIcon,
   PlayIcon,
+  RefreshIcon,
   SearchIcon,
   Spinner,
   SubtitlesIcon,
@@ -44,8 +44,9 @@ import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { AnimatedProgress } from "../components/Motion";
 import { BarButton, NavBar } from "../components/NavBar";
 import { NotifyPrompt } from "../components/Notifications";
+import { Poster } from "../components/Poster";
 import { PullToRefresh } from "../components/PullToRefresh";
-import { FadeImage, RequestCardSkeleton, SearchRowsSkeleton } from "../components/Skeleton";
+import { RequestCardSkeleton, SearchRowsSkeleton } from "../components/Skeleton";
 import { ConfirmSheet, Sheet } from "../components/Sheet";
 import { StuckBanner, StuckReasonBlock } from "../components/StuckNotice";
 import { Toast, type ToastData } from "../components/Toast";
@@ -178,24 +179,6 @@ export function canKickstart(item: UserRequestItem): boolean {
     return isIdleDownloadSpeed(item.download_speed as string | number | null | undefined);
   }
   return false;
-}
-
-function RefreshGlyph({ className = "h-5 w-5" }: { className?: string }) {
-  return (
-    <svg
-      className={className}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.9"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-      <path d="M21 3v6h-6" />
-    </svg>
-  );
 }
 
 export default function RequestsPage() {
@@ -1135,7 +1118,7 @@ export default function RequestsPage() {
             label={t("requests.refresh")}
             onClick={() => void handleManualRefresh()}
           >
-            <RefreshGlyph className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
+            <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
           </BarButton>
         }
       >
@@ -1533,16 +1516,6 @@ export default function RequestsPage() {
       {/* Floating Viewport-Sticky Toast Notification */}
       <Toast toast={toast} showDiagnostics={isAdmin} onClose={() => setToast(null)} />
     </div>
-  );
-}
-
-function Poster({ src, alt, className }: { src: string | null; alt: string; className: string }) {
-  return src ? (
-    <FadeImage src={src} alt={alt} className={`${className} ring-1 ring-white/10`} />
-  ) : (
-    <span className={`${className} flex shrink-0 items-center justify-center bg-fill-2 text-label-3`}>
-      <FilmIcon className="h-6 w-6" />
-    </span>
   );
 }
 

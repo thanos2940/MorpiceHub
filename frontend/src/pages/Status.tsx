@@ -21,6 +21,7 @@ import {
   DownloadIcon,
   FlameIcon,
   PlayIcon,
+  RefreshIcon,
   Spinner,
   TvIcon,
 } from "../components/Icons";
@@ -35,24 +36,6 @@ import { localizeDownloadState, localizeSessionState } from "../utils/statusMapp
 
 const POLL_INTERVAL = 10_000;
 const IDLE_POLL_INTERVAL = 45_000;
-
-function RefreshGlyph({ className = "h-5 w-5" }: { className?: string }) {
-  return (
-    <svg
-      className={className}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.9"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-      <path d="M21 3v6h-6" />
-    </svg>
-  );
-}
 
 export default function StatusPage() {
   const { t, i18n } = useTranslation();
@@ -250,7 +233,7 @@ export default function StatusPage() {
         back={{ label: t("nav.account"), onClick: () => navigate("/account"), desktop: false }}
         trailing={
           <BarButton label={t("requests.refresh")} onClick={() => void handleManualRefresh()}>
-            <RefreshGlyph className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
+            <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
           </BarButton>
         }
       >

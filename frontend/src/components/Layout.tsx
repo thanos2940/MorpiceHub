@@ -23,6 +23,7 @@ import { useAuth } from "../auth";
 import { usePolling } from "../hooks/usePolling";
 import { announceTabReselect } from "../hooks/useTabReselect";
 import { setOwnerNameVariable } from "../i18n";
+import { isIOS } from "../utils/platform";
 import { syncPush } from "../utils/push";
 import { Ambient } from "./Ambient";
 import { Avatar } from "./Avatar";
@@ -665,10 +666,7 @@ function useVisualViewportFit(shellRef: RefObject<HTMLElement>) {
   useEffect(() => {
     const vv = window.visualViewport;
     const shell = shellRef.current;
-    const isIOS =
-      /iphone|ipad|ipod/i.test(navigator.userAgent) ||
-      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-    if (!vv || !shell || !isIOS) return;
+    if (!vv || !shell || !isIOS()) return;
 
     let frame = 0;
     const apply = () => {

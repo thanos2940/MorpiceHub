@@ -23,8 +23,8 @@ import {
   ChevronRight,
   ClockIcon,
   DiscordIcon,
-  FilmIcon,
   MoreHorizontalIcon,
+  RefreshIcon,
   SearchIcon,
   Spinner,
   SubtitlesIcon,
@@ -35,8 +35,8 @@ import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { BarButton, NavBar } from "../components/NavBar";
 import { NotifyPrompt } from "../components/Notifications";
+import { Poster } from "../components/Poster";
 import {
-  FadeImage,
   RequestCardSkeleton,
   RowsSkeleton,
   SearchRowsSkeleton,
@@ -138,34 +138,6 @@ function StateBadge({ state, group = "state" }: { state: string; group?: "state"
       )}
       {t(`subtitles.${group}.${state}`, { defaultValue: state })}
     </span>
-  );
-}
-
-function Poster({ src, className }: { src: string | null; className: string }) {
-  return src ? (
-    <FadeImage src={src} className={`${className} ring-1 ring-white/10`} />
-  ) : (
-    <span className={`${className} flex shrink-0 items-center justify-center bg-fill-2 text-label-3`}>
-      <FilmIcon className="h-6 w-6" />
-    </span>
-  );
-}
-
-function RefreshGlyph({ className = "h-5 w-5" }: { className?: string }) {
-  return (
-    <svg
-      className={className}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.9"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-      <path d="M21 3v6h-6" />
-    </svg>
   );
 }
 
@@ -828,7 +800,7 @@ export default function SubtitlesPage() {
         large
         trailing={
           <BarButton label={t("requests.refresh")} onClick={() => void handleManualRefresh()}>
-            <RefreshGlyph className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
+            <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
           </BarButton>
         }
       >
@@ -1840,7 +1812,7 @@ const RequestCard = memo(function RequestCard({
                   {retrying ? (
                     <Spinner className="h-4 w-4 shrink-0" />
                   ) : (
-                    <RefreshGlyph className="h-4 w-4 shrink-0" />
+                    <RefreshIcon className="h-4 w-4 shrink-0" />
                   )}
                   <span>{t("common.retry")}</span>
                 </button>
