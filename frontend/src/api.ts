@@ -73,6 +73,13 @@ export interface ArrHealthSummary {
   degraded?: Record<string, string>;
 }
 
+export interface CircuitBreakerStatus {
+  state: "closed" | "open" | "half_open";
+  failures: number;
+  threshold: number;
+  retry_after_seconds: number;
+}
+
 export interface IntegrationDiagnostic {
   configured: boolean;
   reachable: boolean;
@@ -81,6 +88,7 @@ export interface IntegrationDiagnostic {
   status_code?: number | null;
   error?: string | null;
   checked_at?: string | null;
+  circuit_breaker?: CircuitBreakerStatus;
 }
 
 export interface ServerLoad {
@@ -1349,6 +1357,15 @@ export const api = {
       `/admin/integrations/${encodeURIComponent(service)}/test`,
       { method: "POST" },
     ),
+  resetIntegrationBreaker: (service: string) =>
+    request<{
+      ok: boolean;
+      service: string;
+      previous_state: string;
+      status: IntegrationDiagnostic;
+    }>(`/admin/integrations/${encodeURIComponent(service)}/reset-breaker`, {
+      method: "POST",
+    }),
   setIntegrationMaintenance: (service: string, maintenance: boolean) =>
     request<{
       ok: boolean;

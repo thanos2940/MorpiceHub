@@ -25,9 +25,10 @@ from app.config import settings
 from app.integrations.base import (
     IntegrationError,
     ServiceClient,
+    ServiceMaintenanceError,
+    _format_breaker_open_public_message,
     build_timeout,
     format_transport_error,
-    ServiceMaintenanceError,
     get_http_client,
 )
 
@@ -49,8 +50,15 @@ class OmnisubError(IntegrationError):
         message: str,
         status_code: int | None = None,
         extra: dict | None = None,
+        *,
+        public_message: str | None = None,
     ):
-        super().__init__("omnisub", message, status_code=status_code)
+        super().__init__(
+            "omnisub",
+            message,
+            status_code=status_code,
+            public_message=public_message,
+        )
         self.code = code
         self.detail = message
         self.extra = extra or {}
@@ -89,9 +97,11 @@ class OmnisubClient(ServiceClient):
         return await get_http_client()
 
     def _breaker_open_error(self, retry_after: int) -> IntegrationError:
+        retry_s = max(0, int(retry_after))
         return OmnisubError(
             "unreachable",
-            f"circuit breaker open (retry in {retry_after}s)",
+            f"circuit breaker open (retry in {retry_s}s)",
+            public_message=_format_breaker_open_public_message(self.name, retry_s),
         )
 
     async def _call(
