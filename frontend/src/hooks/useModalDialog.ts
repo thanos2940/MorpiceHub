@@ -1,7 +1,7 @@
 import { useEffect, useRef, type RefObject } from "react";
 
-const FOCUSABLE_SELECTOR =
-  'a[href], button:not([disabled]), textarea, input, select, [tabindex]:not([tabindex="-1"])';
+export const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 const activeModalStack: symbol[] = [];
 
@@ -94,7 +94,13 @@ export function useModalDialog({
       if (rootEl && activeModalStack.length === 0) {
         rootEl.inert = false;
       }
-      restoreFocusRef.current?.focus?.({ preventScroll: true });
+      if (restoreFocusRef.current?.isConnected) {
+        restoreFocusRef.current?.focus?.({ preventScroll: true });
+      } else {
+        (document.getElementById("main-content") as HTMLElement | null)?.focus?.({
+          preventScroll: true,
+        });
+      }
     };
   }, [open, panelRef]);
 }

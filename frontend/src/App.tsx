@@ -6,6 +6,7 @@ import { hasSignedInHint, useAuth } from "./auth";
 import { Ambient } from "./components/Ambient";
 import ErrorBoundary from "./components/ErrorBoundary";
 import Layout, { BrandMark } from "./components/Layout";
+import { SkipToContentLink } from "./components/SkipToContentLink";
 import { Spinner } from "./components/Icons";
 import { OfflineBanner } from "./components/OfflineBanner";
 import { clearReturnPath, peekReturnPath, saveReturnPath } from "./utils/returnPath";
@@ -171,9 +172,11 @@ export default function App() {
          (the document itself never scrolls — see index.css). */}
         <div className="relative h-full overflow-hidden bg-canvas">
           <Ambient />
+          <SkipToContentLink />
           <main
             id="main-content"
-            className="relative z-[1] h-full overflow-y-auto overflow-x-hidden overscroll-contain"
+            tabIndex={-1}
+            className="relative z-[1] h-full overflow-y-auto overflow-x-hidden overscroll-contain focus:outline-none"
           >
           <ErrorBoundary resetKey={location.pathname}>
             <Suspense fallback={<RouteFallback />}>

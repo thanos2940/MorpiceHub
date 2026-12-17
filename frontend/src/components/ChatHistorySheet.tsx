@@ -100,6 +100,7 @@ export const ChatHistorySheet = memo(function ChatHistorySheet({
                   >
                     <button
                       type="button"
+                      aria-current={current ? "true" : undefined}
                       onClick={() => {
                         onClose();
                         onOpenConversation(conversation.id);
