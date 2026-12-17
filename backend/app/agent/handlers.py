@@ -24,6 +24,7 @@ from sqlmodel import Session, col, desc, select
 
 from app import subtitles
 from app.agent.log_analysis import extract_relevant_lines
+from app.async_utils import empty_list
 from app.config import settings
 from app.guides import search_guides as search_guide_docs
 from app.integrations.arr import radarr, sonarr
@@ -48,6 +49,8 @@ from app.models import (
     utcnow,
 )
 from app.security import decrypt_token
+from app.services import admin_ops
+from app.services.admin_ops import AdminOpsError
 
 log = logging.getLogger(__name__)
 
@@ -1339,23 +1342,20 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
     want_recent = clean_kind in {"recent", "both"}
     want_upcoming = clean_kind in {"upcoming", "both"}
 
-    async def _empty_list() -> list:
-        return []
-
     recent_coro = (
         plex.get_recently_added(limit=12)
         if (want_recent and plex.configured)
-        else _empty_list()
+        else empty_list()
     )
     radarr_coro = (
         radarr.get_calendar(days=14)
         if (want_upcoming and radarr.configured)
-        else _empty_list()
+        else empty_list()
     )
     sonarr_coro = (
         sonarr.get_calendar(days=14)
         if (want_upcoming and sonarr.configured)
-        else _empty_list()
+        else empty_list()
     )
 
     recent_res, radarr_res, sonarr_res = await asyncio.gather(
@@ -4026,32 +4026,20 @@ def _parse_json_dict(raw: str | None) -> dict[str, Any]:
         return {}
 
 
-async def _empty_list() -> list[Any]:
-    return []
-
-
-async def _empty_dict() -> dict[str, Any]:
-    return {}
-
-
 async def admin_get_live_sessions(ctx: ToolContext) -> dict:
     """Return every live Plex stream via Tautulli with user identity."""
     if ctx.user.role != Role.ADMIN:
         return {"error": "Admin access required."}
-    if not tautulli.configured:
-        return {"available": False, "sessions": [], "server_load": None}
     try:
-        activity, load = await asyncio.gather(
-            tautulli.get_activity(),
-            tautulli.get_server_load(),
-        )
-    except IntegrationError as exc:
-        return {"error": f"Stream monitoring failed: {exc}"}
+        res = await admin_ops.get_live_sessions()
+    except AdminOpsError as exc:
+        return {"error": f"Stream monitoring failed: {exc.message}"}
 
-    sessions = [
-        normalise_session(s, include_identity=True)
-        for s in (activity or {}).get("sessions", [])
-    ]
+    if not res["available"]:
+        return res
+
+    sessions = res["sessions"]
+    load = res["server_load"]
     transcoding_count = sum(
         1 for s in sessions if (s.get("diagnosis") or {}).get("is_transcoding")
     )
@@ -4093,58 +4081,20 @@ async def admin_get_server_health(ctx: ToolContext) -> dict:
     if ctx.user.role != Role.ADMIN:
         return {"error": "Admin access required."}
 
-    from app.integrations.downloads import get_filtered_download_telemetry
-    from app.routers.status import (
-        _probe_integrations,
-        get_arr_health_summary,
-        get_disk_metrics,
+    health = await admin_ops.get_server_health(
+        ctx.user,
+        ctx.session,
+        include_activity=False,
     )
-
-    open_escalations = len(
-        ctx.session.exec(
-            select(Escalation.id).where(Escalation.status == EscalationStatus.OPEN)
-        ).all()
-    )
-    unresolved_escalations = len(
-        ctx.session.exec(
-            select(Escalation.id).where(Escalation.status != EscalationStatus.RESOLVED)
-        ).all()
-    )
-
-    services_res, arr_health_res, approvals_res, downloads_res = await asyncio.gather(
-        _probe_integrations(),
-        get_arr_health_summary(),
-        pulsarr.get_all_pending_approvals() if pulsarr.configured else _empty_list(),
-        get_filtered_download_telemetry(ctx.user)
-        if (qbittorrent.configured or radarr.configured or sonarr.configured)
-        else _empty_dict(),
-        return_exceptions=True,
-    )
-    disks = get_disk_metrics()
-
-    services = services_res if isinstance(services_res, dict) else {}
-    arr_health = (
-        arr_health_res
-        if isinstance(arr_health_res, dict)
-        else {"radarr": [], "sonarr": []}
-    )
-    pending_approvals = len(approvals_res) if isinstance(approvals_res, list) else 0
-    stuck_downloads = (
-        int(downloads_res.get("stuck_count") or 0)
-        if isinstance(downloads_res, dict)
-        else 0
-    )
-    needs_owner_downloads = (
-        int(downloads_res.get("needs_owner_count") or 0)
-        if isinstance(downloads_res, dict)
-        else 0
-    )
+    services = health["services"]
+    disks = health["disks"]
+    arr_health = health["arr_health"]
     counts = {
-        "open_escalations": open_escalations,
-        "unresolved_escalations": unresolved_escalations,
-        "pending_approvals": pending_approvals,
-        "stuck_downloads": stuck_downloads,
-        "needs_owner_downloads": needs_owner_downloads,
+        "open_escalations": health["open_escalations"],
+        "unresolved_escalations": health["unresolved_escalations"],
+        "pending_approvals": health["pending_approvals"],
+        "stuck_downloads": health["stuck_downloads"],
+        "needs_owner_downloads": health["needs_owner_downloads"],
     }
     widget_title = "Υγεία διακομιστή" if ctx.locale == "el" else "Server health"
     return {
@@ -4173,7 +4123,12 @@ async def admin_get_pulsarr_approvals(
     if ctx.user.role != Role.ADMIN:
         return {"error": "Admin access required."}
     widget_title = "Αιτήματα έγκρισης" if ctx.locale == "el" else "Pulsarr approvals"
-    if not pulsarr.configured:
+    try:
+        res = await admin_ops.get_pulsarr_approvals(status=status, include_stats=False)
+    except AdminOpsError as exc:
+        return {"error": f"Could not load Pulsarr approvals: {exc.message}"}
+
+    if not res["configured"]:
         return {
             "configured": False,
             "count": 0,
@@ -4181,16 +4136,7 @@ async def admin_get_pulsarr_approvals(
             "_widgets": [{"kind": "admin_approvals", "title": widget_title, "items": []}],
         }
 
-    try:
-        raw_items = (
-            await pulsarr.get_approval_requests(status=status)
-            if status
-            else await pulsarr.get_all_pending_approvals()
-        )
-    except IntegrationError as exc:
-        return {"error": f"Could not load Pulsarr approvals: {exc}"}
-
-    items = [item for item in (raw_items or []) if isinstance(item, dict)]
+    items = [item for item in res["approvals"] if isinstance(item, dict)]
     compact_items = [
         {
             "id": it.get("id") or it.get("request_id"),
@@ -4347,9 +4293,7 @@ async def admin_get_all_quotas(ctx: ToolContext) -> dict:
     if ctx.user.role != Role.ADMIN:
         return {"error": "Admin access required."}
 
-    from app.routers.admin import admin_quotas
-
-    res = await admin_quotas(ctx.user, ctx.session)
+    res = await admin_ops.get_quotas(ctx.session)
     configured = bool(res.get("configured"))
     raw_users = list(res.get("users") or [])
     _max_quota_users = 25
@@ -4413,15 +4357,13 @@ async def _find_admin_download_target(
     title: str,
     media_type: str | None,
 ) -> dict[str, Any] | None:
-    from fastapi import HTTPException
-    from app.routers.admin import admin_downloads
     from app.routers.requests import _matches_title
 
     downloads_list: list[dict[str, Any]] = []
     try:
-        telemetry = await admin_downloads(ctx.user)
+        telemetry = await admin_ops.get_downloads(ctx.user)
         downloads_list = list(telemetry.get("downloads") or [])
-    except (HTTPException, IntegrationError):
+    except (AdminOpsError, IntegrationError):
         downloads_list = []
 
     target_lower = title.strip().lower()
@@ -4593,25 +4535,21 @@ async def execute_admin_fix_stuck_download(
     title = str(payload.get("title") or "?")
 
     if action in {"resume_torrent", "reannounce_torrent"}:
-        if not qbittorrent.configured:
-            return {"ok": False, "message": "qBittorrent is not configured."}
         torrent_hash = str(payload.get("torrent_hash") or "").strip().lower()
         if not torrent_hash:
             return {"ok": False, "message": "Missing torrent hash."}
         try:
-            ok = (
-                await qbittorrent.resume_torrent(torrent_hash)
-                if action == "resume_torrent"
-                else await qbittorrent.reannounce_torrent(torrent_hash)
+            res = await admin_ops.remediate_download(
+                action=action,
+                torrent_hash=torrent_hash,
+                allow_queue_lookup=False,
             )
-        except IntegrationError as exc:
-            return {"ok": False, "message": str(exc)}
-        if not ok:
-            return {"ok": False, "message": f"qBittorrent {action} failed for {title}."}
+        except AdminOpsError as exc:
+            return {"ok": False, "message": exc.message}
         return {
             "ok": True,
-            "action": action,
-            "hash": torrent_hash,
+            "action": res["action"],
+            "hash": res["hash"],
             "message": (
                 f"✓ Στάλθηκε εντολή στο qBittorrent για το «{title}»."
                 if el
@@ -4620,37 +4558,24 @@ async def execute_admin_fix_stuck_download(
         }
 
     # blocklist_and_research
-    media_type = payload.get("media_type")
-    queue_id = payload.get("queue_id")
-    if queue_id is None or media_type not in {"movie", "show"}:
-        return {"ok": False, "message": "Missing Arr queue id or media type."}
-
-    client = radarr if media_type == "movie" else sonarr
-    if not client.configured:
-        return {"ok": False, "message": f"{client.name.capitalize()} is not configured."}
-
-    qids = [int(q) for q in (payload.get("queue_ids") or [queue_id]) if q is not None]
-    primary_qid = qids[0] if qids else int(queue_id)
     try:
-        for extra_qid in qids[1:]:
-            await client.delete_queue_item(
-                extra_qid, remove_from_client=True, blocklist=True
-            )
-        res = await client.blocklist_and_research(
-            primary_qid,
+        res = await admin_ops.remediate_download(
+            action="blocklist_and_research",
+            queue_id=payload.get("queue_id"),
+            queue_ids=payload.get("queue_ids"),
+            media_type=payload.get("media_type"),
             item_id=payload.get("item_id"),
             episode_ids=payload.get("episode_ids") or None,
+            allow_queue_lookup=False,
         )
-    except IntegrationError as exc:
-        return {"ok": False, "message": str(exc)}
+    except AdminOpsError as exc:
+        return {"ok": False, "message": exc.message}
 
-    if not res.get("ok"):
-        return {"ok": False, "message": f"Failed to blocklist & re-search {title}."}
     return {
         "ok": True,
         "action": "blocklist_and_research",
-        "service": client.name,
-        "result": res,
+        "service": res["service"],
+        "result": res["result"],
         "message": (
             f"✓ Μπλοκαρίστηκε η προβληματική λήψη και ξεκίνησε νέα αναζήτηση για το «{title}»."
             if el
@@ -4767,55 +4692,30 @@ async def execute_admin_reply_escalation(
     if ctx.user.role != Role.ADMIN:
         return _admin_denied_execute()
 
-    from app import push
-
     el = ctx.locale == "el"
     esc_id = payload.get("escalation_id")
     if esc_id is None:
         return {"ok": False, "message": "Missing escalation_id."}
 
-    escalation = ctx.session.get(Escalation, int(esc_id))
-    if escalation is None:
-        return {"ok": False, "message": f"Escalation #{esc_id} was not found."}
-
     try:
-        new_status = EscalationStatus(str(payload.get("status") or "").strip().lower())
-    except ValueError:
-        return {"ok": False, "message": "Invalid escalation status."}
-
-    clean_reply = str(payload.get("reply") or "").strip()
-    previous = escalation.status
-    new_reply = bool(clean_reply and clean_reply != (escalation.admin_reply or ""))
-
-    escalation.status = new_status
-    if clean_reply:
-        escalation.admin_reply = clean_reply
-        escalation.replied_at = utcnow()
-    ctx.session.add(escalation)
-    ctx.session.commit()
-
-    if new_reply:
-        await push.notify_escalation(
-            escalation.user_id,
-            new_status.value,
-            escalation.id,
-            reply=clean_reply,
+        res = await admin_ops.reply_to_escalation(
+            ctx.session,
+            int(esc_id),
+            status=str(payload.get("status") or ""),
+            reply=str(payload.get("reply") or ""),
         )
-    elif previous != new_status:
-        await push.notify_escalation(
-            escalation.user_id,
-            new_status.value,
-            escalation.id,
-        )
+    except AdminOpsError as exc:
+        return {"ok": False, "message": exc.message}
 
+    status_val = res["status"]
     return {
         "ok": True,
-        "escalation_id": escalation.id,
-        "status": new_status.value,
+        "escalation_id": res["escalation_id"],
+        "status": status_val,
         "message": (
-            f"✓ Η αναφορά #{escalation.id} ενημερώθηκε ({new_status.value}) και ειδοποιήθηκε ο χρήστης."
+            f"✓ Η αναφορά #{res['escalation_id']} ενημερώθηκε ({status_val}) και ειδοποιήθηκε ο χρήστης."
             if el
-            else f"✓ Escalation #{escalation.id} updated ({new_status.value}) and user notified."
+            else f"✓ Escalation #{res['escalation_id']} updated ({status_val}) and user notified."
         ),
     }
 
@@ -4892,8 +4792,6 @@ async def execute_admin_invite_plex_user(
     if ctx.user.role != Role.ADMIN:
         return _admin_denied_execute()
 
-    from app.integrations import onboarding
-
     el = ctx.locale == "el"
     identifier = str(payload.get("identifier") or "").strip()
     explicit_email = str(payload.get("email") or "").strip() or None
@@ -4901,44 +4799,22 @@ async def execute_admin_invite_plex_user(
     do_email = bool(payload.get("send_welcome_email", True))
     email_locale = str(payload.get("locale") or "").strip().lower() or None
 
-    plex_invited = False
-    plex_status: str | None = None
-    resolved_email = explicit_email or (identifier if "@" in identifier else None)
+    try:
+        res = await admin_ops.invite_plex_user_and_welcome(
+            identifier=identifier,
+            email=explicit_email,
+            library_section_ids=payload.get("library_section_ids"),
+            send_plex_invite=do_plex,
+            send_welcome_email=do_email,
+            locale=email_locale,
+        )
+    except AdminOpsError as exc:
+        return {"ok": False, "message": exc.message}
 
-    if do_plex:
-        try:
-            inv = await onboarding.invite_plex_user(
-                identifier=identifier,
-                library_section_ids=payload.get("library_section_ids"),
-            )
-        except IntegrationError as exc:
-            return {"ok": False, "message": str(exc)}
-        plex_invited = True
-        plex_status = inv.get("status")
-        if not explicit_email and inv.get("email"):
-            resolved_email = inv["email"]
-
-    email_sent = False
-    email_note: str | None = None
-    if do_email:
-        if not resolved_email or "@" not in resolved_email:
-            email_note = "missing_email"
-            if not do_plex:
-                return {
-                    "ok": False,
-                    "message": "A valid email address is required to send the welcome email.",
-                }
-        else:
-            try:
-                if email_locale:
-                    await onboarding.send_welcome_email(resolved_email, locale=email_locale)
-                else:
-                    await onboarding.send_welcome_email(resolved_email)
-                email_sent = True
-            except IntegrationError as exc:
-                email_note = str(exc)
-                if not do_plex:
-                    return {"ok": False, "message": str(exc)}
+    plex_invited = res["plex_invited"]
+    email_sent = res["email_sent"]
+    resolved_email = res["resolved_email"]
+    email_note = res["email_error"] or res["email_reason"]
 
     parts_en: list[str] = []
     parts_el: list[str] = []
@@ -4955,7 +4831,7 @@ async def execute_admin_invite_plex_user(
     return {
         "ok": True,
         "plex_invited": plex_invited,
-        "plex_status": plex_status,
+        "plex_status": res["plex_status"],
         "resolved_email": resolved_email,
         "email_sent": email_sent,
         "message": (
@@ -4973,42 +4849,16 @@ async def prepare_admin_revert_subtitle_timing(
     """Prepare a confirmation card to negate an audited subtitle timing shift."""
     if ctx.user.role != Role.ADMIN:
         return {"error": "Admin access required."}
-    if not omnisub.configured:
-        return _SUBTITLES_OFF
+    try:
+        validated = admin_ops.validate_subtitle_timing_revert(ctx.session, int(audit_id))
+    except AdminOpsError as exc:
+        if exc.code == "omnisub_unconfigured":
+            return _SUBTITLES_OFF
+        return {"error": exc.message}
 
-    audit = ctx.session.get(SharedMutationAudit, int(audit_id))
-    if audit is None:
-        return {"error": f"SharedMutationAudit #{audit_id} was not found."}
-    if audit.reverted_at is not None:
-        return {"error": f"Mutation #{audit_id} has already been reverted."}
-    if audit.kind != "subtitle_timing":
-        return {"error": f"Automatic revert is not supported for '{audit.kind}' mutations."}
-
-    data = {**_parse_json_dict(audit.detail_json), **_parse_json_dict(audit.revert_data_json)}
-    if data.get("offset_ms") is not None:
-        orig_offset = int(data["offset_ms"])
-    elif data.get("amount_ms") is not None:
-        amt = int(data["amount_ms"])
-        direction = data.get("direction")
-        if direction == "early":
-            orig_offset = abs(amt)
-        elif direction == "late":
-            orig_offset = -abs(amt)
-        else:
-            orig_offset = amt
-    else:
-        return {"error": "Audit record is missing offset_ms metadata."}
-
-    raw_item = data.get("item") if isinstance(data.get("item"), dict) else {}
-    item = {
-        "media_type": raw_item.get("media_type") or audit.media_type or data.get("media_type") or "movie",
-        "title": raw_item.get("title") or audit.title,
-        "year": raw_item.get("year") if raw_item.get("year") is not None else data.get("year"),
-        "tmdb_id": raw_item.get("tmdb_id") if raw_item.get("tmdb_id") is not None else data.get("tmdb_id"),
-        "tvdb_id": raw_item.get("tvdb_id") if raw_item.get("tvdb_id") is not None else data.get("tvdb_id"),
-    }
-    season = data.get("season")
-    episode = data.get("episode")
+    audit = validated["audit"]
+    data = validated["data"]
+    item = validated["item"]
     author = ctx.session.get(User, audit.user_id)
     author_name = (
         author.username if author else data.get("username") or f"user#{audit.user_id}"
@@ -5022,9 +4872,9 @@ async def prepare_admin_revert_subtitle_timing(
             "audit_id": audit.id,
             "title": item["title"],
             "media_type": item["media_type"],
-            "season": season,
-            "episode": episode,
-            "offset_ms": orig_offset,
+            "season": validated["season"],
+            "episode": validated["episode"],
+            "offset_ms": validated["orig_offset"],
             "user": author_name,
             "item": item,
         },
@@ -5043,55 +4893,53 @@ async def execute_admin_revert_subtitle_timing(
     """Negate a recorded subtitle timing shift and mark the audit record reverted."""
     if ctx.user.role != Role.ADMIN:
         return _admin_denied_execute()
-    if not omnisub.configured:
-        return {"ok": False, "message": "Omnisub is not configured on this server."}
 
     el = ctx.locale == "el"
     audit_id = payload.get("audit_id")
     if audit_id is None:
         return {"ok": False, "message": "Missing audit_id."}
 
-    audit = ctx.session.get(SharedMutationAudit, int(audit_id))
-    if audit is None:
-        return {"ok": False, "message": f"Audit #{audit_id} was not found."}
-    if audit.reverted_at is not None:
-        return {"ok": False, "message": f"Audit #{audit_id} has already been reverted."}
-    if audit.kind != "subtitle_timing":
-        return {"ok": False, "message": f"Cannot revert '{audit.kind}' mutation."}
-
-    orig_offset = int(payload.get("offset_ms") or 0)
-    revert_offset = -orig_offset
     raw_item = payload.get("item") if isinstance(payload.get("item"), dict) else {}
-    item = {
-        "media_type": raw_item.get("media_type") or payload.get("media_type") or audit.media_type or "movie",
-        "title": raw_item.get("title") or payload.get("title") or audit.title,
-        "year": raw_item.get("year"),
-        "tmdb_id": raw_item.get("tmdb_id"),
-        "tvdb_id": raw_item.get("tvdb_id"),
-    }
-    season = payload.get("season")
-    episode = payload.get("episode")
+    override_item: dict[str, Any] = {}
+    if raw_item.get("media_type") or payload.get("media_type"):
+        override_item["media_type"] = raw_item.get("media_type") or payload.get("media_type")
+    if raw_item.get("title") or payload.get("title"):
+        override_item["title"] = raw_item.get("title") or payload.get("title")
+    for key in ("year", "tmdb_id", "tvdb_id"):
+        if raw_item.get(key) is not None:
+            override_item[key] = raw_item.get(key)
+
+    override_offset = (
+        int(payload["offset_ms"]) if payload.get("offset_ms") is not None else None
+    )
 
     try:
-        result = await subtitles.shift_timing(item, season, episode, revert_offset)
-    except OmnisubError as exc:
-        return {"ok": False, "message": subtitles.error_message(exc.code, ctx.locale, exc.extra)}
+        res = await admin_ops.revert_subtitle_timing(
+            ctx.session,
+            ctx.user,
+            int(audit_id),
+            override_orig_offset=override_offset,
+            override_item=override_item or None,
+            override_season=payload.get("season"),
+            override_episode=payload.get("episode"),
+        )
+    except AdminOpsError as exc:
+        if exc.code and exc.code != "omnisub_unconfigured":
+            return {"ok": False, "message": subtitles.error_message(exc.code, ctx.locale, exc.extra)}
+        return {"ok": False, "message": exc.message}
 
-    audit.reverted_at = utcnow()
-    audit.reverted_by_user_id = ctx.user.id
-    ctx.session.add(audit)
-    ctx.session.commit()
-
+    revert_offset = res["offset_ms"]
+    item_title = res["item"]["title"]
     span = subtitles.format_offset(revert_offset, ctx.locale)
     return {
         "ok": True,
-        "audit_id": audit.id,
+        "audit_id": res["audit_id"],
         "offset_ms": revert_offset,
-        "result": result,
+        "result": res["result"],
         "message": (
-            f"✓ Επαναφέρθηκε ο χρονισμός υποτίτλων του «{item['title']}» ({span})."
+            f"✓ Επαναφέρθηκε ο χρονισμός υποτίτλων του «{item_title}» ({span})."
             if el
-            else f"✓ Reverted subtitle timing for {item['title']} ({span})."
+            else f"✓ Reverted subtitle timing for {item_title} ({span})."
         ),
     }
 

@@ -1,0 +1,1026 @@
+"""Transport-agnostic Owner Ops domain service.
+
+Owns business logic shared between `app.routers.admin` (REST API) and
+`app.agent.handlers` (AI Concierge tools). Free of FastAPI and agent
+presentation dependencies.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from typing import Any, Awaitable, Callable, Literal
+
+from sqlmodel import Session, col, select
+
+from app import push, subtitles
+from app.async_utils import empty_dict, empty_list
+from app.integrations import downloads as downloads_mod
+from app.integrations import onboarding
+from app.integrations.arr import radarr, sonarr
+from app.integrations.base import IntegrationError, sanitize_error_message
+from app.integrations.omnisub import OmnisubError, omnisub
+from app.integrations.pulsarr import pulsarr
+from app.integrations.qbittorrent import qbittorrent
+from app.integrations.tautulli import normalise_session, tautulli
+from app.models import (
+    Escalation,
+    EscalationStatus,
+    SharedMutationAudit,
+    User,
+    ensure_utc,
+    utcnow,
+)
+from app.redaction import redact_secrets
+from app.routers import status as status_router
+from app.routers.requests import _matches_title
+
+log = logging.getLogger(__name__)
+
+ErrorCategory = Literal[
+    "bad_request",
+    "not_found",
+    "unprocessable",
+    "unavailable",
+    "upstream",
+]
+
+
+class AdminOpsError(Exception):
+    """Domain error raised by Owner Ops service operations."""
+
+    def __init__(
+        self,
+        category: ErrorCategory,
+        message: str,
+        *,
+        public_message: str | None = None,
+        code: str | None = None,
+        extra: dict[str, Any] | None = None,
+        cause: Exception | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.category = category
+        self.message = message
+        self.public_message = public_message or message
+        self.code = code
+        self.extra = extra or {}
+        self.cause = cause
+
+
+def _parse_json_dict(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except ValueError:
+        return {}
+
+
+# ---------------------------------------------------------------------------
+# 1. Server health aggregation
+# ---------------------------------------------------------------------------
+
+
+async def get_server_health(
+    admin: User,
+    session: Session,
+    *,
+    include_activity: bool = False,
+    probe_integrations_fn: Callable[[], Awaitable[dict[str, Any]]] | None = None,
+    arr_health_fn: Callable[[], Awaitable[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Aggregate escalations, approvals, downloads, optional streams, health, and disks."""
+    open_escalations = len(
+        session.exec(
+            select(Escalation.id).where(Escalation.status == EscalationStatus.OPEN)
+        ).all()
+    )
+    unresolved_escalations = len(
+        session.exec(
+            select(Escalation.id).where(Escalation.status != EscalationStatus.RESOLVED)
+        ).all()
+    )
+
+    probe_fn = probe_integrations_fn or status_router._probe_integrations
+    arr_fn = arr_health_fn or status_router.get_arr_health_summary
+
+    approvals_res, downloads_res, activity_res, services_res, arr_health_res = await asyncio.gather(
+        pulsarr.get_all_pending_approvals() if pulsarr.configured else empty_list(),
+        downloads_mod.get_filtered_download_telemetry(admin)
+        if (qbittorrent.configured or radarr.configured or sonarr.configured)
+        else empty_dict(),
+        tautulli.get_activity() if (include_activity and tautulli.configured) else empty_dict(),
+        probe_fn(),
+        arr_fn(),
+        return_exceptions=True,
+    )
+
+    degraded: dict[str, str] = {}
+
+    if isinstance(approvals_res, Exception):
+        sanitized = sanitize_error_message(approvals_res)
+        log.warning("Admin overview failed to load Pulsarr approvals: %s", sanitized)
+        degraded["pulsarr"] = sanitized
+
+    if isinstance(downloads_res, Exception):
+        sanitized = sanitize_error_message(downloads_res)
+        source = (
+            downloads_res.service
+            if isinstance(downloads_res, IntegrationError) and downloads_res.service
+            else "downloads"
+        )
+        log.warning("Admin overview failed to load downloads (%s): %s", source, sanitized)
+        degraded[source] = sanitized
+    elif isinstance(downloads_res, dict) and isinstance(downloads_res.get("degraded"), dict):
+        for src, err_msg in downloads_res["degraded"].items():
+            degraded.setdefault(str(src), sanitize_error_message(err_msg))
+
+    if include_activity and isinstance(activity_res, Exception):
+        sanitized = sanitize_error_message(activity_res)
+        log.warning("Admin overview failed to load Tautulli activity: %s", sanitized)
+        degraded["tautulli"] = sanitized
+
+    if isinstance(services_res, Exception):
+        sanitized = sanitize_error_message(services_res)
+        log.warning("Admin overview failed to probe integrations: %s", sanitized)
+        degraded["integrations"] = sanitized
+
+    if isinstance(arr_health_res, Exception):
+        sanitized = sanitize_error_message(arr_health_res)
+        log.warning("Admin overview failed to load Arr health: %s", sanitized)
+        degraded["arr_health"] = sanitized
+    elif isinstance(arr_health_res, dict) and isinstance(arr_health_res.get("degraded"), dict):
+        for src, err_msg in arr_health_res["degraded"].items():
+            degraded.setdefault(str(src), sanitize_error_message(err_msg))
+
+    pending_approvals = len(approvals_res) if isinstance(approvals_res, list) else 0
+    stuck_downloads = (
+        int(downloads_res.get("stuck_count") or 0)
+        if isinstance(downloads_res, dict)
+        else 0
+    )
+    needs_owner_downloads = (
+        int(downloads_res.get("needs_owner_count") or 0)
+        if isinstance(downloads_res, dict)
+        else 0
+    )
+    sessions_list = (
+        (activity_res.get("sessions") or [])
+        if isinstance(activity_res, dict)
+        else []
+    )
+    services = services_res if isinstance(services_res, dict) else {}
+    arr_health = (
+        arr_health_res
+        if isinstance(arr_health_res, dict)
+        else (
+            {"radarr": [], "sonarr": [], "degraded": {}}
+            if include_activity
+            else {"radarr": [], "sonarr": []}
+        )
+    )
+    disks = status_router.get_disk_metrics()
+
+    return {
+        "open_escalations": open_escalations,
+        "unresolved_escalations": unresolved_escalations,
+        "pending_approvals": pending_approvals,
+        "stuck_downloads": stuck_downloads,
+        "needs_owner_downloads": needs_owner_downloads,
+        "active_streams": len(sessions_list),
+        "services": services,
+        "disks": disks,
+        "arr_health": arr_health,
+        "degraded": degraded,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2. Live Tautulli sessions
+# ---------------------------------------------------------------------------
+
+
+async def get_live_sessions() -> dict[str, Any]:
+    """Fetch and normalize all live Tautulli sessions with user identity."""
+    if not tautulli.configured:
+        return {"available": False, "sessions": [], "server_load": None}
+
+    try:
+        activity, load = await asyncio.gather(
+            tautulli.get_activity(),
+            tautulli.get_server_load(),
+        )
+    except IntegrationError as exc:
+        raise AdminOpsError(
+            "upstream",
+            str(exc),
+            public_message=exc.public_message,
+            cause=exc,
+        ) from exc
+
+    sessions = [
+        normalise_session(s, include_identity=True)
+        for s in (activity or {}).get("sessions", [])
+    ]
+    return {"available": True, "sessions": sessions, "server_load": load}
+
+
+# ---------------------------------------------------------------------------
+# 3. Pulsarr approvals
+# ---------------------------------------------------------------------------
+
+
+async def get_pulsarr_approvals(
+    *,
+    status: str | None = None,
+    include_stats: bool = False,
+) -> dict[str, Any]:
+    """Fetch Pulsarr approval requests (optionally filtered by status) and optional stats."""
+    if not pulsarr.configured:
+        return {"configured": False, "approvals": [], "stats": {}}
+
+    approvals_coro = (
+        pulsarr.get_approval_requests(status=status)
+        if status
+        else pulsarr.get_all_pending_approvals()
+    )
+    if include_stats:
+        approvals_res, stats_res = await asyncio.gather(
+            approvals_coro,
+            pulsarr.get_approval_stats(),
+            return_exceptions=True,
+        )
+    else:
+        stats_res = {}
+        try:
+            approvals_res = await approvals_coro
+        except Exception as exc:  # noqa: BLE001
+            approvals_res = exc
+
+    if isinstance(approvals_res, IntegrationError):
+        raise AdminOpsError(
+            "upstream",
+            str(approvals_res),
+            public_message=approvals_res.public_message,
+            cause=approvals_res,
+        ) from approvals_res
+    if isinstance(approvals_res, Exception):
+        raise AdminOpsError(
+            "upstream",
+            redact_secrets(str(approvals_res)),
+            public_message="[pulsarr] request failed",
+            cause=approvals_res,
+        ) from approvals_res
+
+    stats = stats_res if isinstance(stats_res, dict) else {}
+    return {"configured": True, "approvals": approvals_res or [], "stats": stats}
+
+
+# ---------------------------------------------------------------------------
+# 4. Stuck-download remediation
+# ---------------------------------------------------------------------------
+
+
+async def remediate_download(
+    *,
+    action: str,
+    queue_id: int | None = None,
+    queue_ids: list[int] | None = None,
+    media_type: str | None = None,
+    item_id: int | None = None,
+    episode_ids: list[int] | None = None,
+    torrent_hash: str | None = None,
+    title: str | None = None,
+    allow_queue_lookup: bool = True,
+) -> dict[str, Any]:
+    """Remediate a stuck download via qBittorrent or Radarr/Sonarr.
+
+    Handles qBittorrent `IntegrationError` consistently and deletes any
+    secondary season-pack queue entries before calling `blocklist_and_research`
+    on both the direct fast path and the queue-resolution path.
+    """
+    norm_action = (action or "").strip().lower()
+    if norm_action in {"resume_torrent", "reannounce_torrent"}:
+        if not qbittorrent.configured:
+            raise AdminOpsError("unavailable", "qBittorrent is not configured")
+
+        resolved_hash = (torrent_hash or "").strip().lower()
+        if not resolved_hash and title:
+            try:
+                found = await qbittorrent.find_download(title)
+            except IntegrationError as exc:
+                raise AdminOpsError(
+                    "upstream",
+                    str(exc),
+                    public_message=exc.public_message,
+                    cause=exc,
+                ) from exc
+            resolved_hash = str((found or {}).get("hash") or "").strip().lower()
+        if not resolved_hash:
+            raise AdminOpsError(
+                "bad_request", "torrent_hash or matching title is required"
+            )
+
+        try:
+            ok = (
+                await qbittorrent.resume_torrent(resolved_hash)
+                if norm_action == "resume_torrent"
+                else await qbittorrent.reannounce_torrent(resolved_hash)
+            )
+        except IntegrationError as exc:
+            raise AdminOpsError(
+                "upstream",
+                str(exc),
+                public_message=exc.public_message,
+                cause=exc,
+            ) from exc
+        if not ok:
+            raise AdminOpsError("upstream", f"qBittorrent {norm_action} failed")
+        return {"ok": True, "action": norm_action, "hash": resolved_hash}
+
+    # blocklist_and_research
+    if not radarr.configured and not sonarr.configured:
+        raise AdminOpsError("unavailable", "Radarr and Sonarr are not configured")
+
+    if queue_id is not None and media_type in {"movie", "show"}:
+        client = radarr if media_type == "movie" else sonarr
+        if not client.configured:
+            raise AdminOpsError(
+                "unavailable", f"{client.name.capitalize()} is not configured"
+            )
+        qids = [int(q) for q in (queue_ids or [queue_id]) if q is not None]
+        if not qids:
+            qids = [int(queue_id)]
+        primary_qid = qids[0]
+        try:
+            for extra_qid in qids[1:]:
+                await client.delete_queue_item(
+                    extra_qid, remove_from_client=True, blocklist=True
+                )
+            res = await client.blocklist_and_research(
+                primary_qid,
+                item_id=item_id,
+                episode_ids=episode_ids or None,
+            )
+        except IntegrationError as exc:
+            raise AdminOpsError(
+                "upstream",
+                str(exc),
+                public_message=exc.public_message,
+                cause=exc,
+            ) from exc
+        if not res.get("ok"):
+            raise AdminOpsError("upstream", "Failed to blocklist queue item")
+        return {
+            "ok": True,
+            "action": norm_action,
+            "service": client.name,
+            "queue_ids": qids,
+            "result": res,
+        }
+
+    if not allow_queue_lookup:
+        raise AdminOpsError("bad_request", "Missing Arr queue id or media type.")
+
+    # Resolve matching queue record(s) from Radarr/Sonarr by queue_id, torrent_hash, or title.
+    target_hash = (torrent_hash or "").strip().lower()
+    target_title = (title or "").strip()
+
+    arr_queries: list[tuple[Any, str]] = []
+    if radarr.configured and media_type in {None, "movie"}:
+        arr_queries.append((radarr, "movie"))
+    if sonarr.configured and media_type in {None, "show"}:
+        arr_queries.append((sonarr, "show"))
+
+    candidates: list[tuple[Any, str, dict[str, Any]]] = []
+    arr_errors: list[IntegrationError] = []
+    if arr_queries:
+        queue_results = await asyncio.gather(
+            *(client.get_queue() for client, _ in arr_queries),
+            return_exceptions=True,
+        )
+        for (client, mtype), result in zip(arr_queries, queue_results):
+            if isinstance(result, IntegrationError):
+                log.warning(
+                    "Failed to fetch %s queue during remediation: %s",
+                    client.name,
+                    result,
+                )
+                arr_errors.append(result)
+                continue
+            if isinstance(result, Exception):
+                raise result
+            for rec in result or []:
+                candidates.append((client, mtype, rec))
+
+    if arr_queries and len(arr_errors) == len(arr_queries):
+        detail = "; ".join(exc.public_message for exc in arr_errors)
+        raise AdminOpsError(
+            "upstream",
+            detail,
+            public_message=detail,
+            cause=arr_errors[0],
+        ) from arr_errors[0]
+
+    matched: list[tuple[Any, str, dict[str, Any]]] = []
+    for client, mtype, rec in candidates:
+        if queue_id is not None and rec.get("id") == queue_id:
+            matched.append((client, mtype, rec))
+        elif (
+            target_hash
+            and str(rec.get("downloadId") or "").strip().lower() == target_hash
+        ):
+            matched.append((client, mtype, rec))
+        elif target_title:
+            entity = rec.get("movie" if mtype == "movie" else "series") or {}
+            rec_title = str(entity.get("title") or rec.get("title") or "")
+            if rec_title and _matches_title(target_title, rec_title):
+                matched.append((client, mtype, rec))
+
+    if not matched:
+        raise AdminOpsError("not_found", "Matching queue item not found")
+
+    primary_client, primary_type, first_rec = matched[0]
+    same_client = [(c, r) for c, _, r in matched if c is primary_client]
+    qids = [int(r["id"]) for _, r in same_client if r.get("id") is not None]
+    if not qids:
+        raise AdminOpsError("not_found", "Queue item has no id")
+
+    resolved_item_id = item_id
+    if resolved_item_id is None:
+        if primary_type == "movie":
+            resolved_item_id = first_rec.get("movieId") or (
+                first_rec.get("movie") or {}
+            ).get("id")
+        else:
+            resolved_item_id = first_rec.get("seriesId") or (
+                first_rec.get("series") or {}
+            ).get("id")
+
+    ep_ids = list(episode_ids or [])
+    if primary_type == "show" and not ep_ids:
+        for _, r in same_client:
+            ep_id = r.get("episodeId") or (r.get("episode") or {}).get("id")
+            if ep_id is not None:
+                ep_ids.append(int(ep_id))
+
+    try:
+        # Delete any secondary records sharing a season pack first, then blocklist & research once.
+        for extra_qid in qids[1:]:
+            await primary_client.delete_queue_item(
+                extra_qid, remove_from_client=True, blocklist=True
+            )
+        res = await primary_client.blocklist_and_research(
+            qids[0],
+            item_id=resolved_item_id,
+            episode_ids=ep_ids or None,
+        )
+    except IntegrationError as exc:
+        raise AdminOpsError(
+            "upstream",
+            str(exc),
+            public_message=exc.public_message,
+            cause=exc,
+        ) from exc
+
+    if not res.get("ok"):
+        raise AdminOpsError("upstream", "Failed to blocklist queue item")
+    return {
+        "ok": True,
+        "action": norm_action,
+        "service": primary_client.name,
+        "queue_ids": qids,
+        "result": res,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 5. Plex user invite & welcome email
+# ---------------------------------------------------------------------------
+
+
+async def invite_plex_user_and_welcome(
+    *,
+    identifier: str = "",
+    email: str | None = None,
+    library_section_ids: list[int] | None = None,
+    send_plex_invite: bool = True,
+    send_welcome_email: bool = True,
+    locale: str | None = None,
+) -> dict[str, Any]:
+    """Invite a user to Plex and/or send the welcome email with partial-success reporting."""
+    clean_identifier = (identifier or "").strip()
+    explicit_email = (email or "").strip() or None
+
+    if send_plex_invite and not clean_identifier:
+        raise AdminOpsError("bad_request", "Plex username or email is required.")
+    if not send_plex_invite and not send_welcome_email:
+        raise AdminOpsError(
+            "bad_request",
+            "Select at least one action (Plex invite or welcome email).",
+        )
+
+    plex_invited = False
+    plex_status: str | None = None
+    resolved_username: str | None = (
+        clean_identifier if clean_identifier and "@" not in clean_identifier else None
+    )
+    resolved_email: str | None = explicit_email or (
+        clean_identifier if "@" in clean_identifier else None
+    )
+
+    if send_plex_invite:
+        try:
+            invite_res = await onboarding.invite_plex_user(
+                identifier=clean_identifier,
+                library_section_ids=library_section_ids,
+            )
+        except IntegrationError as exc:
+            category: ErrorCategory = (
+                "not_found"
+                if exc.status_code == 404
+                else "unprocessable"
+                if exc.status_code == 422
+                else "upstream"
+            )
+            raise AdminOpsError(
+                category,
+                str(exc),
+                public_message=exc.public_message,
+                cause=exc,
+            ) from exc
+
+        plex_invited = True
+        plex_status = invite_res.get("status")
+        if invite_res.get("username"):
+            resolved_username = invite_res["username"]
+        if not explicit_email and invite_res.get("email"):
+            resolved_email = invite_res["email"]
+
+    email_sent = False
+    email_reason: str | None = None
+    email_error: str | None = None
+    if send_welcome_email:
+        if not resolved_email or "@" not in resolved_email:
+            email_reason = "missing_email"
+            if not send_plex_invite:
+                raise AdminOpsError(
+                    "bad_request",
+                    "A valid email address is required to send the welcome guide.",
+                )
+        else:
+            try:
+                if locale:
+                    await onboarding.send_welcome_email(resolved_email, locale=locale)
+                else:
+                    await onboarding.send_welcome_email(resolved_email)
+                email_sent = True
+            except IntegrationError as exc:
+                log.warning("Welcome email send failed for %s: %s", resolved_email, exc)
+                email_reason = "send_failed"
+                email_error = str(exc)
+                if not send_plex_invite:
+                    raise AdminOpsError(
+                        "upstream",
+                        str(exc),
+                        public_message=exc.public_message,
+                        cause=exc,
+                    ) from exc
+
+    return {
+        "ok": True,
+        "plex_invited": plex_invited,
+        "plex_status": plex_status,
+        "resolved_username": resolved_username,
+        "resolved_email": resolved_email,
+        "email_sent": email_sent,
+        "email_reason": email_reason,
+        "email_error": email_error,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 6. Escalation reply update & push notification
+# ---------------------------------------------------------------------------
+
+
+async def reply_to_escalation(
+    session: Session,
+    escalation_id: int,
+    *,
+    status: EscalationStatus | str,
+    reply: str | None = None,
+) -> dict[str, Any]:
+    """Update an escalation's status/reply, commit, and dispatch conditional push notification."""
+    escalation = session.get(Escalation, int(escalation_id))
+    if escalation is None:
+        raise AdminOpsError(
+            "not_found",
+            f"Escalation #{escalation_id} was not found.",
+            public_message="Escalation not found",
+        )
+
+    if isinstance(status, EscalationStatus):
+        new_status = status
+    else:
+        try:
+            new_status = EscalationStatus(str(status or "").strip().lower())
+        except ValueError as exc:
+            raise AdminOpsError("bad_request", "Invalid escalation status.") from exc
+
+    previous = escalation.status
+    clean_reply = (reply or "").strip()
+    new_reply = bool(clean_reply and clean_reply != (escalation.admin_reply or ""))
+
+    escalation.status = new_status
+    if clean_reply:
+        escalation.admin_reply = clean_reply
+        escalation.replied_at = utcnow()
+    session.add(escalation)
+    session.commit()
+
+    status_value = str(getattr(new_status, "value", new_status))
+    if new_reply:
+        await push.notify_escalation(
+            escalation.user_id,
+            status_value,
+            escalation.id,
+            reply=clean_reply,
+        )
+    elif previous != new_status:
+        # Let the person who reported it know it is being looked at.
+        await push.notify_escalation(
+            escalation.user_id,
+            status_value,
+            escalation.id,
+        )
+
+    return {
+        "escalation_id": escalation.id,
+        "status": status_value,
+        "admin_reply": escalation.admin_reply,
+        "replied_at": ensure_utc(escalation.replied_at).isoformat()
+        if escalation.replied_at
+        else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 7. Subtitle timing revert (read-only validation + execution)
+# ---------------------------------------------------------------------------
+
+
+def validate_subtitle_timing_revert(
+    session: Session,
+    audit_id: int,
+    *,
+    require_offset: bool = True,
+) -> dict[str, Any]:
+    """Read-only validation and metadata extraction for reverting a subtitle timing audit."""
+    if not omnisub.configured:
+        raise AdminOpsError(
+            "unavailable",
+            "Omnisub is not configured on this server",
+            code="omnisub_unconfigured",
+        )
+
+    audit = session.get(SharedMutationAudit, int(audit_id))
+    if audit is None:
+        raise AdminOpsError(
+            "not_found",
+            f"SharedMutationAudit #{audit_id} was not found.",
+            public_message="Mutation audit record not found",
+        )
+    if audit.reverted_at is not None:
+        raise AdminOpsError(
+            "bad_request",
+            f"Mutation #{audit_id} has already been reverted.",
+            public_message="This mutation has already been reverted",
+        )
+    if audit.kind != "subtitle_timing":
+        raise AdminOpsError(
+            "bad_request",
+            f"Automatic revert is not supported for '{audit.kind}' mutations",
+        )
+
+    data = {
+        **_parse_json_dict(audit.detail_json),
+        **_parse_json_dict(audit.revert_data_json),
+    }
+
+    orig_offset: int | None
+    if data.get("offset_ms") is not None:
+        orig_offset = int(data["offset_ms"])
+    elif data.get("amount_ms") is not None:
+        amt = int(data["amount_ms"])
+        direction = data.get("direction")
+        if direction == "early":
+            orig_offset = abs(amt)
+        elif direction == "late":
+            orig_offset = -abs(amt)
+        else:
+            orig_offset = amt
+    elif require_offset:
+        raise AdminOpsError(
+            "bad_request",
+            "Audit record is missing offset_ms / amount_ms metadata",
+        )
+    else:
+        orig_offset = 0
+
+    raw_item = data.get("item") if isinstance(data.get("item"), dict) else {}
+    item = {
+        "media_type": raw_item.get("media_type")
+        or audit.media_type
+        or data.get("media_type")
+        or "movie",
+        "title": raw_item.get("title") or audit.title,
+        "year": raw_item.get("year")
+        if raw_item.get("year") is not None
+        else data.get("year"),
+        "tmdb_id": raw_item.get("tmdb_id")
+        if raw_item.get("tmdb_id") is not None
+        else data.get("tmdb_id"),
+        "tvdb_id": raw_item.get("tvdb_id")
+        if raw_item.get("tvdb_id") is not None
+        else data.get("tvdb_id"),
+    }
+
+    return {
+        "audit": audit,
+        "data": data,
+        "orig_offset": orig_offset,
+        "revert_offset": -orig_offset,
+        "item": item,
+        "season": data.get("season"),
+        "episode": data.get("episode"),
+    }
+
+
+async def revert_subtitle_timing(
+    session: Session,
+    admin: User,
+    audit_id: int,
+    *,
+    override_orig_offset: int | None = None,
+    override_item: dict[str, Any] | None = None,
+    override_season: int | None = None,
+    override_episode: int | None = None,
+) -> dict[str, Any]:
+    """Validate, negate subtitle timing shift via Omnisub, and stamp the audit record."""
+    validated = validate_subtitle_timing_revert(
+        session,
+        audit_id,
+        require_offset=override_orig_offset is None,
+    )
+    audit: SharedMutationAudit = validated["audit"]
+    orig_offset = (
+        int(override_orig_offset)
+        if override_orig_offset is not None
+        else int(validated["orig_offset"])
+    )
+    revert_offset = -orig_offset
+
+    item = dict(validated["item"])
+    if isinstance(override_item, dict):
+        for key in ("media_type", "title", "year", "tmdb_id", "tvdb_id"):
+            if override_item.get(key) is not None:
+                item[key] = override_item[key]
+
+    season = override_season if override_season is not None else validated["season"]
+    episode = override_episode if override_episode is not None else validated["episode"]
+
+    try:
+        result = await subtitles.shift_timing(item, season, episode, revert_offset)
+    except OmnisubError as exc:
+        raise AdminOpsError(
+            "upstream",
+            str(exc),
+            public_message=exc.public_message,
+            code=exc.code,
+            extra=exc.extra,
+            cause=exc,
+        ) from exc
+
+    audit.reverted_at = utcnow()
+    audit.reverted_by_user_id = admin.id
+    session.add(audit)
+    session.commit()
+    session.refresh(audit)
+
+    return {
+        "ok": True,
+        "audit_id": audit.id,
+        "offset_ms": revert_offset,
+        "reverted_at": ensure_utc(audit.reverted_at).isoformat(),
+        "reverted_by_user_id": audit.reverted_by_user_id,
+        "item": item,
+        "result": result,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 8. Quotas (moved from app.routers.admin)
+# ---------------------------------------------------------------------------
+
+
+async def get_quotas(session: Session) -> dict[str, Any]:
+    """Per-user Pulsarr quota meters and pending-held counts across registered users."""
+    db_users = session.exec(select(User).order_by(col(User.username))).all()
+    if not pulsarr.configured:
+        return {
+            "configured": False,
+            "users": [
+                {
+                    "user_id": u.id,
+                    "username": u.username,
+                    "pulsarr_user_id": u.pulsarr_user_id,
+                    "can_request": bool(getattr(u, "can_request", True)),
+                    "quota": None,
+                }
+                for u in db_users
+            ],
+        }
+
+    # Lazily map any unmapped Hub users in a single list_users() call.
+    unmapped = [u for u in db_users if not u.pulsarr_user_id]
+    if unmapped:
+        try:
+            p_users = await pulsarr.list_users()
+            by_uuid = {
+                str(pu.get("plex_uuid") or pu.get("plexUuid") or "").strip().lower(): str(pu["id"])
+                for pu in p_users
+                if isinstance(pu, dict) and pu.get("id") is not None
+            }
+            by_name: dict[str, str] = {}
+            for pu in p_users:
+                if not isinstance(pu, dict) or pu.get("id") is None:
+                    continue
+                for field_name in ("name", "username"):
+                    val = str(pu.get(field_name) or "").strip().lower()
+                    if val:
+                        by_name.setdefault(val, str(pu["id"]))
+            changed = False
+            for u in unmapped:
+                matched_id = by_uuid.get((u.plex_uuid or "").strip().lower()) or by_name.get(
+                    (u.username or "").strip().lower()
+                )
+                if matched_id:
+                    u.pulsarr_user_id = matched_id
+                    session.add(u)
+                    changed = True
+            if changed:
+                session.commit()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Could not refresh Pulsarr user mappings: %s", exc)
+
+    pids = [str(u.pulsarr_user_id) for u in db_users if u.pulsarr_user_id]
+    bulk_map: dict[str, dict[str, Any]] = {}
+    if pids:
+        try:
+            bulk_map = await pulsarr.get_bulk_quota_status(pids)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Bulk quota fetch failed: %s", exc)
+
+    # Ensure pending_held counts exist even when the bulk endpoint returned raw status only.
+    missing_held_pids = [
+        pid
+        for pid in pids
+        if not (
+            isinstance(bulk_map.get(pid), dict)
+            and (
+                isinstance(bulk_map[pid].get("movie"), dict)
+                or isinstance(bulk_map[pid].get("show"), dict)
+                or "pending_held" in bulk_map[pid]
+            )
+        )
+    ]
+    held_by_pid: dict[str, dict[str, int]] = {}
+    if missing_held_pids:
+        held_results = await asyncio.gather(
+            *(pulsarr.get_pending_held_count(pid) for pid in missing_held_pids),
+            return_exceptions=True,
+        )
+        for pid, hres in zip(missing_held_pids, held_results, strict=True):
+            if isinstance(hres, dict):
+                held_by_pid[pid] = {
+                    "movie": int(hres.get("movie") or 0),
+                    "show": int(hres.get("show") or 0),
+                }
+
+    items: list[dict[str, Any]] = []
+    for u in db_users:
+        pid = str(u.pulsarr_user_id) if u.pulsarr_user_id else None
+        raw_q = bulk_map.get(pid) if pid else None
+        if isinstance(raw_q, dict) and (
+            isinstance(raw_q.get("movie"), dict) or isinstance(raw_q.get("show"), dict)
+        ):
+            held = {
+                "movie": int((raw_q.get("movie") or {}).get("pending_held") or 0),
+                "show": int((raw_q.get("show") or {}).get("pending_held") or 0),
+            }
+        elif pid and pid in held_by_pid:
+            held = held_by_pid[pid]
+        elif isinstance(raw_q, dict) and isinstance(raw_q.get("pending_held"), dict):
+            held = raw_q["pending_held"]
+        else:
+            held = {"movie": 0, "show": 0}
+
+        items.append(
+            {
+                "user_id": u.id,
+                "username": u.username,
+                "role": u.role,
+                "pulsarr_user_id": pid,
+                "can_request": bool(getattr(u, "can_request", True)),
+                "quota": raw_q,
+                "pending_held": held,
+            }
+        )
+    return {"configured": True, "users": items}
+
+
+# ---------------------------------------------------------------------------
+# 9. Downloads (moved from app.routers.admin)
+# ---------------------------------------------------------------------------
+
+
+async def get_downloads(admin: User) -> dict[str, Any]:
+    """All tracked Arr/qBittorrent downloads enriched with queue IDs for admin remediation."""
+    if not (qbittorrent.configured or radarr.configured or sonarr.configured):
+        return {
+            "available": False,
+            "active_count": 0,
+            "stuck_count": 0,
+            "needs_owner_count": 0,
+            "downloads": [],
+        }
+
+    telemetry, rad_queue, son_queue = await asyncio.gather(
+        downloads_mod.get_filtered_download_telemetry(admin),
+        radarr.get_queue() if radarr.configured else empty_list(),
+        sonarr.get_queue() if sonarr.configured else empty_list(),
+        return_exceptions=True,
+    )
+    if isinstance(telemetry, IntegrationError):
+        raise AdminOpsError(
+            "upstream",
+            str(telemetry),
+            public_message=telemetry.public_message,
+            cause=telemetry,
+        ) from telemetry
+    if isinstance(telemetry, Exception):
+        raise AdminOpsError(
+            "upstream",
+            redact_secrets(str(telemetry)),
+            public_message="[downloads] request failed",
+            cause=telemetry,
+        ) from telemetry
+
+    rad_records = rad_queue if isinstance(rad_queue, list) else []
+    son_records = son_queue if isinstance(son_queue, list) else []
+
+    by_hash: dict[str, list[dict[str, Any]]] = {}
+    for media_type, records in (("movie", rad_records), ("show", son_records)):
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            dl_id = str(rec.get("downloadId") or "").strip().lower()
+            if dl_id:
+                by_hash.setdefault(dl_id, []).append({"media_type": media_type, **rec})
+
+    for dl in telemetry.get("downloads") or []:
+        dl_hash = str(dl.get("hash") or "").strip().lower()
+        matches = by_hash.get(dl_hash, []) if dl_hash else []
+        if not matches:
+            target_records = rad_records if dl.get("media_type") == "movie" else son_records
+            dl_title = str(dl.get("title") or dl.get("name") or "")
+            for rec in target_records:
+                entity = rec.get("movie" if dl.get("media_type") == "movie" else "series") or {}
+                rec_title = str(entity.get("title") or rec.get("title") or "")
+                if dl_title and rec_title and _matches_title(dl_title, rec_title):
+                    matches.append({"media_type": dl.get("media_type"), **rec})
+
+        if matches:
+            first = matches[0]
+            qids = [int(m["id"]) for m in matches if m.get("id") is not None]
+            dl["queue_ids"] = qids
+            dl["queue_id"] = qids[0] if qids else None
+            dl["item_id"] = (
+                first.get("movieId")
+                or (first.get("movie") or {}).get("id")
+                or first.get("seriesId")
+                or (first.get("series") or {}).get("id")
+            )
+            ep_ids = [
+                int(m.get("episodeId") or (m.get("episode") or {}).get("id"))
+                for m in matches
+                if (m.get("episodeId") or (m.get("episode") or {}).get("id")) is not None
+            ]
+            if ep_ids:
+                dl["episode_ids"] = ep_ids
+
+    return telemetry

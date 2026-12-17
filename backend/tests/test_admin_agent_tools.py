@@ -377,7 +377,9 @@ async def test_find_admin_download_target_telemetry_and_arr_fallback(
             ]
         }
 
-    monkeypatch.setattr(admin_router, "admin_downloads", fake_admin_downloads)
+    from app.services import admin_ops
+
+    monkeypatch.setattr(admin_ops, "get_downloads", fake_admin_downloads)
 
     ctx = ToolContext(user=owner, session=db)
     hit = await _find_admin_download_target(ctx, "Dune: Part Two", "movie")
@@ -388,7 +390,7 @@ async def test_find_admin_download_target_telemetry_and_arr_fallback(
     monkeypatch.setattr(type(handlers.sonarr), "configured", property(lambda self: True))
 
     async def fail_admin_downloads(_user):
-        raise HTTPException(503, "unavailable")
+        raise admin_ops.AdminOpsError("unavailable", "unavailable")
 
     async def fail_radarr_queue():
         raise IntegrationError("radarr", "timeout")
@@ -413,7 +415,7 @@ async def test_find_admin_download_target_telemetry_and_arr_fallback(
             },
         ]
 
-    monkeypatch.setattr(admin_router, "admin_downloads", fail_admin_downloads)
+    monkeypatch.setattr(admin_ops, "get_downloads", fail_admin_downloads)
     monkeypatch.setattr(handlers.radarr, "get_queue", fail_radarr_queue)
     monkeypatch.setattr(handlers.sonarr, "get_queue", fake_sonarr_queue)
 

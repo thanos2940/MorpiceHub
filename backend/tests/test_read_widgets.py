@@ -214,9 +214,9 @@ async def test_admin_get_all_quotas_emits_admin_quotas_widget(db, monkeypatch):
     db.commit()
     db.refresh(admin)
 
-    from app.routers import admin as admin_router
+    from app.services import admin_ops
 
-    async def fake_admin_quotas(_user, _session):
+    async def fake_admin_quotas(_session):
         return {
             "configured": True,
             "users": [
@@ -246,7 +246,7 @@ async def test_admin_get_all_quotas_emits_admin_quotas_widget(db, monkeypatch):
             ],
         }
 
-    monkeypatch.setattr(admin_router, "admin_quotas", fake_admin_quotas)
+    monkeypatch.setattr(admin_ops, "get_quotas", fake_admin_quotas)
 
     admin.locale = "en"
     res_en = await handlers.admin_get_all_quotas(
