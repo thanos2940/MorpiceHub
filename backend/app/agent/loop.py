@@ -59,6 +59,17 @@ CONFIRMATION_TTL = 600  # seconds
 MAX_PENDING_CONFIRMATION_DELTAS = 10
 MAX_DELTA_OUTCOME_CHARS = 240
 
+# Cap mid-turn tool replay text and image re-attachment on failovers / stale retries.
+MAX_TOOL_REPLAY_ENTRY_CHARS = 2000
+MAX_TOOL_REPLAY_TOTAL_CHARS = 8000
+MAX_RETRY_IMAGE_BYTES = 512 * 1024  # 512 KB
+_TOOL_REPLAY_HEADER = "[Tool results from this turn]"
+_TOOL_REPLAY_TRUNCATION_MARKER = "... [truncated]"
+_RETRY_IMAGE_OMITTED_NOTICE = (
+    "[Attached screenshot omitted on mid-turn retry; "
+    "it was already inspected in round 0.]"
+)
+
 # Tools that read or write SQLite via ctx.session (or call helpers like
 # ensure_pulsarr_user_id that touch ctx.session) must stay serialized so a single
 # SQLModel Session is never shared across concurrent coroutines.
@@ -232,6 +243,108 @@ def _normalize_call_args(value: Any) -> Any:
     return value
 
 
+def _decoded_base64_size(b64_data: str) -> int:
+    """Return the decoded byte length of a base64 payload without decoding it."""
+    compact = (b64_data or "").strip()
+    if not compact:
+        return 0
+    if " " in compact or "\n" in compact or "\r" in compact or "\t" in compact:
+        compact = "".join(compact.split())
+    padding = 2 if compact.endswith("==") else (1 if compact.endswith("=") else 0)
+    return max(0, (len(compact) * 3) // 4 - padding)
+
+
+def _truncate_replay_text(text: str, limit: int) -> str:
+    """Truncate replay text to at most ``limit`` characters with a clear marker."""
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    marker = _TOOL_REPLAY_TRUNCATION_MARKER
+    if limit <= len(marker):
+        return text[:limit]
+    return text[: limit - len(marker)].rstrip() + marker
+
+
+def _extract_tool_replay_line(item: Any) -> str:
+    """Extract a compact ``<name>: <text>`` line from one ``function_result`` item."""
+    if not isinstance(item, dict):
+        return str(item)
+
+    name = str(item.get("name") or item.get("type") or "tool").strip() or "tool"
+    if "result" not in item:
+        return f"{name}: {json.dumps(item, ensure_ascii=False, separators=(',', ':'))}"
+
+    raw_result = item.get("result")
+    text = ""
+    if isinstance(raw_result, list):
+        text_parts = [
+            part["text"]
+            for part in raw_result
+            if isinstance(part, dict) and isinstance(part.get("text"), str)
+        ]
+        if text_parts:
+            text = "\n".join(text_parts)
+        elif raw_result:
+            text = json.dumps(raw_result, ensure_ascii=False, separators=(",", ":"))
+    elif isinstance(raw_result, str):
+        text = raw_result
+    elif raw_result is not None:
+        text = json.dumps(raw_result, ensure_ascii=False, separators=(",", ":"))
+
+    return f"{name}: {text}"
+
+
+def _format_tool_results_for_replay(
+    items: list[dict],
+    *,
+    max_entry_chars: int = MAX_TOOL_REPLAY_ENTRY_CHARS,
+    max_total_chars: int = MAX_TOOL_REPLAY_TOTAL_CHARS,
+) -> str:
+    """Format accumulated ``function_result`` items compactly within character caps.
+
+    Unwraps ``result[0]["text"]`` directly so pre-serialized JSON is not
+    double-encoded, drops wrapper keys (``type``, ``call_id``, ``result``),
+    truncates oversized entries, and preserves the newest tool results first
+    when enforcing ``max_total_chars``.
+    """
+    header = _TOOL_REPLAY_HEADER
+    if max_total_chars <= len(header):
+        return header[: max(0, max_total_chars)]
+    if not items:
+        return header
+
+    remaining = max_total_chars - len(header)
+    kept_reversed: list[str] = []
+
+    for item in reversed(items):
+        line = _truncate_replay_text(_extract_tool_replay_line(item), max_entry_chars)
+        needed = 1 + len(line)  # leading newline + entry
+        if needed <= remaining:
+            kept_reversed.append(line)
+            remaining -= needed
+        elif not kept_reversed:
+            # Always retain at least a truncated version of the newest entry.
+            if remaining > 1:
+                clipped = _truncate_replay_text(line, remaining - 1)
+                if clipped:
+                    kept_reversed.append(clipped)
+                    remaining -= 1 + len(clipped)
+            break
+        else:
+            break
+
+    omitted_count = len(items) - len(kept_reversed)
+    lines = [header]
+    if omitted_count > 0:
+        noun = "result" if omitted_count == 1 else "results"
+        omission_note = f"[... {omitted_count} earlier tool {noun} omitted]"
+        if 1 + len(omission_note) <= remaining:
+            lines.append(omission_note)
+    lines.extend(reversed(kept_reversed))
+    return "\n".join(lines)
+
+
 def _append_user_parts(steps: list[dict], parts: list[dict]) -> None:
     """Append content parts to the trailing ``user_input`` step or start a new one."""
     if not parts:
@@ -250,6 +363,7 @@ def _build_stale_retry_input(
     exclude_message_id: int | None = None,
     fallback_prompt: str | None = None,
     image: dict[str, str] | None = None,
+    image_notice: str | None = None,
 ) -> list[dict]:
     """Rebuild May 2026 ``steps`` (user_input / model_output) from up to 12 DB messages.
 
@@ -288,6 +402,8 @@ def _build_stale_retry_input(
                 }
             ],
         )
+    elif image_notice:
+        _append_user_parts(steps, [{"type": "text", "text": image_notice}])
 
     if isinstance(current_input, str):
         _append_user_parts(steps, [{"type": "text", "text": current_input}])
@@ -307,9 +423,7 @@ def _build_stale_retry_input(
                 else:
                     steps.append(dict(item))
         else:
-            summary = "[Tool results from this turn]\n" + json.dumps(
-                current_input, ensure_ascii=False
-            )
+            summary = _format_tool_results_for_replay(current_input)
             _append_user_parts(steps, [{"type": "text", "text": summary}])
 
     return steps
@@ -579,6 +693,14 @@ async def run_turn(
                 base_input,
                 exclude_message_id=persisted_user_msg_id,
             )
+        retry_image = image
+        retry_image_notice: str | None = None
+        if (
+            image is not None
+            and _decoded_base64_size(image.get("data", "")) > MAX_RETRY_IMAGE_BYTES
+        ):
+            retry_image = None
+            retry_image_notice = _RETRY_IMAGE_OMITTED_NOTICE
         return _build_stale_retry_input(
             session,
             conversation.id,
@@ -589,7 +711,8 @@ async def run_turn(
                 if (persisted_user_msg_id is None or not conversation.id)
                 else None
             ),
-            image=image,
+            image=retry_image,
+            image_notice=retry_image_notice,
         )
 
     try:
