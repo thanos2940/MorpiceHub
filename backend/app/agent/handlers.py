@@ -36,6 +36,20 @@ from app.integrations.plex_discover import plex_discover
 from app.integrations.pulsarr import ensure_pulsarr_user_id, is_limited_for, pulsarr
 from app.integrations.qbittorrent import qbittorrent
 from app.integrations.tautulli import normalise_session, tautulli
+from app.media_requests import (
+    _AvailabilityIndex,
+    _matches_title,
+    _normalize_title,
+    _resolve_plex_url,
+    _type_matches,
+    build_availability_index,
+    dispatch_arr_auto_search,
+    is_library_item_research_allowed,
+    is_media_available_on_server,
+    remove_watchlist_request,
+    submit_watchlist_request,
+    warm_plex_lookups,
+)
 from app.models import (
     Escalation,
     EscalationStatus,
@@ -95,14 +109,6 @@ async def _enrich_watchlist_items(raw_items: list[dict], *, limit: int = 25) -> 
     """Attach best-effort library availability (`on_server`) and `plex_url` to watchlist items."""
     if not raw_items:
         return []
-
-    from app.routers.requests import (
-        _AvailabilityIndex,
-        _resolve_plex_url,
-        build_availability_index,
-        is_media_available_on_server,
-        warm_plex_lookups,
-    )
 
     try:
         index = await build_availability_index()
@@ -331,7 +337,6 @@ async def _resolve_plex_url_from_hits(
 ) -> str | None:
     if not plex.configured or not settings.plex_machine_id or not title:
         return None
-    from app.routers.requests import _matches_title, _type_matches
 
     def _pick(pool: list[dict]) -> str | None:
         for h in pool:
@@ -965,8 +970,6 @@ async def check_media(
     if not on_server and pulsarr.configured:
         limit_summary = await _fetch_limit_summary(ctx)
         if limit_summary:
-            from app.routers.requests import _matches_title
-
             cand_title = str(best.get("title") or title)
             pending_items = limit_summary.get("pending_items") or []
             wl_items = limit_summary.get("watchlist_items") or []
@@ -1161,8 +1164,6 @@ async def get_media_tracks(
                 )
             ],
         }
-
-    from app.routers.requests import _matches_title
 
     def _hit_score(h: dict) -> tuple[int, int, int]:
         h_title = str(h.get("title") or "")
@@ -2563,88 +2564,61 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
     on the card and not on whatever a fresh search would return.
     """
     el = ctx.locale == "el"
-    if ctx.user.role != Role.ADMIN and not getattr(ctx.user, "can_request", True):
-        return {
-            "ok": False,
-            "message": (
-                f"Τα αιτήματα είναι απενεργοποιημένα για τον λογαριασμό σου. Μίλα με τον {settings.owner_display_name}."
-                if el
-                else f"Media requests are disabled on your account. Contact {settings.owner_display_name}."
-            ),
-        }
     resolved_type = payload["media_type"]
     title = payload["title"]
     year = payload.get("year")
     season = payload.get("season")
     episode = payload.get("episode")
-    username = ctx.user.username
+    service = "radarr" if resolved_type == "movie" else "sonarr"
 
     try:
-        if resolved_type == "movie":
-            if not radarr.configured:
-                return _download_failure("radarr", title, "Radarr is not configured on this server.")
-            res = await radarr.add_or_search_movie(
-                term=title,
-                tmdb_id=payload.get("tmdb_id"),
-                year=year,
-                username=username,
-                search_now=True,
-            )
-            service = "radarr"
-            ext_id = str(res.get("movie_id") or "")
-            default_cmd = "MoviesSearch"
-        else:
-            if not sonarr.configured:
-                return _download_failure("sonarr", title, "Sonarr is not configured on this server.")
-            res = await sonarr.add_or_search_series(
-                term=title,
-                tvdb_id=payload.get("tvdb_id"),
-                year=year,
-                season=season,
-                episode=episode,
-                username=username,
-                search_now=True,
-            )
-            service = "sonarr"
-            ext_id = str(res.get("series_id") or "")
-            if episode is not None:
-                default_cmd = "EpisodeSearch"
-            elif season is not None:
-                default_cmd = "SeasonSearch"
-            else:
-                default_cmd = "SeriesSearch"
+        outcome = await dispatch_arr_auto_search(
+            ctx.user,
+            ctx.session,
+            title=title,
+            resolved_type=resolved_type,
+            year=year,
+            tmdb_id=payload.get("tmdb_id"),
+            tvdb_id=payload.get("tvdb_id"),
+            season=season,
+            episode=episode,
+            search_now=True,
+            admin_bypasses_can_request=True,
+            enforce_ownership=False,
+            sync_watchlist=False,
+            short_circuit_not_in_library=False,
+            audit_backend=service,
+            record_error_audit=False,
+            use_is_complete_for_shows=False,
+            include_empty_show_detail_fields=True,
+            clear_caches=False,
+            catch_commit_errors=False,
+        )
 
-        is_ok = bool(res.get("ok", True))
-        has_file = bool(res.get("has_file"))
-        already_existed = bool(res.get("already_existed"))
-        search_fired = bool(res.get("search_initiated", True)) and is_ok
-        resolved_title = str(res.get("title") or title)
-
-        if is_ok:
-            detail_obj: dict[str, Any] = {
-                "year": res.get("year") or year,
-                "action": res.get("action"),
+        blocked = outcome.get("blocked_reason")
+        if blocked == "requests_disabled":
+            return {
+                "ok": False,
+                "message": (
+                    f"Τα αιτήματα είναι απενεργοποιημένα για τον λογαριασμό σου. Μίλα με τον {settings.owner_display_name}."
+                    if el
+                    else f"Media requests are disabled on your account. Contact {settings.owner_display_name}."
+                ),
             }
-            if resolved_type != "movie":
-                detail_obj["season"] = season
-                detail_obj["episode"] = episode
-            ctx.session.add(
-                RequestAudit(
-                    user_id=ctx.user.id or 0,
-                    media_type="movie" if resolved_type == "movie" else "show",
-                    title=resolved_title,
-                    external_id=ext_id,
-                    backend=service,
-                    result="completed" if has_file else "submitted",
-                    detail=json.dumps(detail_obj),
-                )
+        if blocked == "not_configured":
+            return _download_failure(
+                service,
+                title,
+                f"{service.title()} is not configured on this server.",
             )
-            ctx.session.commit()
 
-        cmd_data = res.get("command")
-        cmd_name = cmd_data.get("name") if isinstance(cmd_data, dict) else res.get("command_name")
-        if not cmd_name:
-            cmd_name = default_cmd
+        res = outcome["res"]
+        is_ok = outcome["is_ok"]
+        has_file = outcome["has_file"]
+        already_existed = outcome["already_existed"]
+        search_fired = bool(res.get("search_initiated", True)) and is_ok
+        resolved_title = outcome["resolved_title"]
+        cmd_name = outcome["command_name"]
         err_diag = (
             None
             if is_ok
@@ -2687,14 +2661,13 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
     except Exception as exc:
         log.warning("download_media failed for %s: %s", title, exc)
         err_msg = str(exc)
-        svc_name = "radarr" if resolved_type == "movie" else "sonarr"
         return {
             "ok": False,
             "title": title,
             "media_type": resolved_type,
-            "service": svc_name,
+            "service": service,
             "error": err_msg,
-            "error_diagnosis": f"Service error ({svc_name.title()}): {err_msg}",
+            "error_diagnosis": f"Service error ({service.title()}): {err_msg}",
             "message": (
                 f"Δεν μπόρεσα να ξεκινήσω αναζήτηση για το «{title}»: {err_msg}"
                 if el
@@ -2726,58 +2699,6 @@ def _download_failure(service: str, title: str, message: str) -> dict:
         "command_name": None,
         "monitored": False,
     }
-
-
-async def _caller_can_research_library_item(
-    ctx: ToolContext,
-    *,
-    client: Any,
-    resolved_type: str,
-    resolved_title: str,
-    library: dict[str, Any],
-    season: int | None,
-) -> bool:
-    """Allow non-admin re-search if item is missing & monitored OR owned by caller."""
-    from app.routers.requests import _matches_title, _season_missing_and_monitored
-
-    if resolved_type == "movie":
-        if bool(library.get("monitored")) and not bool(library.get("hasFile")):
-            return True
-    elif _season_missing_and_monitored(library, season):
-        return True
-
-    username = (ctx.user.username or "").strip().lower()
-    if username:
-        try:
-            user_tags = await client.get_user_tag_ids(username)
-            if user_tags & set(library.get("tags") or []):
-                return True
-        except Exception:  # noqa: BLE001 - tag outage shouldn't block remaining checks
-            pass
-
-    lib_id_str = str(library.get("id")) if library.get("id") is not None else None
-    if ctx.user.id is not None:
-        audits = ctx.session.exec(
-            select(RequestAudit).where(RequestAudit.user_id == ctx.user.id)
-        ).all()
-        for audit in audits:
-            if audit.result in {"cancelled", "rejected"}:
-                continue
-            if lib_id_str and audit.external_id == lib_id_str:
-                return True
-            if resolved_title and _matches_title(audit.title, resolved_title):
-                return True
-
-    if token := ctx.plex_token():
-        try:
-            watchlist = await plex_discover.get_watchlist(token)
-            for w in watchlist or []:
-                if resolved_title and _matches_title(w.get("title") or "", resolved_title):
-                    return True
-        except Exception:  # noqa: BLE001
-            pass
-
-    return False
 
 
 async def prepare_download_media(
@@ -2933,13 +2854,15 @@ async def prepare_download_media(
             ],
         }
 
-    if ctx.user.role != Role.ADMIN and not await _caller_can_research_library_item(
-        ctx,
+    if ctx.user.role != Role.ADMIN and not await is_library_item_research_allowed(
+        ctx.user,
+        ctx.session,
         client=client,
         resolved_type=resolved_type,
-        resolved_title=resolved_title,
-        library=library,
+        library_item=library,
+        item_title=resolved_title,
         season=season,
+        plex_token=ctx.plex_token(),
     ):
         return {
             "ok": False,
@@ -3153,8 +3076,6 @@ async def prepare_remove_from_watchlist(
     if not watchlist:
         return {"error": "Your Plex watchlist is currently empty."}
 
-    from app.routers.requests import _matches_title, _normalize_title, _type_matches
-
     norm_query = _normalize_title(title)
     scored: list[tuple[tuple[int, int, int], dict]] = []
     for item in watchlist:
@@ -3214,8 +3135,6 @@ async def prepare_rescue_leaving_soon(
 
     if not leaving:
         return {"error": "There are currently no movies or shows scheduled for deletion."}
-
-    from app.routers.requests import _matches_title, _normalize_title, _type_matches
 
     norm_query = _normalize_title(title)
     scored: list[tuple[tuple[int, int, int], dict]] = []
@@ -3576,8 +3495,6 @@ async def execute_request_media(ctx: ToolContext, choice: dict) -> dict:
     Pulsarr ingests the watchlist and applies the owner's routing rules, quotas
     and approval workflow — none of which is duplicated here.
     """
-    from app.models import RequestAudit  # local import avoids a cycle at import time
-
     el = ctx.locale == "el"
     if not getattr(ctx.user, "can_request", True):
         owner = settings.owner_display_name
@@ -3613,35 +3530,22 @@ async def execute_request_media(ctx: ToolContext, choice: dict) -> dict:
             ),
         }
 
-    try:
-        await plex_discover.add_to_watchlist(rating_key, token)
-        result, detail = "submitted", None
-    except IntegrationError as exc:
-        log.warning("Watchlist add failed for %s: %s", title, exc)
-        result, detail = "error", str(exc)
-
-
-    detail_obj = {}
-    if choice.get("year") is not None:
-        detail_obj["year"] = choice.get("year")
-    if choice.get("thumb"):
-        detail_obj["thumb"] = choice.get("thumb")
-    audit_detail = detail if result == "error" else (json.dumps(detail_obj) if detail_obj else None)
-
-    ctx.session.add(
-        RequestAudit(
-            user_id=ctx.user.id or 0,
-            media_type=str(choice.get("media_type") or "movie"),
-            title=title,
-            external_id=rating_key,
-            backend="pulsarr",
-            result=result,
-            detail=audit_detail,
-        )
+    outcome = await submit_watchlist_request(
+        ctx.user,
+        ctx.session,
+        rating_key=rating_key,
+        title=title,
+        media_type=str(choice.get("media_type") or "movie"),
+        plex_token=token,
+        year=choice.get("year"),
+        thumb=choice.get("thumb"),
+        availability_checker=None,
+        record_error_audit=True,
+        detail_note=None,
+        refresh_audit=False,
     )
-    ctx.session.commit()
 
-    if result == "error":
+    if not outcome["ok"]:
         return {
             "ok": False,
             "message": (
@@ -3651,7 +3555,7 @@ async def execute_request_media(ctx: ToolContext, choice: dict) -> dict:
             ),
         }
 
-    if result == "completed":
+    if outcome["result"] == "completed":
         return {
             "ok": True,
             "title": title,
@@ -3679,8 +3583,8 @@ async def execute_request_media(ctx: ToolContext, choice: dict) -> dict:
         )
     )
 
-    limit_summary = await _fetch_limit_summary(ctx)
-    if is_limited_for(limit_summary, choice.get("media_type")):
+    limit_summary = outcome["limit_summary"]
+    if outcome["quota_exceeded"]:
         meter = _pick_exceeded_meter(limit_summary, choice.get("media_type"))
         reset_date = meter.get("reset_date")
         reset_hint_el = f" (ή όταν ανανεωθεί το όριο στις {reset_date})" if reset_date else ""
@@ -3729,7 +3633,16 @@ async def execute_remove_from_watchlist(ctx: ToolContext, payload: dict) -> dict
         }
 
     try:
-        await plex_discover.remove_from_watchlist(rating_key, token)
+        await remove_watchlist_request(
+            ctx.user,
+            ctx.session,
+            rating_key=rating_key,
+            plex_token=token,
+            title=title,
+            preserve_terminal_external_id_audits=False,
+            cache_targets=("get_user_watchlist", "get_quota_status"),
+            refresh_quota=False,
+        )
     except IntegrationError as exc:
         log.warning("Watchlist remove failed for %s: %s", title, exc)
         return {
@@ -3740,34 +3653,6 @@ async def execute_remove_from_watchlist(ctx: ToolContext, payload: dict) -> dict
                 else f"Could not remove {title} from your watchlist. Please try again."
             ),
         }
-
-    audits = list(
-        ctx.session.exec(
-            select(RequestAudit)
-            .where(RequestAudit.user_id == ctx.user.id)
-            .where(RequestAudit.external_id == rating_key)
-        ).all()
-    )
-    if not audits:
-        from app.routers.requests import _matches_title
-
-        for audit in ctx.session.exec(
-            select(RequestAudit).where(RequestAudit.user_id == ctx.user.id)
-        ).all():
-            if audit.result not in {"cancelled", "rejected", "completed"} and _matches_title(
-                audit.title, title
-            ):
-                audits.append(audit)
-
-    for audit in audits:
-        audit.result = "cancelled"
-        ctx.session.add(audit)
-    ctx.session.commit()
-
-    for meth in ("get_user_watchlist", "get_quota_status"):
-        fn = getattr(pulsarr, meth, None)
-        if fn is not None and hasattr(fn, "cache_clear"):
-            fn.cache_clear()
 
     return {
         "ok": True,
@@ -4357,7 +4242,6 @@ async def _find_admin_download_target(
     title: str,
     media_type: str | None,
 ) -> dict[str, Any] | None:
-    from app.routers.requests import _matches_title
 
     downloads_list: list[dict[str, Any]] = []
     try:
