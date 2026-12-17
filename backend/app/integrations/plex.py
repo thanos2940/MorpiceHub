@@ -247,6 +247,8 @@ class PlexClient(ServiceClient):
                 f"{base}/diagnostics/logs",
                 headers=self._headers(),
             )
+        except IntegrationError:
+            raise
         except Exception as exc:  # transport errors vary by client
             raise IntegrationError(
                 self.name,
@@ -304,7 +306,7 @@ class PlexClient(ServiceClient):
             f"/details?key=%2Flibrary%2Fmetadata%2F{rating_key}"
         )
 
-    @async_ttl_cache(ttl=TTL_METADATA)
+    @async_ttl_cache(ttl=TTL_METADATA, cache_none=False)
     async def get_metadata(self, rating_key: str) -> dict | None:
         """Fetch library item metadata by ratingKey (cached 5 min)."""
         if not self.configured or not rating_key:

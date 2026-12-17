@@ -397,12 +397,23 @@ class ServiceMaintenanceError(IntegrationError):
         super().__init__(service, message, status_code=status_code)
 
 
+def format_service_unavailable_reason(service_label: str, exc: IntegrationError) -> str:
+    """Return a safe, user-facing unavailable reason classified by failure type."""
+    if isinstance(exc, ServiceMaintenanceError):
+        return f"{service_label} is in maintenance mode"
+    if exc.status_code in {401, 403}:
+        return f"{service_label} authentication failed"
+    return f"{service_label} is not responding"
+
+
 T = TypeVar("T")
 
 
 def async_ttl_cache(
     ttl: int,
     maxsize: int = 256,
+    *,
+    cache_none: bool = True,
 ) -> Callable[[Callable[..., Awaitable[T]]], Callable[..., Awaitable[T]]]:
     """TTL cache for async methods.
 
@@ -440,10 +451,11 @@ def async_ttl_cache(
             finally:
                 inflight.pop(key, None)
 
-            entries[key] = (time.monotonic(), result)
-            if len(entries) > maxsize:
-                oldest = min(entries, key=lambda k: entries[k][0])
-                entries.pop(oldest, None)
+            if cache_none or result is not None:
+                entries[key] = (time.monotonic(), result)
+                if len(entries) > maxsize:
+                    oldest = min(entries, key=lambda k: entries[k][0])
+                    entries.pop(oldest, None)
             return result
 
         def cache_get(*args, **kwargs) -> Any:
