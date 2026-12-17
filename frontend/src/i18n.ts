@@ -1259,7 +1259,7 @@ export const el: typeof en = {
     title: "Βοηθός",
     newChat: "Νέα συζήτηση",
     history: "Ιστορικό",
-    placeholder: "Ρώτα ό,τι θες για τον server…",
+    placeholder: "Ρώτα κάτι…",
     send: "Στείλε",
     stop: "Σταμάτα",
     jumpToLatest: "Στα νεότερα",

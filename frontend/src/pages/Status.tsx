@@ -618,9 +618,15 @@ function StatCard({
   return (
     <div className="min-w-0 rounded-card bg-surface p-4">
       <p className="break-words text-footnote font-medium text-label-2">{label}</p>
-      <p className={`mt-1 break-words text-title1 font-bold tabular-nums ${tone ?? "text-label"}`}>
-        {value}
-        {unit && <span className="ml-1 text-subhead font-medium text-label-2">{unit}</span>}
+      <p
+        className={`mt-1 flex flex-wrap items-baseline gap-x-1 text-[min(calc(28px*var(--dt,1)),28px)] font-bold leading-[1.21] tracking-[-0.024em] tabular-nums sm:text-title1 ${tone ?? "text-label"}`}
+      >
+        <span className="min-w-0 max-w-full">{value}</span>
+        {unit && (
+          <span className="whitespace-nowrap text-[min(calc(15px*var(--dt,1)),18px)] font-medium leading-[1.333] text-label-2 sm:text-subhead">
+            {unit}
+          </span>
+        )}
       </p>
       {subtext && (
         <p className="mt-0.5 line-clamp-2 break-words text-footnote text-label-3">{subtext}</p>
@@ -658,13 +664,15 @@ function SessionCard({
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             {session.user && (
-              <span className="tag tag-gray font-semibold text-label">{session.user}</span>
+              <span className="tag tag-gray tag-wrap min-w-0 [overflow-wrap:anywhere] font-semibold text-label">
+                {session.user}
+              </span>
             )}
-            <p className="truncate text-body font-semibold text-label">
+            <p className="min-w-0 line-clamp-2 break-words text-body font-semibold text-label">
               {session.title || "Plex"}
             </p>
           </div>
-          <p className="mt-0.5 truncate text-subhead text-label-2">
+          <p className="mt-0.5 break-words text-subhead text-label-2">
             {[
               session.player,
               session.product,
@@ -795,10 +803,10 @@ function AdminDownloadCard({
         </span>
 
         <div className="min-w-0 flex-1">
-          <p className="truncate text-body font-semibold text-label" title={cleanTitle}>
+          <p className="line-clamp-2 break-words text-body font-semibold text-label" title={cleanTitle}>
             {cleanTitle}
           </p>
-          <p className="truncate text-subhead text-label-2">
+          <p className="mt-0.5 break-words text-subhead text-label-2">
             {[
               download.download_speed_human && download.download_speed > 0
                 ? download.download_speed_human

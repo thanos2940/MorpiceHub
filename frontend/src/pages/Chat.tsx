@@ -1871,8 +1871,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
             <ChatThreadSkeleton />
           ) : messages.length === 0 ? (
             <div className="stagger flex flex-1 flex-col justify-center gap-7 pb-6 pt-4">
-              <div>
-                <p className="text-body text-label-2">{greeting}</p>
+              <div className="min-w-0">
+                <p className="break-words [overflow-wrap:anywhere] text-body text-label-2">
+                  {greeting}
+                </p>
                 <h2 className="headline-gradient mt-1.5 text-large font-bold md:text-[calc(44px*var(--dt,1))]">
                   {t("home.question")}
                 </h2>
@@ -2277,7 +2279,9 @@ export const ChatComposer = memo(
               placeholder={t("home.placeholder")}
               enterKeyHint="send"
               aria-label={t("home.question")}
-              className={`max-h-[160px] min-h-[44px] min-w-0 flex-1 resize-none select-text bg-transparent py-2.5 text-body text-label outline-none placeholder:text-label-3 ${
+              className={`max-h-[160px] min-h-[44px] min-w-0 flex-1 resize-none select-text bg-transparent py-2.5 text-body text-label outline-none placeholder:truncate placeholder:text-label-3 ${
+                input.length === 0 ? "whitespace-nowrap overflow-x-hidden " : ""
+              }${
                 textareaOverflow
                   ? "touch-pan-y overflow-y-auto overscroll-contain"
                   : "overflow-y-hidden overscroll-none"
@@ -2366,7 +2370,9 @@ export const ChatComposer = memo(
             placeholder={t("chat.placeholder")}
             enterKeyHint="send"
             aria-label={t("chat.placeholder")}
-            className={`max-h-[160px] min-h-[44px] min-w-0 flex-1 resize-none select-text bg-transparent py-2.5 text-body text-label outline-none placeholder:text-label-3 ${
+            className={`max-h-[160px] min-h-[44px] min-w-0 flex-1 resize-none select-text bg-transparent py-2.5 text-body text-label outline-none placeholder:truncate placeholder:text-label-3 ${
+              input.length === 0 ? "whitespace-nowrap overflow-x-hidden " : ""
+            }${
               textareaOverflow
                 ? "touch-pan-y overflow-y-auto overscroll-contain"
                 : "touch-none overflow-y-hidden overscroll-none"
@@ -2766,13 +2772,17 @@ function StatusCard({
           }
           className={`row-press flex w-full flex-col gap-1.5 py-3.5 pr-4 text-left sm:pr-5 ${session ? "pl-[66px] sm:pl-[68px]" : "pl-4 sm:pl-5"}`}
         >
-          <span className="flex w-full items-baseline justify-between gap-3 text-footnote">
-            <span className="min-w-0 truncate text-label">
+          <span className="flex w-full flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 text-footnote">
+            <span
+              className={`min-w-0 break-words text-label ${downloads.length === 1 ? "line-clamp-2" : ""}`}
+            >
               {downloads.length === 1
                 ? getCleanMediaTitle(lead)
                 : t("now.downloadingMany", { count: downloads.length })}
             </span>
-            <span className={`shrink-0 tabular-nums ${stuckCount > 0 ? "text-warning" : "text-label-2"}`}>
+            <span
+              className={`min-w-0 break-words tabular-nums ${stuckCount > 0 ? "text-warning" : "text-label-2"}`}
+            >
               {stuckCount > 0
                 ? stuckCount === 1
                   ? t("now.stuckOne")
