@@ -176,12 +176,12 @@ async def test_quality_coach_respects_threshold_and_30_day_sqlite_cooldown(viewe
 
 @pytest.mark.asyncio
 async def test_rescue_leaving_soon_chat_tool_and_prompt(viewer: User, db: Session, monkeypatch):
+    monkeypatch.setattr(maintainerr, "base_url", "http://maint.test:6246")
+
     assert "rescue_leaving_soon" in VIEWER_WRITE_TOOLS
     assert "rescue_leaving_soon" in tool_names(viewer)
     assert "rescue_leaving_soon" in PREPARE_HANDLERS
     assert "rescue_leaving_soon" in EXECUTE_HANDLERS
-
-    monkeypatch.setattr(maintainerr, "base_url", "http://maint.test:6246")
 
     async def fake_leaving():
         return [
