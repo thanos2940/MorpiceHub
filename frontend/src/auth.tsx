@@ -11,6 +11,29 @@ import { useTranslation } from "react-i18next";
 
 import { api, ApiError, clearApiCache, NetworkError, type User } from "./api";
 
+export const SIGNED_IN_HINT_KEY = "morpice_signed_in_hint";
+
+export function hasSignedInHint(): boolean {
+  try {
+    return typeof localStorage !== "undefined" && localStorage.getItem(SIGNED_IN_HINT_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function setSignedInHint(signedIn: boolean): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    if (signedIn) {
+      localStorage.setItem(SIGNED_IN_HINT_KEY, "1");
+    } else {
+      localStorage.removeItem(SIGNED_IN_HINT_KEY);
+    }
+  } catch {
+    // Private mode or blocked storage — fall back to unhinted auth flow.
+  }
+}
+
 interface AuthState {
   user: User | null;
   loading: boolean;
@@ -33,6 +56,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const me = await api.me();
       setUser(me);
+      setSignedInHint(true);
       setOffline(false);
       // The account's saved language wins over the browser default.
       if (me.locale && me.locale !== i18n.language) {
@@ -47,6 +71,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setOffline(true);
       } else if (error instanceof ApiError && error.status === 401) {
         setUser(null);
+        setSignedInHint(false);
         setOffline(false);
       } else {
         // A 5xx is the hub misbehaving, not the session expiring. Keep
@@ -71,6 +96,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // asked to leave is the worse failure.
     } finally {
       clearApiCache();
+      setSignedInHint(false);
       setUser(null);
     }
   }, []);

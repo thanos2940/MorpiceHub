@@ -73,10 +73,11 @@ test("Inline iOS and standalone checks are consolidated into utils/platform.ts",
   assert.match(mainSrc, /from "\.\/utils\/platform"/, "main.tsx must import isIOS from ./utils/platform");
   assert.doesNotMatch(mainSrc, /iPhone\|iPad\|iPod/, "main.tsx must not inline iOS userAgent check");
 
-  const pwaSrc = readSrc("components/PWAInstallPrompt.tsx");
-  assert.match(pwaSrc, /from "\.\.\/utils\/platform"/, "PWAInstallPrompt.tsx must import from ../utils/platform");
-  assert.doesNotMatch(pwaSrc, /display-mode: standalone/, "PWAInstallPrompt.tsx must not inline standalone check");
-  assert.doesNotMatch(pwaSrc, /MacIntel/, "PWAInstallPrompt.tsx must not inline MacIntel iPadOS check");
+  // PWA install detection lives in utils/pwaInstall.ts (shared by the banner and modal chunks).
+  const pwaSrc = readSrc("utils/pwaInstall.ts");
+  assert.match(pwaSrc, /from "\.\/platform"/, "utils/pwaInstall.ts must import from ./platform");
+  assert.doesNotMatch(pwaSrc, /display-mode: standalone/, "utils/pwaInstall.ts must not inline standalone check");
+  assert.doesNotMatch(pwaSrc, /MacIntel/, "utils/pwaInstall.ts must not inline MacIntel iPadOS check");
 
   const layoutSrc = readSrc("components/Layout.tsx");
   assert.match(layoutSrc, /from "\.\.\/utils\/platform"/, "Layout.tsx must import isIOS from ../utils/platform");
