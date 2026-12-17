@@ -1107,6 +1107,54 @@ async def test_check_media_enriches_list_shaped_tv_downloads_with_speed_eta_and_
 
 
 @pytest.mark.asyncio
+async def test_check_media_forwards_radarr_queue_only_time_left_to_media_status_widget(
+    viewer, db, monkeypatch
+):
+    from app.agent.handlers import ToolContext, check_media
+    from app.integrations.arr import radarr, sonarr
+    from app.integrations.plex import plex
+    from app.integrations.qbittorrent import qbittorrent
+
+    async def fake_radarr_describe(title, year=None):
+        return {
+            "title": "Dune: Part Two",
+            "year": 2024,
+            "media_type": "movie",
+            "in_library": True,
+            "available": False,
+            "tags": [7],
+            "download": {
+                "status": "downloading",
+                "progress_percent": 42.5,
+                "time_left": "00:15:32",
+                "error": None,
+            },
+        }
+
+    async def fake_user_tags(username):
+        return {7}
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(plex), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(qbittorrent), "configured", property(lambda self: False))
+    monkeypatch.setattr(radarr, "describe", fake_radarr_describe)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_user_tags)
+
+    viewer.locale = "en"
+    ctx = ToolContext(user=viewer, session=db)
+    payload = await check_media(ctx, title="Dune: Part Two", media_type="movie")
+
+    assert isinstance(payload["downloading"], dict)
+    assert payload["downloading"]["time_left"] == "00:15:32"
+
+    widget = payload["_widgets"][0]
+    assert widget["kind"] == "media_status"
+    assert widget["downloading"]["eta"] == "00:15:32"
+    assert widget["downloading"]["progress_percent"] == 42.5
+
+
+@pytest.mark.asyncio
 async def test_check_media_handles_empty_tv_downloads_list(viewer, db, monkeypatch):
     from app.agent.handlers import ToolContext, check_media
     from app.integrations.arr import radarr, sonarr

@@ -1033,7 +1033,7 @@ async def check_media(
             "status": str(raw_dl.get("status") or "downloading"),
             "progress_percent": float(raw_dl.get("progress_percent") or 0),
             "speed": raw_dl.get("speed") or raw_dl.get("download_speed"),
-            "eta": _clean_eta(raw_dl.get("eta")),
+            "eta": _clean_eta(raw_dl.get("eta") or raw_dl.get("time_left")),
             "stuck": bool(raw_dl.get("stuck")),
             "stuck_reason": raw_dl.get("stuck_reason"),
             "stuck_explanation": raw_dl.get("stuck_explanation"),

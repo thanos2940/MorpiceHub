@@ -9,9 +9,8 @@ const server = await createServer({
   appType: "custom",
   logLevel: "silent",
 });
-const { isGreekSubtitleTrack, parseOptions, stripDiacritics } = await server.ssrLoadModule(
-  "./src/utils/media.ts",
-);
+const { humanEtaLabel, isGreekSubtitleTrack, parseOptions, stripDiacritics } =
+  await server.ssrLoadModule("./src/utils/media.ts");
 const { classifyOptionIntent, isOtherOption, matchesOwnerOption, resolveEscalationPrompt } =
   await server.ssrLoadModule("./src/utils/chatOptions.ts");
 const {
@@ -273,4 +272,54 @@ test("sliceWidgetItems previews up to 8 items and expands all items when toggled
   assert.equal(expanded.visibleItems.length, 25);
   assert.equal(expanded.hiddenCount, 0);
   assert.equal(expanded.hasOverflow, true);
+});
+
+test("humanEtaLabel parses unit suffixes and .NET TimeSpan strings in en and el locales", () => {
+  // Unit-suffixed countdowns (qBittorrent)
+  assert.equal(humanEtaLabel("45s", "en"), "almost done");
+  assert.equal(humanEtaLabel("45s", "el"), "σχεδόν έτοιμο");
+  assert.equal(humanEtaLabel("15m", "en"), "15 min");
+  assert.equal(humanEtaLabel("15m", "el"), "15 λεπτά");
+  assert.equal(humanEtaLabel("1h 10m", "en"), "about 1 hour");
+  assert.equal(humanEtaLabel("1h 10m", "el"), "περίπου 1 ώρα");
+  assert.equal(humanEtaLabel("2d 3h", "en"), "over a day");
+  assert.equal(humanEtaLabel("2d 3h", "el"), "πάνω από μια μέρα");
+
+  // HH:MM:SS TimeSpan values (Radarr / Sonarr)
+  assert.equal(humanEtaLabel("00:00:45", "en"), "almost done");
+  assert.equal(humanEtaLabel("00:00:45", "el"), "σχεδόν έτοιμο");
+  assert.equal(humanEtaLabel("00:15:32", "en"), "16 min");
+  assert.equal(humanEtaLabel("00:15:32", "el"), "16 λεπτά");
+  assert.equal(humanEtaLabel("01:00:00", "en"), "about 1 hour");
+  assert.equal(humanEtaLabel("01:00:00", "el"), "περίπου 1 ώρα");
+  assert.equal(humanEtaLabel("03:15:00", "en"), "about 3 hours");
+  assert.equal(humanEtaLabel("03:15:00", "el"), "περίπου 3 ώρες");
+
+  // d.HH:MM:SS TimeSpan values
+  assert.equal(humanEtaLabel("1.02:30:00", "en"), "over a day");
+  assert.equal(humanEtaLabel("1.02:30:00", "el"), "πάνω από μια μέρα");
+  assert.equal(humanEtaLabel("0.00:20:00", "en"), "20 min");
+  assert.equal(humanEtaLabel("0.00:20:00", "el"), "20 λεπτά");
+
+  // Trailing fractional seconds and surrounding whitespace
+  assert.equal(humanEtaLabel("00:15:32.5000000", "en"), "16 min");
+  assert.equal(humanEtaLabel("00:15:32.5000000", "el"), "16 λεπτά");
+  assert.equal(humanEtaLabel("  1.02:30:00.1234567  ", "en"), "over a day");
+  assert.equal(humanEtaLabel("  15m  ", "en"), "15 min");
+
+  // Zero, negative, out-of-range, and invalid inputs
+  assert.equal(humanEtaLabel(null, "en"), null);
+  assert.equal(humanEtaLabel("", "en"), null);
+  assert.equal(humanEtaLabel("   ", "en"), null);
+  assert.equal(humanEtaLabel("unknown", "en"), null);
+  assert.equal(humanEtaLabel("UNKNOWN", "el"), null);
+  assert.equal(humanEtaLabel("00:00:00", "en"), null);
+  assert.equal(humanEtaLabel("00:00:00.0000000", "el"), null);
+  assert.equal(humanEtaLabel("-00:15:32", "en"), null);
+  assert.equal(humanEtaLabel("-1.02:30:00", "el"), null);
+  assert.equal(humanEtaLabel("00:60:00", "en"), null);
+  assert.equal(humanEtaLabel("00:15:60", "en"), null);
+  assert.equal(humanEtaLabel("00:ab:10", "en"), null);
+  assert.equal(humanEtaLabel("00:15:32s", "en"), null);
+  assert.equal(humanEtaLabel("not-an-eta", "en"), null);
 });
