@@ -1932,7 +1932,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                 onScroll={handleLandingContextScroll}
                 className="min-h-0 flex-1 touch-pan-y overflow-y-auto overflow-x-hidden overscroll-contain [-webkit-overflow-scrolling:touch] sm:flex-none sm:overflow-visible"
               >
-                <div className="stagger mx-auto flex w-full max-w-3xl flex-col gap-3.5 px-4 pb-4 pt-1.5 sm:gap-7 sm:px-0 sm:pb-0 sm:pt-0">
+                <div className="mx-auto flex w-full max-w-3xl flex-col gap-3.5 px-4 pb-4 pt-1.5 sm:gap-7 sm:px-0 sm:pb-0 sm:pt-0">
                   <div className="px-0.5">
                     <p className="text-subhead text-label-2 sm:text-body">{greeting}</p>
                     <h2 className="headline-gradient mt-1 text-[calc(31px*var(--dt,1))] font-bold leading-[1.15] tracking-[-0.026em] sm:mt-1.5 sm:text-large md:text-[calc(44px*var(--dt,1))]">

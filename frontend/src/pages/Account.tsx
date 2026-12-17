@@ -38,7 +38,7 @@ export default function AccountPage() {
     <div className="pb-tabbar">
       <NavBar title={t("nav.account")} large width="max-w-2xl" />
 
-      <div className="stagger mx-auto w-full max-w-2xl space-y-8 px-5 sm:px-6 lg:px-8">
+      <div className="mx-auto w-full max-w-2xl space-y-8 px-5 sm:px-6 lg:px-8">
         {/* Identity */}
         <section className="group-list">
           <div className="flex items-center gap-4 px-4 py-4">

@@ -155,7 +155,7 @@ export default function LoginPage() {
   return (
     <div className="mx-auto flex min-h-full w-full max-w-md flex-col px-6 pb-[calc(var(--safe-bottom)+24px)] pt-[calc(var(--safe-top)+40px)] sm:justify-center sm:py-12">
       {/* Welcome */}
-      <div className="flex flex-1 flex-col items-center justify-center text-center animate-fade-up sm:flex-none">
+      <div className="flex flex-1 flex-col items-center justify-center text-center sm:flex-none">
         <BrandMark size={84} />
         <h1 className="mt-7 text-large font-bold text-label">
           Morpice<span className="text-accent-text">Hub</span>

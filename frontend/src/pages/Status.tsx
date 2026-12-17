@@ -298,7 +298,7 @@ export default function StatusPage() {
           <StatusGridSkeleton />
         </div>
       ) : (
-      <div className="stagger mx-auto w-full max-w-3xl space-y-8 px-5 sm:px-6 lg:px-8">
+      <div className="mx-auto w-full max-w-3xl space-y-8 px-5 sm:px-6 lg:px-8">
         {/* 1. Owner Server Health Summary + Expanded Live Metrics */}
         <section className="space-y-4">
           <div
