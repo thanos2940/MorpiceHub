@@ -13,6 +13,7 @@ import {
   type ClipboardEvent,
 } from "react";
 import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import { Link, useLocation, useNavigate, useNavigationType } from "react-router-dom";
 
 import { Toast, type ToastData } from "../components/Toast";
@@ -100,6 +101,23 @@ import {
   buildResolvedEscalationsMap,
   type ResolvedEscalationState,
 } from "../utils/chatWidgets";
+
+export function resolveConfirmationErrorText(
+  result: {
+    error_code?: string;
+    error_params?: Record<string, string | number>;
+    message?: string;
+  },
+  t: TFunction,
+): string {
+  if (result.error_code) {
+    return t(`admin.errors.${result.error_code}`, {
+      ...(result.error_params ?? {}),
+      defaultValue: t("common.error"),
+    });
+  }
+  return result.message || t("common.error");
+}
 
 interface PendingImage {
   base64: string;
@@ -1415,6 +1433,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           );
         } else {
           const retryable = result.retryable !== false;
+          const errorText = resolveConfirmationErrorText(result, t);
           setMessages((current) =>
             current.map((m) =>
               m.id === messageId
@@ -1431,8 +1450,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                             }
                         : c,
                     ),
-                    error: result.message ? undefined : "assistant_error",
-                    errorText: result.message || undefined,
+                    error: undefined,
+                    errorText,
                   }
                 : m,
             ),

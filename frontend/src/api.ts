@@ -1198,7 +1198,14 @@ export const api = {
   confirm: (token: string, ratingKey?: string) =>
     // offer_push: a subtitle request went through and this account has no device
     // set up for notifications yet.
-    request<{ ok: boolean; message: string; offer_push?: boolean; retryable?: boolean }>(
+    request<{
+      ok: boolean;
+      message: string;
+      offer_push?: boolean;
+      retryable?: boolean;
+      error_code?: string;
+      error_params?: Record<string, string | number>;
+    }>(
       "/chat/confirm",
       {
         method: "POST",
@@ -1666,6 +1673,7 @@ export interface InviteUserPayload {
   library_section_ids?: number[] | null;
   send_plex_invite: boolean;
   send_welcome_email: boolean;
+  locale?: "el" | "en" | null;
 }
 
 export interface InviteUserResponse {

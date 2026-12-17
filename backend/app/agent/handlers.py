@@ -4008,11 +4008,146 @@ async def execute_contact_owner(ctx: ToolContext, payload: dict) -> dict:
 # Admin tools (strictly Role.ADMIN only)
 # --------------------------------------------------------------------------
 
-def _admin_denied_execute() -> dict[str, Any]:
+_ADMIN_EXEC_ERROR_MESSAGES: dict[str, tuple[str, str]] = {
+    "admin_required": (
+        "Admin access required.",
+        "Απαιτούνται δικαιώματα διαχειριστή.",
+    ),
+    "pulsarr_not_configured": (
+        "Pulsarr is not configured on this server.",
+        "Το Pulsarr δεν έχει ρυθμιστεί σε αυτόν τον διακομιστή.",
+    ),
+    "invalid_approval_payload": (
+        "The approval request details are invalid.",
+        "Τα στοιχεία του αιτήματος έγκρισης δεν είναι έγκυρα.",
+    ),
+    "approval_not_found": (
+        "That approval request could not be found.",
+        "Αυτό το αίτημα έγκρισης δεν βρέθηκε.",
+    ),
+    "approval_action_failed": (
+        "Could not apply the approval decision in Pulsarr.",
+        "Δεν ήταν δυνατή η εφαρμογή της απόφασης στο Pulsarr.",
+    ),
+    "qbittorrent_not_configured": (
+        "qBittorrent is not configured on this server.",
+        "Το qBittorrent δεν έχει ρυθμιστεί σε αυτόν τον διακομιστή.",
+    ),
+    "torrent_target_required": (
+        "A torrent hash or matching download title is required.",
+        "Απαιτείται hash ή αντίστοιχος τίτλος λήψης.",
+    ),
+    "qbittorrent_action_failed": (
+        "The qBittorrent action could not be completed.",
+        "Η ενέργεια στο qBittorrent δεν ολοκληρώθηκε.",
+    ),
+    "queue_item_missing_id": (
+        "This download is missing its Radarr/Sonarr queue details.",
+        "Λείπουν τα στοιχεία ουράς Radarr/Sonarr για αυτή τη λήψη.",
+    ),
+    "radarr_not_configured": (
+        "Radarr is not configured on this server.",
+        "Το Radarr δεν έχει ρυθμιστεί σε αυτόν τον διακομιστή.",
+    ),
+    "sonarr_not_configured": (
+        "Sonarr is not configured on this server.",
+        "Το Sonarr δεν έχει ρυθμιστεί σε αυτόν τον διακομιστή.",
+    ),
+    "blocklist_failed": (
+        "Could not blocklist the stuck download and start a new search.",
+        "Δεν ήταν δυνατό το μπλοκάρισμα της λήψης και η νέα αναζήτηση.",
+    ),
+    "escalation_id_required": (
+        "The escalation ID is missing.",
+        "Λείπει το αναγνωριστικό της αναφοράς.",
+    ),
+    "escalation_not_found": (
+        "That escalation report could not be found.",
+        "Αυτή η αναφορά δεν βρέθηκε.",
+    ),
+    "invalid_escalation_status": (
+        "The selected escalation status is invalid.",
+        "Η επιλεγμένη κατάσταση αναφοράς δεν είναι έγκυρη.",
+    ),
+    "plex_user_not_found": (
+        "No Plex user was found with that username or email.",
+        "Δεν βρέθηκε χρήστης Plex με αυτό το username ή email.",
+    ),
+    "plex_invite_invalid": (
+        "The Plex invitation request was rejected. Check the username or email.",
+        "Η πρόσκληση Plex απορρίφθηκε. Έλεγξε το username ή το email.",
+    ),
+    "plex_invite_failed": (
+        "Could not send the Plex invitation right now.",
+        "Δεν ήταν δυνατή η αποστολή της πρόσκλησης Plex αυτή τη στιγμή.",
+    ),
+    "invite_email_required": (
+        "A valid email address is required to send the welcome guide.",
+        "Απαιτείται έγκυρο email για να σταλεί ο οδηγός καλωσορίσματος.",
+    ),
+    "welcome_email_failed": (
+        "Could not send the welcome email right now.",
+        "Δεν ήταν δυνατή η αποστολή του email καλωσορίσματος αυτή τη στιγμή.",
+    ),
+    "omnisub_not_configured": (
+        "Omnisub is not configured on this server.",
+        "Το Omnisub δεν έχει ρυθμιστεί σε αυτόν τον διακομιστή.",
+    ),
+    "mutation_id_required": (
+        "The audit record ID is missing.",
+        "Λείπει το αναγνωριστικό της καταγραφής αλλαγής.",
+    ),
+    "mutation_not_found": (
+        "That mutation audit record could not be found.",
+        "Αυτή η καταγραφή αλλαγής δεν βρέθηκε.",
+    ),
+    "mutation_already_reverted": (
+        "This change has already been reverted.",
+        "Αυτή η αλλαγή έχει ήδη επαναφερθεί.",
+    ),
+    "mutation_revert_unsupported": (
+        "Automatic revert is not supported for this change type.",
+        "Η αυτόματη επαναφορά δεν υποστηρίζεται για αυτόν τον τύπο αλλαγής.",
+    ),
+    "subtitle_revert_failed": (
+        "Could not revert the subtitle timing shift.",
+        "Δεν ήταν δυνατή η επαναφορά του χρονισμού υποτίτλων.",
+    ),
+}
+
+
+def _admin_exec_error(
+    locale: str,
+    error_code: str,
+    *,
+    error_params: dict[str, Any] | None = None,
+    message: str | None = None,
+) -> dict[str, Any]:
+    en_msg, el_msg = _ADMIN_EXEC_ERROR_MESSAGES.get(
+        error_code,
+        ("Something went wrong. Please try again.", "Κάτι πήγε στραβά. Δοκίμασε ξανά."),
+    )
+    resolved_msg = message or (el_msg if locale == "el" else en_msg)
+    out: dict[str, Any] = {
+        "ok": False,
+        "error_code": error_code,
+        "message": resolved_msg,
+    }
+    if error_params:
+        out["error_params"] = error_params
+    return out
+
+
+def _admin_denied_execute(locale: str = "en") -> dict[str, Any]:
     return {
         "ok": False,
         "error": "Admin access required.",
-        "message": "Admin access required.",
+        "error_code": "admin_required",
+        "message": (
+            "Απαιτούνται δικαιώματα διαχειριστή."
+            if locale == "el"
+            else "Admin access required."
+        ),
     }
 
 
@@ -4301,9 +4436,9 @@ async def execute_admin_review_pulsarr_approval(
 ) -> dict:
     """Apply a confirmed Pulsarr approval or rejection."""
     if ctx.user.role != Role.ADMIN:
-        return _admin_denied_execute()
+        return _admin_denied_execute(ctx.locale)
     if not pulsarr.configured:
-        return {"ok": False, "message": "Pulsarr is not configured on this server."}
+        return _admin_exec_error(ctx.locale, "pulsarr_not_configured")
 
     el = ctx.locale == "el"
     request_id = str(payload.get("request_id") or "").strip()
@@ -4311,7 +4446,7 @@ async def execute_admin_review_pulsarr_approval(
     notes = (payload.get("notes") or "").strip() or None
     title = str(payload.get("title") or request_id)
     if not request_id or decision not in {"approve", "reject"}:
-        return {"ok": False, "message": "Invalid approval payload."}
+        return _admin_exec_error(ctx.locale, "invalid_approval_payload")
 
     try:
         if decision == "approve":
@@ -4319,7 +4454,9 @@ async def execute_admin_review_pulsarr_approval(
         else:
             res = await pulsarr.reject_request(request_id, notes=notes)
     except IntegrationError as exc:
-        return {"ok": False, "message": str(exc)}
+        log.warning("Chat admin %s request %s failed: %s", decision, request_id, exc)
+        err_code = "approval_not_found" if exc.status_code == 404 else "approval_action_failed"
+        return _admin_exec_error(ctx.locale, err_code)
 
     if decision == "approve":
         msg = (
@@ -4586,7 +4723,7 @@ async def execute_admin_fix_stuck_download(
 ) -> dict:
     """Execute a confirmed stuck-download remediation."""
     if ctx.user.role != Role.ADMIN:
-        return _admin_denied_execute()
+        return _admin_denied_execute(ctx.locale)
 
     el = ctx.locale == "el"
     action = str(payload.get("action") or "").strip().lower()
@@ -4594,10 +4731,10 @@ async def execute_admin_fix_stuck_download(
 
     if action in {"resume_torrent", "reannounce_torrent"}:
         if not qbittorrent.configured:
-            return {"ok": False, "message": "qBittorrent is not configured."}
+            return _admin_exec_error(ctx.locale, "qbittorrent_not_configured")
         torrent_hash = str(payload.get("torrent_hash") or "").strip().lower()
         if not torrent_hash:
-            return {"ok": False, "message": "Missing torrent hash."}
+            return _admin_exec_error(ctx.locale, "torrent_target_required")
         try:
             ok = (
                 await qbittorrent.resume_torrent(torrent_hash)
@@ -4605,9 +4742,10 @@ async def execute_admin_fix_stuck_download(
                 else await qbittorrent.reannounce_torrent(torrent_hash)
             )
         except IntegrationError as exc:
-            return {"ok": False, "message": str(exc)}
+            log.warning("Chat admin qBittorrent %s failed for %s: %s", action, title, exc)
+            return _admin_exec_error(ctx.locale, "qbittorrent_action_failed")
         if not ok:
-            return {"ok": False, "message": f"qBittorrent {action} failed for {title}."}
+            return _admin_exec_error(ctx.locale, "qbittorrent_action_failed")
         return {
             "ok": True,
             "action": action,
@@ -4623,11 +4761,14 @@ async def execute_admin_fix_stuck_download(
     media_type = payload.get("media_type")
     queue_id = payload.get("queue_id")
     if queue_id is None or media_type not in {"movie", "show"}:
-        return {"ok": False, "message": "Missing Arr queue id or media type."}
+        return _admin_exec_error(ctx.locale, "queue_item_missing_id")
 
     client = radarr if media_type == "movie" else sonarr
     if not client.configured:
-        return {"ok": False, "message": f"{client.name.capitalize()} is not configured."}
+        return _admin_exec_error(
+            ctx.locale,
+            "radarr_not_configured" if client.name == "radarr" else "sonarr_not_configured",
+        )
 
     qids = [int(q) for q in (payload.get("queue_ids") or [queue_id]) if q is not None]
     primary_qid = qids[0] if qids else int(queue_id)
@@ -4642,10 +4783,11 @@ async def execute_admin_fix_stuck_download(
             episode_ids=payload.get("episode_ids") or None,
         )
     except IntegrationError as exc:
-        return {"ok": False, "message": str(exc)}
+        log.warning("Chat admin blocklist_and_research failed for %s: %s", title, exc)
+        return _admin_exec_error(ctx.locale, "blocklist_failed")
 
     if not res.get("ok"):
-        return {"ok": False, "message": f"Failed to blocklist & re-search {title}."}
+        return _admin_exec_error(ctx.locale, "blocklist_failed")
     return {
         "ok": True,
         "action": "blocklist_and_research",
@@ -4765,23 +4907,27 @@ async def execute_admin_reply_escalation(
 ) -> dict:
     """Save a confirmed escalation reply/status and push-notify the user."""
     if ctx.user.role != Role.ADMIN:
-        return _admin_denied_execute()
+        return _admin_denied_execute(ctx.locale)
 
     from app import push
 
     el = ctx.locale == "el"
     esc_id = payload.get("escalation_id")
     if esc_id is None:
-        return {"ok": False, "message": "Missing escalation_id."}
+        return _admin_exec_error(ctx.locale, "escalation_id_required")
 
     escalation = ctx.session.get(Escalation, int(esc_id))
     if escalation is None:
-        return {"ok": False, "message": f"Escalation #{esc_id} was not found."}
+        return _admin_exec_error(
+            ctx.locale,
+            "escalation_not_found",
+            error_params={"id": str(esc_id)},
+        )
 
     try:
         new_status = EscalationStatus(str(payload.get("status") or "").strip().lower())
     except ValueError:
-        return {"ok": False, "message": "Invalid escalation status."}
+        return _admin_exec_error(ctx.locale, "invalid_escalation_status")
 
     clean_reply = str(payload.get("reply") or "").strip()
     previous = escalation.status
@@ -4890,7 +5036,7 @@ async def execute_admin_invite_plex_user(
 ) -> dict:
     """Execute a confirmed Plex user share invite and/or welcome email."""
     if ctx.user.role != Role.ADMIN:
-        return _admin_denied_execute()
+        return _admin_denied_execute(ctx.locale)
 
     from app.integrations import onboarding
 
@@ -4912,22 +5058,26 @@ async def execute_admin_invite_plex_user(
                 library_section_ids=payload.get("library_section_ids"),
             )
         except IntegrationError as exc:
-            return {"ok": False, "message": str(exc)}
+            log.warning("Chat admin Plex invite failed for %s: %s", identifier, exc)
+            if exc.status_code == 404:
+                err_code = "plex_user_not_found"
+            elif exc.status_code == 422:
+                err_code = "plex_invite_invalid"
+            else:
+                err_code = "plex_invite_failed"
+            return _admin_exec_error(ctx.locale, err_code)
         plex_invited = True
         plex_status = inv.get("status")
         if not explicit_email and inv.get("email"):
             resolved_email = inv["email"]
 
     email_sent = False
-    email_note: str | None = None
+    email_note_code: str | None = None
     if do_email:
         if not resolved_email or "@" not in resolved_email:
-            email_note = "missing_email"
+            email_note_code = "missing_email"
             if not do_plex:
-                return {
-                    "ok": False,
-                    "message": "A valid email address is required to send the welcome email.",
-                }
+                return _admin_exec_error(ctx.locale, "invite_email_required")
         else:
             try:
                 if email_locale:
@@ -4936,9 +5086,10 @@ async def execute_admin_invite_plex_user(
                     await onboarding.send_welcome_email(resolved_email)
                 email_sent = True
             except IntegrationError as exc:
-                email_note = str(exc)
+                log.warning("Chat admin welcome email failed for %s: %s", resolved_email, exc)
+                email_note_code = "send_failed"
                 if not do_plex:
-                    return {"ok": False, "message": str(exc)}
+                    return _admin_exec_error(ctx.locale, "welcome_email_failed")
 
     parts_en: list[str] = []
     parts_el: list[str] = []
@@ -4948,9 +5099,11 @@ async def execute_admin_invite_plex_user(
     if email_sent:
         parts_en.append(f"welcome email sent to {resolved_email}")
         parts_el.append(f"στάλθηκε email καλωσορίσματος στο {resolved_email}")
-    elif do_email and email_note:
-        parts_en.append(f"welcome email skipped ({email_note})")
-        parts_el.append(f"το email καλωσορίσματος παραλείφθηκε ({email_note})")
+    elif do_email and email_note_code:
+        note_en = "missing email" if email_note_code == "missing_email" else "send failed"
+        note_el = "λείπει email" if email_note_code == "missing_email" else "αποτυχία αποστολής"
+        parts_en.append(f"welcome email skipped ({note_en})")
+        parts_el.append(f"το email καλωσορίσματος παραλείφθηκε ({note_el})")
 
     return {
         "ok": True,
@@ -5042,22 +5195,22 @@ async def execute_admin_revert_subtitle_timing(
 ) -> dict:
     """Negate a recorded subtitle timing shift and mark the audit record reverted."""
     if ctx.user.role != Role.ADMIN:
-        return _admin_denied_execute()
+        return _admin_denied_execute(ctx.locale)
     if not omnisub.configured:
-        return {"ok": False, "message": "Omnisub is not configured on this server."}
+        return _admin_exec_error(ctx.locale, "omnisub_not_configured")
 
     el = ctx.locale == "el"
     audit_id = payload.get("audit_id")
     if audit_id is None:
-        return {"ok": False, "message": "Missing audit_id."}
+        return _admin_exec_error(ctx.locale, "mutation_id_required")
 
     audit = ctx.session.get(SharedMutationAudit, int(audit_id))
     if audit is None:
-        return {"ok": False, "message": f"Audit #{audit_id} was not found."}
+        return _admin_exec_error(ctx.locale, "mutation_not_found")
     if audit.reverted_at is not None:
-        return {"ok": False, "message": f"Audit #{audit_id} has already been reverted."}
+        return _admin_exec_error(ctx.locale, "mutation_already_reverted")
     if audit.kind != "subtitle_timing":
-        return {"ok": False, "message": f"Cannot revert '{audit.kind}' mutation."}
+        return _admin_exec_error(ctx.locale, "mutation_revert_unsupported")
 
     orig_offset = int(payload.get("offset_ms") or 0)
     revert_offset = -orig_offset
@@ -5075,7 +5228,11 @@ async def execute_admin_revert_subtitle_timing(
     try:
         result = await subtitles.shift_timing(item, season, episode, revert_offset)
     except OmnisubError as exc:
-        return {"ok": False, "message": subtitles.error_message(exc.code, ctx.locale, exc.extra)}
+        return _admin_exec_error(
+            ctx.locale,
+            "subtitle_revert_failed",
+            message=subtitles.error_message(exc.code, ctx.locale, exc.extra),
+        )
 
     audit.reverted_at = utcnow()
     audit.reverted_by_user_id = ctx.user.id
