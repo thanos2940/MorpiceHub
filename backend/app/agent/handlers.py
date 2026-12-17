@@ -4307,6 +4307,8 @@ async def admin_get_server_health(ctx: ToolContext) -> dict:
             compact_arr_health[f"{arr_source}_truncated"] = True
     if arr_health.get("degraded"):
         compact_arr_health["degraded"] = arr_health["degraded"]
+    if isinstance(arr_health.get("status"), dict):
+        compact_arr_health["status"] = arr_health["status"]
 
     widget_title = "Υγεία διακομιστή" if ctx.locale == "el" else "Server health"
     return {

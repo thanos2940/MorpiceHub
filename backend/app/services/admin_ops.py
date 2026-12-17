@@ -275,11 +275,12 @@ async def get_server_health(
     arr_health = (
         arr_health_res
         if isinstance(arr_health_res, dict)
-        else (
-            {"radarr": [], "sonarr": [], "degraded": {}}
-            if include_activity
-            else {"radarr": [], "sonarr": []}
-        )
+        else {
+            "radarr": [],
+            "sonarr": [],
+            "degraded": {},
+            "status": {"radarr": "error", "sonarr": "error"},
+        }
     )
     disks = await asyncio.to_thread(status_router.get_disk_metrics)
 

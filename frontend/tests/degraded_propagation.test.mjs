@@ -23,9 +23,9 @@ test("frontend pages and types propagate degraded state consistently", () => {
   assert.match(adminSrc, /quotasDegraded/);
   assert.match(adminSrc, /admin\.quotasDegradedBanner/);
 
-  // Status page checks arrHealth.degraded before arrHealthClean and separates !downloads.available / downloads.degraded
-  assert.match(statusSrc, /arrDegradedEntries\.length > 0/);
-  assert.match(statusSrc, /status\.arrHealthDegradedBadge/);
+  // Status page maps arrHealth.degraded to an explicit per-service error state and separates !downloads.available / downloads.degraded
+  assert.match(statusSrc, /arrHealth\.degraded\?\.\[key\]/);
+  assert.match(statusSrc, /status\.arrHealthErrorFallback/);
   assert.match(statusSrc, /status\.downloadsUnavailable/);
   assert.match(statusSrc, /status\.downloadsPartialWarning/);
 

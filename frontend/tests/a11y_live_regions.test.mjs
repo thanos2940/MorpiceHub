@@ -85,7 +85,7 @@ test("All 13 error and loading banners across 8 files expose role=alert or role=
   assert.match(inlineErr, /role="alert"/);
 
   const status = readSrc("pages/Status.tsx");
-  assert.match(status, /role=\{unreachable \|\| !isOnline \? "alert" : "status"\}/);
+  assert.match(status, /role=\{heroIsAlert \? "alert" : "status"\}/);
 
   const requests = readSrc("pages/Requests.tsx");
   assert.match(requests, /searchError \? \(\s*<div role="alert"/);

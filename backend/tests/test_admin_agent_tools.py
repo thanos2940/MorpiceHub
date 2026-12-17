@@ -125,7 +125,11 @@ async def test_admin_get_server_health_handles_upstream_failures(owner, db, monk
     assert res["services"] == {}
     assert res["healthy_services_count"] == 0
     assert res["unhealthy_services"] == []
-    assert res["arr_health"] == {"radarr": [], "sonarr": []}
+    assert res["arr_health"] == {
+        "radarr": [],
+        "sonarr": [],
+        "status": {"radarr": "error", "sonarr": "error"},
+    }
     assert res["counts"]["pending_approvals"] == 0
     assert res["counts"]["stuck_downloads"] == 0
 

@@ -80,13 +80,16 @@ def get_disk_metrics() -> list[dict[str, Any]]:
 
 
 async def get_arr_health_summary() -> dict[str, Any]:
-    """Fetch Radarr & Sonarr /health warnings safely and surface degraded sources."""
+    """Fetch Radarr & Sonarr /health warnings safely and surface explicit service states."""
+    rad_configured = radarr.configured
+    son_configured = sonarr.configured
+
     rad_res, son_res = await asyncio.gather(
         radarr.get_health()
-        if (radarr.configured and not is_service_in_maintenance("radarr"))
+        if (rad_configured and not is_service_in_maintenance("radarr"))
         else empty_list(),
         sonarr.get_health()
-        if (sonarr.configured and not is_service_in_maintenance("sonarr"))
+        if (son_configured and not is_service_in_maintenance("sonarr"))
         else empty_list(),
         return_exceptions=True,
     )
@@ -115,10 +118,26 @@ async def get_arr_health_summary() -> dict[str, Any]:
             if isinstance(it, dict)
         ]
 
+    rad_items = _norm(rad_res)
+    son_items = _norm(son_res)
+
+    def _service_status(configured: bool, res: Any, items: list[dict[str, Any]]) -> str:
+        if not configured:
+            return "unconfigured"
+        if isinstance(res, Exception):
+            return "error"
+        if items:
+            return "warnings"
+        return "healthy"
+
     return {
-        "radarr": _norm(rad_res),
-        "sonarr": _norm(son_res),
+        "radarr": rad_items,
+        "sonarr": son_items,
         "degraded": degraded,
+        "status": {
+            "radarr": _service_status(rad_configured, rad_res, rad_items),
+            "sonarr": _service_status(son_configured, son_res, son_items),
+        },
     }
 
 
@@ -136,6 +155,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
         payload: dict[str, Any] = {
             "available": False,
             "is_online": False,
+            "telemetry_state": "unconfigured",
             "app_name": settings.app_name,
             "reason": "Tautulli is not configured",
         }
@@ -179,6 +199,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
         payload = {
             "available": False,
             "is_online": False,
+            "telemetry_state": "error",
             "app_name": settings.app_name,
             "reason": format_service_unavailable_reason("Tautulli", exc),
         }
@@ -188,9 +209,11 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
             payload["disks"] = get_disk_metrics()
         return payload
 
+    telemetry_state = "degraded" if load.get("load") == "heavy" else "online"
     result: dict[str, Any] = {
         "available": True,
         "is_online": True,
+        "telemetry_state": telemetry_state,
         "app_name": settings.app_name,
         **load,
     }
