@@ -21,7 +21,12 @@ from app import __version__
 from app.config import REPO_ROOT, settings
 from app.db import init_db
 from app.errors import StructuredHTTPException
-from app.integrations.base import IntegrationError, close_http_client, load_maintenance_state
+from app.integrations.base import (
+    IntegrationError,
+    ServiceMaintenanceError,
+    close_http_client,
+    load_maintenance_state,
+)
 from app.push import ready_poll_loop
 from app.routers import admin, auth, chat, guides, health, push, requests, status, subtitles
 from app.subtitles import poll_loop as subtitle_poll_loop
@@ -209,7 +214,18 @@ app.include_router(push.router, prefix="/api")
 
 @app.exception_handler(IntegrationError)
 async def integration_error_handler(request: Request, exc: IntegrationError):
-    """Map any unhandled upstream IntegrationError to a clear HTTP 502 JSON response."""
+    """Map unhandled upstream IntegrationError to HTTP 503 (maintenance) or HTTP 502."""
+    if isinstance(exc, ServiceMaintenanceError):
+        log.info(
+            "Integration in maintenance mode on %s %s: %s",
+            request.method,
+            request.url.path,
+            exc,
+        )
+        return JSONResponse(
+            {"detail": f"Service in maintenance mode: {exc.public_message}"},
+            status_code=503,
+        )
     log.warning("Upstream integration error on %s %s: %s", request.method, request.url.path, exc)
     return JSONResponse(
         {"detail": f"Upstream service unavailable: {exc.public_message}"},

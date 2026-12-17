@@ -240,9 +240,11 @@ def _build_public_message(
     status_code: int | None,
 ) -> str:
     """Derive a safe client-facing error message with no upstream body or URL."""
+    lowered = sanitized_message.lower()
+    if "maintenance" in lowered:
+        return f"[{service}] in maintenance mode"
     if status_code is not None:
         return f"[{service}] HTTP {status_code}"
-    lowered = sanitized_message.lower()
     if "circuit breaker open" in lowered:
         retry_match = _RETRY_IN_RE.search(sanitized_message)
         retry_s = int(retry_match.group(1)) if retry_match else 0
@@ -436,7 +438,7 @@ class ServiceMaintenanceError(IntegrationError):
             service,
             message,
             status_code=status_code,
-            public_message=public_message,
+            public_message=public_message or f"[{service}] in maintenance mode",
         )
 
 

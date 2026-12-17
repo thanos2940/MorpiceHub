@@ -94,6 +94,7 @@ export interface IntegrationDiagnostic {
 export interface ServerLoad {
   available: boolean;
   is_online?: boolean;
+  maintenance?: boolean;
   app_name?: string;
   reason?: string;
   stream_count: number;
@@ -163,6 +164,7 @@ export type StuckReason =
 
 export interface DownloadTelemetry {
   available: boolean;
+  maintenance?: boolean;
   reason?: string;
   active_count: number;
   total_download_speed: number;
@@ -1939,7 +1941,7 @@ export type ChatWidget =
   | {
       kind: "admin_health";
       title?: string;
-      services?: Record<string, { configured: boolean; reachable: boolean }>;
+      services?: Record<string, { configured: boolean; reachable: boolean; maintenance?: boolean }>;
       disks?: DiskMetric[];
       arr_health?: ArrHealthSummary;
       counts?: {

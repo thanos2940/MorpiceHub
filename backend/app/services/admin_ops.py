@@ -20,7 +20,12 @@ from app.async_utils import empty_dict, empty_list
 from app.integrations import downloads as downloads_mod
 from app.integrations import onboarding
 from app.integrations.arr import radarr, sonarr
-from app.integrations.base import IntegrationError, sanitize_error_message
+from app.integrations.base import (
+    IntegrationError,
+    ServiceMaintenanceError,
+    is_service_in_maintenance,
+    sanitize_error_message,
+)
 from app.integrations.omnisub import OmnisubError, omnisub
 from app.integrations.pulsarr import pulsarr
 from app.integrations.qbittorrent import qbittorrent
@@ -108,12 +113,24 @@ async def get_server_health(
     probe_fn = probe_integrations_fn or status_router._probe_integrations
     arr_fn = arr_health_fn or status_router.get_arr_health_summary
 
+    downloads_active = (
+        (qbittorrent.configured and not is_service_in_maintenance("qbittorrent"))
+        or (radarr.configured and not is_service_in_maintenance("radarr"))
+        or (sonarr.configured and not is_service_in_maintenance("sonarr"))
+    )
+
     approvals_res, downloads_res, activity_res, services_res, arr_health_res = await asyncio.gather(
-        pulsarr.get_all_pending_approvals() if pulsarr.configured else empty_list(),
-        downloads_mod.get_filtered_download_telemetry(admin)
-        if (qbittorrent.configured or radarr.configured or sonarr.configured)
+        pulsarr.get_all_pending_approvals()
+        if (pulsarr.configured and not is_service_in_maintenance("pulsarr"))
+        else empty_list(),
+        downloads_mod.get_filtered_download_telemetry(admin) if downloads_active else empty_dict(),
+        tautulli.get_activity()
+        if (
+            include_activity
+            and tautulli.configured
+            and not is_service_in_maintenance("tautulli")
+        )
         else empty_dict(),
-        tautulli.get_activity() if (include_activity and tautulli.configured) else empty_dict(),
         probe_fn(),
         arr_fn(),
         return_exceptions=True,
@@ -121,12 +138,16 @@ async def get_server_health(
 
     degraded: dict[str, str] = {}
 
-    if isinstance(approvals_res, Exception):
+    if isinstance(approvals_res, ServiceMaintenanceError):
+        log.debug("Admin overview skipped Pulsarr approvals (maintenance mode)")
+    elif isinstance(approvals_res, Exception):
         sanitized = sanitize_error_message(approvals_res)
         log.warning("Admin overview failed to load Pulsarr approvals: %s", sanitized)
         degraded["pulsarr"] = sanitized
 
-    if isinstance(downloads_res, Exception):
+    if isinstance(downloads_res, ServiceMaintenanceError):
+        log.debug("Admin overview skipped downloads (maintenance mode)")
+    elif isinstance(downloads_res, Exception):
         sanitized = sanitize_error_message(downloads_res)
         source = (
             downloads_res.service
@@ -147,17 +168,23 @@ async def get_server_health(
                 sanitize_error_message(downloads_res.get("reason") or "Download telemetry unavailable"),
             )
 
-    if include_activity and isinstance(activity_res, Exception):
+    if isinstance(activity_res, ServiceMaintenanceError):
+        log.debug("Admin overview skipped Tautulli activity (maintenance mode)")
+    elif include_activity and isinstance(activity_res, Exception):
         sanitized = sanitize_error_message(activity_res)
         log.warning("Admin overview failed to load Tautulli activity: %s", sanitized)
         degraded["tautulli"] = sanitized
 
-    if isinstance(services_res, Exception):
+    if isinstance(services_res, ServiceMaintenanceError):
+        log.debug("Admin overview skipped integration probe (maintenance mode)")
+    elif isinstance(services_res, Exception):
         sanitized = sanitize_error_message(services_res)
         log.warning("Admin overview failed to probe integrations: %s", sanitized)
         degraded["integrations"] = sanitized
 
-    if isinstance(arr_health_res, Exception):
+    if isinstance(arr_health_res, ServiceMaintenanceError):
+        log.debug("Admin overview skipped Arr health (maintenance mode)")
+    elif isinstance(arr_health_res, Exception):
         sanitized = sanitize_error_message(arr_health_res)
         log.warning("Admin overview failed to load Arr health: %s", sanitized)
         degraded["arr_health"] = sanitized

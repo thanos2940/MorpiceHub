@@ -1408,14 +1408,18 @@ function AdminHealthWidget({ widget }: { widget: AdminHealthData }) {
             {services.map(([name, info]) => {
               const tone = !info.configured
                 ? "tag-gray"
-                : info.reachable
-                  ? "tag-green"
-                  : "tag-red";
+                : info.maintenance
+                  ? "tag-amber"
+                  : info.reachable
+                    ? "tag-green"
+                    : "tag-red";
               const label = !info.configured
                 ? t("chat.widgets.serviceUnconfigured", { defaultValue: "Not configured" })
-                : info.reachable
-                  ? t("chat.widgets.serviceOnline", { defaultValue: "Online" })
-                  : t("chat.widgets.serviceOffline", { defaultValue: "Unreachable" });
+                : info.maintenance
+                  ? t("chat.widgets.serviceMaintenance", { defaultValue: "Maintenance" })
+                  : info.reachable
+                    ? t("chat.widgets.serviceOnline", { defaultValue: "Online" })
+                    : t("chat.widgets.serviceOffline", { defaultValue: "Unreachable" });
               return (
                 <li key={name}>
                   <span className={`tag ${tone}`}>

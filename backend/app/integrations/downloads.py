@@ -22,7 +22,9 @@ from app.async_utils import empty_dict
 from app.integrations.arr import queue_status, radarr, sonarr
 from app.integrations.base import (
     IntegrationError,
+    ServiceMaintenanceError,
     format_service_unavailable_reason,
+    is_service_in_maintenance,
     sanitize_error_message,
 )
 from app.integrations.download_health import (
@@ -518,8 +520,17 @@ async def get_filtered_download_telemetry(
     if not radarr.configured and not sonarr.configured:
         if not qbittorrent.configured:
             return _telemetry([], available=False, reason="Download monitoring is not configured")
+        if is_service_in_maintenance("qbittorrent"):
+            result = _telemetry([], available=False, reason="qBittorrent is in maintenance mode")
+            result["maintenance"] = True
+            return result
 
-        telemetry = await qbittorrent.get_download_telemetry()
+        try:
+            telemetry = await qbittorrent.get_download_telemetry()
+        except ServiceMaintenanceError:
+            result = _telemetry([], available=False, reason="qBittorrent is in maintenance mode")
+            result["maintenance"] = True
+            return result
         visible = []
         for raw in telemetry.get("downloads", []):
             item = dict(raw)
@@ -541,9 +552,11 @@ async def get_filtered_download_telemetry(
     # authorized queue records to match against.
     connection_status = "unknown"
     degraded_reasons: list[str] = []
+    maintenance_reasons: list[str] = []
     degraded: dict[str, str] = {}
     configured_services = 0
     failed_services = 0
+    paused_services = 0
 
     async def _fetch_arr_unit(client: Any) -> tuple[list[dict], set[int]]:
         queue, tags = await asyncio.gather(
@@ -558,6 +571,9 @@ async def get_filtered_download_telemetry(
     qb_configured = qbittorrent.configured
     radarr_configured = radarr.configured
     sonarr_configured = sonarr.configured
+    qb_paused = qb_configured and is_service_in_maintenance("qbittorrent")
+    radarr_paused = radarr_configured and is_service_in_maintenance("radarr")
+    sonarr_paused = sonarr_configured and is_service_in_maintenance("sonarr")
     if qb_configured:
         configured_services += 1
     if radarr_configured:
@@ -566,14 +582,18 @@ async def get_filtered_download_telemetry(
         configured_services += 1
 
     transfer_res, radarr_res, sonarr_res = await asyncio.gather(
-        qbittorrent.get_transfer_info() if qb_configured else empty_dict(),
-        _fetch_arr_unit(radarr) if radarr_configured else _empty_arr_unit(),
-        _fetch_arr_unit(sonarr) if sonarr_configured else _empty_arr_unit(),
+        qbittorrent.get_transfer_info() if (qb_configured and not qb_paused) else empty_dict(),
+        _fetch_arr_unit(radarr) if (radarr_configured and not radarr_paused) else _empty_arr_unit(),
+        _fetch_arr_unit(sonarr) if (sonarr_configured and not sonarr_paused) else _empty_arr_unit(),
         return_exceptions=True,
     )
 
     if qb_configured:
-        if isinstance(transfer_res, IntegrationError):
+        if qb_paused or isinstance(transfer_res, ServiceMaintenanceError):
+            qb_paused = True
+            maintenance_reasons.append("qBittorrent is in maintenance mode")
+            paused_services += 1
+        elif isinstance(transfer_res, IntegrationError):
             log.warning("qBittorrent unavailable, falling back to *arr queues only: %s", transfer_res)
             degraded_reasons.append(format_service_unavailable_reason("qBittorrent", transfer_res))
             degraded["qbittorrent"] = sanitize_error_message(transfer_res)
@@ -585,7 +605,10 @@ async def get_filtered_download_telemetry(
 
     radarr_queue: list[dict] = []
     radarr_user_tags: set[int] = set()
-    if isinstance(radarr_res, IntegrationError):
+    if radarr_paused or isinstance(radarr_res, ServiceMaintenanceError):
+        maintenance_reasons.append("Radarr is in maintenance mode")
+        paused_services += 1
+    elif isinstance(radarr_res, IntegrationError):
         log.warning("Radarr unavailable during download telemetry: %s", radarr_res)
         degraded_reasons.append(format_service_unavailable_reason("Radarr", radarr_res))
         degraded["radarr"] = sanitize_error_message(radarr_res)
@@ -597,7 +620,10 @@ async def get_filtered_download_telemetry(
 
     sonarr_queue: list[dict] = []
     sonarr_user_tags: set[int] = set()
-    if isinstance(sonarr_res, IntegrationError):
+    if sonarr_paused or isinstance(sonarr_res, ServiceMaintenanceError):
+        maintenance_reasons.append("Sonarr is in maintenance mode")
+        paused_services += 1
+    elif isinstance(sonarr_res, IntegrationError):
         log.warning("Sonarr unavailable during download telemetry: %s", sonarr_res)
         degraded_reasons.append(format_service_unavailable_reason("Sonarr", sonarr_res))
         degraded["sonarr"] = sanitize_error_message(sonarr_res)
@@ -607,8 +633,19 @@ async def get_filtered_download_telemetry(
     else:
         sonarr_queue, sonarr_user_tags = sonarr_res
 
-    combined_reason = "; ".join(degraded_reasons) if degraded_reasons else None
-    if configured_services > 0 and failed_services == configured_services:
+    all_reasons = [*degraded_reasons, *maintenance_reasons]
+    combined_reason = "; ".join(all_reasons) if all_reasons else None
+    if configured_services > 0 and paused_services == configured_services:
+        result = _telemetry(
+            [],
+            available=False,
+            connection_status=connection_status,
+            reason=combined_reason,
+        )
+        result["maintenance"] = True
+        return result
+
+    if configured_services > 0 and (failed_services + paused_services) == configured_services:
         result = _telemetry(
             [],
             available=False,
@@ -642,16 +679,22 @@ async def get_filtered_download_telemetry(
     # degrades the payload rather than emptying it — the *arr queue still knows
     # what is wrong.
     torrents: list[dict] = []
-    if qb_configured and "qbittorrent" not in degraded:
+    if qb_configured and not qb_paused and "qbittorrent" not in degraded:
         try:
             torrents = await qbittorrent.get_all_torrents_summary()
+        except ServiceMaintenanceError:
+            maintenance_reasons.append("qBittorrent is in maintenance mode")
+            paused_services += 1
+            all_reasons = [*degraded_reasons, *maintenance_reasons]
+            combined_reason = "; ".join(all_reasons) if all_reasons else None
         except IntegrationError as exc:
             log.warning("qBittorrent unavailable, falling back to *arr queues only: %s", exc)
             degraded_reasons.append(format_service_unavailable_reason("qBittorrent", exc))
             degraded["qbittorrent"] = sanitize_error_message(exc)
             failed_services += 1
-            combined_reason = "; ".join(degraded_reasons) if degraded_reasons else None
-            if configured_services > 0 and failed_services == configured_services:
+            all_reasons = [*degraded_reasons, *maintenance_reasons]
+            combined_reason = "; ".join(all_reasons) if all_reasons else None
+            if configured_services > 0 and (failed_services + paused_services) == configured_services:
                 result = _telemetry(
                     [],
                     available=False,

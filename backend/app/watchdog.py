@@ -20,7 +20,11 @@ from app import push
 from app.config import settings
 from app.db import engine, prune_old_rate_limit_events
 from app.integrations.arr import radarr, sonarr
-from app.integrations.base import get_http_client
+from app.integrations.base import (
+    ServiceMaintenanceError,
+    get_http_client,
+    is_service_in_maintenance,
+)
 from app.integrations.discord import discord
 from app.integrations.downloads import (
     get_filtered_download_telemetry,
@@ -184,7 +188,9 @@ async def _probe_services() -> dict[str, bool]:
         "maintainerr": maintainerr,
     }
     probes: dict[str, Any] = {
-        name: client.ping() for name, client in clients.items() if client.configured
+        name: client.ping()
+        for name, client in clients.items()
+        if client.configured and not is_service_in_maintenance(name)
     }
     for name, url in _LOCAL_HTTP_SERVICES:
         probes[name] = _ping_http(url)
@@ -210,7 +216,12 @@ def _norm_title(title: str | None) -> str:
 
 
 async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
-    if not (radarr.configured or sonarr.configured or qbittorrent.configured):
+    active_download_services = (
+        (radarr.configured and not is_service_in_maintenance("radarr"))
+        or (sonarr.configured and not is_service_in_maintenance("sonarr"))
+        or (qbittorrent.configured and not is_service_in_maintenance("qbittorrent"))
+    )
+    if not active_download_services:
         return 0
     sent = 0
     try:
@@ -301,13 +312,15 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
                         reason,
                     )
         state.notified_user_stuck &= active_user_stuck
+    except ServiceMaintenanceError:
+        log.debug("Watchdog stuck download notification pass skipped (maintenance mode)")
     except Exception as exc:  # noqa: BLE001
         log.warning("Watchdog stuck download notification pass failed: %s", exc)
     return sent
 
 
 async def _check_pending_approvals_notifications(state: WatchdogState) -> int:
-    if not pulsarr.configured:
+    if not pulsarr.configured or is_service_in_maintenance("pulsarr"):
         return 0
     sent = 0
     try:
@@ -355,13 +368,15 @@ async def _check_pending_approvals_notifications(state: WatchdogState) -> int:
                     )
                 except Exception as exc:  # noqa: BLE001
                     log.warning("Watchdog approval Discord alert failed: %s", exc)
+    except ServiceMaintenanceError:
+        log.debug("Watchdog approval notification pass skipped (maintenance mode)")
     except Exception as exc:  # noqa: BLE001
         log.warning("Watchdog approval notification pass failed: %s", exc)
     return sent
 
 
 async def _check_leaving_soon_notifications(state: WatchdogState) -> int:
-    if not maintainerr.configured:
+    if not maintainerr.configured or is_service_in_maintenance("maintainerr"):
         return 0
     sent = 0
     try:
@@ -391,7 +406,7 @@ async def _check_leaving_soon_notifications(state: WatchdogState) -> int:
             if u.id is None:
                 continue
             user_titles = set(titles_by_user.get(u.id, set()))
-            if pulsarr.configured and u.pulsarr_user_id:
+            if pulsarr.configured and not is_service_in_maintenance("pulsarr") and u.pulsarr_user_id:
                 try:
                     wl = await pulsarr.get_user_watchlist(u.pulsarr_user_id)
                     for w in wl or []:
@@ -418,6 +433,8 @@ async def _check_leaving_soon_notifications(state: WatchdogState) -> int:
                     )
 
         state.notified_user_leaving &= active_leaving
+    except ServiceMaintenanceError:
+        log.debug("Watchdog leaving-soon notification pass skipped (maintenance mode)")
     except Exception as exc:  # noqa: BLE001
         log.warning("Watchdog leaving-soon notification pass failed: %s", exc)
     return sent
@@ -437,7 +454,18 @@ async def watchdog_check_once(
     newly_down: list[str] = []
     recovered: list[str] = []
 
+    # Quietly clear strikes/down-alert state for any service currently in maintenance
+    # so enabling maintenance never fires outage or false recovery alerts.
+    for tracked in list(set(state.failures) | set(state.alerted_down)):
+        if is_service_in_maintenance(tracked):
+            state.failures[tracked] = 0
+            state.alerted_down.discard(tracked)
+
     for name, ok in statuses.items():
+        if is_service_in_maintenance(name):
+            state.failures[name] = 0
+            state.alerted_down.discard(name)
+            continue
         if ok:
             state.failures[name] = 0
             if name in state.alerted_down:
@@ -547,17 +575,20 @@ async def watchdog_check_once(
 
 async def sync_plex_qbit_throttle(state: WatchdogState) -> dict[str, Any]:
     """Dynamically toggle qBittorrent Alt Speed Limits based on active remote Plex streams."""
-    if not qbittorrent.configured or not (plex.configured or tautulli.configured):
+    qb_active = qbittorrent.configured and not is_service_in_maintenance("qbittorrent")
+    plex_active = plex.configured and not is_service_in_maintenance("plex")
+    tautulli_active = tautulli.configured and not is_service_in_maintenance("tautulli")
+    if not qb_active or not (plex_active or tautulli_active):
         return {"skipped": True, "remote_streams": 0, "changed": False}
 
     remote_streams: int | None = None
-    if plex.configured:
+    if plex_active:
         try:
             remote_streams = await plex.get_remote_session_count()
         except Exception as exc:  # noqa: BLE001
             log.debug("Plex remote session check failed, falling back to Tautulli: %s", exc)
 
-    if remote_streams is None and tautulli.configured:
+    if remote_streams is None and tautulli_active:
         try:
             activity = await tautulli.get_activity()
             sessions = (activity or {}).get("sessions") or []
@@ -588,6 +619,8 @@ async def sync_plex_qbit_throttle(state: WatchdogState) -> dict[str, Any]:
                 "ON" if want_alt else "OFF",
             )
             return {"skipped": False, "remote_streams": remote_streams, "alt_speed": want_alt, "changed": True}
+    except ServiceMaintenanceError:
+        log.debug("Plex-aware qBittorrent throttle skipped (maintenance mode)")
     except Exception as exc:  # noqa: BLE001 - safe if qBit is temporarily unreachable
         log.warning("Plex-aware qBittorrent throttle update failed: %s", exc)
     return {"skipped": False, "remote_streams": remote_streams, "alt_speed": state.qbit_alt_speed_active, "changed": False}
@@ -599,7 +632,7 @@ async def sync_qbit_vpn_interface() -> dict[str, Any]:
     Zero IP-leak guarantee: only rebinds when ProtonVPN is configured and actively
     present in qBittorrent's live networkInterfaceList; never falls back to Any/Ethernet.
     """
-    if not qbittorrent.configured:
+    if not qbittorrent.configured or is_service_in_maintenance("qbittorrent"):
         return {"skipped": True, "rebound": False}
 
     try:
@@ -649,6 +682,9 @@ async def sync_qbit_vpn_interface() -> dict[str, Any]:
             "old_interface": cur_id,
             "new_interface": live_id,
         }
+    except ServiceMaintenanceError:
+        log.debug("qBittorrent VPN interface check skipped (maintenance mode)")
+        return {"skipped": True, "rebound": False}
     except Exception as exc:  # noqa: BLE001 - safe if qBit is temporarily unreachable
         log.warning("qBittorrent VPN interface check failed: %s", exc)
         return {"skipped": True, "rebound": False}
@@ -754,7 +790,7 @@ async def check_quality_coach_once(
     now_utc: datetime | None = None,
 ) -> int:
     """Daily check: send a one-time Greek Web Push (30d cooldown) to users repeatedly hitting 720p caps or SRT burn-in."""
-    if not tautulli.configured:
+    if not tautulli.configured or is_service_in_maintenance("tautulli"):
         return 0
     now = now_utc or utcnow()
     cooldown_cutoff = now - timedelta(days=QUALITY_COACH_COOLDOWN_DAYS)
@@ -817,10 +853,12 @@ async def ensure_arr_searchable_tags_once() -> dict[str, int]:
     """Ensure monitored or missing-file Arr items carry an anime/non-anime tag."""
     counts = {"radarr": 0, "sonarr": 0}
     for name, client in (("radarr", radarr), ("sonarr", sonarr)):
-        if not client.configured:
+        if not client.configured or is_service_in_maintenance(name):
             continue
         try:
             counts[name] = await client.ensure_library_searchable_tags()
+        except ServiceMaintenanceError:
+            log.debug("Searchable tag sync skipped for %s (maintenance mode)", name)
         except Exception as exc:  # noqa: BLE001 - periodic housekeeping must not crash loop
             log.warning("Searchable tag sync failed for %s: %s", name, exc)
     return counts

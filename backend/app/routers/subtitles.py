@@ -22,7 +22,7 @@ from sqlmodel import Session, col, select
 from app import subtitles
 from app.auth.deps import get_current_user
 from app.db import get_session
-from app.integrations.base import IntegrationError
+from app.integrations.base import IntegrationError, ServiceMaintenanceError
 from app.integrations.discord import discord
 from app.integrations.omnisub import OmnisubError, omnisub
 from app.integrations.tautulli import tautulli
@@ -74,6 +74,7 @@ def _item(body: TargetBody) -> dict:
 _STATUS_FOR_CODE = {
     "not_configured": status.HTTP_503_SERVICE_UNAVAILABLE,
     "unreachable": status.HTTP_503_SERVICE_UNAVAILABLE,
+    "maintenance": status.HTTP_503_SERVICE_UNAVAILABLE,
     # Not 404: the app-wide 404 handler flattens every 404 body to "Not found",
     # which would swallow the message the page shows.
     "not_in_library": status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -265,7 +266,10 @@ async def request_subtitles(
     except subtitles.SubtitleError as exc:
         raise _refuse(exc.code, user, exc.extra) from exc
     except OmnisubError as exc:
-        log.warning("Subtitle request by %s failed: %s", user.username, exc)
+        if exc.code == "maintenance" or isinstance(exc, ServiceMaintenanceError):
+            log.info("Subtitle request by %s skipped (maintenance): %s", user.username, exc)
+        else:
+            log.warning("Subtitle request by %s failed: %s", user.username, exc)
         raise _refuse(exc.code, user, exc.extra) from exc
 
     return {
@@ -314,7 +318,10 @@ async def cancel_subtitle_request(
     except subtitles.SubtitleError as exc:
         raise _refuse(exc.code, user, exc.extra) from exc
     except OmnisubError as exc:
-        log.warning("Subtitle cancel by %s failed: %s", user.username, exc)
+        if exc.code == "maintenance" or isinstance(exc, ServiceMaintenanceError):
+            log.info("Subtitle cancel by %s skipped (maintenance): %s", user.username, exc)
+        else:
+            log.warning("Subtitle cancel by %s failed: %s", user.username, exc)
         raise _refuse(exc.code, user, exc.extra) from exc
     return {
         "ok": True,
