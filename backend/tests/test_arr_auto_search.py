@@ -306,7 +306,9 @@ async def test_sonarr_search_existing_series_episode(mock_sonarr):
 # AI Agent Tool download_media Tests
 # ---------------------------------------------------------------------------
 
-def test_download_media_tool_is_declared():
+def test_download_media_tool_is_declared(monkeypatch):
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "fake-key")
     names = tool_names()
     assert "download_media" in names
     decl = next((t for t in TOOL_DECLARATIONS if t["name"] == "download_media"), None)
