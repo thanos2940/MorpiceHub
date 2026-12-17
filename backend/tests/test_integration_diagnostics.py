@@ -189,7 +189,7 @@ def test_admin_overview_surfaces_degraded_sources_and_logs_warning(
 
     monkeypatch.setattr(
         pulsarr,
-        "get_all_pending_approvals",
+        "get_approval_stats",
         AsyncMock(side_effect=IntegrationError("pulsarr", "HTTP 503: unavailable", status_code=503)),
     )
     monkeypatch.setattr(
@@ -203,10 +203,9 @@ def test_admin_overview_surfaces_degraded_sources_and_logs_warning(
         AsyncMock(side_effect=IntegrationError("radarr", "HTTP 500: error", status_code=500)),
     )
     monkeypatch.setattr(radarr, "get_queue", AsyncMock(return_value=[]))
-    monkeypatch.setattr(radarr, "get_user_tag_ids", AsyncMock(return_value=set()))
     monkeypatch.setattr(
         qbittorrent,
-        "get_all_torrents_summary",
+        "get_torrents_summary",
         AsyncMock(side_effect=IntegrationError("qbittorrent", "unreachable: connection refused")),
     )
     monkeypatch.setattr(

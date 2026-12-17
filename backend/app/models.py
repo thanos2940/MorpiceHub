@@ -127,7 +127,7 @@ class Escalation(SQLModel, table=True):
     summary: str
     # Snapshot of the user's session diagnostics at escalation time.
     context_json: str | None = None
-    status: EscalationStatus = Field(default=EscalationStatus.OPEN)
+    status: EscalationStatus = Field(default=EscalationStatus.OPEN, index=True)
     admin_reply: str | None = None
     replied_at: datetime | None = None
 

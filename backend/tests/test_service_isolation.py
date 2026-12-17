@@ -278,10 +278,12 @@ def test_admin_overview_keeps_stuck_downloads_from_healthy_sonarr(
     async def ok_sonarr_queue():
         return [_sonarr_queue_record(stuck=True)]
 
-    async def ok_sonarr_tags(_username: str):
-        return {VIEWER_TAG_ID}
+    async def fail_if_called(*_args, **_kwargs):
+        raise AssertionError("admin overview should not call user tags or full torrent list")
 
-    async def ok_torrents(*_args, **_kwargs):
+    async def ok_torrents_summary(*, filter_status=None, hashes=None):
+        assert filter_status is None
+        assert hashes is not None and TORRENT_SEVERANCE["hash"].lower() in {h.lower() for h in hashes}
         return [TORRENT_SEVERANCE]
 
     async def ok_transfer():
@@ -291,21 +293,23 @@ def test_admin_overview_keeps_stuck_downloads_from_healthy_sonarr(
         return {}
 
     async def ok_arr_health():
-        return {"radarr": [], "sonarr": []}
+        return {"radarr": [], "sonarr": [], "degraded": {}}
 
     monkeypatch.setattr(radarr, "get_queue", fail_radarr)
-    monkeypatch.setattr(radarr, "get_user_tag_ids", fail_radarr)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fail_if_called)
     monkeypatch.setattr(sonarr, "get_queue", ok_sonarr_queue)
-    monkeypatch.setattr(sonarr, "get_user_tag_ids", ok_sonarr_tags)
-    monkeypatch.setattr(qbittorrent, "get_torrents_summary", ok_torrents)
-    monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", ok_torrents)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fail_if_called)
+    monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", fail_if_called)
+    monkeypatch.setattr(qbittorrent, "get_torrents_summary", ok_torrents_summary)
     monkeypatch.setattr(qbittorrent, "get_transfer_info", ok_transfer)
     monkeypatch.setattr("app.routers.admin._probe_integrations", ok_probe)
     monkeypatch.setattr("app.routers.admin.get_arr_health_summary", ok_arr_health)
 
     resp = as_owner.get("/api/admin/overview")
     assert resp.status_code == 200
-    assert resp.json()["stuck_downloads"] == 1
+    data = resp.json()
+    assert data["stuck_downloads"] == 1
+    assert "radarr" in data["degraded"]
 
 
 # ---------------------------------------------------------------------------

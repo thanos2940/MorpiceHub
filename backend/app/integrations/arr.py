@@ -434,6 +434,7 @@ class ArrClient(ServiceClient):
         payload = await self.get("/api/v3/calendar", params=params)
         return payload if isinstance(payload, list) else []
 
+    @async_ttl_cache(ttl=TTL_QUERY)
     async def get_health(self) -> list[dict]:
         """Fetch upstream health warnings/errors from /api/v3/health."""
         if not self.configured:

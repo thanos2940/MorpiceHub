@@ -13,7 +13,7 @@ import logging
 from typing import Any, Literal
 from collections.abc import Awaitable, Callable
 
-from sqlmodel import Session, col, select
+from sqlmodel import Session, col, func, select
 
 from app import push, subtitles
 from app.async_utils import empty_dict, empty_list
@@ -91,25 +91,83 @@ def _parse_json_dict(raw: str | None) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _extract_pending_approval_count(stats: Any) -> int | None:
+    """Extract a numeric pending-approval count from Pulsarr /v1/approval/stats."""
+    if not isinstance(stats, dict):
+        return None
+    candidates: list[dict[str, Any]] = [stats]
+    for nested_key in ("stats", "data", "counts", "summary"):
+        nested = stats.get(nested_key)
+        if isinstance(nested, dict):
+            candidates.append(nested)
+    for mapping in candidates:
+        for key in ("pending", "pendingCount", "pending_count", "totalPending", "total_pending"):
+            val = mapping.get(key)
+            if isinstance(val, bool) or val is None:
+                continue
+            if isinstance(val, int) and val >= 0:
+                return val
+            if isinstance(val, float) and val.is_integer() and val >= 0:
+                return int(val)
+            if isinstance(val, str):
+                text = val.strip()
+                if text.isdigit():
+                    return int(text)
+    return None
+
+
+async def _fetch_pending_approvals_count() -> int:
+    """Fetch pending approval count via /v1/approval/stats with full-list fallback."""
+    stats = await pulsarr.get_approval_stats()
+    count = _extract_pending_approval_count(stats)
+    if count is not None:
+        return count
+    pending = await pulsarr.get_all_pending_approvals()
+    return len(pending) if isinstance(pending, list) else 0
+
+
+async def _zero() -> int:
+    return 0
+
+
+def _count_escalations(session: Session) -> tuple[int, int]:
+    open_count = int(
+        session.exec(
+            select(func.count())
+            .select_from(Escalation)
+            .where(Escalation.status == EscalationStatus.OPEN)
+        ).one()
+    )
+    unresolved_count = int(
+        session.exec(
+            select(func.count())
+            .select_from(Escalation)
+            .where(Escalation.status != EscalationStatus.RESOLVED)
+        ).one()
+    )
+    return open_count, unresolved_count
+
+
 async def get_server_health(
     admin: User,
-    session: Session,
+    session: Session | None,
     *,
     include_activity: bool = False,
     probe_integrations_fn: Callable[[], Awaitable[dict[str, Any]]] | None = None,
     arr_health_fn: Callable[[], Awaitable[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
-    """Aggregate escalations, approvals, downloads, optional streams, health, and disks."""
-    open_escalations = len(
-        session.exec(
-            select(Escalation.id).where(Escalation.status == EscalationStatus.OPEN)
-        ).all()
-    )
-    unresolved_escalations = len(
-        session.exec(
-            select(Escalation.id).where(Escalation.status != EscalationStatus.RESOLVED)
-        ).all()
-    )
+    """Aggregate escalations, approvals, downloads, optional streams, health, and disks.
+
+    Counts only: escalations via SQL COUNT, approvals via Pulsarr's stats
+    endpoint, stuck downloads via the lightweight counter. With ``session``
+    None, a short-lived session is used so none is held across upstream calls.
+    """
+    del admin  # kept for call-site compatibility; the counters are not per-user
+    if session is None:
+        with Session(engine) as db:
+            open_escalations, unresolved_escalations = _count_escalations(db)
+    else:
+        open_escalations, unresolved_escalations = _count_escalations(session)
 
     probe_fn = probe_integrations_fn or status_router._probe_integrations
     arr_fn = arr_health_fn or status_router.get_arr_health_summary
@@ -121,10 +179,10 @@ async def get_server_health(
     )
 
     approvals_res, downloads_res, activity_res, services_res, arr_health_res = await asyncio.gather(
-        pulsarr.get_all_pending_approvals()
+        _fetch_pending_approvals_count()
         if (pulsarr.configured and not is_service_in_maintenance("pulsarr"))
-        else empty_list(),
-        downloads_mod.get_filtered_download_telemetry(admin) if downloads_active else empty_dict(),
+        else _zero(),
+        downloads_mod.get_admin_stuck_downloads_summary() if downloads_active else empty_dict(),
         tautulli.get_activity()
         if (
             include_activity
@@ -193,7 +251,11 @@ async def get_server_health(
         for src, err_msg in arr_health_res["degraded"].items():
             degraded.setdefault(str(src), sanitize_error_message(err_msg))
 
-    pending_approvals = len(approvals_res) if isinstance(approvals_res, list) else 0
+    pending_approvals = (
+        approvals_res
+        if isinstance(approvals_res, int) and not isinstance(approvals_res, bool)
+        else 0
+    )
     stuck_downloads = (
         int(downloads_res.get("stuck_count") or 0)
         if isinstance(downloads_res, dict)
@@ -219,7 +281,7 @@ async def get_server_health(
             else {"radarr": [], "sonarr": []}
         )
     )
-    disks = status_router.get_disk_metrics()
+    disks = await asyncio.to_thread(status_router.get_disk_metrics)
 
     return {
         "open_escalations": open_escalations,

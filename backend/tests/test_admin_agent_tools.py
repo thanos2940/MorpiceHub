@@ -71,15 +71,19 @@ async def test_admin_get_server_health_happy_path_and_locale(owner, viewer, db, 
     async def fake_approvals():
         return [{"id": "1"}, {"id": "2"}]
 
-    async def fake_telemetry(_user):
-        return {"stuck_count": 3, "needs_owner_count": 1}
+    async def fake_approval_stats():
+        return {}
+
+    async def fake_stuck_summary():
+        return {"stuck_count": 3, "needs_owner_count": 1, "degraded": {}}
 
     monkeypatch.setattr(status_router, "_probe_integrations", fake_probe)
     monkeypatch.setattr(status_router, "get_arr_health_summary", fake_arr_health)
     monkeypatch.setattr(status_router, "get_disk_metrics", lambda: [{"label": "Media"}])
     monkeypatch.setattr(handlers.pulsarr, "get_all_pending_approvals", fake_approvals)
+    monkeypatch.setattr(handlers.pulsarr, "get_approval_stats", fake_approval_stats)
     monkeypatch.setattr(
-        downloads_mod, "get_filtered_download_telemetry", fake_telemetry
+        downloads_mod, "get_admin_stuck_downloads_summary", fake_stuck_summary
     )
 
     owner.locale = "en"

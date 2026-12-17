@@ -307,12 +307,11 @@ async def invite_user(
 @router.get("/overview")
 async def admin_overview(
     admin: User = Depends(require_admin),
-    session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """Unified Owner Ops summary: escalations, approvals, downloads, streams, health, disks."""
     health = await admin_ops.get_server_health(
         admin,
-        session,
+        None,
         include_activity=True,
         probe_integrations_fn=_probe_integrations,
         arr_health_fn=get_arr_health_summary,
