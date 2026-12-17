@@ -32,6 +32,8 @@
     --color-surface-3: rgb(255 246 236 / 0.13);
     --color-surface-solid: #1d1a18;
     --color-surface-solid-2: #2a2623;
+    --color-surface-bubble: #443026;
+    --color-surface-composer: #1b1816;
     --color-label: #ebe5de;
     --color-label-2: rgb(235 229 222 / 0.70);
     --color-label-3: rgb(235 229 222 / 0.60);
@@ -44,12 +46,20 @@
     --color-accent-active: #c97f50;
     --color-accent-text: #eba676;
     --color-accent-on: #24170f;
+    --color-accent-grad-from: #f0b58a;
+    --color-accent-grad-to: #c9763f;
+    --color-accent-glow: #f0c090;
+    --color-headline-from: #fff5ec;
+    --color-headline-via: #f3c39c;
+    --color-headline-to: #d9a6c4;
+    --color-tangerine: #f27212;
     --color-positive: #92c7a4;
     --color-warning: #dfbb77;
     --color-danger: #e3958f;
     --color-danger-on: #2a1614;
     --color-info: #96b6dd;
     --color-violet: #b1a7e3;
+    --color-teal: #86c5bf;
     --color-control-thumb: #5a4c41;
     --color-control-knob: #f4efe9;
     --color-control-border: rgb(235 229 222 / 0.45);
@@ -479,7 +489,12 @@
 
   /* Warm gradient headline. */
   .headline-gradient {
-    background: linear-gradient(120deg, #fff5ec 0%, #f3c39c 55%, #d9a6c4 100%);
+    background: linear-gradient(
+      120deg,
+      var(--color-headline-from) 0%,
+      var(--color-headline-via) 55%,
+      var(--color-headline-to) 100%
+    );
     -webkit-background-clip: text;
     background-clip: text;
     color: transparent;
@@ -683,22 +698,42 @@
     height: 5px;
   }
   .swirl-dot-1 {
-    background: radial-gradient(circle at 35% 35%, #fff5ec, #eba676 58%, #d88c5a);
+    background: radial-gradient(
+      circle at 35% 35%,
+      var(--color-headline-from),
+      var(--color-accent-text) 58%,
+      var(--color-accent)
+    );
     box-shadow: 0 0 10px 1px rgb(235 166 118 / 0.65);
     transform: translate3d(-13px, 0, 0);
   }
   .swirl-dot-2 {
-    background: radial-gradient(circle at 35% 35%, #ffeedb, #f27212 62%, #c95a10);
+    background: radial-gradient(
+      circle at 35% 35%,
+      color-mix(in srgb, var(--color-tangerine) 16%, white),
+      var(--color-tangerine) 62%,
+      color-mix(in srgb, var(--color-tangerine) 82%, black)
+    );
     box-shadow: 0 0 10px 1px rgb(242 114 18 / 0.55);
     transform: translate3d(-4.5px, 0, 0);
   }
   .swirl-dot-3 {
-    background: radial-gradient(circle at 35% 35%, #f4f1ff, #b1a7e3 60%, #8e82cc);
+    background: radial-gradient(
+      circle at 35% 35%,
+      color-mix(in srgb, var(--color-violet) 16%, white),
+      var(--color-violet) 60%,
+      color-mix(in srgb, var(--color-violet) 80%, black)
+    );
     box-shadow: 0 0 10px 1px rgb(177 167 227 / 0.65);
     transform: translate3d(4.5px, 0, 0);
   }
   .swirl-dot-4 {
-    background: radial-gradient(circle at 35% 35%, #eef6ff, #96b6dd 60%, #6d95c7);
+    background: radial-gradient(
+      circle at 35% 35%,
+      color-mix(in srgb, var(--color-info) 16%, white),
+      var(--color-info) 60%,
+      color-mix(in srgb, var(--color-info) 78%, black)
+    );
     box-shadow: 0 0 10px 1px rgb(150 182 221 / 0.6);
     transform: translate3d(13px, 0, 0);
   }
@@ -999,8 +1034,7 @@
     @apply bg-danger/[0.15] text-danger;
   }
   .tile-teal {
-    background-color: rgb(134 197 191 / 0.15);
-    color: #86c5bf;
+    @apply bg-teal/[0.15] text-teal;
   }
   .tile-gray {
     @apply bg-fill-2 text-label-2;

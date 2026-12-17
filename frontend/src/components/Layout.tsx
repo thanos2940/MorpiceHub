@@ -512,7 +512,7 @@ export function BrandMark({ size = 36 }: { size?: number }) {
 
   return (
     <span
-      className="relative flex shrink-0 items-center justify-center overflow-hidden rounded-[26%] bg-[#141211] shadow-[0_8px_20px_-10px_rgb(242_114_18/0.45),inset_0_0.5px_0_rgb(255_240_226/0.22),inset_0_0_0_0.5px_rgb(216_140_90/0.22)]"
+      className="relative flex shrink-0 items-center justify-center overflow-hidden rounded-[26%] bg-canvas shadow-[0_8px_20px_-10px_rgb(242_114_18/0.45),inset_0_0.5px_0_rgb(255_240_226/0.22),inset_0_0_0_0.5px_rgb(216_140_90/0.22)]"
       style={{ width: size, height: size }}
     >
       <svg viewBox="0 0 512 512" className="h-full w-full" aria-hidden="true">

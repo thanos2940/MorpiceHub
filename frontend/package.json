@@ -5,9 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "npm run check:i18n && tsc -b && vite build && node scripts/verify-chunks.mjs",
+    "build": "npm run check:i18n && npm run check:tokens && tsc -b && vite build && node scripts/verify-chunks.mjs",
     "check:chunks": "node scripts/verify-chunks.mjs",
     "check:i18n": "node scripts/verify-i18n.mjs",
+    "check:tokens": "node scripts/check-tokens.mjs",
     "preview": "vite preview",
     "test": "node --test tests/*.test.mjs"
   },

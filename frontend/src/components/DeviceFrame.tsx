@@ -77,7 +77,7 @@ export default function DeviceFrame({
         onError={() => setImageFailed(true)}
         className={
           expanded
-            ? "max-h-[84vh] max-w-[92vw] rounded-2xl object-contain"
+            ? "max-h-[84dvh] max-w-[92vw] rounded-2xl object-contain"
             : "h-full w-full object-cover"
         }
       />

@@ -674,6 +674,7 @@ export const en = {
     defaultPlatformSub: "Step-by-step Plex settings for this device.",
     stepsCount: "{{count}} step",
     stepsCount_other: "{{count}} steps",
+    loadingPreview: "Loading preview",
     assistantCtaTitle: "Still need help?",
     assistantCtaSub: "Ask the AI Assistant about playback, subtitles, or requests.",
     switchLanguageAria: "Αλλαγή σε Ελληνικά",
@@ -687,7 +688,6 @@ export const en = {
     escalateSummary: "I followed the «{{guide}}» guide on {{device}} and still need help.",
     loadFailed: "Couldn't load this guide. Check your connection and try again.",
     mockupLoadFailed: "Couldn't load the visual preview.",
-    loadingPreview: "Loading preview",
   },
   triage: {
     whyTranscodingPrompt: "Why is my current video transcoding?",
@@ -1885,6 +1885,7 @@ export const el: typeof en = {
     defaultPlatformSub: "Οδηγίες ρύθμισης Plex βήμα-βήμα για αυτή τη συσκευή.",
     stepsCount: "{{count}} βήμα",
     stepsCount_other: "{{count}} βήματα",
+    loadingPreview: "Φόρτωση προεπισκόπησης",
     assistantCtaTitle: "Χρειάζεσαι ακόμη βοήθεια;",
     assistantCtaSub: "Ρώτα τον AI Βοηθό για αναπαραγωγή, υπότιτλους ή αιτήματα.",
     switchLanguageAria: "Switch to English",
@@ -1898,7 +1899,6 @@ export const el: typeof en = {
     escalateSummary: "Ακολούθησα τον οδηγό «{{guide}}» σε {{device}} και χρειάζομαι ακόμη βοήθεια.",
     loadFailed: "Δεν ήταν δυνατή η φόρτωση του οδηγού. Έλεγξε τη σύνδεσή σου και δοκίμασε ξανά.",
     mockupLoadFailed: "Δεν ήταν δυνατή η φόρτωση της προεπισκόπησης.",
-    loadingPreview: "Φόρτωση προεπισκόπησης",
   },
   triage: {
     whyTranscodingPrompt: "Γιατί κολλάει το βίντεο που βλέπω τώρα;",
