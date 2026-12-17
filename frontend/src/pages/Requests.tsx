@@ -28,6 +28,7 @@ import {
   ChevronRight,
   ClockIcon,
   DiscordIcon,
+  SendIcon,
   ExternalLinkIcon,
   HeartIcon,
   MoreHorizontalIcon,
@@ -1708,7 +1709,11 @@ export const RequestCard = memo(function RequestCard({
 }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const { owner_name: owner, discord_invite_url: discordInvite } = useAppConfig();
+  const {
+    owner_name: owner,
+    discord_invite_url: discordInvite,
+    discord_configured: discordConfigured,
+  } = useAppConfig();
   const [actionsOpen, setActionsOpen] = useState(false);
   const isDownloading = item.status === "downloading";
   const isIdle = isIdleDownload(item);
@@ -1916,7 +1921,11 @@ export const RequestCard = memo(function RequestCard({
                   onClick={() => navigate("/", { state: { escalate: stuckSummary } })}
                   className="btn btn-filled btn-wrap min-w-[180px] flex-1 px-4"
                 >
-                  <DiscordIcon className="h-4 w-4 shrink-0" />
+                  {discordConfigured ? (
+                    <DiscordIcon className="h-4 w-4 shrink-0" />
+                  ) : (
+                    <SendIcon className="h-4 w-4 shrink-0" />
+                  )}
                   <span>{t("status.stuck.reportInApp", { owner })}</span>
                 </button>
               )}

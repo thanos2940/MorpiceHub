@@ -23,6 +23,7 @@ import {
   ChevronLeft,
   ChevronRight,
   DiscordIcon,
+  SendIcon,
   GuideIcon,
   InfoIcon,
   LinkIcon,
@@ -520,7 +521,11 @@ function InteractiveGuideViewer({
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { t } = useTranslation();
-  const { owner_name: owner, discord_invite_url: discordInviteUrl } = useAppConfig();
+  const {
+    owner_name: owner,
+    discord_invite_url: discordInviteUrl,
+    discord_configured: discordConfigured,
+  } = useAppConfig();
 
   // Derive active platform from URL ?device=... if present and valid
   const deviceParam = searchParams.get("device");
@@ -980,7 +985,11 @@ function InteractiveGuideViewer({
                 className="row row-press"
               >
                 <span className="icon-tile tile-violet">
-                  <DiscordIcon className="h-[18px] w-[18px]" />
+                  {discordConfigured ? (
+                    <DiscordIcon className="h-[18px] w-[18px]" />
+                  ) : (
+                    <SendIcon className="h-[18px] w-[18px]" />
+                  )}
                 </span>
                 <span className="min-w-0 flex-1 text-body text-label">
                   {t("guides.notifyOwner", { owner })}

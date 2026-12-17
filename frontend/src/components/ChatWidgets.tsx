@@ -42,6 +42,7 @@ import {
   ChevronRight,
   ChevronUp,
   DiscordIcon,
+  SendIcon,
   DownloadIcon,
   ExternalLinkIcon,
   HistoryIcon,
@@ -214,7 +215,7 @@ function MediaStatusWidget({
   disabled: boolean;
 }) {
   const { t, i18n } = useTranslation();
-  const { owner_name: ownerName } = useAppConfig();
+  const { owner_name: ownerName, discord_configured: discordConfigured } = useAppConfig();
   const getStuckCopy = useStuckCopy();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
 
@@ -342,7 +343,11 @@ function MediaStatusWidget({
               aria-label={`${t("chat.widgets.notifyOwner", { owner: ownerName })} — ${widget.title}`}
               className="btn btn-sm btn-gray mt-2.5 gap-1.5"
             >
-              <DiscordIcon className="h-3.5 w-3.5 shrink-0" />
+              {discordConfigured ? (
+                <DiscordIcon className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <SendIcon className="h-3.5 w-3.5 shrink-0" />
+              )}
               <span>{t("chat.widgets.notifyOwner", { owner: ownerName })}</span>
             </button>
           )}
@@ -665,7 +670,7 @@ function DownloadsWidget({
   disabled: boolean;
 }) {
   const { t, i18n } = useTranslation();
-  const { owner_name: ownerName } = useAppConfig();
+  const { owner_name: ownerName, discord_configured: discordConfigured } = useAppConfig();
   const getStuckCopy = useStuckCopy();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
   const totalSpeed = getActiveDownloadSpeed(widget.total_download_speed);
@@ -745,7 +750,11 @@ function DownloadsWidget({
                   aria-label={`${t("chat.widgets.notifyOwner", { owner: ownerName })} — ${item.title}`}
                   className="btn btn-sm btn-gray mt-2.5 gap-1.5"
                 >
-                  <DiscordIcon className="h-3.5 w-3.5 shrink-0" />
+                  {discordConfigured ? (
+                    <DiscordIcon className="h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <SendIcon className="h-3.5 w-3.5 shrink-0" />
+                  )}
                   <span>{t("chat.widgets.notifyOwner", { owner: ownerName })}</span>
                 </button>
               )}
