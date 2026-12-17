@@ -15,6 +15,7 @@ export default function SubtitlesScenes({ scene, lang }: SceneRendererProps) {
   const isEl = lang === "el";
   const tapBadge = isEl ? "Πάτα" : "Tap";
   const selectBadge = isEl ? "Διάλεξε" : "Select";
+  const bestBadge = isEl ? "Ιδανικό" : "BEST";
 
   switch (scene) {
 
@@ -92,7 +93,7 @@ export default function SubtitlesScenes({ scene, lang }: SceneRendererProps) {
           </div>
 
           <div className="my-2 space-y-1.5">
-            <FocusRing rounded="rounded-lg" badge="BEST">
+            <FocusRing rounded="rounded-lg" badge={bestBadge}>
               <div className="flex items-center justify-between rounded-lg bg-[#2D3035] px-2.5 py-2 text-[11px]">
                 <div className="flex min-w-0 items-center gap-2">
                   <PlexGlyph name="check" className="h-3.5 w-3.5 shrink-0 text-[#E5A00D]" />
@@ -109,7 +110,7 @@ export default function SubtitlesScenes({ scene, lang }: SceneRendererProps) {
             <div className="flex items-center justify-between rounded-lg bg-[#232629]/70 px-2.5 py-1.5 text-[10.5px] text-[#8A9099]">
               <span className="truncate">Ελληνικά (Greek · PGS Image)</span>
               <span className="ml-1 shrink-0 rounded bg-rose-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-rose-300">
-                Burn / Lag
+                {isEl ? "Κολλήματα" : "Burn / Lag"}
               </span>
             </div>
 
@@ -322,7 +323,9 @@ export default function SubtitlesScenes({ scene, lang }: SceneRendererProps) {
             </div>
           </div>
           <div className="mx-3 mb-2.5 rounded-lg bg-[#232629] px-2.5 py-1.5 text-center text-[9.5px] text-[#9EA4AE]">
-            Profile Avatar → Settings → Subtitles
+            {isEl
+              ? "Προφίλ → Settings → Subtitles"
+              : "Profile Avatar → Settings → Subtitles"}
           </div>
         </div>
       );

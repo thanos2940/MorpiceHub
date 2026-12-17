@@ -10,14 +10,13 @@ import httpx
 import pytest
 import respx
 from fastapi.testclient import TestClient
-from sqlmodel import Session, select
+from sqlmodel import Session
 
 from app import subtitles, watchdog
 from app.agent import handlers, loop
 from app.agent.gemini import Event, GeminiClient, InteractionResult, breaker
 from app.agent.handlers import ToolContext
 from app.integrations.arr import classify_anime_tag, radarr, sonarr
-from app.integrations.base import IntegrationError
 from app.integrations.discord import discord
 from app.integrations.downloads import get_filtered_download_telemetry, user_can_see_media_download
 from app.integrations.omnisub import omnisub
@@ -1238,3 +1237,298 @@ async def test_gemini_stale_interaction_does_not_trip_breaker_and_run_turn_retri
     monkeypatch.setattr(loop.gemini, "stream", fake_double_stale)
     sse_err = [ev async for ev in loop.run_turn(ToolContext(user=linked_user, session=db), conv2, "Hello")]
     assert sse_err == [{"type": "error", "code": "assistant_error"}]
+
+
+# ===========================================================================
+# 8. Parallel Watchlist Enrichment & Full Plex Cache Warming
+# ===========================================================================
+
+
+@respx.mock
+async def test_enrich_watchlist_items_warms_all_needed_titles_and_runs_concurrently(monkeypatch):
+    import asyncio
+    from app.config import settings
+
+    _enable_radarr(monkeypatch)
+    _enable_sonarr(monkeypatch)
+    monkeypatch.setattr(plex, "base_url", "http://plex.test:32400")
+    monkeypatch.setattr(plex, "token", "plex-tok")
+    monkeypatch.setattr(settings, "plex_machine_id", "machine-xyz")
+
+    # 10 movies in Radarr (indexed) + 1 show in Sonarr (indexed, matched via "series" -> "show")
+    radarr_movies = [
+        {
+            "id": i,
+            "title": f"Indexed Movie {i}",
+            "year": 2020,
+            "tmdbId": 1000 + i,
+            "hasFile": True,
+            "monitored": True,
+            "images": [{"coverType": "poster", "remoteUrl": f"https://img.test/m{i}.jpg"}],
+        }
+        for i in range(1, 11)
+    ]
+    sonarr_shows = [
+        {
+            "id": 50,
+            "title": "Indexed Series",
+            "year": 2022,
+            "tvdbId": 5000,
+            "monitored": True,
+            "statistics": {"episodeFileCount": 8},
+            "images": [{"coverType": "poster", "remoteUrl": "https://img.test/show.jpg"}],
+        }
+    ]
+    respx.get("http://radarr.test:7878/api/v3/movie").respond(json=radarr_movies)
+    respx.get("http://sonarr.test:8989/api/v3/series").respond(json=sonarr_shows)
+
+    # Track Plex search HTTP calls and concurrency
+    plex_calls: list[str] = []
+    in_flight = 0
+    max_in_flight = 0
+
+    async def _plex_search(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight, max_in_flight
+        query = request.url.params.get("query", "")
+        plex_calls.append(query)
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        await asyncio.sleep(0.02)
+        in_flight -= 1
+
+        if query.startswith("Indexed Movie "):
+            num = query.split()[-1]
+            return httpx.Response(
+                200,
+                json={
+                    "MediaContainer": {
+                        "Metadata": [{"title": query, "type": "movie", "year": 2020, "ratingKey": f"rk-m-{num}"}]
+                    }
+                },
+            )
+        if query == "Indexed Series":
+            return httpx.Response(
+                200,
+                json={
+                    "MediaContainer": {
+                        "Metadata": [{"title": "Indexed Series", "type": "show", "year": 2022, "ratingKey": "rk-show"}]
+                    }
+                },
+            )
+        if query == "Late Plex Hit":
+            return httpx.Response(
+                200,
+                json={
+                    "MediaContainer": {
+                        "Metadata": [{"title": "Late Plex Hit", "type": "movie", "year": 2024, "ratingKey": "rk-late"}]
+                    }
+                },
+            )
+        return httpx.Response(200, json={"MediaContainer": {"Metadata": []}})
+
+    respx.get("http://plex.test:32400/search").mock(side_effect=_plex_search)
+
+    # Build >25 items mixing indexed, padded, "series", duplicates, and unindexed items past index 25
+    raw_items: list[dict] = []
+    for i in range(1, 11):
+        # Pad some indexed movie titles to verify .strip() avoids cache misses
+        title_str = f"  Indexed Movie {i}  " if i % 2 == 0 else f"Indexed Movie {i}"
+        raw_items.append(
+            {
+                "title": title_str,
+                "year": 2020,
+                "media_type": "movie",
+                "rating_key": f"wl-m-{i}",
+                "status": "pending",
+            }
+        )
+    raw_items.append(
+        {
+            "title": "  Indexed Series  ",
+            "year": 2022,
+            "media_type": "series",
+            "rating_key": "wl-series",
+            "status": "watchlisted",
+        }
+    )
+    # 16 unindexed missing items to push subsequent items past index 25
+    for i in range(1, 17):
+        raw_items.append(
+            {
+                "title": f"Unindexed Missing {i}",
+                "year": 2023,
+                "media_type": "movie",
+                "rating_key": f"wl-miss-{i}",
+                "status": "watchlisted",
+            }
+        )
+    # Items past index 25 (indices 27, 28, 29): padded Plex-only hit, duplicate of indexed movie, blank title
+    raw_items.append(
+        {
+            "title": "  Late Plex Hit  ",
+            "year": 2024,
+            "media_type": "movie",
+            "rating_key": "wl-late",
+            "status": "watchlisted",
+        }
+    )
+    raw_items.append(
+        {
+            "title": "Indexed Movie 2",
+            "year": 2020,
+            "media_type": "movie",
+            "rating_key": "wl-dup",
+            "thumb": "https://custom.test/dup.jpg",
+            "status": "quota_exceeded",
+        }
+    )
+    raw_items.append({"title": "   ", "year": None, "media_type": None, "rating_key": None})
+
+    assert len(raw_items) == 30
+
+    enriched = await handlers._enrich_watchlist_items(raw_items)
+
+    # Order and length preserved
+    assert len(enriched) == 30
+    assert enriched[0]["title"] == "Indexed Movie 1"
+    assert enriched[1]["title"] == "Indexed Movie 2"
+    assert enriched[1]["on_server"] is True
+    assert enriched[1]["status"] == "available"
+    assert enriched[1]["thumb"] == "https://img.test/m2.jpg"
+    assert enriched[1]["plex_url"] is not None and "rk-m-2" in enriched[1]["plex_url"]
+
+    # "series" normalized to "show" and matched in Sonarr + Plex URL resolved
+    assert enriched[10]["title"] == "Indexed Series"
+    assert enriched[10]["media_type"] == "show"
+    assert enriched[10]["on_server"] is True
+    assert enriched[10]["status"] == "available"
+    assert enriched[10]["thumb"] == "https://img.test/show.jpg"
+    assert enriched[10]["plex_url"] is not None and "rk-show" in enriched[10]["plex_url"]
+
+    # Unindexed item past index 25 found via Plex search and promoted to available
+    assert enriched[27]["title"] == "Late Plex Hit"
+    assert enriched[27]["on_server"] is True
+    assert enriched[27]["status"] == "available"
+    assert enriched[27]["plex_url"] is not None and "rk-late" in enriched[27]["plex_url"]
+
+    # Duplicate normalized title keeps custom thumb and non-promoted quota_exceeded status
+    assert enriched[28]["title"] == "Indexed Movie 2"
+    assert enriched[28]["on_server"] is True
+    assert enriched[28]["status"] == "quota_exceeded"
+    assert enriched[28]["thumb"] == "https://custom.test/dup.jpg"
+
+    # Whitespace-only title becomes "Unknown" without hitting Plex
+    assert enriched[29]["title"] == "Unknown"
+    assert enriched[29]["media_type"] == "movie"
+    assert enriched[29]["on_server"] is False
+    assert enriched[29]["plex_url"] is None
+
+    # Every unique normalized title searched at most once (no padded cache misses, no duplicates)
+    assert len(plex_calls) == len(set(plex_calls)) == 28
+    assert all(q == q.strip() and q != "" for q in plex_calls)
+    assert "Late Plex Hit" in plex_calls
+    assert "Indexed Series" in plex_calls
+    # Bounded parallel execution (>1 concurrent, <=6 semaphore limit)
+    assert 2 <= max_in_flight <= 6
+
+
+@respx.mock
+async def test_enrich_watchlist_items_skips_indexed_plex_warm_when_machine_id_unset(monkeypatch):
+    from app.config import settings
+
+    _enable_radarr(monkeypatch)
+    monkeypatch.setattr(plex, "base_url", "http://plex.test:32400")
+    monkeypatch.setattr(plex, "token", "plex-tok")
+    monkeypatch.setattr(settings, "plex_machine_id", "")
+
+    respx.get("http://radarr.test:7878/api/v3/movie").respond(
+        json=[{"id": 1, "title": "Radarr Film", "year": 2021, "tmdbId": 101, "hasFile": True, "monitored": True}]
+    )
+
+    plex_queries: list[str] = []
+
+    def _plex_search(request: httpx.Request) -> httpx.Response:
+        q = request.url.params.get("query", "")
+        plex_queries.append(q)
+        if q == "Late Unindexed":
+            return httpx.Response(
+                200,
+                json={"MediaContainer": {"Metadata": [{"title": "Late Unindexed", "type": "movie", "year": 2024, "ratingKey": "rk-u"}]}},
+            )
+        return httpx.Response(200, json={"MediaContainer": {"Metadata": []}})
+
+    respx.get("http://plex.test:32400/search").mock(side_effect=_plex_search)
+
+    raw_items = [
+        {"title": "  Radarr Film  ", "year": 2021, "media_type": "movie", "rating_key": "rk-r"},
+        *[
+            {"title": f"Missing {i}", "year": 2023, "media_type": "movie", "rating_key": f"rk-{i}"}
+            for i in range(1, 27)
+        ],
+        {"title": "Late Unindexed", "year": 2024, "media_type": "movie", "rating_key": "rk-late"},
+    ]
+
+    enriched = await handlers._enrich_watchlist_items(raw_items)
+    assert len(enriched) == 28
+    # Radarr-indexed title was NOT searched in Plex and has plex_url=None
+    assert "Radarr Film" not in plex_queries
+    assert enriched[0]["on_server"] is True
+    assert enriched[0]["plex_url"] is None
+    # Unindexed item past index 25 was still checked via Plex, with plex_url=None
+    assert "Late Unindexed" in plex_queries
+    assert enriched[-1]["on_server"] is True
+    assert enriched[-1]["plex_url"] is None
+
+
+@respx.mock
+async def test_enrich_watchlist_items_concurrent_fallback_and_exception_isolation(monkeypatch):
+    import asyncio
+    from app.config import settings
+    from app.routers import requests as req_mod
+
+    monkeypatch.setattr(plex, "base_url", "http://plex.test:32400")
+    monkeypatch.setattr(plex, "token", "plex-tok")
+    monkeypatch.setattr(settings, "plex_machine_id", "machine-xyz")
+
+    # Simulate warm_plex_lookups failing transiently so enrichment phase runs cold lookups
+    async def _failing_warm(_titles):
+        raise RuntimeError("warm failed")
+
+    monkeypatch.setattr(req_mod, "warm_plex_lookups", _failing_warm)
+
+    in_flight = 0
+    max_in_flight = 0
+
+    async def _plex_search(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight, max_in_flight
+        q = request.url.params.get("query", "")
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        await asyncio.sleep(0.02)
+        in_flight -= 1
+        if q == "Boom Film":
+            return httpx.Response(500, text="server error")
+        return httpx.Response(
+            200,
+            json={"MediaContainer": {"Metadata": [{"title": q, "type": "movie", "year": 2024, "ratingKey": f"rk-{q}"}]}},
+        )
+
+    respx.get("http://plex.test:32400/search").mock(side_effect=_plex_search)
+
+    raw_items = [
+        {"title": f"Cold Film {i}", "year": 2024, "media_type": "movie", "rating_key": f"wl-{i}"}
+        for i in range(1, 10)
+    ]
+    raw_items.insert(4, {"title": "Boom Film", "year": 2024, "media_type": "movie", "rating_key": "wl-boom"})
+
+    enriched = await handlers._enrich_watchlist_items(raw_items)
+    assert len(enriched) == 10
+    assert [it["title"] for it in enriched] == [it["title"] for it in raw_items]
+    # Failed item is isolated cleanly
+    assert enriched[4]["title"] == "Boom Film"
+    assert enriched[4]["on_server"] is False
+    assert enriched[4]["plex_url"] is None
+    # Healthy items resolved concurrently (bounded to <= 6)
+    assert all(enriched[i]["on_server"] is True for i in range(10) if i != 4)
+    assert 2 <= max_in_flight <= 6
+

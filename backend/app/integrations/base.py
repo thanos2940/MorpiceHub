@@ -20,7 +20,7 @@ import re
 import threading
 import time
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, TypeVar
 
 import httpx
@@ -223,6 +223,15 @@ async def close_http_client() -> None:
 
 
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b", re.IGNORECASE)
+_RETRY_IN_RE = re.compile(r"\bretry\s+in\s+(\d+)s\b", re.IGNORECASE)
+
+
+def _format_breaker_open_public_message(service: str, retry_after: int) -> str:
+    """Safe client-facing message when a service's circuit breaker is open."""
+    retry_s = max(0, int(retry_after))
+    if retry_s > 0:
+        return f"[{service}] temporarily unavailable (retry in {retry_s}s)"
+    return f"[{service}] temporarily unavailable; please retry shortly"
 
 
 def _build_public_message(
@@ -231,9 +240,15 @@ def _build_public_message(
     status_code: int | None,
 ) -> str:
     """Derive a safe client-facing error message with no upstream body or URL."""
+    lowered = sanitized_message.lower()
+    if "maintenance" in lowered:
+        return f"[{service}] in maintenance mode"
     if status_code is not None:
         return f"[{service}] HTTP {status_code}"
-    lowered = sanitized_message.lower()
+    if "circuit breaker open" in lowered:
+        retry_match = _RETRY_IN_RE.search(sanitized_message)
+        retry_s = int(retry_match.group(1)) if retry_match else 0
+        return _format_breaker_open_public_message(service, retry_s)
     if "not configured" in lowered:
         return f"[{service}] not configured"
     if "timed out" in lowered or "timeout" in lowered:
@@ -385,6 +400,29 @@ class CircuitBreaker:
         if self.opened_at is None:
             return 0
         return max(0, int(self.cooldown - (time.monotonic() - self.opened_at)))
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return structured telemetry for diagnostics endpoints."""
+        return {
+            "state": self.state,
+            "failures": self.failures,
+            "threshold": self.threshold,
+            "retry_after_seconds": self.retry_after(),
+        }
+
+
+class CircuitBreakerOpenError(IntegrationError):
+    """Raised when a service client's circuit breaker rejects a call during cooldown."""
+
+    def __init__(self, service: str, retry_after: int = 0):
+        self.retry_after = max(0, int(retry_after))
+        super().__init__(
+            service,
+            f"circuit breaker open (retry in {self.retry_after}s)",
+            public_message=_format_breaker_open_public_message(service, self.retry_after),
+        )
+
+
 class ServiceMaintenanceError(IntegrationError):
     """Raised when an integration is paused in maintenance mode by an admin."""
 
@@ -393,8 +431,24 @@ class ServiceMaintenanceError(IntegrationError):
         service: str,
         message: str = "service is in maintenance mode",
         status_code: int | None = 503,
+        *,
+        public_message: str | None = None,
     ):
-        super().__init__(service, message, status_code=status_code)
+        super().__init__(
+            service,
+            message,
+            status_code=status_code,
+            public_message=public_message or f"[{service}] in maintenance mode",
+        )
+
+
+def format_service_unavailable_reason(service_label: str, exc: IntegrationError) -> str:
+    """Return a safe, user-facing unavailable reason classified by failure type."""
+    if isinstance(exc, ServiceMaintenanceError):
+        return f"{service_label} is in maintenance mode"
+    if exc.status_code in {401, 403}:
+        return f"{service_label} authentication failed"
+    return f"{service_label} is not responding"
 
 
 T = TypeVar("T")
@@ -403,6 +457,8 @@ T = TypeVar("T")
 def async_ttl_cache(
     ttl: int,
     maxsize: int = 256,
+    *,
+    cache_none: bool = True,
 ) -> Callable[[Callable[..., Awaitable[T]]], Callable[..., Awaitable[T]]]:
     """TTL cache for async methods.
 
@@ -415,9 +471,14 @@ def async_ttl_cache(
         inflight: dict[str, asyncio.Task] = {}
 
         def make_key(args: tuple, kwargs: dict) -> str:
-            # Include client name/type so distinct clients (e.g. radarr vs sonarr) don't collide.
-            client_id = getattr(args[0], "name", type(args[0]).__name__) if args else ""
-            payload = json.dumps([client_id, args[1:], sorted(kwargs.items())], default=str)
+            # Include client name/type for bound ServiceClient methods (e.g. radarr vs sonarr)
+            # without discarding args[0] on standalone cached functions.
+            if args and isinstance(args[0], ServiceClient):
+                client_id = getattr(args[0], "name", type(args[0]).__name__)
+                key_args: Any = [client_id, args[1:]]
+            else:
+                key_args = args
+            payload = json.dumps([key_args, sorted(kwargs.items())], default=str)
             return hashlib.sha256(payload.encode()).hexdigest()
 
         @functools.wraps(func)
@@ -440,10 +501,11 @@ def async_ttl_cache(
             finally:
                 inflight.pop(key, None)
 
-            entries[key] = (time.monotonic(), result)
-            if len(entries) > maxsize:
-                oldest = min(entries, key=lambda k: entries[k][0])
-                entries.pop(oldest, None)
+            if cache_none or result is not None:
+                entries[key] = (time.monotonic(), result)
+                if len(entries) > maxsize:
+                    oldest = min(entries, key=lambda k: entries[k][0])
+                    entries.pop(oldest, None)
             return result
 
         def cache_get(*args, **kwargs) -> Any:
@@ -453,12 +515,18 @@ def async_ttl_cache(
                 return hit[1]
             return None
 
+        def cache_has(*args, **kwargs) -> bool:
+            key = make_key(args, kwargs)
+            hit = entries.get(key)
+            return hit is not None and time.monotonic() - hit[0] < ttl
+
         def cache_set(value: Any, *args, **kwargs) -> None:
             key = make_key(args, kwargs)
             entries[key] = (time.monotonic(), value)
 
         wrapper.cache_clear = entries.clear  # type: ignore[attr-defined]
         wrapper.cache_get = cache_get  # type: ignore[attr-defined]
+        wrapper.cache_has = cache_has  # type: ignore[attr-defined]
         wrapper.cache_set = cache_set  # type: ignore[attr-defined]
         return wrapper
 
@@ -498,10 +566,7 @@ class ServiceClient:
 
     def _breaker_open_error(self, retry_after: int) -> IntegrationError:
         """The error raised when this client's circuit breaker rejects a call."""
-        return IntegrationError(
-            self.name,
-            f"circuit breaker open (retry in {retry_after}s)",
-        )
+        return CircuitBreakerOpenError(self.name, retry_after)
 
     async def _send(
         self,
@@ -604,7 +669,7 @@ class ServiceClient:
 
     async def probe(self) -> dict[str, Any]:
         """Structured reachability probe for diagnostics. Never raises."""
-        checked_at = datetime.now(timezone.utc).isoformat()
+        checked_at = datetime.now(UTC).isoformat()
         maintenance = is_service_in_maintenance(self.name)
 
         if not self.configured:
@@ -615,7 +680,9 @@ class ServiceClient:
                 "latency_ms": None,
                 "status_code": None,
                 "error": None,
+                "error_code": None,
                 "checked_at": checked_at,
+                "circuit_breaker": self.breaker.snapshot(),
             }
 
         if maintenance:
@@ -626,7 +693,9 @@ class ServiceClient:
                 "latency_ms": 0,
                 "status_code": 503,
                 "error": "Service is in maintenance mode",
+                "error_code": "maintenance_mode",
                 "checked_at": checked_at,
+                "circuit_breaker": self.breaker.snapshot(),
             }
 
         started = time.perf_counter()
@@ -640,27 +709,41 @@ class ServiceClient:
                 "latency_ms": latency_ms,
                 "status_code": 200,
                 "error": None,
+                "error_code": None,
                 "checked_at": checked_at,
+                "circuit_breaker": self.breaker.snapshot(),
             }
         except Exception as exc:  # noqa: BLE001 - status reporting must not fail
             latency_ms = max(0, round((time.perf_counter() - started) * 1000))
             status_code = exc.status_code if isinstance(exc, IntegrationError) else None
             sanitized = sanitize_error_message(exc)
+            in_maintenance = is_service_in_maintenance(self.name) or isinstance(
+                exc, ServiceMaintenanceError
+            )
+            if in_maintenance:
+                error_code = "maintenance_mode"
+            elif status_code is not None:
+                error_code = "http_error"
+            else:
+                error_code = "unreachable"
             log.warning(
-                "%s health probe failed (status=%s, latency_ms=%s): %s",
+                "%s health probe failed (status=%s, error_code=%s, latency_ms=%s): %s",
                 self.name,
                 status_code,
+                error_code,
                 latency_ms,
                 sanitized,
             )
             return {
                 "configured": True,
                 "reachable": False,
-                "maintenance": is_service_in_maintenance(self.name),
+                "maintenance": in_maintenance,
                 "latency_ms": latency_ms,
                 "status_code": status_code,
                 "error": sanitized,
+                "error_code": error_code,
                 "checked_at": checked_at,
+                "circuit_breaker": self.breaker.snapshot(),
             }
 
     async def ping(self) -> bool:

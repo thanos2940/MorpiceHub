@@ -5,15 +5,15 @@ state via ``previous_interaction_id``; we keep our own transcript copy only so
 history renders instantly and the UI doesn't depend on Google retaining it.
 """
 
-from datetime import datetime, timezone
-from enum import Enum
+from datetime import UTC, datetime
+from enum import StrEnum
 
 from sqlalchemy import Index
 from sqlmodel import Field, SQLModel
 
 
 def utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def ensure_utc(value: datetime) -> datetime:
@@ -24,21 +24,21 @@ def ensure_utc(value: datetime) -> datetime:
     `utcnow()` raises, and `.isoformat()` emits a bare timestamp that browsers
     interpret as local time.
     """
-    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
 
-class Role(str, Enum):
+class Role(StrEnum):
     USER = "user"
     ADMIN = "admin"
 
 
-class MessageRole(str, Enum):
+class MessageRole(StrEnum):
     USER = "user"
     ASSISTANT = "assistant"
     SYSTEM = "system"
 
 
-class EscalationStatus(str, Enum):
+class EscalationStatus(StrEnum):
     OPEN = "open"
     ACKNOWLEDGED = "acknowledged"
     RESOLVED = "resolved"
@@ -81,6 +81,8 @@ class Conversation(SQLModel, table=True):
 
     # Last interaction id returned by Gemini; chains the next turn's context.
     gemini_interaction_id: str | None = None
+    # Model that created gemini_interaction_id; keeps failover sticky across rounds/turns.
+    gemini_interaction_model: str | None = None
     # Bounded JSON list of compact confirmation/cancellation outcomes since the last turn.
     pending_deltas_json: str | None = None
 
@@ -125,7 +127,7 @@ class Escalation(SQLModel, table=True):
     summary: str
     # Snapshot of the user's session diagnostics at escalation time.
     context_json: str | None = None
-    status: EscalationStatus = Field(default=EscalationStatus.OPEN)
+    status: EscalationStatus = Field(default=EscalationStatus.OPEN, index=True)
     admin_reply: str | None = None
     replied_at: datetime | None = None
 

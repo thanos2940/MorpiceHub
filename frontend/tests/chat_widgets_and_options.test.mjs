@@ -9,9 +9,15 @@ const server = await createServer({
   appType: "custom",
   logLevel: "silent",
 });
-const { isGreekSubtitleTrack, parseOptions, stripDiacritics } = await server.ssrLoadModule(
-  "./src/utils/media.ts",
-);
+const {
+  getActiveDownloadSpeed,
+  humanEtaLabel,
+  isGreekSubtitleTrack,
+  isIdleDownloadSpeed,
+  isIdleDownloadState,
+  parseOptions,
+  stripDiacritics,
+} = await server.ssrLoadModule("./src/utils/media.ts");
 const { classifyOptionIntent, isOtherOption, matchesOwnerOption, resolveEscalationPrompt } =
   await server.ssrLoadModule("./src/utils/chatOptions.ts");
 const {
@@ -273,4 +279,103 @@ test("sliceWidgetItems previews up to 8 items and expands all items when toggled
   assert.equal(expanded.visibleItems.length, 25);
   assert.equal(expanded.hiddenCount, 0);
   assert.equal(expanded.hasOverflow, true);
+});
+
+test("humanEtaLabel parses unit suffixes and .NET TimeSpan strings in en and el locales", () => {
+  // Unit-suffixed countdowns (qBittorrent)
+  assert.equal(humanEtaLabel("45s", "en"), "almost done");
+  assert.equal(humanEtaLabel("45s", "el"), "σχεδόν έτοιμο");
+  assert.equal(humanEtaLabel("15m", "en"), "15 min");
+  assert.equal(humanEtaLabel("15m", "el"), "15 λεπτά");
+  assert.equal(humanEtaLabel("1h 10m", "en"), "about 1 hour");
+  assert.equal(humanEtaLabel("1h 10m", "el"), "περίπου 1 ώρα");
+  assert.equal(humanEtaLabel("2d 3h", "en"), "over a day");
+  assert.equal(humanEtaLabel("2d 3h", "el"), "πάνω από μια μέρα");
+
+  // HH:MM:SS TimeSpan values (Radarr / Sonarr)
+  assert.equal(humanEtaLabel("00:00:45", "en"), "almost done");
+  assert.equal(humanEtaLabel("00:00:45", "el"), "σχεδόν έτοιμο");
+  assert.equal(humanEtaLabel("00:15:32", "en"), "16 min");
+  assert.equal(humanEtaLabel("00:15:32", "el"), "16 λεπτά");
+  assert.equal(humanEtaLabel("01:00:00", "en"), "about 1 hour");
+  assert.equal(humanEtaLabel("01:00:00", "el"), "περίπου 1 ώρα");
+  assert.equal(humanEtaLabel("03:15:00", "en"), "about 3 hours");
+  assert.equal(humanEtaLabel("03:15:00", "el"), "περίπου 3 ώρες");
+
+  // d.HH:MM:SS TimeSpan values
+  assert.equal(humanEtaLabel("1.02:30:00", "en"), "over a day");
+  assert.equal(humanEtaLabel("1.02:30:00", "el"), "πάνω από μια μέρα");
+  assert.equal(humanEtaLabel("0.00:20:00", "en"), "20 min");
+  assert.equal(humanEtaLabel("0.00:20:00", "el"), "20 λεπτά");
+
+  // Trailing fractional seconds and surrounding whitespace
+  assert.equal(humanEtaLabel("00:15:32.5000000", "en"), "16 min");
+  assert.equal(humanEtaLabel("00:15:32.5000000", "el"), "16 λεπτά");
+  assert.equal(humanEtaLabel("  1.02:30:00.1234567  ", "en"), "over a day");
+  assert.equal(humanEtaLabel("  15m  ", "en"), "15 min");
+
+  // Zero, negative, out-of-range, and invalid inputs
+  assert.equal(humanEtaLabel(null, "en"), null);
+  assert.equal(humanEtaLabel("", "en"), null);
+  assert.equal(humanEtaLabel("   ", "en"), null);
+  assert.equal(humanEtaLabel("unknown", "en"), null);
+  assert.equal(humanEtaLabel("UNKNOWN", "el"), null);
+  assert.equal(humanEtaLabel("00:00:00", "en"), null);
+  assert.equal(humanEtaLabel("00:00:00.0000000", "el"), null);
+  assert.equal(humanEtaLabel("-00:15:32", "en"), null);
+  assert.equal(humanEtaLabel("-1.02:30:00", "el"), null);
+  assert.equal(humanEtaLabel("00:60:00", "en"), null);
+  assert.equal(humanEtaLabel("00:15:60", "en"), null);
+  assert.equal(humanEtaLabel("00:ab:10", "en"), null);
+  assert.equal(humanEtaLabel("00:15:32s", "en"), null);
+  assert.equal(humanEtaLabel("not-an-eta", "en"), null);
+});
+
+test("isIdleDownloadSpeed treats zero, negative, empty, null, and invalid speeds as idle", () => {
+  assert.equal(isIdleDownloadSpeed("0 B/s"), true);
+  assert.equal(isIdleDownloadSpeed("0.0 KB/s"), true);
+  assert.equal(isIdleDownloadSpeed("0.00 MB/s"), true);
+  assert.equal(isIdleDownloadSpeed("  0 B/s  "), true);
+  assert.equal(isIdleDownloadSpeed("-1.5 KB/s"), true);
+  assert.equal(isIdleDownloadSpeed(0), true);
+  assert.equal(isIdleDownloadSpeed(-10), true);
+  assert.equal(isIdleDownloadSpeed(Number.NaN), true);
+  assert.equal(isIdleDownloadSpeed(null), true);
+  assert.equal(isIdleDownloadSpeed(undefined), true);
+  assert.equal(isIdleDownloadSpeed(""), true);
+  assert.equal(isIdleDownloadSpeed("   "), true);
+
+  assert.equal(isIdleDownloadSpeed("1 B/s"), false);
+  assert.equal(isIdleDownloadSpeed("0.5 MB/s"), false);
+  assert.equal(isIdleDownloadSpeed("  12.4 MB/s  "), false);
+  assert.equal(isIdleDownloadSpeed(512), false);
+});
+
+test("getActiveDownloadSpeed returns trimmed positive speeds and null for zero or missing values", () => {
+  assert.equal(getActiveDownloadSpeed("0 B/s"), null);
+  assert.equal(getActiveDownloadSpeed("0.0 KB/s"), null);
+  assert.equal(getActiveDownloadSpeed("   "), null);
+  assert.equal(getActiveDownloadSpeed(0), null);
+  assert.equal(getActiveDownloadSpeed(null), null);
+  assert.equal(getActiveDownloadSpeed(undefined), null);
+
+  assert.equal(getActiveDownloadSpeed("4.2 MB/s"), "4.2 MB/s");
+  assert.equal(getActiveDownloadSpeed("  850 KB/s  "), "850 KB/s");
+});
+
+test("isIdleDownloadState detects 0% non-stuck idle downloads without overriding stuck or mid-transfer states", () => {
+  assert.equal(isIdleDownloadState({ progress: 0, speed: "0 B/s", stuck: false }), true);
+  assert.equal(isIdleDownloadState({ progress: 0, speed: "0.0 KB/s" }), true);
+  assert.equal(isIdleDownloadState({ progress: 0, speed: 0, stuck: false }), true);
+  assert.equal(isIdleDownloadState({ progress: 0, speed: null, stuck: false }), true);
+
+  // Stuck downloads at 0% must keep the stuck badge instead of switching to idle
+  assert.equal(isIdleDownloadState({ progress: 0, speed: "0 B/s", stuck: true }), false);
+
+  // Stalled mid-transfer downloads (progress > 0) are not idle
+  assert.equal(isIdleDownloadState({ progress: 25, speed: "0 B/s", stuck: false }), false);
+
+  // Actively transferring downloads are not idle even at 0%
+  assert.equal(isIdleDownloadState({ progress: 0, speed: "1.2 MB/s", stuck: false }), false);
+  assert.equal(isIdleDownloadState({ progress: 42, speed: "5.8 MB/s", stuck: false }), false);
 });

@@ -225,3 +225,194 @@ async def test_get_filtered_download_telemetry_empty_queue_preserves_qb_error_st
     assert "qbittorrent" in telemetry["degraded"]
     assert torrents_spy.await_count == 0
 
+
+@pytest.mark.asyncio
+async def test_get_filtered_download_telemetry_scopes_by_hash_when_all_records_have_download_id(
+    viewer, monkeypatch
+):
+    """When every authorized record has a downloadId, send ?hashes=... and never fetch unfiltered list."""
+    from unittest.mock import AsyncMock
+
+    import httpx
+    import respx
+
+    from app.integrations import downloads as dl_mod
+    from app.integrations.arr import radarr, sonarr
+    from app.integrations.qbittorrent import qbittorrent
+
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb-scoped:8080")
+    monkeypatch.setattr(qbittorrent, "username", None)
+    monkeypatch.setattr(qbittorrent, "_sid", None)
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-scoped:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr-scoped:8989")
+    monkeypatch.setattr(sonarr, "api_key", "sonarr-key")
+    qbittorrent.get_torrents.cache_clear()
+    qbittorrent.get_transfer_info.cache_clear()
+
+    unfiltered_spy = AsyncMock(side_effect=AssertionError("get_all_torrents_summary must not be called"))
+    monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", unfiltered_spy)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", AsyncMock(return_value={3}))
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", AsyncMock(return_value={3}))
+    monkeypatch.setattr(
+        radarr,
+        "get_queue",
+        AsyncMock(
+            return_value=[
+                {
+                    "id": 1,
+                    "title": "Dune.Part.Two.2024.2160p",
+                    "downloadId": "AAA111",
+                    "status": "downloading",
+                    "movie": {"id": 10, "title": "Dune: Part Two", "year": 2024, "tags": [3]},
+                },
+                {
+                    "id": 2,
+                    "title": "Other.Users.Film.2024",
+                    "downloadId": "OTHER999",
+                    "status": "downloading",
+                    "movie": {"id": 11, "title": "Other Users Film", "year": 2024, "tags": [9]},
+                },
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        sonarr,
+        "get_queue",
+        AsyncMock(
+            return_value=[
+                {
+                    "id": 21,
+                    "title": "Severance.S02E01.1080p",
+                    "downloadId": "BBB222",
+                    "status": "downloading",
+                    "series": {"id": 8, "title": "Severance", "year": 2022, "tags": [3]},
+                    "episode": {"id": 88, "seasonNumber": 2, "episodeNumber": 1},
+                }
+            ]
+        ),
+    )
+
+    requested_params: list[dict[str, str]] = []
+
+    def _torrents_responder(request):
+        params = dict(request.url.params)
+        requested_params.append(params)
+        assert "hashes" in params, "Unfiltered /api/v2/torrents/info call is forbidden"
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "hash": "aaa111",
+                    "name": "Dune.Part.Two.2024.2160p",
+                    "progress": 0.5,
+                    "dlspeed": 1048576,
+                    "upspeed": 0,
+                    "eta": 120,
+                    "state": "downloading",
+                    "size": 2000000,
+                    "downloaded": 1000000,
+                },
+                {
+                    "hash": "bbb222",
+                    "name": "Severance.S02E01.1080p",
+                    "progress": 0.25,
+                    "dlspeed": 524288,
+                    "upspeed": 0,
+                    "eta": 240,
+                    "state": "downloading",
+                    "size": 1000000,
+                    "downloaded": 250000,
+                },
+            ],
+        )
+
+    with respx.mock:
+        respx.get("http://qb-scoped:8080/api/v2/transfer/info").respond(
+            status_code=200,
+            json={"connection_status": "connected", "dl_info_speed": 1572864, "up_info_speed": 0},
+        )
+        respx.get("http://qb-scoped:8080/api/v2/torrents/info").mock(side_effect=_torrents_responder)
+
+        telemetry = await dl_mod.get_filtered_download_telemetry(viewer)
+
+    assert telemetry["available"] is True
+    assert telemetry["active_count"] == 2
+    assert unfiltered_spy.await_count == 0
+    assert requested_params == [{"hashes": "aaa111|bbb222"}]
+
+
+@pytest.mark.asyncio
+async def test_get_filtered_download_telemetry_falls_back_when_record_lacks_download_id(
+    viewer, monkeypatch
+):
+    """When any authorized record lacks downloadId, fall back to get_all_torrents_summary for title matching."""
+    from unittest.mock import AsyncMock
+
+    import respx
+
+    from app.integrations import downloads as dl_mod
+    from app.integrations.arr import radarr, sonarr
+    from app.integrations.qbittorrent import qbittorrent
+
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb-fallback:8080")
+    monkeypatch.setattr(qbittorrent, "username", None)
+    monkeypatch.setattr(qbittorrent, "_sid", None)
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-fallback:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    monkeypatch.setattr(sonarr, "base_url", None)
+    qbittorrent.get_torrents.cache_clear()
+    qbittorrent.get_transfer_info.cache_clear()
+
+    scoped_spy = AsyncMock(side_effect=AssertionError("get_torrents_summary should not be called"))
+    monkeypatch.setattr(qbittorrent, "get_torrents_summary", scoped_spy)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", AsyncMock(return_value={3}))
+    monkeypatch.setattr(
+        radarr,
+        "get_queue",
+        AsyncMock(
+            return_value=[
+                {
+                    "id": 1,
+                    "title": "Dune Part Two",
+                    "downloadId": "",
+                    "status": "downloading",
+                    "movie": {"id": 10, "title": "Dune: Part Two", "year": 2024, "tags": [3]},
+                }
+            ]
+        ),
+    )
+
+    with respx.mock:
+        respx.get("http://qb-fallback:8080/api/v2/transfer/info").respond(
+            status_code=200,
+            json={"connection_status": "connected", "dl_info_speed": 1048576, "up_info_speed": 0},
+        )
+        route = respx.get("http://qb-fallback:8080/api/v2/torrents/info").respond(
+            status_code=200,
+            json=[
+                {
+                    "hash": "dune-hash",
+                    "name": "Dune.Part.Two.2024.2160p.UHD.BluRay.x265-FLUX",
+                    "progress": 0.65,
+                    "dlspeed": 1048576,
+                    "upspeed": 0,
+                    "eta": 180,
+                    "state": "downloading",
+                    "size": 4000000,
+                    "downloaded": 2600000,
+                }
+            ],
+        )
+
+        telemetry = await dl_mod.get_filtered_download_telemetry(viewer)
+
+    assert telemetry["available"] is True
+    assert telemetry["active_count"] == 1
+    assert telemetry["downloads"][0]["hash"] == "dune-hash"
+    assert telemetry["downloads"][0]["progress"] == 65.0
+    assert scoped_spy.await_count == 0
+    assert route.call_count == 1
+    assert "hashes" not in route.calls[0].request.url.params
+
+

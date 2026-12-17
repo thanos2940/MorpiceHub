@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
-import pytest
 import respx
 from sqlmodel import Session
 
@@ -494,7 +493,7 @@ async def test_admin_get_escalations_caps_rows_omits_nulls_and_truncates_text(
     db.commit()
     db.refresh(conv)
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     for i in range(50):
         is_resolved = i % 2 == 0
         esc = Escalation(
@@ -569,10 +568,10 @@ async def test_admin_get_all_quotas_filters_unmetered_and_caps_users(
             }
         )
 
-    async def fake_admin_quotas(_user, _session):
+    async def fake_admin_quotas(_session):
         return {"configured": True, "users": fake_users}
 
-    monkeypatch.setattr("app.routers.admin.admin_quotas", fake_admin_quotas)
+    monkeypatch.setattr("app.services.admin_ops.get_quotas", fake_admin_quotas)
 
     ctx = ToolContext(user=owner, session=db)
     result = await handlers.admin_get_all_quotas(ctx)

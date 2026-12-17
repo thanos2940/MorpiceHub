@@ -11,7 +11,7 @@ Covers:
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlmodel import Session, select
@@ -37,7 +37,6 @@ from app.integrations.tautulli import tautulli
 from app.models import (
     PushSubscription,
     RateLimitEvent,
-    Role,
     SharedMutationAudit,
     User,
     utcnow,
@@ -132,7 +131,7 @@ async def test_quality_coach_respects_threshold_and_30_day_sqlite_cooldown(viewe
     monkeypatch.setattr(tautulli, "base_url", "http://tautulli.test:8181/tautulli")
     monkeypatch.setattr(tautulli, "api_key", "tau-key")
 
-    now = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 28, 12, 0, 0, tzinfo=UTC)
     recent_ts = int((now - timedelta(days=2)).timestamp())
 
     async def fake_history(_uid, length=20):
@@ -177,12 +176,12 @@ async def test_quality_coach_respects_threshold_and_30_day_sqlite_cooldown(viewe
 
 @pytest.mark.asyncio
 async def test_rescue_leaving_soon_chat_tool_and_prompt(viewer: User, db: Session, monkeypatch):
+    monkeypatch.setattr(maintainerr, "base_url", "http://maint.test:6246")
+
     assert "rescue_leaving_soon" in VIEWER_WRITE_TOOLS
     assert "rescue_leaving_soon" in tool_names(viewer)
     assert "rescue_leaving_soon" in PREPARE_HANDLERS
     assert "rescue_leaving_soon" in EXECUTE_HANDLERS
-
-    monkeypatch.setattr(maintainerr, "base_url", "http://maint.test:6246")
 
     async def fake_leaving():
         return [
@@ -238,7 +237,7 @@ async def test_backup_freshness_check_and_sqlite_state_persistence(tmp_path, db:
     monkeypatch.setattr(type(discord), "configured", property(lambda self: True))
 
     status_file = tmp_path / "last_backup_status.json"
-    now_dt = datetime(2026, 11, 28, 10, 0, 0, tzinfo=timezone.utc)
+    now_dt = datetime(2026, 11, 28, 10, 0, 0, tzinfo=UTC)
     now_ts = now_dt.timestamp()
 
     # 1. Fresh healthy backup -> ok, no alert

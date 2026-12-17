@@ -32,6 +32,9 @@
     --color-surface-3: rgb(255 246 236 / 0.13);
     --color-surface-solid: #1d1a18;
     --color-surface-solid-2: #2a2623;
+    --color-surface-bubble: #443026;
+    --color-surface-composer: #1b1816;
+    --color-surface-pill: #231f1c;
     --color-label: #ebe5de;
     --color-label-2: rgb(235 229 222 / 0.70);
     --color-label-3: rgb(235 229 222 / 0.60);
@@ -44,12 +47,21 @@
     --color-accent-active: #c97f50;
     --color-accent-text: #eba676;
     --color-accent-on: #24170f;
+    --color-accent-grad-from: #f0b58a;
+    --color-accent-grad-to: #c9763f;
+    --color-accent-glow: #f0c090;
+    --color-headline-from: #fff5ec;
+    --color-headline-via: #f3c39c;
+    --color-headline-to: #d9a6c4;
+    --color-tangerine: #f27212;
     --color-positive: #92c7a4;
     --color-warning: #dfbb77;
     --color-danger: #e3958f;
+    --color-danger-text: #f0a9a3;
     --color-danger-on: #2a1614;
     --color-info: #96b6dd;
     --color-violet: #b1a7e3;
+    --color-teal: #86c5bf;
     --color-control-thumb: #5a4c41;
     --color-control-knob: #f4efe9;
     --color-control-border: rgb(235 229 222 / 0.45);
@@ -224,7 +236,6 @@
   .animate-fade-down,
   .animate-fade-in,
   .animate-scale-in,
-  .animate-bubble-in,
   .animate-page-in,
   .animate-push-in {
     backface-visibility: hidden;
@@ -399,36 +410,15 @@
     @apply min-h-[44px] px-2 text-accent-text hover:opacity-80 active:opacity-60;
   }
   .btn-destructive {
-    @apply bg-danger/[0.16] text-danger hover:bg-danger/[0.22];
+    @apply bg-danger/[0.16] text-danger-text hover:bg-danger/[0.22];
   }
   .btn-destructive-tinted {
-    @apply bg-danger/[0.12] text-danger hover:bg-danger/[0.18];
-  }
-
-  /* Legacy names, mapped onto the new language so any screen not yet moved
-     over still looks like it belongs. */
-  .btn-primary {
-    @apply btn btn-filled;
-  }
-  .btn-ghost {
-    @apply btn btn-gray;
-  }
-  .btn-quiet {
-    @apply btn bg-transparent text-label-2 hover:bg-fill hover:text-label;
-  }
-  .btn-amber {
-    @apply btn bg-warning/[0.14] text-warning hover:bg-warning/[0.2];
+    @apply bg-danger/[0.12] text-danger-text hover:bg-danger/[0.18];
   }
 
   /* --- Surfaces ---------------------------------------------------------- */
   .card {
     @apply rounded-card bg-surface;
-  }
-  .card-hover {
-    @apply card transition-[transform,background-color] duration-300 hover:bg-surface-2 active:scale-[0.99];
-  }
-  .card-glass {
-    @apply rounded-card material-thick;
   }
 
   /* Glass edge on every card and grouped list: a hairline rim and a lit top
@@ -501,22 +491,15 @@
 
   /* Warm gradient headline. */
   .headline-gradient {
-    background: linear-gradient(120deg, #fff5ec 0%, #f3c39c 55%, #d9a6c4 100%);
+    background: linear-gradient(
+      120deg,
+      var(--color-headline-from) 0%,
+      var(--color-headline-via) 55%,
+      var(--color-headline-to) 100%
+    );
     -webkit-background-clip: text;
     background-clip: text;
     color: transparent;
-  }
-
-  /* A field that is open (focused) glows softly around its gradient rim. */
-  .glow-field {
-    padding: 1px;
-    border-radius: 30px;
-    background: linear-gradient(120deg, rgb(240 181 138 / 0.55), rgb(255 255 255 / 0.1) 40%, rgb(200 160 200 / 0.4));
-    transition: box-shadow 0.6s cubic-bezier(0.22, 1, 0.36, 1), background 0.6s ease;
-  }
-  .glow-field:focus-within {
-    background: linear-gradient(120deg, rgb(240 181 138 / 0.9), rgb(255 255 255 / 0.18) 40%, rgb(200 160 200 / 0.7));
-    box-shadow: 0 0 0 6px rgb(216 140 90 / 0.08), 0 12px 40px -12px rgb(216 140 90 / 0.45);
   }
 
   /* --- Gemini-Live-inspired Chat Composer Aura & Swirling Dots ------------- */
@@ -525,6 +508,30 @@
      static luminous focus/replying cue without spatial movement. */
   .chat-composer-stage {
     position: relative;
+  }
+  .chat-composer-stage::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    border-radius: 29.5px;
+    pointer-events: none;
+    opacity: 0;
+    box-shadow:
+      0 16px 40px -12px rgb(216 140 90 / 0.42),
+      0 8px 28px -10px rgb(150 182 221 / 0.30);
+    transition:
+      opacity 450ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 420ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .chat-composer-stage[data-chat-state="focused"]::after {
+    opacity: 0.65;
+  }
+  .chat-composer-stage[data-chat-state="typing"]::after {
+    opacity: 0.88;
+  }
+  .chat-composer-stage[data-chat-state="replying"]::after {
+    opacity: 1;
   }
 
   .chat-aura-bloom {
@@ -595,55 +602,41 @@
   .chat-composer-shell {
     position: relative;
     z-index: 1;
-    padding: 1.5px;
-    border-radius: 29.5px;
+    padding: 2px;
+    border-radius: 30px;
     overflow: hidden;
     background-color: rgb(255 248 240 / 0.085);
     box-shadow:
       0 12px 32px -12px rgb(0 0 0 / 0.65),
       inset 0 0.5px 0 rgb(255 255 255 / 0.12);
-    transition:
-      transform 420ms cubic-bezier(0.16, 1, 0.3, 1),
-      background-color 350ms ease,
-      box-shadow 450ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: transform 420ms cubic-bezier(0.16, 1, 0.3, 1);
   }
-  .chat-composer-stage[data-chat-state="focused"] .chat-composer-shell {
-    background-color: rgb(235 166 118 / 0.24);
+  /* Crisp 2px outer focus ring (>= 3.0:1 WCAG AA) rendered outside overflow: hidden. */
+  .chat-composer-shell:focus-within,
+  .chat-composer-stage[data-chat-state] .chat-composer-shell:focus-within {
     box-shadow:
-      0 14px 36px -12px rgb(216 140 90 / 0.32),
-      0 6px 24px -10px rgb(177 167 227 / 0.22);
+      0 0 0 2px var(--color-focus-ring),
+      0 0 0 6px rgb(216 140 90 / 0.14),
+      0 14px 36px -12px rgb(216 140 90 / 0.38);
   }
-  .chat-composer-stage[data-chat-state="typing"] .chat-composer-shell {
-    background-color: rgb(235 166 118 / 0.34);
-    box-shadow:
-      0 16px 40px -12px rgb(216 140 90 / 0.42),
-      0 8px 26px -10px rgb(150 182 221 / 0.25);
-  }
-  .chat-composer-stage[data-chat-state="replying"] .chat-composer-shell {
-    background-color: rgb(177 167 227 / 0.28);
-    box-shadow:
-      0 16px 42px -10px rgb(216 140 90 / 0.36),
-      0 8px 30px -10px rgb(150 182 221 / 0.32);
+  .chat-composer-stage[data-chat-state="replying"] .chat-composer-shell:focus-within {
+    background-color: var(--color-focus-ring);
   }
 
   .chat-rim-spinner {
     position: absolute;
-    top: 50%;
-    left: 50%;
-    width: 130%;
-    aspect-ratio: 1;
-    translate: -50% -50%;
+    inset: 0;
+    border-radius: inherit;
     pointer-events: none;
     opacity: 0;
-    background: conic-gradient(
-      from 0deg,
-      rgb(235 166 118 / 0.92) 0deg,
-      rgb(242 114 18 / 0.58) 46deg,
-      rgb(255 248 240 / 0.1) 108deg,
-      rgb(177 167 227 / 0.85) 178deg,
-      rgb(150 182 221 / 0.82) 238deg,
-      rgb(255 248 240 / 0.1) 298deg,
-      rgb(235 166 118 / 0.92) 360deg
+    background: linear-gradient(
+      125deg,
+      rgb(235 166 118 / 0.92) 0%,
+      rgb(242 114 18 / 0.58) 22%,
+      rgb(255 248 240 / 0.14) 44%,
+      rgb(177 167 227 / 0.85) 66%,
+      rgb(150 182 221 / 0.82) 86%,
+      rgb(235 166 118 / 0.85) 100%
     );
     transition: opacity 450ms cubic-bezier(0.22, 1, 0.36, 1);
   }
@@ -717,22 +710,42 @@
     height: 5px;
   }
   .swirl-dot-1 {
-    background: radial-gradient(circle at 35% 35%, #fff5ec, #eba676 58%, #d88c5a);
+    background: radial-gradient(
+      circle at 35% 35%,
+      var(--color-headline-from),
+      var(--color-accent-text) 58%,
+      var(--color-accent)
+    );
     box-shadow: 0 0 10px 1px rgb(235 166 118 / 0.65);
     transform: translate3d(-13px, 0, 0);
   }
   .swirl-dot-2 {
-    background: radial-gradient(circle at 35% 35%, #ffeedb, #f27212 62%, #c95a10);
+    background: radial-gradient(
+      circle at 35% 35%,
+      color-mix(in srgb, var(--color-tangerine) 16%, white),
+      var(--color-tangerine) 62%,
+      color-mix(in srgb, var(--color-tangerine) 82%, black)
+    );
     box-shadow: 0 0 10px 1px rgb(242 114 18 / 0.55);
     transform: translate3d(-4.5px, 0, 0);
   }
   .swirl-dot-3 {
-    background: radial-gradient(circle at 35% 35%, #f4f1ff, #b1a7e3 60%, #8e82cc);
+    background: radial-gradient(
+      circle at 35% 35%,
+      color-mix(in srgb, var(--color-violet) 16%, white),
+      var(--color-violet) 60%,
+      color-mix(in srgb, var(--color-violet) 80%, black)
+    );
     box-shadow: 0 0 10px 1px rgb(177 167 227 / 0.65);
     transform: translate3d(4.5px, 0, 0);
   }
   .swirl-dot-4 {
-    background: radial-gradient(circle at 35% 35%, #eef6ff, #96b6dd 60%, #6d95c7);
+    background: radial-gradient(
+      circle at 35% 35%,
+      color-mix(in srgb, var(--color-info) 16%, white),
+      var(--color-info) 60%,
+      color-mix(in srgb, var(--color-info) 78%, black)
+    );
     box-shadow: 0 0 10px 1px rgb(150 182 221 / 0.6);
     transform: translate3d(13px, 0, 0);
   }
@@ -744,7 +757,7 @@
   .chat-thinking-pill {
     position: relative;
     overflow: hidden;
-    background: rgb(255 246 236 / 0.06);
+    background: var(--color-surface-pill);
     box-shadow:
       inset 0 0 0 1px rgb(255 248 240 / 0.09),
       inset 0 1px 0 rgb(255 255 255 / 0.09),
@@ -764,13 +777,16 @@
   }
 
   @media (prefers-reduced-motion: no-preference) {
-    .chat-composer-stage[data-chat-state="focused"] .chat-composer-shell {
+    .chat-composer-stage[data-chat-state="focused"] .chat-composer-shell,
+    .chat-composer-stage[data-chat-state="focused"]::after {
       transform: translate3d(0, -2px, 0);
     }
-    .chat-composer-stage[data-chat-state="typing"] .chat-composer-shell {
+    .chat-composer-stage[data-chat-state="typing"] .chat-composer-shell,
+    .chat-composer-stage[data-chat-state="typing"]::after {
       transform: translate3d(0, -2.5px, 0);
     }
-    .chat-composer-stage[data-chat-state="replying"] .chat-composer-shell {
+    .chat-composer-stage[data-chat-state="replying"] .chat-composer-shell,
+    .chat-composer-stage[data-chat-state="replying"]::after {
       transform: translate3d(0, -1.5px, 0);
     }
 
@@ -805,13 +821,13 @@
     }
 
     .chat-composer-stage[data-chat-state="focused"] .chat-rim-spinner {
-      animation: chat-rim-orbit 11s linear infinite;
+      animation: chat-rim-pulse-focused 5.2s ease-in-out infinite;
     }
     .chat-composer-stage[data-chat-state="typing"] .chat-rim-spinner {
-      animation: chat-rim-orbit 7.5s linear infinite;
+      animation: chat-rim-pulse-typing 3.6s ease-in-out infinite;
     }
     .chat-composer-stage[data-chat-state="replying"] .chat-rim-spinner {
-      animation: chat-rim-orbit 4.8s linear infinite;
+      animation: chat-rim-pulse-replying 2.4s ease-in-out infinite;
     }
 
     .chat-composer-stage[data-chat-state="focused"] .chat-top-ribbon-beam {
@@ -868,12 +884,28 @@
       transform: translate3d(-48%, -3px, 0) scale(1.08);
     }
   }
-  @keyframes chat-rim-orbit {
-    from {
-      transform: rotate(0deg);
+  @keyframes chat-rim-pulse-focused {
+    0%, 100% {
+      opacity: 0.54;
     }
-    to {
-      transform: rotate(360deg);
+    50% {
+      opacity: 0.82;
+    }
+  }
+  @keyframes chat-rim-pulse-typing {
+    0%, 100% {
+      opacity: 0.72;
+    }
+    50% {
+      opacity: 0.96;
+    }
+  }
+  @keyframes chat-rim-pulse-replying {
+    0%, 100% {
+      opacity: 0.78;
+    }
+    50% {
+      opacity: 1;
     }
   }
   @keyframes chat-ribbon-glide {
@@ -1033,8 +1065,7 @@
     @apply bg-danger/[0.15] text-danger;
   }
   .tile-teal {
-    background-color: rgb(134 197 191 / 0.15);
-    color: #86c5bf;
+    @apply bg-teal/[0.15] text-teal;
   }
   .tile-gray {
     @apply bg-fill-2 text-label-2;
@@ -1058,7 +1089,7 @@
     box-shadow: inset 0 0 0 1px var(--color-control-border);
   }
   .field {
-    @apply w-full rounded-[14px] bg-fill-2 px-4 py-3 text-body text-label placeholder:text-label-3
+    @apply w-full rounded-[14px] bg-fill-2 px-4 py-3 text-body text-label placeholder:text-label-3 focus:placeholder:text-label-2
            transition-[background-color,box-shadow] duration-500 ease-smooth focus:bg-fill-3;
     box-shadow: inset 0 0 0 1px var(--color-control-border);
   }
@@ -1082,8 +1113,7 @@
            shadow-[inset_0_0_0_1px_rgb(255_255_255/0.07)] transition-[background-color,color,box-shadow,transform] duration-300 ease-spring active:scale-95;
   }
   .pill[aria-pressed="true"],
-  .pill[aria-selected="true"],
-  .pill-active {
+  .pill[aria-selected="true"] {
     @apply bg-accent/[0.18] text-accent-text shadow-[inset_0_0_0_1px_rgb(216_140_90/0.3)];
   }
 
@@ -1105,7 +1135,7 @@
     @apply bg-warning/[0.14] text-warning;
   }
   .tag-red {
-    @apply bg-danger/[0.14] text-danger;
+    @apply bg-danger/[0.14] text-danger-text;
   }
   .tag-blue {
     @apply bg-info/[0.14] text-info;
@@ -1176,18 +1206,6 @@
   /* Legacy helpers still referenced by the guide illustrations. */
   .chip {
     @apply inline-flex items-center gap-1.5 rounded-full bg-fill-2 px-3 py-1 text-footnote font-medium text-label-2;
-  }
-  .badge-tangerine {
-    @apply tag tag-orange;
-  }
-  .badge-tangerine-solid {
-    @apply tag bg-accent text-accent-on;
-  }
-  .badge-sage {
-    @apply tag tag-green;
-  }
-  .badge-amber {
-    @apply tag tag-amber;
   }
   .label {
     @apply text-footnote font-medium uppercase tracking-[0.04em] text-label-2;

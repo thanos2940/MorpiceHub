@@ -1,10 +1,10 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
 import {
   api,
-  ApiError,
   isAbortError,
   peekApiCache,
   subscribeApiCache,
@@ -19,6 +19,7 @@ import {
   type AdminUser,
   type DownloadItem,
   type DownloadTelemetry,
+  type GetRequestOptions,
   type IntegrationDiagnostic,
   type PlaybackSession,
   type PlexLibrarySection,
@@ -36,6 +37,7 @@ import {
   FlameIcon,
   HistoryIcon,
   PlayIcon,
+  RefreshIcon,
   SendIcon,
   SlidersIcon,
   Spinner,
@@ -44,11 +46,26 @@ import {
 import { EmptyState } from "../components/EmptyState";
 import { BarButton, NavBar } from "../components/NavBar";
 import { PullToRefresh } from "../components/PullToRefresh";
+import { QuotaMeterRow } from "../components/QuotaMeterRow";
+import { ConfirmSheet } from "../components/Sheet";
 import { SidebarSlot } from "../components/SidebarSlot";
 import { AdminCardSkeleton, RowsSkeleton } from "../components/Skeleton";
+import { useStuckCopy } from "../components/StuckNotice";
 import { Switch } from "../components/Switch";
 import { Toast, type ToastData } from "../components/Toast";
+import {
+  canBlocklistDownload,
+  canResumeDownload,
+  getDownloadItemKey,
+  useDownloadRemediation,
+} from "../hooks/useDownloadRemediation";
 import { usePolling } from "../hooks/usePolling";
+import {
+  formatMutationTitle,
+  resolveAdminError,
+  resolveProbeError,
+  type ResolvedAdminError,
+} from "../utils/adminLocalization";
 import { getCleanMediaTitle } from "../utils/media";
 
 type Tab =
@@ -63,6 +80,11 @@ type Tab =
   | "integrations";
 
 type EscalationFilter = "all" | "open" | "resolved";
+
+type PendingAdminConfirm =
+  | { kind: "reject_approval"; item: AdminApprovalItem }
+  | { kind: "blocklist_download"; item: DownloadItem; cleanTitle: string }
+  | { kind: "revert_mutation"; item: SharedMutationItem };
 
 const VALID_TABS: Tab[] = [
   "escalations",
@@ -112,24 +134,6 @@ function useIsDesktop(): boolean {
   return isDesktop;
 }
 
-function RefreshGlyph({ className = "h-5 w-5" }: { className?: string }) {
-  return (
-    <svg
-      className={className}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.9"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-      <path d="M21 3v6h-6" />
-    </svg>
-  );
-}
-
 const dateTimeFormatters = new Map<string, Intl.DateTimeFormat>();
 const dateOnlyFormatters = new Map<string, Intl.DateTimeFormat>();
 
@@ -164,18 +168,18 @@ export function formatDateOnly(iso: string | null | undefined, lang: "el" | "en"
   return fmt.format(d);
 }
 
-function errorMessage(err: unknown, fallback: string): string {
-  if (err instanceof ApiError && typeof err.detail === "string" && err.detail) {
-    return err.detail;
-  }
-  if (err instanceof Error && err.message && err.message !== "network_unavailable") {
-    return err.message;
-  }
-  return fallback;
+/** Localized primary message only (see resolveAdminError for the diagnostic split). */
+export function resolveAdminErrorMessage(
+  err: unknown,
+  t: TFunction,
+  fallback: string,
+): string {
+  return resolveAdminError(err, t, fallback).message;
 }
 
 export default function AdminPage() {
   const { t, i18n } = useTranslation();
+  const getStuckCopy = useStuckCopy();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
@@ -233,7 +237,6 @@ export default function AdminPage() {
   const [downloads, setDownloads] = useState<DownloadTelemetry | null>(
     () => cachedDownloads ?? null,
   );
-  const [busyDownloadAction, setBusyDownloadAction] = useState<string | null>(null);
   const [sessionsData, setSessionsData] = useState<{
     available: boolean;
     sessions: PlaybackSession[];
@@ -243,6 +246,9 @@ export default function AdminPage() {
   const [quotas, setQuotas] = useState<AdminQuotaUser[]>(() => cachedQuotas?.users ?? []);
   const [quotasConfigured, setQuotasConfigured] = useState(
     () => cachedQuotas?.configured ?? true,
+  );
+  const [quotasDegraded, setQuotasDegraded] = useState<Record<string, string>>(
+    () => cachedQuotas?.degraded ?? {},
   );
 
   const [mutations, setMutations] = useState<SharedMutationItem[]>(
@@ -259,6 +265,7 @@ export default function AdminPage() {
   >(() => cachedIntegrations ?? {});
   const [testingService, setTestingService] = useState<string | null>(null);
   const [togglingMaintenance, setTogglingMaintenance] = useState<string | null>(null);
+  const [resettingBreaker, setResettingBreaker] = useState<string | null>(null);
   const [forceRefreshingIntegrations, setForceRefreshingIntegrations] = useState(false);
 
   const [loadedTabs, setLoadedTabs] = useState<Set<Tab>>(() => {
@@ -275,12 +282,14 @@ export default function AdminPage() {
     return initial;
   });
   const [tabLoading, setTabLoading] = useState(false);
-  const [tabErrors, setTabErrors] = useState<Partial<Record<Tab, string>>>({});
+  const [tabErrors, setTabErrors] = useState<Partial<Record<Tab, ResolvedAdminError>>>({});
   const [refreshing, setRefreshing] = useState(false);
 
   const [replies, setReplies] = useState<Record<number, string>>({});
   const [savingId, setSavingId] = useState<number | null>(null);
   const [toast, setToast] = useState<ToastData | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingAdminConfirm | null>(null);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
 
   // Invite & onboarding state
   const [libraries, setLibraries] = useState<PlexLibrarySection[]>(
@@ -300,11 +309,20 @@ export default function AdminPage() {
   const [inviteIdentifier, setInviteIdentifier] = useState("");
   const [inviteEmail, setInviteEmail] = useState("");
   const [sendWelcome, setSendWelcome] = useState(true);
+  const [inviteLocale, setInviteLocale] = useState<"el" | "en">(lang);
+  const [inviteLocaleTouched, setInviteLocaleTouched] = useState(false);
   const [inviting, setInviting] = useState(false);
   const [inviteFeedback, setInviteFeedback] = useState<{
     tone: "success" | "warn" | "error";
     text: string;
+    diagnostic?: string;
   } | null>(null);
+
+  useEffect(() => {
+    if (!inviteLocaleTouched) {
+      setInviteLocale(lang);
+    }
+  }, [lang, inviteLocaleTouched]);
 
   useEffect(() => {
     return subscribeApiCache<AdminOverview>("/admin/overview", (ov) => {
@@ -322,9 +340,30 @@ export default function AdminPage() {
     }
   }, []);
 
+  const tabAbortRef = useRef<AbortController | null>(null);
+  const tabReqIdRef = useRef(0);
+
   const loadTab = useCallback(
     async (targetTab: Tab, force = false, signal?: AbortSignal, silent = false) => {
-      const opts = force || signal ? { force: force || undefined, signal } : undefined;
+      tabAbortRef.current?.abort();
+      const controller = new AbortController();
+      tabAbortRef.current = controller;
+      const reqId = ++tabReqIdRef.current;
+
+      const onExternalAbort = () => controller.abort();
+      if (signal) {
+        if (signal.aborted) {
+          controller.abort();
+        } else {
+          signal.addEventListener("abort", onExternalAbort, { once: true });
+        }
+      }
+
+      const opts: GetRequestOptions = force
+        ? { force: true, signal: controller.signal }
+        : { signal: controller.signal };
+      const isStale = () => reqId !== tabReqIdRef.current || controller.signal.aborted;
+
       if (!silent) {
         setTabLoading(true);
         setTabErrors((prev) => {
@@ -336,11 +375,11 @@ export default function AdminPage() {
       try {
         if (targetTab === "escalations") {
           const e = await api.escalations(opts);
-          if (signal?.aborted) return;
+          if (isStale()) return;
           setEscalations(e.escalations);
         } else if (targetTab === "approvals") {
           const a = await api.adminApprovals(opts);
-          if (signal?.aborted) return;
+          if (isStale()) return;
           setApprovalsConfigured(a.configured);
           setApprovals(a.approvals ?? []);
         } else if (targetTab === "downloads") {
@@ -348,7 +387,7 @@ export default function AdminPage() {
             api.adminDownloads(opts),
             api.adminOverview(opts),
           ]);
-          if (signal?.aborted) return;
+          if (isStale()) return;
           if (ovRes.status === "fulfilled") {
             setOverview(ovRes.value);
           }
@@ -362,7 +401,7 @@ export default function AdminPage() {
             api.adminSessions(opts),
             api.adminOverview(opts),
           ]);
-          if (signal?.aborted) return;
+          if (isStale()) return;
           if (ovRes.status === "fulfilled") {
             setOverview(ovRes.value);
           }
@@ -373,23 +412,24 @@ export default function AdminPage() {
           }
         } else if (targetTab === "quotas") {
           const q = await api.adminQuotas(opts);
-          if (signal?.aborted) return;
+          if (isStale()) return;
           setQuotasConfigured(q.configured);
           setQuotas(q.users ?? []);
+          setQuotasDegraded(q.degraded ?? {});
         } else if (targetTab === "mutations") {
           const m = await api.adminSharedMutations(opts);
-          if (signal?.aborted) return;
+          if (isStale()) return;
           setMutations(m.mutations ?? []);
         } else if (targetTab === "requests") {
           const r = await api.requestAudit(opts);
-          if (signal?.aborted) return;
+          if (isStale()) return;
           setRequests(r.requests);
         } else if (targetTab === "users") {
           const [uRes, lRes] = await Promise.allSettled([
             api.adminUsers(opts),
             api.plexLibraries(opts),
           ]);
-          if (signal?.aborted) return;
+          if (isStale()) return;
           if (uRes.status === "fulfilled") {
             setUsers(uRes.value.users);
           } else {
@@ -409,34 +449,40 @@ export default function AdminPage() {
             );
           }
         } else if (targetTab === "integrations") {
-          const i = await api.integrations(force, signal);
-          if (signal?.aborted) return;
+          const i = await api.integrations(force, controller.signal);
+          if (isStale()) return;
           setIntegrations(i);
         }
-        if (!signal?.aborted) {
-          setLoadedTabs((prev) => (prev.has(targetTab) ? prev : new Set([...prev, targetTab])));
-          setTabErrors((prev) => {
-            if (!(targetTab in prev)) return prev;
-            const next = { ...prev };
-            delete next[targetTab];
-            return next;
-          });
-        }
+        if (isStale()) return;
+        setLoadedTabs((prev) => (prev.has(targetTab) ? prev : new Set([...prev, targetTab])));
+        setTabErrors((prev) => {
+          if (!(targetTab in prev)) return prev;
+          const next = { ...prev };
+          delete next[targetTab];
+          return next;
+        });
       } catch (err) {
-        if (signal?.aborted || isAbortError(err)) return;
-        const msg = errorMessage(err, t("admin.loadError"));
-        setTabErrors((prev) => ({ ...prev, [targetTab]: msg }));
+        if (isAbortError(err) || isStale()) return;
+        const resolved = resolveAdminError(err, t, t("admin.loadError"));
+        setTabErrors((prev) => ({ ...prev, [targetTab]: resolved }));
         if (force) {
           setToast({
             id: `admin-load-err-${Date.now()}`,
             type: "error",
             title: t("common.error"),
-            message: msg,
+            message: resolved.message,
+            diagnostic: resolved.diagnostic,
           });
         }
       } finally {
-        if (!silent && !signal?.aborted) {
-          setTabLoading(false);
+        signal?.removeEventListener("abort", onExternalAbort);
+        if (tabAbortRef.current === controller) {
+          tabAbortRef.current = null;
+        }
+        if (!silent) {
+          if (reqId === tabReqIdRef.current && !controller.signal.aborted) {
+            setTabLoading(false);
+          }
         }
       }
     },
@@ -466,6 +512,11 @@ export default function AdminPage() {
       return;
     }
     void loadTab(tab);
+    return () => {
+      tabReqIdRef.current += 1;
+      tabAbortRef.current?.abort();
+      tabAbortRef.current = null;
+    };
   }, [tab, loadTab]);
 
   const pollLiveTab = useCallback(
@@ -509,11 +560,13 @@ export default function AdminPage() {
       setLoadedTabs((prev) => new Set([...prev, "integrations"]));
       void loadOverview();
     } catch (err) {
+      const resolved = resolveAdminError(err, t, t("admin.loadError"));
       setToast({
         id: `int-refresh-err-${Date.now()}`,
         type: "error",
         title: t("common.error"),
-        message: errorMessage(err, t("admin.loadError")),
+        message: resolved.message,
+        diagnostic: resolved.diagnostic,
       });
     } finally {
       setForceRefreshingIntegrations(false);
@@ -532,7 +585,9 @@ export default function AdminPage() {
         latency_ms: res.latency_ms,
         status_code: res.status_code,
         error: res.error,
+        error_code: res.error_code,
         checked_at: res.checked_at,
+        circuit_breaker: res.circuit_breaker,
       };
       setIntegrations((prev) => ({ ...prev, [service]: updated }));
       const label = service.charAt(0).toUpperCase() + service.slice(1);
@@ -547,20 +602,24 @@ export default function AdminPage() {
               : t("admin.integrationDiag.testSuccessNoLatency", { service: label }),
         });
       } else {
+        const probeErr = resolveProbeError(res, t);
         setToast({
           id: `int-test-fail-${service}-${Date.now()}`,
           type: "error",
           title: t("admin.integrationDiag.testFailed", { service: label }),
-          message: res.error ?? t("admin.unreachable"),
+          message: probeErr.message,
+          diagnostic: probeErr.diagnostic,
         });
       }
       void loadOverview();
     } catch (err) {
+      const resolved = resolveAdminError(err, t, t("admin.loadError"));
       setToast({
         id: `int-test-err-${service}-${Date.now()}`,
         type: "error",
         title: t("common.error"),
-        message: errorMessage(err, t("admin.loadError")),
+        message: resolved.message,
+        diagnostic: resolved.diagnostic,
       });
     } finally {
       setTestingService(null);
@@ -585,14 +644,59 @@ export default function AdminPage() {
       void loadOverview();
     } catch (err) {
       const label = service.charAt(0).toUpperCase() + service.slice(1);
+      const resolved = resolveAdminError(err, t, t("admin.loadError"));
       setToast({
         id: `int-maint-err-${service}-${Date.now()}`,
         type: "error",
         title: t("admin.integrationDiag.maintenanceError", { service: label }),
-        message: errorMessage(err, t("admin.loadError")),
+        message: resolved.message,
+        diagnostic: resolved.diagnostic,
       });
     } finally {
       setTogglingMaintenance(null);
+    }
+  };
+
+  const handleResetBreaker = async (service: string) => {
+    if (resettingBreaker) return;
+    setResettingBreaker(service);
+    try {
+      const res = await api.resetIntegrationBreaker(service);
+      setIntegrations((prev) => ({ ...prev, [service]: res.status }));
+      const label = service.charAt(0).toUpperCase() + service.slice(1);
+      if (res.status.reachable) {
+        setToast({
+          id: `int-reset-ok-${service}-${Date.now()}`,
+          type: "success",
+          title: label,
+          message: t("admin.integrationDiag.breakerResetSuccess", { service: label }),
+        });
+      } else if (res.status.maintenance || !res.status.configured) {
+        setToast({
+          id: `int-reset-closed-${service}-${Date.now()}`,
+          type: "info",
+          title: label,
+          message: t("admin.integrationDiag.breakerResetClosed", { service: label }),
+        });
+      } else {
+        setToast({
+          id: `int-reset-fail-${service}-${Date.now()}`,
+          type: "error",
+          title: t("admin.integrationDiag.breakerResetUnreachable", { service: label }),
+          message: res.status.error ?? t("admin.unreachable"),
+        });
+      }
+      void loadOverview();
+    } catch (err) {
+      const label = service.charAt(0).toUpperCase() + service.slice(1);
+      setToast({
+        id: `int-reset-err-${service}-${Date.now()}`,
+        type: "error",
+        title: t("admin.integrationDiag.breakerResetError", { service: label }),
+        message: resolveAdminErrorMessage(err, t, t("admin.loadError")),
+      });
+    } finally {
+      setResettingBreaker(null);
     }
   };
 
@@ -640,11 +744,13 @@ export default function AdminPage() {
         });
         void loadOverview();
       } catch (err) {
+        const resolved = resolveAdminError(err, t, t("admin.escalationUpdateFailed"));
         setToast({
           id: `esc-err-${Date.now()}-${id}`,
           type: "error",
           title: t("common.error"),
-          message: errorMessage(err, t("admin.escalationUpdateFailed")),
+          message: resolved.message,
+          diagnostic: resolved.diagnostic,
         });
       } finally {
         setSavingId((cur) => (cur === id ? null : cur));
@@ -663,10 +769,12 @@ export default function AdminPage() {
   const handleApprovalDecision = async (
     item: AdminApprovalItem,
     decision: "approve" | "reject",
-  ) => {
+    inlineOnError = false,
+  ): Promise<boolean> => {
     const notes = (approvalNotes[item.id] ?? "").trim() || undefined;
     setDecidingApprovalId(item.id);
     setToast(null);
+    if (inlineOnError) setConfirmError(null);
     try {
       if (decision === "approve") {
         await api.approvePulsarrRequest(item.id, notes);
@@ -689,61 +797,42 @@ export default function AdminPage() {
         message: item.title,
       });
       void loadOverview();
+      return true;
     } catch (err) {
-      setToast({
-        id: `appr-err-${Date.now()}-${item.id}`,
-        type: "error",
-        title: t("common.error"),
-        message: errorMessage(err, t("admin.ops.approvalFailed")),
-      });
+      const resolved = resolveAdminError(err, t, t("admin.ops.approvalFailed"));
+      if (inlineOnError) {
+        setConfirmError(resolved.message);
+      } else {
+        setToast({
+          id: `appr-err-${Date.now()}-${item.id}`,
+          type: "error",
+          title: t("common.error"),
+          message: resolved.message,
+          diagnostic: resolved.diagnostic,
+        });
+      }
+      return false;
     } finally {
       setDecidingApprovalId(null);
     }
   };
 
-  const handleDownloadAction = async (
-    item: DownloadItem,
-    action: "blocklist_and_research" | "resume_torrent",
-  ) => {
-    const cleanTitle = getCleanMediaTitle(item);
-    const key = `${item.hash || item.name}:${action}`;
-    setBusyDownloadAction(key);
-    setToast(null);
-    try {
-      await api.remediateDownload({
-        action,
-        queue_id: item.queue_id ?? null,
-        item_id: item.item_id ?? null,
-        episode_ids: item.episode_ids ?? null,
-        torrent_hash: item.hash || null,
-        media_type: item.media_type ?? null,
-        title: cleanTitle,
-      });
-      setToast({
-        id: `dl-${Date.now()}`,
-        type: "success",
-        title:
-          action === "blocklist_and_research"
-            ? t("admin.ops.blocklistSuccessTitle")
-            : t("admin.ops.resumeSuccessTitle"),
-        message: cleanTitle,
-      });
-      await Promise.all([loadTab("downloads", true), loadOverview()]);
-    } catch (err) {
-      setToast({
-        id: `dl-err-${Date.now()}`,
-        type: "error",
-        title: t("admin.ops.remediateFailedTitle"),
-        message: errorMessage(err, cleanTitle),
-      });
-    } finally {
-      setBusyDownloadAction(null);
-    }
-  };
+  const {
+    remediate: handleDownloadAction,
+    isActionBusy: isDownloadActionBusy,
+    isItemBusy: isDownloadItemBusy,
+  } = useDownloadRemediation({
+    onToast: setToast,
+    onRefresh: () => Promise.all([loadTab("downloads", true), loadOverview()]),
+  });
 
-  const handleRevertMutation = async (item: SharedMutationItem) => {
+  const handleRevertMutation = async (
+    item: SharedMutationItem,
+    inlineOnError = false,
+  ): Promise<boolean> => {
     setRevertingId(item.id);
     setToast(null);
+    if (inlineOnError) setConfirmError(null);
     try {
       await api.revertSharedMutation(item.id);
       setToast({
@@ -753,15 +842,42 @@ export default function AdminPage() {
         message: item.title,
       });
       await loadTab("mutations", true);
+      return true;
     } catch (err) {
-      setToast({
-        id: `rev-err-${Date.now()}-${item.id}`,
-        type: "error",
-        title: t("common.error"),
-        message: errorMessage(err, t("admin.ops.revertFailed")),
-      });
+      const resolved = resolveAdminError(err, t, t("admin.ops.revertFailed"));
+      if (inlineOnError) {
+        setConfirmError(resolved.message);
+      } else {
+        setToast({
+          id: `rev-err-${Date.now()}-${item.id}`,
+          type: "error",
+          title: t("common.error"),
+          message: resolved.message,
+          diagnostic: resolved.diagnostic,
+        });
+      }
+      return false;
     } finally {
       setRevertingId(null);
+    }
+  };
+
+  const handleConfirmAdminAction = async () => {
+    if (!pendingConfirm) return;
+    let ok = false;
+    if (pendingConfirm.kind === "reject_approval") {
+      ok = await handleApprovalDecision(pendingConfirm.item, "reject", true);
+    } else if (pendingConfirm.kind === "blocklist_download") {
+      setConfirmError(null);
+      ok = await handleDownloadAction(pendingConfirm.item, "blocklist_and_research", {
+        onError: setConfirmError,
+      });
+    } else if (pendingConfirm.kind === "revert_mutation") {
+      ok = await handleRevertMutation(pendingConfirm.item, true);
+    }
+    if (ok) {
+      setPendingConfirm(null);
+      setConfirmError(null);
     }
   };
 
@@ -780,11 +896,13 @@ export default function AdminPage() {
           : t("admin.ops.canRequestDisabled"),
       });
     } catch (err) {
+      const resolved = resolveAdminError(err, t, t("admin.ops.userUpdateFailed"));
       setToast({
         id: `user-err-${Date.now()}-${target.id}`,
         type: "error",
         title: t("common.error"),
-        message: errorMessage(err, t("admin.ops.userUpdateFailed")),
+        message: resolved.message,
+        diagnostic: resolved.diagnostic,
       });
     } finally {
       setUpdatingUserId(null);
@@ -816,6 +934,7 @@ export default function AdminPage() {
         library_section_ids: selectedLibs.size > 0 ? [...selectedLibs] : null,
         send_plex_invite: mode === "full",
         send_welcome_email: mode === "emailOnly" ? true : sendWelcome && emailConfigured,
+        locale: inviteLocale,
       });
 
       const target = res.resolved_username || res.resolved_email || cleanId;
@@ -853,11 +972,12 @@ export default function AdminPage() {
         setInviteEmail("");
       }
     } catch (err) {
-      const detail =
-        err instanceof ApiError && typeof err.detail === "string" && err.detail
-          ? err.detail
-          : t("admin.invite.errorGeneric");
-      setInviteFeedback({ tone: "error", text: detail });
+      const resolved = resolveAdminError(err, t, t("admin.invite.errorGeneric"));
+      setInviteFeedback({
+        tone: "error",
+        text: resolved.message,
+        diagnostic: resolved.diagnostic?.detail,
+      });
     } finally {
       setInviting(false);
     }
@@ -880,7 +1000,13 @@ export default function AdminPage() {
   }, [escalations, escalationFilter]);
 
   const isDesktop = useIsDesktop();
-  const degradedMap = overview?.degraded ?? {};
+  const degradedMap = overview
+    ? Object.fromEntries(
+        Object.entries(overview.degraded ?? {}).filter(
+          ([key]) => !overview.services?.[key]?.maintenance,
+        ),
+      )
+    : {};
   const degradedKeys = Object.keys(degradedMap);
   const degradedNames = degradedKeys
     .map((k) => k.charAt(0).toUpperCase() + k.slice(1))
@@ -1073,7 +1199,7 @@ export default function AdminPage() {
         back={{ label: t("nav.account"), onClick: () => navigate("/account"), desktop: false }}
         trailing={
           <BarButton label={t("requests.refresh")} onClick={() => void handleManualRefresh()}>
-            <RefreshGlyph className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
+            <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
           </BarButton>
         }
       >
@@ -1093,7 +1219,7 @@ export default function AdminPage() {
             <button
               type="button"
               onClick={() => selectTab("integrations")}
-              className="shrink-0 rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-colors hover:bg-warning/30"
+              className="hit-44 shrink-0 rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-colors hover:bg-warning/30"
             >
               {t("admin.degradedBannerAction")}
             </button>
@@ -1166,7 +1292,14 @@ export default function AdminPage() {
               <AlertIcon className="h-6 w-6" />
             </span>
             <p className="mt-3 text-body font-semibold text-label">{t("admin.loadError")}</p>
-            <p className="mt-1 text-subhead text-label-2">{currentTabError}</p>
+            {currentTabError.message !== t("admin.loadError") && (
+              <p className="mt-1 text-subhead text-label-2">{currentTabError.message}</p>
+            )}
+            {currentTabError.diagnostic?.detail && (
+              <p className="mt-2 max-w-full break-words rounded-[10px] bg-surface-2 px-3 py-1.5 font-mono text-caption text-label-3">
+                {currentTabError.diagnostic.detail}
+              </p>
+            )}
             <button
               type="button"
               onClick={() => void loadTab(tab, true)}
@@ -1218,7 +1351,7 @@ export default function AdminPage() {
                     blurb={t("admin.noEscalationsBlurb")}
                   />
                 ) : (
-                  <div className="stagger space-y-3">
+                  <div className="space-y-3">
                     {filteredEscalations.map((item) => (
                       <EscalationCard
                         key={item.id}
@@ -1236,7 +1369,7 @@ export default function AdminPage() {
             )}
 
             {tab === "approvals" && (
-              <div className="stagger space-y-3">
+              <div className="space-y-3">
                 {!approvalsConfigured ? (
                   <EmptyState
                     framed
@@ -1317,7 +1450,10 @@ export default function AdminPage() {
                             <button
                               type="button"
                               disabled={busy}
-                              onClick={() => void handleApprovalDecision(item, "reject")}
+                              onClick={() => {
+                                setConfirmError(null);
+                                setPendingConfirm({ kind: "reject_approval", item });
+                              }}
                               aria-label={`${t("admin.ops.reject")} — ${item.title}`}
                               className="btn btn-sm btn-destructive gap-1.5"
                             >
@@ -1334,7 +1470,7 @@ export default function AdminPage() {
             )}
 
             {tab === "downloads" && (
-              <div className="stagger space-y-3">
+              <div className="space-y-3">
                 {!downloads || !downloads.available || downloads.downloads.length === 0 ? (
                   <EmptyState
                     framed
@@ -1345,16 +1481,10 @@ export default function AdminPage() {
                 ) : (
                   downloads.downloads.map((item) => {
                     const cleanTitle = getCleanMediaTitle(item);
-                    const baseKey = item.hash || item.name;
-                    const blockKey = `${baseKey}:blocklist_and_research`;
-                    const resumeKey = `${baseKey}:resume_torrent`;
-                    const canBlocklist =
-                      item.queue_id != null ||
-                      item.media_type === "movie" ||
-                      item.media_type === "show";
-                    const canResume =
-                      Boolean(item.hash) &&
-                      (item.state === "paused" || item.state === "stalled" || Boolean(item.stuck));
+                    const baseKey = getDownloadItemKey(item);
+                    const blocklisting = isDownloadActionBusy(item, "blocklist_and_research");
+                    const resuming = isDownloadActionBusy(item, "resume_torrent");
+                    const itemBusy = isDownloadItemBusy(item);
                     return (
                       <article
                         key={baseKey}
@@ -1391,34 +1521,53 @@ export default function AdminPage() {
                           aria-label={t("chat.widgets.progressLabel", { title: cleanTitle })}
                         />
 
-                        {(item.stuck_message || item.stuck_detail) && (
-                          <p className="mt-2.5 break-all rounded-[10px] bg-surface-2 px-3 py-2 font-mono text-footnote text-label-2">
-                            {item.stuck_detail || item.stuck_message}
-                          </p>
-                        )}
+                        {(item.stuck || item.stuck_reason || item.stuck_message || item.stuck_detail) && (() => {
+                          const stuckCopy =
+                            item.stuck || item.stuck_reason || item.stuck_message
+                              ? getStuckCopy(item.stuck_reason, item.stuck_message)
+                              : null;
+                          return (
+                            <div className="mt-2.5 rounded-[10px] bg-surface-2 px-3 py-2 text-footnote text-label-2">
+                              {stuckCopy && (
+                                <>
+                                  <p className="font-semibold text-label">{stuckCopy.title}</p>
+                                  <p className="mt-0.5 text-label-2">{stuckCopy.blurb}</p>
+                                </>
+                              )}
+                              {item.stuck_detail && (
+                                <p className={`${stuckCopy ? "mt-1.5" : ""} break-words font-mono text-caption text-label-3`}>
+                                  {item.stuck_detail}
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })()}
 
                         <div className="mt-3 flex flex-wrap gap-2 border-t border-sep pt-3">
-                          {canBlocklist && (
+                          {canBlocklistDownload(item) && (
                             <button
                               type="button"
-                              disabled={busyDownloadAction !== null}
-                              onClick={() => void handleDownloadAction(item, "blocklist_and_research")}
+                              disabled={itemBusy}
+                              onClick={() => {
+                                setConfirmError(null);
+                                setPendingConfirm({ kind: "blocklist_download", item, cleanTitle });
+                              }}
                               aria-label={`${t("admin.ops.blocklistAndResearch")} — ${cleanTitle}`}
-                              className="btn btn-sm btn-filled gap-1.5"
+                              className="btn btn-sm btn-destructive gap-1.5"
                             >
-                              {busyDownloadAction === blockKey && <Spinner className="h-3.5 w-3.5" />}
+                              {blocklisting && <Spinner className="h-3.5 w-3.5" />}
                               <span>{t("admin.ops.blocklistAndResearch")}</span>
                             </button>
                           )}
-                          {canResume && (
+                          {canResumeDownload(item) && (
                             <button
                               type="button"
-                              disabled={busyDownloadAction !== null}
+                              disabled={itemBusy}
                               onClick={() => void handleDownloadAction(item, "resume_torrent")}
                               aria-label={`${t("admin.ops.resumeTorrent")} — ${cleanTitle}`}
                               className="btn btn-sm btn-tinted gap-1.5"
                             >
-                              {busyDownloadAction === resumeKey && <Spinner className="h-3.5 w-3.5" />}
+                              {resuming && <Spinner className="h-3.5 w-3.5" />}
                               <span>{t("admin.ops.resumeTorrent")}</span>
                             </button>
                           )}
@@ -1465,7 +1614,7 @@ export default function AdminPage() {
               ];
 
               return (
-                <div className="stagger space-y-4">
+                <div className="space-y-4">
                   {/* Server Health Summary */}
                   <div
                     role={streamsUnreachable || !isOnline ? "alert" : "status"}
@@ -1574,7 +1723,7 @@ export default function AdminPage() {
                           return (
                             <div key={disk.path} className="space-y-1.5 rounded-[14px] bg-surface-2 p-3">
                               <div className="flex flex-wrap items-center justify-between gap-2">
-                                <span className="min-w-0 break-all font-mono text-subhead font-semibold text-label">
+                                <span className="min-w-0 break-words font-mono text-subhead font-semibold text-label">
                                   {disk.path}
                                 </span>
                                 <span className={`tag tag-wrap ${disk.low ? "tag-red" : "tag-gray"} tabular-nums`}>
@@ -1758,7 +1907,36 @@ export default function AdminPage() {
             })()}
 
             {tab === "quotas" && (
-              <div className="stagger space-y-3">
+              <div className="space-y-3">
+                {quotasConfigured && Object.keys(quotasDegraded).length > 0 && (
+                  <div
+                    role="alert"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-warning/30 bg-warning/[0.11] px-3.5 py-2.5 text-footnote text-warning"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <AlertIcon className="h-4 w-4 shrink-0" />
+                      <span className="min-w-0 break-words font-medium">
+                        {t("admin.quotasDegradedBanner")}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void loadTab("quotas", true)}
+                        className="rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-colors hover:bg-warning/30"
+                      >
+                        {t("common.retry")}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => selectTab("integrations")}
+                        className="rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-colors hover:bg-warning/30"
+                      >
+                        {t("admin.degradedBannerAction")}
+                      </button>
+                    </div>
+                  </div>
+                )}
                 {!quotasConfigured ? (
                   <EmptyState
                     framed
@@ -1812,10 +1990,12 @@ export default function AdminPage() {
                             <QuotaMeterRow
                               label={t("chat.widgets.moviesQuota")}
                               meter={movieMeter}
+                              variant="card"
                             />
                             <QuotaMeterRow
                               label={t("chat.widgets.showsQuota")}
                               meter={showMeter}
+                              variant="card"
                             />
                           </div>
                         )}
@@ -1827,7 +2007,7 @@ export default function AdminPage() {
             )}
 
             {tab === "mutations" && (
-              <div className="stagger space-y-3">
+              <div className="space-y-3">
                 {mutations.length === 0 ? (
                   <EmptyState
                     framed
@@ -1848,11 +2028,12 @@ export default function AdminPage() {
                         : typeof detail.amount_ms === "number"
                           ? detail.amount_ms
                           : null;
+                    const mutationTitle = formatMutationTitle(item, t);
                     return (
                       <article key={item.id} className="rounded-card bg-surface p-4 sm:p-5">
                         <div className="flex items-start justify-between gap-3">
                           <div className="min-w-0 flex-1">
-                            <h2 className="text-body font-semibold text-label">{item.title}</h2>
+                            <h2 className="text-body font-semibold text-label">{mutationTitle}</h2>
                             <p className="mt-0.5 text-footnote text-label-2">
                               {item.username} · {formatDateTime(item.created_at, lang)}
                             </p>
@@ -1891,8 +2072,11 @@ export default function AdminPage() {
                               <button
                                 type="button"
                                 disabled={revertingId === item.id}
-                                onClick={() => void handleRevertMutation(item)}
-                                aria-label={`${t("admin.ops.revertTiming")} — ${item.title}`}
+                                onClick={() => {
+                                  setConfirmError(null);
+                                  setPendingConfirm({ kind: "revert_mutation", item });
+                                }}
+                                aria-label={`${t("admin.ops.revertTiming")} — ${mutationTitle}`}
                                 className="btn btn-sm btn-tinted gap-1.5"
                               >
                                 {revertingId === item.id && <Spinner className="h-3.5 w-3.5" />}
@@ -1997,15 +2181,42 @@ export default function AdminPage() {
                     )}
 
                     {emailConfigured && (
-                      <label className="flex min-h-[44px] cursor-pointer items-center gap-2.5 py-2 text-subhead text-label-2">
-                        <input
-                          type="checkbox"
-                          checked={sendWelcome}
-                          onChange={(e) => setSendWelcome(e.target.checked)}
-                          className="hit-44 h-4 w-4 shrink-0 accent-accent"
-                        />
-                        <span>{t("admin.invite.sendWelcomeToggle")}</span>
-                      </label>
+                      <div className="space-y-2.5">
+                        <label className="flex min-h-[44px] cursor-pointer items-center gap-2.5 py-2 text-subhead text-label-2">
+                          <input
+                            type="checkbox"
+                            checked={sendWelcome}
+                            onChange={(e) => setSendWelcome(e.target.checked)}
+                            className="hit-44 h-4 w-4 shrink-0 accent-accent"
+                          />
+                          <span>{t("admin.invite.sendWelcomeToggle")}</span>
+                        </label>
+
+                        <div>
+                          <p className="mb-2 text-footnote font-medium text-label-2">
+                            {t("admin.invite.localeLabel")}
+                          </p>
+                          <div className="flex flex-wrap gap-2">
+                            {(["el", "en"] as const).map((loc) => {
+                              const active = inviteLocale === loc;
+                              return (
+                                <button
+                                  key={loc}
+                                  type="button"
+                                  aria-pressed={active}
+                                  onClick={() => {
+                                    setInviteLocale(loc);
+                                    setInviteLocaleTouched(true);
+                                  }}
+                                  className="pill"
+                                >
+                                  {t(`admin.invite.localeOption.${loc}`)}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
                     )}
 
                     {inviteFeedback && (
@@ -2019,7 +2230,12 @@ export default function AdminPage() {
                               : "bg-danger/[0.12] text-danger"
                         }`}
                       >
-                        {inviteFeedback.text}
+                        <p>{inviteFeedback.text}</p>
+                        {inviteFeedback.diagnostic && (
+                          <p className="mt-1.5 break-words font-mono text-caption text-label-2">
+                            {t("requests.diagnosticLabel")}: {inviteFeedback.diagnostic}
+                          </p>
+                        )}
                       </div>
                     )}
 
@@ -2118,17 +2334,27 @@ export default function AdminPage() {
 
             {tab === "integrations" && (() => {
               const entries = Object.entries(integrations);
-              const configuredCount = entries.filter(([, s]) => s.configured).length;
-              const onlineCount = entries.filter(([, s]) => s.configured && s.reachable).length;
+              const configuredEntries = entries.filter(([, s]) => s.configured);
+              const pausedCount = configuredEntries.filter(([, s]) => Boolean(s.maintenance)).length;
+              const activeConfiguredCount = configuredEntries.length - pausedCount;
+              const onlineCount = configuredEntries.filter(
+                ([, s]) => !s.maintenance && s.reachable,
+              ).length;
 
               return (
                 <div className="space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2 px-1">
                     <p className="text-footnote text-label-2 tabular-nums">
-                      {t("admin.integrationDiag.summaryOnline", {
-                        online: onlineCount,
-                        configured: configuredCount,
-                      })}
+                      {pausedCount > 0
+                        ? t("admin.integrationDiag.summaryOnlineWithPaused", {
+                            online: onlineCount,
+                            configured: activeConfiguredCount,
+                            paused: pausedCount,
+                          })
+                        : t("admin.integrationDiag.summaryOnline", {
+                            online: onlineCount,
+                            configured: activeConfiguredCount,
+                          })}
                     </p>
                     <button
                       type="button"
@@ -2136,7 +2362,7 @@ export default function AdminPage() {
                       onClick={() => void handleForceRefreshIntegrations()}
                       className="btn btn-sm btn-gray inline-flex min-h-[40px] items-center gap-2"
                     >
-                      <RefreshGlyph
+                      <RefreshIcon
                         className={`h-4 w-4 ${forceRefreshingIntegrations ? "animate-spin text-accent-text" : ""}`}
                       />
                       <span>
@@ -2150,8 +2376,11 @@ export default function AdminPage() {
                   <ul className="group-list">
                     {entries.map(([name, state]) => {
                       const inMaintenance = Boolean(state.maintenance);
+                      const breaker = state.circuit_breaker;
+                      const breakerTripped = Boolean(breaker && breaker.state !== "closed");
                       const isTesting = testingService === name;
                       const isToggling = togglingMaintenance === name;
+                      const isResetting = resettingBreaker === name;
                       const dotClass = inMaintenance
                         ? "bg-warning"
                         : state.reachable
@@ -2204,20 +2433,52 @@ export default function AdminPage() {
                                   {t("admin.integrationDiag.httpStatus", { code: state.status_code })}
                                 </span>
                               )}
+
+                              {breaker && breaker.state !== "closed" && (
+                                <span
+                                  className={`tag tabular-nums ${
+                                    breaker.state === "open" ? "tag-red" : "tag-amber"
+                                  }`}
+                                >
+                                  {breaker.state === "half_open"
+                                    ? t("admin.integrationDiag.breakerHalfOpen", {
+                                        failures: breaker.failures,
+                                        threshold: breaker.threshold,
+                                      })
+                                    : breaker.retry_after_seconds > 0
+                                      ? t("admin.integrationDiag.breakerOpenRetry", {
+                                          failures: breaker.failures,
+                                          threshold: breaker.threshold,
+                                          seconds: breaker.retry_after_seconds,
+                                        })
+                                      : t("admin.integrationDiag.breakerOpen", {
+                                          failures: breaker.failures,
+                                          threshold: breaker.threshold,
+                                        })}
+                                </span>
+                              )}
                             </div>
                           </div>
 
-                          {state.error && (
-                            <p
-                              className={`rounded-[10px] border px-3 py-2 text-footnote break-words ${
-                                inMaintenance
-                                  ? "border-warning/25 bg-warning/[0.09] text-warning"
-                                  : "border-danger/25 bg-danger/[0.09] text-danger"
-                              }`}
-                            >
-                              {state.error}
-                            </p>
-                          )}
+                          {(inMaintenance || state.error_code || state.error) && (() => {
+                            const probeErr = resolveProbeError(state, t);
+                            return (
+                              <div
+                                className={`rounded-[10px] border px-3 py-2 text-footnote break-words ${
+                                  inMaintenance
+                                    ? "border-warning/25 bg-warning/[0.09] text-warning"
+                                    : "border-danger/25 bg-danger/[0.09] text-danger"
+                                }`}
+                              >
+                                <p>{probeErr.message}</p>
+                                {probeErr.diagnostic?.detail && (
+                                  <p className="mt-1 break-words font-mono text-caption text-label-2">
+                                    {probeErr.diagnostic.detail}
+                                  </p>
+                                )}
+                              </div>
+                            );
+                          })()}
 
                           <div className="flex flex-wrap items-center justify-between gap-3">
                             <span className="text-caption text-label-3 tabular-nums">
@@ -2226,16 +2487,42 @@ export default function AdminPage() {
                             </span>
 
                             <div className="flex flex-wrap items-center gap-3">
+                              {breakerTripped && (
+                                <button
+                                  type="button"
+                                  disabled={isResetting || isTesting || isToggling}
+                                  onClick={() => void handleResetBreaker(name)}
+                                  className="btn btn-sm btn-tinted inline-flex min-h-[38px] items-center gap-1.5"
+                                >
+                                  {isResetting ? (
+                                    <Spinner className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <RefreshIcon className="h-3.5 w-3.5" />
+                                  )}
+                                  <span>
+                                    {isResetting
+                                      ? t("admin.integrationDiag.resettingBreaker")
+                                      : t("admin.integrationDiag.resetBreaker")}
+                                  </span>
+                                </button>
+                              )}
+
                               <button
                                 type="button"
-                                disabled={!state.configured || isTesting || isToggling}
+                                disabled={
+                                  !state.configured ||
+                                  inMaintenance ||
+                                  isTesting ||
+                                  isToggling ||
+                                  isResetting
+                                }
                                 onClick={() => void handleTestIntegration(name)}
                                 className="btn btn-sm btn-gray inline-flex min-h-[38px] items-center gap-1.5"
                               >
                                 {isTesting ? (
                                   <Spinner className="h-3.5 w-3.5" />
                                 ) : (
-                                  <RefreshGlyph className="h-3.5 w-3.5" />
+                                  <RefreshIcon className="h-3.5 w-3.5" />
                                 )}
                                 <span>
                                   {isTesting
@@ -2250,7 +2537,7 @@ export default function AdminPage() {
                                 </span>
                                 <Switch
                                   checked={inMaintenance}
-                                  disabled={isToggling || isTesting}
+                                  disabled={isToggling || isTesting || isResetting}
                                   onChange={(next) => void handleToggleMaintenance(name, next)}
                                   label={`${t("admin.integrationDiag.maintenance")} — ${name}`}
                                 />
@@ -2267,6 +2554,50 @@ export default function AdminPage() {
           </div>
         )}
       </div>
+
+      <ConfirmSheet
+        open={pendingConfirm !== null}
+        onClose={() => {
+          setPendingConfirm(null);
+          setConfirmError(null);
+        }}
+        title={
+          pendingConfirm?.kind === "reject_approval"
+            ? t("admin.ops.confirmRejectTitle")
+            : pendingConfirm?.kind === "blocklist_download"
+              ? t("admin.ops.confirmBlocklistTitle")
+              : t("admin.ops.confirmRevertTitle")
+        }
+        message={
+          pendingConfirm?.kind === "reject_approval"
+            ? t("admin.ops.confirmRejectMessage", { title: pendingConfirm.item.title })
+            : pendingConfirm?.kind === "blocklist_download"
+              ? t("admin.ops.confirmBlocklistMessage", { title: pendingConfirm.cleanTitle })
+              : pendingConfirm?.kind === "revert_mutation"
+                ? t("admin.ops.confirmRevertMessage", { title: pendingConfirm.item.title })
+                : undefined
+        }
+        confirmLabel={
+          pendingConfirm?.kind === "reject_approval"
+            ? t("admin.ops.confirmRejectAction")
+            : pendingConfirm?.kind === "blocklist_download"
+              ? t("admin.ops.confirmBlocklistAction")
+              : t("admin.ops.confirmRevertAction")
+        }
+        cancelLabel={t("common.cancel")}
+        busy={
+          pendingConfirm?.kind === "reject_approval"
+            ? decidingApprovalId === pendingConfirm.item.id
+            : pendingConfirm?.kind === "blocklist_download"
+              ? isDownloadActionBusy(pendingConfirm.item, "blocklist_and_research")
+              : pendingConfirm?.kind === "revert_mutation"
+                ? revertingId === pendingConfirm.item.id
+                : false
+        }
+        destructive
+        error={confirmError}
+        onConfirm={() => void handleConfirmAdminAction()}
+      />
 
       <Toast toast={toast} showDiagnostics onClose={() => setToast(null)} />
     </div>
@@ -2311,58 +2642,6 @@ function extractFallbackMeter(
     return nested as QuotaMeter;
   }
   return null;
-}
-
-function QuotaMeterRow({
-  label,
-  meter,
-}: {
-  label: string;
-  meter: QuotaMeter | null;
-}) {
-  const { t } = useTranslation();
-  if (!meter) {
-    return (
-      <div className="rounded-[12px] bg-surface-2 px-3 py-2.5 text-footnote text-label-3">
-        {label}: —
-      </div>
-    );
-  }
-  const hasLimit = meter.limit != null && meter.limit > 0;
-  return (
-    <div className="space-y-1.5 rounded-[12px] bg-surface-2 px-3 py-2.5">
-      <div className="flex items-center justify-between gap-2 text-footnote">
-        <span className="font-medium text-label">{label}</span>
-        <span className="tabular-nums text-label-2">
-          {hasLimit
-            ? t("chat.widgets.quotaCount", { used: meter.used, limit: meter.limit })
-            : t("chat.widgets.quotaUsedUnlimited", { used: meter.used })}
-        </span>
-      </div>
-      {hasLimit && meter.limit != null && (
-        <progress
-          className={`hub-progress ${
-            meter.exceeded || meter.watchlist_cap_exceeded
-              ? "hub-progress-danger"
-              : meter.used / meter.limit >= 0.8
-                ? "hub-progress-warn"
-                : "hub-progress-ok"
-          }`}
-          value={Math.min(meter.used, meter.limit)}
-          max={meter.limit}
-          aria-label={label}
-        />
-      )}
-      {meter.watchlist_cap != null && meter.watchlist_cap > 0 && meter.watchlist_usage != null && (
-        <p className="text-caption text-label-3 tabular-nums">
-          {t("chat.widgets.watchlistCapCount", {
-            used: meter.watchlist_usage,
-            limit: meter.watchlist_cap,
-          })}
-        </p>
-      )}
-    </div>
-  );
 }
 
 const EscalationCard = memo(function EscalationCard({

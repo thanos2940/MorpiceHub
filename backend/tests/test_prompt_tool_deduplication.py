@@ -9,9 +9,8 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlmodel import Session
 
-from app.agent import handlers
 from app.agent.handlers import ToolContext, _confirm_note, check_subtitles, get_server_load
-from app.agent.prompt import _BASE, build_system_instruction
+from app.agent.prompt import _ADMIN_SECTION, _BASE, build_system_instruction
 from app.agent.tools import (
     ADMIN_TOOL_DECLARATIONS,
     ADMIN_WRITE_TOOLS,
@@ -21,14 +20,33 @@ from app.agent.tools import (
     WRITE_TOOLS,
     get_tools_for_user,
 )
+from app.config import settings
+from app.guides import guide_index_for_prompt
+from app.integrations.arr import radarr, sonarr
+from app.integrations.maintainerr import maintainerr
 from app.integrations.omnisub import omnisub
 from app.integrations.plex import plex
+from app.integrations.pulsarr import pulsarr
+from app.integrations.qbittorrent import qbittorrent
 from app.integrations.tautulli import tautulli
 from app.models import Role, User
 from app import subtitles
 
 VIEWER_PAYLOAD_CEILING_CHARS = 16_000
 ADMIN_PAYLOAD_CEILING_CHARS = 19_500
+
+
+def _configure_all_integrations(monkeypatch) -> None:
+    monkeypatch.setattr(omnisub, "base_url", "http://omnisub.test")
+    monkeypatch.setattr(omnisub, "api_key", "key")
+    monkeypatch.setattr(maintainerr, "base_url", "http://maintainerr.test")
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test")
+    monkeypatch.setattr(pulsarr, "api_key", "key")
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qbit.test")
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test")
+    monkeypatch.setattr(radarr, "api_key", "key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test")
+    monkeypatch.setattr(sonarr, "api_key", "key")
 
 
 def _fixed_payload_chars(user: User) -> int:
@@ -43,7 +61,8 @@ def _fixed_payload_chars(user: User) -> int:
 
 
 @pytest.mark.parametrize("locale", ["el", "en"])
-def test_viewer_fixed_payload_under_ceiling(locale: str):
+def test_viewer_fixed_payload_under_ceiling(monkeypatch, locale: str):
+    _configure_all_integrations(monkeypatch)
     viewer = User(username="nikos", role=Role.USER, locale=locale)
     total = _fixed_payload_chars(viewer)
     assert total <= VIEWER_PAYLOAD_CEILING_CHARS, (
@@ -52,7 +71,8 @@ def test_viewer_fixed_payload_under_ceiling(locale: str):
 
 
 @pytest.mark.parametrize("locale", ["el", "en"])
-def test_admin_fixed_payload_under_ceiling(locale: str):
+def test_admin_fixed_payload_under_ceiling(monkeypatch, locale: str):
+    _configure_all_integrations(monkeypatch)
     admin = User(username="admin", role=Role.ADMIN, locale=locale)
     total = _fixed_payload_chars(admin)
     assert total <= ADMIN_PAYLOAD_CEILING_CHARS, (
@@ -114,7 +134,8 @@ def test_no_cross_section_confirmation_repetition_in_prompt():
 # ---------------------------------------------------------------------------
 
 
-def test_tool_counts_names_and_role_gating_preserved():
+def test_tool_counts_names_and_role_gating_preserved(monkeypatch):
+    _configure_all_integrations(monkeypatch)
     assert len(TOOL_DECLARATIONS) == 18
     assert len(ADMIN_TOOL_DECLARATIONS) == 10
     assert len(ALL_TOOL_DECLARATIONS) == 28
@@ -128,6 +149,153 @@ def test_tool_counts_names_and_role_gating_preserved():
     assert len(get_tools_for_user(viewer)) == 18
     assert len(get_tools_for_user(admin)) == 28
     assert all(not t["name"].startswith("admin_") for t in get_tools_for_user(viewer))
+
+
+@pytest.mark.parametrize("locale", ["el", "en"])
+def test_viewer_prompt_prefix_identical_across_users(locale: str):
+    u1 = User(username="nikos", role=Role.USER, locale=locale, can_request=True)
+    u2 = User(username="maria_long_name", role=Role.USER, locale=locale, can_request=True)
+    u3 = User(username="restricted_user", role=Role.USER, locale=locale, can_request=False)
+
+    expected_prefix = _BASE.format(
+        app_name=settings.app_name,
+        owner_name=settings.owner_display_name,
+        guide_index=guide_index_for_prompt(locale),
+    )
+
+    p1 = build_system_instruction(u1)
+    p2 = build_system_instruction(u2)
+    p3 = build_system_instruction(u3)
+
+    assert p1.startswith(expected_prefix)
+    assert p2.startswith(expected_prefix)
+    assert p3.startswith(expected_prefix)
+    assert p1[: len(expected_prefix)] == p2[: len(expected_prefix)] == p3[: len(expected_prefix)]
+
+    tail1 = p1[len(expected_prefix) :]
+    tail2 = p2[len(expected_prefix) :]
+    tail3 = p3[len(expected_prefix) :]
+    assert "nikos" in tail1 and "nikos" not in expected_prefix
+    assert "maria_long_name" in tail2 and "maria_long_name" not in expected_prefix
+    assert "restricted_user" in tail3
+    assert "disabled" not in tail1.lower()
+    assert "disabled" in tail3.lower()
+
+
+@pytest.mark.parametrize("locale", ["el", "en"])
+def test_admin_prompt_prefix_identical_across_users(locale: str):
+    a1 = User(username="thanos", role=Role.ADMIN, locale=locale)
+    a2 = User(username="co_owner", role=Role.ADMIN, locale=locale)
+
+    expected_prefix = (
+        _BASE.format(
+            app_name=settings.app_name,
+            owner_name=settings.owner_display_name,
+            guide_index=guide_index_for_prompt(locale),
+        )
+        + _ADMIN_SECTION
+    )
+
+    p1 = build_system_instruction(a1)
+    p2 = build_system_instruction(a2)
+
+    assert p1.startswith(expected_prefix)
+    assert p2.startswith(expected_prefix)
+    assert p1[: len(expected_prefix)] == p2[: len(expected_prefix)]
+    assert "thanos" not in expected_prefix
+    assert "co_owner" not in expected_prefix
+    assert "thanos" in p1[len(expected_prefix) :]
+    assert "co_owner" in p2[len(expected_prefix) :]
+
+
+def test_tool_serialization_deterministic_for_identical_profiles(monkeypatch):
+    _configure_all_integrations(monkeypatch)
+    v1 = User(username="nikos", role=Role.USER, locale="el", can_request=True)
+    v2 = User(username="maria", role=Role.USER, locale="en", can_request=True)
+    a1 = User(username="thanos", role=Role.ADMIN, locale="el")
+    a2 = User(username="elena", role=Role.ADMIN, locale="en")
+
+    assert json.dumps(get_tools_for_user(v1), separators=(",", ":")) == json.dumps(
+        get_tools_for_user(v2), separators=(",", ":")
+    )
+    assert json.dumps(get_tools_for_user(a1), separators=(",", ":")) == json.dumps(
+        get_tools_for_user(a2), separators=(",", ":")
+    )
+    assert [t["name"] for t in get_tools_for_user(v1)] == [t["name"] for t in TOOL_DECLARATIONS]
+    assert [t["name"] for t in get_tools_for_user(a1)] == [t["name"] for t in ALL_TOOL_DECLARATIONS]
+
+
+def test_get_tools_for_user_filters_unconfigured_integrations_and_can_request(monkeypatch):
+    _configure_all_integrations(monkeypatch)
+    viewer = User(username="nikos", role=Role.USER, locale="el", can_request=True)
+    viewer_no_req = User(username="kostas", role=Role.USER, locale="el", can_request=False)
+    admin = User(username="thanos", role=Role.ADMIN, locale="el", can_request=True)
+
+    full_viewer = [t["name"] for t in get_tools_for_user(viewer)]
+    full_admin = [t["name"] for t in get_tools_for_user(admin)]
+    assert len(full_viewer) == 18
+    assert len(full_admin) == 28
+
+    # 1. Disable Omnisub
+    with monkeypatch.context() as m:
+        m.setattr(omnisub, "base_url", "")
+        v_names = {t["name"] for t in get_tools_for_user(viewer)}
+        a_names = {t["name"] for t in get_tools_for_user(admin)}
+        assert set(full_viewer) - v_names == {
+            "check_subtitles",
+            "request_subtitles",
+            "fix_subtitle_timing",
+        }
+        assert set(full_admin) - a_names == {
+            "check_subtitles",
+            "request_subtitles",
+            "fix_subtitle_timing",
+            "admin_revert_subtitle_timing",
+        }
+
+    # 2. Disable Maintainerr
+    with monkeypatch.context() as m:
+        m.setattr(maintainerr, "base_url", "")
+        v_names = {t["name"] for t in get_tools_for_user(viewer)}
+        a_names = {t["name"] for t in get_tools_for_user(admin)}
+        assert set(full_viewer) - v_names == {"rescue_leaving_soon"}
+        assert set(full_admin) - a_names == {"rescue_leaving_soon"}
+
+    # 3. Disable Pulsarr (admin_get_all_quotas must remain enabled)
+    with monkeypatch.context() as m:
+        m.setattr(pulsarr, "base_url", "")
+        v_names = {t["name"] for t in get_tools_for_user(viewer)}
+        a_names = {t["name"] for t in get_tools_for_user(admin)}
+        assert set(full_viewer) - v_names == {"get_my_requests"}
+        assert set(full_admin) - a_names == {
+            "get_my_requests",
+            "admin_get_pulsarr_approvals",
+            "admin_review_pulsarr_approval",
+        }
+        assert "admin_get_all_quotas" in a_names
+
+    # 4. Disable qBittorrent
+    with monkeypatch.context() as m:
+        m.setattr(qbittorrent, "base_url", "")
+        v_names = {t["name"] for t in get_tools_for_user(viewer)}
+        a_names = {t["name"] for t in get_tools_for_user(admin)}
+        assert set(full_viewer) - v_names == {"get_download_status"}
+        assert set(full_admin) - a_names == {"get_download_status"}
+
+    # 5. Disable Radarr and Sonarr (download_media requires either)
+    with monkeypatch.context() as m:
+        m.setattr(radarr, "base_url", "")
+        assert "download_media" in {t["name"] for t in get_tools_for_user(viewer)}
+        m.setattr(sonarr, "base_url", "")
+        v_names = {t["name"] for t in get_tools_for_user(viewer)}
+        a_names = {t["name"] for t in get_tools_for_user(admin)}
+        assert set(full_viewer) - v_names == {"download_media"}
+        assert set(full_admin) - a_names == {"download_media"}
+
+    # 6. Viewer with can_request == False
+    v_no_req_names = {t["name"] for t in get_tools_for_user(viewer_no_req)}
+    assert set(full_viewer) - v_no_req_names == {"request_media", "download_media"}
+    assert "remove_from_watchlist" in v_no_req_names
 
 
 def test_shared_parameter_schemas_unchanged():

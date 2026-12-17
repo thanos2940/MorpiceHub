@@ -19,15 +19,16 @@ Verifies:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import sqlite3
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
-from sqlmodel import Session, SQLModel, col, desc, select
+from sqlmodel import Session, select
 
 from app import db as db_mod
 from app.config import settings
@@ -65,7 +66,7 @@ async def test_download_telemetry_parallelizes_qb_and_arr(perf_user: User, monke
     list is fetched only once authorized queue records exist (one extra stage)."""
     delay = 0.10
 
-    async def slow_torrents():
+    async def slow_torrents(*_args, **_kwargs):
         await asyncio.sleep(delay)
         return [
             {
@@ -112,6 +113,7 @@ async def test_download_telemetry_parallelizes_qb_and_arr(perf_user: User, monke
     monkeypatch.setattr(type(qbittorrent), "configured", property(lambda self: True))
     monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
     monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(qbittorrent, "get_torrents_summary", slow_torrents)
     monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", slow_torrents)
     monkeypatch.setattr(qbittorrent, "get_transfer_info", slow_transfer)
     monkeypatch.setattr(radarr, "get_queue", slow_radarr_queue)
@@ -136,7 +138,7 @@ async def test_download_telemetry_preserves_qb_integration_error_fallback(
     perf_user: User, monkeypatch
 ):
     """When qBittorrent raises IntegrationError, *arr queues still return degraded telemetry."""
-    async def failing_torrents():
+    async def failing_torrents(*_args, **_kwargs):
         raise IntegrationError("qbittorrent", "qBittorrent timed out")
 
     async def ok_transfer():
@@ -159,6 +161,7 @@ async def test_download_telemetry_preserves_qb_integration_error_fallback(
     monkeypatch.setattr(type(qbittorrent), "configured", property(lambda self: True))
     monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
     monkeypatch.setattr(type(sonarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(qbittorrent, "get_torrents_summary", failing_torrents)
     monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", failing_torrents)
     monkeypatch.setattr(qbittorrent, "get_transfer_info", ok_transfer)
     monkeypatch.setattr(radarr, "get_queue", ok_radarr_queue)
@@ -205,7 +208,7 @@ async def test_get_my_requests_two_stage_latency_and_unmatched_dls_warming(
         plex_cache[title] = res
         return res
 
-    async def slow_torrents():
+    async def slow_torrents(*_args, **_kwargs):
         await asyncio.sleep(delay)
         return [
             {
@@ -283,6 +286,7 @@ async def test_get_my_requests_two_stage_latency_and_unmatched_dls_warming(
     monkeypatch.setattr(type(pulsarr), "configured", property(lambda self: True))
     monkeypatch.setattr(type(plex), "configured", property(lambda self: True))
 
+    monkeypatch.setattr(qbittorrent, "get_torrents_summary", slow_torrents)
     monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", slow_torrents)
     monkeypatch.setattr(qbittorrent, "get_transfer_info", slow_transfer)
     monkeypatch.setattr(radarr, "get_queue", slow_radarr_queue)
@@ -296,7 +300,7 @@ async def test_get_my_requests_two_stage_latency_and_unmatched_dls_warming(
     monkeypatch.setattr(plex, "search", fake_plex_search)
 
     t0 = time.perf_counter()
-    payload = await requests_router.get_my_requests(limit=None, user=perf_user, session=db)
+    payload = await requests_router.get_my_requests(limit=50, offset=0, user=perf_user)
     elapsed = time.perf_counter() - t0
 
     titles = {item["title"] for item in payload["requests"]}
@@ -368,7 +372,7 @@ async def test_missing_pulsarr_user_id_resolved_concurrently_and_persisted(
     monkeypatch.setattr(requests_router, "get_filtered_download_telemetry", fake_dl)
 
     t0 = time.perf_counter()
-    payload = await requests_router.get_my_requests(limit=None, user=user, session=db)
+    payload = await requests_router.get_my_requests(limit=50, offset=0, user=user)
     elapsed = time.perf_counter() - t0
 
     assert find_user_called is True
@@ -439,21 +443,22 @@ async def test_marking_20_completed_audits_commits_once(
     monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
 
     commit_count = 0
-    real_commit = db.commit
+    real_commit = Session.commit
 
-    def counting_commit():
+    def counting_commit(self):
         nonlocal commit_count
         commit_count += 1
-        return real_commit()
+        return real_commit(self)
 
-    monkeypatch.setattr(db, "commit", counting_commit)
+    monkeypatch.setattr(Session, "commit", counting_commit)
 
-    payload = await requests_router.get_my_requests(limit=None, user=perf_user, session=db)
+    payload = await requests_router.get_my_requests(limit=50, offset=0, user=perf_user)
 
     assert len(payload["requests"]) == 20
     assert all(r["status"] == "completed" for r in payload["requests"])
     assert commit_count == 1, f"Expected exactly 1 commit for 20 completed rows, got {commit_count}"
 
+    db.expire_all()
     persisted = db.exec(
         select(RequestAudit).where(RequestAudit.user_id == perf_user.id)
     ).all()
@@ -548,21 +553,22 @@ async def test_50_completed_items_bound_plex_search_concurrency_to_6(
     monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
     monkeypatch.setattr(plex, "search", tracked_plex_search)
 
-    payload = await requests_router.get_my_requests(limit=None, user=perf_user, session=db)
+    payload = await requests_router.get_my_requests(limit=50, offset=0, user=perf_user)
 
     assert len(payload["requests"]) == 50
+    assert payload["has_more"] is False
     assert all(r["plex_url"] for r in payload["requests"]), "All 50 completed items should resolve plex_url"
     assert max_in_flight <= 6, f"Expected <= 6 concurrent plex.search calls, observed {max_in_flight}"
     assert max_in_flight >= 2, "Expected concurrent Plex lookups within semaphore bound"
 
 
-def test_get_my_requests_optional_limit_param(
+def test_get_my_requests_default_limit_50_and_offset_pagination(
     client: TestClient, perf_user: User, db: Session, monkeypatch
 ):
-    """GET /api/requests/me?limit=N bounds RequestAudit reads while omitting limit returns all."""
+    """GET /api/requests/me defaults to limit=50 with offset pagination and has_more."""
     requests_router.build_availability_index.cache_clear()
-    base_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    for i in range(10):
+    base_time = datetime(2026, 1, 1, tzinfo=UTC)
+    for i in range(60):
         db.add(
             RequestAudit(
                 user_id=perf_user.id,
@@ -577,10 +583,28 @@ def test_get_my_requests_optional_limit_param(
     db.commit()
 
     async def fake_dl(_user):
-        return {"available": True, "downloads": []}
+        return {
+            "available": True,
+            "downloads": [
+                {
+                    "hash": "abc123",
+                    "name": "Active Unmatched Movie",
+                    "clean_title": "Active Unmatched Movie",
+                    "media_type": "movie",
+                    "progress": 42.0,
+                }
+            ],
+        }
 
     async def fake_watchlist(_token: str):
-        return []
+        return [
+            {
+                "rating_key": "wl-only-1",
+                "title": "Watchlist Only Film",
+                "year": 2025,
+                "media_type": "movie",
+            }
+        ]
 
     monkeypatch.setattr(type(radarr), "configured", property(lambda self: False))
     monkeypatch.setattr(type(sonarr), "configured", property(lambda self: False))
@@ -591,14 +615,265 @@ def test_get_my_requests_optional_limit_param(
 
     client.cookies.set(COOKIE_NAME, issue_session(perf_user.id))
 
-    resp_all = client.get("/api/requests/me")
-    assert resp_all.status_code == 200
-    assert len(resp_all.json()["requests"]) == 10
+    # Default page 1: 50 audit rows + 1 active download + 1 watchlist item, has_more=True
+    resp_page1 = client.get("/api/requests/me")
+    assert resp_page1.status_code == 200
+    body1 = resp_page1.json()
+    assert body1["has_more"] is True
+    audit_titles_p1 = [r["title"] for r in body1["requests"] if r["audit_id"] is not None]
+    assert len(audit_titles_p1) == 50
+    assert audit_titles_p1[0] == "History Movie 59"
+    assert audit_titles_p1[-1] == "History Movie 10"
+    non_audit_ids_p1 = {r["id"] for r in body1["requests"] if r["audit_id"] is None}
+    assert "dl-abc123" in non_audit_ids_p1
+    assert "wl-wl-only-1" in non_audit_ids_p1
 
-    resp_limited = client.get("/api/requests/me?limit=3")
+    # Page 2 (offset=50): remaining 10 historical rows only (no downloads/watchlist), has_more=False
+    resp_page2 = client.get("/api/requests/me?limit=50&offset=50")
+    assert resp_page2.status_code == 200
+    body2 = resp_page2.json()
+    assert body2["has_more"] is False
+    titles_p2 = [r["title"] for r in body2["requests"]]
+    assert titles_p2 == [f"History Movie {i:02d}" for i in range(9, -1, -1)]
+    assert all(r["audit_id"] is not None for r in body2["requests"])
+
+    # Small custom limit + offset
+    resp_limited = client.get("/api/requests/me?limit=3&offset=2")
     assert resp_limited.status_code == 200
-    limited_titles = [r["title"] for r in resp_limited.json()["requests"]]
-    assert limited_titles == ["History Movie 09", "History Movie 08", "History Movie 07"]
+    body_limited = resp_limited.json()
+    assert body_limited["has_more"] is True
+    assert [r["title"] for r in body_limited["requests"]] == [
+        "History Movie 57",
+        "History Movie 56",
+        "History Movie 55",
+    ]
+
+    # Out-of-range offset returns empty list and has_more=False
+    resp_empty = client.get("/api/requests/me?limit=50&offset=500")
+    assert resp_empty.status_code == 200
+    assert resp_empty.json() == {"requests": [], "quota": None, "has_more": False, "degraded": {}}
+
+
+@pytest.mark.asyncio
+async def test_repeat_45s_poll_emits_zero_plex_searches_and_does_not_cache_transient_errors(
+    perf_user: User, db: Session, monkeypatch
+):
+    """Completed items cached in _resolve_plex_url (300s TTL) emit 0 plex.search calls on
+    subsequent 45s polls even after plex.search's 30s TTL expires; transient Plex errors
+    are not cached so the next poll recovers.
+    """
+    requests_router.build_availability_index.cache_clear()
+    requests_router._resolve_plex_url.cache_clear()
+
+    movies_in_radarr = []
+    for i in range(5):
+        title = f"Cached Plex Film {i:02d}"
+        db.add(
+            RequestAudit(
+                user_id=perf_user.id,
+                media_type="movie",
+                title=title,
+                external_id=f"rk-cache-{i}",
+                backend="pulsarr",
+                result="completed",
+                detail=json.dumps({"year": 2024}),
+            )
+        )
+        movies_in_radarr.append(
+            {
+                "id": 3000 + i,
+                "title": title,
+                "year": 2024,
+                "tmdbId": 70000 + i,
+                "hasFile": True,
+                "monitored": True,
+            }
+        )
+    db.commit()
+
+    search_calls: list[str] = []
+    fail_once_titles = {"Cached Plex Film 04"}
+
+    async def counting_plex_search(title: str, limit: int = 5):
+        search_calls.append(title)
+        if title in fail_once_titles:
+            fail_once_titles.remove(title)
+            raise RuntimeError("Transient Plex timeout")
+        return [
+            {
+                "title": title,
+                "year": 2024,
+                "media_type": "movie",
+                "rating_key": f"rk-{title}",
+            }
+        ]
+
+    async def fake_dl(_user):
+        return {"available": True, "downloads": []}
+
+    async def fake_radarr_movies():
+        return movies_in_radarr
+
+    async def fake_radarr_queue():
+        return []
+
+    async def fake_radarr_tags(_username: str):
+        return set()
+
+    async def fake_watchlist(_token: str):
+        return []
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(pulsarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(plex), "configured", property(lambda self: True))
+    monkeypatch.setattr(settings, "plex_machine_id", "machine-test-123")
+    monkeypatch.setattr(requests_router, "get_filtered_download_telemetry", fake_dl)
+    monkeypatch.setattr(radarr, "get_library_movies", fake_radarr_movies)
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+    monkeypatch.setattr(plex, "search", counting_plex_search)
+
+    # Poll 1: Film 00-03 resolve and cache in _resolve_plex_url; Film 04 fails transiently
+    payload1 = await requests_router.get_my_requests(limit=50, offset=0, user=perf_user)
+    by_title1 = {r["title"]: r["plex_url"] for r in payload1["requests"]}
+    for i in range(4):
+        assert by_title1[f"Cached Plex Film {i:02d}"] is not None
+    # Film 04 failed in warm_plex_lookups (first call) and recovered in _resolve_plex_url, OR
+    # let's test direct transient error recovery explicitly below.
+    assert len(search_calls) >= 5
+
+    # Poll 2 (45s later, plex.search 30s TTL expired, _resolve_plex_url 300s TTL still warm):
+    search_calls.clear()
+    plex.search.cache_clear() if hasattr(plex.search, "cache_clear") else None
+    payload2 = await requests_router.get_my_requests(limit=50, offset=0, user=perf_user)
+    by_title2 = {r["title"]: r["plex_url"] for r in payload2["requests"]}
+    assert all(by_title2[f"Cached Plex Film {i:02d}"] is not None for i in range(5))
+    assert search_calls == [], f"Expected 0 plex.search calls on repeat poll, got {search_calls}"
+
+    # Verify transient error inside _resolve_plex_url is never cached
+    requests_router._resolve_plex_url.cache_clear()
+    attempts = 0
+
+    async def flaky_search(title: str, limit: int = 5):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("Plex 503")
+        return [{"title": title, "year": 2024, "media_type": "movie", "rating_key": "rk-recover"}]
+
+    monkeypatch.setattr(plex, "search", flaky_search)
+    with pytest.raises(RuntimeError, match="Plex 503"):
+        await requests_router._resolve_plex_url("Outage Film", 2024, "movie")
+    assert not requests_router._resolve_plex_url.cache_has("Outage Film", 2024, "movie")
+    recovered_url = await requests_router._resolve_plex_url("Outage Film", 2024, "movie")
+    assert recovered_url is not None and "rk-recover" in recovered_url
+    assert attempts == 2
+
+
+def test_watchlist_index_lookup_parity():
+    """_WatchlistIndex matches rating_key, normalized title, and token-based titles identically
+    to the previous linear scan.
+    """
+    watchlist = [
+        {"rating_key": "101", "title": "The Matrix (1999)", "year": 1999, "thumb": "/t/matrix"},
+        {"rating_key": "102", "title": "Dune: Part Two", "year": 2024, "thumb": "/t/dune2"},
+        {"rating_key": "103", "title": "Inception", "year": 2010, "thumb": "/t/inception"},
+        {"rating_key": "104", "title": "Spider-Man: Across the Spider-Verse", "year": 2023, "thumb": "/t/spidey"},
+    ]
+    index = requests_router._WatchlistIndex(watchlist)
+
+    def linear_find(external_id, title):
+        for wl in watchlist:
+            if (external_id and str(external_id) == str(wl.get("rating_key"))) or requests_router._matches_title(
+                title, wl.get("title") or ""
+            ):
+                return wl
+        return None
+
+    probes = [
+        ("101", "Unrelated Alias"),
+        (None, "The Matrix"),
+        (None, "Dune Part Two"),
+        (None, "Inception 2010"),
+        (None, "Spider-Man Across Spider-Verse"),
+        (None, "Dune"),
+        ("999", "Totally Unknown Film"),
+        (None, ""),
+    ]
+    for ext_id, title in probes:
+        assert index.find(ext_id, title) == linear_find(ext_id, title), (
+            f"Parity mismatch for external_id={ext_id!r}, title={title!r}"
+        )
+
+
+@pytest.mark.asyncio
+async def test_get_my_requests_releases_db_session_before_upstream_awaits(
+    perf_user: User, db: Session, monkeypatch
+):
+    """get_my_requests holds 0 active SQLite Sessions during upstream awaits and opens no
+    write session when neither pulsarr_user_id nor RequestAudit rows change.
+    """
+    requests_router.build_availability_index.cache_clear()
+    db.add(
+        RequestAudit(
+            user_id=perf_user.id,
+            media_type="movie",
+            title="Already Done",
+            external_id="rk-done-1",
+            backend="pulsarr",
+            result="completed",
+            detail=json.dumps({"year": 2024}),
+        )
+    )
+    db.commit()
+
+    active_sessions = 0
+    sessions_opened = 0
+    observed_during_upstream: list[int] = []
+    real_enter = Session.__enter__
+    real_exit = Session.__exit__
+
+    def tracked_enter(self):
+        nonlocal active_sessions, sessions_opened
+        active_sessions += 1
+        sessions_opened += 1
+        return real_enter(self)
+
+    def tracked_exit(self, exc_type, exc, tb):
+        nonlocal active_sessions
+        active_sessions -= 1
+        return real_exit(self, exc_type, exc, tb)
+
+    async def fake_dl(_user):
+        observed_during_upstream.append(active_sessions)
+        await asyncio.sleep(0.01)
+        observed_during_upstream.append(active_sessions)
+        return {"available": True, "downloads": []}
+
+    async def fake_watchlist(_token: str):
+        observed_during_upstream.append(active_sessions)
+        return []
+
+    monkeypatch.setattr(Session, "__enter__", tracked_enter)
+    monkeypatch.setattr(Session, "__exit__", tracked_exit)
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(pulsarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(plex), "configured", property(lambda self: False))
+    monkeypatch.setattr(requests_router, "get_filtered_download_telemetry", fake_dl)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+
+    payload = await requests_router.get_my_requests(limit=50, offset=0, user=perf_user)
+
+    assert len(payload["requests"]) == 1
+    assert observed_during_upstream == [0, 0, 0], (
+        f"Expected 0 active DB sessions during upstream awaits, saw {observed_during_upstream}"
+    )
+    assert sessions_opened == 1, (
+        f"Expected only 1 read-only DB session when no writes occur, opened {sessions_opened}"
+    )
 
 
 def test_request_audit_index_migration_and_explain_query_plan(tmp_path, monkeypatch):

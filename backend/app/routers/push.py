@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from urllib.parse import urlparse
-
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
@@ -56,7 +54,7 @@ async def subscribe(
     try:
         # Rejects keys that are not a P-256 point before anything is stored.
         push.encrypt(b"", body.keys.p256dh, body.keys.auth)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "invalid subscription keys") from exc
 
     existing = session.exec(

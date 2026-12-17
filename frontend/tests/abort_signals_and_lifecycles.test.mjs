@@ -687,11 +687,171 @@ describe("Search, subtitle lookup, closeSelection, and page polling abort lifecy
     assert.equal(searchErrors, 0, "aborted search requests must never trigger search errors");
   });
 
-  it("verifies Requests.tsx, Subtitles.tsx, Status.tsx, and Chat.tsx wire AbortSignal and ignore abort errors", () => {
+  it("rapid admin tab switches, forced refresh, and unmount abort superseded fetches without racing tabLoading", async () => {
+    const harness = createAbortAwareFetchHarness();
+    globalThis.fetch = harness.fetchMock;
+
+    let tabLoading = false;
+    let errorCount = 0;
+    let toastCount = 0;
+    const loadedTabs = new Set();
+    const tabData = {};
+
+    function useAdminTabLifecycle({ tab }) {
+      const tabAbortRef = React.useRef(null);
+      const tabReqIdRef = React.useRef(0);
+
+      const loadTab = React.useCallback(async (targetTab, force = false) => {
+        tabAbortRef.current?.abort();
+        const controller = new AbortController();
+        tabAbortRef.current = controller;
+        const reqId = ++tabReqIdRef.current;
+        const opts = force
+          ? { force: true, signal: controller.signal }
+          : { signal: controller.signal };
+        const isStale = () => reqId !== tabReqIdRef.current || controller.signal.aborted;
+
+        tabLoading = true;
+        try {
+          if (targetTab === "escalations") {
+            const e = await apiMod.api.escalations(opts);
+            if (isStale()) return;
+            tabData.escalations = e.escalations;
+          } else if (targetTab === "users") {
+            const [uRes, lRes] = await Promise.allSettled([
+              apiMod.api.adminUsers(opts),
+              apiMod.api.plexLibraries(opts),
+            ]);
+            if (isStale()) return;
+            if (uRes.status === "fulfilled") {
+              tabData.users = uRes.value.users;
+            } else {
+              throw uRes.reason;
+            }
+            if (lRes.status === "fulfilled") {
+              tabData.libraries = lRes.value.libraries;
+            }
+          } else if (targetTab === "integrations") {
+            const i = await apiMod.api.integrations(force, controller.signal);
+            if (isStale()) return;
+            tabData.integrations = i;
+          } else if (targetTab === "downloads") {
+            const d = await apiMod.api.adminDownloads(opts);
+            if (isStale()) return;
+            tabData.downloads = d;
+          }
+          if (isStale()) return;
+          loadedTabs.add(targetTab);
+        } catch (err) {
+          if (apiMod.isAbortError(err) || isStale()) return;
+          errorCount += 1;
+          if (force) toastCount += 1;
+        } finally {
+          if (tabAbortRef.current === controller) {
+            tabAbortRef.current = null;
+          }
+          if (reqId === tabReqIdRef.current && !controller.signal.aborted) {
+            tabLoading = false;
+          }
+        }
+      }, []);
+
+      React.useEffect(() => {
+        void loadTab(tab);
+        return () => {
+          tabReqIdRef.current += 1;
+          tabAbortRef.current?.abort();
+          tabAbortRef.current = null;
+        };
+      }, [tab, loadTab]);
+
+      return { loadTab };
+    }
+
+    // 1. Mount on escalations -> switch to users -> switch to integrations while prior tabs are pending
+    const hook = renderHook(useAdminTabLifecycle, { tab: "escalations" });
+    assert.equal(harness.calls.length, 1);
+    assert.equal(harness.active.size, 1);
+    assert.equal(tabLoading, true);
+
+    hook.rerender({ tab: "users" });
+    await flushMicrotasks();
+    assert.equal(harness.calls[0].signal.aborted, true, "escalations fetch must be aborted on tab switch");
+    assert.equal(harness.calls.length, 3, "users tab fires adminUsers and plexLibraries");
+    assert.equal(harness.active.size, 2, "only the 2 users tab fetches should remain active");
+    assert.equal(tabLoading, true, "aborted escalations fetch must not clear tabLoading");
+
+    // Partial fulfillment on users tab followed immediately by switching to integrations
+    harness.calls[1].resolve({ users: [{ id: 1 }] });
+    hook.rerender({ tab: "integrations" });
+    await flushMicrotasks();
+    assert.equal(harness.calls[2].signal.aborted, true, "pending plexLibraries fetch must be aborted on tab switch");
+    assert.equal(tabData.users, undefined, "stale partial users response must not write state after switch");
+    assert.equal(loadedTabs.has("users"), false, "superseded users tab must not be marked loaded");
+    assert.equal(harness.calls.length, 4);
+    assert.equal(harness.active.size, 1, "only integrations fetch should remain active");
+    assert.equal(harness.calls[3].signal.aborted, false, "integrations fetch must stay active with forwarded signal");
+    assert.equal(tabLoading, true, "superseded users tab must not clear tabLoading while integrations loads");
+
+    // 2. Manual forced refresh during in-flight integrations fetch aborts prior request without error toast
+    const refreshPromise = hook.current.loadTab("integrations", true);
+    await flushMicrotasks();
+    assert.equal(harness.calls[3].signal.aborted, true, "forced refresh must abort prior integrations fetch");
+    assert.equal(harness.calls.length, 5);
+    assert.equal(harness.active.size, 1);
+    assert.equal(tabLoading, true, "tabLoading must stay true until forced refresh resolves");
+    assert.equal(errorCount, 0);
+    assert.equal(toastCount, 0);
+
+    // Resolve forced integrations fetch
+    harness.calls[4].resolve({ plex: { configured: true, reachable: true } });
+    await refreshPromise;
+    await flushMicrotasks();
+    assert.equal(tabLoading, false, "tabLoading clears once active request settles");
+    assert.equal(loadedTabs.has("integrations"), true);
+    assert.deepEqual(tabData.integrations, { plex: { configured: true, reachable: true } });
+    assert.equal(errorCount, 0);
+    assert.equal(toastCount, 0);
+
+    // 3. Switch to downloads and unmount while in flight
+    hook.rerender({ tab: "downloads" });
+    await flushMicrotasks();
+    assert.equal(harness.calls.length, 6);
+    assert.equal(harness.active.size, 1);
+    assert.equal(tabLoading, true);
+
+    hook.unmount();
+    await flushMicrotasks();
+    assert.equal(harness.calls[5].signal.aborted, true, "unmount must abort active admin tab fetch");
+    assert.equal(harness.active.size, 0, "unmount must leave 0 active admin tab fetches");
+    assert.equal(loadedTabs.has("downloads"), false);
+    assert.equal(errorCount, 0);
+    assert.equal(toastCount, 0);
+  });
+
+  it("verifies Admin.tsx, Requests.tsx, Subtitles.tsx, Status.tsx, and Chat.tsx wire AbortSignal and ignore abort errors", () => {
+    const adminSrc = fs.readFileSync("./src/pages/Admin.tsx", "utf-8");
     const requestsSrc = fs.readFileSync("./src/pages/Requests.tsx", "utf-8");
     const subtitlesSrc = fs.readFileSync("./src/pages/Subtitles.tsx", "utf-8");
     const statusSrc = fs.readFileSync("./src/pages/Status.tsx", "utf-8");
     const chatSrc = fs.readFileSync("./src/pages/Chat.tsx", "utf-8");
+
+    // Admin.tsx
+    assert.ok(adminSrc.includes("isAbortError"), "Admin.tsx must import/use isAbortError");
+    assert.ok(adminSrc.includes("GetRequestOptions"), "Admin.tsx must import/use GetRequestOptions");
+    assert.match(adminSrc, /new AbortController\(\)/, "Admin.tsx must instantiate AbortController in loadTab");
+    assert.match(adminSrc, /tabAbortRef\.current\?\.abort\(\)/, "Admin.tsx must abort prior tab request via tabAbortRef");
+    assert.match(adminSrc, /api\.integrations\(force,\s*controller\.signal\)/, "Admin.tsx must forward controller.signal to api.integrations");
+    assert.match(
+      adminSrc,
+      /if \(reqId === tabReqIdRef\.current && !controller\.signal\.aborted\)\s*\{\s*setTabLoading\(false\);/,
+      "Admin.tsx must guard setTabLoading(false) with request token and abort check",
+    );
+    assert.match(
+      adminSrc,
+      /void loadTab\(tab\);\s*return \(\) => \{[\s\S]*?tabReqIdRef\.current \+= 1;[\s\S]*?tabAbortRef\.current\?\.abort\(\);/,
+      "Admin.tsx tab-loading useEffect must increment tabReqIdRef and abort on cleanup",
+    );
 
     // Requests.tsx
     assert.ok(requestsSrc.includes("isAbortError"), "Requests.tsx must import/use isAbortError");

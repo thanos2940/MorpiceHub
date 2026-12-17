@@ -4,8 +4,10 @@ import { BrowserRouter } from "react-router-dom";
 
 import App from "./App";
 import { AuthProvider } from "./auth";
+import { isIOS } from "./utils/platform";
 import "./i18n";
 import "./index.css";
+import "./utils/pwaInstall";
 
 /**
  * Follow the reader's text-size preference, as native apps do.
@@ -23,12 +25,9 @@ import "./index.css";
  */
 function applyTextSize() {
   const root = document.documentElement;
-  const ua = navigator.userAgent;
-  const isIOS =
-    /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
   let scale = 1;
   try {
-    if (isIOS && CSS.supports("font", "-apple-system-body")) {
+    if (isIOS() && CSS.supports("font", "-apple-system-body")) {
       const probe = document.createElement("span");
       probe.style.cssText = "font: -apple-system-body; position: absolute; visibility: hidden;";
       root.appendChild(probe);

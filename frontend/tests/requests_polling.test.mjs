@@ -66,7 +66,7 @@ try {
   console.log("✓ refreshAll uses Promise.allSettled and is wired to handleManualRefresh and PullToRefresh");
 
   // 2e. Mutations call only fetchMyRequests()
-  for (const fnName of ["handleAutoSearch", "handleCreateRequest", "handleConfirmCancel", "handleRemoveWatchlist"]) {
+  for (const fnName of ["handleAutoSearch", "handleCreateRequest", "handleConfirmCancel", "commitWatchlistRemove"]) {
     const startIdx = src.indexOf(`const ${fnName} =`);
     assert(startIdx !== -1, `Must find ${fnName}`);
     const nextConstIdx = src.indexOf("\n  const ", startIdx + 10);
@@ -75,6 +75,15 @@ try {
     assert(!body.includes("refreshAll"), `${fnName} must NOT call refreshAll()`);
     assert(!body.includes("fetchMySubtitles"), `${fnName} must NOT call fetchMySubtitles()`);
     assert(!body.includes("fetchLeavingSoon"), `${fnName} must NOT call fetchLeavingSoon()`);
+  }
+  {
+    const startIdx = src.indexOf("const handleRemoveWatchlist =");
+    assert(startIdx !== -1, "Must find handleRemoveWatchlist");
+    const nextConstIdx = src.indexOf("\n  const ", startIdx + 10);
+    const body = src.slice(startIdx, nextConstIdx === -1 ? undefined : nextConstIdx);
+    assert(!body.includes("refreshAll"), "handleRemoveWatchlist must NOT call refreshAll()");
+    assert(!body.includes("fetchMySubtitles"), "handleRemoveWatchlist must NOT call fetchMySubtitles()");
+    assert(!body.includes("fetchLeavingSoon"), "handleRemoveWatchlist must NOT call fetchLeavingSoon()");
   }
   console.log("✓ All request mutations refresh only fetchMyRequests()");
 
@@ -180,6 +189,33 @@ try {
   assert.strictEqual(leavingData.length, 1, "Supplementary leavingSoon still renders when myRequests fails");
 
   console.log("✓ Parallel mount, request-only polling, Promise.allSettled refresh, and failure isolation passed");
+
+  // 4. Pagination merge deduplication (when a new request shifts offsets between Load older clicks)
+  assert.strictEqual(typeof requestsMod.mergeRequestPages, "function", "mergeRequestPages must be exported");
+  const page1 = [
+    { id: "101", title: "Brand New Movie", status: "queued" },
+    { id: "100", title: "Recent Movie", status: "completed" },
+    { id: "99", title: "Boundary Movie", status: "completed" },
+  ];
+  const older = [
+    { id: "99", title: "Boundary Movie (stale)", status: "queued" },
+    { id: "98", title: "Older Movie", status: "completed" },
+  ];
+  const merged = requestsMod.mergeRequestPages(page1, older);
+  assert.deepStrictEqual(
+    merged.map((x) => [x.id, x.status]),
+    [
+      ["101", "queued"],
+      ["100", "completed"],
+      ["99", "completed"],
+      ["98", "completed"],
+    ],
+    "mergeRequestPages must preserve first-page items and deduplicate older rows by id",
+  );
+  assert.strictEqual(requestsMod.mergeRequestPages(page1, []), page1, "Empty older list returns first page directly");
+  assert(src.includes("handleLoadOlder"), "Requests.tsx must wire handleLoadOlder");
+  console.log("✓ Pagination merge deduplication and Load older wiring passed");
+
   console.log("\nALL REGRESSION CHECKS PASSED!");
 } finally {
   await server.close();

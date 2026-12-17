@@ -159,16 +159,31 @@ export function humanTimeLeft(seconds: number | null, lang: "el" | "en"): string
 
 /**
  * The requests API hands back an already-formatted countdown ("15m", "1h 10m",
- * "45s", "unknown") rather than seconds. Parse it back so it can be phrased the
- * same plain way as everywhere else instead of leaking "1h 10m" at the reader.
+ * "45s", "unknown") or a raw .NET TimeSpan ("00:15:32", "1.02:30:00",
+ * "00:15:32.5000000") rather than seconds. Parse it back so it can be phrased
+ * the same plain way as everywhere else instead of leaking raw ETAs.
  */
 export function humanEtaLabel(raw: string | null, lang: "el" | "en"): string | null {
-  if (!raw || raw === "unknown") return null;
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === "unknown") return null;
+
+  if (trimmed.includes(":")) {
+    const tsMatch = /^(?:(\d+)\.)?(\d+):(\d{2}):(\d{2})(?:\.\d+)?$/.exec(trimmed);
+    if (!tsMatch) return null;
+    const days = tsMatch[1] ? Number(tsMatch[1]) : 0;
+    const hours = Number(tsMatch[2]);
+    const minutes = Number(tsMatch[3]);
+    const secs = Number(tsMatch[4]);
+    if (minutes > 59 || secs > 59) return null;
+    const totalSeconds = days * 86400 + hours * 3600 + minutes * 60 + secs;
+    return totalSeconds > 0 ? humanTimeLeft(totalSeconds, lang) : null;
+  }
 
   let seconds = 0;
   const pattern = /(\d+)\s*([dhms])/g;
   let match: RegExpExecArray | null;
-  while ((match = pattern.exec(raw)) !== null) {
+  while ((match = pattern.exec(trimmed)) !== null) {
     const value = Number(match[1]);
     const unit = match[2];
     seconds +=
@@ -177,3 +192,46 @@ export function humanEtaLabel(raw: string | null, lang: "el" | "en"): string | n
 
   return seconds > 0 ? humanTimeLeft(seconds, lang) : null;
 }
+
+/**
+ * Return true when a transfer speed value represents zero, missing, or invalid
+ * throughput (for example `"0 B/s"`, `"0.0 KB/s"`, `0`, or `null`).
+ */
+export function isIdleDownloadSpeed(speed: string | number | null | undefined): boolean {
+  if (speed == null) return true;
+  if (typeof speed === "number") return !Number.isFinite(speed) || speed <= 0;
+  const trimmed = speed.trim();
+  if (!trimmed) return true;
+  const match = trimmed.match(/^([+-]?\d+(?:\.\d+)?)/);
+  if (match) {
+    return Number(match[1]) <= 0;
+  }
+  return false;
+}
+
+/**
+ * Return the trimmed speed string only when it represents a positive transfer
+ * rate; otherwise return `null` so UI labels omit `"0 B/s"`.
+ */
+export function getActiveDownloadSpeed(speed: string | null | undefined): string | null {
+  if (typeof speed !== "string" || isIdleDownloadSpeed(speed)) {
+    return null;
+  }
+  return speed.trim();
+}
+
+/**
+ * Return true for non-stuck downloads that have not started moving yet
+ * (0% progress and an idle transfer speed).
+ */
+export function isIdleDownloadState(params: {
+  progress?: number | null;
+  speed?: string | number | null;
+  stuck?: boolean | null;
+}): boolean {
+  if (params.stuck) return false;
+  const progress = Number(params.progress ?? 0);
+  const isZeroProgress = !Number.isFinite(progress) || progress <= 0;
+  return isZeroProgress && isIdleDownloadSpeed(params.speed);
+}
+

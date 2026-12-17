@@ -23,11 +23,14 @@ import { useAuth } from "../auth";
 import { usePolling } from "../hooks/usePolling";
 import { announceTabReselect } from "../hooks/useTabReselect";
 import { setOwnerNameVariable } from "../i18n";
+import { isIOS } from "../utils/platform";
 import { syncPush } from "../utils/push";
+import { scrollElementTo } from "../utils/scroll";
 import { Ambient } from "./Ambient";
 import { Avatar } from "./Avatar";
 import { BookIcon, BookmarkIcon, ChatIcon, ShieldIcon, SubtitlesIcon } from "./Icons";
 import { SidebarSlotProvider } from "./SidebarSlot";
+import { SkipToContentLink } from "./SkipToContentLink";
 
 type Tab = {
   to: string;
@@ -38,7 +41,7 @@ type Tab = {
 
 export default function Layout({ children }: { children: ReactNode }) {
   const { t } = useTranslation();
-  const { user, offline } = useAuth();
+  const { user } = useAuth();
   const { owner_name: ownerName } = useAppConfig();
   useEffect(() => {
     setOwnerNameVariable(ownerName);
@@ -163,7 +166,7 @@ export default function Layout({ children }: { children: ReactNode }) {
   const onTabClick = (to: string) => (event: MouseEvent<HTMLAnchorElement>) => {
     if (location.pathname !== to) return;
     event.preventDefault();
-    mainRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+    scrollElementTo(mainRef.current, { top: 0 });
     announceTabReselect(to);
   };
 
@@ -175,16 +178,7 @@ export default function Layout({ children }: { children: ReactNode }) {
       style={{ paddingLeft: "var(--safe-left)", paddingRight: "var(--safe-right)" }}
     >
       <Ambient />
-      <a
-        href="#main-content"
-        onClick={(event) => {
-          event.preventDefault();
-          mainRef.current?.focus();
-        }}
-        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-[80] focus:rounded-full focus:bg-accent focus:px-4 focus:py-2.5 focus:text-subhead focus:font-semibold focus:text-accent-on focus:shadow-lg"
-      >
-        {t("nav.skipToContent")}
-      </a>
+      <SkipToContentLink targetRef={mainRef} />
       {/* ---------------------------------------------------------------
           Desktop sidebar. Replaces the tab bar from `lg` up: a bottom bar is
           a thumb pattern, and on a mouse-driven screen it puts navigation as
@@ -293,21 +287,6 @@ export default function Layout({ children }: { children: ReactNode }) {
         >
           <SidebarSlotProvider value={slotNode}>{children}</SidebarSlotProvider>
         </main>
-
-        {/* Silence used to be the only signal that the hub was unreachable:
-            lists stopped updating and nothing said why. Floats under the bar
-            so it never pushes the screen around. */}
-        {offline && (
-          <div
-            role="status"
-            className="pointer-events-none absolute inset-x-0 top-[calc(var(--safe-top)+68px)] z-40 flex justify-center px-5 sm:px-6 lg:px-8"
-          >
-            <div className="glass flex max-w-full items-center gap-2 rounded-full px-4 py-2 text-footnote font-medium text-label animate-banner-in">
-              <span className="h-2 w-2 shrink-0 rounded-full bg-warning" />
-              <span className="truncate">{t("common.offline")}</span>
-            </div>
-          </div>
-        )}
 
         {/* Floating glass tab bar — phones and portrait tablets. */}
         <nav
@@ -509,7 +488,7 @@ export function BrandMark({ size = 36 }: { size?: number }) {
 
   return (
     <span
-      className="relative flex shrink-0 items-center justify-center overflow-hidden rounded-[26%] bg-[#141211] shadow-[0_8px_20px_-10px_rgb(242_114_18/0.45),inset_0_0.5px_0_rgb(255_240_226/0.22),inset_0_0_0_0.5px_rgb(216_140_90/0.22)]"
+      className="relative flex shrink-0 items-center justify-center overflow-hidden rounded-[26%] bg-canvas shadow-[0_8px_20px_-10px_rgb(242_114_18/0.45),inset_0_0.5px_0_rgb(255_240_226/0.22),inset_0_0_0_0.5px_rgb(216_140_90/0.22)]"
       style={{ width: size, height: size }}
     >
       <svg viewBox="0 0 512 512" className="h-full w-full" aria-hidden="true">
@@ -663,10 +642,7 @@ function useVisualViewportFit(shellRef: RefObject<HTMLElement>) {
   useEffect(() => {
     const vv = window.visualViewport;
     const shell = shellRef.current;
-    const isIOS =
-      /iphone|ipad|ipod/i.test(navigator.userAgent) ||
-      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-    if (!vv || !shell || !isIOS) return;
+    if (!vv || !shell || !isIOS()) return;
 
     let frame = 0;
     const apply = () => {

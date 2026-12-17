@@ -27,7 +27,6 @@ Adversarially challenges and verifies:
 import asyncio
 import json
 import sys
-from typing import Any
 
 import httpx
 import pytest
@@ -43,7 +42,7 @@ from app.agent.handlers import (
     execute_request_media,
     prepare_download_media,
 )
-from app.agent.prompt import _BASE, build_system_instruction
+from app.agent.prompt import build_system_instruction
 from app.agent.tools import ALL_TOOL_DECLARATIONS, TOOL_DECLARATIONS, VIEWER_WRITE_TOOLS, WRITE_TOOLS
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import IntegrationError
