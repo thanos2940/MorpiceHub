@@ -39,9 +39,9 @@ export default defineConfig({
             "i18next",
             "react-i18next",
           ],
-          // react-markdown/remark-gfm are deliberately NOT named here: they
-          // are reached only through the dynamic import in Chat and Guides,
-          // and letting Rollup split them keeps them off the critical path.
+          // `marked` (used by `src/components/Markdown.tsx`) is deliberately NOT
+          // named here: it is reached only through the dynamic import in Chat,
+          // and letting Rollup split it keeps it off the critical path.
         },
       },
     },
