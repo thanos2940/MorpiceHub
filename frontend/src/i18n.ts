@@ -839,6 +839,9 @@ export const en = {
     failedToCancel: "Could not cancel request. Please try again.",
     loadFailed: "Couldn't load your requests",
     loadFailedBlurb: "The hub couldn't be reached, so this list may be out of date. Nothing you requested has been lost.",
+    loadOlder: "Load older requests",
+    loadingOlder: "Loading older requests…",
+    loadOlderFailed: "Couldn't load older requests. Tap to retry.",
     cancelSuccess: "Request cancelled.",
     alreadyCancelled: "Already cancelled.",
     tabs: {
@@ -1951,6 +1954,9 @@ export const el: typeof en = {
     failedToCancel: "Αποτυχία ακύρωσης αιτήματος. Δοκίμασε ξανά.",
     loadFailed: "Δεν φόρτωσαν τα αιτήματά σου",
     loadFailedBlurb: "Δεν μπόρεσα να επικοινωνήσω με τον server, οπότε η λίστα μπορεί να μην είναι ενημερωμένη. Δεν χάθηκε τίποτα από όσα ζήτησες.",
+    loadOlder: "Φόρτωση παλαιότερων αιτημάτων",
+    loadingOlder: "Φόρτωση παλαιότερων αιτημάτων…",
+    loadOlderFailed: "Δεν φορτώθηκαν τα παλαιότερα αιτήματα. Πάτα για επανάληψη.",
     cancelSuccess: "Το αίτημα ακυρώθηκε.",
     alreadyCancelled: "Έχει ήδη ακυρωθεί.",
     tabs: {

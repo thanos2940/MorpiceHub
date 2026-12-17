@@ -415,9 +415,14 @@ def async_ttl_cache(
         inflight: dict[str, asyncio.Task] = {}
 
         def make_key(args: tuple, kwargs: dict) -> str:
-            # Include client name/type so distinct clients (e.g. radarr vs sonarr) don't collide.
-            client_id = getattr(args[0], "name", type(args[0]).__name__) if args else ""
-            payload = json.dumps([client_id, args[1:], sorted(kwargs.items())], default=str)
+            # Include client name/type for bound ServiceClient methods (e.g. radarr vs sonarr)
+            # without discarding args[0] on standalone cached functions.
+            if args and isinstance(args[0], ServiceClient):
+                client_id = getattr(args[0], "name", type(args[0]).__name__)
+                key_args: Any = [client_id, args[1:]]
+            else:
+                key_args = args
+            payload = json.dumps([key_args, sorted(kwargs.items())], default=str)
             return hashlib.sha256(payload.encode()).hexdigest()
 
         @functools.wraps(func)
@@ -453,12 +458,18 @@ def async_ttl_cache(
                 return hit[1]
             return None
 
+        def cache_has(*args, **kwargs) -> bool:
+            key = make_key(args, kwargs)
+            hit = entries.get(key)
+            return hit is not None and time.monotonic() - hit[0] < ttl
+
         def cache_set(value: Any, *args, **kwargs) -> None:
             key = make_key(args, kwargs)
             entries[key] = (time.monotonic(), value)
 
         wrapper.cache_clear = entries.clear  # type: ignore[attr-defined]
         wrapper.cache_get = cache_get  # type: ignore[attr-defined]
+        wrapper.cache_has = cache_has  # type: ignore[attr-defined]
         wrapper.cache_set = cache_set  # type: ignore[attr-defined]
         return wrapper
 

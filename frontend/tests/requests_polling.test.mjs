@@ -180,6 +180,33 @@ try {
   assert.strictEqual(leavingData.length, 1, "Supplementary leavingSoon still renders when myRequests fails");
 
   console.log("✓ Parallel mount, request-only polling, Promise.allSettled refresh, and failure isolation passed");
+
+  // 4. Pagination merge deduplication (when a new request shifts offsets between Load older clicks)
+  assert.strictEqual(typeof requestsMod.mergeRequestPages, "function", "mergeRequestPages must be exported");
+  const page1 = [
+    { id: "101", title: "Brand New Movie", status: "queued" },
+    { id: "100", title: "Recent Movie", status: "completed" },
+    { id: "99", title: "Boundary Movie", status: "completed" },
+  ];
+  const older = [
+    { id: "99", title: "Boundary Movie (stale)", status: "queued" },
+    { id: "98", title: "Older Movie", status: "completed" },
+  ];
+  const merged = requestsMod.mergeRequestPages(page1, older);
+  assert.deepStrictEqual(
+    merged.map((x) => [x.id, x.status]),
+    [
+      ["101", "queued"],
+      ["100", "completed"],
+      ["99", "completed"],
+      ["98", "completed"],
+    ],
+    "mergeRequestPages must preserve first-page items and deduplicate older rows by id",
+  );
+  assert.strictEqual(requestsMod.mergeRequestPages(page1, []), page1, "Empty older list returns first page directly");
+  assert(src.includes("handleLoadOlder"), "Requests.tsx must wire handleLoadOlder");
+  console.log("✓ Pagination merge deduplication and Load older wiring passed");
+
   console.log("\nALL REGRESSION CHECKS PASSED!");
 } finally {
   await server.close();

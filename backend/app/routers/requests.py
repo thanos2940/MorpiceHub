@@ -24,11 +24,12 @@ from sqlmodel import Session, col, desc, select
 
 from app.auth.deps import get_current_user
 from app.config import settings
-from app.db import get_session
+from app.db import engine, get_session
 from app.errors import StructuredHTTPException
 from app.integrations.arr import arr_poster as _arr_poster
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
+    TTL_METADATA,
     TTL_QUERY,
     IntegrationError,
     NotConfigured,
@@ -802,18 +803,20 @@ async def is_media_available_on_server(
     return await _plex_has_title(title, year, media_type)
 
 
+@async_ttl_cache(ttl=TTL_METADATA, maxsize=512)
 async def _resolve_plex_url(
     title: str,
     year: int | None,
     media_type: str | None,
 ) -> str | None:
-    """Resolve a direct Plex Web URL for an available item via cached Plex search."""
+    """Resolve a direct Plex Web URL for an available item via cached Plex search.
+
+    Transient Plex search errors propagate out of the cache wrapper so outages
+    are not cached for ``TTL_METADATA`` seconds; callers treat errors as ``None``.
+    """
     if not plex.configured or not settings.plex_machine_id or not title:
         return None
-    try:
-        results = await plex.search(title, limit=5)
-    except Exception:  # noqa: BLE001 - best-effort deep link
-        return None
+    results = await plex.search(title, limit=5)
     for item in results or []:
         if not _matches_title(title, item.get("title") or ""):
             continue
@@ -824,6 +827,52 @@ async def _resolve_plex_url(
         if rk := item.get("rating_key"):
             return plex.build_plex_web_url(str(rk))
     return None
+
+
+class _WatchlistIndex:
+    """Index Plex Watchlist items by rating_key, normalized title, and title tokens."""
+
+    def __init__(self, watchlist_items: list[dict[str, Any]]) -> None:
+        self._by_rating_key: dict[str, dict[str, Any]] = {}
+        self._by_norm_title: dict[str, dict[str, Any]] = {}
+        self._by_token: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+        for idx, wl in enumerate(watchlist_items):
+            rk = wl.get("rating_key")
+            if rk is not None:
+                rk_str = str(rk)
+                if rk_str and rk_str not in self._by_rating_key:
+                    self._by_rating_key[rk_str] = wl
+            wl_title = wl.get("title") or ""
+            norm = _normalize_title(wl_title)
+            if norm and norm not in self._by_norm_title:
+                self._by_norm_title[norm] = wl
+            seen_tokens: set[str] = set()
+            for tok in _title_tokens(wl_title):
+                if tok in seen_tokens:
+                    continue
+                seen_tokens.add(tok)
+                self._by_token.setdefault(tok, []).append((idx, wl))
+
+    def find(self, external_id: Any, title: str) -> dict[str, Any] | None:
+        if external_id:
+            rk_match = self._by_rating_key.get(str(external_id))
+            if rk_match is not None:
+                return rk_match
+        norm = _normalize_title(title)
+        if not norm:
+            return None
+        exact = self._by_norm_title.get(norm)
+        if exact is not None:
+            return exact
+        candidates: dict[int, dict[str, Any]] = {}
+        for tok in _title_tokens(title):
+            for idx, wl in self._by_token.get(tok, ()):
+                candidates.setdefault(idx, wl)
+        for idx in sorted(candidates):
+            wl = candidates[idx]
+            if _matches_title(title, wl.get("title") or ""):
+                return wl
+        return None
 
 
 @router.get("/leaving-soon")
@@ -1114,18 +1163,23 @@ def _resolve_held_reason(
 
 @router.get("/me")
 async def get_my_requests(
-    limit: int | None = Query(default=None, ge=1),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     user: User = Depends(get_current_user),
-    session: Session = Depends(get_session),
 ) -> dict[str, Any]:
-    """Return all media requests belonging to the authenticated user.
+    """Return paginated media requests belonging to the authenticated user.
 
-    Aggregates:
+    Aggregates (for the first page, ``offset == 0``):
     - RequestAudit records submitted by this user
     - Active server downloads in qBittorrent matching this user's requests
     - Active Radarr/Sonarr queue records tagged with pulsarr-user-<username> / pulsarr-<username>
     - Items currently on the user's Plex Watchlist
+
+    When ``offset > 0``, returns only historical RequestAudit rows.
     """
+    effective_limit = limit if isinstance(limit, int) and limit > 0 else 50
+    effective_offset = offset if isinstance(offset, int) and offset >= 0 else 0
+
     plex_token = decrypt_token(user.plex_token_encrypted)
     is_admin = getattr(user, "role", None) in {Role.ADMIN, "admin"}
     username = (user.username or "").strip().lower()
@@ -1133,15 +1187,23 @@ async def get_my_requests(
         str(user.pulsarr_user_id) if getattr(user, "pulsarr_user_id", None) else None
     )
 
-    # 1. Fetch user's RequestAudit records from DB (serialized on `session`)
-    audit_stmt = (
-        select(RequestAudit)
-        .where(RequestAudit.user_id == user.id)
-        .order_by(desc(col(RequestAudit.created_at)), desc(col(RequestAudit.id)))
-    )
-    if isinstance(limit, int) and limit > 0:
-        audit_stmt = audit_stmt.limit(limit)
-    audit_records = session.exec(audit_stmt).all()
+    # 1. Fetch a bounded page of the user's RequestAudit records in a short-lived
+    #    session so the SQLite connection is released before upstream awaits.
+    with Session(engine, expire_on_commit=False) as db_session:
+        audit_stmt = (
+            select(RequestAudit)
+            .where(RequestAudit.user_id == user.id)
+            .order_by(desc(col(RequestAudit.created_at)), desc(col(RequestAudit.id)))
+            .offset(effective_offset)
+            .limit(effective_limit + 1)
+        )
+        audit_rows = list(db_session.exec(audit_stmt).all())
+
+    has_more = len(audit_rows) > effective_limit
+    audit_records = audit_rows[:effective_limit]
+
+    if effective_offset > 0 and not audit_records:
+        return {"requests": [], "quota": None, "has_more": False}
 
     # 2. Fetch downloads, queues, user tags, the shared availability index,
     #    the watchlist, and Pulsarr quota resolution all concurrently in one gather.
@@ -1222,22 +1284,6 @@ async def get_my_requests(
             if isinstance(summary, dict):
                 limit_summary = summary
 
-    if resolved_pulsarr_uid:
-        try:
-            user.pulsarr_user_id = resolved_pulsarr_uid
-            session.add(user)
-            session.commit()
-        except Exception as exc:  # noqa: BLE001 - best-effort user resolution
-            log.warning(
-                "Could not persist Pulsarr user id for %s: %s",
-                getattr(user, "username", "?"),
-                exc,
-            )
-            try:
-                session.rollback()
-            except Exception:  # noqa: BLE001
-                pass
-
     # If the index could not be built, hand the loops an empty one rather than
     # None: None makes each row try to rebuild it, so one Radarr outage would
     # turn into a failed fetch per request row. Empty means "ask Plex", which
@@ -1246,23 +1292,24 @@ async def get_my_requests(
         availability = _AvailabilityIndex()
 
     # Anything the *arr libraries already know about needs no Plex round-trip;
-    # the rest (audit records, active/unmatched downloads, and watchlist items)
-    # are fetched together so the inline checks below hit cache.
+    # the rest (audit records, and on page 1 active/unmatched downloads and
+    # watchlist items) are fetched together so the inline checks below hit cache.
     dl_lookup_titles: list[str] = []
-    for dl in active_downloads:
-        dl_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or ""
-        dl_lookup_title = dl.get("base_title") or _strip_episode_suffix(dl_name) or dl_name
-        if dl_lookup_title:
-            dl_lookup_titles.append(dl_lookup_title)
+    if effective_offset == 0:
+        for dl in active_downloads:
+            dl_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or ""
+            dl_lookup_title = dl.get("base_title") or _strip_episode_suffix(dl_name) or dl_name
+            if dl_lookup_title:
+                dl_lookup_titles.append(dl_lookup_title)
+
+    warm_candidates = [a.title for a in audit_records]
+    if effective_offset == 0:
+        warm_candidates += dl_lookup_titles + [w.get("title") or "" for w in watchlist_items]
 
     await warm_plex_lookups(
         [
             title
-            for title in (
-                [a.title for a in audit_records]
-                + dl_lookup_titles
-                + [w.get("title") or "" for w in watchlist_items]
-            )
+            for title in warm_candidates
             if title and not availability.has(title)
         ]
     )
@@ -1289,8 +1336,10 @@ async def get_my_requests(
         if is_admin or bool(sonarr_user_tags & series_tags):
             user_sonarr_queue.append(s)
 
+    watchlist_index = _WatchlistIndex(watchlist_items)
+
     # Process RequestAudit records first
-    audits_updated = False
+    completed_audit_ids: list[int] = []
     for audit in audit_records:
         norm_title = _normalize_title(audit.title)
         dedup_key = str(audit.external_id) if audit.external_id else norm_title
@@ -1322,12 +1371,8 @@ async def get_my_requests(
                     except Exception:
                         pass
 
-        # Check watchlist for matching item to grab poster/details
-        wl_match = None
-        for wl in watchlist_items:
-            if (audit.external_id and str(audit.external_id) == str(wl.get("rating_key"))) or _matches_title(audit.title, wl.get("title") or ""):
-                wl_match = wl
-                break
+        # Check indexed watchlist for matching item to grab poster/details
+        wl_match = watchlist_index.find(audit.external_id, audit.title)
 
         if wl_match:
             parsed_thumb = parsed_thumb or wl_match.get("thumb")
@@ -1361,8 +1406,8 @@ async def get_my_requests(
                 progress_val = 100.0
                 if audit.result != "completed":
                     audit.result = "completed"
-                    session.add(audit)
-                    audits_updated = True
+                    if audit.id is not None:
+                        completed_audit_ids.append(audit.id)
             else:
                 # Check active downloads first (especially for partial TV shows)
                 for dl in unmatched_dls:
@@ -1405,8 +1450,8 @@ async def get_my_requests(
                         progress_val = 100.0
                         if audit.result != "completed":
                             audit.result = "completed"
-                            session.add(audit)
-                            audits_updated = True
+                            if audit.id is not None:
+                                completed_audit_ids.append(audit.id)
                     else:
                         status_val = "queued"
 
@@ -1478,194 +1523,231 @@ async def get_my_requests(
             }
         )
 
-    if audits_updated:
-        session.commit()
+    if resolved_pulsarr_uid or completed_audit_ids:
+        with Session(engine, expire_on_commit=False) as db_session:
+            try:
+                if resolved_pulsarr_uid:
+                    user.pulsarr_user_id = resolved_pulsarr_uid
+                    db_user = db_session.get(User, user.id)
+                    if db_user is not None:
+                        db_user.pulsarr_user_id = resolved_pulsarr_uid
+                        db_session.add(db_user)
+                if completed_audit_ids:
+                    rows_to_complete = db_session.exec(
+                        select(RequestAudit).where(col(RequestAudit.id).in_(completed_audit_ids))
+                    ).all()
+                    for row in rows_to_complete:
+                        row.result = "completed"
+                        db_session.add(row)
+                db_session.commit()
+            except Exception as exc:  # noqa: BLE001 - best-effort persistence
+                log.warning(
+                    "Could not persist request updates for %s: %s",
+                    getattr(user, "username", "?"),
+                    exc,
+                )
+                try:
+                    db_session.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
 
-    # Add active downloads that weren't in audit records
-    for dl in unmatched_dls:
-        dl_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or "Unknown"
-        norm = _normalize_title(dl_name)
-        if norm in processed_titles:
-            continue
-        processed_titles.add(norm)
+    if effective_offset == 0:
+        # Add active downloads that weren't in audit records
+        for dl in unmatched_dls:
+            dl_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or "Unknown"
+            norm = _normalize_title(dl_name)
+            if norm in processed_titles:
+                continue
+            processed_titles.add(norm)
 
-        dl_media_type = dl.get("media_type") or ("movie" if " - S" not in dl_name else "show")
-        dl_lookup_title = dl.get("base_title") or _strip_episode_suffix(dl_name) or dl_name
-        dl_year = dl.get("year")
-        dl_tmdb_id = dl.get("tmdb_id")
-        dl_tvdb_id = dl.get("tvdb_id")
-        dl_season = dl.get("season")
+            dl_media_type = dl.get("media_type") or ("movie" if " - S" not in dl_name else "show")
+            dl_lookup_title = dl.get("base_title") or _strip_episode_suffix(dl_name) or dl_name
+            dl_year = dl.get("year")
+            dl_tmdb_id = dl.get("tmdb_id")
+            dl_tvdb_id = dl.get("tvdb_id")
+            dl_season = dl.get("season")
 
-        monitored_val = availability.get_monitored(
-            title=dl_lookup_title,
-            year=dl_year,
-            media_type=dl_media_type,
-            season=dl_season,
-            tmdb_id=dl_tmdb_id,
-            tvdb_id=dl_tvdb_id,
-        )
-        meta = availability.get_metadata(
-            title=dl_lookup_title,
-            year=dl_year,
-            media_type=dl_media_type,
-            tmdb_id=dl_tmdb_id,
-            tvdb_id=dl_tvdb_id,
-        )
+            monitored_val = availability.get_monitored(
+                title=dl_lookup_title,
+                year=dl_year,
+                media_type=dl_media_type,
+                season=dl_season,
+                tmdb_id=dl_tmdb_id,
+                tvdb_id=dl_tvdb_id,
+            )
+            meta = availability.get_metadata(
+                title=dl_lookup_title,
+                year=dl_year,
+                media_type=dl_media_type,
+                tmdb_id=dl_tmdb_id,
+                tvdb_id=dl_tvdb_id,
+            )
 
-        dl_has_file = await is_media_available_on_server(
-            title=dl_lookup_title,
-            year=dl_year,
-            media_type=dl_media_type,
-            index=availability,
-            tmdb_id=dl_tmdb_id,
-            tvdb_id=dl_tvdb_id,
-        )
-        dl_in_library = availability.in_library(
-            title=dl_lookup_title,
-            year=dl_year,
-            media_type=dl_media_type,
-            tmdb_id=dl_tmdb_id,
-            tvdb_id=dl_tvdb_id,
-        )
+            dl_has_file = await is_media_available_on_server(
+                title=dl_lookup_title,
+                year=dl_year,
+                media_type=dl_media_type,
+                index=availability,
+                tmdb_id=dl_tmdb_id,
+                tvdb_id=dl_tvdb_id,
+            )
+            dl_in_library = availability.in_library(
+                title=dl_lookup_title,
+                year=dl_year,
+                media_type=dl_media_type,
+                tmdb_id=dl_tmdb_id,
+                tvdb_id=dl_tvdb_id,
+            )
 
-        items.append(
-            {
-                "id": f"dl-{dl.get('hash', 'unknown')}",
-                "audit_id": None,
-                "title": dl_name,
-                "year": dl_year,
-                "media_type": dl_media_type,
-                "season": dl_season,
-                "episode": None,
-                "tmdb_id": meta.get("tmdb_id") or dl_tmdb_id,
-                "tvdb_id": meta.get("tvdb_id") or dl_tvdb_id,
-                "poster": meta.get("poster"),
-                "thumb": meta.get("poster"),
-                "has_file": bool(dl_has_file),
-                "in_library": dl_in_library,
-                "held_reason": None,
-                "status": "stuck" if dl.get("stuck") else "downloading",
-                "progress": float(dl.get("progress", 0.0)),
-                "download_speed": dl.get("download_speed_human"),
-                "eta": dl.get("eta_human"),
-                "monitored": monitored_val,
-                "created_at": _extract_timestamp(dl, "created_at", "added_at", "added", "added_on"),
-                **_stuck_fields(dl, is_admin=is_admin),
-            }
-        )
+            items.append(
+                {
+                    "id": f"dl-{dl.get('hash', 'unknown')}",
+                    "audit_id": None,
+                    "title": dl_name,
+                    "year": dl_year,
+                    "media_type": dl_media_type,
+                    "season": dl_season,
+                    "episode": None,
+                    "tmdb_id": meta.get("tmdb_id") or dl_tmdb_id,
+                    "tvdb_id": meta.get("tvdb_id") or dl_tvdb_id,
+                    "poster": meta.get("poster"),
+                    "thumb": meta.get("poster"),
+                    "has_file": bool(dl_has_file),
+                    "in_library": dl_in_library,
+                    "held_reason": None,
+                    "status": "stuck" if dl.get("stuck") else "downloading",
+                    "progress": float(dl.get("progress", 0.0)),
+                    "download_speed": dl.get("download_speed_human"),
+                    "eta": dl.get("eta_human"),
+                    "monitored": monitored_val,
+                    "created_at": _extract_timestamp(dl, "created_at", "added_at", "added", "added_on"),
+                    **_stuck_fields(dl, is_admin=is_admin),
+                }
+            )
 
-    # Add remaining watchlist items not yet captured
-    for wl in watchlist_items:
-        wl_title = wl.get("title") or ""
-        norm = _normalize_title(wl_title)
-        if norm in processed_titles:
-            continue
-        processed_titles.add(norm)
+        # Add remaining watchlist items not yet captured
+        for wl in watchlist_items:
+            wl_title = wl.get("title") or ""
+            norm = _normalize_title(wl_title)
+            if norm in processed_titles:
+                continue
+            processed_titles.add(norm)
 
-        wl_year = wl.get("year")
-        wl_type = wl.get("media_type") or "movie"
-        is_wl_available = await is_media_available_on_server(
-            title=wl_title,
-            year=wl_year,
-            media_type=wl_type,
-            index=availability,
-        )
-        monitored_val = availability.get_monitored(
-            title=wl_title,
-            year=wl_year,
-            media_type=wl_type,
-        )
-        meta = availability.get_metadata(
-            title=wl_title,
-            year=wl_year,
-            media_type=wl_type,
-        )
-        wl_thumb = wl.get("thumb") or meta.get("poster")
-        wl_in_library = availability.in_library(
-            title=wl_title,
-            year=wl_year,
-            media_type=wl_type,
-        )
-        wl_is_show = (wl_type or "").strip().lower() in {"show", "series"}
-        wl_queue = _match_queue_record(
-            wl_title,
-            wl_type,
-            user_radarr_queue,
-            user_sonarr_queue,
-        )
-        wl_stuck_info: dict[str, Any] | None = None
-        wl_eta: str | None = None
-        wl_progress = 0.0
-        if not wl_is_show and is_wl_available:
-            wl_status = "completed"
-            wl_progress = 100.0
-        elif wl_queue:
-            wl_stuck_info = _queue_stuck_info(wl_queue)
-            if wl_stuck_info:
-                wl_status = "stuck"
-            elif is_arr_record_downloading(wl_queue):
-                wl_status = "downloading"
+            wl_year = wl.get("year")
+            wl_type = wl.get("media_type") or "movie"
+            is_wl_available = await is_media_available_on_server(
+                title=wl_title,
+                year=wl_year,
+                media_type=wl_type,
+                index=availability,
+            )
+            monitored_val = availability.get_monitored(
+                title=wl_title,
+                year=wl_year,
+                media_type=wl_type,
+            )
+            meta = availability.get_metadata(
+                title=wl_title,
+                year=wl_year,
+                media_type=wl_type,
+            )
+            wl_thumb = wl.get("thumb") or meta.get("poster")
+            wl_in_library = availability.in_library(
+                title=wl_title,
+                year=wl_year,
+                media_type=wl_type,
+            )
+            wl_is_show = (wl_type or "").strip().lower() in {"show", "series"}
+            wl_queue = _match_queue_record(
+                wl_title,
+                wl_type,
+                user_radarr_queue,
+                user_sonarr_queue,
+            )
+            wl_stuck_info: dict[str, Any] | None = None
+            wl_eta: str | None = None
+            wl_progress = 0.0
+            if not wl_is_show and is_wl_available:
+                wl_status = "completed"
+                wl_progress = 100.0
+            elif wl_queue:
+                wl_stuck_info = _queue_stuck_info(wl_queue)
+                if wl_stuck_info:
+                    wl_status = "stuck"
+                elif is_arr_record_downloading(wl_queue):
+                    wl_status = "downloading"
+                else:
+                    wl_status = "queued"
+                wl_progress = _progress(wl_queue)
+                wl_eta = wl_queue.get("timeleft")
+            elif is_wl_available:
+                wl_status = "completed"
+                wl_progress = 100.0
             else:
                 wl_status = "queued"
-            wl_progress = _progress(wl_queue)
-            wl_eta = wl_queue.get("timeleft")
-        elif is_wl_available:
-            wl_status = "completed"
-            wl_progress = 100.0
-        else:
-            wl_status = "queued"
-        wl_held_reason = _resolve_held_reason(
-            status_val=wl_status,
-            in_library=wl_in_library,
-            has_file=bool(is_wl_available),
-            title=wl_title,
-            media_type=wl_type,
-            rating_key=wl.get("rating_key"),
-            limit_summary=limit_summary,
-        )
+            wl_held_reason = _resolve_held_reason(
+                status_val=wl_status,
+                in_library=wl_in_library,
+                has_file=bool(is_wl_available),
+                title=wl_title,
+                media_type=wl_type,
+                rating_key=wl.get("rating_key"),
+                limit_summary=limit_summary,
+            )
 
-        items.append(
-            {
-                "id": f"wl-{wl.get('rating_key')}",
-                "audit_id": None,
-                "title": wl_title,
-                "year": wl_year,
-                "media_type": wl_type,
-                "season": None,
-                "episode": None,
-                "tmdb_id": meta.get("tmdb_id"),
-                "tvdb_id": meta.get("tvdb_id"),
-                "poster": meta.get("poster") or wl.get("thumb"),
-                "thumb": wl_thumb,
-                "has_file": bool(is_wl_available),
-                "in_library": wl_in_library,
-                "held_reason": wl_held_reason,
-                "status": wl_status,
-                "progress": wl_progress,
-                "download_speed": None,
-                "eta": wl_eta,
-                "monitored": monitored_val,
-                "created_at": _extract_timestamp(wl, "created_at", "added_at", "addedAt", "watchlisted_at"),
-                **_stuck_fields(wl_stuck_info),
-            }
-        )
+            items.append(
+                {
+                    "id": f"wl-{wl.get('rating_key')}",
+                    "audit_id": None,
+                    "title": wl_title,
+                    "year": wl_year,
+                    "media_type": wl_type,
+                    "season": None,
+                    "episode": None,
+                    "tmdb_id": meta.get("tmdb_id"),
+                    "tvdb_id": meta.get("tvdb_id"),
+                    "poster": meta.get("poster") or wl.get("thumb"),
+                    "thumb": wl_thumb,
+                    "has_file": bool(is_wl_available),
+                    "in_library": wl_in_library,
+                    "held_reason": wl_held_reason,
+                    "status": wl_status,
+                    "progress": wl_progress,
+                    "download_speed": None,
+                    "eta": wl_eta,
+                    "monitored": monitored_val,
+                    "created_at": _extract_timestamp(wl, "created_at", "added_at", "addedAt", "watchlisted_at"),
+                    **_stuck_fields(wl_stuck_info),
+                }
+            )
 
-    completed_titles = list(
-        dict.fromkeys(
-            it["title"]
-            for it in items
-            if (it.get("status") == "completed" or it.get("has_file")) and it.get("title")
+    completed_items = [
+        it
+        for it in items
+        if (it.get("status") == "completed" or it.get("has_file")) and it.get("title")
+    ]
+    if completed_items and plex.configured and settings.plex_machine_id:
+        uncached_completed_titles = list(
+            dict.fromkeys(
+                it["title"]
+                for it in completed_items
+                if not _resolve_plex_url.cache_has(
+                    it["title"], it.get("year"), it.get("media_type")
+                )
+            )
         )
-    )
-    if completed_titles and plex.configured and settings.plex_machine_id:
         plex_gate = asyncio.Semaphore(6)
-        await warm_plex_lookups(completed_titles, gate=plex_gate)
+        if uncached_completed_titles:
+            await warm_plex_lookups(uncached_completed_titles, gate=plex_gate)
 
         async def _bounded_resolve_plex_url(
             title: str, year: int | None, media_type: str | None
         ) -> str | None:
             async with plex_gate:
-                return await _resolve_plex_url(title, year, media_type)
+                try:
+                    return await _resolve_plex_url(title, year, media_type)
+                except Exception:  # noqa: BLE001 - best-effort deep link
+                    return None
 
         urls = await asyncio.gather(
             *(
@@ -1681,7 +1763,7 @@ async def get_my_requests(
         for it in items:
             it["plex_url"] = None
 
-    return {"requests": items, "quota": limit_summary}
+    return {"requests": items, "quota": limit_summary, "has_more": has_more}
 
 
 @router.post("/search")
