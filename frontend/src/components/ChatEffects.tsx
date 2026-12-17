@@ -1,4 +1,5 @@
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
+import type { ChatStagePhase } from "../hooks/useChatStagePhase";
 
 export type ChatComposerState = "idle" | "focused" | "typing" | "replying";
 
@@ -97,6 +98,89 @@ export function ThinkingPill({
           {label}
         </span>
       )}
+    </div>
+  );
+}
+
+/**
+ * Sparks that rise and sway up the thread while the Assistant works. Fixed
+ * values (not random) so server and client markup match and every reply
+ * gets the same choreography: x position, start delay, rise duration, sway
+ * amplitude, dot size and palette colour.
+ */
+const STAGE_SPARKS: ReadonlyArray<{
+  x: string;
+  delay: string;
+  dur: string;
+  amp: string;
+  size: string;
+  color: string;
+}> = [
+  { x: "8%", delay: "0ms", dur: "4.6s", amp: "24px", size: "9px", color: "var(--color-accent-glow)" },
+  { x: "17%", delay: "380ms", dur: "5.4s", amp: "32px", size: "7px", color: "var(--color-violet)" },
+  { x: "26%", delay: "120ms", dur: "4.2s", amp: "22px", size: "10px", color: "var(--color-accent-grad-from)" },
+  { x: "34%", delay: "620ms", dur: "5.8s", amp: "36px", size: "7px", color: "var(--color-info)" },
+  { x: "42%", delay: "60ms", dur: "4.4s", amp: "26px", size: "11px", color: "var(--color-accent-glow)" },
+  { x: "49%", delay: "460ms", dur: "5.1s", amp: "30px", size: "8px", color: "var(--color-headline-to)" },
+  { x: "56%", delay: "220ms", dur: "4.8s", amp: "24px", size: "10px", color: "var(--color-accent-grad-from)" },
+  { x: "63%", delay: "700ms", dur: "5.6s", amp: "34px", size: "7px", color: "var(--color-teal)" },
+  { x: "71%", delay: "160ms", dur: "4.3s", amp: "22px", size: "9px", color: "var(--color-violet)" },
+  { x: "79%", delay: "540ms", dur: "5.2s", amp: "30px", size: "8px", color: "var(--color-accent-glow)" },
+  { x: "87%", delay: "300ms", dur: "4.7s", amp: "26px", size: "10px", color: "var(--color-info)" },
+  { x: "94%", delay: "820ms", dur: "5.9s", amp: "32px", size: "7px", color: "var(--color-headline-to)" },
+];
+
+/**
+ * Immersive, page-level aura behind the Assistant thread.
+ *
+ * While the Assistant is thinking, large warm light blooms swirl slowly around
+ * a pivot low on the screen and luminous sparks rise and sway up the thread.
+ * Once answer text streams in, the swirl dims and sinks; when the reply is
+ * done it fades back to the app's normal ambient background. Unmounted while
+ * idle so a quiet chat costs nothing.
+ *
+ * Everything animates `transform` / `opacity` only. Under
+ * `prefers-reduced-motion: reduce` the blooms hold still and the sparks never
+ * render, leaving a calm colour wash that fades in and out.
+ *
+ * The parent must establish a stacking context (`isolate`) so the stage's
+ * `z-index: -1` paints above the parent background but below its content.
+ */
+export function ChatStage({ phase, invokeKey }: { phase: ChatStagePhase; invokeKey: number }) {
+  if (phase === "idle") return null;
+  return (
+    <div className="chat-stage" data-phase={phase} aria-hidden="true">
+      <div className="chat-stage-drift">
+        <div className="chat-stage-swirl">
+          <span className="chat-stage-orb chat-stage-orb-1" />
+          <span className="chat-stage-orb chat-stage-orb-2" />
+          <span className="chat-stage-orb chat-stage-orb-3" />
+          <span className="chat-stage-orb chat-stage-orb-4" />
+          <span className="chat-stage-orb chat-stage-orb-5" />
+        </div>
+      </div>
+      <div className="chat-stage-horizon" />
+      <div key={`rim-${invokeKey}`} className="chat-stage-rim" />
+      <div key={invokeKey} className="chat-stage-sparks">
+        {STAGE_SPARKS.map((spark) => (
+          <span
+            key={spark.x}
+            className="chat-stage-spark"
+            style={
+              {
+                "--spark-x": spark.x,
+                "--spark-delay": spark.delay,
+                "--spark-dur": spark.dur,
+                "--spark-amp": spark.amp,
+                "--spark-size": spark.size,
+                "--spark-color": spark.color,
+              } as CSSProperties
+            }
+          >
+            <span className="chat-stage-spark-dot" />
+          </span>
+        ))}
+      </div>
     </div>
   );
 }

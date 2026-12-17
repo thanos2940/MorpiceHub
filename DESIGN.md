@@ -105,6 +105,12 @@ Core views (`frontend/src/pages/`):
 - **Asymmetric ease-out curves** (`cubic-bezier(0.16, 1, 0.3, 1)` default, `350ms`) — quick departure, smooth settle.
 - **No sticky hover on touch**: `future.hoverOnlyWhenSupported: true` is enabled in Tailwind.
 - **Transform hygiene**: Page/sheet entrance animations end on `transform: none` (`fill-mode: backwards`) so `position: fixed` descendants and swipe-back gestures are never trapped.
+- **Immersive Assistant stage** (`ChatStage` in `components/ChatEffects.tsx`, phases from `hooks/useChatStagePhase.ts`): the chat page reacts to the request lifecycle instead of staying static.
+  - `thinking` — screen-blended light blooms (`tangerine`, `violet`, `info`, `headline-to`, `accent-glow`) swirl around a pivot low on the screen, luminous sparks rise and sway up the thread, the bottom horizon breathes, and an edge glow swells once on send.
+  - `answering` — once text streams in, the stage dims to 60% and sinks so the words lead.
+  - `settling` → `idle` — the stage fades back to the normal ambient over 1.6s and then unmounts, so an idle chat costs nothing.
+  - The thread composer bar turns clear while the stage is active so the light runs unbroken behind it.
+  - Rules: animate only `transform`/`opacity` (no `filter`/`backdrop-filter` on the stage); keep the top of the thread calm with the canvas fade so earlier messages stay readable; spatial motion and sparks are opt-in under `prefers-reduced-motion: no-preference`, so reduced-motion users get a static colour wash that only fades.
 
 ---
 

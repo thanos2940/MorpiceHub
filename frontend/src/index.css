@@ -995,6 +995,304 @@
     }
   }
 
+  /* --- Immersive chat stage ------------------------------------------------ */
+  /* Page-level aura behind the Assistant thread (ChatStage in
+     components/ChatEffects.tsx). Swirls while thinking, dims and sinks while
+     the answer streams, then fades back to the normal ambient. Compositor-only
+     (transform + opacity); spatial motion is opt-in under
+     prefers-reduced-motion: no-preference, so reduced-motion users get a calm
+     static colour wash that only fades. */
+  .chat-stage {
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    overflow: hidden;
+    pointer-events: none;
+    contain: strict;
+    opacity: 1;
+    transition: opacity 1600ms cubic-bezier(0.22, 1, 0.36, 1);
+    animation: chat-stage-in 900ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  }
+  .chat-stage[data-phase="answering"] {
+    opacity: 0.6;
+  }
+  .chat-stage[data-phase="settling"] {
+    opacity: 0;
+  }
+  /* Keeps the upper thread and nav bar on calm ground so earlier messages
+     stay effortless to read while the light gathers low on the screen. */
+  .chat-stage::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
+      180deg,
+      color-mix(in oklab, var(--color-canvas) 78%, transparent) 0%,
+      color-mix(in oklab, var(--color-canvas) 30%, transparent) 38%,
+      transparent 62%
+    );
+  }
+
+  .chat-stage-drift {
+    position: absolute;
+    inset: 0;
+  }
+  /* The pivot the light blooms orbit: low and centred, so colour gathers
+     around the composer and rises from there. */
+  .chat-stage-swirl {
+    position: absolute;
+    left: 50%;
+    top: 80%;
+    width: 0;
+    height: 0;
+    isolation: isolate;
+  }
+  /* Screen-blended so overlapping blooms add light (like Gemini Live's
+     ribbons) instead of averaging into a muddy wash. */
+  .chat-stage-orb {
+    --orb-size: min(78vmax, 1040px);
+    position: absolute;
+    left: calc(var(--orb-size) / -2);
+    top: calc(var(--orb-size) / -2);
+    width: var(--orb-size);
+    height: var(--orb-size);
+    border-radius: 9999px;
+    mix-blend-mode: screen;
+    background: radial-gradient(
+      closest-side,
+      var(--orb-color) 0%,
+      color-mix(in oklab, var(--orb-color) 55%, transparent) 45%,
+      transparent 100%
+    );
+  }
+  .chat-stage-orb-1 {
+    --orb-color: color-mix(in oklab, var(--color-tangerine) 62%, transparent);
+    translate: -26vmin -6vmin;
+  }
+  .chat-stage-orb-2 {
+    --orb-color: color-mix(in oklab, var(--color-violet) 58%, transparent);
+    translate: 28vmin -18vmin;
+  }
+  .chat-stage-orb-3 {
+    --orb-color: color-mix(in oklab, var(--color-info) 52%, transparent);
+    translate: 16vmin 20vmin;
+  }
+  .chat-stage-orb-4 {
+    --orb-color: color-mix(in oklab, var(--color-headline-to) 50%, transparent);
+    translate: -18vmin -34vmin;
+  }
+  .chat-stage-orb-5 {
+    --orb-size: min(48vmax, 620px);
+    --orb-color: color-mix(in oklab, var(--color-accent-glow) 55%, transparent);
+    translate: 0 2vmin;
+  }
+
+  /* Sparks only exist where motion is welcome (see the no-preference block). */
+  .chat-stage-sparks {
+    position: absolute;
+    inset: 0;
+    display: none;
+    transition: opacity 900ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .chat-stage[data-phase="answering"] .chat-stage-sparks {
+    opacity: 0.4;
+  }
+  .chat-stage-spark {
+    position: absolute;
+    left: var(--spark-x);
+    bottom: 0;
+    opacity: 0;
+  }
+  .chat-stage-spark-dot {
+    display: block;
+    width: var(--spark-size);
+    height: var(--spark-size);
+    border-radius: 9999px;
+    background: radial-gradient(
+      circle,
+      var(--color-label) 0%,
+      var(--spark-color) 42%,
+      transparent 72%
+    );
+    box-shadow:
+      0 0 6px 1px color-mix(in oklab, var(--spark-color) 85%, transparent),
+      0 0 18px 4px color-mix(in oklab, var(--spark-color) 45%, transparent);
+  }
+
+  /* Invocation glow: when a question is sent, colour blooms in along every
+     screen edge (one ~1.4s swell, then a soft frame while the Assistant
+     works). Opacity-only, so it stays put under reduced motion too. */
+  .chat-stage-rim {
+    position: absolute;
+    inset: 0;
+    opacity: 0.4;
+    box-shadow:
+      inset 0 -34px 46px -22px color-mix(in oklab, var(--color-tangerine) 70%, transparent),
+      inset 26px 0 46px -26px color-mix(in oklab, var(--color-violet) 60%, transparent),
+      inset -26px 0 46px -26px color-mix(in oklab, var(--color-info) 60%, transparent),
+      inset 0 26px 46px -26px color-mix(in oklab, var(--color-headline-to) 50%, transparent);
+    animation: chat-stage-rim-in 1400ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  }
+
+  /* Light rising from the bottom edge, behind the composer and tab bar. */
+  .chat-stage-horizon {
+    position: absolute;
+    left: -10%;
+    right: -10%;
+    bottom: -12%;
+    height: 42%;
+    transform-origin: 50% 100%;
+    mix-blend-mode: screen;
+    background:
+      radial-gradient(
+        55% 70% at 50% 100%,
+        color-mix(in oklab, var(--color-tangerine) 52%, transparent),
+        transparent 72%
+      ),
+      radial-gradient(
+        38% 60% at 18% 100%,
+        color-mix(in oklab, var(--color-violet) 34%, transparent),
+        transparent 72%
+      ),
+      radial-gradient(
+        38% 60% at 84% 100%,
+        color-mix(in oklab, var(--color-info) 30%, transparent),
+        transparent 72%
+      );
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .chat-stage-drift {
+      transition: transform 1600ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .chat-stage[data-phase="answering"] .chat-stage-drift,
+    .chat-stage[data-phase="settling"] .chat-stage-drift {
+      transform: translate3d(0, 12%, 0) scale(0.9);
+    }
+    .chat-stage-swirl {
+      animation: chat-stage-swirl 24s linear infinite;
+      will-change: transform;
+    }
+    .chat-stage-orb {
+      will-change: transform;
+    }
+    .chat-stage-orb-1 {
+      animation: chat-stage-orb-a 7s ease-in-out infinite alternate;
+    }
+    .chat-stage-orb-2 {
+      animation: chat-stage-orb-b 9s ease-in-out infinite alternate;
+    }
+    .chat-stage-orb-3 {
+      animation: chat-stage-orb-c 8s ease-in-out infinite alternate;
+    }
+    .chat-stage-orb-4 {
+      animation: chat-stage-orb-b 11s ease-in-out -3s infinite alternate-reverse;
+    }
+    .chat-stage-orb-5 {
+      animation: chat-stage-orb-pulse 3.4s ease-in-out infinite alternate;
+    }
+    .chat-stage-sparks {
+      display: block;
+    }
+    .chat-stage-spark {
+      animation: chat-spark-rise var(--spark-dur) cubic-bezier(0.33, 0.6, 0.4, 1)
+        var(--spark-delay) infinite backwards;
+    }
+    .chat-stage-spark-dot {
+      animation: chat-spark-sway calc(var(--spark-dur) / 3) ease-in-out var(--spark-delay)
+        infinite alternate both;
+    }
+    .chat-stage-horizon {
+      animation: chat-horizon-breathe 3.2s ease-in-out infinite alternate;
+    }
+  }
+
+  @keyframes chat-stage-in {
+    from {
+      opacity: 0;
+    }
+  }
+  @keyframes chat-stage-rim-in {
+    0% {
+      opacity: 0;
+    }
+    28% {
+      opacity: 1;
+    }
+  }
+  @keyframes chat-stage-swirl {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  @keyframes chat-stage-orb-a {
+    from {
+      transform: translate3d(-6vmin, 2vmin, 0) scale(0.92);
+    }
+    to {
+      transform: translate3d(8vmin, -6vmin, 0) scale(1.12);
+    }
+  }
+  @keyframes chat-stage-orb-b {
+    from {
+      transform: translate3d(5vmin, -3vmin, 0) scale(1.08);
+    }
+    to {
+      transform: translate3d(-9vmin, 7vmin, 0) scale(0.9);
+    }
+  }
+  @keyframes chat-stage-orb-c {
+    from {
+      transform: translate3d(-4vmin, -6vmin, 0) scale(0.95);
+    }
+    to {
+      transform: translate3d(7vmin, 5vmin, 0) scale(1.1);
+    }
+  }
+  @keyframes chat-stage-orb-pulse {
+    from {
+      transform: scale(0.82);
+      opacity: 0.7;
+    }
+    to {
+      transform: scale(1.14);
+      opacity: 1;
+    }
+  }
+  @keyframes chat-spark-rise {
+    0% {
+      transform: translate3d(0, 0, 0) scale(0.4);
+      opacity: 0;
+    }
+    14% {
+      transform: translate3d(0, -9svh, 0) scale(1);
+      opacity: 1;
+    }
+    72% {
+      opacity: 0.8;
+    }
+    100% {
+      transform: translate3d(0, -64svh, 0) scale(0.55);
+      opacity: 0;
+    }
+  }
+  @keyframes chat-spark-sway {
+    from {
+      transform: translate3d(calc(var(--spark-amp) * -1), 0, 0);
+    }
+    to {
+      transform: translate3d(var(--spark-amp), 0, 0);
+    }
+  }
+  @keyframes chat-horizon-breathe {
+    from {
+      transform: scale3d(0.94, 0.82, 1);
+    }
+    to {
+      transform: scale3d(1.06, 1.12, 1);
+    }
+  }
+
   /* Inset grouped list (iOS Settings). Rows separate with a hairline that
      starts where the text does, not at the card edge. */
   .group-list {

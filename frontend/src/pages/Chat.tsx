@@ -99,6 +99,7 @@ const PWAInstallBanner = lazy(() =>
 import type { Confirmation } from "../components/ChatConfirmationCards";
 import type { ChatHistoryItem } from "../components/ChatHistorySheet";
 import {
+  ChatStage,
   ComposerAuraShell,
   ComposerTopRibbon,
   SwirlDots,
@@ -108,6 +109,7 @@ import {
 import { BarButton, NavBar } from "../components/NavBar";
 import { SidebarSlot } from "../components/SidebarSlot";
 import { useChatRequestLifecycle } from "../hooks/useChatRequestLifecycle";
+import { useChatStagePhase } from "../hooks/useChatStagePhase";
 import { usePolling } from "../hooks/usePolling";
 import { useTabReselect } from "../hooks/useTabReselect";
 import { evaluatePWAInstallBanner } from "../utils/pwaInstall";
@@ -2180,6 +2182,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       break;
     }
   }
+  const { phase: stagePhase, invokeKey: stageInvokeKey } = useChatStagePhase(
+    busy,
+    lastAssistantIdx >= 0 && messages[lastAssistantIdx].content.trim().length > 0,
+  );
+  const stageActive = stagePhase === "thinking" || stagePhase === "answering";
 
   const resolvedApprovalIds = useMemo(() => {
     const ids = new Set<string>();
@@ -2218,7 +2225,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
 
   return (
-    <div className="relative flex h-full min-h-0 flex-1 flex-col overflow-hidden">
+    <div className="relative isolate flex h-full min-h-0 flex-1 flex-col overflow-hidden">
+      <ChatStage phase={stagePhase} invokeKey={stageInvokeKey} />
       <NavBar
         title={t("chat.title")}
         scrolled={!atTop}
@@ -2570,14 +2578,18 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           home screen the question field above takes its place. `touch-none`
           stops drags on the bar from chaining into viewport or shell scroll. */}
       <div
-        className={`relative z-10 shrink-0 touch-none select-none overscroll-none bg-canvas/95 px-5 pt-2 sm:px-6 lg:px-8 ${
-          !loadingConversation && messages.length === 0 ? "hidden" : ""
-        }`}
+        className={`relative z-10 shrink-0 touch-none select-none overscroll-none px-5 pt-2 transition-colors duration-[1600ms] sm:px-6 lg:px-8 ${
+          stageActive ? "bg-transparent" : "bg-canvas/95"
+        } ${!loadingConversation && messages.length === 0 ? "hidden" : ""}`}
         style={{ paddingBottom: "max(var(--tabbar-space), 16px)" }}
       >
+        {/* While the stage glows, the bar goes clear so the light runs
+            unbroken behind the composer instead of stopping at a seam. */}
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 -top-7 h-7 bg-gradient-to-t from-canvas/95 to-transparent"
+          className={`pointer-events-none absolute inset-x-0 -top-7 h-7 bg-gradient-to-t from-canvas/95 to-transparent transition-opacity duration-[1600ms] ${
+            stageActive ? "opacity-0" : "opacity-100"
+          }`}
         />
 
         {showJumpToLatest && (
