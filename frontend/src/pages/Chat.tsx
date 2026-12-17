@@ -408,6 +408,76 @@ function autosizeTextarea(el: HTMLTextAreaElement | null): void {
 
 const STREAM_FLUSH_INTERVAL_MS = 64;
 
+export type ParsedChatParam =
+  | { kind: "none" }
+  | { kind: "new" }
+  | { kind: "id"; id: number }
+  | { kind: "invalid"; raw: string };
+
+export function parseChatSearchParam(search: string): ParsedChatParam {
+  const params = new URLSearchParams(search);
+  if (!params.has("chat")) return { kind: "none" };
+  const raw = params.get("chat") ?? "";
+  if (raw === "new") return { kind: "new" };
+  if (/^[1-9]\d*$/.test(raw)) {
+    const id = Number(raw);
+    if (Number.isSafeInteger(id) && id > 0) {
+      return { kind: "id", id };
+    }
+  }
+  return { kind: "invalid", raw };
+}
+
+export function buildChatSearch(currentSearch: string, target: number | "new" | null): string {
+  const params = new URLSearchParams(currentSearch);
+  if (target === null) {
+    params.delete("chat");
+  } else {
+    params.set("chat", String(target));
+  }
+  const serialized = params.toString();
+  return serialized ? `?${serialized}` : "";
+}
+
+export function getHistoryStateIdx(historyState?: unknown): number {
+  const state =
+    historyState !== undefined
+      ? historyState
+      : typeof window !== "undefined"
+        ? window.history?.state
+        : null;
+  if (state && typeof state === "object" && "idx" in state) {
+    const idx = (state as { idx?: unknown }).idx;
+    if (typeof idx === "number" && Number.isFinite(idx)) {
+      return idx;
+    }
+  }
+  return 0;
+}
+
+export function canSafelyPopChatEntry(
+  pushedInSession: boolean,
+  historyState?: unknown,
+): boolean {
+  return pushedInSession && getHistoryStateIdx(historyState) > 0;
+}
+
+export function hasContextualChatNavState(state: unknown): boolean {
+  if (!state || typeof state !== "object") return false;
+  const candidate = state as {
+    prompt?: unknown;
+    escalate?: unknown;
+    subtitleContext?: unknown;
+    attachedStream?: unknown;
+  };
+  return Boolean(
+    candidate.prompt ||
+      candidate.escalate ||
+      candidate.subtitleContext ||
+      candidate.attachedStream,
+  );
+}
+
 const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean }) {
   const { t, i18n } = useTranslation();
   const { user, refresh } = useAuth();
@@ -465,6 +535,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const fileInputRef = useRef<HTMLInputElement>(null);
   const loadingConversationRef = useRef(false);
   loadingConversationRef.current = loadingConversation;
+  const loadingConversationIdRef = useRef<{ id: number; epoch: number } | null>(null);
+  const pushedChatEntryRef = useRef(false);
+  const didMountHydrateRef = useRef(false);
   const lastHandledKeyRef = useRef<string | null>(null);
 
   // The page stays mounted (hidden) while another tab is open. A hidden pane
@@ -898,6 +971,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     pendingTextRef.current = null;
     pendingDoneAnnounceIdRef.current = null;
     conversationIdRef.current = null;
+    loadingConversationIdRef.current = null;
+    loadingConversationRef.current = false;
+    pushedChatEntryRef.current = false;
+    messagesRef.current = [];
     setLiveAnnouncement("");
     setLoadingConversation(false);
     setMessages([]);
@@ -911,39 +988,40 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     scrollRef.current?.scrollTo({ top: 0 });
   }, [abortRequest, cancelScheduledTextFlush]);
 
-  const ensureChatHistoryEntry = useCallback(() => {
-    if (
-      locationRef.current.pathname === "/" &&
-      !locationRef.current.search.includes("chat=")
-    ) {
-      navigate({ pathname: "/", search: "?chat=1" });
-    }
-  }, [navigate]);
+  const syncChatUrl = useCallback(
+    (target: number | "new", options?: { replace?: boolean }) => {
+      if (locationRef.current.pathname !== "/") return;
+      const parsed = parseChatSearchParam(locationRef.current.search);
+      const nextSearch = buildChatSearch(locationRef.current.search, target);
+      if (locationRef.current.search === nextSearch) return;
+
+      const shouldReplace = Boolean(options?.replace) || parsed.kind !== "none";
+      if (!shouldReplace) {
+        pushedChatEntryRef.current = true;
+      }
+      navigate({ pathname: "/", search: nextSearch }, { replace: shouldReplace });
+    },
+    [navigate],
+  );
 
   const startNewChat = useCallback(() => {
+    const currentSearch = locationRef.current.search;
     const hadChatEntry =
       locationRef.current.pathname === "/" &&
-      locationRef.current.search.includes("chat=");
+      parseChatSearchParam(currentSearch).kind !== "none";
+    const shouldPop = hadChatEntry && canSafelyPopChatEntry(pushedChatEntryRef.current);
     resetChatLocal();
     if (hadChatEntry) {
-      navigate(-1);
+      if (shouldPop) {
+        navigate(-1);
+      } else {
+        navigate(
+          { pathname: "/", search: buildChatSearch(currentSearch, null) },
+          { replace: true },
+        );
+      }
     }
   }, [navigate, resetChatLocal]);
-
-  // Mobile Back button closes an open chat and returns to the landing screen
-  // instead of exiting the app. Switching to another tab and back preserves
-  // the conversation (PUSH, not POP) and restores the `?chat=1` entry so Back
-  // still closes it cleanly afterwards.
-  useEffect(() => {
-    if (!active) return;
-    const hasChatParam = location.search.includes("chat=");
-    const hasOpenThread = messagesRef.current.length > 0 || loadingConversationRef.current;
-    if (navigationType === "POP" && !hasChatParam && hasOpenThread) {
-      resetChatLocal();
-    } else if (navigationType !== "POP" && !hasChatParam && hasOpenThread) {
-      navigate({ pathname: "/", search: "?chat=1" }, { replace: true });
-    }
-  }, [active, navigationType, location.search, navigate, resetChatLocal]);
 
   // Tapping the Assistant tab icon closes an active chat and returns home,
   // or scrolls to the top when already on the landing screen.
@@ -1062,6 +1140,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           targetPatch((m) => ({ ...m, isThinking: false }));
           conversationIdRef.current = event.conversation_id;
           setConversationId(event.conversation_id);
+          syncChatUrl(event.conversation_id, { replace: true });
           void loadHistory();
           break;
 
@@ -1074,7 +1153,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           break;
       }
     },
-    [patchMessageById, flushPendingText, scheduleTextFlush, loadHistory, refresh, t, lang],
+    [patchMessageById, flushPendingText, scheduleTextFlush, syncChatUrl, loadHistory, refresh, t, lang],
   );
 
   // Announce completed assistant replies once streaming finishes instead of
@@ -1142,6 +1221,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       const { epoch, signal } = beginRequest();
       pendingDoneAnnounceIdRef.current = null;
       setLiveAnnouncement("");
+      loadingConversationIdRef.current = null;
       setLoadingConversation(false);
 
       if (forceNew) {
@@ -1176,7 +1256,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         imagePreviewUrl: previewUrl,
       };
 
-      ensureChatHistoryEntry();
+      syncChatUrl(forceNew || conversationIdRef.current == null ? "new" : conversationIdRef.current);
       if (!extra?.retryMessageId) {
         landingComposerRef.current?.clear();
         threadComposerRef.current?.clear();
@@ -1264,7 +1344,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       finishRequest,
       handleEventFor,
       patchMessageById,
-      ensureChatHistoryEntry,
+      syncChatUrl,
       flushPendingText,
       cancelScheduledTextFlush,
     ],
@@ -1296,11 +1376,12 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     const { epoch } = beginRequest({ busy: false });
     cancelScheduledTextFlush();
     pendingTextRef.current = null;
+    loadingConversationIdRef.current = { id, epoch };
     setShowHistory(false);
     setPendingImage(null);
     setImageError(null);
     setLoadingConversation(true);
-    ensureChatHistoryEntry();
+    syncChatUrl(id);
     warmMarkdown();
     warmChatWidgets();
     warmConfirmationCards();
@@ -1345,10 +1426,112 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       ]);
     } finally {
       if (isCurrentRequest(epoch)) {
+        loadingConversationIdRef.current = null;
         setLoadingConversation(false);
       }
     }
-  }, [beginRequest, isCurrentRequest, cancelScheduledTextFlush, ensureChatHistoryEntry]);
+  }, [beginRequest, isCurrentRequest, cancelScheduledTextFlush, syncChatUrl]);
+
+  useEffect(
+    () => () => {
+      didMountHydrateRef.current = false;
+      loadingConversationIdRef.current = null;
+    },
+    [],
+  );
+
+  // Synchronize URL `?chat=<id>` with active thread state across mount hydration,
+  // browser Back/Forward (`POP`), and non-`POP` tab switches back to `/`.
+  useEffect(() => {
+    if (!active) return;
+
+    const isInitialActiveMount = !didMountHydrateRef.current;
+    didMountHydrateRef.current = true;
+
+    // Preserve router location.state handoffs (prompt, escalate, subtitleContext,
+    // attachedStream) so the contextual handoff effect can consume them intact.
+    if (hasContextualChatNavState(location.state) && lastHandledKeyRef.current !== location.key) {
+      return;
+    }
+
+    const parsed = parseChatSearchParam(location.search);
+    const activeLoadingEntry = loadingConversationIdRef.current;
+    const isActivelyLoading =
+      activeLoadingEntry !== null && isCurrentRequest(activeLoadingEntry.epoch);
+    const hasOpenThread =
+      messagesRef.current.length > 0 || (loadingConversationRef.current && isActivelyLoading);
+
+    if (parsed.kind === "id") {
+      if (isInitialActiveMount || navigationType === "POP") {
+        const alreadyLoaded = conversationIdRef.current === parsed.id;
+        const alreadyLoading = isActivelyLoading && activeLoadingEntry.id === parsed.id;
+        const alreadyFailed = messagesRef.current.some(
+          (m) => m.retryOpenConversationId === parsed.id,
+        );
+        if (!alreadyLoaded && !alreadyLoading && !alreadyFailed) {
+          void openConversation(parsed.id);
+        }
+      }
+      return;
+    }
+
+    if (parsed.kind === "new") {
+      if (!hasOpenThread && !isBusy()) {
+        pushedChatEntryRef.current = false;
+        navigate(
+          { pathname: "/", search: buildChatSearch(location.search, null) },
+          { replace: true },
+        );
+      } else if (hasOpenThread && conversationIdRef.current != null) {
+        navigate(
+          { pathname: "/", search: buildChatSearch(location.search, conversationIdRef.current) },
+          { replace: true },
+        );
+      }
+      return;
+    }
+
+    if (parsed.kind === "invalid") {
+      if (navigationType === "POP" && hasOpenThread) {
+        resetChatLocal();
+      } else {
+        pushedChatEntryRef.current = false;
+      }
+      navigate(
+        { pathname: "/", search: buildChatSearch(location.search, null) },
+        { replace: true },
+      );
+      return;
+    }
+
+    // parsed.kind === "none"
+    if (navigationType === "POP" && hasOpenThread) {
+      resetChatLocal();
+    } else if (navigationType !== "POP" && hasOpenThread) {
+      const restoreTarget =
+        conversationIdRef.current ??
+        (isActivelyLoading ? activeLoadingEntry.id : null) ??
+        messagesRef.current.find((m) => m.retryOpenConversationId != null)
+          ?.retryOpenConversationId ??
+        "new";
+      pushedChatEntryRef.current = false;
+      navigate(
+        { pathname: "/", search: buildChatSearch(location.search, restoreTarget) },
+        { replace: true },
+      );
+    }
+  }, [
+    active,
+    navigationType,
+    location.search,
+    location.state,
+    location.key,
+    navigate,
+    resetChatLocal,
+    openConversation,
+    isBusy,
+    isCurrentRequest,
+  ]);
 
   const removeConversation = useCallback(
     async (id: number) => {
@@ -1498,6 +1681,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     async (summary?: string, forceNew = false, retryMessageId?: string) => {
       if (isBusy() && !forceNew) return;
       const { epoch, signal } = beginRequest();
+      loadingConversationIdRef.current = null;
       setLoadingConversation(false);
       if (forceNew) {
         cancelScheduledTextFlush();
@@ -1506,7 +1690,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         setConversationId(null);
       }
       setShowHistory(false);
-      ensureChatHistoryEntry();
+      syncChatUrl(forceNew || conversationIdRef.current == null ? "new" : conversationIdRef.current);
       warmConfirmationCards();
       if (retryMessageId) {
         patchMessageById(retryMessageId, (m) => ({
@@ -1524,6 +1708,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         if (!isCurrentRequest(epoch) || signal.aborted) return;
         conversationIdRef.current = resp.conversation_id;
         setConversationId(resp.conversation_id);
+        syncChatUrl(resp.conversation_id, { replace: true });
         followRef.current = true;
         const confirmation: Confirmation = {
           token: resp.token,
@@ -1581,7 +1766,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       beginRequest,
       isCurrentRequest,
       finishRequest,
-      ensureChatHistoryEntry,
+      syncChatUrl,
       patchMessageById,
       cancelScheduledTextFlush,
       loadHistory,
