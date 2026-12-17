@@ -2,7 +2,6 @@
 
 import pytest
 import respx
-import httpx
 from fastapi.testclient import TestClient
 from sqlmodel import Session, select
 

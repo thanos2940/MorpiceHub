@@ -27,7 +27,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
-from sqlmodel import Session, SQLModel, col, desc, select
+from sqlmodel import Session, select
 
 from app import db as db_mod
 from app.config import settings

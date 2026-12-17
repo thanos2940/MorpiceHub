@@ -720,7 +720,7 @@ async def poll_loop() -> None:
             await poll_once()
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001 - a bad poll must not end the loop
+        except Exception:  # a bad poll must not end the loop
             log.exception("Subtitle request poll failed")
 
 
@@ -759,7 +759,7 @@ def _finished_unseen(session: Session, user: User) -> list[SubtitleRequest]:
             SubtitleRequest.user_id == user.id,
             ~col(SubtitleRequest.status).in_(ACTIVE_REQUEST_STATUSES),
             SubtitleRequest.status != "cancelled",
-            SubtitleRequest.seen_at == None,  # noqa: E711 - SQL IS NULL
+            SubtitleRequest.seen_at == None,  # SQL IS NULL
         )
     ).all())
 

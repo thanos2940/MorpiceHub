@@ -15,7 +15,7 @@ if sys.platform == "win32":
 from app import subtitles
 from app.agent.gemini import Event, InteractionResult, gemini
 from app.integrations.discord import discord
-from app.integrations.omnisub import OmnisubError, omnisub
+from app.integrations.omnisub import omnisub
 from app.integrations.plex import plex
 from app.models import Escalation, Message, MessageRole, Role, SubtitleRequest, User
 

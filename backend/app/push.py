@@ -311,7 +311,7 @@ async def notify_user(
                     session.add(subscription)
                     session.commit()
                     delivered += 1
-    except Exception:  # noqa: BLE001 - notifications are best-effort
+    except Exception:  # notifications are best-effort
         log.exception("Could not send notifications to user %s", user_id)
     return delivered
 
@@ -573,7 +573,7 @@ async def notify_admins(
                 payloads.append((admin_id, resolved_title, resolved_body))
         for admin_id, resolved_title, resolved_body in payloads:
             delivered += await notify_user(admin_id, resolved_title, resolved_body, url, tag)
-    except Exception:  # noqa: BLE001 - best-effort notifications
+    except Exception:  # best-effort notifications
         log.exception("Could not notify admins")
     return delivered
 
@@ -600,7 +600,7 @@ async def notify_user_stuck_download(
             "/requests",
             f"stuck-{user_id}-{_slug_tag(title)}",
         )
-    except Exception:  # noqa: BLE001
+    except Exception:
         log.exception("Could not send stuck download push to user %s", user_id)
         return 0
 
@@ -628,7 +628,7 @@ async def notify_user_leaving_soon(
             "/requests",
             f"leaving-{user_id}-{_slug_tag(title)}",
         )
-    except Exception:  # noqa: BLE001
+    except Exception:
         log.exception("Could not send leaving-soon push to user %s", user_id)
         return 0
 
@@ -649,7 +649,7 @@ async def notify_user_quality_coach(
             "/guides/playback-quality",
             "quality-coach",
         )
-    except Exception:  # noqa: BLE001
+    except Exception:
         log.exception("Could not send quality coach push to user %s", user_id)
         return 0
 
@@ -836,5 +836,5 @@ async def ready_poll_loop() -> None:
             await check_ready_once()
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001 - a bad round must not end the loop
+        except Exception:  # a bad round must not end the loop
             log.exception("Ready-notification poll failed")

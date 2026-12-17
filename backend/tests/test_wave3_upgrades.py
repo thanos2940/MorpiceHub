@@ -37,7 +37,6 @@ from app.integrations.tautulli import tautulli
 from app.models import (
     PushSubscription,
     RateLimitEvent,
-    Role,
     SharedMutationAudit,
     User,
     utcnow,

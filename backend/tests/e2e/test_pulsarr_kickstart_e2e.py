@@ -14,21 +14,18 @@ Tiers Covered:
 
 from __future__ import annotations
 
-import json
 from typing import Any
 import pytest
-import respx
-import httpx
 from fastapi.testclient import TestClient
 from sqlmodel import Session, select
 
-from app.models import RequestAudit, Role, User
+from app.models import RequestAudit, User
 from app.security import COOKIE_NAME, encrypt_token, issue_session
 from app.integrations.plex_discover import plex_discover
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import IntegrationError
 from app.integrations.pulsarr import pulsarr
-from app.agent.tools import TOOL_DECLARATIONS, WRITE_TOOLS, tool_names
+from app.agent.tools import TOOL_DECLARATIONS, WRITE_TOOLS
 from app.agent.handlers import (
     ToolContext,
     prepare_request_media,
@@ -85,7 +82,7 @@ async def download_media(ctx, **kwargs):
     if "confirmation" not in prepared:
         return prepared
     return await execute_download_media(ctx, prepared["confirmation"])
-from app.agent.prompt import build_system_instruction, _BASE
+from app.agent.prompt import build_system_instruction
 
 
 # ---------------------------------------------------------------------------

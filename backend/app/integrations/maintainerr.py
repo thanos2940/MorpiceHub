@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from app.config import settings
-from app.integrations.base import TTL_QUERY, IntegrationError, ServiceClient, async_ttl_cache
+from app.integrations.base import TTL_QUERY, ServiceClient, async_ttl_cache
 from app.integrations.plex import plex
 
 log = logging.getLogger(__name__)
