@@ -433,10 +433,56 @@ function formatWhen(iso: string, lang: "el" | "en"): string {
   });
 }
 
-function autosizeTextarea(el: HTMLTextAreaElement | null): void {
-  if (!el) return;
-  el.style.height = "auto";
-  el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+const COMPOSER_MIN_HEIGHT = 44;
+const COMPOSER_MAX_HEIGHT = 160;
+const COMPOSER_OVERFLOW_THRESHOLD = 162;
+
+export interface AutosizeResult {
+  scrollHeight: number;
+  height: number;
+}
+
+export function autosizeTextarea(
+  el: HTMLTextAreaElement | null,
+  mayShrink = false,
+  previousHeight: number | null = null,
+): AutosizeResult | null {
+  if (!el) return null;
+  const isExpanded =
+    previousHeight !== null
+      ? previousHeight > COMPOSER_MIN_HEIGHT
+      : el.style.height !== "" &&
+        el.style.height !== "auto" &&
+        Number.parseFloat(el.style.height) > COMPOSER_MIN_HEIGHT;
+
+  let didResetAuto = false;
+  if (mayShrink && isExpanded) {
+    el.style.height = "auto";
+    didResetAuto = true;
+  }
+
+  const scrollHeight = el.scrollHeight;
+  const nextHeight = Math.min(scrollHeight, COMPOSER_MAX_HEIGHT);
+  const nextHeightPx = `${nextHeight}px`;
+
+  if (
+    didResetAuto ||
+    (previousHeight !== nextHeight &&
+      el.style.height !== nextHeightPx &&
+      (previousHeight !== null || nextHeight > COMPOSER_MIN_HEIGHT))
+  ) {
+    el.style.height = nextHeightPx;
+  }
+
+  return { scrollHeight, height: nextHeight };
+}
+
+export function pinScrollToBottom(
+  el: Pick<HTMLElement, "scrollHeight" | "clientHeight" | "scrollTop">,
+): number {
+  const targetScrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+  el.scrollTop = targetScrollTop;
+  return targetScrollTop;
 }
 
 const STREAM_FLUSH_INTERVAL_MS = 64;
@@ -838,8 +884,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     const ro = new ResizeObserver(() => {
       if (!activeRef.current || messagesRef.current.length === 0) return;
       if (scrollFollowRef.current.autoFollow) {
-        el.scrollTop = el.scrollHeight;
-        scrollFollowRef.current = pinToBottomState(scrollFollowRef.current, el.scrollTop);
+        scrollFollowRef.current = pinToBottomState(scrollFollowRef.current, pinScrollToBottom(el));
       }
     });
     ro.observe(el);
@@ -879,8 +924,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         setShowJumpToLatest((prev) => (prev ? false : prev));
       } else if (scrollFollowRef.current.autoFollow) {
         if (isBusy()) {
-          el.scrollTop = scrollHeight;
-          scrollFollowRef.current = pinToBottomState(scrollFollowRef.current, el.scrollTop);
+          scrollFollowRef.current = pinToBottomState(scrollFollowRef.current, pinScrollToBottom(el));
         } else {
           scrollFollowRef.current = smoothScrollToBottomState(
             scrollFollowRef.current,
@@ -2262,18 +2306,68 @@ export const ChatComposer = memo(
     const [focused, setFocused] = useState(false);
     const [textareaOverflow, setTextareaOverflow] = useState(false);
     const textareaRef = useRef<HTMLTextAreaElement>(null);
+    const prevInputRef = useRef("");
+    const appliedHeightRef = useRef<number | null>(null);
+    const autosizeRafRef = useRef<number | null>(null);
+    const pendingMayShrinkRef = useRef(false);
 
-    const syncAutosize = useCallback((el: HTMLTextAreaElement | null) => {
-      if (!el) return;
-      autosizeTextarea(el);
-      setTextareaOverflow(el.scrollHeight > 162);
+    const cancelPendingAutosize = useCallback(() => {
+      if (autosizeRafRef.current !== null) {
+        cancelAnimationFrame(autosizeRafRef.current);
+        autosizeRafRef.current = null;
+      }
+      pendingMayShrinkRef.current = false;
     }, []);
 
+    useEffect(() => {
+      cancelPendingAutosize();
+      appliedHeightRef.current = null;
+      return () => {
+        cancelPendingAutosize();
+        appliedHeightRef.current = null;
+      };
+    }, [variant, cancelPendingAutosize]);
+
+    const syncAutosize = useCallback((el: HTMLTextAreaElement | null, mayShrink = false) => {
+      if (!el) return;
+      const measured = autosizeTextarea(el, mayShrink, appliedHeightRef.current);
+      if (!measured) return;
+      appliedHeightRef.current = measured.height;
+      const nextOverflow = measured.scrollHeight > COMPOSER_OVERFLOW_THRESHOLD;
+      setTextareaOverflow((prev) => (prev === nextOverflow ? prev : nextOverflow));
+    }, []);
+
+    const scheduleAutosize = useCallback(
+      (el: HTMLTextAreaElement | null, nextValue: string) => {
+        const prevValue = prevInputRef.current;
+        prevInputRef.current = nextValue;
+        const isExpanded =
+          appliedHeightRef.current !== null && appliedHeightRef.current > COMPOSER_MIN_HEIGHT;
+        if (isExpanded && !nextValue.startsWith(prevValue)) {
+          pendingMayShrinkRef.current = true;
+        }
+        if (autosizeRafRef.current !== null) return;
+        autosizeRafRef.current = requestAnimationFrame(() => {
+          autosizeRafRef.current = null;
+          const mayShrink = pendingMayShrinkRef.current;
+          pendingMayShrinkRef.current = false;
+          syncAutosize(textareaRef.current ?? el, mayShrink);
+        });
+      },
+      [syncAutosize],
+    );
+
     const clear = useCallback(() => {
+      cancelPendingAutosize();
+      prevInputRef.current = "";
+      appliedHeightRef.current = null;
+      const el = textareaRef.current;
+      if (el) {
+        el.style.height = "";
+      }
       setInput("");
-      setTextareaOverflow(false);
-      requestAnimationFrame(() => syncAutosize(textareaRef.current));
-    }, [syncAutosize]);
+      setTextareaOverflow((prev) => (prev ? false : prev));
+    }, [cancelPendingAutosize]);
 
     useImperativeHandle(
       ref,
@@ -2380,8 +2474,9 @@ export const ChatComposer = memo(
               value={input}
               rows={1}
               onChange={(event) => {
-                setInput(event.target.value);
-                syncAutosize(event.target);
+                const nextValue = event.target.value;
+                setInput(nextValue);
+                scheduleAutosize(event.target, nextValue);
               }}
               onPaste={onPaste}
               onKeyDown={(event) => {
