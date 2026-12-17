@@ -148,7 +148,7 @@ def is_arr_record_downloading(record: dict) -> bool:
     return False
 
 
-def _is_arr_record_importing(record: dict) -> bool:
+def is_arr_record_importing(record: dict) -> bool:
     """Check if a Radarr or Sonarr queue record is actively importing or waiting to import."""
     if not record:
         return False
@@ -158,6 +158,9 @@ def _is_arr_record_importing(record: dict) -> bool:
     if tracked_status in {"warning", "error"} or status in {"failed", "error"}:
         return False
     return status in {"importing", "importpending"} or tracked_state in {"importing", "importpending"}
+
+
+_is_arr_record_importing = is_arr_record_importing
 
 
 async def user_can_see_media_download(
@@ -688,7 +691,7 @@ async def get_filtered_download_telemetry(
         group["records"].append(record)
         group["tags"].update(_record_tags(record, media_type))
         group["torrent"] = group["torrent"] or torrent
-        if _is_arr_record_importing(record):
+        if is_arr_record_importing(record):
             group["active"] = True
         elif is_arr_record_downloading(record) and (
             (torrent and _is_active_download(torrent))
@@ -712,7 +715,7 @@ async def get_filtered_download_telemetry(
             continue
 
         item = dict(torrent) if torrent else _item_from_record(representative)
-        if _is_arr_record_importing(representative) and (
+        if is_arr_record_importing(representative) and (
             not torrent or not _is_active_download(torrent)
         ):
             item["state"] = "importing"
