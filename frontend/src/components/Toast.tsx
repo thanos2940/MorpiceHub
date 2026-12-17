@@ -31,6 +31,8 @@ export interface ToastData {
   monitored?: boolean;
   diagnostic?: ToastDiagnostic | string;
   durationMs?: number;
+  undoLabel?: string;
+  onUndo?: () => void;
 }
 
 interface ToastProps {
@@ -357,15 +359,30 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
           )}
         </div>
 
-        <button
-          type="button"
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={onClose}
-          aria-label={tr("common.close", "Close")}
-          className="-mr-1.5 -mt-1.5 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-transform active:scale-90"
-        >
-          <XIcon className="h-[18px] w-[18px] [stroke-width:2.2]" />
-        </button>
+        <div className="-mr-1.5 -mt-1.5 flex shrink-0 items-center gap-1">
+          {item.onUndo && item.undoLabel && (
+            <button
+              type="button"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                item.onUndo?.();
+              }}
+              className="flex min-h-[36px] shrink-0 items-center justify-center rounded-full bg-accent/[0.18] px-3.5 py-1.5 text-footnote font-semibold text-accent-text ring-1 ring-inset ring-accent/35 transition-transform hover:bg-accent/[0.26] active:scale-95"
+            >
+              {item.undoLabel}
+            </button>
+          )}
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={onClose}
+            aria-label={tr("common.close", "Close")}
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-transform active:scale-90"
+          >
+            <XIcon className="h-[18px] w-[18px] [stroke-width:2.2]" />
+          </button>
+        </div>
       </div>
       {!isPersistent && (
         <span
@@ -376,7 +393,9 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
             animationDuration: `${durationMs}ms`,
             animationPlayState: isPaused || exiting || !canPortal ? "paused" : "running",
           }}
-          className={`absolute bottom-0 left-5 right-5 h-[2px] origin-left rounded-full animate-toast-progress ${tone.bar}`}
+          className={`absolute bottom-0 left-5 right-5 h-[2px] origin-left rounded-full animate-toast-progress ${
+            item.onUndo ? "bg-accent/85" : tone.bar
+          }`}
         />
       )}
     </>
@@ -400,7 +419,11 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
               onMouseEnter={() => setIsPaused(true)}
               onMouseLeave={() => setIsPaused(false)}
               onFocus={() => setIsPaused(true)}
-              onBlur={() => setIsPaused(false)}
+              onBlur={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                  setIsPaused(false);
+                }
+              }}
               className={`${cardClassName} ${exiting ? "animate-toast-out" : "animate-toast-in"}`}
               role={isError ? "alert" : "status"}
               aria-live={isError ? "assertive" : "polite"}
