@@ -73,6 +73,7 @@ import {
   ComposerAuraShell,
   ComposerTopRibbon,
   SwirlDots,
+  ThinkingPill,
   type ChatComposerState,
 } from "../components/ChatEffects";
 import { BarButton, NavBar } from "../components/NavBar";
@@ -2950,26 +2951,14 @@ export const MessageBubble = memo(function MessageBubble({
 
       {/* Typing / thinking indicator */}
       {thinking && running.length === 0 && (
-        <div
-          role="status"
-          aria-live="polite"
-          aria-label={
+        <ThinkingPill
+          label={
             message.isThinking
               ? t("chat.thinking", { defaultValue: "Thinking…" })
               : t("common.loading")
           }
-          className="inline-flex"
-        >
-          <ThinkingPill
-            label={
-              message.isThinking
-                ? t("chat.thinking", { defaultValue: "Thinking…" })
-                : t("common.loading")
-            }
-            showLabel={Boolean(message.isThinking)}
-            decorative
-          />
-        </div>
+          showLabel={Boolean(message.isThinking)}
+        />
       )}
 
       {cleanContent && (
