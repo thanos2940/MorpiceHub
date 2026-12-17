@@ -224,7 +224,6 @@
   .animate-fade-down,
   .animate-fade-in,
   .animate-scale-in,
-  .animate-bubble-in,
   .animate-page-in,
   .animate-push-in {
     backface-visibility: hidden;
@@ -405,30 +404,9 @@
     @apply bg-danger/[0.12] text-danger hover:bg-danger/[0.18];
   }
 
-  /* Legacy names, mapped onto the new language so any screen not yet moved
-     over still looks like it belongs. */
-  .btn-primary {
-    @apply btn btn-filled;
-  }
-  .btn-ghost {
-    @apply btn btn-gray;
-  }
-  .btn-quiet {
-    @apply btn bg-transparent text-label-2 hover:bg-fill hover:text-label;
-  }
-  .btn-amber {
-    @apply btn bg-warning/[0.14] text-warning hover:bg-warning/[0.2];
-  }
-
   /* --- Surfaces ---------------------------------------------------------- */
   .card {
     @apply rounded-card bg-surface;
-  }
-  .card-hover {
-    @apply card transition-[transform,background-color] duration-300 hover:bg-surface-2 active:scale-[0.99];
-  }
-  .card-glass {
-    @apply rounded-card material-thick;
   }
 
   /* Glass edge on every card and grouped list: a hairline rim and a lit top
@@ -505,18 +483,6 @@
     -webkit-background-clip: text;
     background-clip: text;
     color: transparent;
-  }
-
-  /* A field that is open (focused) glows softly around its gradient rim. */
-  .glow-field {
-    padding: 1px;
-    border-radius: 30px;
-    background: linear-gradient(120deg, rgb(240 181 138 / 0.55), rgb(255 255 255 / 0.1) 40%, rgb(200 160 200 / 0.4));
-    transition: box-shadow 0.6s cubic-bezier(0.22, 1, 0.36, 1), background 0.6s ease;
-  }
-  .glow-field:focus-within {
-    background: linear-gradient(120deg, rgb(240 181 138 / 0.9), rgb(255 255 255 / 0.18) 40%, rgb(200 160 200 / 0.7));
-    box-shadow: 0 0 0 6px rgb(216 140 90 / 0.08), 0 12px 40px -12px rgb(216 140 90 / 0.45);
   }
 
   /* --- Gemini-Live-inspired Chat Composer Aura & Swirling Dots ------------- */
@@ -1082,8 +1048,7 @@
            shadow-[inset_0_0_0_1px_rgb(255_255_255/0.07)] transition-[background-color,color,box-shadow,transform] duration-300 ease-spring active:scale-95;
   }
   .pill[aria-pressed="true"],
-  .pill[aria-selected="true"],
-  .pill-active {
+  .pill[aria-selected="true"] {
     @apply bg-accent/[0.18] text-accent-text shadow-[inset_0_0_0_1px_rgb(216_140_90/0.3)];
   }
 
@@ -1176,18 +1141,6 @@
   /* Legacy helpers still referenced by the guide illustrations. */
   .chip {
     @apply inline-flex items-center gap-1.5 rounded-full bg-fill-2 px-3 py-1 text-footnote font-medium text-label-2;
-  }
-  .badge-tangerine {
-    @apply tag tag-orange;
-  }
-  .badge-tangerine-solid {
-    @apply tag bg-accent text-accent-on;
-  }
-  .badge-sage {
-    @apply tag tag-green;
-  }
-  .badge-amber {
-    @apply tag tag-amber;
   }
   .label {
     @apply text-footnote font-medium uppercase tracking-[0.04em] text-label-2;
