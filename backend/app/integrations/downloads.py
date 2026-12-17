@@ -29,6 +29,7 @@ from app.integrations.base import (
 )
 from app.integrations.download_health import (
     diagnose,
+    queue_record_identity,
     select_worst_arr_record,
 )
 from app.integrations.qbittorrent import (
@@ -501,6 +502,11 @@ def _telemetry(
     return payload
 
 
+def download_monitoring_configured() -> bool:
+    """Return True when any download telemetry source is configured."""
+    return bool(qbittorrent.configured or radarr.configured or sonarr.configured)
+
+
 async def get_filtered_download_telemetry(
     user: User,
     *,
@@ -513,7 +519,7 @@ async def get_filtered_download_telemetry(
     qBittorrent that no *arr instance claims (the owner's unrelated personal
     downloads) are never included.
     """
-    if not qbittorrent.configured and not radarr.configured and not sonarr.configured:
+    if not download_monitoring_configured():
         return _telemetry([], available=False, reason="Download monitoring is not configured")
 
     is_admin = getattr(user, "role", None) in {Role.ADMIN, "admin"}
@@ -716,10 +722,11 @@ async def get_filtered_download_telemetry(
     for record, media_type in authorized_records:
         torrent = torrent_index.match(record)
         fallback_title = clean_torrent_name(str(record.get("title") or ""))
-        key = (
-            torrent["hash"].lower()
-            if torrent and torrent.get("hash")
-            else f"{media_type}:{_norm_key(record.get('title') or fallback_title)}"
+        key = queue_record_identity(
+            record,
+            media_type,
+            torrent=torrent,
+            fallback_title=fallback_title,
         )
 
         group = groups.setdefault(

@@ -262,9 +262,12 @@ async def download_status(user: User = Depends(get_current_user)) -> dict:
     downloading but never made it into the library is a queue problem, and the
     queue still describes it after the torrent is gone.
     """
-    from app.integrations.downloads import get_filtered_download_telemetry
+    from app.integrations.downloads import (
+        download_monitoring_configured,
+        get_filtered_download_telemetry,
+    )
 
-    if not qbittorrent.configured and not radarr.configured and not sonarr.configured:
+    if not download_monitoring_configured():
         return _no_downloads("Download monitoring is not configured")
 
     try:

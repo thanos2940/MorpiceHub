@@ -1541,6 +1541,308 @@ def test_empty_model_turn_emits_localized_fallback_before_done(
     assert expected_fragment in assistant_msgs[0]["content"]
 
 
+@pytest.mark.asyncio
+async def test_check_media_arr_only_movie_attaches_stuck_verdict_without_extra_telemetry(
+    viewer, db, monkeypatch
+):
+    from app.agent.handlers import ToolContext, check_media
+    from app.integrations.arr import radarr, sonarr
+    from app.integrations.download_health import _tracker
+    from app.integrations.plex import plex
+    from app.integrations.pulsarr import pulsarr
+    from app.integrations.qbittorrent import qbittorrent
+
+    _tracker.reset()
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(plex, "base_url", None)
+    monkeypatch.setattr(pulsarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+
+    async def fake_lookup(term):
+        return [{"title": "Dune: Part Two", "year": 2024, "tmdbId": 693134}]
+
+    async def fake_get_by_external_id(tmdb_id):
+        return {
+            "id": 101,
+            "tmdbId": 693134,
+            "title": "Dune: Part Two",
+            "year": 2024,
+            "hasFile": False,
+            "monitored": True,
+            "tags": [7],
+        }
+
+    async def fake_queue():
+        return [
+            {
+                "id": 1,
+                "movieId": 101,
+                "title": "Dune.Part.Two.2024.1080p.WEB-DL",
+                "status": "completed",
+                "trackedDownloadStatus": "warning",
+                "trackedDownloadState": "importPending",
+                "statusMessages": [
+                    {"messages": ["Not enough free space in /mnt/media/movies"]}
+                ],
+                "size": 10_000_000_000,
+                "sizeleft": 0,
+                "timeleft": None,
+            }
+        ]
+
+    async def fake_user_tags(username):
+        return {7}
+
+    telemetry_calls = 0
+
+    async def spy_find_user_download(*args, **kwargs):
+        nonlocal telemetry_calls
+        telemetry_calls += 1
+        return None
+
+    monkeypatch.setattr(radarr, "lookup", fake_lookup)
+    monkeypatch.setattr(radarr, "get_by_external_id", fake_get_by_external_id)
+    monkeypatch.setattr(radarr, "get_queue", fake_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_user_tags)
+    monkeypatch.setattr("app.integrations.downloads.find_user_download", spy_find_user_download)
+
+    viewer.locale = "en"
+    ctx = ToolContext(user=viewer, session=db)
+    payload = await check_media(ctx, title="Dune: Part Two", media_type="movie")
+
+    assert telemetry_calls == 0
+    dl = payload["downloading"]
+    assert isinstance(dl, dict)
+    assert dl["stuck"] is True
+    assert dl["stuck_reason"] == "no_space"
+    assert dl["stuck_explanation"]
+    assert "/mnt/media/movies" not in dl["stuck_explanation"]
+    assert dl["needs_owner"] is True
+
+    widget = payload["_widgets"][0]
+    assert widget["kind"] == "media_status"
+    assert widget["downloading"]["stuck"] is True
+    assert widget["downloading"]["stuck_reason"] == "no_space"
+    assert widget["downloading"]["needs_owner"] is True
+    assert widget["downloading"]["speed"] is None
+    assert widget["downloading"]["eta"] is None
+
+    options = payload.get("_options") or []
+    assert any("stuck" in (opt.get("prompt") or "").lower() for opt in options)
+
+
+@pytest.mark.asyncio
+async def test_check_media_arr_only_multi_episode_show_attaches_per_episode_stuck_verdicts(
+    viewer, db, monkeypatch
+):
+    from app.agent.handlers import ToolContext, check_media
+    from app.integrations.arr import radarr, sonarr
+    from app.integrations.download_health import _tracker
+    from app.integrations.plex import plex
+    from app.integrations.pulsarr import pulsarr
+    from app.integrations.qbittorrent import qbittorrent
+
+    _tracker.reset()
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test")
+    monkeypatch.setattr(sonarr, "api_key", "sonarr-key")
+    monkeypatch.setattr(plex, "base_url", None)
+    monkeypatch.setattr(pulsarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+
+    async def fake_lookup(term):
+        return [{"title": "Severance", "year": 2022, "tvdbId": 371980}]
+
+    async def fake_get_by_external_id(tvdb_id):
+        return {
+            "id": 201,
+            "tvdbId": 371980,
+            "title": "Severance",
+            "year": 2022,
+            "monitored": True,
+            "tags": [3],
+            "statistics": {"episodeFileCount": 0, "totalEpisodeCount": 9},
+            "seasons": [
+                {
+                    "seasonNumber": 2,
+                    "monitored": True,
+                    "statistics": {
+                        "episodeFileCount": 0,
+                        "totalEpisodeCount": 9,
+                        "percentOfEpisodes": 0,
+                    },
+                }
+            ],
+        }
+
+    async def fake_queue():
+        return [
+            {
+                "id": 10,
+                "seriesId": 201,
+                "title": "Severance.S02E01.1080p.WEB-DL",
+                "status": "downloading",
+                "size": 2_000_000_000,
+                "sizeleft": 1_000_000_000,
+                "timeleft": "00:15:00",
+                "episode": {"seasonNumber": 2, "episodeNumber": 1},
+            },
+            {
+                "id": 11,
+                "seriesId": 201,
+                "title": "Severance.S02E02.1080p.WEB-DL",
+                "status": "completed",
+                "trackedDownloadStatus": "warning",
+                "trackedDownloadState": "importPending",
+                "statusMessages": [
+                    {"messages": ["No files found are eligible for import in /srv/downloads/sev"]}
+                ],
+                "size": 2_000_000_000,
+                "sizeleft": 0,
+                "timeleft": None,
+                "episode": {"seasonNumber": 2, "episodeNumber": 2},
+            },
+        ]
+
+    async def fake_user_tags(username):
+        return {3}
+
+    telemetry_calls = 0
+
+    async def spy_find_user_download(*args, **kwargs):
+        nonlocal telemetry_calls
+        telemetry_calls += 1
+        return None
+
+    monkeypatch.setattr(sonarr, "lookup", fake_lookup)
+    monkeypatch.setattr(sonarr, "get_by_external_id", fake_get_by_external_id)
+    monkeypatch.setattr(sonarr, "get_queue", fake_queue)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_user_tags)
+    monkeypatch.setattr("app.integrations.downloads.find_user_download", spy_find_user_download)
+
+    viewer.locale = "en"
+    ctx = ToolContext(user=viewer, session=db)
+    payload = await check_media(ctx, title="Severance", media_type="show")
+
+    assert telemetry_calls == 0
+    downloads = payload["downloading"]
+    assert isinstance(downloads, list)
+    assert len(downloads) == 2
+
+    ep1, ep2 = downloads
+    assert ep1["episode"] == 1
+    assert ep1["stuck"] is False
+    assert ep1["needs_owner"] is False
+
+    assert ep2["episode"] == 2
+    assert ep2["stuck"] is True
+    assert ep2["stuck_reason"] == "import_failed"
+    assert ep2["stuck_explanation"]
+    assert "/srv/downloads/sev" not in ep2["stuck_explanation"]
+    assert ep2["needs_owner"] is True
+
+    widget = payload["_widgets"][0]
+    assert widget["kind"] == "media_status"
+    assert widget["downloading"]["stuck"] is True
+    assert widget["downloading"]["stuck_reason"] == "import_failed"
+    assert widget["downloading"]["needs_owner"] is True
+    assert widget["downloading"]["speed"] is None
+
+    options = payload.get("_options") or []
+    assert any("stuck" in (opt.get("prompt") or "").lower() for opt in options)
+
+
+@pytest.mark.asyncio
+async def test_check_media_mixed_setup_preserves_arr_stuck_verdict_while_enriching_qb(
+    viewer, db, monkeypatch
+):
+    from app.agent.handlers import ToolContext, check_media
+    from app.integrations.arr import radarr, sonarr
+    from app.integrations.plex import plex
+    from app.integrations.pulsarr import pulsarr
+    from app.integrations.qbittorrent import qbittorrent
+
+    async def fake_radarr_describe(title, year=None):
+        return {
+            "title": "Dune: Part Two",
+            "year": 2024,
+            "media_type": "movie",
+            "in_library": True,
+            "available": False,
+            "tags": [7],
+            "download": {
+                "status": "stalled",
+                "progress_percent": 100.0,
+                "time_left": None,
+                "estimated_completion": None,
+                "error": None,
+                "stuck": True,
+                "stuck_reason": "no_space",
+                "stuck_explanation": "The server has run out of storage space.",
+                "needs_owner": True,
+            },
+        }
+
+    async def fake_find_user_download(user, query, telemetry=None):
+        return {
+            "title": "Dune: Part Two (2024)",
+            "name": "Dune.Part.Two.2024.1080p",
+            "state": "seeding",
+            "progress": 100.0,
+            "download_speed_human": "8.5 MB/s",
+            "eta_human": "4m 10s",
+            "stuck": False,
+        }
+
+    async def fake_user_tags(username):
+        return {7}
+
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(plex, "base_url", None)
+    monkeypatch.setattr(pulsarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb.test")
+    monkeypatch.setattr(radarr, "describe", fake_radarr_describe)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_user_tags)
+    monkeypatch.setattr("app.integrations.downloads.find_user_download", fake_find_user_download)
+
+    viewer.locale = "en"
+    ctx = ToolContext(user=viewer, session=db)
+    payload = await check_media(ctx, title="Dune: Part Two", media_type="movie")
+
+    dl = payload["downloading"]
+    assert dl["download_speed"] == "8.5 MB/s"
+    assert dl["eta"] == "4m 10s"
+    assert dl["stuck"] is True
+    assert dl["stuck_reason"] == "no_space"
+    assert dl["needs_owner"] is True
+
+    widget = payload["_widgets"][0]["downloading"]
+    assert widget["speed"] == "8.5 MB/s"
+    assert widget["eta"] == "4m 10s"
+    assert widget["stuck"] is True
+    assert widget["stuck_reason"] == "no_space"
+    assert widget["needs_owner"] is True
+
+
+def test_arr_and_downloads_share_stuck_tracker_identity_key():
+    from app.integrations.download_health import queue_record_identity
+    from app.integrations.downloads import _norm_key, clean_torrent_name
+
+    record = {"title": "Severance.S02E02.1080p.WEB-DL-FLUX"}
+    fallback = clean_torrent_name(record["title"])
+
+    arr_key = queue_record_identity(record, "show")
+    dl_key = queue_record_identity(record, "show", torrent=None, fallback_title=fallback)
+
+    assert arr_key == dl_key == f"show:{_norm_key(record['title'])}"
+    assert queue_record_identity(record, "show", torrent={"hash": "AbCd1234"}) == "abcd1234"
+
+
+
 
 
 
