@@ -16,6 +16,8 @@ import json
 import logging
 import re
 from collections import Counter
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -72,8 +74,10 @@ log = logging.getLogger(__name__)
 @dataclass
 class ToolContext:
     user: User
-    session: Session
+    session: Session | None = None
     conversation_id: int | None = None
+    pending_user_message: str | None = None
+    session_factory: Callable[[], AbstractContextManager[Session]] | None = None
 
     @property
     def locale(self) -> str:
@@ -81,6 +85,28 @@ class ToolContext:
 
     def plex_token(self) -> str | None:
         return decrypt_token(self.user.plex_token_encrypted)
+
+    @contextmanager
+    def db_session(self) -> Iterator[Session]:
+        """Yield a SQLModel Session scoped to a single synchronous DB boundary.
+
+        When `self.session` is provided (e.g. unit tests or non-streaming HTTP
+        handlers), reuse it without closing it. Otherwise, open a fresh
+        short-lived `Session(engine, expire_on_commit=False)` (or call
+        `self.session_factory`) and close it on exit so no pooled SQLite
+        connection is held across awaits.
+        """
+        if self.session is not None:
+            yield self.session
+            return
+        if self.session_factory is not None:
+            with self.session_factory() as session:
+                yield session
+            return
+        from app.db import engine
+
+        with Session(engine, expire_on_commit=False) as session:
+            yield session
 
 
 # --------------------------------------------------------------------------
@@ -92,7 +118,14 @@ async def _fetch_limit_summary(ctx: ToolContext) -> dict[str, Any] | None:
     if not pulsarr.configured:
         return None
     try:
-        pid = await ensure_pulsarr_user_id(ctx.user, ctx.session)
+        if ctx.session is None and ctx.session_factory is not None:
+            pid = await ensure_pulsarr_user_id(
+                ctx.user,
+                None,
+                session_factory=ctx.db_session,
+            )
+        else:
+            pid = await ensure_pulsarr_user_id(ctx.user, ctx.session)
     except Exception as exc:  # noqa: BLE001 - limits never break core chat
         log.warning("Could not resolve Pulsarr user for %s: %s", ctx.user.username, exc)
         return None
@@ -1993,7 +2026,9 @@ async def get_playback_logs(ctx: ToolContext) -> dict:
                             own_lower.add(clean_val.lower())
                             own.append(clean_val)
 
-        for row in ctx.session.exec(select(User.username)).all():
+        with ctx.db_session() as s:
+            usernames = s.exec(select(User.username)).all()
+        for row in usernames:
             _add_foreign(row[0] if isinstance(row, tuple) else row)
 
         for tu in tautulli_users:
@@ -2079,7 +2114,14 @@ async def get_my_requests(ctx: ToolContext) -> dict:
     if not pulsarr.configured:
         return {"error": "The request system is not configured on this server."}
 
-    pid = await ensure_pulsarr_user_id(ctx.user, ctx.session)
+    if ctx.session is None and ctx.session_factory is not None:
+        pid = await ensure_pulsarr_user_id(
+            ctx.user,
+            None,
+            session_factory=ctx.db_session,
+        )
+    else:
+        pid = await ensure_pulsarr_user_id(ctx.user, ctx.session)
     token = ctx.plex_token()
 
     if not pid:
@@ -2509,12 +2551,13 @@ def _my_recent_requests_with_note_code(
         if item.get("media_type") == "movie"
         else SubtitleRequest.tvdb_id == ext_id
     )
-    rows = ctx.session.exec(
-        select(SubtitleRequest)
-        .where(SubtitleRequest.user_id == ctx.user.id, id_clause)
-        .order_by(col(SubtitleRequest.created_at).desc())
-        .limit(12)
-    ).all()
+    with ctx.db_session() as s:
+        rows = s.exec(
+            select(SubtitleRequest)
+            .where(SubtitleRequest.user_id == ctx.user.id, id_clause)
+            .order_by(col(SubtitleRequest.created_at).desc())
+            .limit(12)
+        ).all()
     out = []
     first_note_code: tuple[str, dict[str, Any]] | None = None
     for group in subtitles.group_rows(list(rows))[:2]:
@@ -3128,6 +3171,9 @@ async def prepare_download_media(
             ],
         }
 
+    research_kwargs: dict[str, Any] = {}
+    if ctx.session is None and ctx.session_factory is not None:
+        research_kwargs["session_factory"] = ctx.db_session
     if ctx.user.role != Role.ADMIN and not await is_library_item_research_allowed(
         ctx.user,
         ctx.session,
@@ -3137,6 +3183,7 @@ async def prepare_download_media(
         item_title=resolved_title,
         season=season,
         plex_token=ctx.plex_token(),
+        **research_kwargs,
     ):
         return {
             "ok": False,
@@ -3485,18 +3532,21 @@ async def prepare_contact_owner(ctx: ToolContext, summary: str) -> dict:
         if level == "degraded":
             severity = "degraded"
 
-    transcript = None
+    transcript_lines: list[str] = []
     if ctx.conversation_id:
-        msgs = ctx.session.exec(
-            select(Message)
-            .where(Message.conversation_id == ctx.conversation_id)
-            .order_by(col(Message.id).desc())
-            .limit(6)
-        ).all()
-        if msgs:
-            transcript = "\n".join(
-                f"{m.role.value}: {m.content[:150]}" for m in reversed(msgs)
-            )
+        with ctx.db_session() as s:
+            msgs = s.exec(
+                select(Message)
+                .where(Message.conversation_id == ctx.conversation_id)
+                .order_by(col(Message.id).desc())
+                .limit(6)
+            ).all()
+        transcript_lines.extend(
+            f"{m.role.value}: {m.content[:150]}" for m in reversed(msgs)
+        )
+    if ctx.pending_user_message and ctx.pending_user_message.strip():
+        transcript_lines.append(f"user: {ctx.pending_user_message[:150]}")
+    transcript = "\n".join(transcript_lines[-6:]) if transcript_lines else None
 
     confirm_label = (
         f"Αποστολή στον {settings.owner_display_name}"
@@ -4997,7 +5047,8 @@ async def admin_get_escalations(
             return {"error": f"Invalid escalation status '{status}'. Use open, acknowledged, or resolved."}
         stmt = stmt.where(col(Escalation.status) == clean_status)
 
-    rows = list(ctx.session.exec(stmt).all())
+    with ctx.db_session() as s:
+        rows = list(s.exec(stmt).all())
     truncated = len(rows) > _max_escalations
     rows = rows[:_max_escalations]
     items: list[dict[str, Any]] = []
@@ -5041,19 +5092,20 @@ async def prepare_admin_reply_escalation(
     if ctx.user.role != Role.ADMIN:
         return {"error": "Admin access required."}
 
-    escalation = ctx.session.get(Escalation, int(escalation_id))
-    if escalation is None:
-        return {"error": f"Escalation #{escalation_id} was not found."}
+    with ctx.db_session() as s:
+        escalation = s.get(Escalation, int(escalation_id))
+        if escalation is None:
+            return {"error": f"Escalation #{escalation_id} was not found."}
 
-    norm_status = str(status or "").strip().lower()
-    if norm_status not in {s.value for s in EscalationStatus}:
-        return {"error": "status must be 'open', 'acknowledged', or 'resolved'."}
+        norm_status = str(status or "").strip().lower()
+        if norm_status not in {s_val.value for s_val in EscalationStatus}:
+            return {"error": "status must be 'open', 'acknowledged', or 'resolved'."}
 
-    clean_reply = (reply or "").strip()
-    if not clean_reply:
-        return {"error": "Reply text cannot be empty."}
+        clean_reply = (reply or "").strip()
+        if not clean_reply:
+            return {"error": "Reply text cannot be empty."}
 
-    reporter = ctx.session.get(User, escalation.user_id)
+        reporter = s.get(User, escalation.user_id)
     reporter_name = reporter.username if reporter else f"user#{escalation.user_id}"
 
     el = ctx.locale == "el"
@@ -5242,17 +5294,18 @@ async def prepare_admin_revert_subtitle_timing(
     """Prepare a confirmation card to negate an audited subtitle timing shift."""
     if ctx.user.role != Role.ADMIN:
         return {"error": "Admin access required."}
-    try:
-        validated = admin_ops.validate_subtitle_timing_revert(ctx.session, int(audit_id))
-    except AdminOpsError as exc:
-        if exc.code == "omnisub_unconfigured":
-            return _SUBTITLES_OFF
-        return {"error": exc.message}
+    with ctx.db_session() as s:
+        try:
+            validated = admin_ops.validate_subtitle_timing_revert(s, int(audit_id))
+        except AdminOpsError as exc:
+            if exc.code == "omnisub_unconfigured":
+                return _SUBTITLES_OFF
+            return {"error": exc.message}
 
-    audit = validated["audit"]
-    data = validated["data"]
-    item = validated["item"]
-    author = ctx.session.get(User, audit.user_id)
+        audit = validated["audit"]
+        data = validated["data"]
+        item = validated["item"]
+        author = s.get(User, audit.user_id)
     author_name = (
         author.username if author else data.get("username") or f"user#{audit.user_id}"
     )

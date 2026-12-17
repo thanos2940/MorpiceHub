@@ -44,10 +44,15 @@ test("Chat.tsx and ChatHistorySheet.tsx expose mobile delete button (>=44px), up
     chat,
     /\{thinking && running\.length === 0 && \(\s*<ThinkingPill\b/,
   );
+  // The pill that crossfades out is hidden from assistive tech.
+  assert.match(
+    chat,
+    /\{thinkingPill\.leaving && \([\s\S]*?<ThinkingPill\b[^>]*\bleaving\b/,
+  );
   const chatEffects = readSrc("components/ChatEffects.tsx");
   assert.match(
     chatEffects,
-    /export function ThinkingPill[\s\S]*?<div\s+role="status"\s+aria-live="polite"/,
+    /export function ThinkingPill[\s\S]*?<div\s+role=\{leaving \? undefined : "status"\}\s+aria-live=\{leaving \? undefined : "polite"\}[\s\S]*?aria-hidden=\{leaving \|\| undefined\}/,
   );
 
   // Swipe hint must not claim swiping is the only way

@@ -20,7 +20,7 @@ export const en = {
     serverStatus: "Server status",
     serverStatusSub: "Streams, load and downloads",
     adminPanel: "Admin",
-    adminPanelSub: "Reports, requests and users",
+    adminPanelSub: "Reports, server health, requests and users",
     app: "App",
     installApp: "Add to Home Screen",
     installAppSub: "Opens full screen, like an app",
@@ -696,6 +696,11 @@ export const en = {
   admin: {
     title: "Admin",
     tabsAria: "Admin sections",
+    groups: {
+      inbox: "Inbox",
+      liveServer: "Live server",
+      governance: "Governance",
+    },
     escalations: "Escalations",
     requests: "Requests",
     users: "Users",
@@ -848,6 +853,7 @@ export const en = {
     ops: {
       approvalsTab: "Approvals",
       downloadsTab: "Downloads",
+      serverStreamsTab: "Server & Streams",
       quotasTab: "Quotas",
       mutationsTab: "Reverts",
       stuckLabel: "Stuck",

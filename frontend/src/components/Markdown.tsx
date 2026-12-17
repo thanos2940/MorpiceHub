@@ -76,7 +76,42 @@ function classifyHref(rawHref: string | undefined): ClassifiedHref {
   return { kind: "unsafe" };
 }
 
-function renderInlineTokens(tokens: Token[] | undefined, navigate: NavigateFunction): ReactNode[] {
+const WORD_SPLIT_RE = /(\s+)/;
+
+/**
+ * Wraps each word of a plain text run in a `.chat-word` span so a streaming
+ * reply can fade words in one by one. Keys are positional, so words that were
+ * already on screen keep their element (and finished animation) as more text
+ * arrives; only newly added words mount and animate.
+ */
+function animatedText(text: string): ReactNode[] {
+  const parts = text.split(WORD_SPLIT_RE);
+  const out: ReactNode[] = [];
+  for (let j = 0; j < parts.length; j += 1) {
+    const part = parts[j];
+    if (!part) continue;
+    if (j % 2 === 1) {
+      out.push(part);
+    } else {
+      out.push(
+        <span key={j} className="chat-word">
+          {part}
+        </span>,
+      );
+    }
+  }
+  return out;
+}
+
+function textNode(text: string, animate: boolean): ReactNode {
+  return animate ? animatedText(text) : text;
+}
+
+function renderInlineTokens(
+  tokens: Token[] | undefined,
+  navigate: NavigateFunction,
+  animate = false,
+): ReactNode[] {
   if (!tokens || tokens.length === 0) return [];
   const out: ReactNode[] = [];
 
@@ -87,31 +122,33 @@ function renderInlineTokens(tokens: Token[] | undefined, navigate: NavigateFunct
         const textToken = token as Tokens.Text;
         if (textToken.tokens && textToken.tokens.length > 0) {
           out.push(
-            <Fragment key={i}>{renderInlineTokens(textToken.tokens, navigate)}</Fragment>,
+            <Fragment key={i}>{renderInlineTokens(textToken.tokens, navigate, animate)}</Fragment>,
           );
         } else {
-          out.push(<Fragment key={i}>{decodeHtmlEntities(textToken.text)}</Fragment>);
+          out.push(
+            <Fragment key={i}>{textNode(decodeHtmlEntities(textToken.text), animate)}</Fragment>,
+          );
         }
         break;
       }
       case "escape": {
         const escToken = token as Tokens.Escape;
-        out.push(<Fragment key={i}>{escToken.text}</Fragment>);
+        out.push(<Fragment key={i}>{textNode(escToken.text, animate)}</Fragment>);
         break;
       }
       case "strong": {
         const strongToken = token as Tokens.Strong;
-        out.push(<strong key={i}>{renderInlineTokens(strongToken.tokens, navigate)}</strong>);
+        out.push(<strong key={i}>{renderInlineTokens(strongToken.tokens, navigate, animate)}</strong>);
         break;
       }
       case "em": {
         const emToken = token as Tokens.Em;
-        out.push(<em key={i}>{renderInlineTokens(emToken.tokens, navigate)}</em>);
+        out.push(<em key={i}>{renderInlineTokens(emToken.tokens, navigate, animate)}</em>);
         break;
       }
       case "del": {
         const delToken = token as Tokens.Del;
-        out.push(<del key={i}>{renderInlineTokens(delToken.tokens, navigate)}</del>);
+        out.push(<del key={i}>{renderInlineTokens(delToken.tokens, navigate, animate)}</del>);
         break;
       }
       case "codespan": {
@@ -127,8 +164,8 @@ function renderInlineTokens(tokens: Token[] | undefined, navigate: NavigateFunct
         const linkToken = token as Tokens.Link;
         const children =
           linkToken.tokens && linkToken.tokens.length > 0
-            ? renderInlineTokens(linkToken.tokens, navigate)
-            : decodeHtmlEntities(linkToken.text);
+            ? renderInlineTokens(linkToken.tokens, navigate, animate)
+            : textNode(decodeHtmlEntities(linkToken.text), animate);
         const title = linkToken.title || undefined;
         const classified = classifyHref(linkToken.href);
 
@@ -192,10 +229,12 @@ function renderInlineTokens(tokens: Token[] | undefined, navigate: NavigateFunct
       default: {
         if ("tokens" in token && Array.isArray(token.tokens)) {
           out.push(
-            <Fragment key={i}>{renderInlineTokens(token.tokens as Token[], navigate)}</Fragment>,
+            <Fragment key={i}>
+              {renderInlineTokens(token.tokens as Token[], navigate, animate)}
+            </Fragment>,
           );
         } else if ("text" in token && typeof token.text === "string") {
-          out.push(<Fragment key={i}>{decodeHtmlEntities(token.text)}</Fragment>);
+          out.push(<Fragment key={i}>{textNode(decodeHtmlEntities(token.text), animate)}</Fragment>);
         }
         break;
       }
@@ -205,8 +244,13 @@ function renderInlineTokens(tokens: Token[] | undefined, navigate: NavigateFunct
   return out;
 }
 
-function renderHeading(token: Tokens.Heading, key: number, navigate: NavigateFunction): ReactNode {
-  const children = renderInlineTokens(token.tokens, navigate);
+function renderHeading(
+  token: Tokens.Heading,
+  key: number,
+  navigate: NavigateFunction,
+  animate: boolean,
+): ReactNode {
+  const children = renderInlineTokens(token.tokens, navigate, animate);
   switch (token.depth) {
     case 1:
       return <h1 key={key}>{children}</h1>;
@@ -223,7 +267,11 @@ function renderHeading(token: Tokens.Heading, key: number, navigate: NavigateFun
   }
 }
 
-function renderBlockTokens(tokens: Token[], navigate: NavigateFunction): ReactNode[] {
+function renderBlockTokens(
+  tokens: Token[],
+  navigate: NavigateFunction,
+  animate = false,
+): ReactNode[] {
   const out: ReactNode[] = [];
 
   for (let i = 0; i < tokens.length; i += 1) {
@@ -236,17 +284,17 @@ function renderBlockTokens(tokens: Token[], navigate: NavigateFunction): ReactNo
         break;
       }
       case "heading": {
-        out.push(renderHeading(token as Tokens.Heading, i, navigate));
+        out.push(renderHeading(token as Tokens.Heading, i, navigate, animate));
         break;
       }
       case "paragraph": {
         const pToken = token as Tokens.Paragraph;
-        out.push(<p key={i}>{renderInlineTokens(pToken.tokens, navigate)}</p>);
+        out.push(<p key={i}>{renderInlineTokens(pToken.tokens, navigate, animate)}</p>);
         break;
       }
       case "blockquote": {
         const bqToken = token as Tokens.Blockquote;
-        out.push(<blockquote key={i}>{renderBlockTokens(bqToken.tokens, navigate)}</blockquote>);
+        out.push(<blockquote key={i}>{renderBlockTokens(bqToken.tokens, navigate, animate)}</blockquote>);
         break;
       }
       case "code": {
@@ -262,7 +310,7 @@ function renderBlockTokens(tokens: Token[], navigate: NavigateFunction): ReactNo
       case "list": {
         const listToken = token as Tokens.List;
         const items = listToken.items.map((item, itemIdx) => (
-          <li key={itemIdx}>{renderBlockTokens(item.tokens, navigate)}</li>
+          <li key={itemIdx}>{renderBlockTokens(item.tokens, navigate, animate)}</li>
         ));
         if (listToken.ordered) {
           const start =
@@ -300,7 +348,7 @@ function renderBlockTokens(tokens: Token[], navigate: NavigateFunction): ReactNo
                   const align = tableToken.align[cIdx];
                   return (
                     <th key={cIdx} style={align ? { textAlign: align } : undefined}>
-                      {renderInlineTokens(cell.tokens, navigate)}
+                      {renderInlineTokens(cell.tokens, navigate, animate)}
                     </th>
                   );
                 })}
@@ -314,7 +362,7 @@ function renderBlockTokens(tokens: Token[], navigate: NavigateFunction): ReactNo
                       const align = tableToken.align[cIdx];
                       return (
                         <td key={cIdx} style={align ? { textAlign: align } : undefined}>
-                          {renderInlineTokens(cell.tokens, navigate)}
+                          {renderInlineTokens(cell.tokens, navigate, animate)}
                         </td>
                       );
                     })}
@@ -331,17 +379,21 @@ function renderBlockTokens(tokens: Token[], navigate: NavigateFunction): ReactNo
         const textToken = token as Tokens.Text;
         if (textToken.tokens && textToken.tokens.length > 0) {
           out.push(
-            <Fragment key={i}>{renderInlineTokens(textToken.tokens, navigate)}</Fragment>,
+            <Fragment key={i}>{renderInlineTokens(textToken.tokens, navigate, animate)}</Fragment>,
           );
         } else {
-          out.push(<Fragment key={i}>{decodeHtmlEntities(textToken.text)}</Fragment>);
+          out.push(
+            <Fragment key={i}>{textNode(decodeHtmlEntities(textToken.text), animate)}</Fragment>,
+          );
         }
         break;
       }
       default: {
         if ("tokens" in token && Array.isArray(token.tokens)) {
           out.push(
-            <Fragment key={i}>{renderBlockTokens(token.tokens as Token[], navigate)}</Fragment>,
+            <Fragment key={i}>
+              {renderBlockTokens(token.tokens as Token[], navigate, animate)}
+            </Fragment>,
           );
         }
         break;
@@ -361,26 +413,36 @@ function renderBlockTokens(tokens: Token[], navigate: NavigateFunction): ReactNo
  * is re-lexed through `marked`. Once streaming finishes (`streaming` is false),
  * the full string renders in one pass so cross-block reference links and exact
  * full-document semantics are preserved.
+ *
+ * With `animate` (only meaningful while streaming) each word is wrapped in a
+ * `.chat-word` span and each new block gets `.prose-reveal` styling, so the
+ * reply fades in word by word instead of popping in like a typewriter. The
+ * active tail is keyed by the index it will take once completed, so the words
+ * already on screen are not remounted (and re-animated) when it closes.
  */
 const MarkdownBlock = memo(function MarkdownBlock({
   content,
   navigate,
+  animate = false,
 }: {
   content: string;
   navigate: NavigateFunction;
+  animate?: boolean;
 }) {
   const tokens = useMemo(() => Lexer.lex(content, MARKED_OPTIONS), [content]);
-  return <>{renderBlockTokens(tokens, navigate)}</>;
+  return <>{renderBlockTokens(tokens, navigate, animate)}</>;
 });
 
 function Markdown({
   children,
   compact = false,
   streaming = false,
+  animate = false,
 }: {
   children: string;
   compact?: boolean;
   streaming?: boolean;
+  animate?: boolean;
 }) {
   const navigate = useNavigate();
 
@@ -390,12 +452,20 @@ function Markdown({
   );
 
   if (blocks) {
+    const reveal = animate ? " prose-reveal" : "";
     return (
-      <div className={`prose-hub${compact ? " prose-chat" : ""}`}>
+      <div className={`prose-hub${compact ? " prose-chat" : ""}${reveal}`}>
         {blocks.completed.map((block, index) => (
-          <MarkdownBlock key={index} content={block} navigate={navigate} />
+          <MarkdownBlock key={index} content={block} navigate={navigate} animate={animate} />
         ))}
-        {blocks.tail && <MarkdownBlock key="tail" content={blocks.tail} navigate={navigate} />}
+        {blocks.tail && (
+          <MarkdownBlock
+            key={blocks.completed.length}
+            content={blocks.tail}
+            navigate={navigate}
+            animate={animate}
+          />
+        )}
       </div>
     );
   }

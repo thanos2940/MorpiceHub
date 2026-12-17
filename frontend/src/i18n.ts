@@ -58,7 +58,7 @@ export const el: TranslationDict = {
     serverStatus: "Κατάσταση server",
     serverStatusSub: "Streams, φόρτος και λήψεις",
     adminPanel: "Διαχείριση",
-    adminPanelSub: "Αναφορές, αιτήματα και χρήστες",
+    adminPanelSub: "Αναφορές, server, αιτήματα και χρήστες",
     app: "Εφαρμογή",
     installApp: "Προσθήκη στην αρχική οθόνη",
     installAppSub: "Ανοίγει σε πλήρη οθόνη, σαν εφαρμογή",
@@ -734,6 +734,11 @@ export const el: TranslationDict = {
   admin: {
     title: "Διαχείριση",
     tabsAria: "Ενότητες διαχείρισης",
+    groups: {
+      inbox: "Εισερχόμενα",
+      liveServer: "Ζωντανός server",
+      governance: "Διακυβέρνηση",
+    },
     escalations: "Αναφορές",
     requests: "Αιτήματα",
     users: "Χρήστες",
@@ -886,6 +891,7 @@ export const el: TranslationDict = {
     ops: {
       approvalsTab: "Εγκρίσεις",
       downloadsTab: "Λήψεις",
+      serverStreamsTab: "Server & Προβολές",
       quotasTab: "Όρια",
       mutationsTab: "Αλλαγές",
       stuckLabel: "Κολλημένες",
