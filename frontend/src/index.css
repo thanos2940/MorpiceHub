@@ -595,8 +595,8 @@
   .chat-composer-shell {
     position: relative;
     z-index: 1;
-    padding: 1.5px;
-    border-radius: 29.5px;
+    padding: 2px;
+    border-radius: 30px;
     overflow: hidden;
     background-color: rgb(255 248 240 / 0.085);
     box-shadow:
@@ -607,14 +607,15 @@
       background-color 350ms ease,
       box-shadow 450ms cubic-bezier(0.22, 1, 0.36, 1);
   }
-  .chat-composer-stage[data-chat-state="focused"] .chat-composer-shell {
-    background-color: rgb(235 166 118 / 0.24);
+  .chat-composer-stage[data-chat-state="focused"] .chat-composer-shell,
+  .chat-composer-shell:focus-within {
+    background-color: var(--color-focus-ring);
     box-shadow:
       0 14px 36px -12px rgb(216 140 90 / 0.32),
       0 6px 24px -10px rgb(177 167 227 / 0.22);
   }
   .chat-composer-stage[data-chat-state="typing"] .chat-composer-shell {
-    background-color: rgb(235 166 118 / 0.34);
+    background-color: var(--color-focus-ring);
     box-shadow:
       0 16px 40px -12px rgb(216 140 90 / 0.42),
       0 8px 26px -10px rgb(150 182 221 / 0.25);
@@ -624,6 +625,9 @@
     box-shadow:
       0 16px 42px -10px rgb(216 140 90 / 0.36),
       0 8px 30px -10px rgb(150 182 221 / 0.32);
+  }
+  .chat-composer-stage[data-chat-state="replying"] .chat-composer-shell:focus-within {
+    background-color: var(--color-focus-ring);
   }
 
   .chat-rim-spinner {

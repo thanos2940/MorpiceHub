@@ -892,6 +892,14 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     });
   }, []);
 
+  const resetScrollFollow = useCallback(() => {
+    autoFollowRef.current = true;
+    nearBottomRef.current = true;
+    lastScrollTopRef.current = 0;
+    savedScrollRef.current = 0;
+    programmaticScrollUntilRef.current = 0;
+  }, []);
+
   const resetChatLocal = useCallback(() => {
     abortRequest();
     cancelScheduledTextFlush();
@@ -906,10 +914,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     setImageError(null);
     setShowHistory(false);
     setShowJumpToLatest(false);
-    nearBottomRef.current = true;
-    savedScrollRef.current = 0;
+    resetScrollFollow();
     scrollRef.current?.scrollTo({ top: 0 });
-  }, [abortRequest, cancelScheduledTextFlush]);
+  }, [abortRequest, cancelScheduledTextFlush, resetScrollFollow]);
 
   const ensureChatHistoryEntry = useCallback(() => {
     if (
@@ -958,7 +965,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const jumpToLatest = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
+    autoFollowRef.current = true;
     nearBottomRef.current = true;
+    programmaticScrollUntilRef.current = performance.now() + 600;
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     setShowJumpToLatest(false);
   }, []);
@@ -1297,8 +1306,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     cancelScheduledTextFlush();
     pendingTextRef.current = null;
     setShowHistory(false);
+    setShowJumpToLatest(false);
     setPendingImage(null);
     setImageError(null);
+    resetScrollFollow();
     setLoadingConversation(true);
     ensureChatHistoryEntry();
     warmMarkdown();
@@ -1307,6 +1318,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     try {
       const conversation = await api.conversation(id);
       if (!isCurrentRequest(epoch)) return;
+      resetScrollFollow();
       conversationIdRef.current = id;
       setConversationId(id);
       setMessages(
@@ -1348,7 +1360,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         setLoadingConversation(false);
       }
     }
-  }, [beginRequest, isCurrentRequest, cancelScheduledTextFlush, ensureChatHistoryEntry]);
+  }, [beginRequest, isCurrentRequest, cancelScheduledTextFlush, ensureChatHistoryEntry, resetScrollFollow]);
 
   const removeConversation = useCallback(
     async (id: number) => {
@@ -2244,7 +2256,7 @@ export const ChatComposer = memo(
                 setFocused(false);
               }
             }}
-            className="relative z-[1] flex min-h-[60px] items-end gap-1.5 rounded-[28px] bg-[rgb(26_22_20/0.88)] py-2 pl-2 pr-2 backdrop-blur-xl"
+            className="relative z-[1] flex min-h-[60px] items-end gap-1.5 rounded-[28px] bg-surface-solid/90 py-2 pl-2 pr-2 backdrop-blur-xl transition-shadow duration-300 focus-within:ring-2 focus-within:ring-focus-ring"
           >
             <ComposerTopRibbon />
             <button
@@ -2287,7 +2299,7 @@ export const ChatComposer = memo(
               type="submit"
               disabled={input.trim().length === 0 && !hasPendingImage}
               aria-label={t("chat.send")}
-              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#f0b58a] to-[#c9763f] text-accent-on shadow-[0_6px_18px_-6px_rgb(216_140_90/0.8)] transition-[transform,opacity,filter] duration-500 ease-spring active:scale-90 disabled:opacity-40 disabled:saturate-50"
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-accent text-accent-on shadow-[0_6px_18px_-6px_rgb(216_140_90/0.8)] transition-[transform,background-color,opacity,filter] duration-500 ease-spring hover:bg-accent-hover active:scale-90 active:bg-accent-active disabled:opacity-40 disabled:saturate-50"
             >
               <ArrowUpIcon className="h-5 w-5 [stroke-width:2.4]" />
             </button>
@@ -2309,7 +2321,7 @@ export const ChatComposer = memo(
               setFocused(false);
             }
           }}
-          className="relative z-[1] flex w-full items-end gap-1.5 rounded-[28px] bg-[#1b1816]/[0.94] py-1.5 pl-1.5 pr-1.5 backdrop-blur-xl"
+          className="relative z-[1] flex w-full items-end gap-1.5 rounded-[28px] bg-surface-solid/90 py-1.5 pl-1.5 pr-1.5 backdrop-blur-xl transition-shadow duration-300 focus-within:ring-2 focus-within:ring-focus-ring"
         >
           <ComposerTopRibbon />
           {(attachedStream || activeSession) && (
@@ -2369,7 +2381,7 @@ export const ChatComposer = memo(
             className={`max-h-[160px] min-h-[44px] min-w-0 flex-1 resize-none select-text bg-transparent py-2.5 text-body text-label outline-none placeholder:text-label-3 ${
               textareaOverflow
                 ? "touch-pan-y overflow-y-auto overscroll-contain"
-                : "touch-none overflow-y-hidden overscroll-none"
+                : "overflow-y-hidden overscroll-none"
             }`}
           />
           {busy ? (
@@ -2386,7 +2398,7 @@ export const ChatComposer = memo(
             <button
               type="submit"
               disabled={input.trim().length === 0 && !hasPendingImage}
-              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#f0b58a] to-[#c9763f] text-accent-on shadow-[0_6px_18px_-6px_rgb(216_140_90/0.75)] transition-[transform,background-color,color,opacity,box-shadow] duration-300 active:scale-90 disabled:bg-fill-2 disabled:bg-none disabled:text-label-3 disabled:shadow-none"
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-accent text-accent-on shadow-[0_6px_18px_-6px_rgb(216_140_90/0.75)] transition-[transform,background-color,color,opacity,box-shadow] duration-300 hover:bg-accent-hover active:scale-90 active:bg-accent-active disabled:bg-fill-2 disabled:text-label-3 disabled:shadow-none"
               aria-label={t("chat.send")}
             >
               <ArrowUpIcon className="h-5 w-5 [stroke-width:2.4]" />
