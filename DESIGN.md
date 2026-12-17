@@ -13,6 +13,7 @@ tokens:
     surfaceSolid2: "#2a2623"
     surfaceBubble: "#443026"
     surfaceComposer: "#1b1816"
+    surfacePill: "#231f1c"
     label: "#ebe5de"
     label2: "rgb(235 229 222 / 0.70)"
     label3: "rgb(235 229 222 / 0.60)"
@@ -89,7 +90,7 @@ Core views (`frontend/src/pages/`):
 
 ### Color & Surface Philosophy
 - **Warm Roasted Espresso Canvas (`#141211`)**: Lifted off pure black to reduce OLED glare while maintaining ~14:1 contrast with `#ebe5de` primary text.
-- **Translucent Glass Surfaces (`surface`, `surface-2`, `surface-3`)**: Warm-tinted translucent layers over the ambient background (`Ambient.tsx`). Use `surface-solid` / `surface-solid-2` when hiding content underneath (bottom sheets, swipe-to-reveal rows), `surface-composer` (`#1b1816`) for the active chat composer shell, and `surface-bubble` (`#443026`) for user chat message bubbles.
+- **Translucent Glass Surfaces (`surface`, `surface-2`, `surface-3`)**: Warm-tinted translucent layers over the ambient background (`Ambient.tsx`). Use `surface-solid` / `surface-solid-2` when hiding content underneath (bottom sheets, swipe-to-reveal rows), `surface-composer` (`#1b1816`) for the active chat composer shell, `surface-pill` (`#231f1c`) for the opaque chat thinking pill, and `surface-bubble` (`#443026`) for user chat message bubbles.
 - **Restrained Accent (`accent: #d88c5a`, `accent-hover: #e39a69`, `accent-active: #c97f50`, `accent-text: #eba676`, `accent-on: #24170f`, `accent-grad-from: #f0b58a`, `accent-grad-to: #c9763f`, `accent-glow: #f0c090`)**: Softened tangerine reserved for the primary action on a screen, send/progress gradients, and active states; `headline-from` (`#fff5ec`), `headline-via` (`#f3c39c`), and `headline-to` (`#d9a6c4`) drive warm display gradient headlines.
 - **Desaturated Status Hues**: `positive`, `warning`, `danger` (with `danger-on: #2a1614` for destructive-on-fill text), `info`, `violet`, `teal` (`#86c5bf`) — readable without visual fatigue when many badges appear on one screen.
 - **Control Surfaces & CSS Custom Properties**: `control-thumb` (`#5a4c41`), `control-knob` (`#f4efe9`), `control-border` (`rgb(235 229 222 / 0.45)`), and `focus-ring` (`#eba676`) back segmented pills, toggle switches, resting input boundaries, and keyboard/pointer focus rings at >= 3.0:1 WCAG AA non-text contrast; all semantic palette tokens are mirrored as `--color-*` custom properties in `:root` (`frontend/src/index.css`) for native elements such as `progress.hub-progress`.

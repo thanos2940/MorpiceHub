@@ -34,6 +34,7 @@ export default {
           "solid-2": "#2a2623",
           bubble: "#443026", // user chat message bubble fill
           composer: "#1b1816", // active chat composer shell fill
+          pill: "#231f1c", // opaque chat thinking pill fill
         },
         label: {
           DEFAULT: "#ebe5de", // label
