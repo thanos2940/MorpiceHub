@@ -1390,9 +1390,11 @@ export const api = {
       options,
     ),
   revertSharedMutation: (auditId: number) =>
-    request<RevertSharedMutationResponse>(`/admin/shared-mutations/${auditId}/revert`, {
-      method: "POST",
-    }),
+    request<RevertSharedMutationResponse>(
+      `/admin/shared-mutations/${auditId}/revert`,
+      { method: "POST" },
+      70_000,
+    ),
   escalations: (options?: GetRequestOptions) =>
     request<{ escalations: AdminEscalation[] }>(
       "/admin/escalations",

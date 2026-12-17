@@ -16,8 +16,15 @@ from typing import Any
 import httpx
 
 from app.config import settings
-from app.integrations.base import IntegrationError, build_timeout, format_transport_error
-from app.integrations.plex import PLEX_TV, plex_client_headers
+from app.integrations.base import (
+    IntegrationError,
+    ServiceMaintenanceError,
+    build_timeout,
+    format_transport_error,
+    get_http_client,
+    is_service_in_maintenance,
+)
+from app.integrations.plex import PLEX_TV, plex, plex_client_headers
 
 log = logging.getLogger(__name__)
 
@@ -65,11 +72,19 @@ async def get_plex_libraries() -> list[dict[str, Any]]:
     """Fetch plex.tv library sections (with their cloud section IDs) for sharing."""
     if not settings.plex_token or not settings.plex_machine_id:
         raise IntegrationError("plex", "Plex token or machine ID is not configured")
+    if is_service_in_maintenance("plex"):
+        raise ServiceMaintenanceError("plex")
 
     url = f"{PLEX_TV}/api/v2/servers/{settings.plex_machine_id}"
     try:
-        async with httpx.AsyncClient(timeout=build_timeout(15.0)) as client:
-            resp = await client.get(url, headers=plex_client_headers(settings.plex_token))
+        resp = await plex._send(
+            "GET",
+            url,
+            headers=plex_client_headers(settings.plex_token),
+            timeout=build_timeout(15.0),
+        )
+    except IntegrationError:
+        raise
     except httpx.HTTPError as exc:
         raise IntegrationError(
             "plex",
@@ -128,10 +143,15 @@ def _extract_shared_user_from_xml(xml_text: str, identifier: str) -> dict[str, s
     return {"username": None, "email": None}
 
 
-async def _lookup_shared_user(client: httpx.AsyncClient, identifier: str) -> dict[str, str | None]:
+async def _lookup_shared_user(identifier: str) -> dict[str, str | None]:
     url = f"{PLEX_TV}/api/servers/{settings.plex_machine_id}/shared_servers"
     try:
-        resp = await client.get(url, headers=plex_client_headers(settings.plex_token))
+        client = await get_http_client()
+        resp = await client.get(
+            url,
+            headers=plex_client_headers(settings.plex_token),
+            timeout=build_timeout(15.0),
+        )
         if resp.status_code == 200 and resp.text:
             return _extract_shared_user_from_xml(resp.text, identifier)
     except Exception as exc:  # noqa: BLE001
@@ -150,6 +170,9 @@ async def invite_plex_user(
     clean_id = identifier.strip()
     if not clean_id:
         raise IntegrationError("plex", "Plex username or email is required")
+
+    if is_service_in_maintenance("plex"):
+        raise ServiceMaintenanceError("plex")
 
     section_ids = library_section_ids
     if not section_ids:
@@ -180,53 +203,59 @@ async def invite_plex_user(
     }
 
     try:
-        async with httpx.AsyncClient(timeout=build_timeout(20.0)) as client:
-            resp = await client.post(url, headers=headers, json=payload)
-            if resp.status_code in {200, 201}:
-                resolved = {"username": None, "email": None}
-                ctype = (resp.headers.get("content-type") or "").lower()
-                if "json" in ctype:
-                    try:
-                        body = resp.json()
-                        resolved = {
-                            "username": (body.get("username") or "").strip() or None,
-                            "email": (body.get("email") or "").strip() or None,
-                        }
-                    except Exception:  # noqa: BLE001
-                        pass
-                elif resp.text:
-                    resolved = _extract_shared_user_from_xml(resp.text, clean_id)
+        resp = await plex._send(
+            "POST",
+            url,
+            headers=headers,
+            json=payload,
+            timeout=build_timeout(20.0),
+            connect_only_retries=True,
+        )
+        if resp.status_code in {200, 201}:
+            resolved = {"username": None, "email": None}
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if "json" in ctype:
+                try:
+                    body = resp.json()
+                    resolved = {
+                        "username": (body.get("username") or "").strip() or None,
+                        "email": (body.get("email") or "").strip() or None,
+                    }
+                except Exception:  # noqa: BLE001
+                    pass
+            elif resp.text:
+                resolved = _extract_shared_user_from_xml(resp.text, clean_id)
 
-                if not resolved.get("email"):
-                    looked_up = await _lookup_shared_user(client, clean_id)
-                    resolved["email"] = looked_up.get("email") or resolved.get("email")
-                    resolved["username"] = looked_up.get("username") or resolved.get("username")
+            if not resolved.get("email"):
+                looked_up = await _lookup_shared_user(clean_id)
+                resolved["email"] = looked_up.get("email") or resolved.get("email")
+                resolved["username"] = looked_up.get("username") or resolved.get("username")
 
-                return {
-                    "status": "invited",
-                    "already_shared": False,
-                    "username": resolved.get("username") or (clean_id if "@" not in clean_id else None),
-                    "email": resolved.get("email") or (clean_id if "@" in clean_id else None),
-                    "library_section_ids": section_ids,
-                }
+            return {
+                "status": "invited",
+                "already_shared": False,
+                "username": resolved.get("username") or (clean_id if "@" not in clean_id else None),
+                "email": resolved.get("email") or (clean_id if "@" in clean_id else None),
+                "library_section_ids": section_ids,
+            }
 
-            detail = _extract_plex_error(resp)
-            low = detail.lower()
-            if resp.status_code == 422 and ("already" in low or "exists" in low or "sharing" in low):
-                looked_up = await _lookup_shared_user(client, clean_id)
-                return {
-                    "status": "already_shared",
-                    "already_shared": True,
-                    "username": looked_up.get("username") or (clean_id if "@" not in clean_id else None),
-                    "email": looked_up.get("email") or (clean_id if "@" in clean_id else None),
-                    "library_section_ids": section_ids,
-                }
+        detail = _extract_plex_error(resp)
+        low = detail.lower()
+        if resp.status_code == 422 and ("already" in low or "exists" in low or "sharing" in low):
+            looked_up = await _lookup_shared_user(clean_id)
+            return {
+                "status": "already_shared",
+                "already_shared": True,
+                "username": looked_up.get("username") or (clean_id if "@" not in clean_id else None),
+                "email": looked_up.get("email") or (clean_id if "@" in clean_id else None),
+                "library_section_ids": section_ids,
+            }
 
-            raise IntegrationError(
-                "plex",
-                detail or f"Plex invite failed (HTTP {resp.status_code})",
-                status_code=resp.status_code,
-            )
+        raise IntegrationError(
+            "plex",
+            detail or f"Plex invite failed (HTTP {resp.status_code})",
+            status_code=resp.status_code,
+        )
     except IntegrationError:
         raise
     except httpx.HTTPError as exc:

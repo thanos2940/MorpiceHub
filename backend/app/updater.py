@@ -22,8 +22,9 @@ from typing import Any
 
 from app import __version__
 from app.config import REPO_ROOT, settings
-from app.integrations.base import get_http_client
+from app.integrations.base import build_timeout, get_http_client
 from app.integrations.discord import discord
+from app.redaction import redact_secrets
 
 log = logging.getLogger(__name__)
 
@@ -258,11 +259,12 @@ async def check_for_update(*, bypass_etag: bool = False) -> dict[str, Any]:
 
         client = await get_http_client()
         try:
-            resp = await client.get(url, headers=headers, timeout=15.0)
+            resp = await client.get(url, headers=headers, timeout=build_timeout(15.0))
         except Exception as exc:  # noqa: BLE001
+            safe_exc = redact_secrets(str(exc))
             _state.last_checked_at = _utcnow_iso()
-            _state.last_error = f"GitHub request failed: {exc}"
-            log.warning("Auto-update check failed: %s", exc)
+            _state.last_error = f"GitHub request failed: {safe_exc}"
+            log.warning("Auto-update check failed: %s", safe_exc)
             return _state.to_public_dict()
 
         _state.last_checked_at = _utcnow_iso()

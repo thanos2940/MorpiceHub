@@ -43,7 +43,7 @@ from sqlmodel import Session, col, select
 
 from app.config import settings
 from app.db import engine
-from app.integrations.base import get_http_client
+from app.integrations.base import build_timeout, get_http_client
 from app.models import PushSubscription, ReadyWatch, RequestAudit, Role, User, ensure_utc, utcnow
 
 log = logging.getLogger(__name__)
@@ -257,7 +257,7 @@ async def _deliver(subscription: PushSubscription, message: dict) -> tuple[int, 
                 subscription.endpoint,
                 content=body,
                 headers=headers,
-                timeout=15.0,
+                timeout=build_timeout(15.0),
                 follow_redirects=False,
             )
         except (httpx.TransportError, httpx.TimeoutException):

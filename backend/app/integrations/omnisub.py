@@ -67,7 +67,7 @@ class OmnisubClient(ServiceClient):
     name = "omnisub"
 
     def __init__(self) -> None:
-        super().__init__((settings.omnisub_url or "").strip() or None, timeout=15.0)
+        super().__init__((settings.omnisub_url or "").strip() or None)
         self.api_key = (settings.omnisub_api_key or "").strip() or None
 
     @property

@@ -5,8 +5,11 @@ from __future__ import annotations
 import httpx
 import pytest
 
+from app.config import settings
 from app.integrations import base as base_module
+from app.integrations import onboarding as onboarding_module
 from app.integrations import omnisub as omnisub_module
+from app.integrations import plex as plex_module
 from app.integrations import plex_discover as plex_discover_module
 from app.integrations import tautulli as tautulli_module
 from app.integrations.base import (
@@ -17,6 +20,7 @@ from app.integrations.base import (
     SAFE_RETRY_ATTEMPTS,
     IntegrationError,
     ServiceClient,
+    ServiceMaintenanceError,
     build_timeout,
 )
 from app.integrations.omnisub import (
@@ -308,7 +312,7 @@ async def test_plex_discover_and_tautulli_use_structured_timeouts(monkeypatch):
     async def fake_plex_client():
         return plex_stub
 
-    monkeypatch.setattr(plex_discover_module, "get_http_client", fake_plex_client)
+    monkeypatch.setattr(base_module, "get_http_client", fake_plex_client)
 
     discover = PlexDiscoverClient()
     assert await discover.add_to_watchlist("rk-1", "tok") is True
@@ -335,3 +339,188 @@ async def test_plex_discover_and_tautulli_use_structured_timeouts(monkeypatch):
     assert len(tautulli_stub.calls) == 1
     assert isinstance(tautulli_stub.calls[0]["timeout"], httpx.Timeout)
     assert tautulli_stub.calls[0]["timeout"].connect == DEFAULT_CONNECT_TIMEOUT
+
+
+async def test_omnisub_fast_calls_inherit_default_timeout(monkeypatch):
+    stub = _RecordingClient(lambda _req, _n: httpx.Response(200, json={"ok": True}))
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(omnisub_module, "get_http_client", fake_get_client)
+
+    client = OmnisubClient()
+    assert client.timeout == DEFAULT_TIMEOUT
+    client.base_url = "http://omnisub:8000"
+    client.api_key = "test-key"
+
+    await client.healthcheck()
+    await client.capabilities()
+    await client.get_request("req-1")
+    await client.cancel_request("req-1")
+
+    assert len(stub.calls) == 4
+    for call in stub.calls:
+        t = call["timeout"]
+        assert isinstance(t, httpx.Timeout)
+        assert t.read == DEFAULT_TIMEOUT
+        assert t.connect == DEFAULT_CONNECT_TIMEOUT
+
+
+async def test_plex_discover_watchlist_enforces_maintenance_breaker_retries_and_idempotency(
+    monkeypatch,
+):
+    stub = _RecordingClient(lambda _req, _n: httpx.Response(200))
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+    monkeypatch.setattr(base_module.asyncio, "sleep", _no_sleep)
+
+    discover = PlexDiscoverClient()
+
+    # 1. Maintenance mode blocks watchlist mutations before any HTTP call.
+    monkeypatch.setattr(
+        base_module,
+        "is_service_in_maintenance",
+        lambda name: name == "plex-discover",
+    )
+    with pytest.raises(ServiceMaintenanceError):
+        await discover.add_to_watchlist("rk-1", "tok")
+    with pytest.raises(ServiceMaintenanceError):
+        await discover.remove_from_watchlist("rk-1", "tok")
+    assert stub.calls == []
+
+    monkeypatch.setattr(base_module, "is_service_in_maintenance", lambda _name: False)
+
+    # 2. Idempotency semantics preserved (400 "already" on add; 400/404 on remove).
+    stub.handler = lambda _req, _n: httpx.Response(400, text="Item already on watchlist")
+    assert await discover.add_to_watchlist("rk-1", "tok") is True
+    stub.handler = lambda _req, _n: httpx.Response(404, text="Not found")
+    assert await discover.remove_from_watchlist("rk-1", "tok") is True
+    stub.handler = lambda _req, _n: httpx.Response(400, text="Bad request")
+    assert await discover.remove_from_watchlist("rk-1", "tok") is True
+
+    # 3. Connect-only retries: ReadTimeout does NOT retry; ConnectTimeout retries CONNECT_RETRY_ATTEMPTS.
+    stub.calls.clear()
+    discover.breaker.reset()
+    stub.handler = lambda req, _n: (_ for _ in ()).throw(httpx.ReadTimeout("slow", request=req))
+    with pytest.raises(IntegrationError):
+        await discover.add_to_watchlist("rk-1", "tok")
+    assert len(stub.calls) == 1
+
+    stub.calls.clear()
+    discover.breaker.reset()
+    stub.handler = lambda req, _n: (_ for _ in ()).throw(
+        httpx.ConnectTimeout("connect stall", request=req)
+    )
+    with pytest.raises(IntegrationError):
+        await discover.remove_from_watchlist("rk-1", "tok")
+    assert len(stub.calls) == CONNECT_RETRY_ATTEMPTS
+
+    # 4. Open circuit breaker rejects calls without hitting HTTP client.
+    stub.calls.clear()
+    for _ in range(discover.breaker.threshold):
+        discover.breaker.record_failure()
+    with pytest.raises(IntegrationError, match="circuit breaker open"):
+        await discover.add_to_watchlist("rk-1", "tok")
+    with pytest.raises(IntegrationError, match="circuit breaker open"):
+        await discover.remove_from_watchlist("rk-1", "tok")
+    assert stub.calls == []
+
+
+async def test_onboarding_uses_shared_client_maintenance_and_breaker(monkeypatch):
+    def handler(req: httpx.Request, _n: int) -> httpx.Response:
+        if req.method == "GET" and "/api/v2/servers/" in str(req.url):
+            return httpx.Response(
+                200,
+                json={"librarySections": [{"id": 10, "key": "2", "title": "Movies", "type": "movie"}]},
+            )
+        if req.method == "POST" and "/shared_servers" in str(req.url):
+            return httpx.Response(201, headers={"content-type": "application/json"}, json={"username": "alice"})
+        if req.method == "GET" and "/shared_servers" in str(req.url):
+            return httpx.Response(
+                200,
+                text='<MediaContainer><SharedServer username="alice" email="alice@example.com"/></MediaContainer>',
+            )
+        return httpx.Response(404)
+
+    stub = _RecordingClient(handler)
+
+    async def fake_get_client():
+        return stub
+
+    # Fail loudly if onboarding tries to construct a throwaway httpx.AsyncClient.
+    def forbid_async_client(*_args, **_kwargs):
+        raise AssertionError("onboarding must not construct throwaway httpx.AsyncClient")
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+    monkeypatch.setattr(onboarding_module, "get_http_client", fake_get_client)
+    monkeypatch.setattr(onboarding_module.httpx, "AsyncClient", forbid_async_client)
+    monkeypatch.setattr(base_module.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(settings, "plex_token", "test-plex-tok")
+    monkeypatch.setattr(settings, "plex_machine_id", "machine-123")
+    # Edge case: plex.base_url may be unset when only plex_token & plex_machine_id are configured.
+    monkeypatch.setattr(plex_module.plex, "base_url", None)
+    plex_module.plex.breaker.reset()
+
+    try:
+        # 1. Maintenance mode blocks both calls before any HTTP traffic.
+        monkeypatch.setattr(
+            onboarding_module,
+            "is_service_in_maintenance",
+            lambda name: name == "plex",
+        )
+        with pytest.raises(ServiceMaintenanceError):
+            await onboarding_module.get_plex_libraries()
+        with pytest.raises(ServiceMaintenanceError):
+            await onboarding_module.invite_plex_user("alice", library_section_ids=[10])
+        assert stub.calls == []
+
+        monkeypatch.setattr(onboarding_module, "is_service_in_maintenance", lambda _name: False)
+
+        # 2. Normal library read uses build_timeout(15.0) through plex._send().
+        libs = await onboarding_module.get_plex_libraries()
+        assert len(libs) == 1 and libs[0]["id"] == 10
+        assert len(stub.calls) == 1
+        assert isinstance(stub.calls[0]["timeout"], httpx.Timeout)
+        assert stub.calls[0]["timeout"].read == 15.0
+        assert stub.calls[0]["timeout"].connect == DEFAULT_CONNECT_TIMEOUT
+
+        # 3. Invite uses build_timeout(20.0) and _lookup_shared_user reuses shared client with build_timeout(15.0).
+        stub.calls.clear()
+        res = await onboarding_module.invite_plex_user("alice", library_section_ids=[10])
+        assert res["status"] == "invited"
+        assert res["email"] == "alice@example.com"
+        assert len(stub.calls) == 2
+        assert stub.calls[0]["method"] == "POST"
+        assert isinstance(stub.calls[0]["timeout"], httpx.Timeout)
+        assert stub.calls[0]["timeout"].read == 20.0
+        assert stub.calls[0]["timeout"].connect == DEFAULT_CONNECT_TIMEOUT
+        assert stub.calls[1]["method"] == "GET"
+        assert isinstance(stub.calls[1]["timeout"], httpx.Timeout)
+        assert stub.calls[1]["timeout"].read == 15.0
+        assert stub.calls[1]["timeout"].connect == DEFAULT_CONNECT_TIMEOUT
+
+        # 4. Invite ReadTimeout does not retry (connect_only_retries=True).
+        stub.calls.clear()
+        plex_module.plex.breaker.reset()
+        stub.handler = lambda req, _n: (_ for _ in ()).throw(
+            httpx.ReadTimeout("slow invite", request=req)
+        )
+        with pytest.raises(IntegrationError):
+            await onboarding_module.invite_plex_user("alice", library_section_ids=[10])
+        assert len(stub.calls) == 1
+
+        # 5. Open Plex circuit breaker blocks both onboarding calls without HTTP traffic.
+        stub.calls.clear()
+        for _ in range(plex_module.plex.breaker.threshold):
+            plex_module.plex.breaker.record_failure()
+        with pytest.raises(IntegrationError, match="circuit breaker open"):
+            await onboarding_module.get_plex_libraries()
+        with pytest.raises(IntegrationError, match="circuit breaker open"):
+            await onboarding_module.invite_plex_user("alice", library_section_ids=[10])
+        assert stub.calls == []
+    finally:
+        plex_module.plex.breaker.reset()
