@@ -1870,7 +1870,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           {loadingConversation ? (
             <ChatThreadSkeleton />
           ) : messages.length === 0 ? (
-            <div className="stagger flex flex-1 flex-col justify-center gap-7 pb-6 pt-4">
+            <div className="flex flex-1 flex-col justify-center gap-7 pb-6 pt-4">
               <div>
                 <p className="text-body text-label-2">{greeting}</p>
                 <h2 className="headline-gradient mt-1.5 text-large font-bold md:text-[calc(44px*var(--dt,1))]">

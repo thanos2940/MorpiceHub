@@ -1044,7 +1044,7 @@ export default function AdminPage() {
                     blurb={t("admin.noEscalationsBlurb")}
                   />
                 ) : (
-                  <div className="stagger space-y-3">
+                  <div className="space-y-3">
                     {filteredEscalations.map((item) => (
                       <EscalationCard
                         key={item.id}
@@ -1062,7 +1062,7 @@ export default function AdminPage() {
             )}
 
             {tab === "approvals" && (
-              <div className="stagger space-y-3">
+              <div className="space-y-3">
                 {!approvalsConfigured ? (
                   <EmptyState
                     framed
@@ -1160,7 +1160,7 @@ export default function AdminPage() {
             )}
 
             {tab === "downloads" && (
-              <div className="stagger space-y-3">
+              <div className="space-y-3">
                 {!downloads || !downloads.available || downloads.downloads.length === 0 ? (
                   <EmptyState
                     framed
@@ -1257,7 +1257,7 @@ export default function AdminPage() {
             )}
 
             {tab === "streams" && (
-              <div className="stagger space-y-3">
+              <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-card bg-surface px-4 py-3">
                   <div className="flex flex-wrap items-center gap-2 text-subhead text-label-2">
                     <span className="font-medium text-label">
@@ -1387,7 +1387,7 @@ export default function AdminPage() {
             )}
 
             {tab === "quotas" && (
-              <div className="stagger space-y-3">
+              <div className="space-y-3">
                 {!quotasConfigured ? (
                   <EmptyState
                     framed
@@ -1456,7 +1456,7 @@ export default function AdminPage() {
             )}
 
             {tab === "mutations" && (
-              <div className="stagger space-y-3">
+              <div className="space-y-3">
                 {mutations.length === 0 ? (
                   <EmptyState
                     framed

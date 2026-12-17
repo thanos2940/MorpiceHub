@@ -162,13 +162,7 @@ export default function App() {
   return (
       <Layout>
       {shouldMountChat && (
-        <div
-          className={
-            onChat
-              ? "flex h-full min-h-0 flex-1 flex-col overflow-hidden animate-page-in"
-              : "hidden"
-          }
-        >
+        <div className={onChat ? "flex h-full min-h-0 flex-1 flex-col overflow-hidden" : "hidden"}>
           <ErrorBoundary resetKey={location.pathname}>
             <Suspense fallback={<RouteFallback />}>
               <ChatPage active={onChat} />
@@ -182,7 +176,7 @@ export default function App() {
           <Suspense fallback={<RouteFallback />}>
             {/* Keyed by section, not full path: moving within Guides keeps
                 its own state and animates its own steps. */}
-            <div key={section} className="flex min-h-full flex-col animate-page-in">
+            <div key={section} className="flex min-h-full flex-col">
               <Routes>
                 <Route path="/requests" element={<RequestsPage />} />
                 <Route path="/subtitles" element={<SubtitlesPage />} />

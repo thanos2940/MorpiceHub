@@ -323,7 +323,7 @@ export default function GuidesPage() {
         <p className="mt-1 text-body text-label-2">{t("guides.wizardStep1Sub")}</p>
       </NavBar>
 
-      <div className="stagger mx-auto w-full max-w-3xl space-y-8 px-5 sm:px-6 lg:px-8">
+      <div className="mx-auto w-full max-w-3xl space-y-8 px-5 sm:px-6 lg:px-8">
         <section>
           <h2 className="group-header">{t("guides.wizardStep1Title")}</h2>
           <div className="group-list group-list-icons">
@@ -558,7 +558,7 @@ function InteractiveGuideViewer({
         <p className="mt-1 text-body text-label-2">{guide.subtitle[lang]}</p>
       </NavBar>
 
-      <div className="stagger mx-auto w-full max-w-3xl space-y-6 px-5 sm:px-6 lg:px-8">
+      <div className="mx-auto w-full max-w-3xl space-y-6 px-5 sm:px-6 lg:px-8">
         {/* Device picker (if more than 1 platform is supported) */}
         {guide.platforms.length > 1 && (
           <div className="-mx-5 flex gap-2 overflow-x-auto px-5 scrollbar-none sm:-mx-6 sm:px-6 lg:-mx-8 lg:px-8">

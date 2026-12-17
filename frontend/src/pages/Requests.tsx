@@ -1207,7 +1207,7 @@ export default function RequestsPage() {
             </div>
 
             {candidates.length > 0 ? (
-              <ul className="group-list stagger">
+              <ul className="group-list">
                 {candidates.map((c) => {
                   const isRequesting = Boolean(requestingKeys[c.rating_key]);
                   const existingStatus = requestStatusByNorm.get(normalizeTitleKey(c.title));
@@ -1359,7 +1359,7 @@ export default function RequestsPage() {
                 ) : leavingItems.length > 0 ? (
                   <div className="space-y-4">
                     <p className="text-subhead text-label-2">{t("requests.leavingSoonBlurb")}</p>
-                    <div className="stagger grid grid-cols-1 gap-3 md:grid-cols-2">
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                       {leavingItems.map((item) => {
                         const key = `${item.collection_id}:${item.media_server_id}`;
                         return (
@@ -1414,7 +1414,7 @@ export default function RequestsPage() {
                         variant="requests"
                         show={requests.some((r) => ["downloading", "queued", "stuck"].includes(r.status))}
                       />
-                      <div className="stagger grid grid-cols-1 gap-3 md:grid-cols-2">
+                      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                         {filteredRequests.map((item) => {
                           const rk = resolveRatingKey(item);
                           const subBadge = matchSubtitleStatusForCard(item, subtitleIndex);

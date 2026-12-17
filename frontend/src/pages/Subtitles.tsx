@@ -882,7 +882,7 @@ export default function SubtitlesPage() {
         {configured && query.trim() && !selected && (
           <section className="animate-fade-in">
             {candidates.length > 0 ? (
-              <ul className="group-list stagger">
+              <ul className="group-list">
                 {candidates.map((c) => (
                   <li key={c.key}>
                     <button
@@ -1053,7 +1053,7 @@ export default function SubtitlesPage() {
                           )}
                         </div>
                       )}
-                      <ul className="group-list stagger">
+                      <ul className="group-list">
                         {seasons.map((s) => {
                           const canSelect = redo
                             ? s.downloaded > 0
@@ -1096,7 +1096,7 @@ export default function SubtitlesPage() {
                         </div>
                       )}
 
-                      <ul className="group-list stagger">
+                      <ul className="group-list">
                         {episodes.map((e, i) => (
                           <EpisodeRow
                             key={`${e.season}-${e.episode}-${i}`}
@@ -1181,7 +1181,7 @@ export default function SubtitlesPage() {
               <h2 className="section-title mb-0">{t("subtitles.recentTitle")}</h2>
               <p className="mt-0.5 text-footnote text-label-2">{t("subtitles.recentSub")}</p>
             </div>
-            <ul className="group-list stagger">
+            <ul className="group-list">
               {recentItems.map((item) => (
                 <li key={item.key}>
                   <button
