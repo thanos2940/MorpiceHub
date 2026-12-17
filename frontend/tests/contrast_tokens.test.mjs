@@ -107,3 +107,62 @@ test("pill counts and service status subtext do not apply compounding text opaci
   assert.doesNotMatch(subtitlesSrc, /tabular-nums\s+opacity-(?:60|75)/);
   assert.doesNotMatch(chatWidgetsSrc, /<span className="opacity-85">· \{label\}<\/span>/);
 });
+
+function walkFiles(dir) {
+  const results = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...walkFiles(fullPath));
+    } else if (/\.(?:[cm]?[jt]sx?|css|html)$/.test(entry.name)) {
+      results.push(fullPath);
+    }
+  }
+  return results;
+}
+
+test("label and label-2 meet WCAG 2.1 AA over composited surface", () => {
+  const colors = tailwindConfig.theme.extend.colors;
+  const canvas = parseColor(colors.canvas);
+  const surface = composite(parseColor(colors.surface.DEFAULT), canvas);
+
+  const label = parseColor(colors.label.DEFAULT);
+  const label2 = composite(parseColor(colors.label[2]), surface);
+
+  const labelOnSurface = contrastRatio(label, surface);
+  const label2OnSurface = contrastRatio(label2, surface);
+
+  assert.ok(
+    labelOnSurface >= 4.5 && Number(labelOnSurface.toFixed(2)) >= 13.19,
+    `expected label on surface >= 13.19, got ${labelOnSurface.toFixed(2)}`,
+  );
+  assert.ok(
+    label2OnSurface >= 4.5 && Number(label2OnSurface.toFixed(2)) >= 7.11,
+    `expected label-2 on surface >= 7.11, got ${label2OnSurface.toFixed(2)}`,
+  );
+});
+
+test("translucent surface and fill tokens do not use Tailwind opacity modifiers", () => {
+  const srcDir = path.join(frontendDir, "src");
+  const opacityModifierPattern =
+    /\b(?:[a-z0-9-]+:)*(?:bg|from|via|to|border|ring|divide|outline|decoration|accent|caret|fill|stroke|text)-(?:surface|fill)(?:-[23])?\/(?:\d|\[)/g;
+  const violations = [];
+
+  for (const filePath of walkFiles(srcDir)) {
+    const relPath = path.relative(frontendDir, filePath);
+    const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
+    lines.forEach((line, index) => {
+      const matches = line.match(opacityModifierPattern);
+      if (matches) {
+        violations.push(`${relPath}:${index + 1}: ${matches.join(", ")}`);
+      }
+    });
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
+    `Found Tailwind opacity modifiers overriding translucent surface/fill tokens:\n${violations.join("\n")}`,
+  );
+});
+
