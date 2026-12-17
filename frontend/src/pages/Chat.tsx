@@ -2951,14 +2951,26 @@ export const MessageBubble = memo(function MessageBubble({
 
       {/* Typing / thinking indicator */}
       {thinking && running.length === 0 && (
-        <ThinkingPill
-          label={
+        <div
+          role="status"
+          aria-live="polite"
+          aria-label={
             message.isThinking
               ? t("chat.thinking", { defaultValue: "Thinking…" })
               : t("common.loading")
           }
-          showLabel={Boolean(message.isThinking)}
-        />
+          className="inline-flex"
+        >
+          <ThinkingPill
+            label={
+              message.isThinking
+                ? t("chat.thinking", { defaultValue: "Thinking…" })
+                : t("common.loading")
+            }
+            showLabel={Boolean(message.isThinking)}
+            decorative
+          />
+        </div>
       )}
 
       {cleanContent && (

@@ -207,6 +207,8 @@ _ALLOWED_PUSH_SUFFIXES: tuple[str, ...] = (
 _TRANSIENT_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 _DELIVERY_RETRY_DELAY = 1.0
 _READY_RETRY_WINDOW = timedelta(hours=24)
+_DELIVERY_CONCURRENCY = 8
+_CHECK_CONCURRENCY = 6
 
 
 def is_allowed_push_endpoint(endpoint: str) -> bool:
@@ -286,31 +288,67 @@ async def notify_user(
     delivered = 0
     try:
         with Session(engine, expire_on_commit=False) as session:
-            subscriptions = session.exec(
-                select(PushSubscription).where(PushSubscription.user_id == user_id)
-            ).all()
-            for subscription in subscriptions:
+            subscriptions = list(
+                session.exec(
+                    select(PushSubscription).where(PushSubscription.user_id == user_id)
+                ).all()
+            )
+        if not subscriptions:
+            return 0
+
+        sem = asyncio.Semaphore(_DELIVERY_CONCURRENCY)
+
+        async def _send_one(
+            subscription: PushSubscription,
+        ) -> tuple[PushSubscription, int | None, str]:
+            async with sem:
                 try:
                     status_code, detail = await _deliver(subscription, message)
+                    return subscription, status_code, detail
                 except Exception as exc:  # noqa: BLE001 - one bad device must not stop the rest
                     log.warning("Push to subscription %s failed: %s", subscription.id, exc)
-                    continue
-                if status_code in (404, 410):
-                    # The browser unsubscribed or the app was deleted.
-                    session.delete(subscription)
-                    session.commit()
-                elif status_code >= 400:
-                    log.warning(
-                        "Push service refused subscription %s with HTTP %s%s",
-                        subscription.id,
-                        status_code,
-                        f" ({detail})" if detail else "",
-                    )
-                else:
-                    subscription.last_success_at = utcnow()
-                    session.add(subscription)
-                    session.commit()
-                    delivered += 1
+                    return subscription, None, ""
+
+        results = await asyncio.gather(*(_send_one(sub) for sub in subscriptions))
+
+        delete_ids: list[int] = []
+        succeeded_ids: list[int] = []
+        for subscription, status_code, detail in results:
+            if status_code is None:
+                continue
+            if status_code in (404, 410):
+                # The browser unsubscribed or the app was deleted.
+                if subscription.id is not None:
+                    delete_ids.append(subscription.id)
+            elif status_code >= 400:
+                log.warning(
+                    "Push service refused subscription %s with HTTP %s%s",
+                    subscription.id,
+                    status_code,
+                    f" ({detail})" if detail else "",
+                )
+            else:
+                if subscription.id is not None:
+                    succeeded_ids.append(subscription.id)
+                delivered += 1
+
+        if delete_ids or succeeded_ids:
+            now = utcnow()
+            with Session(engine, expire_on_commit=False) as session:
+                if delete_ids:
+                    to_delete = session.exec(
+                        select(PushSubscription).where(col(PushSubscription.id).in_(delete_ids))
+                    ).all()
+                    for sub in to_delete:
+                        session.delete(sub)
+                if succeeded_ids:
+                    to_update = session.exec(
+                        select(PushSubscription).where(col(PushSubscription.id).in_(succeeded_ids))
+                    ).all()
+                    for sub in to_update:
+                        sub.last_success_at = now
+                        session.add(sub)
+                session.commit()
     except Exception:  # notifications are best-effort
         log.exception("Could not send notifications to user %s", user_id)
     return delivered
@@ -430,10 +468,14 @@ def _slug_tag(text: str) -> str:
     return slug[:36] or "item"
 
 
+def _copy_for_locale(locale: str | None) -> dict[str, str]:
+    resolved = locale or settings.default_locale
+    return _COPY.get(resolved, _COPY.get(settings.default_locale, _COPY["el"]))
+
+
 def _copy(session: Session, user_id: int) -> dict[str, str]:
     user = session.get(User, user_id)
-    locale = (user.locale if user else None) or settings.default_locale
-    return _COPY.get(locale, _COPY.get(settings.default_locale, _COPY["el"]))
+    return _copy_for_locale(user.locale if user else None)
 
 
 def _fmt(text: str, **values: Any) -> str:
@@ -723,108 +765,284 @@ async def check_ready_once() -> int:
     """
     # Imported here: the requests router imports half the app, and this
     # module is imported by some of that half.
-    from app.routers.requests import build_availability_index, is_media_available_on_server
+    from app.integrations.omnisub import omnisub
+    from app.routers.requests import (
+        build_availability_index,
+        is_media_available_on_server,
+        warm_plex_lookups,
+    )
 
     now = utcnow()
-    sent = 0
+    cutoff = now - READY_WATCH_WINDOW
+
+    # Phase 1: short read session — load everything needed, then close before I/O.
     with Session(engine, expire_on_commit=False) as session:
         user_ids = set(session.exec(select(PushSubscription.user_id)).all())
         if not user_ids:
             return 0
 
-        audits = session.exec(
-            select(RequestAudit).where(
-                col(RequestAudit.user_id).in_(user_ids),
-                # The Requests page marks rows "completed" when it sees the
-                # file; one it had seen as "waiting" still deserves the push.
-                col(RequestAudit.result).in_(["submitted", "approved", "completed"]),
-            )
-        ).all()
-        audits = [a for a in audits if ensure_utc(a.created_at) >= now - READY_WATCH_WINDOW]
+        audits = list(
+            session.exec(
+                select(RequestAudit).where(
+                    col(RequestAudit.user_id).in_(user_ids),
+                    # The Requests page marks rows "completed" when it sees the
+                    # file; one it had seen as "waiting" still deserves the push.
+                    col(RequestAudit.result).in_(["submitted", "approved", "completed"]),
+                    col(RequestAudit.created_at) >= cutoff,
+                )
+            ).all()
+        )
         if not audits:
             return 0
 
+        audit_ids = [a.id for a in audits if a.id is not None]
         watches = {
             w.audit_id: w
             for w in session.exec(
-                select(ReadyWatch).where(col(ReadyWatch.audit_id).in_([a.id for a in audits]))
+                select(ReadyWatch).where(col(ReadyWatch.audit_id).in_(audit_ids))
             ).all()
         }
         pending = [
             a
             for a in audits
-            if (a.id not in watches and a.result != "completed")
-            or (a.id in watches and watches[a.id].state == "waiting")
+            if a.id is not None
+            and (
+                (a.id not in watches and a.result != "completed")
+                or (a.id in watches and watches[a.id].state == "waiting")
+            )
         ]
         if not pending:
             return 0
 
-        try:
-            index = await build_availability_index()
-        except Exception as exc:  # noqa: BLE001 - try again next round
-            log.info("Ready watcher: library index unavailable (%s)", exc)
-            return 0
+        pending_user_ids = {a.user_id for a in pending}
+        user_locales: dict[int, str | None] = {
+            u.id: u.locale
+            for u in session.exec(
+                select(User).where(col(User.id).in_(pending_user_ids))
+            ).all()
+            if u.id is not None
+        }
 
-        for audit in pending:
+    # Phase 2: external I/O (zero open SQLite sessions).
+    try:
+        index = await build_availability_index()
+    except Exception as exc:  # noqa: BLE001 - try again next round
+        log.info("Ready watcher: library index unavailable (%s)", exc)
+        return 0
+
+    titles_to_warm = [
+        a.title
+        for a in pending
+        if a.result != "completed"
+        and a.title
+        and not (
+            index is not None
+            and hasattr(index, "has")
+            and index.has(a.title, None, a.media_type)
+        )
+    ]
+    if titles_to_warm:
+        try:
+            await warm_plex_lookups(titles_to_warm)
+        except Exception as exc:  # noqa: BLE001 - inline check will retry
+            log.debug("Ready watcher: warm_plex_lookups failed (%s)", exc)
+
+    check_sem = asyncio.Semaphore(_CHECK_CONCURRENCY)
+
+    async def _check_available(audit: RequestAudit) -> tuple[RequestAudit, bool | None]:
+        if audit.result == "completed":
+            return audit, True
+        async with check_sem:
             try:
-                available = audit.result == "completed" or await is_media_available_on_server(
+                avail = await is_media_available_on_server(
                     audit.title, None, audit.media_type, index=index
                 )
+                return audit, bool(avail)
             except Exception as exc:  # noqa: BLE001
                 log.info("Ready watcher: could not check %r: %s", audit.title, exc)
-                continue
+                return audit, None
 
-            watch = watches.get(audit.id)
-            if watch is None:
-                session.add(
-                    ReadyWatch(
-                        audit_id=audit.id,
-                        state="skipped" if available else "waiting",
-                        checked_at=now,
-                    )
-                )
-                session.commit()
-                continue
+    availability_results = await asyncio.gather(*(_check_available(a) for a in pending))
 
-            watch.checked_at = now
-            if not available:
-                session.add(watch)
-                session.commit()
-                continue
+    new_watches: list[tuple[int, str]] = []
+    watch_updates: dict[int, dict[str, Any]] = {}
+    available_waiting: list[tuple[RequestAudit, Any]] = []
 
-            if watch.available_since is None:
-                watch.available_since = now
+    for audit, available in availability_results:
+        if available is None or audit.id is None:
+            continue
+        watch = watches.get(audit.id)
+        if watch is None:
+            new_watches.append((audit.id, "skipped" if available else "waiting"))
+            continue
+        if not available:
+            watch_updates[audit.id] = {"checked_at": now}
+            continue
+        available_since = (
+            ensure_utc(watch.available_since) if watch.available_since is not None else now
+        )
+        available_waiting.append((audit, available_since))
 
-            from app.integrations.omnisub import omnisub
+    to_notify: list[tuple[RequestAudit, Any, bool]] = []
+    if available_waiting:
+        if omnisub.configured:
+            sub_sem = asyncio.Semaphore(_CHECK_CONCURRENCY)
 
-            has_subs = False
-            if omnisub.configured:
-                has_subs = await _has_greek_subtitles(audit, index)
-                if not has_subs and (now - ensure_utc(watch.available_since)) < _SUBTITLE_WAIT_GRACE:
-                    session.add(watch)
-                    session.commit()
+            async def _check_subs(
+                audit: RequestAudit, available_since: Any
+            ) -> tuple[RequestAudit, Any, bool | None]:
+                async with sub_sem:
+                    try:
+                        has_subs = await _has_greek_subtitles(audit, index)
+                        return audit, available_since, bool(has_subs)
+                    except Exception as exc:  # noqa: BLE001 - isolate per item
+                        log.info(
+                            "Ready watcher: subtitle check failed for %r: %s",
+                            audit.title,
+                            exc,
+                        )
+                        return audit, available_since, None
+
+            sub_results = await asyncio.gather(
+                *(_check_subs(audit, avail_since) for audit, avail_since in available_waiting)
+            )
+            for audit, available_since, has_subs in sub_results:
+                if has_subs is None or audit.id is None:
                     continue
+                if not has_subs and (now - available_since) < _SUBTITLE_WAIT_GRACE:
+                    watch_updates[audit.id] = {
+                        "checked_at": now,
+                        "available_since": available_since,
+                    }
+                    continue
+                to_notify.append((audit, available_since, has_subs))
+        else:
+            to_notify = [
+                (audit, available_since, False)
+                for audit, available_since in available_waiting
+            ]
 
-            copy = _copy(session, audit.user_id)
+    sent = 0
+    if to_notify:
+        notify_sem = asyncio.Semaphore(_CHECK_CONCURRENCY)
+
+        async def _deliver_ready(
+            audit: RequestAudit, available_since: Any, has_subs: bool
+        ) -> tuple[RequestAudit, Any, int | None]:
+            copy = _copy_for_locale(user_locales.get(audit.user_id))
             title_key = "ready_subs_title" if has_subs else "ready_title"
             body_key = "ready_subs_body" if has_subs else "ready_body"
-            delivered = await notify_user(
-                audit.user_id,
-                copy[title_key],
-                _fmt(copy[body_key], title=audit.title),
-                "/requests",
-                f"ready-{audit.id}",
+            async with notify_sem:
+                try:
+                    delivered = await notify_user(
+                        audit.user_id,
+                        copy[title_key],
+                        _fmt(copy[body_key], title=audit.title),
+                        "/requests",
+                        f"ready-{audit.id}",
+                    )
+                    return audit, available_since, delivered
+                except Exception as exc:  # noqa: BLE001 - isolate per item
+                    log.info(
+                        "Ready watcher: notification failed for %r: %s",
+                        audit.title,
+                        exc,
+                    )
+                    return audit, available_since, None
+
+        delivery_results = await asyncio.gather(
+            *(
+                _deliver_ready(audit, avail_since, has_subs)
+                for audit, avail_since, has_subs in to_notify
             )
-            if (
-                delivered > 0
-                or not has_subscriptions(audit.user_id)
-                or (now - ensure_utc(watch.available_since)) >= _READY_RETRY_WINDOW
-            ):
-                watch.state = "sent"
-                watch.notified_at = now
-            session.add(watch)
-            session.commit()
+        )
+        for audit, available_since, delivered in delivery_results:
+            if delivered is None or audit.id is None:
+                continue
             sent += 1 if delivered else 0
+            watch_updates[audit.id] = {
+                "checked_at": now,
+                "available_since": available_since,
+                "notified": True,
+                "delivered": delivered,
+                "user_id": audit.user_id,
+                "check_subs": (
+                    delivered == 0 and (now - available_since) < _READY_RETRY_WINDOW
+                ),
+            }
+
+    # Phase 3: short write session — batch all inserts and updates in one commit.
+    if new_watches or watch_updates:
+        with Session(engine, expire_on_commit=False) as session:
+            if new_watches:
+                new_ids = [audit_id for audit_id, _ in new_watches]
+                existing_audit_ids = set(
+                    session.exec(
+                        select(RequestAudit.id).where(col(RequestAudit.id).in_(new_ids))
+                    ).all()
+                )
+                existing_watch_ids = set(
+                    session.exec(
+                        select(ReadyWatch.audit_id).where(col(ReadyWatch.audit_id).in_(new_ids))
+                    ).all()
+                )
+                for audit_id, state in new_watches:
+                    if audit_id not in existing_audit_ids or audit_id in existing_watch_ids:
+                        continue
+                    session.add(
+                        ReadyWatch(
+                            audit_id=audit_id,
+                            state=state,
+                            checked_at=now,
+                        )
+                    )
+
+            if watch_updates:
+                check_sub_user_ids = {
+                    upd["user_id"]
+                    for upd in watch_updates.values()
+                    if upd.get("check_subs")
+                }
+                active_sub_user_ids: set[int] = set()
+                if check_sub_user_ids:
+                    active_sub_user_ids = set(
+                        session.exec(
+                            select(PushSubscription.user_id).where(
+                                col(PushSubscription.user_id).in_(check_sub_user_ids)
+                            )
+                        ).all()
+                    )
+
+                db_watches = {
+                    w.audit_id: w
+                    for w in session.exec(
+                        select(ReadyWatch).where(
+                            col(ReadyWatch.audit_id).in_(list(watch_updates))
+                        )
+                    ).all()
+                }
+                for audit_id, upd in watch_updates.items():
+                    watch = db_watches.get(audit_id)
+                    if watch is None:
+                        continue
+                    watch.checked_at = upd["checked_at"]
+                    if "available_since" in upd and watch.available_since is None:
+                        watch.available_since = upd["available_since"]
+                    if upd.get("notified"):
+                        delivered = upd["delivered"]
+                        avail_since = upd["available_since"]
+                        user_id = upd["user_id"]
+                        if (
+                            delivered > 0
+                            or (now - ensure_utc(avail_since)) >= _READY_RETRY_WINDOW
+                            or user_id not in active_sub_user_ids
+                        ):
+                            watch.state = "sent"
+                            watch.notified_at = now
+                    session.add(watch)
+
+            session.commit()
+
     return sent
 
 
