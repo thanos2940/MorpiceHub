@@ -3990,6 +3990,12 @@ async def execute_contact_owner(ctx: ToolContext, payload: dict) -> dict:
             if ctx.locale == "el"
             else f"✓ {owner} has been notified on Discord and will look into it shortly!"
         )
+    elif not discord.configured:
+        message = (
+            f"✓ Η αναφορά σου καταγράφηκε στο hub και θα τη δει ο {owner}."
+            if ctx.locale == "el"
+            else f"✓ Your report has been saved in the hub and {owner} will see it."
+        )
     else:
         message = (
             f"✓ Η αναφορά σου καταγράφηκε και θα την δει ο {owner}. Η αυτόματη ειδοποίηση στο Discord δεν έφυγε, οπότε μπορεί να αργήσει λίγο παραπάνω."

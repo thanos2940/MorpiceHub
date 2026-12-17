@@ -17,6 +17,7 @@ import type {
   SubtitleConfirmation,
   TimingConfirmation,
 } from "../api";
+import { useAppConfig } from "../appConfig";
 import { localizeEscalationStatus } from "../utils/widgetI18n";
 import {
   AlertIcon,
@@ -160,6 +161,7 @@ export function ConfirmationCard({
   onCancel: () => void;
 }) {
   const { t, i18n } = useTranslation();
+  const { discord_configured: discordConfigured } = useAppConfig();
   const stuckCopy = useStuckCopy();
   const candidates = confirmation.candidates ?? [];
   const [selected, setSelected] = useState<string | undefined>(
@@ -211,7 +213,8 @@ export function ConfirmationCard({
             <CheckIcon className="h-[18px] w-[18px] [stroke-width:2.6]" />
           </span>
           <p className="min-w-0 flex-1 text-subhead font-medium text-label">
-            {confirmation.outcome || t("triage.discordSuccess")}
+            {confirmation.outcome ||
+              (discordConfigured ? t("triage.discordSuccess") : t("triage.reportSuccess"))}
           </p>
         </div>
         {/* Right after asking for subtitles is when "tell me when they're
@@ -237,9 +240,15 @@ export function ConfirmationCard({
     return (
       <ActionCard
         tile="tile-violet"
-        icon={<DiscordIcon className="h-5 w-5" />}
-        title={t("triage.discordCardTitle")}
-        blurb={t("triage.discordCardBlurb")}
+        icon={
+          discordConfigured ? (
+            <DiscordIcon className="h-5 w-5" />
+          ) : (
+            <SendIcon className="h-5 w-5" />
+          )
+        }
+        title={discordConfigured ? t("triage.discordCardTitle") : t("triage.reportCardTitle")}
+        blurb={discordConfigured ? t("triage.discordCardBlurb") : t("triage.reportCardBlurb")}
       >
         <div className="group-list mt-4 bg-surface-2">
           {detailRow(t("triage.discordUserLabel"), username)}
@@ -270,7 +279,13 @@ export function ConfirmationCard({
           onConfirm={() => onConfirm()}
           onCancel={onCancel}
           confirmClass="btn-filled"
-          confirmIcon={<DiscordIcon className="h-[18px] w-[18px]" />}
+          confirmIcon={
+            discordConfigured ? (
+              <DiscordIcon className="h-[18px] w-[18px]" />
+            ) : (
+              <SendIcon className="h-[18px] w-[18px]" />
+            )
+          }
         />
       </ActionCard>
     );

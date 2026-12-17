@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 
 import {
   api,
@@ -15,6 +15,7 @@ import {
   type SubtitleThroughput,
 } from "../api";
 import { useAppConfig } from "../appConfig";
+import { useAuth } from "../auth";
 import {
   AlertIcon,
   ChatIcon,
@@ -26,6 +27,7 @@ import {
   FilmIcon,
   MoreHorizontalIcon,
   SearchIcon,
+  SendIcon,
   Spinner,
   SubtitlesIcon,
   XIcon,
@@ -203,7 +205,9 @@ export default function SubtitlesPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { owner_name: owner } = useAppConfig();
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin";
+  const { owner_name: owner, discord_configured: discordConfigured } = useAppConfig();
 
   const [mine, setMine] = useState<MySubtitles | null>(
     () => peekApiCache<MySubtitles>("/subtitles/me") ?? null,
@@ -769,6 +773,7 @@ export default function SubtitlesPage() {
   }, []);
 
   const allRequests = useMemo(() => mine?.requests ?? [], [mine]);
+  const showUnifiedUnconfigured = !configured && mine !== null && allRequests.length === 0;
   const { countInProgress, countCompleted, countFailed } = useMemo(() => {
     let inProgress = 0;
     let completed = 0;
@@ -835,10 +840,12 @@ export default function SubtitlesPage() {
         <p className="mt-1.5 text-subhead text-label-2">{t("subtitles.blurb")}</p>
 
         {!configured ? (
-          <div role="alert" className="mt-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4">
-            <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
-            <p className="text-subhead text-label">{t("subtitles.notConfigured")}</p>
-          </div>
+          !showUnifiedUnconfigured ? (
+            <div role="alert" className="mt-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4">
+              <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+              <p className="text-subhead text-label">{t("subtitles.notConfigured")}</p>
+            </div>
+          ) : null
         ) : (
           <div className="relative mt-4 flex items-center">
             <SearchIcon className="pointer-events-none absolute left-3.5 h-5 w-5 text-label-3" />
@@ -1211,9 +1218,36 @@ export default function SubtitlesPage() {
           </section>
         )}
 
-        {/* The user's own requests */}
-        <section>
-          <h2 className="section-title">{t("subtitles.myRequests")}</h2>
+        {/* The user's own requests — or a single unified notice when unconfigured with no history */}
+        {showUnifiedUnconfigured ? (
+          <section className="animate-fade-up">
+            <div className="card flex flex-col items-center px-6 py-12 text-center sm:px-8 sm:py-14">
+              <span className="flex h-14 w-14 items-center justify-center rounded-full border border-accent/25 bg-accent/15 text-accent-text">
+                <SubtitlesIcon className="h-6 w-6" />
+              </span>
+              <h2 className="mt-5 text-title3 font-semibold text-label">
+                {t("subtitles.unconfiguredTitle")}
+              </h2>
+              <p className="mt-2.5 max-w-[460px] text-subhead leading-relaxed text-label-2">
+                {isAdmin
+                  ? t("subtitles.unconfiguredAdminBlurb")
+                  : t("subtitles.unconfiguredMemberBlurb")}
+              </p>
+              <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
+                {isAdmin && (
+                  <Link to="/admin" className="btn btn-filled">
+                    {t("subtitles.openAdminSettings")}
+                  </Link>
+                )}
+                <Link to="/" className={isAdmin ? "btn btn-gray" : "btn btn-filled"}>
+                  {t("subtitles.askAssistant")}
+                </Link>
+              </div>
+            </div>
+          </section>
+        ) : (
+          <section>
+            <h2 className="section-title">{t("subtitles.myRequests")}</h2>
           <NotifyPrompt variant="subtitles" show={hasActive} />
 
           {mine !== null && mineError && (
@@ -1320,6 +1354,8 @@ export default function SubtitlesPage() {
                   <RequestCard
                     request={r}
                     retrying={retryingId === r.id}
+                    discordConfigured={discordConfigured}
+                    owner={owner}
                     onRetry={handleRetryRequest}
                     onCancel={handleCancelRequest}
                     onAskAi={askAi}
@@ -1329,7 +1365,8 @@ export default function SubtitlesPage() {
               ))}
             </div>
           )}
-        </section>
+          </section>
+        )}
       </div>
 
       <ConfirmSheet
@@ -1360,7 +1397,11 @@ export default function SubtitlesPage() {
             setDiscordError(null);
           }
         }}
-        title={t("subtitles.discordTitle")}
+        title={
+          discordConfigured
+            ? t("subtitles.discordTitle")
+            : t("subtitles.reportTitle", { owner })
+        }
         footer={
           <div className="flex flex-col gap-2 sm:flex-row-reverse">
             <button
@@ -1374,10 +1415,15 @@ export default function SubtitlesPage() {
                   <Spinner className="h-[18px] w-[18px]" />
                   <span>{t("subtitles.discordSending")}</span>
                 </>
-              ) : (
+              ) : discordConfigured ? (
                 <>
                   <DiscordIcon className="h-[18px] w-[18px]" />
                   <span>{t("subtitles.discordSend")}</span>
+                </>
+              ) : (
+                <>
+                  <SendIcon className="h-[18px] w-[18px]" />
+                  <span>{t("subtitles.reportSend")}</span>
                 </>
               )}
             </button>
@@ -1597,6 +1643,8 @@ function WaitNote({ throughput }: { throughput: SubtitleThroughput }) {
 const RequestCard = memo(function RequestCard({
   request,
   retrying = false,
+  discordConfigured = false,
+  owner,
   onRetry,
   onCancel,
   onAskAi,
@@ -1604,6 +1652,8 @@ const RequestCard = memo(function RequestCard({
 }: {
   request: SubtitleRequestItem;
   retrying?: boolean;
+  discordConfigured?: boolean;
+  owner: string;
   onRetry: (req: SubtitleRequestItem) => void;
   onCancel: (req: SubtitleRequestItem) => void;
   onAskAi: (req: SubtitleRequestItem) => void;
@@ -1892,8 +1942,16 @@ const RequestCard = memo(function RequestCard({
                     }}
                     className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
                   >
-                    <DiscordIcon className="h-4 w-4 shrink-0 text-label-2" />
-                    <span>{t("subtitles.messageDiscord")}</span>
+                    {discordConfigured ? (
+                      <DiscordIcon className="h-4 w-4 shrink-0 text-label-2" />
+                    ) : (
+                      <SendIcon className="h-4 w-4 shrink-0 text-label-2" />
+                    )}
+                    <span>
+                      {discordConfigured
+                        ? t("subtitles.messageDiscord")
+                        : t("subtitles.messageOwner", { owner })}
+                    </span>
                   </button>
                   {canCancel && (
                     <button

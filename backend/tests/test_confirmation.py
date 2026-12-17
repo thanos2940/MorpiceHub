@@ -270,6 +270,30 @@ def test_confirm_contact_owner_execution(client, linked_viewer):
     assert response.status_code == 200
     data = response.json()
     assert data["ok"] is True
+    assert "Discord" not in data["message"]
+    assert "Thanos" in data["message"]
+
+
+def test_confirm_contact_owner_execution_with_discord_configured(
+    client, linked_viewer, monkeypatch
+):
+    from app.integrations.discord import discord
+
+    async def fake_send(**_kwargs):
+        return "msg-ok"
+
+    monkeypatch.setattr(discord, "webhook_url", "https://discord.com/api/webhooks/test")
+    monkeypatch.setattr(discord, "send_escalation", fake_send)
+
+    token = pending.add(
+        linked_viewer.id, 1, {"kind": "contact_owner", "summary": "Subtitles missing"}
+    )
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+
+    response = client.post("/api/chat/confirm", json={"token": token})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["ok"] is True
     assert "Discord" in data["message"]
     assert "Thanos" in data["message"]
 

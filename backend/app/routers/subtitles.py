@@ -21,6 +21,7 @@ from sqlmodel import Session, col, select
 
 from app import subtitles
 from app.auth.deps import get_current_user
+from app.config import settings
 from app.db import get_session
 from app.integrations.base import IntegrationError
 from app.integrations.discord import discord
@@ -394,20 +395,26 @@ async def escalate_subtitle_request(
     session.commit()
     session.refresh(escalation)
 
+    owner = settings.owner_display_name
     el = user.locale == "el"
-    msg = (
-        "✓ Το μήνυμά σου στάλθηκε στον Thanos στο Discord."
-        if delivered and el
-        else (
-            "✓ Your message was sent to Thanos on Discord."
-            if delivered
-            else (
-                "✓ Η αναφορά σου καταγράφηκε για τον Thanos (η ειδοποίηση Discord δεν έφυγε)."
-                if el
-                else "✓ Your report was saved for Thanos (Discord notification did not go through)."
-            )
+    if delivered:
+        msg = (
+            f"✓ Το μήνυμά σου στάλθηκε στον {owner} στο Discord."
+            if el
+            else f"✓ Your message was sent to {owner} on Discord."
         )
-    )
+    elif not discord.configured:
+        msg = (
+            f"✓ Η αναφορά σου καταγράφηκε στο hub και θα τη δει ο {owner}."
+            if el
+            else f"✓ Your report was saved in the hub and {owner} will see it."
+        )
+    else:
+        msg = (
+            f"✓ Η αναφορά σου καταγράφηκε για τον {owner} (η ειδοποίηση Discord δεν έφυγε)."
+            if el
+            else f"✓ Your report was saved for {owner} (Discord notification did not go through)."
+        )
     return {
         "ok": True,
         "delivered": delivered,
