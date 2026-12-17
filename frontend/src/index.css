@@ -526,6 +526,30 @@
   .chat-composer-stage {
     position: relative;
   }
+  .chat-composer-stage::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    border-radius: 29.5px;
+    pointer-events: none;
+    opacity: 0;
+    box-shadow:
+      0 16px 40px -12px rgb(216 140 90 / 0.42),
+      0 8px 28px -10px rgb(150 182 221 / 0.30);
+    transition:
+      opacity 450ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 420ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .chat-composer-stage[data-chat-state="focused"]::after {
+    opacity: 0.65;
+  }
+  .chat-composer-stage[data-chat-state="typing"]::after {
+    opacity: 0.88;
+  }
+  .chat-composer-stage[data-chat-state="replying"]::after {
+    opacity: 1;
+  }
 
   .chat-aura-bloom {
     position: absolute;
@@ -602,48 +626,23 @@
     box-shadow:
       0 12px 32px -12px rgb(0 0 0 / 0.65),
       inset 0 0.5px 0 rgb(255 255 255 / 0.12);
-    transition:
-      transform 420ms cubic-bezier(0.16, 1, 0.3, 1),
-      background-color 350ms ease,
-      box-shadow 450ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-  .chat-composer-stage[data-chat-state="focused"] .chat-composer-shell {
-    background-color: rgb(235 166 118 / 0.24);
-    box-shadow:
-      0 14px 36px -12px rgb(216 140 90 / 0.32),
-      0 6px 24px -10px rgb(177 167 227 / 0.22);
-  }
-  .chat-composer-stage[data-chat-state="typing"] .chat-composer-shell {
-    background-color: rgb(235 166 118 / 0.34);
-    box-shadow:
-      0 16px 40px -12px rgb(216 140 90 / 0.42),
-      0 8px 26px -10px rgb(150 182 221 / 0.25);
-  }
-  .chat-composer-stage[data-chat-state="replying"] .chat-composer-shell {
-    background-color: rgb(177 167 227 / 0.28);
-    box-shadow:
-      0 16px 42px -10px rgb(216 140 90 / 0.36),
-      0 8px 30px -10px rgb(150 182 221 / 0.32);
+    transition: transform 420ms cubic-bezier(0.16, 1, 0.3, 1);
   }
 
   .chat-rim-spinner {
     position: absolute;
-    top: 50%;
-    left: 50%;
-    width: 130%;
-    aspect-ratio: 1;
-    translate: -50% -50%;
+    inset: 0;
+    border-radius: inherit;
     pointer-events: none;
     opacity: 0;
-    background: conic-gradient(
-      from 0deg,
-      rgb(235 166 118 / 0.92) 0deg,
-      rgb(242 114 18 / 0.58) 46deg,
-      rgb(255 248 240 / 0.1) 108deg,
-      rgb(177 167 227 / 0.85) 178deg,
-      rgb(150 182 221 / 0.82) 238deg,
-      rgb(255 248 240 / 0.1) 298deg,
-      rgb(235 166 118 / 0.92) 360deg
+    background: linear-gradient(
+      125deg,
+      rgb(235 166 118 / 0.92) 0%,
+      rgb(242 114 18 / 0.58) 22%,
+      rgb(255 248 240 / 0.14) 44%,
+      rgb(177 167 227 / 0.85) 66%,
+      rgb(150 182 221 / 0.82) 86%,
+      rgb(235 166 118 / 0.85) 100%
     );
     transition: opacity 450ms cubic-bezier(0.22, 1, 0.36, 1);
   }
@@ -744,7 +743,7 @@
   .chat-thinking-pill {
     position: relative;
     overflow: hidden;
-    background: rgb(255 246 236 / 0.06);
+    background: #231f1c;
     box-shadow:
       inset 0 0 0 1px rgb(255 248 240 / 0.09),
       inset 0 1px 0 rgb(255 255 255 / 0.09),
@@ -764,13 +763,16 @@
   }
 
   @media (prefers-reduced-motion: no-preference) {
-    .chat-composer-stage[data-chat-state="focused"] .chat-composer-shell {
+    .chat-composer-stage[data-chat-state="focused"] .chat-composer-shell,
+    .chat-composer-stage[data-chat-state="focused"]::after {
       transform: translate3d(0, -2px, 0);
     }
-    .chat-composer-stage[data-chat-state="typing"] .chat-composer-shell {
+    .chat-composer-stage[data-chat-state="typing"] .chat-composer-shell,
+    .chat-composer-stage[data-chat-state="typing"]::after {
       transform: translate3d(0, -2.5px, 0);
     }
-    .chat-composer-stage[data-chat-state="replying"] .chat-composer-shell {
+    .chat-composer-stage[data-chat-state="replying"] .chat-composer-shell,
+    .chat-composer-stage[data-chat-state="replying"]::after {
       transform: translate3d(0, -1.5px, 0);
     }
 
@@ -805,13 +807,13 @@
     }
 
     .chat-composer-stage[data-chat-state="focused"] .chat-rim-spinner {
-      animation: chat-rim-orbit 11s linear infinite;
+      animation: chat-rim-pulse-focused 5.2s ease-in-out infinite;
     }
     .chat-composer-stage[data-chat-state="typing"] .chat-rim-spinner {
-      animation: chat-rim-orbit 7.5s linear infinite;
+      animation: chat-rim-pulse-typing 3.6s ease-in-out infinite;
     }
     .chat-composer-stage[data-chat-state="replying"] .chat-rim-spinner {
-      animation: chat-rim-orbit 4.8s linear infinite;
+      animation: chat-rim-pulse-replying 2.4s ease-in-out infinite;
     }
 
     .chat-composer-stage[data-chat-state="focused"] .chat-top-ribbon-beam {
@@ -868,12 +870,28 @@
       transform: translate3d(-48%, -3px, 0) scale(1.08);
     }
   }
-  @keyframes chat-rim-orbit {
-    from {
-      transform: rotate(0deg);
+  @keyframes chat-rim-pulse-focused {
+    0%, 100% {
+      opacity: 0.54;
     }
-    to {
-      transform: rotate(360deg);
+    50% {
+      opacity: 0.82;
+    }
+  }
+  @keyframes chat-rim-pulse-typing {
+    0%, 100% {
+      opacity: 0.72;
+    }
+    50% {
+      opacity: 0.96;
+    }
+  }
+  @keyframes chat-rim-pulse-replying {
+    0%, 100% {
+      opacity: 0.78;
+    }
+    50% {
+      opacity: 1;
     }
   }
   @keyframes chat-ribbon-glide {
