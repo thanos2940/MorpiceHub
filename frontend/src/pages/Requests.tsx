@@ -54,6 +54,27 @@ const POLL_INTERVAL = 10_000;
 const IDLE_POLL_INTERVAL = 45_000;
 const KICKSTART_COOLDOWN_MS = 20_000;
 const POST_KICKSTART_FAST_POLL_MS = 30_000;
+const REQUESTS_PAGE_SIZE = 50;
+
+export function mergeRequestPages(
+  firstPage: UserRequestItem[],
+  olderItems: UserRequestItem[],
+): UserRequestItem[] {
+  if (olderItems.length === 0) return firstPage;
+  const seen = new Set<string>();
+  const merged: UserRequestItem[] = [];
+  for (const item of firstPage) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    merged.push(item);
+  }
+  for (const item of olderItems) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    merged.push(item);
+  }
+  return merged;
+}
 
 type TabKey = "all" | "downloading" | "queued" | "watchlist" | "completed" | "stuck" | "leaving";
 type MediaTypeFilter = "all" | "movie" | "show";
@@ -209,6 +230,7 @@ export default function RequestsPage() {
   const cachedRequests = peekApiCache<{
     requests: UserRequestItem[];
     quota?: UserQuotaSummary | null;
+    has_more?: boolean;
   }>("/requests/me");
   const cachedLeaving = peekApiCache<{ configured: boolean; items: LeavingSoonItem[] }>(
     "/requests/leaving-soon",
@@ -225,6 +247,11 @@ export default function RequestsPage() {
   const [quota, setQuota] = useState<UserQuotaSummary | null>(
     () => cachedRequests?.quota ?? null,
   );
+  const [hasMore, setHasMore] = useState<boolean>(() => Boolean(cachedRequests?.has_more));
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState(false);
+  const olderRequestsRef = useRef<UserRequestItem[]>([]);
+  const nextOffsetRef = useRef<number>(REQUESTS_PAGE_SIZE);
   const [loading, setLoading] = useState(() => !cachedRequests);
   const [refreshing, setRefreshing] = useState(false);
   const [activeTab, setActiveTab] = useState<TabKey>(() => {
@@ -334,11 +361,16 @@ export default function RequestsPage() {
       requests: UserRequestItem[];
       quota?: UserQuotaSummary | null;
       degraded?: Record<string, string>;
+      has_more?: boolean;
     }>("/requests/me", (data) => {
       if (!data) return;
-      setRequests(data.requests);
+      setRequests(mergeRequestPages(data.requests, olderRequestsRef.current));
       setQuota(data.quota ?? null);
       setRequestsDegraded(data.degraded ?? {});
+      if (olderRequestsRef.current.length === 0) {
+        setHasMore(Boolean(data.has_more));
+        nextOffsetRef.current = REQUESTS_PAGE_SIZE;
+      }
       setLoading(false);
     });
     const unsubLeaving = subscribeApiCache<{
@@ -411,9 +443,13 @@ export default function RequestsPage() {
     try {
       const res = await api.myRequests(force || signal ? { force, signal } : undefined);
       if (signal?.aborted) return;
-      setRequests(res.requests);
+      setRequests(mergeRequestPages(res.requests, olderRequestsRef.current));
       setQuota(res.quota ?? null);
       setRequestsDegraded(res.degraded ?? {});
+      if (olderRequestsRef.current.length === 0) {
+        setHasMore(Boolean(res.has_more));
+        nextOffsetRef.current = REQUESTS_PAGE_SIZE;
+      }
       setRemovedWatchlistKeys({});
       setLoadFailed(false);
     } catch (err) {
@@ -425,6 +461,27 @@ export default function RequestsPage() {
       if (!signal?.aborted) setLoading(false);
     }
   }, []);
+
+  const handleLoadOlder = useCallback(async () => {
+    if (loadingMore || !hasMore) return;
+    setLoadingMore(true);
+    setLoadMoreError(false);
+    const offset = nextOffsetRef.current;
+    try {
+      const res = await api.myRequests({ limit: REQUESTS_PAGE_SIZE, offset });
+      const nextOlder = mergeRequestPages(olderRequestsRef.current, res.requests);
+      olderRequestsRef.current = nextOlder;
+      nextOffsetRef.current = offset + REQUESTS_PAGE_SIZE;
+      setRequests((prev) => mergeRequestPages(prev, res.requests));
+      setHasMore(Boolean(res.has_more));
+    } catch (err) {
+      if (isAbortError(err)) return;
+      console.warn("Could not load older user requests:", err);
+      setLoadMoreError(true);
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [hasMore, loadingMore]);
 
   const refreshAll = useCallback(
     async (force = false) => {
@@ -1491,6 +1548,28 @@ export default function RequestsPage() {
                           );
                         })}
                       </div>
+                      {hasMore && activeTab !== "watchlist" && (
+                        <div className="mt-4 flex flex-col items-center gap-2">
+                          {loadMoreError && (
+                            <p className="text-footnote text-tint-amber">{t("requests.loadOlderFailed")}</p>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void handleLoadOlder()}
+                            disabled={loadingMore}
+                            className="btn btn-gray min-w-[200px]"
+                          >
+                            {loadingMore ? (
+                              <span className="inline-flex items-center gap-2">
+                                <Spinner className="h-4 w-4" />
+                                {t("requests.loadingOlder")}
+                              </span>
+                            ) : (
+                              t("requests.loadOlder")
+                            )}
+                          </button>
+                        </div>
+                      )}
                     </>
                   ) : loadFailed && requests.length === 0 ? (
                     /* A failed load is not an empty list — say which one it is. */

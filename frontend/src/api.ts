@@ -1222,17 +1222,25 @@ export const api = {
     }),
 
   // --- requests -----------------------------------------------------------
-  myRequests: (options?: GetRequestOptions) =>
-    request<{
+  myRequests: (options?: GetRequestOptions & { limit?: number; offset?: number }) => {
+    const { limit, offset, ...reqOptions } = options ?? {};
+    const qs = new URLSearchParams();
+    if (limit != null) qs.set("limit", String(limit));
+    if (offset != null && offset > 0) qs.set("offset", String(offset));
+    const suffix = qs.toString();
+    const path = suffix ? `/requests/me?${suffix}` : "/requests/me";
+    return request<{
       requests: UserRequestItem[];
       quota?: UserQuotaSummary | null;
+      has_more?: boolean;
       degraded?: Record<string, string>;
     }>(
-      "/requests/me",
+      path,
       undefined,
       DEFAULT_TIMEOUT_MS,
-      options,
-    ),
+      Object.keys(reqOptions).length > 0 ? reqOptions : undefined,
+    );
+  },
   removeWatchlistItem: (ratingKey: string, title?: string) =>
     request<{ ok: boolean; rating_key: string; quota?: UserQuotaSummary | null }>(
       "/requests/watchlist/remove",

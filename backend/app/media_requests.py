@@ -23,7 +23,13 @@ from app.async_utils import empty_list
 from app.config import settings
 from app.integrations.arr import arr_poster as _arr_poster
 from app.integrations.arr import radarr, sonarr
-from app.integrations.base import TTL_QUERY, IntegrationError, sanitize_error_message
+from app.integrations.base import (
+    TTL_METADATA,
+    TTL_QUERY,
+    IntegrationError,
+    async_ttl_cache,
+    sanitize_error_message,
+)
 from app.integrations.plex import plex
 from app.integrations.plex_discover import plex_discover
 from app.integrations.pulsarr import ensure_pulsarr_user_id, is_limited_for, pulsarr
@@ -823,18 +829,20 @@ async def is_media_complete_on_server(
     return await _plex_has_title(title, year, media_type)
 
 
+@async_ttl_cache(ttl=TTL_METADATA, maxsize=512)
 async def _resolve_plex_url(
     title: str,
     year: int | None,
     media_type: str | None,
 ) -> str | None:
-    """Resolve a direct Plex Web URL for an available item via cached Plex search."""
+    """Resolve a direct Plex Web URL for an available item via cached Plex search.
+
+    Transient Plex search errors propagate out of the cache wrapper so outages
+    are not cached for ``TTL_METADATA`` seconds; callers treat errors as ``None``.
+    """
     if not plex.configured or not settings.plex_machine_id or not title:
         return None
-    try:
-        results = await plex.search(title, limit=5)
-    except Exception:  # noqa: BLE001 - best-effort deep link
-        return None
+    results = await plex.search(title, limit=5)
     for item in results or []:
         if not _matches_title(title, item.get("title") or ""):
             continue

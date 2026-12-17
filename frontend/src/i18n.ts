@@ -863,6 +863,9 @@ export const en = {
     loadFailedBlurb: "The hub couldn't be reached, so this list may be out of date. Nothing you requested has been lost.",
     degradedWarning: "Some sources are temporarily unavailable ({{services}}). Showing available data — results may be incomplete.",
     leavingDegradedWarning: "Cleanup schedule (Maintainerr) is temporarily unavailable. Items scheduled for removal could not be loaded.",
+    loadOlder: "Load older requests",
+    loadingOlder: "Loading older requests…",
+    loadOlderFailed: "Couldn't load older requests. Tap to retry.",
     cancelSuccess: "Request cancelled.",
     alreadyCancelled: "Already cancelled.",
     tabs: {
@@ -1999,6 +2002,9 @@ export const el: typeof en = {
     loadFailedBlurb: "Δεν μπόρεσα να επικοινωνήσω με τον server, οπότε η λίστα μπορεί να μην είναι ενημερωμένη. Δεν χάθηκε τίποτα από όσα ζήτησες.",
     degradedWarning: "Ορισμένες υπηρεσίες δεν είναι διαθέσιμες προσωρινά ({{services}}). Εμφανίζονται τα διαθέσιμα δεδομένα — η λίστα μπορεί να είναι ελλιπής.",
     leavingDegradedWarning: "Η υπηρεσία εκκαθάρισης (Maintainerr) δεν είναι διαθέσιμη προσωρινά. Δεν ήταν δυνατή η φόρτωση των τίτλων προς αφαίρεση.",
+    loadOlder: "Φόρτωση παλαιότερων αιτημάτων",
+    loadingOlder: "Φόρτωση παλαιότερων αιτημάτων…",
+    loadOlderFailed: "Δεν φορτώθηκαν τα παλαιότερα αιτήματα. Πάτα για επανάληψη.",
     cancelSuccess: "Το αίτημα ακυρώθηκε.",
     alreadyCancelled: "Έχει ήδη ακυρωθεί.",
     tabs: {

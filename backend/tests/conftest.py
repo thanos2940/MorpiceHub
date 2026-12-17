@@ -115,6 +115,7 @@ def fresh_upstream_caches():
     from app.routers.requests import (
         _matches_title,
         _normalize_title,
+        _resolve_plex_url,
         _title_tokens,
         build_availability_index,
     )
@@ -137,6 +138,7 @@ def fresh_upstream_caches():
         _probe_integrations,
         _compute_playback_checkup,
         build_availability_index,
+        _resolve_plex_url,
         maintainerr.get_leaving_soon,
         plex.search,
         plex.get_metadata,
