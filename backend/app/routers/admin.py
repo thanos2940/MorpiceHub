@@ -483,8 +483,48 @@ async def admin_test_integration(
     key = service.strip().lower()
     if key not in INTEGRATION_CLIENTS:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"Unknown integration: {service}")
-    result = await probe_single_integration(key)
+    result = await probe_single_integration(key, reset_breaker=True)
     return {"ok": True, "service": key, **result}
+
+
+@router.post("/integrations/{service}/reset-breaker")
+async def admin_reset_integration_breaker(
+    service: str,
+    admin: User = Depends(require_admin),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """Reset a tripped circuit breaker for one integration, audit the action, and refresh status."""
+    key = service.strip().lower()
+    if key not in INTEGRATION_CLIENTS:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Unknown integration: {service}")
+
+    client = INTEGRATION_CLIENTS[key]
+    previous = client.breaker.snapshot()
+    client.breaker.reset()
+
+    if admin.id is not None:
+        audit = SharedMutationAudit(
+            user_id=admin.id,
+            kind="integration_breaker_reset",
+            title=f"{key} circuit breaker reset",
+            detail_json=json.dumps(
+                {
+                    "service": key,
+                    "previous_state": previous["state"],
+                    "previous_failures": previous["failures"],
+                }
+            ),
+        )
+        session.add(audit)
+        session.commit()
+
+    fresh_status = await probe_single_integration(key)
+    return {
+        "ok": True,
+        "service": key,
+        "previous_state": previous["state"],
+        "status": fresh_status,
+    }
 
 
 @router.patch("/integrations/{service}")
@@ -524,6 +564,8 @@ async def admin_update_integration(
 
     # Clear cached client responses where relevant and refresh diagnostic cache.
     client = INTEGRATION_CLIENTS[key]
+    if not payload.maintenance:
+        client.breaker.reset()
     for attr in dir(client):
         fn = getattr(client, attr, None)
         if callable(fn) and hasattr(fn, "cache_clear"):

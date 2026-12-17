@@ -231,6 +231,7 @@ export default function AdminPage() {
   >(() => cachedIntegrations ?? {});
   const [testingService, setTestingService] = useState<string | null>(null);
   const [togglingMaintenance, setTogglingMaintenance] = useState<string | null>(null);
+  const [resettingBreaker, setResettingBreaker] = useState<string | null>(null);
   const [forceRefreshingIntegrations, setForceRefreshingIntegrations] = useState(false);
 
   const [loadedTabs, setLoadedTabs] = useState<Set<Tab>>(() => {
@@ -423,6 +424,7 @@ export default function AdminPage() {
         status_code: res.status_code,
         error: res.error,
         checked_at: res.checked_at,
+        circuit_breaker: res.circuit_breaker,
       };
       setIntegrations((prev) => ({ ...prev, [service]: updated }));
       const label = service.charAt(0).toUpperCase() + service.slice(1);
@@ -483,6 +485,49 @@ export default function AdminPage() {
       });
     } finally {
       setTogglingMaintenance(null);
+    }
+  };
+
+  const handleResetBreaker = async (service: string) => {
+    if (resettingBreaker) return;
+    setResettingBreaker(service);
+    try {
+      const res = await api.resetIntegrationBreaker(service);
+      setIntegrations((prev) => ({ ...prev, [service]: res.status }));
+      const label = service.charAt(0).toUpperCase() + service.slice(1);
+      if (res.status.reachable) {
+        setToast({
+          id: `int-reset-ok-${service}-${Date.now()}`,
+          type: "success",
+          title: label,
+          message: t("admin.integrationDiag.breakerResetSuccess", { service: label }),
+        });
+      } else if (res.status.maintenance || !res.status.configured) {
+        setToast({
+          id: `int-reset-closed-${service}-${Date.now()}`,
+          type: "info",
+          title: label,
+          message: t("admin.integrationDiag.breakerResetClosed", { service: label }),
+        });
+      } else {
+        setToast({
+          id: `int-reset-fail-${service}-${Date.now()}`,
+          type: "error",
+          title: t("admin.integrationDiag.breakerResetUnreachable", { service: label }),
+          message: res.status.error ?? t("admin.unreachable"),
+        });
+      }
+      void loadOverview();
+    } catch (err) {
+      const label = service.charAt(0).toUpperCase() + service.slice(1);
+      setToast({
+        id: `int-reset-err-${service}-${Date.now()}`,
+        type: "error",
+        title: t("admin.integrationDiag.breakerResetError", { service: label }),
+        message: errorMessage(err, t("admin.loadError")),
+      });
+    } finally {
+      setResettingBreaker(null);
     }
   };
 
@@ -1779,8 +1824,11 @@ export default function AdminPage() {
                   <ul className="group-list">
                     {entries.map(([name, state]) => {
                       const inMaintenance = Boolean(state.maintenance);
+                      const breaker = state.circuit_breaker;
+                      const breakerTripped = Boolean(breaker && breaker.state !== "closed");
                       const isTesting = testingService === name;
                       const isToggling = togglingMaintenance === name;
+                      const isResetting = resettingBreaker === name;
                       const dotClass = inMaintenance
                         ? "bg-warning"
                         : state.reachable
@@ -1833,6 +1881,30 @@ export default function AdminPage() {
                                   {t("admin.integrationDiag.httpStatus", { code: state.status_code })}
                                 </span>
                               )}
+
+                              {breaker && breaker.state !== "closed" && (
+                                <span
+                                  className={`tag tabular-nums ${
+                                    breaker.state === "open" ? "tag-red" : "tag-amber"
+                                  }`}
+                                >
+                                  {breaker.state === "half_open"
+                                    ? t("admin.integrationDiag.breakerHalfOpen", {
+                                        failures: breaker.failures,
+                                        threshold: breaker.threshold,
+                                      })
+                                    : breaker.retry_after_seconds > 0
+                                      ? t("admin.integrationDiag.breakerOpenRetry", {
+                                          failures: breaker.failures,
+                                          threshold: breaker.threshold,
+                                          seconds: breaker.retry_after_seconds,
+                                        })
+                                      : t("admin.integrationDiag.breakerOpen", {
+                                          failures: breaker.failures,
+                                          threshold: breaker.threshold,
+                                        })}
+                                </span>
+                              )}
                             </div>
                           </div>
 
@@ -1855,9 +1927,35 @@ export default function AdminPage() {
                             </span>
 
                             <div className="flex flex-wrap items-center gap-3">
+                              {breakerTripped && (
+                                <button
+                                  type="button"
+                                  disabled={isResetting || isTesting || isToggling}
+                                  onClick={() => void handleResetBreaker(name)}
+                                  className="btn btn-sm btn-tinted inline-flex min-h-[38px] items-center gap-1.5"
+                                >
+                                  {isResetting ? (
+                                    <Spinner className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <RefreshGlyph className="h-3.5 w-3.5" />
+                                  )}
+                                  <span>
+                                    {isResetting
+                                      ? t("admin.integrationDiag.resettingBreaker")
+                                      : t("admin.integrationDiag.resetBreaker")}
+                                  </span>
+                                </button>
+                              )}
+
                               <button
                                 type="button"
-                                disabled={!state.configured || isTesting || isToggling}
+                                disabled={
+                                  !state.configured ||
+                                  inMaintenance ||
+                                  isTesting ||
+                                  isToggling ||
+                                  isResetting
+                                }
                                 onClick={() => void handleTestIntegration(name)}
                                 className="btn btn-sm btn-gray inline-flex min-h-[38px] items-center gap-1.5"
                               >
@@ -1879,7 +1977,7 @@ export default function AdminPage() {
                                 </span>
                                 <Switch
                                   checked={inMaintenance}
-                                  disabled={isToggling || isTesting}
+                                  disabled={isToggling || isTesting || isResetting}
                                   onChange={(next) => void handleToggleMaintenance(name, next)}
                                   label={`${t("admin.integrationDiag.maintenance")} — ${name}`}
                                 />

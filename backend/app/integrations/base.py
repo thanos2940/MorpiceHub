@@ -223,6 +223,15 @@ async def close_http_client() -> None:
 
 
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b", re.IGNORECASE)
+_RETRY_IN_RE = re.compile(r"\bretry\s+in\s+(\d+)s\b", re.IGNORECASE)
+
+
+def _format_breaker_open_public_message(service: str, retry_after: int) -> str:
+    """Safe client-facing message when a service's circuit breaker is open."""
+    retry_s = max(0, int(retry_after))
+    if retry_s > 0:
+        return f"[{service}] temporarily unavailable (retry in {retry_s}s)"
+    return f"[{service}] temporarily unavailable; please retry shortly"
 
 
 def _build_public_message(
@@ -234,6 +243,10 @@ def _build_public_message(
     if status_code is not None:
         return f"[{service}] HTTP {status_code}"
     lowered = sanitized_message.lower()
+    if "circuit breaker open" in lowered:
+        retry_match = _RETRY_IN_RE.search(sanitized_message)
+        retry_s = int(retry_match.group(1)) if retry_match else 0
+        return _format_breaker_open_public_message(service, retry_s)
     if "not configured" in lowered:
         return f"[{service}] not configured"
     if "timed out" in lowered or "timeout" in lowered:
@@ -385,6 +398,29 @@ class CircuitBreaker:
         if self.opened_at is None:
             return 0
         return max(0, int(self.cooldown - (time.monotonic() - self.opened_at)))
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return structured telemetry for diagnostics endpoints."""
+        return {
+            "state": self.state,
+            "failures": self.failures,
+            "threshold": self.threshold,
+            "retry_after_seconds": self.retry_after(),
+        }
+
+
+class CircuitBreakerOpenError(IntegrationError):
+    """Raised when a service client's circuit breaker rejects a call during cooldown."""
+
+    def __init__(self, service: str, retry_after: int = 0):
+        self.retry_after = max(0, int(retry_after))
+        super().__init__(
+            service,
+            f"circuit breaker open (retry in {self.retry_after}s)",
+            public_message=_format_breaker_open_public_message(service, self.retry_after),
+        )
+
+
 class ServiceMaintenanceError(IntegrationError):
     """Raised when an integration is paused in maintenance mode by an admin."""
 
@@ -393,8 +429,15 @@ class ServiceMaintenanceError(IntegrationError):
         service: str,
         message: str = "service is in maintenance mode",
         status_code: int | None = 503,
+        *,
+        public_message: str | None = None,
     ):
-        super().__init__(service, message, status_code=status_code)
+        super().__init__(
+            service,
+            message,
+            status_code=status_code,
+            public_message=public_message,
+        )
 
 
 T = TypeVar("T")
@@ -498,10 +541,7 @@ class ServiceClient:
 
     def _breaker_open_error(self, retry_after: int) -> IntegrationError:
         """The error raised when this client's circuit breaker rejects a call."""
-        return IntegrationError(
-            self.name,
-            f"circuit breaker open (retry in {retry_after}s)",
-        )
+        return CircuitBreakerOpenError(self.name, retry_after)
 
     async def _send(
         self,
@@ -616,6 +656,7 @@ class ServiceClient:
                 "status_code": None,
                 "error": None,
                 "checked_at": checked_at,
+                "circuit_breaker": self.breaker.snapshot(),
             }
 
         if maintenance:
@@ -627,6 +668,7 @@ class ServiceClient:
                 "status_code": 503,
                 "error": "Service is in maintenance mode",
                 "checked_at": checked_at,
+                "circuit_breaker": self.breaker.snapshot(),
             }
 
         started = time.perf_counter()
@@ -641,6 +683,7 @@ class ServiceClient:
                 "status_code": 200,
                 "error": None,
                 "checked_at": checked_at,
+                "circuit_breaker": self.breaker.snapshot(),
             }
         except Exception as exc:  # noqa: BLE001 - status reporting must not fail
             latency_ms = max(0, round((time.perf_counter() - started) * 1000))
@@ -661,6 +704,7 @@ class ServiceClient:
                 "status_code": status_code,
                 "error": sanitized,
                 "checked_at": checked_at,
+                "circuit_breaker": self.breaker.snapshot(),
             }
 
     async def ping(self) -> bool:

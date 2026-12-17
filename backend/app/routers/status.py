@@ -24,6 +24,7 @@ from app.integrations.base import (
     ServiceClient,
     TTL_METADATA,
     async_ttl_cache,
+    is_service_in_maintenance,
     sanitize_error_message,
 )
 from app.integrations.maintainerr import maintainerr
@@ -258,10 +259,16 @@ def _update_cached_integration(service: str, result: dict[str, Any]) -> None:
         _probe_integrations.cache_set(updated)
 
 
-async def probe_single_integration(service: str) -> dict[str, Any]:
+async def probe_single_integration(
+    service: str,
+    *,
+    reset_breaker: bool = False,
+) -> dict[str, Any]:
     """Run a live diagnostic probe for one integration and refresh its cached state."""
     key = service.strip().lower()
     client = INTEGRATION_CLIENTS[key]
+    if reset_breaker and not is_service_in_maintenance(key) and client.breaker.state != "closed":
+        client.breaker.reset()
     result = await client.probe()
     _update_cached_integration(key, result)
     return result

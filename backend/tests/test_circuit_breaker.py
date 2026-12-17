@@ -11,7 +11,13 @@ import respx
 from app.agent.gemini import CircuitBreaker as GeminiCircuitBreaker
 from app.agent.gemini import breaker as gemini_breaker
 from app.config import settings
-from app.integrations.base import CircuitBreaker, IntegrationError, ServiceClient
+from app.integrations.base import (
+    CircuitBreaker,
+    CircuitBreakerOpenError,
+    IntegrationError,
+    ServiceClient,
+    _build_public_message,
+)
 from app.integrations.omnisub import OmnisubClient, OmnisubError
 from app.integrations.qbittorrent import QBittorrentClient
 
@@ -358,3 +364,97 @@ async def test_omnisub_client_circuit_breaker_and_4xx_and_retry_rules(monkeypatc
 
 async def _instant_sleep(_seconds: float) -> None:
     return None
+
+
+@respx.mock
+async def test_circuit_breaker_snapshot_and_probe_telemetry(monkeypatch):
+    monkeypatch.setattr(asyncio, "sleep", _instant_sleep)
+
+    # Unconfigured client still exposes closed breaker telemetry.
+    unconfigured = DummyService(base_url="")
+    res_unconf = await unconfigured.probe()
+    assert res_unconf["configured"] is False
+    assert res_unconf["circuit_breaker"] == {
+        "state": "closed",
+        "failures": 0,
+        "threshold": settings.lan_circuit_breaker_threshold,
+        "retry_after_seconds": 0,
+    }
+
+    svc = DummyService()
+    svc.breaker.threshold = 2
+    svc.breaker.cooldown = 60
+
+    route = respx.get("http://dummy.lan/health").mock(
+        return_value=httpx.Response(503, text="upstream down")
+    )
+
+    # First failure keeps breaker closed with 1 failure.
+    r1 = await svc.probe()
+    assert r1["reachable"] is False
+    assert r1["circuit_breaker"]["state"] == "closed"
+    assert r1["circuit_breaker"]["failures"] == 1
+    assert r1["circuit_breaker"]["threshold"] == 2
+    assert r1["circuit_breaker"]["retry_after_seconds"] == 0
+
+    # Second failure opens breaker and reports positive cooldown.
+    r2 = await svc.probe()
+    assert r2["reachable"] is False
+    assert r2["circuit_breaker"]["state"] == "open"
+    assert r2["circuit_breaker"]["failures"] == 2
+    assert r2["circuit_breaker"]["threshold"] == 2
+    assert r2["circuit_breaker"]["retry_after_seconds"] > 0
+
+    # Maintenance mode still reports current breaker snapshot.
+    monkeypatch.setattr("app.integrations.base.is_service_in_maintenance", lambda name: name == "dummy")
+    r_maint = await svc.probe()
+    assert r_maint["maintenance"] is True
+    assert r_maint["circuit_breaker"]["state"] == "open"
+    assert r_maint["circuit_breaker"]["failures"] == 2
+
+    # Recovering via probe closes breaker and resets snapshot.
+    monkeypatch.setattr("app.integrations.base.is_service_in_maintenance", lambda _name: False)
+    svc.breaker.reset()
+    route.mock(return_value=httpx.Response(200, json={"ok": True}))
+    r_ok = await svc.probe()
+    assert r_ok["reachable"] is True
+    assert r_ok["circuit_breaker"] == {
+        "state": "closed",
+        "failures": 0,
+        "threshold": 2,
+        "retry_after_seconds": 0,
+    }
+
+
+def test_breaker_open_public_messages_for_service_client_and_omnisub():
+    svc = DummyService()
+    err_with_retry = svc._breaker_open_error(42)
+    assert isinstance(err_with_retry, CircuitBreakerOpenError)
+    assert isinstance(err_with_retry, IntegrationError)
+    assert "circuit breaker open" in str(err_with_retry)
+    assert err_with_retry.public_message == "[dummy] temporarily unavailable (retry in 42s)"
+    assert err_with_retry.public_message != "[dummy] request failed"
+
+    err_zero = svc._breaker_open_error(0)
+    assert err_zero.public_message == "[dummy] temporarily unavailable; please retry shortly"
+
+    omni = OmnisubClient()
+    omni_err = omni._breaker_open_error(35)
+    assert isinstance(omni_err, OmnisubError)
+    assert omni_err.code == "unreachable"
+    assert "circuit breaker open" in str(omni_err)
+    assert omni_err.public_message == "[omnisub] temporarily unavailable (retry in 35s)"
+
+    omni_err_zero = omni._breaker_open_error(0)
+    assert omni_err_zero.public_message == "[omnisub] temporarily unavailable; please retry shortly"
+
+    # Generic IntegrationError with circuit breaker message also formats safely without leaking details.
+    msg = _build_public_message(
+        "radarr",
+        "circuit breaker open (retry in 18s) http://secret.internal/api?apikey=123",
+        None,
+    )
+    assert msg == "[radarr] temporarily unavailable (retry in 18s)"
+    assert "secret.internal" not in msg
+    assert "123" not in msg
+
