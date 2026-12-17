@@ -56,6 +56,7 @@ export default {
         warning: "#dfbb77",
         danger: {
           DEFAULT: "#e3958f",
+          text: "#f0a9a3", // tinted danger text on nested dark surfaces (>= 4.5:1 AA)
           on: "#2a1614", // text sitting on a danger fill
         },
         info: "#96b6dd",

@@ -107,3 +107,113 @@ test("pill counts and service status subtext do not apply compounding text opaci
   assert.doesNotMatch(subtitlesSrc, /tabular-nums\s+opacity-(?:60|75)/);
   assert.doesNotMatch(chatWidgetsSrc, /<span className="opacity-85">· \{label\}<\/span>/);
 });
+
+test("danger.text token is synchronized across tailwind.config.js, DESIGN.md, and index.css", () => {
+  const expected = "#f0a9a3";
+  assert.equal(tailwindConfig.theme.extend.colors.danger.text, expected);
+
+  const designMd = fs.readFileSync(path.join(repoDir, "DESIGN.md"), "utf8");
+  assert.match(designMd, /dangerText:\s*"#f0a9a3"/);
+
+  const indexCss = fs.readFileSync(path.join(frontendDir, "src/index.css"), "utf8");
+  assert.match(indexCss, /--color-danger-text:\s*#f0a9a3;/);
+});
+
+test("nested bg-surface-2 danger controls, focused .field placeholders, MediaTracksWidget tags, and Subtitles redoMode rows meet WCAG 2.1 AA (>= 4.5:1)", () => {
+  const colors = tailwindConfig.theme.extend.colors;
+  const canvas = parseColor(colors.canvas);
+  const surface = composite(parseColor(colors.surface.DEFAULT), canvas);
+  const surface2OnSurface = composite(parseColor(colors.surface[2]), surface);
+  const fill3OnSurface = composite(parseColor(colors.fill[3]), surface);
+
+  const dangerRgb = parseColor(colors.danger.DEFAULT).slice(0, 3);
+  const dangerText = parseColor(colors.danger.text);
+  const label2 = parseColor(colors.label[2]);
+  const label3 = parseColor(colors.label[3]);
+  const positive = parseColor(colors.positive);
+
+  const tagRedNestedBg = composite([...dangerRgb, 0.14], surface2OnSurface);
+  const btnDestructiveTintedRestBg = composite([...dangerRgb, 0.12], surface2OnSurface);
+  const btnDestructiveTintedHoverBg = composite([...dangerRgb, 0.18], surface2OnSurface);
+  const btnDestructiveRestBg = composite([...dangerRgb, 0.16], surface2OnSurface);
+  const btnDestructiveHoverBg = composite([...dangerRgb, 0.22], surface2OnSurface);
+  const tagGrayNestedBg = composite(parseColor(colors.fill[2]), surface2OnSurface);
+  const tagGreenNestedBg = composite([...positive.slice(0, 3), 0.14], surface2OnSurface);
+
+  const tagRedNested = contrastRatio(dangerText, tagRedNestedBg);
+  const btnDestructiveTintedRest = contrastRatio(dangerText, btnDestructiveTintedRestBg);
+  const btnDestructiveTintedHover = contrastRatio(dangerText, btnDestructiveTintedHoverBg);
+  const btnDestructiveRest = contrastRatio(dangerText, btnDestructiveRestBg);
+  const btnDestructiveHover = contrastRatio(dangerText, btnDestructiveHoverBg);
+  const focusedFieldPlaceholder = contrastRatio(composite(label2, fill3OnSurface), fill3OnSurface);
+  const mediaTrackGray = contrastRatio(composite(label2, tagGrayNestedBg), tagGrayNestedBg);
+  const mediaTrackGreen = contrastRatio(positive, tagGreenNestedBg);
+  const redoModeTitle = contrastRatio(composite(label2, surface), surface);
+  const redoModeMeta = contrastRatio(composite(label3, surface), surface);
+
+  assert.ok(
+    tagRedNested >= 4.5 && Number(tagRedNested.toFixed(2)) >= 5.24,
+    `expected nested .tag-red >= 5.24, got ${tagRedNested.toFixed(2)}`,
+  );
+  assert.ok(
+    btnDestructiveTintedRest >= 4.5 && Number(btnDestructiveTintedRest.toFixed(2)) >= 5.43,
+    `expected nested .btn-destructive-tinted resting >= 5.43, got ${btnDestructiveTintedRest.toFixed(2)}`,
+  );
+  assert.ok(
+    btnDestructiveTintedHover >= 4.5 && Number(btnDestructiveTintedHover.toFixed(2)) >= 4.86,
+    `expected nested .btn-destructive-tinted hover >= 4.86, got ${btnDestructiveTintedHover.toFixed(2)}`,
+  );
+  assert.ok(
+    btnDestructiveRest >= 4.5,
+    `expected nested .btn-destructive resting >= 4.5, got ${btnDestructiveRest.toFixed(2)}`,
+  );
+  assert.ok(
+    btnDestructiveHover >= 4.5,
+    `expected nested .btn-destructive hover >= 4.5, got ${btnDestructiveHover.toFixed(2)}`,
+  );
+  assert.ok(
+    focusedFieldPlaceholder >= 4.5 && Number(focusedFieldPlaceholder.toFixed(2)) >= 5.04,
+    `expected focused .field placeholder >= 5.04, got ${focusedFieldPlaceholder.toFixed(2)}`,
+  );
+  assert.ok(
+    mediaTrackGray >= 4.5 && Number(mediaTrackGray.toFixed(2)) >= 4.7,
+    `expected MediaTracksWidget .tag-gray >= 4.70, got ${mediaTrackGray.toFixed(2)}`,
+  );
+  assert.ok(
+    mediaTrackGreen >= 4.5 && Number(mediaTrackGreen.toFixed(2)) >= 5.04,
+    `expected MediaTracksWidget .tag-green >= 5.04, got ${mediaTrackGreen.toFixed(2)}`,
+  );
+  assert.ok(
+    redoModeTitle >= 4.5 && Number(redoModeTitle.toFixed(2)) >= 7.11,
+    `expected Subtitles redoMode title >= 7.11, got ${redoModeTitle.toFixed(2)}`,
+  );
+  assert.ok(
+    redoModeMeta >= 4.5 && Number(redoModeMeta.toFixed(2)) >= 5.59,
+    `expected Subtitles redoMode label/note >= 5.59, got ${redoModeMeta.toFixed(2)}`,
+  );
+});
+
+test("nested danger controls, focused .field, MediaTracksWidget, and Subtitles redoMode rows avoid contrast regressions", () => {
+  const indexCss = fs.readFileSync(path.join(frontendDir, "src/index.css"), "utf8");
+  assert.match(indexCss, /\.btn-destructive\s*\{[^}]*text-danger-text/);
+  assert.match(indexCss, /\.btn-destructive-tinted\s*\{[^}]*text-danger-text/);
+  assert.match(indexCss, /\.tag-red\s*\{[^}]*text-danger-text/);
+  assert.match(indexCss, /\.field\s*\{[^}]*(?:focus:)?placeholder:text-label-2/);
+
+  const chatWidgetsSrc = fs.readFileSync(
+    path.join(frontendDir, "src/components/ChatWidgets.tsx"),
+    "utf8",
+  );
+  const mediaTracksStart = chatWidgetsSrc.indexOf("function MediaTracksWidget");
+  assert.ok(mediaTracksStart !== -1, "Expected MediaTracksWidget in ChatWidgets.tsx");
+  const nextFnStart = chatWidgetsSrc.indexOf("\nfunction ", mediaTracksStart + 1);
+  const mediaTracksBlock = chatWidgetsSrc.slice(
+    mediaTracksStart,
+    nextFnStart === -1 ? undefined : nextFnStart,
+  );
+  assert.doesNotMatch(mediaTracksBlock, /\bopacity-85\b/);
+
+  const subtitlesSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Subtitles.tsx"), "utf8");
+  assert.doesNotMatch(subtitlesSrc, /<li[^>]*opacity-60/);
+  assert.doesNotMatch(subtitlesSrc, /redoMode && !selectable[\s\S]{0,120}opacity-60/);
+});

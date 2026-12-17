@@ -1093,9 +1093,9 @@ function MediaTracksWidget({
                   <li key={`${track.language ?? "aud"}-${idx}`}>
                     <span className={`tag ${track.selected ? "tag-green" : "tag-gray"}`}>
                       <span>{localizeTrackLabel(track, "audio", t)}</span>
-                      {meta && <span className="font-mono opacity-85">{meta}</span>}
+                      {meta && <span className="font-mono">{meta}</span>}
                       {track.selected && (
-                        <span className="opacity-85">
+                        <span>
                           · {t("chat.widgets.selectedTrack", { defaultValue: "Active" })}
                         </span>
                       )}
@@ -1131,7 +1131,7 @@ function MediaTracksWidget({
                   <li key={`${track.language ?? "sub"}-${idx}`}>
                     <span className={`tag ${track.selected ? "tag-green" : "tag-gray"}`}>
                       <span>{localizeTrackLabel(track, "subtitle", t)}</span>
-                      {details && <span className="opacity-85">({details})</span>}
+                      {details && <span>({details})</span>}
                     </span>
                   </li>
                 );
