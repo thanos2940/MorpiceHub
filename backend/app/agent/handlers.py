@@ -116,19 +116,7 @@ async def _enrich_watchlist_items(raw_items: list[dict], *, limit: int = 25) -> 
         log.debug("Availability index unavailable while enriching watchlist: %s", exc)
         index = _AvailabilityIndex()
 
-    slice_items = raw_items[:limit]
-    titles_to_warm = [
-        str(it.get("title") or "")
-        for it in slice_items
-        if it.get("title") and not index.has(str(it.get("title")), it.get("year"), it.get("media_type"))
-    ]
-    if titles_to_warm and plex.configured:
-        try:
-            await warm_plex_lookups(titles_to_warm)
-        except Exception:  # noqa: BLE001
-            pass
-
-    enriched: list[dict] = []
+    normalized_items: list[dict[str, Any]] = []
     for raw in raw_items:
         title = str(raw.get("title") or "").strip()
         year = raw.get("year")
@@ -136,49 +124,85 @@ async def _enrich_watchlist_items(raw_items: list[dict], *, limit: int = 25) -> 
         if media_type == "series":
             media_type = "show"
         rating_key = str(raw.get("rating_key")) if raw.get("rating_key") else None
-
-        on_server = False
-        plex_url: str | None = None
-        thumb = raw.get("thumb")
-
-        if title:
-            try:
-                on_server = await is_media_available_on_server(
-                    title=title,
-                    year=year,
-                    media_type=media_type,
-                    index=index,
-                )
-            except Exception:  # noqa: BLE001
-                on_server = False
-
-            if not thumb:
-                meta = index.get_metadata(title, year, media_type)
-                thumb = meta.get("poster")
-
-            if on_server and plex.configured and settings.plex_machine_id:
-                try:
-                    plex_url = await _resolve_plex_url(title, year, media_type)
-                except Exception:  # noqa: BLE001
-                    plex_url = None
-
-        status_val = str(raw.get("status") or ("available" if on_server else "watchlisted"))
-        if on_server and status_val in {"watchlisted", "pending"}:
-            status_val = "available"
-
-        enriched.append(
+        normalized_items.append(
             {
-                "title": title or "Unknown",
+                "title": title,
                 "year": year,
                 "media_type": media_type,
                 "rating_key": rating_key,
-                "status": status_val,
-                "thumb": thumb,
-                "on_server": bool(on_server),
-                "plex_url": plex_url,
+                "thumb": raw.get("thumb"),
+                "raw_status": raw.get("status"),
             }
         )
-    return enriched
+
+    resolve_plex_urls = bool(plex.configured and settings.plex_machine_id)
+    if plex.configured:
+        titles_to_warm = [
+            item["title"]
+            for item in normalized_items
+            if item["title"]
+            and (
+                resolve_plex_urls
+                or not index.has(item["title"], item["year"], item["media_type"])
+            )
+        ]
+        if titles_to_warm:
+            try:
+                await warm_plex_lookups(titles_to_warm)
+            except Exception:  # noqa: BLE001
+                pass
+
+    sem = asyncio.Semaphore(6)
+
+    async def _enrich_one(item: dict[str, Any]) -> dict[str, Any]:
+        title = item["title"]
+        year = item["year"]
+        media_type = item["media_type"]
+        rating_key = item["rating_key"]
+        thumb = item["thumb"]
+        raw_status = item["raw_status"]
+
+        on_server = False
+        plex_url: str | None = None
+
+        if title:
+            async with sem:
+                try:
+                    on_server = await is_media_available_on_server(
+                        title=title,
+                        year=year,
+                        media_type=media_type,
+                        index=index,
+                    )
+                except Exception:  # noqa: BLE001
+                    on_server = False
+
+                if not thumb:
+                    meta = index.get_metadata(title, year, media_type)
+                    thumb = meta.get("poster")
+
+                if on_server and resolve_plex_urls:
+                    try:
+                        plex_url = await _resolve_plex_url(title, year, media_type)
+                    except Exception:  # noqa: BLE001
+                        plex_url = None
+
+        status_val = str(raw_status or ("available" if on_server else "watchlisted"))
+        if on_server and status_val in {"watchlisted", "pending"}:
+            status_val = "available"
+
+        return {
+            "title": title or "Unknown",
+            "year": year,
+            "media_type": media_type,
+            "rating_key": rating_key,
+            "status": status_val,
+            "thumb": thumb,
+            "on_server": bool(on_server),
+            "plex_url": plex_url,
+        }
+
+    return list(await asyncio.gather(*(_enrich_one(item) for item in normalized_items)))
 
 
 def _build_quota_watchlist_widget(
