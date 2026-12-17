@@ -480,6 +480,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const userDetachedRef = useRef(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  const landingScrollRef = useRef<HTMLDivElement>(null);
   const landingComposerRef = useRef<ChatComposerHandle>(null);
   const threadComposerRef = useRef<ChatComposerHandle>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -929,6 +930,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     nearBottomRef.current = true;
     savedScrollRef.current = 0;
     scrollRef.current?.scrollTo({ top: 0 });
+    landingScrollRef.current?.scrollTo({ top: 0 });
+    setAtTop(true);
   }, [abortRequest, cancelScheduledTextFlush]);
 
   const ensureChatHistoryEntry = useCallback(() => {
@@ -1746,6 +1749,12 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   }, []);
   const handleLandingBlur = useCallback(() => {
     scrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+    landingScrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+  }, []);
+  const handleLandingContextScroll = useCallback((event: React.UIEvent<HTMLDivElement>) => {
+    if (!activeRef.current) return;
+    const nextAtTop = event.currentTarget.scrollTop < 4;
+    setAtTop((prev) => (prev === nextAtTop ? prev : nextAtTop));
   }, []);
   const handleComposerSubmit = useCallback(
     (text: string) => {
@@ -1883,97 +1892,121 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        className="min-h-0 flex-1 touch-pan-y overflow-y-auto overflow-x-hidden overscroll-contain [-webkit-overflow-scrolling:touch]"
-        style={
+        className={
           !loadingConversation && messages.length === 0
-            ? { paddingBottom: "var(--tabbar-space)" }
-            : undefined
+            ? "flex min-h-0 flex-1 flex-col overflow-hidden sm:touch-pan-y sm:overflow-y-auto sm:overflow-x-hidden sm:overscroll-contain sm:[-webkit-overflow-scrolling:touch]"
+            : "min-h-0 flex-1 touch-pan-y overflow-y-auto overflow-x-hidden overscroll-contain [-webkit-overflow-scrolling:touch]"
         }
       >
-        <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col px-5 pb-6 pt-2 sm:px-6 lg:px-8">
+        <div
+          className={
+            !loadingConversation && messages.length === 0
+              ? "flex min-h-0 flex-1 flex-col sm:mx-auto sm:min-h-full sm:w-full sm:max-w-3xl sm:flex-none sm:justify-center sm:gap-7 sm:px-6 sm:pb-6 sm:pt-4 lg:px-8"
+              : "mx-auto flex min-h-full w-full max-w-3xl flex-col px-5 pb-6 pt-2 sm:px-6 lg:px-8"
+          }
+        >
           {loadingConversation ? (
             <ChatThreadSkeleton />
           ) : messages.length === 0 ? (
-            <div className="stagger flex flex-1 flex-col justify-center gap-7 pb-6 pt-4">
-              <div>
-                <p className="text-body text-label-2">{greeting}</p>
-                <h2 className="headline-gradient mt-1.5 text-large font-bold md:text-[calc(44px*var(--dt,1))]">
-                  {t("home.question")}
-                </h2>
-              </div>
+            <>
+              <div
+                ref={landingScrollRef}
+                onScroll={handleLandingContextScroll}
+                className="min-h-0 flex-1 touch-pan-y overflow-y-auto overflow-x-hidden overscroll-contain [-webkit-overflow-scrolling:touch] sm:flex-none sm:overflow-visible"
+              >
+                <div className="stagger mx-auto flex w-full max-w-3xl flex-col gap-3.5 px-4 pb-4 pt-1.5 sm:gap-7 sm:px-0 sm:pb-0 sm:pt-0">
+                  <div className="px-0.5">
+                    <p className="text-subhead text-label-2 sm:text-body">{greeting}</p>
+                    <h2 className="headline-gradient mt-1 text-[calc(31px*var(--dt,1))] font-bold leading-[1.15] tracking-[-0.026em] sm:mt-1.5 sm:text-large md:text-[calc(44px*var(--dt,1))]">
+                      {t("home.question")}
+                    </h2>
+                  </div>
 
-              {/* What is happening right now, if anything — small, and only
-                  when there is something to say. */}
-              {activeSession || activeDownloads.length > 0 ? (
-                <StatusCard
-                  session={activeSession}
-                  downloads={activeDownloads}
-                  lang={lang}
-                  onAsk={(prompt, stream) => {
-                    if (stream) {
-                      userDetachedRef.current = false;
-                      setAttachedStream(stream);
-                    }
-                    void send(prompt, stream ?? undefined);
-                  }}
-                />
-              ) : (
-                <p className="flex items-center gap-2 text-subhead text-label-2">
-                  <span className="h-[7px] w-[7px] rounded-full bg-positive" />
-                  {t("home.readyToHelp", {
-                    defaultValue: lang === "el" ? "Έτοιμος να βοηθήσω" : "Ready to help",
-                  })}
-                </p>
-              )}
-
-              {(ownerReply || checkup) && (
-                <div className="flex flex-col gap-3">
-                  {ownerReply && (
-                    <div className="rounded-[22px] bg-surface p-4 shadow-[inset_0_0_0_1px_rgb(255_255_255/0.08)] backdrop-blur-xl">
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="flex min-w-0 items-start gap-3">
-                          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent/[0.15] text-accent-text">
-                            <SparklesIcon className="h-[18px] w-[18px]" />
-                          </span>
-                          <div className="min-w-0">
-                            <p className="text-subhead font-semibold text-label">
-                              {t("home.ownerReplyTitle", { owner: ownerName })}
-                            </p>
-                            {ownerReply.summary && (
-                              <p className="mt-0.5 line-clamp-1 text-footnote text-label-3">
-                                {ownerReply.summary}
-                              </p>
-                            )}
-                            <p className="mt-1.5 text-subhead text-label-2">
-                              {ownerReply.admin_reply}
-                            </p>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            dismissReplyStorage(ownerReply);
-                            setOwnerReply(null);
-                          }}
-                          aria-label={t("home.dismiss")}
-                          className="-mr-2 -mt-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-colors hover:bg-fill-2 hover:text-label"
-                        >
-                          <XIcon className="h-4 w-4" />
-                        </button>
-                      </div>
-                    </div>
+                  {/* What is happening right now, if anything — small, and only
+                      when there is something to say. */}
+                  {activeSession || activeDownloads.length > 0 ? (
+                    <StatusCard
+                      session={activeSession}
+                      downloads={activeDownloads}
+                      lang={lang}
+                      onAsk={(prompt, stream) => {
+                        if (stream) {
+                          userDetachedRef.current = false;
+                          setAttachedStream(stream);
+                        }
+                        void send(prompt, stream ?? undefined);
+                      }}
+                    />
+                  ) : (
+                    <p className="flex items-center gap-2 text-subhead text-label-2">
+                      <span className="h-[7px] w-[7px] rounded-full bg-positive" />
+                      {t("home.readyToHelp", {
+                        defaultValue: lang === "el" ? "Έτοιμος να βοηθήσω" : "Ready to help",
+                      })}
+                    </p>
                   )}
 
-                  {checkup && (
-                    <div className="rounded-[22px] bg-surface p-4 shadow-[inset_0_0_0_1px_rgb(255_255_255/0.08)] backdrop-blur-xl">
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="flex min-w-0 flex-1 items-start gap-3">
-                          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-warning/[0.15] text-warning">
-                            <LightbulbIcon className="h-[18px] w-[18px]" />
-                          </span>
-                          <div className="min-w-0 flex-1">
-                            <span className="tag tag-amber mb-1.5">{t("home.checkup.badge")}</span>
-                            <p className="text-subhead font-semibold text-label">
+                  {(ownerReply || checkup) && (
+                    <div className="flex flex-col gap-3">
+                      {ownerReply && (
+                        <div className="rounded-[22px] bg-surface p-3.5 shadow-[inset_0_0_0_1px_rgb(255_255_255/0.08)] backdrop-blur-xl sm:p-4">
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="flex min-w-0 items-start gap-3">
+                              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent/[0.15] text-accent-text">
+                                <SparklesIcon className="h-[18px] w-[18px]" />
+                              </span>
+                              <div className="min-w-0">
+                                <p className="text-subhead font-semibold text-label">
+                                  {t("home.ownerReplyTitle", { owner: ownerName })}
+                                </p>
+                                {ownerReply.summary && (
+                                  <p className="mt-0.5 line-clamp-1 text-footnote text-label-3">
+                                    {ownerReply.summary}
+                                  </p>
+                                )}
+                                <p className="mt-1.5 text-subhead text-label-2">
+                                  {ownerReply.admin_reply}
+                                </p>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                dismissReplyStorage(ownerReply);
+                                setOwnerReply(null);
+                              }}
+                              aria-label={t("home.dismiss")}
+                              className="-mr-2 -mt-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-colors hover:bg-fill-2 hover:text-label"
+                            >
+                              <XIcon className="h-4 w-4" />
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {checkup && (
+                        <div className="rounded-[22px] bg-surface p-3.5 shadow-[inset_0_0_0_1px_rgb(255_255_255/0.08)] backdrop-blur-xl sm:p-4">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-warning/[0.15] text-warning">
+                                <LightbulbIcon className="h-[18px] w-[18px]" />
+                              </span>
+                              <span className="tag tag-amber">{t("home.checkup.badge")}</span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                dismissCheckupStorage(checkup);
+                                setCheckup(null);
+                              }}
+                              aria-label={t("home.dismiss")}
+                              className="-mr-2 -mt-1 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-colors hover:bg-fill-2 hover:text-label"
+                            >
+                              <XIcon className="h-4 w-4" />
+                            </button>
+                          </div>
+                          <div className="mt-2 min-w-0 sm:mt-2.5">
+                            <p className="text-subhead font-semibold leading-snug text-label">
                               {t(`home.checkup.${checkup.kind}Title`, {
                                 device: checkup.device,
                                 count: checkup.count,
@@ -1982,7 +2015,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                                 codec: checkup.codec ?? "DTS",
                               })}
                             </p>
-                            <p className="mt-1 text-footnote text-label-2">
+                            <p className="mt-1 text-footnote leading-[1.42] text-label-2">
                               {t(`home.checkup.${checkup.kind}Blurb`, {
                                 device: checkup.device,
                                 count: checkup.count,
@@ -1993,64 +2026,63 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                             </p>
                             <Link
                               to={`/guides/${checkup.guide_id}`}
-                              className="btn btn-sm btn-tinted mt-3 inline-flex min-w-0 max-w-full gap-1"
+                              className="btn btn-tinted mt-2.5 flex min-h-[44px] w-full items-center justify-center gap-1 px-4 py-2 text-footnote sm:mt-3 sm:inline-flex sm:w-auto sm:text-subhead"
                             >
                               <span className="min-w-0">{t("home.checkup.openGuide")}</span>
                               <ChevronRight className="h-3.5 w-3.5 shrink-0" />
                             </Link>
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            dismissCheckupStorage(checkup);
-                            setCheckup(null);
-                          }}
-                          aria-label={t("home.dismiss")}
-                          className="-mr-2 -mt-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-colors hover:bg-fill-2 hover:text-label"
-                        >
-                          <XIcon className="h-4 w-4" />
-                        </button>
-                      </div>
+                      )}
                     </div>
                   )}
-                </div>
-              )}
 
-              <div className="flex flex-col gap-4">
-                <ImageAttachmentPreview
-                  image={pendingImage}
-                  error={imageError}
-                  onRemove={handleRemovePendingImage}
-                  onDismissError={handleDismissImageError}
-                  lang={lang}
-                />
-                <ChatComposer
-                  ref={landingComposerRef}
-                  variant="landing"
-                  hasPendingImage={Boolean(pendingImage)}
-                  onAttachImageClick={handleAttachImageClick}
-                  onPaste={handlePaste}
-                  onSubmit={handleComposerSubmit}
-                  onBlur={handleLandingBlur}
-                  lang={lang}
-                />
-
-                <div className="flex flex-wrap gap-2.5">
-                  {quickAsks.map(({ key, label, prompt, stream }) => (
-                    <button
-                      key={key}
-                      type="button"
-                      onClick={() => void send(prompt, stream ? (activeSession ?? undefined) : undefined)}
-                      className="min-h-[44px] rounded-full bg-surface-2 px-4 py-2.5 text-subhead font-medium text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.12),inset_0_0_0_1px_rgb(255_255_255/0.08)] backdrop-blur-md transition-[transform,background-color] duration-500 ease-spring hover:bg-surface-3 active:scale-95"
-                    >
-                      {label}
-                    </button>
-                  ))}
+                  <PWAInstallBanner />
                 </div>
-                <PWAInstallBanner />
               </div>
-            </div>
+
+              <div
+                className="relative z-10 shrink-0 touch-none select-none overscroll-none bg-canvas/95 px-4 pt-2 sm:static sm:z-auto sm:touch-auto sm:select-auto sm:bg-transparent sm:px-0 sm:pt-0"
+                style={{ paddingBottom: "max(var(--tabbar-space), 12px)" }}
+              >
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-x-0 -top-7 h-7 bg-gradient-to-t from-canvas/95 to-transparent sm:hidden"
+                />
+                <div className="mx-auto flex w-full max-w-3xl flex-col gap-2.5 sm:gap-4">
+                  <ImageAttachmentPreview
+                    image={pendingImage}
+                    error={imageError}
+                    onRemove={handleRemovePendingImage}
+                    onDismissError={handleDismissImageError}
+                    lang={lang}
+                  />
+                  <ChatComposer
+                    ref={landingComposerRef}
+                    variant="landing"
+                    hasPendingImage={Boolean(pendingImage)}
+                    onAttachImageClick={handleAttachImageClick}
+                    onPaste={handlePaste}
+                    onSubmit={handleComposerSubmit}
+                    onBlur={handleLandingBlur}
+                    lang={lang}
+                  />
+
+                  <div className="flex flex-wrap items-center justify-center gap-2 sm:justify-start sm:gap-2.5">
+                    {quickAsks.map(({ key, label, prompt, stream }) => (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => void send(prompt, stream ? (activeSession ?? undefined) : undefined)}
+                        className="min-h-[44px] min-w-[44px] whitespace-nowrap rounded-full bg-surface-2 px-3.5 py-2 text-footnote font-medium text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.12),inset_0_0_0_1px_rgb(255_255_255/0.08)] backdrop-blur-md transition-[transform,background-color] duration-500 ease-spring hover:bg-surface-3 active:scale-95 sm:px-4 sm:py-2.5 sm:text-subhead"
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </>
           ) : (
             <div
               role="log"
@@ -2302,7 +2334,7 @@ export const ChatComposer = memo(
               placeholder={t("home.placeholder")}
               enterKeyHint="send"
               aria-label={t("home.question")}
-              className={`max-h-[160px] min-h-[44px] min-w-0 flex-1 resize-none select-text bg-transparent py-2.5 text-body text-label outline-none placeholder:text-label-3 ${
+              className={`max-h-[160px] min-h-[44px] min-w-0 flex-1 resize-none select-text bg-transparent py-[11px] text-callout text-label outline-none placeholder:text-label-3 sm:py-2.5 sm:text-body ${
                 textareaOverflow
                   ? "touch-pan-y overflow-y-auto overscroll-contain"
                   : "overflow-y-hidden overscroll-none"
@@ -2754,7 +2786,7 @@ function StatusCard({
                 session,
               )
             }
-            className={`btn btn-sm shrink-0 ${struggling ? "btn-filled" : "btn-gray"}`}
+            className={`btn min-h-[44px] min-w-[44px] shrink-0 px-4 py-2 text-subhead ${struggling ? "btn-filled" : "btn-gray"}`}
           >
             {struggling && (
               <span
@@ -2767,7 +2799,7 @@ function StatusCard({
         </div>
       )}
 
-      {session && lead && <div className="ml-[66px] h-px bg-sep sm:ml-[68px]" />}
+      {session && lead && <div className="mx-4 h-px bg-sep sm:ml-[68px] sm:mr-0" />}
 
       {lead && (
         <button
@@ -2789,15 +2821,15 @@ function StatusCard({
                   }),
             )
           }
-          className={`row-press flex w-full flex-col gap-1.5 py-3.5 pr-4 text-left sm:pr-5 ${session ? "pl-[66px] sm:pl-[68px]" : "pl-4 sm:pl-5"}`}
+          className={`row-press flex min-h-[44px] w-full flex-col justify-center gap-1.5 px-4 py-3 text-left sm:pr-5 ${session ? "sm:pl-[68px]" : "sm:pl-5"}`}
         >
-          <span className="flex w-full items-baseline justify-between gap-3 text-footnote">
-            <span className="min-w-0 truncate text-label">
+          <span className="flex w-full flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 text-footnote">
+            <span className="min-w-0 break-words text-label">
               {downloads.length === 1
                 ? getCleanMediaTitle(lead)
                 : t("now.downloadingMany", { count: downloads.length })}
             </span>
-            <span className={`shrink-0 tabular-nums ${stuckCount > 0 ? "text-warning" : "text-label-2"}`}>
+            <span className={`tabular-nums ${stuckCount > 0 ? "text-warning" : "text-label-2"}`}>
               {stuckCount > 0
                 ? stuckCount === 1
                   ? t("now.stuckOne")
