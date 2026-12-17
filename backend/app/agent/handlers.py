@@ -2655,22 +2655,31 @@ def _format_download_message(
 ) -> str:
     if is_ok:
         if resolved_type == "show" and season is not None and episode is not None:
-            return (
+            base_msg = (
                 f"Ξεκίνησε νέα αναζήτηση για το «{title}» (S{season:02d}E{episode:02d})."
                 if el
                 else f"Started a new search for {title} (S{season:02d}E{episode:02d})."
             )
-        if resolved_type == "show" and season is not None:
-            return (
+        elif resolved_type == "show" and season is not None:
+            base_msg = (
                 f"Ξεκίνησε νέα αναζήτηση για το «{title}» (σεζόν {season})."
                 if el
                 else f"Started a new search for {title} (season {season})."
             )
-        return (
-            f"Ξεκίνησε νέα αναζήτηση για το «{title}»."
-            if el
-            else f"Started a new search for {title}."
-        )
+        else:
+            base_msg = (
+                f"Ξεκίνησε νέα αναζήτηση για το «{title}»."
+                if el
+                else f"Started a new search for {title}."
+            )
+        warning = res.get("warning")
+        if warning:
+            return (
+                f"{base_msg} Προειδοποίηση: {warning}"
+                if el
+                else f"{base_msg} Warning: {warning}"
+            )
+        return base_msg
     if res.get("not_in_library"):
         return (
             f"Το «{title}» δεν υπάρχει ακόμα στη βιβλιοθήκη του server — "
@@ -2719,9 +2728,9 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
             short_circuit_not_in_library=False,
             audit_backend=service,
             record_error_audit=False,
-            use_is_complete_for_shows=False,
+            use_is_complete_for_shows=True,
             include_empty_show_detail_fields=True,
-            clear_caches=False,
+            clear_caches=True,
             catch_commit_errors=False,
         )
 
@@ -2745,6 +2754,8 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
         res = outcome["res"]
         is_ok = outcome["is_ok"]
         has_file = outcome["has_file"]
+        is_complete = bool(outcome.get("is_complete", has_file))
+        monitored_val = bool(res["monitored"]) if "monitored" in res else bool(is_ok)
         already_existed = outcome["already_existed"]
         search_fired = bool(res.get("search_initiated", True)) and is_ok
         resolved_title = outcome["resolved_title"]
@@ -2772,6 +2783,7 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
             "title": resolved_title,
             "year": res.get("year"),
             "has_file": has_file,
+            "is_complete": is_complete,
             "search_initiated": search_fired,
             "not_in_library": bool(res.get("not_in_library")),
             "message": localized_msg,
@@ -2780,9 +2792,13 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
             "already_present": already_existed,
             "search_fired": search_fired,
             "command_name": cmd_name if is_ok else None,
-            "monitored": bool(is_ok),
+            "monitored": monitored_val,
             "error_diagnosis": err_diag,
         }
+        if res.get("warning"):
+            out["warning"] = res["warning"]
+        if res.get("diagnostic"):
+            out["diagnostic"] = res["diagnostic"]
         if resolved_type != "movie":
             out["season"] = season
             out["episode"] = episode

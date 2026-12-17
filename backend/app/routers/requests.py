@@ -58,6 +58,7 @@ from app.media_requests import (
     build_availability_index,
     dispatch_arr_auto_search,
     is_media_available_on_server,
+    is_media_complete_on_server,
     remove_watchlist_request,
     submit_watchlist_request,
     warm_plex_lookups,
@@ -761,7 +762,7 @@ async def get_my_requests(
         elif audit.result == "rejected":
             status_val = "cancelled"
         else:
-            # Check if already available/downloaded on server
+            # Check if already available/downloaded on server (playable file)
             is_available = await is_media_available_on_server(
                 title=audit.title,
                 year=parsed_year,
@@ -770,7 +771,20 @@ async def get_my_requests(
                 tmdb_id=parsed_tmdb_id,
                 tvdb_id=parsed_tvdb_id,
             )
-            if not is_show and (is_available or audit.result == "completed"):
+            is_complete = (
+                await is_media_complete_on_server(
+                    title=audit.title,
+                    year=parsed_year,
+                    media_type=audit.media_type,
+                    index=availability,
+                    season=parsed_season,
+                    tmdb_id=parsed_tmdb_id,
+                    tvdb_id=parsed_tvdb_id,
+                )
+                if is_show
+                else is_available
+            )
+            if not is_show and (is_complete or audit.result == "completed"):
                 status_val = "completed"
                 progress_val = 100.0
                 if audit.result != "completed":
@@ -814,7 +828,7 @@ async def get_my_requests(
                             status_val = "queued"
                         progress_val = _progress(matched_queue)
                         eta_val = matched_queue.get("timeleft")
-                    elif is_available or audit.result == "completed":
+                    elif is_complete or audit.result == "completed":
                         status_val = "completed"
                         progress_val = 100.0
                         if audit.result != "completed":
@@ -1001,6 +1015,16 @@ async def get_my_requests(
             media_type=wl_type,
         )
         wl_is_show = (wl_type or "").strip().lower() in {"show", "series"}
+        is_wl_complete = (
+            await is_media_complete_on_server(
+                title=wl_title,
+                year=wl_year,
+                media_type=wl_type,
+                index=availability,
+            )
+            if wl_is_show
+            else is_wl_available
+        )
         wl_queue = _match_queue_record(
             wl_title,
             wl_type,
@@ -1010,7 +1034,7 @@ async def get_my_requests(
         wl_stuck_info: dict[str, Any] | None = None
         wl_eta: str | None = None
         wl_progress = 0.0
-        if not wl_is_show and is_wl_available:
+        if not wl_is_show and is_wl_complete:
             wl_status = "completed"
             wl_progress = 100.0
         elif wl_queue:
@@ -1023,7 +1047,7 @@ async def get_my_requests(
                 wl_status = "queued"
             wl_progress = _progress(wl_queue)
             wl_eta = wl_queue.get("timeleft")
-        elif is_wl_available:
+        elif is_wl_complete:
             wl_status = "completed"
             wl_progress = 100.0
         else:
@@ -1164,7 +1188,7 @@ async def create_request(
             plex_token=plex_token,
             year=payload.year,
             thumb=payload.thumb,
-            availability_checker=is_media_available_on_server,
+            availability_checker=is_media_complete_on_server,
             record_error_audit=False,
             detail_note="Added to Plex Watchlist",
             refresh_audit=True,
@@ -1533,29 +1557,25 @@ async def cancel_request(
                 "message": "Already cancelled",
             }
 
-        # Check if already completed/available on the server
-        is_avail = await is_media_available_on_server(
-            title=audit.title,
-            media_type=audit.media_type,
-        )
-        if is_avail or audit.result in {"approved", "completed"}:
-            if audit.result != "completed":
-                audit.result = "completed"
-                session.add(audit)
-                session.commit()
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cannot cancel an already completed request.",
-            )
-
-        # 1. Remove from Plex Watchlist if external_id is available
-        if audit.external_id and plex_token:
+        # Parse optional metadata (season, year, external IDs) from audit.detail
+        parsed_year: int | None = None
+        parsed_season: int | None = None
+        parsed_tmdb_id: int | None = None
+        parsed_tvdb_id: int | None = None
+        if audit.detail:
             try:
-                await plex_discover.remove_from_watchlist(audit.external_id, plex_token)
-            except Exception as exc:
-                log.warning("Could not remove %s from watchlist: %s", audit.external_id, exc)
+                detail_data = json.loads(audit.detail)
+                if isinstance(detail_data, dict):
+                    parsed_year = detail_data.get("year")
+                    parsed_season = detail_data.get("season")
+                    parsed_tmdb_id = detail_data.get("tmdb_id")
+                    parsed_tvdb_id = detail_data.get("tvdb_id")
+            except (ValueError, TypeError):
+                pass
 
-        # 2. Check Radarr queue to remove if owned by user
+        # Inspect active Radarr / Sonarr queues BEFORE rejecting cancellation
+        # so partial TV shows with active downloads can always be cancelled.
+        matching_radarr_queue: list[dict[str, Any]] = []
         if radarr.configured and audit.media_type in {"movie", None}:
             try:
                 user_tags = await radarr.get_user_tag_ids(username)
@@ -1565,13 +1585,12 @@ async def cancel_request(
                     tags = set(movie.get("tags") or [])
                     if is_admin or bool(user_tags & tags):
                         if _matches_title(audit.title, movie.get("title") or ""):
-                            if queue_id := r.get("id"):
-                                await _delete_arr_queue_item(radarr, queue_id, r)
+                            matching_radarr_queue.append(r)
             except Exception as exc:
-                log.warning("Could not remove from Radarr queue: %s", exc)
+                log.warning("Could not inspect Radarr queue: %s", exc)
 
-        # 3. Check Sonarr queue to remove if owned by user
-        if sonarr.configured and audit.media_type in {"show", None}:
+        matching_sonarr_queue: list[dict[str, Any]] = []
+        if sonarr.configured and audit.media_type in {"show", "series", None}:
             try:
                 user_tags = await sonarr.get_user_tag_ids(username)
                 queue = await sonarr.get_queue()
@@ -1580,8 +1599,61 @@ async def cancel_request(
                     tags = set(series.get("tags") or [])
                     if is_admin or bool(user_tags & tags):
                         if _matches_title(audit.title, series.get("title") or ""):
-                            if queue_id := s.get("id"):
-                                await _delete_arr_queue_item(sonarr, queue_id, s)
+                            matching_sonarr_queue.append(s)
+            except Exception as exc:
+                log.warning("Could not inspect Sonarr queue: %s", exc)
+
+        has_active_queue = bool(matching_radarr_queue or matching_sonarr_queue)
+
+        # Reject only when no active queue download exists and the item/season is complete
+        if not has_active_queue:
+            if audit.result in {"approved", "completed"}:
+                if audit.result != "completed":
+                    audit.result = "completed"
+                    session.add(audit)
+                    session.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Cannot cancel an already completed request.",
+                )
+            is_complete = await is_media_complete_on_server(
+                title=audit.title,
+                year=parsed_year,
+                media_type=audit.media_type,
+                season=parsed_season,
+                tmdb_id=parsed_tmdb_id,
+                tvdb_id=parsed_tvdb_id,
+            )
+            if is_complete:
+                if audit.result != "completed":
+                    audit.result = "completed"
+                    session.add(audit)
+                    session.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Cannot cancel an already completed request.",
+                )
+
+        # 1. Remove from Plex Watchlist if external_id is available
+        if audit.external_id and plex_token:
+            try:
+                await plex_discover.remove_from_watchlist(audit.external_id, plex_token)
+            except Exception as exc:
+                log.warning("Could not remove %s from watchlist: %s", audit.external_id, exc)
+
+        # 2. Remove matching Radarr queue items
+        for r in matching_radarr_queue:
+            try:
+                if queue_id := r.get("id"):
+                    await _delete_arr_queue_item(radarr, queue_id, r)
+            except Exception as exc:
+                log.warning("Could not remove from Radarr queue: %s", exc)
+
+        # 3. Remove matching Sonarr queue items
+        for s in matching_sonarr_queue:
+            try:
+                if queue_id := s.get("id"):
+                    await _delete_arr_queue_item(sonarr, queue_id, s)
             except Exception as exc:
                 log.warning("Could not remove from Sonarr queue: %s", exc)
 

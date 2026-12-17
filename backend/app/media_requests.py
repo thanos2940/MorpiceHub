@@ -220,6 +220,32 @@ def _season_missing_and_monitored(library_item: dict[str, Any], season: int | No
 # ---------------------------------------------------------------------------
 
 
+def _stats_complete(
+    stats: dict[str, Any] | None,
+    *,
+    fallback: bool | None = None,
+) -> bool | None:
+    """Compute Sonarr completeness from a series or season `statistics` payload.
+
+    Returns True when `episodeCount` (or `totalEpisodeCount`) is > 0 and
+    `episodeFileCount >= total`. When neither total key is present in `stats`
+    (e.g. minimal fixtures), falls back to `episodeFileCount > 0` or `fallback`.
+    """
+    if not isinstance(stats, dict):
+        return fallback
+    has_total = (
+        stats.get("episodeCount") is not None
+        or stats.get("totalEpisodeCount") is not None
+    )
+    ep_files = int(stats.get("episodeFileCount") or 0)
+    if has_total:
+        ep_total = int(stats.get("episodeCount") or stats.get("totalEpisodeCount") or 0)
+        return ep_total > 0 and ep_files >= ep_total
+    if "episodeFileCount" in stats:
+        return ep_files > 0
+    return fallback
+
+
 class _AvailabilityIndex:
     """Titles the server already holds a playable file for, indexed by word.
 
@@ -230,12 +256,24 @@ class _AvailabilityIndex:
     which rows it is asked about.
     """
 
-    __slots__ = ("_by_tmdb", "_by_tvdb", "_by_word", "_meta", "_rows", "_seasons", "degraded")
+    __slots__ = (
+        "_by_tmdb",
+        "_by_tvdb",
+        "_by_word",
+        "_complete",
+        "_meta",
+        "_rows",
+        "_season_complete",
+        "_seasons",
+        "degraded",
+    )
 
     def __init__(self) -> None:
         self._rows: list[tuple[str, int | None, str, bool, bool | None]] = []
         self._meta: list[dict[str, Any]] = []
         self._seasons: list[dict[int, bool]] = []
+        self._complete: list[bool] = []
+        self._season_complete: list[dict[int, bool]] = []
         self._by_word: dict[str, list[int]] = {}
         self._by_tmdb: dict[int, list[int]] = {}
         self._by_tvdb: dict[int, list[int]] = {}
@@ -253,6 +291,7 @@ class _AvailabilityIndex:
         tvdb_id: int | None = None,
         poster: str | None = None,
         seasons: list[dict[str, Any]] | dict[int, bool] | None = None,
+        is_complete: bool | None = None,
     ) -> None:
         tokens = _title_tokens(title)
         if not tokens:
@@ -266,7 +305,9 @@ class _AvailabilityIndex:
                 "poster": poster,
             }
         )
+        self._complete.append(bool(has_file) if is_complete is None else bool(is_complete))
         season_map: dict[int, bool] = {}
+        season_complete_map: dict[int, bool] = {}
         if isinstance(seasons, dict):
             for k, v in seasons.items():
                 if k is not None and v is not None:
@@ -285,7 +326,15 @@ class _AvailabilityIndex:
                         season_map[int(s_num)] = bool(s_mon)
                     except (TypeError, ValueError):
                         pass
+                if s_num is not None and isinstance(s.get("statistics"), dict):
+                    s_comp = _stats_complete(s.get("statistics"))
+                    if s_comp is not None:
+                        try:
+                            season_complete_map[int(s_num)] = bool(s_comp)
+                        except (TypeError, ValueError):
+                            pass
         self._seasons.append(season_map)
+        self._season_complete.append(season_complete_map)
 
         for word in set(tokens):
             self._by_word.setdefault(word, []).append(position)
@@ -328,6 +377,53 @@ class _AvailabilityIndex:
                 return self._seasons[position][season_num]
         cand_mon = self._rows[position][4]
         return bool(cand_mon) if cand_mon is not None else None
+
+    def _complete_for_position(self, position: int, season: int | None) -> bool:
+        if season is not None:
+            try:
+                season_num = int(season)
+            except (TypeError, ValueError):
+                season_num = None
+            if season_num is not None and season_num in self._season_complete[position]:
+                return self._season_complete[position][season_num]
+        return self._complete[position]
+
+    def is_complete(
+        self,
+        title: str,
+        year: int | None = None,
+        media_type: str | None = None,
+        *,
+        season: int | None = None,
+        tmdb_id: int | None = None,
+        tvdb_id: int | None = None,
+    ) -> bool:
+        id_positions = self._positions_by_id(
+            tmdb_id=tmdb_id, tvdb_id=tvdb_id, media_type=media_type
+        )
+        if id_positions:
+            return any(self._complete_for_position(pos, season) for pos in id_positions)
+
+        if not title:
+            return False
+        checked: set[int] = set()
+        norm_query = _normalize_title(title)
+        first_match: bool | None = None
+        for word in set(_title_tokens(title)):
+            for position in self._by_word.get(word, ()):
+                if position in checked:
+                    continue
+                checked.add(position)
+                cand_title, cand_year, cand_type, _, _ = self._rows[position]
+                if not _type_matches(media_type, cand_type):
+                    continue
+                if year and cand_year and abs(cand_year - year) > 1:
+                    continue
+                if _normalize_title(cand_title) == norm_query:
+                    return self._complete_for_position(position, season)
+                if first_match is None and _matches_title(title, cand_title):
+                    first_match = self._complete_for_position(position, season)
+        return bool(first_match)
 
     def _match(
         self,
@@ -556,6 +652,7 @@ async def build_availability_index() -> _AvailabilityIndex:
     for show in series:
         stats = show.get("statistics") or {}
         has_file = (stats.get("episodeFileCount") or 0) > 0 or bool(show.get("hasFile"))
+        show_complete = _stats_complete(stats, fallback=has_file)
         index.add(
             show.get("title") or "",
             show.get("year"),
@@ -565,6 +662,7 @@ async def build_availability_index() -> _AvailabilityIndex:
             tvdb_id=show.get("tvdbId"),
             poster=_arr_poster(show),
             seasons=show.get("seasons"),
+            is_complete=bool(show_complete),
         )
 
     if not degraded:
@@ -655,6 +753,69 @@ async def is_media_available_on_server(
         title, year, media_type, tmdb_id=tmdb_id, tvdb_id=tvdb_id
     ):
         return True
+
+    if not title:
+        return False
+
+    return await _plex_has_title(title, year, media_type)
+
+
+async def is_media_complete_on_server(
+    title: str,
+    year: int | None = None,
+    media_type: str | None = None,
+    index: _AvailabilityIndex | None = None,
+    *,
+    season: int | None = None,
+    tmdb_id: int | None = None,
+    tvdb_id: int | None = None,
+) -> bool:
+    """Whether the server holds the complete requested media.
+
+    Movies remain binary (`has_file == is_complete`). For TV shows already
+    present in the Sonarr availability index, an incomplete show (or season)
+    returns False without falling back to `_plex_has_title`, because Plex
+    reports a title match even when only partial episodes exist on disk.
+    """
+    if not title and tmdb_id is None and tvdb_id is None:
+        return False
+
+    is_show = (media_type or "").strip().lower() in {"show", "series"}
+    if media_type is not None and not is_show:
+        return await is_media_available_on_server(
+            title=title,
+            year=year,
+            media_type=media_type,
+            index=index,
+            tmdb_id=tmdb_id,
+            tvdb_id=tvdb_id,
+        )
+
+    if index is None:
+        try:
+            index = await build_availability_index()
+        except Exception as exc:
+            log.warning("Availability index unavailable, falling back to Plex: %s", exc)
+            index = None
+
+    if index is not None:
+        if index.is_complete(
+            title,
+            year,
+            media_type,
+            season=season,
+            tmdb_id=tmdb_id,
+            tvdb_id=tvdb_id,
+        ):
+            return True
+        if index.in_library(
+            title,
+            year,
+            "show",
+            tmdb_id=tmdb_id,
+            tvdb_id=tvdb_id,
+        ):
+            return False
 
     if not title:
         return False
@@ -1108,6 +1269,7 @@ async def dispatch_arr_auto_search(
         "res": res,
         "is_ok": is_ok,
         "has_file": has_file,
+        "is_complete": is_complete,
         "already_existed": bool(res.get("already_existed")),
         "service": service,
         "media_kind": media_kind,

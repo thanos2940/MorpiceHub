@@ -1233,3 +1233,288 @@ def test_get_my_requests_dune_not_falsely_completed_by_dune_part_two(
 
     db.refresh(audit)
     assert audit.result == "submitted"
+
+
+def test_create_request_partial_tv_show_stays_queued_and_complete_show_is_completed(
+    client: TestClient, linked_viewer: User, db: Session, stub_plex_discover, monkeypatch
+):
+    """POST /api/requests/create keeps partial TV shows queued and marks complete shows completed."""
+    from app.routers.requests import build_availability_index
+
+    build_availability_index.cache_clear()
+
+    async def fake_movies():
+        return []
+
+    async def fake_series():
+        return [
+            {
+                "title": "Severance",
+                "year": 2022,
+                "tvdbId": 371980,
+                "monitored": True,
+                "statistics": {"episodeFileCount": 9, "episodeCount": 19, "totalEpisodeCount": 19},
+            },
+            {
+                "title": "Chernobyl",
+                "year": 2019,
+                "tvdbId": 360893,
+                "monitored": True,
+                "statistics": {"episodeFileCount": 5, "episodeCount": 5, "totalEpisodeCount": 5},
+            },
+        ]
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_library_movies", fake_movies)
+    monkeypatch.setattr(sonarr, "get_library_series", fake_series)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+
+    # Partial TV show -> queued / submitted / watchlist_submitted
+    resp_partial = client.post(
+        "/api/requests/create",
+        json={
+            "rating_key": "rk-sev-partial",
+            "title": "Severance",
+            "media_type": "show",
+            "year": 2022,
+        },
+    )
+    assert resp_partial.status_code == 200
+    data_partial = resp_partial.json()
+    assert data_partial["reason_code"] == "watchlist_submitted"
+    assert data_partial["request"]["status"] == "queued"
+    assert data_partial["request"]["progress"] == 0.0
+
+    audit_partial = db.get(RequestAudit, data_partial["request_id"])
+    assert audit_partial is not None
+    assert audit_partial.result == "submitted"
+
+    # Complete TV show -> completed / already_available
+    resp_complete = client.post(
+        "/api/requests/create",
+        json={
+            "rating_key": "rk-chernobyl",
+            "title": "Chernobyl",
+            "media_type": "show",
+            "year": 2019,
+        },
+    )
+    assert resp_complete.status_code == 200
+    data_complete = resp_complete.json()
+    assert data_complete["reason_code"] == "already_available"
+    assert data_complete["request"]["status"] == "completed"
+    assert data_complete["request"]["progress"] == 100.0
+
+    audit_complete = db.get(RequestAudit, data_complete["request_id"])
+    assert audit_complete is not None
+    assert audit_complete.result == "completed"
+
+
+def test_cancel_request_partial_tv_show_clears_sonarr_queue_and_cancels(
+    client: TestClient, linked_viewer: User, db: Session, stub_plex_discover, monkeypatch
+):
+    """POST /api/requests/{id}/cancel succeeds for partial TV shows, clears Sonarr queue, and sets cancelled."""
+    from app.routers.requests import build_availability_index
+
+    build_availability_index.cache_clear()
+
+    deleted_queue_ids: list[int] = []
+
+    async def fake_movies():
+        return []
+
+    async def fake_series():
+        return [
+            {
+                "title": "Severance",
+                "year": 2022,
+                "tvdbId": 371980,
+                "monitored": True,
+                "statistics": {"episodeFileCount": 9, "episodeCount": 19, "totalEpisodeCount": 19},
+                "seasons": [
+                    {"seasonNumber": 1, "monitored": True, "statistics": {"episodeFileCount": 9, "episodeCount": 9}},
+                    {"seasonNumber": 2, "monitored": True, "statistics": {"episodeFileCount": 0, "episodeCount": 10}},
+                ],
+            }
+        ]
+
+    async def fake_tags(_username):
+        return {7}
+
+    async def fake_queue():
+        return [
+            {
+                "id": 501,
+                "downloadId": "hash-sev-s02",
+                "series": {"title": "Severance", "tags": [7]},
+            }
+        ]
+
+    async def fake_delete_queue_item(client_arg, queue_id, record):
+        deleted_queue_ids.append(queue_id)
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_library_movies", fake_movies)
+    monkeypatch.setattr(sonarr, "get_library_series", fake_series)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_tags)
+    monkeypatch.setattr(sonarr, "get_queue", fake_queue)
+    monkeypatch.setattr("app.routers.requests._delete_arr_queue_item", fake_delete_queue_item)
+
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="show",
+        title="Severance",
+        external_id="rk-sev-s2",
+        backend="pulsarr",
+        result="submitted",
+        detail=json.dumps({"year": 2022, "season": 2}),
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post(f"/api/requests/{audit.id}/cancel")
+    assert resp.status_code == 200
+    assert resp.json()["ok"] is True
+    assert resp.json()["status"] == "cancelled"
+    assert deleted_queue_ids == [501]
+
+    db.refresh(audit)
+    assert audit.result == "cancelled"
+
+
+def test_cancel_request_season_scoped_completeness(
+    client: TestClient, linked_viewer: User, db: Session, stub_plex_discover, monkeypatch
+):
+    """Season-scoped cancel rejects a completed season (400) while allowing an incomplete season (200)."""
+    from app.routers.requests import build_availability_index
+
+    build_availability_index.cache_clear()
+
+    async def fake_movies():
+        return []
+
+    async def fake_series():
+        return [
+            {
+                "title": "Severance",
+                "year": 2022,
+                "tvdbId": 371980,
+                "monitored": True,
+                "statistics": {"episodeFileCount": 9, "episodeCount": 19, "totalEpisodeCount": 19},
+                "seasons": [
+                    {"seasonNumber": 1, "monitored": True, "statistics": {"episodeFileCount": 9, "episodeCount": 9}},
+                    {"seasonNumber": 2, "monitored": True, "statistics": {"episodeFileCount": 0, "episodeCount": 10}},
+                ],
+            }
+        ]
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_library_movies", fake_movies)
+    monkeypatch.setattr(sonarr, "get_library_series", fake_series)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", lambda _u: asyncio.sleep(0, result=set()))
+    monkeypatch.setattr(sonarr, "get_queue", lambda: asyncio.sleep(0, result=[]))
+
+    audit_s1 = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="show",
+        title="Severance",
+        external_id="rk-sev-s1",
+        backend="pulsarr",
+        result="submitted",
+        detail=json.dumps({"year": 2022, "season": 1}),
+    )
+    audit_s2 = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="show",
+        title="Severance",
+        external_id="rk-sev-s2",
+        backend="pulsarr",
+        result="submitted",
+        detail=json.dumps({"year": 2022, "season": 2}),
+    )
+    db.add(audit_s1)
+    db.add(audit_s2)
+    db.commit()
+    db.refresh(audit_s1)
+    db.refresh(audit_s2)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+
+    # Season 1 is complete (9/9) and has no active queue -> 400
+    resp_s1 = client.post(f"/api/requests/{audit_s1.id}/cancel")
+    assert resp_s1.status_code == 400
+    db.refresh(audit_s1)
+    assert audit_s1.result == "completed"
+
+    # Season 2 is incomplete (0/10) -> 200 cancelled
+    resp_s2 = client.post(f"/api/requests/{audit_s2.id}/cancel")
+    assert resp_s2.status_code == 200
+    db.refresh(audit_s2)
+    assert audit_s2.result == "cancelled"
+
+
+def test_get_my_requests_partial_tv_show_without_active_download_does_not_mutate_audit(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch
+):
+    """GET /api/requests/me keeps partial TV shows queued and preserves audit.result='submitted' when idle."""
+    from app.routers.requests import build_availability_index
+
+    build_availability_index.cache_clear()
+
+    async def fake_movies():
+        return []
+
+    async def fake_series():
+        return [
+            {
+                "title": "Severance",
+                "year": 2022,
+                "tvdbId": 371980,
+                "monitored": True,
+                "statistics": {"episodeFileCount": 3, "episodeCount": 9, "totalEpisodeCount": 9},
+            }
+        ]
+
+    async def fake_watchlist(_token):
+        return []
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_library_movies", fake_movies)
+    monkeypatch.setattr(sonarr, "get_library_series", fake_series)
+    monkeypatch.setattr(radarr, "get_queue", lambda: asyncio.sleep(0, result=[]))
+    monkeypatch.setattr(sonarr, "get_queue", lambda: asyncio.sleep(0, result=[]))
+    monkeypatch.setattr(radarr, "get_user_tag_ids", lambda _u: asyncio.sleep(0, result=set()))
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", lambda _u: asyncio.sleep(0, result=set()))
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="show",
+        title="Severance",
+        external_id="rk-sev-idle",
+        backend="pulsarr",
+        result="submitted",
+        detail=json.dumps({"year": 2022}),
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.get("/api/requests/me")
+    assert resp.status_code == 200
+    sev = next(r for r in resp.json()["requests"] if r["title"] == "Severance")
+    assert sev["status"] == "queued"
+    assert sev["progress"] == 0.0
+    # Playable file flag stays True for Plex deep link resolution.
+    assert sev["has_file"] is True
+
+    db.refresh(audit)
+    assert audit.result == "submitted"
