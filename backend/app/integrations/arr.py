@@ -13,6 +13,7 @@ write happens.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from datetime import datetime, timedelta, timezone
@@ -28,6 +29,8 @@ from app.integrations.base import (
 )
 
 log = logging.getLogger(__name__)
+
+ARR_TAG_SYNC_CONCURRENCY = 5
 
 
 def _progress(record: dict) -> float:
@@ -215,9 +218,15 @@ class ArrClient(ServiceClient):
         *,
         media_type: str,
         update_remote: bool = True,
+        clear_caches: bool = True,
+        category_tag_ids: dict[str, int] | None = None,
     ) -> bool:
         """Attach an existing 'anime' or 'non-anime' tag if neither is present."""
-        cat_tags = await self.get_category_tag_ids()
+        cat_tags = (
+            category_tag_ids
+            if category_tag_ids is not None
+            else await self.get_category_tag_ids()
+        )
         if not cat_tags:
             return False
         current_tags = list(item.get("tags") or [])
@@ -230,35 +239,51 @@ class ArrClient(ServiceClient):
         item["tags"] = list(dict.fromkeys([*current_tags, tag_id]))
         if update_remote and item.get("id"):
             await self.put(f"{self.entity_path}/{item['id']}", json=item)
-            self._clear_library_caches()
+            if clear_caches:
+                self._clear_library_caches()
         return True
 
     async def ensure_library_searchable_tags(self) -> int:
         """Ensure monitored or missing-file library items carry anime/non-anime tags."""
         if not self.configured:
             return 0
-        if not await self.get_category_tag_ids():
+        cat_tags = await self.get_category_tag_ids()
+        if not cat_tags:
             return 0
         items = await self.get_library_items()
-        updated = 0
-        for item in items or []:
-            if not isinstance(item, dict) or not self._should_ensure_searchable_tag(item):
-                continue
-            try:
-                if await self.ensure_searchable_tag(
-                    item,
-                    media_type=self.media_type,
-                    update_remote=True,
-                ):
-                    updated += 1
-            except Exception as exc:  # noqa: BLE001 - continue remaining items
-                log.warning(
-                    "[%s] Failed to ensure searchable tag for %r (%s): %s",
-                    self.name,
-                    item.get("title"),
-                    item.get("id"),
-                    exc,
-                )
+        candidates = [
+            item
+            for item in (items or [])
+            if isinstance(item, dict) and self._should_ensure_searchable_tag(item)
+        ]
+        if not candidates:
+            return 0
+
+        sem = asyncio.Semaphore(ARR_TAG_SYNC_CONCURRENCY)
+
+        async def _tag_one(item: dict[str, Any]) -> int:
+            async with sem:
+                try:
+                    changed = await self.ensure_searchable_tag(
+                        item,
+                        media_type=self.media_type,
+                        update_remote=True,
+                        clear_caches=False,
+                        category_tag_ids=cat_tags,
+                    )
+                    return 1 if changed else 0
+                except Exception as exc:  # noqa: BLE001 - continue remaining items
+                    log.warning(
+                        "[%s] Failed to ensure searchable tag for %r (%s): %s",
+                        self.name,
+                        item.get("title"),
+                        item.get("id"),
+                        exc,
+                    )
+                    return 0
+
+        results = await asyncio.gather(*(_tag_one(item) for item in candidates))
+        updated = sum(results)
         if updated:
             self._clear_library_caches()
         return updated
