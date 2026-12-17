@@ -56,7 +56,7 @@ export const en = {
     serverStatus: "Server status",
     serverStatusSub: "Streams, load and downloads",
     adminPanel: "Admin",
-    adminPanelSub: "Reports, requests and users",
+    adminPanelSub: "Reports, server health, requests and users",
     app: "App",
     installApp: "Add to Home Screen",
     installAppSub: "Opens full screen, like an app",
@@ -732,6 +732,11 @@ export const en = {
   admin: {
     title: "Admin",
     tabsAria: "Admin sections",
+    groups: {
+      inbox: "Inbox",
+      liveServer: "Live server",
+      governance: "Governance",
+    },
     escalations: "Escalations",
     requests: "Requests",
     users: "Users",
@@ -884,6 +889,7 @@ export const en = {
     ops: {
       approvalsTab: "Approvals",
       downloadsTab: "Downloads",
+      serverStreamsTab: "Server & Streams",
       quotasTab: "Quotas",
       mutationsTab: "Reverts",
       stuckLabel: "Stuck",
@@ -1306,7 +1312,7 @@ export const el: typeof en = {
     serverStatus: "Κατάσταση server",
     serverStatusSub: "Streams, φόρτος και λήψεις",
     adminPanel: "Διαχείριση",
-    adminPanelSub: "Αναφορές, αιτήματα και χρήστες",
+    adminPanelSub: "Αναφορές, server, αιτήματα και χρήστες",
     app: "Εφαρμογή",
     installApp: "Προσθήκη στην αρχική οθόνη",
     installAppSub: "Ανοίγει σε πλήρη οθόνη, σαν εφαρμογή",
@@ -1982,6 +1988,11 @@ export const el: typeof en = {
   admin: {
     title: "Διαχείριση",
     tabsAria: "Ενότητες διαχείρισης",
+    groups: {
+      inbox: "Εισερχόμενα",
+      liveServer: "Ζωντανός server",
+      governance: "Διακυβέρνηση",
+    },
     escalations: "Αναφορές",
     requests: "Αιτήματα",
     users: "Χρήστες",
@@ -2134,6 +2145,7 @@ export const el: typeof en = {
     ops: {
       approvalsTab: "Εγκρίσεις",
       downloadsTab: "Λήψεις",
+      serverStreamsTab: "Server & Προβολές",
       quotasTab: "Όρια",
       mutationsTab: "Αλλαγές",
       stuckLabel: "Κολλημένες",

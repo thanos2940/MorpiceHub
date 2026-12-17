@@ -18,7 +18,6 @@ const LoginPage = lazy(() => import("./pages/Login"));
 const RequestsPage = lazy(() => import("./pages/Requests"));
 const SubtitlesPage = lazy(() => import("./pages/Subtitles"));
 const GuidesPage = lazy(() => import("./pages/Guides"));
-const StatusPage = lazy(() => import("./pages/Status"));
 const AdminPage = lazy(() => import("./pages/Admin"));
 const AccountPage = lazy(() => import("./pages/Account"));
 
@@ -28,7 +27,6 @@ export type RouteChunkKey =
   | "requests"
   | "subtitles"
   | "account"
-  | "status"
   | "admin"
   | "guides";
 
@@ -38,7 +36,6 @@ const ROUTE_PREFETCHERS: Record<RouteChunkKey, () => Promise<unknown>> = {
   requests: () => import("./pages/Requests"),
   subtitles: () => import("./pages/Subtitles"),
   account: () => import("./pages/Account"),
-  status: () => import("./pages/Status"),
   admin: () => import("./pages/Admin"),
   guides: () => import("./pages/Guides"),
 };
@@ -58,7 +55,7 @@ export function resolveRouteChunkKey(pathname: string): RouteChunkKey | null {
   if (normalized === "/requests") return "requests";
   if (normalized === "/subtitles") return "subtitles";
   if (normalized === "/account") return "account";
-  if (normalized === "/status") return "status";
+  if (normalized === "/status") return "admin";
   if (normalized === "/admin") return "admin";
   if (normalized === "/guides" || normalized.startsWith("/guides/")) return "guides";
   return null;
@@ -226,12 +223,17 @@ export default function App() {
                 <Route path="/requests" element={<RequestsPage />} />
                 <Route path="/subtitles" element={<SubtitlesPage />} />
                 <Route path="/account" element={<AccountPage />} />
-                {/* Owner-only: for everyone else this page was a "server is
-                    fine" banner plus their own stream and downloads, which
-                    they already have on the chat landing and under Requests. */}
+                {/* Consolidated owner operations: saved /status bookmarks redirect
+                    to the Server & Streams view inside /admin. */}
                 <Route
                   path="/status"
-                  element={user.role === "admin" ? <StatusPage /> : <Navigate to="/" replace />}
+                  element={
+                    user.role === "admin" ? (
+                      <Navigate to="/admin?tab=streams" replace />
+                    ) : (
+                      <Navigate to="/" replace />
+                    )
+                  }
                 />
                 <Route path="/guides" element={<GuidesPage />} />
                 <Route path="/guides/:guideId" element={<GuidesPage />} />

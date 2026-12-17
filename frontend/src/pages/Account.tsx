@@ -8,7 +8,6 @@ import {
   ChevronRight,
   LogOutIcon,
   PhoneIcon,
-  ServerIcon,
   ShieldIcon,
 } from "../components/Icons";
 import { NavBar } from "../components/NavBar";
@@ -73,13 +72,6 @@ export default function AccountPage() {
           <section>
             <h2 className="group-header">{t("account.ownerTools")}</h2>
             <div className="group-list group-list-icons">
-              <LinkRow
-                to="/status"
-                tile="tile-green"
-                icon={<ServerIcon className="h-[18px] w-[18px] [stroke-width:2]" />}
-                title={t("account.serverStatus")}
-                subtitle={t("account.serverStatusSub")}
-              />
               <LinkRow
                 to="/admin"
                 tile="tile-violet"

@@ -32,7 +32,7 @@ test("resolveRouteChunkKey maps all supported routes including /guides/:guideId 
   assert.equal(resolveRouteChunkKey("/requests/"), "requests");
   assert.equal(resolveRouteChunkKey("/subtitles"), "subtitles");
   assert.equal(resolveRouteChunkKey("/account"), "account");
-  assert.equal(resolveRouteChunkKey("/status"), "status");
+  assert.equal(resolveRouteChunkKey("/status"), "admin");
   assert.equal(resolveRouteChunkKey("/admin"), "admin");
   assert.equal(resolveRouteChunkKey("/guides"), "guides");
   assert.equal(resolveRouteChunkKey("/guides/"), "guides");
@@ -167,7 +167,6 @@ test("App.tsx wires parallel auth-loading prefetch and deferred ChatPage mount w
     "Requests",
     "Subtitles",
     "Guides",
-    "Status",
     "Admin",
     "Account",
   ]) {
