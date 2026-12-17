@@ -57,6 +57,7 @@
     --color-positive: #92c7a4;
     --color-warning: #dfbb77;
     --color-danger: #e3958f;
+    --color-danger-text: #f0a9a3;
     --color-danger-on: #2a1614;
     --color-info: #96b6dd;
     --color-violet: #b1a7e3;
@@ -409,10 +410,10 @@
     @apply min-h-[44px] px-2 text-accent-text hover:opacity-80 active:opacity-60;
   }
   .btn-destructive {
-    @apply bg-danger/[0.16] text-danger hover:bg-danger/[0.22];
+    @apply bg-danger/[0.16] text-danger-text hover:bg-danger/[0.22];
   }
   .btn-destructive-tinted {
-    @apply bg-danger/[0.12] text-danger hover:bg-danger/[0.18];
+    @apply bg-danger/[0.12] text-danger-text hover:bg-danger/[0.18];
   }
 
   /* --- Surfaces ---------------------------------------------------------- */
@@ -1088,7 +1089,7 @@
     box-shadow: inset 0 0 0 1px var(--color-control-border);
   }
   .field {
-    @apply w-full rounded-[14px] bg-fill-2 px-4 py-3 text-body text-label placeholder:text-label-3
+    @apply w-full rounded-[14px] bg-fill-2 px-4 py-3 text-body text-label placeholder:text-label-3 focus:placeholder:text-label-2
            transition-[background-color,box-shadow] duration-500 ease-smooth focus:bg-fill-3;
     box-shadow: inset 0 0 0 1px var(--color-control-border);
   }
@@ -1134,7 +1135,7 @@
     @apply bg-warning/[0.14] text-warning;
   }
   .tag-red {
-    @apply bg-danger/[0.14] text-danger;
+    @apply bg-danger/[0.14] text-danger-text;
   }
   .tag-blue {
     @apply bg-info/[0.14] text-info;

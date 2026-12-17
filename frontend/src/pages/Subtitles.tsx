@@ -1507,6 +1507,8 @@ const EpisodeRow = memo(function EpisodeRow({
     note = t(`subtitles.reason.${episode.detail}`, { defaultValue: "" });
   }
 
+  const deemphasized = redoMode && !selectable && episode.state !== "requestable";
+
   const body = (
     <>
       {selectable && (
@@ -1520,16 +1522,26 @@ const EpisodeRow = memo(function EpisodeRow({
         </span>
       )}
       <span className="block min-w-0 flex-1">
-        {label && <span className="block font-mono text-footnote text-label-2">{label}</span>}
-        <span className="block truncate text-body text-label">{episode.title}</span>
-        {note && <span className="mt-0.5 block text-footnote text-label-2">{note}</span>}
+        {label && (
+          <span className={`block font-mono text-footnote ${deemphasized ? "text-label-3" : "text-label-2"}`}>
+            {label}
+          </span>
+        )}
+        <span className={`block truncate text-body ${deemphasized ? "text-label-2" : "text-label"}`}>
+          {episode.title}
+        </span>
+        {note && (
+          <span className={`mt-0.5 block text-footnote ${deemphasized ? "text-label-3" : "text-label-2"}`}>
+            {note}
+          </span>
+        )}
       </span>
       <StateBadge state={episode.state} />
     </>
   );
 
   return (
-    <li className={redoMode && !selectable && episode.state !== "requestable" ? "opacity-60" : undefined}>
+    <li>
       {selectable ? (
         <button
           type="button"

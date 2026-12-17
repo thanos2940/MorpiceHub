@@ -36,6 +36,7 @@ tokens:
     positive: "#92c7a4"
     warning: "#dfbb77"
     danger: "#e3958f"
+    dangerText: "#f0a9a3"
     dangerOn: "#2a1614"
     info: "#96b6dd"
     violet: "#b1a7e3"
@@ -92,7 +93,7 @@ Core views (`frontend/src/pages/`):
 - **Warm Roasted Espresso Canvas (`#141211`)**: Lifted off pure black to reduce OLED glare while maintaining ~14:1 contrast with `#ebe5de` primary text.
 - **Translucent Glass Surfaces (`surface`, `surface-2`, `surface-3`)**: Warm-tinted translucent layers over the ambient background (`Ambient.tsx`). Use `surface-solid` / `surface-solid-2` when hiding content underneath (bottom sheets, swipe-to-reveal rows), `surface-composer` (`#1b1816`) for the active chat composer shell, `surface-pill` (`#231f1c`) for the opaque chat thinking pill, and `surface-bubble` (`#443026`) for user chat message bubbles.
 - **Restrained Accent (`accent: #d88c5a`, `accent-hover: #e39a69`, `accent-active: #c97f50`, `accent-text: #eba676`, `accent-on: #24170f`, `accent-grad-from: #f0b58a`, `accent-grad-to: #c9763f`, `accent-glow: #f0c090`)**: Softened tangerine reserved for the primary action on a screen, send/progress gradients, and active states; `headline-from` (`#fff5ec`), `headline-via` (`#f3c39c`), and `headline-to` (`#d9a6c4`) drive warm display gradient headlines.
-- **Desaturated Status Hues**: `positive`, `warning`, `danger` (with `danger-on: #2a1614` for destructive-on-fill text), `info`, `violet`, `teal` (`#86c5bf`) — readable without visual fatigue when many badges appear on one screen.
+- **Desaturated Status Hues**: `positive`, `warning`, `danger` (with `danger-text: #f0a9a3` for tinted danger tags/buttons on nested dark surfaces and `danger-on: #2a1614` for destructive-on-fill text), `info`, `violet`, `teal` (`#86c5bf`) — readable without visual fatigue when many badges appear on one screen.
 - **Control Surfaces & CSS Custom Properties**: `control-thumb` (`#5a4c41`), `control-knob` (`#f4efe9`), `control-border` (`rgb(235 229 222 / 0.45)`), and `focus-ring` (`#eba676`) back segmented pills, toggle switches, resting input boundaries, and keyboard/pointer focus rings at >= 3.0:1 WCAG AA non-text contrast; all semantic palette tokens are mirrored as `--color-*` custom properties in `:root` (`frontend/src/index.css`) for native elements such as `progress.hub-progress`.
 - **Documented Exemptions**: Intentional SVG brand artwork stops in `BrandMark` (`frontend/src/components/Layout.tsx`) and decorative media card glow gradients in `frontend/src/pages/Chat.tsx` (as well as third-party Plex device mockup illustrations in `PlexMockups.tsx` / `DeviceFrame.tsx`) are exempt from semantic token replacement.
 
