@@ -342,3 +342,231 @@ async def test_half_open_probe_429_exhaustion_reopens_breaker_with_fresh_cooldow
     assert follow_up[-1].kind == "error"
     assert follow_up[-1].text.startswith("assistant_unavailable:")
 
+
+@respx.mock
+@pytest.mark.parametrize(
+    "failure_frame",
+    [
+        '{"event_type":"interaction.failed","interaction":{"id":"int_fail","status":"failed"}}',
+        '{"event_type":"interaction.completed","interaction":{"id":"int_fail","status":"failed"}}',
+        '{"event_type":"interaction.completed","interaction":{"id":"int_fail","status":"cancelled"}}',
+        '{"event_type":"interaction.completed","interaction":{"id":"int_fail","status":"incomplete"}}',
+        '{"event_type":"interaction.completed","interaction":{"id":"int_fail","status":"budget_exceeded"}}',
+        '{"event_type":"interaction.status_update","interaction_id":"int_fail","status":"failed"}',
+        '{"event_type":"interaction.status_update","interaction_id":"int_fail","status":"cancelled"}',
+        '{"event_type":"interaction.status_update","interaction_id":"int_fail","status":"incomplete"}',
+        '{"event_type":"interaction.status_update","interaction_id":"int_fail","status":"budget_exceeded"}',
+    ],
+)
+async def test_terminal_failure_events_trigger_fallback_model(
+    gemini_client, monkeypatch, failure_frame
+):
+    """Terminal failure events before text emission trigger failover to gemini_fallback_model."""
+    import json
+
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    breaker.reset()
+
+    route = respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_fail"}',
+                    failure_frame,
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_fb"}',
+                    '{"event_type":"step.delta","index":0,"delta":{"text":"Recovered via fallback"}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_fb","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    rebuilt_calls = 0
+
+    def rebuild_input():
+        nonlocal rebuilt_calls
+        rebuilt_calls += 1
+        return "rebuilt transcript"
+
+    events = await collect(
+        gemini_client,
+        user_input="hello",
+        previous_interaction_id="int_prev",
+        fallback_input_builder=rebuild_input,
+    )
+
+    assert route.call_count == 2
+    assert rebuilt_calls == 1
+    first_body = json.loads(route.calls[0].request.content)
+    second_body = json.loads(route.calls[1].request.content)
+    assert first_body["model"] == "gemini-primary"
+    assert first_body["previous_interaction_id"] == "int_prev"
+    assert second_body["model"] == "gemini-fallback"
+    assert "previous_interaction_id" not in second_body
+    assert second_body["input"] == "rebuilt transcript"
+
+    assert events[-1].kind == "complete"
+    assert events[-1].result.text == "Recovered via fallback"
+    assert events[-1].result.interaction_id == "int_fb"
+    assert breaker.failures == 0
+    assert breaker.state == "closed"
+
+
+@respx.mock
+async def test_status_update_non_terminal_and_requires_continuation_succeed(
+    gemini_client, monkeypatch
+):
+    """Non-terminal status updates and requires_continuation keep streaming normally."""
+    from app.agent.gemini import breaker
+
+    breaker.reset()
+    respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(
+            200,
+            content=sse(
+                '{"event_type":"interaction.created","id":"int_cont"}',
+                '{"event_type":"interaction.status_update","interaction_id":"int_cont","status":"in_progress"}',
+                '{"event_type":"step.delta","index":0,"delta":{"text":"Part 1 "}}',
+                '{"event_type":"interaction.completed","interaction":{"id":"int_cont","status":"requires_continuation"}}',
+                '{"event_type":"interaction.status_update","interaction_id":"int_cont","status":"requires_continuation"}',
+                '{"event_type":"step.delta","index":0,"delta":{"text":"Part 2"}}',
+                '{"event_type":"interaction.completed","interaction":{"id":"int_cont","status":"completed","steps":[]}}',
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+
+    events = await collect(gemini_client, user_input="continue")
+    text = "".join(e.text for e in events if e.kind == "text")
+    assert text == "Part 1 Part 2"
+    assert events[-1].kind == "complete"
+    assert events[-1].result.status == "completed"
+    assert breaker.failures == 0
+
+
+@respx.mock
+async def test_partial_text_before_terminal_failure_does_not_failover_or_flush_residual(
+    gemini_client, monkeypatch
+):
+    """Mid-stream terminal failure skips failover, skips thought-filter flush/harvest, and records 1 breaker failure."""
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    monkeypatch.setattr(breaker, "threshold", 5)
+    breaker.reset()
+
+    route = respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(
+            200,
+            content=sse(
+                '{"event_type":"interaction.created","id":"int_partial"}',
+                '{"event_type":"step.delta","index":0,"delta":{"text":"Hello <tho"}}',
+                '{"event_type":"interaction.completed","interaction":'
+                '{"id":"int_partial","status":"incomplete","steps":[{"type":"text","text":"Should not harvest"}]}}',
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+
+    events = await collect(gemini_client, user_input="hi")
+    assert route.call_count == 1
+    assert [e.text for e in events if e.kind == "text"] == ["Hello "]
+    assert events[-1].kind == "error"
+    assert events[-1].text == "assistant_error"
+    assert breaker.failures == 1
+
+
+@respx.mock
+async def test_terminal_failure_exhaustion_records_single_breaker_failure(
+    gemini_client, monkeypatch
+):
+    """When both primary and fallback emit terminal failures, breaker records exactly 1 failure."""
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    monkeypatch.setattr(breaker, "threshold", 5)
+    breaker.reset()
+
+    route = respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(
+            200,
+            content=sse(
+                '{"event_type":"interaction.created","id":"int_fail"}',
+                '{"event_type":"interaction.failed","interaction":{"id":"int_fail","status":"failed"}}',
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+
+    events = await collect(gemini_client, user_input="hi")
+    assert route.call_count == 2
+    assert events[-1].kind == "error"
+    assert events[-1].text == "assistant_error"
+    assert breaker.failures == 1
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    "failure_frame",
+    [
+        '{"event_type":"interaction.failed","interaction":{"id":"int_probe","status":"failed"}}',
+        '{"event_type":"interaction.completed","interaction":{"id":"int_probe","status":"failed"}}',
+        '{"event_type":"interaction.status_update","interaction_id":"int_probe","status":"budget_exceeded"}',
+    ],
+)
+async def test_half_open_probe_terminal_failure_reopens_breaker(
+    gemini_client, monkeypatch, failure_frame
+):
+    """A half-open probe receiving a terminal failure event re-opens the breaker instead of closing it."""
+    import time
+
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary"])
+    monkeypatch.setattr(breaker, "threshold", 1)
+    monkeypatch.setattr(breaker, "cooldown", 120)
+    breaker.reset()
+
+    breaker.record_failure()
+    assert breaker.state == "open"
+    stale_opened_at = time.monotonic() - 125.0
+    breaker.opened_at = stale_opened_at
+    assert breaker.is_open is False
+
+    route = respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(
+            200,
+            content=sse(
+                '{"event_type":"interaction.created","id":"int_probe"}',
+                failure_frame,
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+
+    events = await collect(gemini_client, user_input="probe")
+    assert route.call_count == 1
+    assert events[-1].kind == "error"
+    assert events[-1].text == "assistant_error"
+    assert breaker.state == "open"
+    assert breaker.opened_at is not None
+    assert breaker.opened_at > stale_opened_at + 100.0
+    assert breaker.is_open is True
+
+    follow_up = await collect(gemini_client, user_input="after probe")
+    assert route.call_count == 1
+    assert follow_up[-1].kind == "error"
+    assert follow_up[-1].text.startswith("assistant_unavailable:")
+
+

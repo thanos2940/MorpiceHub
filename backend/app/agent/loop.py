@@ -20,7 +20,11 @@ from typing import Any
 
 from sqlmodel import Session, col, func, select
 
-from app.agent.gemini import function_result_payload, gemini
+from app.agent.gemini import (
+    HEALTHY_INTERACTION_STATUSES,
+    function_result_payload,
+    gemini,
+)
 from app.agent.handlers import (
     EXECUTE_HANDLERS,
     PREPARE_HANDLERS,
@@ -645,6 +649,14 @@ async def run_turn(
             if retry_stale:
                 continue
 
+            if result is not None and result.status not in HEALTHY_INTERACTION_STATUSES:
+                log.warning(
+                    "Gemini returned non-healthy completion status %r for conversation %s",
+                    result.status,
+                    conversation.id,
+                )
+                result = None
+
             if result is None and confirmation_emitted:
                 conversation.gemini_interaction_id = None
                 synthesis_failed = True
@@ -851,6 +863,24 @@ async def run_turn(
                     break
 
             awaiting_function_results = False
+            if (
+                wrap_result is not None
+                and wrap_result.status not in HEALTHY_INTERACTION_STATUSES
+            ):
+                log.warning(
+                    "Gemini returned non-healthy wrap-up completion status %r for conversation %s",
+                    wrap_result.status,
+                    conversation.id,
+                )
+                if confirmation_emitted:
+                    conversation.gemini_interaction_id = None
+                    wrap_result = None
+                else:
+                    session.rollback()
+                    turn_finished = True
+                    yield {"type": "error", "code": "assistant_error"}
+                    return
+
             if wrap_result is not None and wrap_result.interaction_id:
                 conversation.gemini_interaction_id = wrap_result.interaction_id
 
