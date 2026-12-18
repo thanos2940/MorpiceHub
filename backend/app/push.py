@@ -43,7 +43,12 @@ from sqlmodel import Session, col, select
 
 from app.config import settings
 from app.db import engine
-from app.integrations.base import build_timeout, get_http_client
+from app.integrations.base import (
+    ServiceMaintenanceError,
+    build_timeout,
+    get_http_client,
+    is_service_in_maintenance,
+)
 from app.models import PushSubscription, ReadyWatch, RequestAudit, Role, User, ensure_utc, utcnow
 
 log = logging.getLogger(__name__)
@@ -889,7 +894,7 @@ async def check_ready_once() -> int:
 
     to_notify: list[tuple[RequestAudit, Any, bool]] = []
     if available_waiting:
-        if omnisub.configured:
+        if omnisub.configured and not is_service_in_maintenance("omnisub"):
             sub_sem = asyncio.Semaphore(_CHECK_CONCURRENCY)
 
             async def _check_subs(
@@ -899,6 +904,8 @@ async def check_ready_once() -> int:
                     try:
                         has_subs = await _has_greek_subtitles(audit, index)
                         return audit, available_since, bool(has_subs)
+                    except ServiceMaintenanceError:
+                        return audit, available_since, None
                     except Exception as exc:  # noqa: BLE001 - isolate per item
                         log.info(
                             "Ready watcher: subtitle check failed for %r: %s",

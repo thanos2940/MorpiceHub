@@ -67,7 +67,7 @@ export interface ArrHealthItem {
   wiki_url?: string | null;
 }
 
-export type ArrServiceState = "healthy" | "warnings" | "unconfigured" | "error";
+export type ArrServiceState = "healthy" | "warnings" | "maintenance" | "unconfigured" | "error";
 
 export interface ArrHealthSummary {
   radarr: ArrHealthItem[];
@@ -86,7 +86,7 @@ export interface CircuitBreakerStatus {
   retry_after_seconds: number;
 }
 
-export type TelemetryState = "online" | "degraded" | "offline" | "unconfigured" | "error";
+export type TelemetryState = "online" | "degraded" | "maintenance" | "offline" | "unconfigured" | "error";
 
 export interface IntegrationDiagnostic {
   configured: boolean;
