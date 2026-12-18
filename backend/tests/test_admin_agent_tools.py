@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 
 import pytest
-from fastapi import HTTPException
 
 from app import push, subtitles
 from app.agent import handlers
@@ -30,7 +29,6 @@ from app.integrations import onboarding
 from app.integrations.base import IntegrationError
 from app.integrations.omnisub import OmnisubError
 from app.models import Escalation, EscalationStatus, SharedMutationAudit, utcnow
-from app.routers import admin as admin_router
 from app.routers import status as status_router
 
 # ---------------------------------------------------------------------------

@@ -44,15 +44,12 @@ from app.integrations.pulsarr import (
 )
 from app.integrations.qbittorrent import qbittorrent
 from app.media_requests import (
-    COMMON_STOP_WORDS,
     _AvailabilityIndex,
     _matches_title,
     _normalize_title,
     _resolve_plex_url,
-    _season_missing_and_monitored,
     _strip_episode_suffix,
     _title_tokens,
-    _type_matches,
     build_availability_index,
     dispatch_arr_auto_search,
     fetch_upcoming_and_recent,

@@ -15,7 +15,6 @@ from app.integrations import base as base_module
 from app.integrations import onboarding as onboarding_module
 from app.integrations import omnisub as omnisub_module
 from app.integrations import plex as plex_module
-from app.integrations import plex_discover as plex_discover_module
 from app.integrations import tautulli as tautulli_module
 from app.services.admin_ops import AdminOpsError, invite_plex_user_and_welcome
 from app.integrations.base import (
