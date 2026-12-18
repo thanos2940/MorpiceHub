@@ -129,6 +129,49 @@ test("Admin.tsx merges server health & load metrics and gates usePolling to live
     /usePolling\(pollLiveTab,[\s\S]*?enabled:\s*isLiveTab/,
     "Admin.tsx must gate usePolling with enabled: isLiveTab so non-live tabs stop polling",
   );
+  assert.match(
+    admin,
+    /const OVERVIEW_POLL_MS = 60_000;/,
+    "Admin.tsx must define a 60-second overview polling interval",
+  );
+  assert.match(
+    admin,
+    /usePolling\(pollOverview,\s*\{\s*activeMs:\s*OVERVIEW_POLL_MS,\s*\}\)/,
+    "Admin.tsx must poll overview via usePolling on a 60-second cadence",
+  );
+
+  // Extract downloads and streams branches inside loadTab and verify neither calls api.adminOverview.
+  const downloadsBranch = admin.match(
+    /else if \(targetTab === "downloads"\) \{([\s\S]*?)\} else if \(targetTab === "streams"\)/,
+  );
+  assert.ok(downloadsBranch, "Admin.tsx must have a downloads branch in loadTab");
+  assert.doesNotMatch(
+    downloadsBranch[1],
+    /api\.adminOverview/,
+    "loadTab downloads branch must not call api.adminOverview",
+  );
+
+  const streamsBranch = admin.match(
+    /else if \(targetTab === "streams"\) \{([\s\S]*?)\} else if \(targetTab === "quotas"\)/,
+  );
+  assert.ok(streamsBranch, "Admin.tsx must have a streams branch in loadTab");
+  assert.doesNotMatch(
+    streamsBranch[1],
+    /api\.adminOverview/,
+    "loadTab streams branch must not call api.adminOverview",
+  );
+
+  const layout = readSrc("components/Layout.tsx");
+  assert.match(
+    layout,
+    /useAdminAttentionCount\(Boolean\(user\?\.id\) && isAdmin,\s*section\)/,
+    "Layout.tsx must pass section to useAdminAttentionCount",
+  );
+  assert.match(
+    layout,
+    /enabled:\s*enabled && section !== "admin"/,
+    "Layout.tsx must pause useAdminAttentionCount polling on /admin",
+  );
   for (const key of [
     "status.serverOperational",
     "status.serverDegraded",
