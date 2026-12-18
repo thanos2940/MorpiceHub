@@ -1269,6 +1269,28 @@ export const api = {
       body: JSON.stringify({ summary: summary ?? null, conversation_id: conversationId ?? null }),
       signal,
     }),
+  escalationPreview: (signal?: AbortSignal) =>
+    request<{
+      severity?: string;
+      session_count?: number;
+      active_stream?: {
+        title?: string;
+        player?: string;
+        is_transcoding?: boolean;
+      } | null;
+    }>("/chat/escalation-preview", { signal }),
+  submitEscalation: (summary: string, conversationId?: number | null) =>
+    request<{
+      ok: boolean;
+      message: string;
+      conversation_id: number | null;
+    }>("/chat/escalate", {
+      method: "POST",
+      body: JSON.stringify({
+        summary,
+        conversation_id: conversationId ?? null,
+      }),
+    }),
 
   // --- requests -----------------------------------------------------------
   myRequests: (options?: GetRequestOptions & { limit?: number; offset?: number }) => {

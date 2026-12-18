@@ -766,6 +766,11 @@ export const en = {
     discordDefaultIssue: "Technical playback difficulty",
     discordDefaultStream: "Stream",
     discordDefaultPlayer: "Player",
+    reportIssuePlaceholder: "Describe what happened (e.g. audio out of sync, buffering, missing subtitles)…",
+    reportIssueHint: "Enter a short description of the issue before sending.",
+    reportDiagnosticsLoading: "Checking active playback…",
+    reportSendFailed: "Could not send your report right now. Please try again.",
+    reportSentTitle: "Report sent",
   },
   admin: {
     title: "Admin",
@@ -2031,6 +2036,11 @@ export const el: typeof en = {
     discordDefaultIssue: "Τεχνικό πρόβλημα αναπαραγωγής",
     discordDefaultStream: "Προβολή",
     discordDefaultPlayer: "Συσκευή αναπαραγωγής",
+    reportIssuePlaceholder: "Περίγραψε τι συνέβη (π.χ. ήχος εκτός συγχρονισμού, κολλήματα, υπότιτλοι)…",
+    reportIssueHint: "Γράψε μια σύντομη περιγραφή του προβλήματος πριν την αποστολή.",
+    reportDiagnosticsLoading: "Έλεγχος ενεργής αναπαραγωγής…",
+    reportSendFailed: "Δεν ήταν δυνατή η αποστολή της αναφοράς αυτή τη στιγμή. Δοκίμασε ξανά.",
+    reportSentTitle: "Η αναφορά στάλθηκε",
   },
   admin: {
     title: "Διαχείριση",
