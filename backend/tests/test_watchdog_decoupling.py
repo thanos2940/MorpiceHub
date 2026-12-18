@@ -45,7 +45,7 @@ async def test_slow_housekeeping_does_not_delay_throttle_loop_ticks(monkeypatch:
         state.qbit_alt_speed_active = True
         return {"skipped": False, "changed": False}
 
-    async def fake_vpn():
+    async def fake_vpn(_state: watchdog.WatchdogState | None = None):
         vpn_ticks.append(time.monotonic())
         return {"skipped": False, "rebound": False}
 
