@@ -46,6 +46,7 @@ import {
   XIcon,
 } from "../components/Icons";
 import { EmptyState } from "../components/EmptyState";
+import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { BarButton, NavBar } from "../components/NavBar";
 import { PullToRefresh } from "../components/PullToRefresh";
 import { QuotaMeterRow } from "../components/QuotaMeterRow";
@@ -288,6 +289,8 @@ export default function AdminPage() {
     if (cachedIntegrations) initial.add("integrations");
     return initial;
   });
+  const loadedTabsRef = useRef(loadedTabs);
+  loadedTabsRef.current = loadedTabs;
   const [tabLoading, setTabLoading] = useState(false);
   const [tabErrors, setTabErrors] = useState<Partial<Record<Tab, ResolvedAdminError>>>({});
   const [refreshing, setRefreshing] = useState(false);
@@ -373,11 +376,14 @@ export default function AdminPage() {
 
       if (!silent) {
         setTabLoading(true);
-        setTabErrors((prev) => {
-          const next = { ...prev };
-          delete next[targetTab];
-          return next;
-        });
+        if (!loadedTabsRef.current.has(targetTab)) {
+          setTabErrors((prev) => {
+            if (!(targetTab in prev)) return prev;
+            const next = { ...prev };
+            delete next[targetTab];
+            return next;
+          });
+        }
       }
       try {
         if (targetTab === "escalations") {
@@ -502,8 +508,6 @@ export default function AdminPage() {
   const isLiveTab = LIVE_TABS.has(tab);
   const tabRef = useRef(tab);
   tabRef.current = tab;
-  const loadedTabsRef = useRef(loadedTabs);
-  loadedTabsRef.current = loadedTabs;
 
   useEffect(() => {
     void loadOverview();
@@ -1305,7 +1309,7 @@ export default function AdminPage() {
           ) : (
             <RowsSkeleton />
           )
-        ) : currentTabError && !loadedTabs.has(tab) ? (
+        ) : tab !== "streams" && currentTabError && !loadedTabs.has(tab) ? (
           <div role="alert" className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
             <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
               <AlertIcon className="h-6 w-6" />
@@ -1329,6 +1333,14 @@ export default function AdminPage() {
           </div>
         ) : (
           <div key={tab} className="animate-fade-in">
+            {currentTabError && loadedTabs.has(tab) && (
+              <InlineErrorBanner
+                message={currentTabError.message}
+                onRetry={() => void loadTab(tab, true)}
+                retrying={refreshing || tabLoading}
+                className="mb-4"
+              />
+            )}
             {tab === "escalations" && (
               <div className="space-y-4">
                 <div className="flex flex-wrap gap-2">
@@ -1755,6 +1767,19 @@ export default function AdminPage() {
                     </div>
 
                     <p className="mt-3 text-subhead text-label-2">{heroSubtext}</p>
+
+                    {telemetryState === "unreachable" && (
+                      <div className="mt-4">
+                        <button
+                          type="button"
+                          disabled={refreshing || tabLoading}
+                          onClick={() => void loadTab("streams", true)}
+                          className="btn btn-sm btn-gray"
+                        >
+                          {t("common.retry")}
+                        </button>
+                      </div>
+                    )}
 
                     {serviceEntries.length > 0 && (
                       <div className="mt-4 flex flex-wrap gap-2 border-t border-sep pt-3.5">
