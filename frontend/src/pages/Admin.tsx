@@ -89,9 +89,23 @@ type Tab =
 type EscalationFilter = "all" | "open" | "resolved";
 
 type PendingAdminConfirm =
-  | { kind: "reject_approval"; item: AdminApprovalItem }
+  | { kind: "reject_approval"; item: AdminApprovalItem; note: string }
   | { kind: "blocklist_download"; item: DownloadItem; cleanTitle: string }
   | { kind: "revert_mutation"; item: SharedMutationItem };
+
+type SectionItem = {
+  key: Tab;
+  label: string;
+  count?: number;
+  degraded?: boolean;
+  tone?: "warning" | "accent" | "danger" | "neutral";
+};
+
+type SectionGroup = {
+  id: string;
+  label: string;
+  items: SectionItem[];
+};
 
 const VALID_TABS: Tab[] = [
   "escalations",
@@ -208,68 +222,65 @@ export default function AdminPage() {
     setSearchParams({ tab: next }, { replace: true });
   };
 
-  const cachedOverview = peekApiCache<AdminOverview>("/admin/overview");
-  const cachedEscalations = peekApiCache<{ escalations: AdminEscalation[] }>("/admin/escalations");
-  const cachedApprovals = peekApiCache<AdminApprovalsResponse>("/admin/approvals");
-  const cachedDownloads = peekApiCache<DownloadTelemetry>("/admin/downloads");
-  const cachedSessions = peekApiCache<AdminSessionsResponse>("/admin/sessions");
-  const cachedQuotas = peekApiCache<AdminQuotasResponse>("/admin/quotas");
-  const cachedMutations = peekApiCache<{ mutations: SharedMutationItem[] }>(
-    "/admin/shared-mutations",
-  );
-  const cachedRequests = peekApiCache<{ requests: AdminRequest[] }>("/admin/requests");
-  const cachedUsers = peekApiCache<{ users: AdminUser[] }>("/admin/users");
-  const cachedLibraries = peekApiCache<{
-    libraries: PlexLibrarySection[];
-    email_configured: boolean;
-  }>("/admin/plex/libraries");
-  const cachedIntegrations = peekApiCache<
-    Record<string, IntegrationDiagnostic>
-  >("/status/integrations");
+  const [initialCache] = useState(() => ({
+    overview: peekApiCache<AdminOverview>("/admin/overview"),
+    escalations: peekApiCache<{ escalations: AdminEscalation[] }>("/admin/escalations"),
+    approvals: peekApiCache<AdminApprovalsResponse>("/admin/approvals"),
+    downloads: peekApiCache<DownloadTelemetry>("/admin/downloads"),
+    sessions: peekApiCache<AdminSessionsResponse>("/admin/sessions"),
+    quotas: peekApiCache<AdminQuotasResponse>("/admin/quotas"),
+    mutations: peekApiCache<{ mutations: SharedMutationItem[] }>("/admin/shared-mutations"),
+    requests: peekApiCache<{ requests: AdminRequest[] }>("/admin/requests"),
+    users: peekApiCache<{ users: AdminUser[] }>("/admin/users"),
+    libraries: peekApiCache<{
+      libraries: PlexLibrarySection[];
+      email_configured: boolean;
+    }>("/admin/plex/libraries"),
+    integrations: peekApiCache<Record<string, IntegrationDiagnostic>>("/status/integrations"),
+  }));
 
-  const [overview, setOverview] = useState<AdminOverview | null>(() => cachedOverview ?? null);
+  const [overview, setOverview] = useState<AdminOverview | null>(() => initialCache.overview ?? null);
   const [escalations, setEscalations] = useState<AdminEscalation[]>(
-    () => cachedEscalations?.escalations ?? [],
+    () => initialCache.escalations?.escalations ?? [],
   );
   const [escalationFilter, setEscalationFilter] = useState<EscalationFilter>("all");
   const [approvals, setApprovals] = useState<AdminApprovalItem[]>(
-    () => cachedApprovals?.approvals ?? [],
+    () => initialCache.approvals?.approvals ?? [],
   );
   const [approvalsConfigured, setApprovalsConfigured] = useState(
-    () => cachedApprovals?.configured ?? true,
+    () => initialCache.approvals?.configured ?? true,
   );
-  const [approvalNotes, setApprovalNotes] = useState<Record<string, string>>({});
   const [decidingApprovalId, setDecidingApprovalId] = useState<string | null>(null);
 
   const [downloads, setDownloads] = useState<DownloadTelemetry | null>(
-    () => cachedDownloads ?? null,
+    () => initialCache.downloads ?? null,
   );
   const [sessionsData, setSessionsData] = useState<{
     available: boolean;
     sessions: PlaybackSession[];
     server_load: ServerLoad | null;
-  } | null>(() => cachedSessions ?? null);
+  } | null>(() => initialCache.sessions ?? null);
 
-  const [quotas, setQuotas] = useState<AdminQuotaUser[]>(() => cachedQuotas?.users ?? []);
+  const [quotas, setQuotas] = useState<AdminQuotaUser[]>(() => initialCache.quotas?.users ?? []);
   const [quotasConfigured, setQuotasConfigured] = useState(
-    () => cachedQuotas?.configured ?? true,
+    () => initialCache.quotas?.configured ?? true,
   );
   const [quotasDegraded, setQuotasDegraded] = useState<Record<string, string>>(
-    () => cachedQuotas?.degraded ?? {},
+    () => initialCache.quotas?.degraded ?? {},
   );
 
   const [mutations, setMutations] = useState<SharedMutationItem[]>(
-    () => cachedMutations?.mutations ?? [],
+    () => initialCache.mutations?.mutations ?? [],
   );
   const [revertingId, setRevertingId] = useState<number | null>(null);
 
-  const [requests, setRequests] = useState<AdminRequest[]>(() => cachedRequests?.requests ?? []);
-  const [users, setUsers] = useState<AdminUser[]>(() => cachedUsers?.users ?? []);
+  const [requests, setRequests] = useState<AdminRequest[]>(() => initialCache.requests?.requests ?? []);
+  const [users, setUsers] = useState<AdminUser[]>(() => initialCache.users?.users ?? []);
   const [updatingUserId, setUpdatingUserId] = useState<number | null>(null);
 
   const [integrations, setIntegrations] = useState<
     Record<string, IntegrationDiagnostic>
-  >(() => cachedIntegrations ?? {});
+  >(() => initialCache.integrations ?? {});
   const [testingService, setTestingService] = useState<string | null>(null);
   const [togglingMaintenance, setTogglingMaintenance] = useState<string | null>(null);
   const [resettingBreaker, setResettingBreaker] = useState<string | null>(null);
@@ -277,15 +288,15 @@ export default function AdminPage() {
 
   const [loadedTabs, setLoadedTabs] = useState<Set<Tab>>(() => {
     const initial = new Set<Tab>();
-    if (cachedEscalations) initial.add("escalations");
-    if (cachedApprovals) initial.add("approvals");
-    if (cachedDownloads) initial.add("downloads");
-    if (cachedSessions) initial.add("streams");
-    if (cachedQuotas) initial.add("quotas");
-    if (cachedMutations) initial.add("mutations");
-    if (cachedRequests) initial.add("requests");
-    if (cachedUsers) initial.add("users");
-    if (cachedIntegrations) initial.add("integrations");
+    if (initialCache.escalations) initial.add("escalations");
+    if (initialCache.approvals) initial.add("approvals");
+    if (initialCache.downloads) initial.add("downloads");
+    if (initialCache.sessions) initial.add("streams");
+    if (initialCache.quotas) initial.add("quotas");
+    if (initialCache.mutations) initial.add("mutations");
+    if (initialCache.requests) initial.add("requests");
+    if (initialCache.users) initial.add("users");
+    if (initialCache.integrations) initial.add("integrations");
     return initial;
   });
   const [tabLoading, setTabLoading] = useState(false);
@@ -298,38 +309,21 @@ export default function AdminPage() {
   const [pendingConfirm, setPendingConfirm] = useState<PendingAdminConfirm | null>(null);
   const [confirmError, setConfirmError] = useState<string | null>(null);
 
-  // Invite & onboarding state
+  // Invite & onboarding library state
   const [libraries, setLibraries] = useState<PlexLibrarySection[]>(
-    () => cachedLibraries?.libraries ?? [],
+    () => initialCache.libraries?.libraries ?? [],
   );
   const [selectedLibs, setSelectedLibs] = useState<Set<number>>(
     () =>
       new Set(
-        (cachedLibraries?.libraries ?? [])
+        (initialCache.libraries?.libraries ?? [])
           .filter((lib) => lib.default_selected)
           .map((lib) => lib.id),
       ),
   );
   const [emailConfigured, setEmailConfigured] = useState(
-    () => cachedLibraries?.email_configured ?? true,
+    () => initialCache.libraries?.email_configured ?? true,
   );
-  const [inviteIdentifier, setInviteIdentifier] = useState("");
-  const [inviteEmail, setInviteEmail] = useState("");
-  const [sendWelcome, setSendWelcome] = useState(true);
-  const [inviteLocale, setInviteLocale] = useState<"el" | "en">(lang);
-  const [inviteLocaleTouched, setInviteLocaleTouched] = useState(false);
-  const [inviting, setInviting] = useState(false);
-  const [inviteFeedback, setInviteFeedback] = useState<{
-    tone: "success" | "warn" | "error";
-    text: string;
-    diagnostic?: string;
-  } | null>(null);
-
-  useEffect(() => {
-    if (!inviteLocaleTouched) {
-      setInviteLocale(lang);
-    }
-  }, [lang, inviteLocaleTouched]);
 
   useEffect(() => {
     return subscribeApiCache<AdminOverview>("/admin/overview", (ov) => {
@@ -776,56 +770,70 @@ export default function AdminPage() {
     [updateEscalation],
   );
 
-  const handleApprovalDecision = async (
-    item: AdminApprovalItem,
-    decision: "approve" | "reject",
-    inlineOnError = false,
-  ): Promise<boolean> => {
-    const notes = (approvalNotes[item.id] ?? "").trim() || undefined;
-    setDecidingApprovalId(item.id);
-    setToast(null);
-    if (inlineOnError) setConfirmError(null);
-    try {
-      if (decision === "approve") {
-        await api.approvePulsarrRequest(item.id, notes);
-      } else {
-        await api.rejectPulsarrRequest(item.id, notes);
-      }
-      setApprovals((prev) => prev.filter((a) => a.id !== item.id));
-      setApprovalNotes((prev) => {
-        const copy = { ...prev };
-        delete copy[item.id];
-        return copy;
-      });
-      setToast({
-        id: `appr-${Date.now()}-${item.id}`,
-        type: "success",
-        title:
-          decision === "approve"
-            ? t("admin.ops.approvedToast")
-            : t("admin.ops.rejectedToast"),
-        message: item.title,
-      });
-      void loadOverview();
-      return true;
-    } catch (err) {
-      const resolved = resolveAdminError(err, t, t("admin.ops.approvalFailed"));
-      if (inlineOnError) {
-        setConfirmError(resolved.message);
-      } else {
+  const handleApprovalDecision = useCallback(
+    async (
+      item: AdminApprovalItem,
+      decision: "approve" | "reject",
+      note = "",
+      inlineOnError = false,
+    ): Promise<boolean> => {
+      const notes = note.trim() || undefined;
+      setDecidingApprovalId(item.id);
+      setToast(null);
+      if (inlineOnError) setConfirmError(null);
+      try {
+        if (decision === "approve") {
+          await api.approvePulsarrRequest(item.id, notes);
+        } else {
+          await api.rejectPulsarrRequest(item.id, notes);
+        }
+        setApprovals((prev) => prev.filter((a) => a.id !== item.id));
         setToast({
-          id: `appr-err-${Date.now()}-${item.id}`,
-          type: "error",
-          title: t("common.error"),
-          message: resolved.message,
-          diagnostic: resolved.diagnostic,
+          id: `appr-${Date.now()}-${item.id}`,
+          type: "success",
+          title:
+            decision === "approve"
+              ? t("admin.ops.approvedToast")
+              : t("admin.ops.rejectedToast"),
+          message: item.title,
         });
+        void loadOverview();
+        return true;
+      } catch (err) {
+        const resolved = resolveAdminError(err, t, t("admin.ops.approvalFailed"));
+        if (inlineOnError) {
+          setConfirmError(resolved.message);
+        } else {
+          setToast({
+            id: `appr-err-${Date.now()}-${item.id}`,
+            type: "error",
+            title: t("common.error"),
+            message: resolved.message,
+            diagnostic: resolved.diagnostic,
+          });
+        }
+        return false;
+      } finally {
+        setDecidingApprovalId(null);
       }
-      return false;
-    } finally {
-      setDecidingApprovalId(null);
-    }
-  };
+    },
+    [t, loadOverview],
+  );
+
+  const handleApproveItem = useCallback(
+    (item: AdminApprovalItem, note: string) => {
+      void handleApprovalDecision(item, "approve", note);
+    },
+    [handleApprovalDecision],
+  );
+
+  const handleRequestRejectApproval = useCallback(
+    (item: AdminApprovalItem, note: string) => {
+      setConfirmError(null);
+      setPendingConfirm({ kind: "reject_approval", item, note });
+    },
+    [],
+  );
 
   const {
     remediate: handleDownloadAction,
@@ -876,7 +884,7 @@ export default function AdminPage() {
     if (!pendingConfirm) return;
     let ok = false;
     if (pendingConfirm.kind === "reject_approval") {
-      ok = await handleApprovalDecision(pendingConfirm.item, "reject", true);
+      ok = await handleApprovalDecision(pendingConfirm.item, "reject", pendingConfirm.note, true);
     } else if (pendingConfirm.kind === "blocklist_download") {
       setConfirmError(null);
       ok = await handleDownloadAction(pendingConfirm.item, "blocklist_and_research", {
@@ -891,107 +899,45 @@ export default function AdminPage() {
     }
   };
 
-  const handleToggleCanRequest = async (target: AdminUser, next: boolean) => {
-    setUpdatingUserId(target.id);
-    setToast(null);
-    try {
-      const res = await api.updateAdminUser(target.id, { can_request: next });
-      setUsers((prev) => prev.map((u) => (u.id === target.id ? res.user : u)));
-      setToast({
-        id: `user-${Date.now()}-${target.id}`,
-        type: "success",
-        title: target.username,
-        message: next
-          ? t("admin.ops.canRequestEnabled")
-          : t("admin.ops.canRequestDisabled"),
-      });
-    } catch (err) {
-      const resolved = resolveAdminError(err, t, t("admin.ops.userUpdateFailed"));
-      setToast({
-        id: `user-err-${Date.now()}-${target.id}`,
-        type: "error",
-        title: t("common.error"),
-        message: resolved.message,
-        diagnostic: resolved.diagnostic,
-      });
-    } finally {
-      setUpdatingUserId(null);
-    }
-  };
+  const handleToggleCanRequest = useCallback(
+    async (target: AdminUser, next: boolean) => {
+      setUpdatingUserId(target.id);
+      setToast(null);
+      try {
+        const res = await api.updateAdminUser(target.id, { can_request: next });
+        setUsers((prev) => prev.map((u) => (u.id === target.id ? res.user : u)));
+        setToast({
+          id: `user-${Date.now()}-${target.id}`,
+          type: "success",
+          title: target.username,
+          message: next
+            ? t("admin.ops.canRequestEnabled")
+            : t("admin.ops.canRequestDisabled"),
+        });
+      } catch (err) {
+        const resolved = resolveAdminError(err, t, t("admin.ops.userUpdateFailed"));
+        setToast({
+          id: `user-err-${Date.now()}-${target.id}`,
+          type: "error",
+          title: t("common.error"),
+          message: resolved.message,
+          diagnostic: resolved.diagnostic,
+        });
+      } finally {
+        setUpdatingUserId(null);
+      }
+    },
+    [t],
+  );
 
-  const toggleLibrary = (id: number) => {
+  const toggleLibrary = useCallback((id: number) => {
     setSelectedLibs((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
-  };
-
-  const submitInvite = async (mode: "full" | "emailOnly") => {
-    const cleanId = inviteIdentifier.trim();
-    const cleanEmail = inviteEmail.trim();
-    if (mode === "full" && !cleanId) return;
-    const effectiveEmail = cleanEmail || (cleanId.includes("@") ? cleanId : "");
-    if (mode === "emailOnly" && !effectiveEmail) return;
-
-    setInviting(true);
-    setInviteFeedback(null);
-    try {
-      const res = await api.inviteUser({
-        identifier: cleanId,
-        email: cleanEmail || null,
-        library_section_ids: selectedLibs.size > 0 ? [...selectedLibs] : null,
-        send_plex_invite: mode === "full",
-        send_welcome_email: mode === "emailOnly" ? true : sendWelcome && emailConfigured,
-        locale: inviteLocale,
-      });
-
-      const target = res.resolved_username || res.resolved_email || cleanId;
-      if (mode === "emailOnly") {
-        setInviteFeedback({
-          tone: "success",
-          text: t("admin.invite.successEmailOnly", { email: res.resolved_email || effectiveEmail }),
-        });
-      } else if (res.email_sent && res.resolved_email) {
-        setInviteFeedback({
-          tone: "success",
-          text:
-            res.plex_status === "already_shared"
-              ? t("admin.invite.successAlreadyBoth", { email: res.resolved_email })
-              : t("admin.invite.successBoth", { email: res.resolved_email }),
-        });
-        setInviteIdentifier("");
-        setInviteEmail("");
-      } else if (res.email_reason === "missing_email") {
-        setInviteFeedback({
-          tone: "warn",
-          text: t("admin.invite.successPlexMissingEmail", { target }),
-        });
-      } else if (res.email_reason === "send_failed") {
-        setInviteFeedback({
-          tone: "warn",
-          text: t("admin.invite.successPlexEmailFailed", { target }),
-        });
-      } else {
-        setInviteFeedback({
-          tone: "success",
-          text: t("admin.invite.successPlexOnly", { target }),
-        });
-        setInviteIdentifier("");
-        setInviteEmail("");
-      }
-    } catch (err) {
-      const resolved = resolveAdminError(err, t, t("admin.invite.errorGeneric"));
-      setInviteFeedback({
-        tone: "error",
-        text: resolved.message,
-        diagnostic: resolved.diagnostic?.detail,
-      });
-    } finally {
-      setInviting(false);
-    }
-  };
+  }, []);
 
   const { openEscalationsCount, resolvedEscalationsCount } = useMemo(() => {
     let open = 0;
@@ -1010,94 +956,94 @@ export default function AdminPage() {
   }, [escalations, escalationFilter]);
 
   const isDesktop = useIsDesktop();
-  const degradedMap = overview
-    ? Object.fromEntries(
-        Object.entries(overview.degraded ?? {}).filter(
-          ([key]) => !overview.services?.[key]?.maintenance,
-        ),
-      )
-    : {};
-  const degradedKeys = Object.keys(degradedMap);
-  const degradedNames = degradedKeys
-    .map((k) => k.charAt(0).toUpperCase() + k.slice(1))
-    .join(", ");
-  const approvalsDegraded = "pulsarr" in degradedMap;
-  const downloadsDegraded =
-    "downloads" in degradedMap ||
-    "radarr" in degradedMap ||
-    "sonarr" in degradedMap ||
-    "qbittorrent" in degradedMap;
-  const streamsDegraded = "tautulli" in degradedMap;
+  const {
+    degradedKeys,
+    degradedNames,
+    approvalsDegraded,
+    downloadsDegraded,
+    streamsDegraded,
+  } = useMemo(() => {
+    const degradedMap = overview
+      ? Object.fromEntries(
+          Object.entries(overview.degraded ?? {}).filter(
+            ([key]) => !overview.services?.[key]?.maintenance,
+          ),
+        )
+      : {};
+    const keys = Object.keys(degradedMap);
+    const names = keys
+      .map((k) => k.charAt(0).toUpperCase() + k.slice(1))
+      .join(", ");
+    return {
+      degradedKeys: keys,
+      degradedNames: names,
+      approvalsDegraded: "pulsarr" in degradedMap,
+      downloadsDegraded:
+        "downloads" in degradedMap ||
+        "radarr" in degradedMap ||
+        "sonarr" in degradedMap ||
+        "qbittorrent" in degradedMap,
+      streamsDegraded: "tautulli" in degradedMap,
+    };
+  }, [overview]);
 
-  type SectionItem = {
-    key: Tab;
-    label: string;
-    count?: number;
-    degraded?: boolean;
-    tone?: "warning" | "accent" | "danger" | "neutral";
-  };
-
-  type SectionGroup = {
-    id: string;
-    label: string;
-    items: SectionItem[];
-  };
-
-  const sectionGroups: SectionGroup[] = [
-    {
-      id: "inbox",
-      label: t("admin.groups.inbox"),
-      items: [
-        {
-          key: "escalations",
-          label: t("admin.escalations"),
-          count: overview?.open_escalations,
-          tone: "warning",
-        },
-        {
-          key: "approvals",
-          label: t("admin.ops.approvalsTab"),
-          count: overview?.pending_approvals,
-          degraded: approvalsDegraded,
-          tone: "accent",
-        },
-        { key: "requests", label: t("admin.requests") },
-      ],
-    },
-    {
-      id: "live-server",
-      label: t("admin.groups.liveServer"),
-      items: [
-        {
-          key: "streams",
-          label: t("admin.ops.serverStreamsTab"),
-          count: overview?.active_streams,
-          degraded: streamsDegraded,
-          tone: "neutral",
-        },
-        {
-          key: "downloads",
-          label: t("admin.ops.downloadsTab"),
-          count: overview?.stuck_downloads,
-          degraded: downloadsDegraded,
-          tone: "danger",
-        },
-        { key: "integrations", label: t("admin.integrations") },
-      ],
-    },
-    {
-      id: "governance",
-      label: t("admin.groups.governance"),
-      items: [
-        { key: "users", label: t("admin.users") },
-        { key: "quotas", label: t("admin.ops.quotasTab") },
-        { key: "mutations", label: t("admin.ops.mutationsTab") },
-      ],
-    },
-  ];
-
-  const tabs: SectionItem[] = sectionGroups.flatMap((group) => group.items);
-  const tabIndexByKey = new Map<Tab, number>(tabs.map((item, idx) => [item.key, idx]));
+  const { sectionGroups, tabs, tabIndexByKey } = useMemo(() => {
+    const groups: SectionGroup[] = [
+      {
+        id: "inbox",
+        label: t("admin.groups.inbox"),
+        items: [
+          {
+            key: "escalations",
+            label: t("admin.escalations"),
+            count: overview?.open_escalations,
+            tone: "warning",
+          },
+          {
+            key: "approvals",
+            label: t("admin.ops.approvalsTab"),
+            count: overview?.pending_approvals,
+            degraded: approvalsDegraded,
+            tone: "accent",
+          },
+          { key: "requests", label: t("admin.requests") },
+        ],
+      },
+      {
+        id: "live-server",
+        label: t("admin.groups.liveServer"),
+        items: [
+          {
+            key: "streams",
+            label: t("admin.ops.serverStreamsTab"),
+            count: overview?.active_streams,
+            degraded: streamsDegraded,
+            tone: "neutral",
+          },
+          {
+            key: "downloads",
+            label: t("admin.ops.downloadsTab"),
+            count: overview?.stuck_downloads,
+            degraded: downloadsDegraded,
+            tone: "danger",
+          },
+          { key: "integrations", label: t("admin.integrations") },
+        ],
+      },
+      {
+        id: "governance",
+        label: t("admin.groups.governance"),
+        items: [
+          { key: "users", label: t("admin.users") },
+          { key: "quotas", label: t("admin.ops.quotasTab") },
+          { key: "mutations", label: t("admin.ops.mutationsTab") },
+        ],
+      },
+    ];
+    const flatTabs: SectionItem[] = groups.flatMap((group) => group.items);
+    const indexByKey = new Map<Tab, number>(flatTabs.map((item, idx) => [item.key, idx]));
+    return { sectionGroups: groups, tabs: flatTabs, tabIndexByKey: indexByKey };
+  }, [t, overview, approvalsDegraded, streamsDegraded, downloadsDegraded]);
   const activeSectionLabel = tabs.find((item) => item.key === tab)?.label ?? t("admin.escalations");
 
   const activeGroupLabel =
@@ -1405,85 +1351,16 @@ export default function AdminPage() {
                     blurb={t("admin.ops.noApprovalsBlurb")}
                   />
                 ) : (
-                  approvals.map((item) => {
-                    const busy = decidingApprovalId === item.id;
-                    const requester = item.username || item.requester || item.user_id || "—";
-                    return (
-                      <article key={item.id} className="rounded-card bg-surface p-4 sm:p-5">
-                        <div className="flex gap-3.5">
-                          {item.thumb ? (
-                            <img
-                              src={item.thumb}
-                              alt={item.title}
-                              className="h-20 w-14 shrink-0 rounded-lg object-cover ring-1 ring-white/10"
-                            />
-                          ) : (
-                            <span className="flex h-20 w-14 shrink-0 items-center justify-center rounded-lg bg-fill-2 text-label-3">
-                              <FilmIcon className="h-6 w-6" />
-                            </span>
-                          )}
-                          <div className="min-w-0 flex-1">
-                            <h2 className="text-body font-semibold text-label">{item.title}</h2>
-                            <p className="mt-0.5 text-subhead text-label-2">
-                              {requester} ·{" "}
-                              {item.media_type === "movie"
-                                ? t("subtitles.movie")
-                                : t("subtitles.show")}
-                            </p>
-                            {item.created_at && (
-                              <p className="mt-0.5 text-footnote text-label-3">
-                                {formatDateTime(item.created_at, lang)}
-                              </p>
-                            )}
-                            {item.reason && (
-                              <p className="mt-2 rounded-[10px] bg-warning/[0.1] px-2.5 py-1.5 text-footnote text-label-2">
-                                {item.reason}
-                              </p>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="mt-3 space-y-2.5 border-t border-sep pt-3">
-                          <input
-                            type="text"
-                            maxLength={500}
-                            value={approvalNotes[item.id] ?? ""}
-                            onChange={(e) =>
-                              setApprovalNotes((prev) => ({ ...prev, [item.id]: e.target.value }))
-                            }
-                            placeholder={t("admin.ops.approvalNotesPlaceholder")}
-                            aria-label={t("admin.ops.approvalNotesPlaceholder")}
-                            className="field"
-                          />
-                          <div className="flex flex-wrap gap-2">
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => void handleApprovalDecision(item, "approve")}
-                              aria-label={`${t("admin.ops.approve")} — ${item.title}`}
-                              className="btn btn-sm btn-filled gap-1.5"
-                            >
-                              {busy ? <Spinner className="h-4 w-4" /> : <CheckIcon className="h-4 w-4" />}
-                              <span>{t("admin.ops.approve")}</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => {
-                                setConfirmError(null);
-                                setPendingConfirm({ kind: "reject_approval", item });
-                              }}
-                              aria-label={`${t("admin.ops.reject")} — ${item.title}`}
-                              className="btn btn-sm btn-destructive gap-1.5"
-                            >
-                              <XIcon className="h-4 w-4" />
-                              <span>{t("admin.ops.reject")}</span>
-                            </button>
-                          </div>
-                        </div>
-                      </article>
-                    );
-                  })
+                  approvals.map((item) => (
+                    <ApprovalCard
+                      key={item.id}
+                      item={item}
+                      lang={lang}
+                      busy={decidingApprovalId === item.id}
+                      onApprove={handleApproveItem}
+                      onRequestReject={handleRequestRejectApproval}
+                    />
+                  ))
                 )}
               </div>
             )}
@@ -2308,205 +2185,23 @@ export default function AdminPage() {
 
             {tab === "users" && (
               <div className="space-y-4">
-                <section className="rounded-card bg-surface p-4 sm:p-5">
-                  <h2 className="text-body font-semibold text-label">{t("admin.invite.title")}</h2>
-                  <p className="mt-0.5 text-footnote text-label-2">{t("admin.invite.subtitle")}</p>
-
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      void submitInvite("full");
-                    }}
-                    className="mt-4 space-y-3"
-                  >
-                    <input
-                      type="text"
-                      value={inviteIdentifier}
-                      onChange={(e) => setInviteIdentifier(e.target.value)}
-                      placeholder={t("admin.invite.identifierPlaceholder")}
-                      aria-label={t("admin.invite.identifierPlaceholder")}
-                      className="field"
-                    />
-                    <input
-                      type="email"
-                      value={inviteEmail}
-                      onChange={(e) => setInviteEmail(e.target.value)}
-                      placeholder={t("admin.invite.emailPlaceholder")}
-                      aria-label={t("admin.invite.emailPlaceholder")}
-                      className="field"
-                    />
-
-                    {libraries.length > 0 && (
-                      <div>
-                        <p className="mb-2 text-footnote font-medium text-label-2">
-                          {t("admin.invite.librariesLabel")}
-                        </p>
-                        <div className="flex flex-wrap gap-2">
-                          {libraries.map((lib) => {
-                            const active = selectedLibs.has(lib.id);
-                            return (
-                              <button
-                                key={lib.id}
-                                type="button"
-                                aria-pressed={active}
-                                onClick={() => toggleLibrary(lib.id)}
-                                className="pill"
-                              >
-                                {lib.title}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
-
-                    {emailConfigured && (
-                      <div className="space-y-2.5">
-                        <label className="flex min-h-[44px] cursor-pointer items-center gap-2.5 py-2 text-subhead text-label-2">
-                          <input
-                            type="checkbox"
-                            checked={sendWelcome}
-                            onChange={(e) => setSendWelcome(e.target.checked)}
-                            className="hit-44 h-4 w-4 shrink-0 accent-accent"
-                          />
-                          <span>{t("admin.invite.sendWelcomeToggle")}</span>
-                        </label>
-
-                        <div>
-                          <p className="mb-2 text-footnote font-medium text-label-2">
-                            {t("admin.invite.localeLabel")}
-                          </p>
-                          <div className="flex flex-wrap gap-2">
-                            {(["el", "en"] as const).map((loc) => {
-                              const active = inviteLocale === loc;
-                              return (
-                                <button
-                                  key={loc}
-                                  type="button"
-                                  aria-pressed={active}
-                                  onClick={() => {
-                                    setInviteLocale(loc);
-                                    setInviteLocaleTouched(true);
-                                  }}
-                                  className="pill"
-                                >
-                                  {t(`admin.invite.localeOption.${loc}`)}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      </div>
-                    )}
-
-                    {inviteFeedback && (
-                      <div
-                        role={inviteFeedback.tone === "error" ? "alert" : "status"}
-                        className={`rounded-[12px] px-3.5 py-2.5 text-footnote ${
-                          inviteFeedback.tone === "success"
-                            ? "bg-positive/[0.12] text-positive"
-                            : inviteFeedback.tone === "warn"
-                              ? "bg-warning/[0.12] text-warning"
-                              : "bg-danger/[0.12] text-danger"
-                        }`}
-                      >
-                        <p>{inviteFeedback.text}</p>
-                        {inviteFeedback.diagnostic && (
-                          <p className="mt-1.5 break-words font-mono text-caption text-label-2">
-                            {t("requests.diagnosticLabel")}: {inviteFeedback.diagnostic}
-                          </p>
-                        )}
-                      </div>
-                    )}
-
-                    <div className="flex flex-wrap items-center gap-2 pt-1">
-                      <button
-                        type="submit"
-                        disabled={inviting || !inviteIdentifier.trim()}
-                        className="btn btn-sm btn-filled gap-1.5"
-                      >
-                        {inviting ? (
-                          <Spinner className="h-4 w-4" />
-                        ) : (
-                          <SendIcon className="h-4 w-4" />
-                        )}
-                        <span>
-                          {inviting ? t("admin.invite.sendingBtn") : t("admin.invite.submitBtn")}
-                        </span>
-                      </button>
-
-                      {emailConfigured &&
-                        (inviteEmail.trim().includes("@") ||
-                          inviteIdentifier.trim().includes("@")) && (
-                          <button
-                            type="button"
-                            disabled={inviting}
-                            onClick={() => void submitInvite("emailOnly")}
-                            className="btn btn-sm btn-gray"
-                          >
-                            {t("admin.invite.emailOnlyBtn")}
-                          </button>
-                        )}
-                    </div>
-                  </form>
-                </section>
+                <UserInviteForm
+                  libraries={libraries}
+                  selectedLibs={selectedLibs}
+                  emailConfigured={emailConfigured}
+                  lang={lang}
+                  onToggleLibrary={toggleLibrary}
+                />
 
                 <ul className="group-list">
                   {users.map((item) => (
-                    <li key={item.id} className="row flex-wrap justify-between gap-3 py-3">
-                      <div className="min-w-0 flex-1">
-                        <p className="flex min-w-0 items-center gap-2 text-body text-label">
-                          <span className="truncate font-medium">{item.username}</span>
-                          {item.role === "admin" && (
-                            <span className="tag tag-orange">{t("account.owner")}</span>
-                          )}
-                        </p>
-                        <p className="truncate text-footnote text-label-2">
-                          {t("admin.lastSeen")}: {formatDateOnly(item.last_seen_at, lang)}
-                        </p>
-                        <div className="mt-2 flex flex-wrap gap-1">
-                          {(
-                            [
-                              { key: "tautulli", label: "Tautulli" },
-                              { key: "pulsarr", label: "Pulsarr" },
-                              { key: "plex_token", label: "Plex" },
-                            ] as const
-                          ).map(({ key, label }) => {
-                            const isLinked = Boolean(item.linked[key]);
-                            const linkedStatus = isLinked
-                              ? t("admin.linkedState.linked")
-                              : t("admin.linkedState.unlinked");
-                            return (
-                              <span
-                                key={key}
-                                title={`${label} — ${linkedStatus}`}
-                                className={`tag px-2 ${isLinked ? "tag-green" : "tag-gray"}`}
-                              >
-                                {isLinked ? (
-                                  <CheckIcon className="h-3 w-3 shrink-0 [stroke-width:2.6]" />
-                                ) : (
-                                  <XIcon className="h-3 w-3 shrink-0 opacity-70 [stroke-width:2.2]" />
-                                )}
-                                <span>{label}</span>
-                                <span className="sr-only"> — {linkedStatus}</span>
-                              </span>
-                            );
-                          })}
-                        </div>
-                      </div>
-
-                      <div className="flex shrink-0 items-center gap-2.5">
-                        <span className="text-footnote text-label-2">
-                          {t("admin.ops.canRequestLabel")}
-                        </span>
-                        <Switch
-                          checked={item.can_request}
-                          disabled={updatingUserId === item.id || item.role === "admin"}
-                          onChange={(next) => void handleToggleCanRequest(item, next)}
-                          label={`${t("admin.ops.canRequestLabel")} — ${item.username}`}
-                        />
-                      </div>
-                    </li>
+                    <UserRow
+                      key={item.id}
+                      item={item}
+                      lang={lang}
+                      updating={updatingUserId === item.id}
+                      onToggleCanRequest={handleToggleCanRequest}
+                    />
                   ))}
                 </ul>
               </div>
@@ -2936,5 +2631,406 @@ const EscalationCard = memo(function EscalationCard({
         </div>
       )}
     </article>
+  );
+});
+
+const ApprovalCard = memo(function ApprovalCard({
+  item,
+  lang,
+  busy,
+  onApprove,
+  onRequestReject,
+}: {
+  item: AdminApprovalItem;
+  lang: "el" | "en";
+  busy: boolean;
+  onApprove: (item: AdminApprovalItem, note: string) => void;
+  onRequestReject: (item: AdminApprovalItem, note: string) => void;
+}) {
+  const { t } = useTranslation();
+  const [note, setNote] = useState("");
+  const requester = item.username || item.requester || item.user_id || "—";
+
+  return (
+    <article className="rounded-card bg-surface p-4 sm:p-5">
+      <div className="flex gap-3.5">
+        {item.thumb ? (
+          <img
+            src={item.thumb}
+            alt={item.title}
+            className="h-20 w-14 shrink-0 rounded-lg object-cover ring-1 ring-white/10"
+          />
+        ) : (
+          <span className="flex h-20 w-14 shrink-0 items-center justify-center rounded-lg bg-fill-2 text-label-3">
+            <FilmIcon className="h-6 w-6" />
+          </span>
+        )}
+        <div className="min-w-0 flex-1">
+          <h2 className="text-body font-semibold text-label">{item.title}</h2>
+          <p className="mt-0.5 text-subhead text-label-2">
+            {requester} ·{" "}
+            {item.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show")}
+          </p>
+          {item.created_at && (
+            <p className="mt-0.5 text-footnote text-label-3">
+              {formatDateTime(item.created_at, lang)}
+            </p>
+          )}
+          {item.reason && (
+            <p className="mt-2 rounded-[10px] bg-warning/[0.1] px-2.5 py-1.5 text-footnote text-label-2">
+              {item.reason}
+            </p>
+          )}
+        </div>
+      </div>
+
+      <div className="mt-3 space-y-2.5 border-t border-sep pt-3">
+        <input
+          type="text"
+          maxLength={500}
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+          placeholder={t("admin.ops.approvalNotesPlaceholder")}
+          aria-label={t("admin.ops.approvalNotesPlaceholder")}
+          className="field"
+        />
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => onApprove(item, note)}
+            aria-label={`${t("admin.ops.approve")} — ${item.title}`}
+            className="btn btn-sm btn-filled gap-1.5"
+          >
+            {busy ? <Spinner className="h-4 w-4" /> : <CheckIcon className="h-4 w-4" />}
+            <span>{t("admin.ops.approve")}</span>
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => onRequestReject(item, note)}
+            aria-label={`${t("admin.ops.reject")} — ${item.title}`}
+            className="btn btn-sm btn-destructive gap-1.5"
+          >
+            <XIcon className="h-4 w-4" />
+            <span>{t("admin.ops.reject")}</span>
+          </button>
+        </div>
+      </div>
+    </article>
+  );
+});
+
+const UserInviteForm = memo(function UserInviteForm({
+  libraries,
+  selectedLibs,
+  emailConfigured,
+  lang,
+  onToggleLibrary,
+}: {
+  libraries: PlexLibrarySection[];
+  selectedLibs: Set<number>;
+  emailConfigured: boolean;
+  lang: "el" | "en";
+  onToggleLibrary: (id: number) => void;
+}) {
+  const { t } = useTranslation();
+  const [inviteIdentifier, setInviteIdentifier] = useState("");
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [sendWelcome, setSendWelcome] = useState(true);
+  const [inviteLocale, setInviteLocale] = useState<"el" | "en">(lang);
+  const [inviteLocaleTouched, setInviteLocaleTouched] = useState(false);
+  const [inviting, setInviting] = useState(false);
+  const [inviteFeedback, setInviteFeedback] = useState<{
+    tone: "success" | "warn" | "error";
+    text: string;
+    diagnostic?: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!inviteLocaleTouched) {
+      setInviteLocale(lang);
+    }
+  }, [lang, inviteLocaleTouched]);
+
+  const submitInvite = async (mode: "full" | "emailOnly") => {
+    const cleanId = inviteIdentifier.trim();
+    const cleanEmail = inviteEmail.trim();
+    if (mode === "full" && !cleanId) return;
+    const effectiveEmail = cleanEmail || (cleanId.includes("@") ? cleanId : "");
+    if (mode === "emailOnly" && !effectiveEmail) return;
+
+    setInviting(true);
+    setInviteFeedback(null);
+    try {
+      const res = await api.inviteUser({
+        identifier: cleanId,
+        email: cleanEmail || null,
+        library_section_ids: selectedLibs.size > 0 ? [...selectedLibs] : null,
+        send_plex_invite: mode === "full",
+        send_welcome_email: mode === "emailOnly" ? true : sendWelcome && emailConfigured,
+        locale: inviteLocale,
+      });
+
+      const target = res.resolved_username || res.resolved_email || cleanId;
+      if (mode === "emailOnly") {
+        setInviteFeedback({
+          tone: "success",
+          text: t("admin.invite.successEmailOnly", { email: res.resolved_email || effectiveEmail }),
+        });
+      } else if (res.email_sent && res.resolved_email) {
+        setInviteFeedback({
+          tone: "success",
+          text:
+            res.plex_status === "already_shared"
+              ? t("admin.invite.successAlreadyBoth", { email: res.resolved_email })
+              : t("admin.invite.successBoth", { email: res.resolved_email }),
+        });
+        setInviteIdentifier("");
+        setInviteEmail("");
+      } else if (res.email_reason === "missing_email") {
+        setInviteFeedback({
+          tone: "warn",
+          text: t("admin.invite.successPlexMissingEmail", { target }),
+        });
+      } else if (res.email_reason === "send_failed") {
+        setInviteFeedback({
+          tone: "warn",
+          text: t("admin.invite.successPlexEmailFailed", { target }),
+        });
+      } else {
+        setInviteFeedback({
+          tone: "success",
+          text: t("admin.invite.successPlexOnly", { target }),
+        });
+        setInviteIdentifier("");
+        setInviteEmail("");
+      }
+    } catch (err) {
+      const resolved = resolveAdminError(err, t, t("admin.invite.errorGeneric"));
+      setInviteFeedback({
+        tone: "error",
+        text: resolved.message,
+        diagnostic: resolved.diagnostic?.detail,
+      });
+    } finally {
+      setInviting(false);
+    }
+  };
+
+  return (
+    <section className="rounded-card bg-surface p-4 sm:p-5">
+      <h2 className="text-body font-semibold text-label">{t("admin.invite.title")}</h2>
+      <p className="mt-0.5 text-footnote text-label-2">{t("admin.invite.subtitle")}</p>
+
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submitInvite("full");
+        }}
+        className="mt-4 space-y-3"
+      >
+        <input
+          type="text"
+          value={inviteIdentifier}
+          onChange={(e) => setInviteIdentifier(e.target.value)}
+          placeholder={t("admin.invite.identifierPlaceholder")}
+          aria-label={t("admin.invite.identifierPlaceholder")}
+          className="field"
+        />
+        <input
+          type="email"
+          value={inviteEmail}
+          onChange={(e) => setInviteEmail(e.target.value)}
+          placeholder={t("admin.invite.emailPlaceholder")}
+          aria-label={t("admin.invite.emailPlaceholder")}
+          className="field"
+        />
+
+        {libraries.length > 0 && (
+          <div>
+            <p className="mb-2 text-footnote font-medium text-label-2">
+              {t("admin.invite.librariesLabel")}
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {libraries.map((lib) => {
+                const active = selectedLibs.has(lib.id);
+                return (
+                  <button
+                    key={lib.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => onToggleLibrary(lib.id)}
+                    className="pill"
+                  >
+                    {lib.title}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {emailConfigured && (
+          <div className="space-y-2.5">
+            <label className="flex min-h-[44px] cursor-pointer items-center gap-2.5 py-2 text-subhead text-label-2">
+              <input
+                type="checkbox"
+                checked={sendWelcome}
+                onChange={(e) => setSendWelcome(e.target.checked)}
+                className="hit-44 h-4 w-4 shrink-0 accent-accent"
+              />
+              <span>{t("admin.invite.sendWelcomeToggle")}</span>
+            </label>
+
+            <div>
+              <p className="mb-2 text-footnote font-medium text-label-2">
+                {t("admin.invite.localeLabel")}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {(["el", "en"] as const).map((loc) => {
+                  const active = inviteLocale === loc;
+                  return (
+                    <button
+                      key={loc}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => {
+                        setInviteLocale(loc);
+                        setInviteLocaleTouched(true);
+                      }}
+                      className="pill"
+                    >
+                      {t(`admin.invite.localeOption.${loc}`)}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {inviteFeedback && (
+          <div
+            role={inviteFeedback.tone === "error" ? "alert" : "status"}
+            className={`rounded-[12px] px-3.5 py-2.5 text-footnote ${
+              inviteFeedback.tone === "success"
+                ? "bg-positive/[0.12] text-positive"
+                : inviteFeedback.tone === "warn"
+                  ? "bg-warning/[0.12] text-warning"
+                  : "bg-danger/[0.12] text-danger"
+            }`}
+          >
+            <p>{inviteFeedback.text}</p>
+            {inviteFeedback.diagnostic && (
+              <p className="mt-1.5 break-words font-mono text-caption text-label-2">
+                {t("requests.diagnosticLabel")}: {inviteFeedback.diagnostic}
+              </p>
+            )}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <button
+            type="submit"
+            disabled={inviting || !inviteIdentifier.trim()}
+            className="btn btn-sm btn-filled gap-1.5"
+          >
+            {inviting ? (
+              <Spinner className="h-4 w-4" />
+            ) : (
+              <SendIcon className="h-4 w-4" />
+            )}
+            <span>
+              {inviting ? t("admin.invite.sendingBtn") : t("admin.invite.submitBtn")}
+            </span>
+          </button>
+
+          {emailConfigured &&
+            (inviteEmail.trim().includes("@") ||
+              inviteIdentifier.trim().includes("@")) && (
+              <button
+                type="button"
+                disabled={inviting}
+                onClick={() => void submitInvite("emailOnly")}
+                className="btn btn-sm btn-gray"
+              >
+                {t("admin.invite.emailOnlyBtn")}
+              </button>
+            )}
+        </div>
+      </form>
+    </section>
+  );
+});
+
+const UserRow = memo(function UserRow({
+  item,
+  lang,
+  updating,
+  onToggleCanRequest,
+}: {
+  item: AdminUser;
+  lang: "el" | "en";
+  updating: boolean;
+  onToggleCanRequest: (target: AdminUser, next: boolean) => void;
+}) {
+  const { t } = useTranslation();
+
+  return (
+    <li className="row flex-wrap justify-between gap-3 py-3">
+      <div className="min-w-0 flex-1">
+        <p className="flex min-w-0 items-center gap-2 text-body text-label">
+          <span className="truncate font-medium">{item.username}</span>
+          {item.role === "admin" && (
+            <span className="tag tag-orange">{t("account.owner")}</span>
+          )}
+        </p>
+        <p className="truncate text-footnote text-label-2">
+          {t("admin.lastSeen")}: {formatDateOnly(item.last_seen_at, lang)}
+        </p>
+        <div className="mt-2 flex flex-wrap gap-1">
+          {(
+            [
+              { key: "tautulli", label: "Tautulli" },
+              { key: "pulsarr", label: "Pulsarr" },
+              { key: "plex_token", label: "Plex" },
+            ] as const
+          ).map(({ key, label }) => {
+            const isLinked = Boolean(item.linked[key]);
+            const linkedStatus = isLinked
+              ? t("admin.linkedState.linked")
+              : t("admin.linkedState.unlinked");
+            return (
+              <span
+                key={key}
+                title={`${label} — ${linkedStatus}`}
+                className={`tag px-2 ${isLinked ? "tag-green" : "tag-gray"}`}
+              >
+                {isLinked ? (
+                  <CheckIcon className="h-3 w-3 shrink-0 [stroke-width:2.6]" />
+                ) : (
+                  <XIcon className="h-3 w-3 shrink-0 opacity-70 [stroke-width:2.2]" />
+                )}
+                <span>{label}</span>
+                <span className="sr-only"> — {linkedStatus}</span>
+              </span>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="flex shrink-0 items-center gap-2.5">
+        <span className="text-footnote text-label-2">
+          {t("admin.ops.canRequestLabel")}
+        </span>
+        <Switch
+          checked={item.can_request}
+          disabled={updating || item.role === "admin"}
+          onChange={(next) => void onToggleCanRequest(item, next)}
+          label={`${t("admin.ops.canRequestLabel")} — ${item.username}`}
+        />
+      </div>
+    </li>
   );
 });
