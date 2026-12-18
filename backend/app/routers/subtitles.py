@@ -20,9 +20,9 @@ from pydantic import BaseModel, Field
 from sqlmodel import Session, col, select
 
 from app import subtitles
-from app.auth.deps import get_current_user
+from app.auth.deps import get_current_user, get_current_user_detached
 from app.config import settings
-from app.db import get_session
+from app.db import engine, get_session
 from app.integrations.base import IntegrationError, ServiceMaintenanceError
 from app.integrations.discord import discord
 from app.integrations.omnisub import OmnisubError, omnisub
@@ -100,18 +100,18 @@ def _refuse(code: str, user: User, extra: dict | None = None) -> HTTPException:
 
 @router.get("/me")
 async def my_subtitle_requests(
-    user: User = Depends(get_current_user),
-    session: Session = Depends(get_session),
+    user: User = Depends(get_current_user_detached),
 ) -> dict[str, Any]:
     """The caller's requests (a whole-show batch is one item). Opening the page
     is seeing them, so finished ones stop counting towards the tab badge."""
     admin = subtitles.is_admin(user)
-    rows = session.exec(
-        select(SubtitleRequest)
-        .where(SubtitleRequest.user_id == user.id)
-        .order_by(col(SubtitleRequest.created_at).desc(), col(SubtitleRequest.id).desc())
-        .limit(_PAGE_SIZE)
-    ).all()
+    with Session(engine, expire_on_commit=False) as session:
+        rows = list(session.exec(
+            select(SubtitleRequest)
+            .where(SubtitleRequest.user_id == user.id)
+            .order_by(col(SubtitleRequest.created_at).desc(), col(SubtitleRequest.id).desc())
+            .limit(_PAGE_SIZE)
+        ).all())
 
     if omnisub.configured:
         cutoff = utcnow() - _INLINE_REFRESH_AGE
@@ -119,9 +119,12 @@ async def my_subtitle_requests(
             r for r in rows
             if r.status in subtitles.ACTIVE_REQUEST_STATUSES and ensure_utc(r.updated_at) < cutoff
         ][:_INLINE_REFRESH]
-        await subtitles.refresh_many(session, stale)
+        if stale:
+            refreshed = await subtitles.refresh_many(None, stale)
+            refreshed_by_id = {r.id: r for r in refreshed if r.id is not None}
+            rows = [refreshed_by_id.get(r.id, r) for r in rows]
 
-    groups = subtitles.group_rows(list(rows))
+    groups = subtitles.group_rows(rows)
     items = [
         subtitles.public_group(
             g, admin,
@@ -134,7 +137,8 @@ async def my_subtitle_requests(
         )
         for g in groups
     ]
-    subtitles.mark_seen(session, user)
+    with Session(engine, expire_on_commit=False) as session:
+        subtitles.mark_seen(session, user)
     return {
         "configured": omnisub.configured,
         "language": omnisub.language,
@@ -244,15 +248,14 @@ async def lookup_subtitles(
 @router.post("/request")
 async def request_subtitles(
     body: TargetBody,
-    user: User = Depends(get_current_user),
-    session: Session = Depends(get_session),
+    user: User = Depends(get_current_user_detached),
 ) -> dict[str, Any]:
     item = _item(body)
     admin = subtitles.is_admin(user)
     try:
         if item["media_type"] == "show" and (body.season is None or body.seasons):
             rows, responses = await subtitles.submit_show(
-                session, user, item, body.retranslate, seasons=body.seasons,
+                None, user, item, body.retranslate, seasons=body.seasons,
             )
             return {
                 "ok": True,
@@ -261,7 +264,7 @@ async def request_subtitles(
                 "request": subtitles.public_group(rows, admin),
             }
         row, response = await subtitles.submit(
-            session, user, item, body.season, body.episodes, body.retranslate,
+            None, user, item, body.season, body.episodes, body.retranslate,
         )
     except subtitles.SubtitleError as exc:
         raise _refuse(exc.code, user, exc.extra) from exc
@@ -292,28 +295,31 @@ def _load_owned_request(session: Session, request_id: int, user: User) -> Subtit
 @router.get("/{request_id}")
 async def get_subtitle_request(
     request_id: int,
-    user: User = Depends(get_current_user),
-    session: Session = Depends(get_session),
+    user: User = Depends(get_current_user_detached),
 ) -> dict[str, Any]:
     """Detailed status, per-episode breakdown, error, and recent logs for one request."""
-    row = _load_owned_request(session, request_id, user)
-    rows = subtitles.batch_rows(session, row)
+    with Session(engine, expire_on_commit=False) as session:
+        row = _load_owned_request(session, request_id, user)
+        rows = subtitles.batch_rows(session, row)
     if omnisub.configured:
         active = [r for r in rows if r.status in subtitles.ACTIVE_REQUEST_STATUSES]
-        await subtitles.refresh_many(session, active)
+        if active:
+            refreshed = await subtitles.refresh_many(None, active)
+            refreshed_by_id = {r.id: r for r in refreshed if r.id is not None}
+            rows = [refreshed_by_id.get(r.id, r) for r in rows]
     return {"request": subtitles.public_group(rows, subtitles.is_admin(user))}
 
 
 @router.post("/{request_id}/cancel")
 async def cancel_subtitle_request(
     request_id: int,
-    user: User = Depends(get_current_user),
-    session: Session = Depends(get_session),
+    user: User = Depends(get_current_user_detached),
 ) -> dict[str, Any]:
     """Cancel a pending/active subtitle request (owner or admin)."""
-    row = _load_owned_request(session, request_id, user)
+    with Session(engine, expire_on_commit=False) as session:
+        row = _load_owned_request(session, request_id, user)
     try:
-        rows = await subtitles.cancel_request(session, row)
+        rows = await subtitles.cancel_request(None, row)
     except subtitles.SubtitleError as exc:
         raise _refuse(exc.code, user, exc.extra) from exc
     except OmnisubError as exc:
@@ -332,12 +338,12 @@ async def cancel_subtitle_request(
 async def escalate_subtitle_request(
     request_id: int,
     body: EscalateBody,
-    user: User = Depends(get_current_user),
-    session: Session = Depends(get_session),
+    user: User = Depends(get_current_user_detached),
 ) -> dict[str, Any]:
     """Send a user message about a subtitle request to the admin via Discord."""
-    row = _load_owned_request(session, request_id, user)
-    rows = subtitles.batch_rows(session, row)
+    with Session(engine, expire_on_commit=False) as session:
+        row = _load_owned_request(session, request_id, user)
+        rows = subtitles.batch_rows(session, row)
     view = subtitles.public_group(rows, admin=True)
 
     ep_summaries = [
@@ -396,9 +402,11 @@ async def escalate_subtitle_request(
         summary=f"[Subtitles: {view['title']}] {body.message.strip()}",
         context_json=json.dumps(subtitle_context, ensure_ascii=False, default=str),
     )
-    session.add(escalation)
-    session.commit()
-    session.refresh(escalation)
+    with Session(engine, expire_on_commit=False) as session:
+        session.add(escalation)
+        session.commit()
+        session.refresh(escalation)
+        escalation_id = escalation.id
 
     owner = settings.owner_display_name
     el = user.locale == "el"
@@ -423,6 +431,6 @@ async def escalate_subtitle_request(
     return {
         "ok": True,
         "delivered": delivered,
-        "escalation_id": escalation.id,
+        "escalation_id": escalation_id,
         "message": msg,
     }

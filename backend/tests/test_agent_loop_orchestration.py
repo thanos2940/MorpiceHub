@@ -813,3 +813,153 @@ async def test_run_turn_post_confirmation_synthesis_failure_keeps_card_and_clear
     assert reloaded is not None
     assert reloaded.gemini_interaction_id is None
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_detached_session", [False, True])
+async def test_run_turn_stale_interaction_retry_failure_persists_cleared_state_without_saving_messages(
+    viewer, db, monkeypatch, use_detached_session
+):
+    """Main loop stale_interaction persists cleared interaction fields even if retry fails and rolls back."""
+    from sqlmodel import select
+
+    from app.models import Message, RateLimitEvent
+
+    conv = Conversation(
+        user_id=viewer.id,
+        title="Existing stale conversation",
+        gemini_interaction_id="int_stale_main",
+        gemini_interaction_model="gemini-3-flash-preview",
+    )
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+    conv_id = conv.id
+
+    seen_prev_ids: list[str | None] = []
+
+    async def fake_stream(**kwargs):
+        seen_prev_ids.append(kwargs.get("previous_interaction_id"))
+        if len(seen_prev_ids) == 1:
+            yield Event(kind="error", text="stale_interaction")
+            return
+        yield Event(kind="error", text="assistant_error")
+
+    monkeypatch.setattr(gemini, "stream", fake_stream)
+
+    ctx = ToolContext(
+        user=viewer,
+        session=None if use_detached_session else db,
+        conversation_id=conv_id,
+    )
+    events = [
+        ev
+        async for ev in run_turn(
+            ctx,
+            conv,
+            "continue please",
+            record_rate_limit=True,
+        )
+    ]
+
+    assert seen_prev_ids == ["int_stale_main", None]
+    assert events == [{"type": "error", "code": "assistant_error"}]
+
+    db.expire_all()
+    reloaded = db.get(Conversation, conv_id)
+    assert reloaded is not None
+    assert reloaded.gemini_interaction_id is None
+    assert reloaded.gemini_interaction_model is None
+    assert db.exec(select(Message).where(Message.conversation_id == conv_id)).all() == []
+    assert db.exec(select(RateLimitEvent)).all() == []
+
+
+@pytest.mark.asyncio
+async def test_run_turn_wrapup_stale_interaction_retry_failure_persists_cleared_state_without_saving_messages(
+    viewer, db, monkeypatch
+):
+    """Wrap-up loop stale_interaction persists cleared interaction fields even when the retry fails and rolls back."""
+    from sqlmodel import select
+
+    from app.models import Message, RateLimitEvent
+
+    monkeypatch.setattr(loop_module, "MAX_TOOL_ROUNDS", 1)
+
+    async def ok_read(ctx, step: int = 0):
+        return {"step": step}
+
+    monkeypatch.setitem(loop_module.READ_HANDLERS, "get_server_load", ok_read)
+
+    conv = Conversation(
+        user_id=viewer.id,
+        title="Existing wrap-up stale conversation",
+        gemini_interaction_id="int_stale_wrap_prior",
+        gemini_interaction_model="gemini-3-flash-preview",
+    )
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+    conv_id = conv.id
+
+    call_num = 0
+    wrap_prev_ids: list[str | None] = []
+
+    async def fake_stream(**kwargs):
+        nonlocal call_num
+        call_num += 1
+        if kwargs["tools"] is not None:
+            yield Event(
+                kind="complete",
+                result=InteractionResult(
+                    interaction_id="int_r1_paused",
+                    model="gemini-3-flash-preview",
+                    status="requires_action",
+                    function_calls=[
+                        FunctionCall(
+                            id="c_wrap_1",
+                            name="get_server_load",
+                            arguments={"step": 1},
+                        )
+                    ],
+                ),
+            )
+            return
+        wrap_prev_ids.append(kwargs.get("previous_interaction_id"))
+        if len(wrap_prev_ids) == 1:
+            yield Event(kind="error", text="stale_interaction")
+            return
+        # Retry fails with non-healthy status -> rolls back ctx.session and exits with error
+        yield Event(
+            kind="complete",
+            result=InteractionResult(
+                interaction_id="int_wrap_retry_failed",
+                model="gemini-3-flash-preview",
+                status="failed",
+            ),
+        )
+
+    monkeypatch.setattr(gemini, "stream", fake_stream)
+
+    events = [
+        ev
+        async for ev in run_turn(
+            ToolContext(user=viewer, session=db, conversation_id=conv_id),
+            conv,
+            "check server load",
+            record_rate_limit=True,
+        )
+    ]
+
+    assert call_num == 3
+    assert wrap_prev_ids == ["int_r1_paused", None]
+    assert events[-1] == {"type": "error", "code": "assistant_error"}
+    assert not any(ev.get("type") == "done" for ev in events)
+
+    db.expire_all()
+    reloaded = db.get(Conversation, conv_id)
+    assert reloaded is not None
+    assert reloaded.gemini_interaction_id is None
+    assert reloaded.gemini_interaction_model is None
+    assert db.exec(select(Message).where(Message.conversation_id == conv_id)).all() == []
+    assert db.exec(select(RateLimitEvent)).all() == []
+
+

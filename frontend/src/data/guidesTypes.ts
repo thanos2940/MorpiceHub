@@ -111,36 +111,3 @@ export interface LocalizedGuideContent {
   whyItHappens: string;
   platforms: LocalizedGuidePlatformContent[];
 }
-
-export interface GuideStep {
-  stepNumber: number;
-  scene: PlexSceneId;
-  action: BilingualText;
-  details: { el: string[]; en: string[] };
-  highlightLabel?: BilingualText;
-}
-
-export interface GuidePlatform {
-  id: GuidePlatformId;
-  name: BilingualText;
-  icon: GuidePlatformId;
-  deviceType: DeviceType;
-  remoteTip?: BilingualText;
-  schematicType: SchematicType;
-  screenshotFilename: string;
-  steps: GuideStep[];
-  proTip?: BilingualText;
-  watchOut?: BilingualText;
-}
-
-export interface InteractiveGuide {
-  id: GuideId;
-  icon: string;
-  category: GuideCategory;
-  badge: BilingualText;
-  title: BilingualText;
-  subtitle: BilingualText;
-  summary: BilingualText;
-  whyItHappens: BilingualText;
-  platforms: GuidePlatform[];
-}

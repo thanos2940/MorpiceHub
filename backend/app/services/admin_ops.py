@@ -154,7 +154,6 @@ def _count_escalations(session: Session) -> tuple[int, int]:
 
 
 async def get_server_health(
-    admin: User,
     session: Session | None,
     *,
     include_activity: bool = False,
@@ -167,7 +166,6 @@ async def get_server_health(
     endpoint, stuck downloads via the lightweight counter. With ``session``
     None, a short-lived session is used so none is held across upstream calls.
     """
-    del admin  # kept for call-site compatibility; the counters are not per-user
     if session is None:
         with Session(engine) as db:
             open_escalations, unresolved_escalations = _count_escalations(db)
@@ -385,6 +383,52 @@ async def get_pulsarr_approvals(
 
     stats = stats_res if isinstance(stats_res, dict) else {}
     return {"configured": True, "approvals": approvals_res or [], "stats": stats}
+
+
+async def review_pulsarr_approval(
+    request_id: str,
+    decision: Literal["approve", "reject"],
+    *,
+    notes: str | None = None,
+) -> dict[str, Any]:
+    """Approve or reject a held Pulsarr request."""
+    if not pulsarr.configured:
+        raise AdminOpsError(
+            "bad_request",
+            "Pulsarr is not configured",
+            error_code="pulsarr_not_configured",
+        )
+
+    clean_request_id = str(request_id or "").strip()
+    norm_decision = str(decision or "").strip().lower()
+    if not clean_request_id or norm_decision not in {"approve", "reject"}:
+        raise AdminOpsError(
+            "bad_request",
+            "Invalid approval payload",
+            error_code="invalid_approval_payload",
+        )
+
+    clean_notes = (notes or "").strip() or None
+    try:
+        if norm_decision == "approve":
+            return await pulsarr.approve_request(clean_request_id, notes=clean_notes)
+        return await pulsarr.reject_request(clean_request_id, notes=clean_notes)
+    except IntegrationError as exc:
+        if exc.status_code == 404:
+            raise AdminOpsError(
+                "not_found",
+                str(exc),
+                public_message=exc.public_message,
+                cause=exc,
+                error_code="approval_not_found",
+            ) from exc
+        raise AdminOpsError(
+            "upstream",
+            str(exc),
+            public_message=exc.public_message,
+            cause=exc,
+            error_code="approval_action_failed",
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -995,15 +1039,13 @@ async def revert_subtitle_timing(
 MISSING_HELD_CONCURRENCY = 6
 
 
-async def get_quotas(session: Session | None = None) -> dict[str, Any]:
+async def get_quotas() -> dict[str, Any]:
     """Per-user Pulsarr quota meters and pending-held counts across registered users.
 
     Users are snapshotted in a short-lived session and any newly discovered
     Pulsarr ids are written back in another, so no SQLite session is held open
-    across the Pulsarr calls. ``session`` is accepted for call-site
-    compatibility and not used.
+    across the Pulsarr calls.
     """
-    del session
     with Session(engine, expire_on_commit=False) as db:
         db_users = list(db.exec(select(User).order_by(col(User.username))).all())
 
