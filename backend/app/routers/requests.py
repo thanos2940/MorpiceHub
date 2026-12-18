@@ -33,7 +33,7 @@ from app.integrations.downloads import (
 from app.integrations.download_health import (
     diagnose as diagnose_download_health,
     diagnose_arr_record,
-    select_worst_arr_record,
+    reason_severity,
 )
 from app.integrations.maintainerr import maintainerr
 from app.integrations.plex import plex
@@ -193,11 +193,37 @@ def _queue_stuck_info(
     return info
 
 
+def _select_best_queue_match(matches: list[dict]) -> dict | None:
+    """Pick the highest-severity diagnosed record, then active/importing, else first."""
+    if not matches:
+        return None
+    worst_record: dict | None = None
+    worst_severity: int | None = None
+    for m in matches:
+        verdict = diagnose_arr_record(m)
+        if verdict:
+            sev = reason_severity(verdict[0])
+            if worst_severity is None or sev < worst_severity:
+                worst_record = m
+                worst_severity = sev
+    if worst_record is not None:
+        return worst_record
+    return (
+        next(
+            (m for m in matches if is_arr_record_downloading(m) or is_arr_record_importing(m)),
+            None,
+        )
+        or matches[0]
+    )
+
+
 def _match_queue_record(
     title: str,
     media_type: str | None,
     user_radarr_queue: list[dict],
     user_sonarr_queue: list[dict],
+    *,
+    queue_index: _QueueIndex | None = None,
 ) -> dict | None:
     """Find the most relevant Radarr/Sonarr queue record for a title.
 
@@ -205,6 +231,9 @@ def _match_queue_record(
     importing ones, and active records over queued ones, so a severe failure on
     one episode in a multi-episode queue is never shadowed.
     """
+    if queue_index is not None:
+        return queue_index.find(title, media_type)
+
     is_movie = (media_type or "movie").strip().lower() == "movie"
     matches: list[dict] = []
     if is_movie:
@@ -218,18 +247,7 @@ def _match_queue_record(
             if _matches_title(title, s_title):
                 matches.append(s)
 
-    if not matches:
-        return None
-    diagnosed = [m for m in matches if diagnose_arr_record(m)]
-    if diagnosed:
-        return select_worst_arr_record(diagnosed)
-    return (
-        next(
-            (m for m in matches if is_arr_record_downloading(m) or is_arr_record_importing(m)),
-            None,
-        )
-        or matches[0]
-    )
+    return _select_best_queue_match(matches)
 
 
 def _extract_timestamp(item: dict | None, *keys: str) -> str | None:
@@ -296,6 +314,184 @@ class _WatchlistIndex:
             wl = candidates[idx]
             if _matches_title(title, wl.get("title") or ""):
                 return wl
+        return None
+
+
+class _DownloadIndex:
+    """Index active downloads by normalized match title and title tokens."""
+
+    def __init__(self, active_downloads: list[dict[str, Any]] | None) -> None:
+        self._entries: list[tuple[dict[str, Any], str, str]] = []
+        self._consumed: set[int] = set()
+        self._by_norm_title: dict[str, list[int]] = {}
+        self._by_token: dict[str, list[int]] = {}
+        for idx, dl in enumerate(active_downloads or ()):
+            dl_raw_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or ""
+            dl_match_name = (
+                dl.get("base_title") or _strip_episode_suffix(dl_raw_name) or dl_raw_name
+            )
+            norm = _normalize_title(dl_match_name)
+            self._entries.append((dl, dl_match_name, norm))
+            if norm:
+                self._by_norm_title.setdefault(norm, []).append(idx)
+            seen_tokens: set[str] = set()
+            for tok in _title_tokens(dl_match_name):
+                if tok in seen_tokens:
+                    continue
+                seen_tokens.add(tok)
+                self._by_token.setdefault(tok, []).append(idx)
+
+    def pop_match(self, title: str) -> dict[str, Any] | None:
+        norm = _normalize_title(title)
+        if not norm:
+            return None
+        cand_indices: set[int] = set()
+        for idx in self._by_norm_title.get(norm, ()):
+            if idx not in self._consumed:
+                cand_indices.add(idx)
+        for tok in _title_tokens(title):
+            for idx in self._by_token.get(tok, ()):
+                if idx not in self._consumed:
+                    cand_indices.add(idx)
+        for idx in sorted(cand_indices):
+            dl, match_name, dl_norm = self._entries[idx]
+            if dl_norm == norm or _matches_title(title, match_name):
+                self._consumed.add(idx)
+                return dl
+        return None
+
+    def remaining(self) -> list[dict[str, Any]]:
+        return [
+            dl
+            for idx, (dl, _, _) in enumerate(self._entries)
+            if idx not in self._consumed
+        ]
+
+
+class _QueueIndex:
+    """Index Radarr/Sonarr queue records separately by normalized title and title tokens."""
+
+    def __init__(
+        self,
+        user_radarr_queue: list[dict[str, Any]] | None,
+        user_sonarr_queue: list[dict[str, Any]] | None,
+    ) -> None:
+        self._movie_entries, self._movie_by_norm, self._movie_by_token = self._build_bucket(
+            user_radarr_queue or (),
+            entity_key="movie",
+        )
+        self._show_entries, self._show_by_norm, self._show_by_token = self._build_bucket(
+            user_sonarr_queue or (),
+            entity_key="series",
+        )
+
+    @staticmethod
+    def _build_bucket(
+        records: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+        *,
+        entity_key: str,
+    ) -> tuple[
+        list[tuple[dict[str, Any], str, str]],
+        dict[str, list[int]],
+        dict[str, list[int]],
+    ]:
+        entries: list[tuple[dict[str, Any], str, str]] = []
+        by_norm: dict[str, list[int]] = {}
+        by_token: dict[str, list[int]] = {}
+        for idx, rec in enumerate(records):
+            rec_title = (rec.get(entity_key) or {}).get("title") or rec.get("title") or ""
+            norm = _normalize_title(rec_title)
+            entries.append((rec, rec_title, norm))
+            if norm:
+                by_norm.setdefault(norm, []).append(idx)
+            seen_tokens: set[str] = set()
+            for tok in _title_tokens(rec_title):
+                if tok in seen_tokens:
+                    continue
+                seen_tokens.add(tok)
+                by_token.setdefault(tok, []).append(idx)
+        return entries, by_norm, by_token
+
+    def find_matches(self, title: str, media_type: str | None) -> list[dict[str, Any]]:
+        norm = _normalize_title(title)
+        if not norm:
+            return []
+        is_movie = (media_type or "movie").strip().lower() == "movie"
+        if is_movie:
+            entries, by_norm, by_token = (
+                self._movie_entries,
+                self._movie_by_norm,
+                self._movie_by_token,
+            )
+        else:
+            entries, by_norm, by_token = (
+                self._show_entries,
+                self._show_by_norm,
+                self._show_by_token,
+            )
+        if not entries:
+            return []
+        cand_indices: set[int] = set(by_norm.get(norm, ()))
+        for tok in _title_tokens(title):
+            cand_indices.update(by_token.get(tok, ()))
+        matches: list[dict[str, Any]] = []
+        for idx in sorted(cand_indices):
+            rec, rec_title, rec_norm = entries[idx]
+            if rec_norm == norm or _matches_title(title, rec_title):
+                matches.append(rec)
+        return matches
+
+    def find(self, title: str, media_type: str | None) -> dict[str, Any] | None:
+        return _select_best_queue_match(self.find_matches(title, media_type))
+
+
+class _PendingItemIndex:
+    """Index Pulsarr pending items by rating_key, normalized title, and title tokens."""
+
+    def __init__(self, pending_items: list[dict[str, Any]] | None) -> None:
+        self._entries: list[tuple[dict[str, Any], str, str, str]] = []
+        self._by_rating_key: dict[str, int] = {}
+        self._by_norm_title: dict[str, list[int]] = {}
+        self._by_token: dict[str, list[int]] = {}
+        for pending in pending_items or ():
+            if not isinstance(pending, dict):
+                continue
+            idx = len(self._entries)
+            p_rk = str(pending.get("rating_key") or "").strip()
+            p_title = str(pending.get("title") or "").strip()
+            norm = _normalize_title(p_title) if p_title else ""
+            self._entries.append((pending, p_rk, p_title, norm))
+            if p_rk and p_rk not in self._by_rating_key:
+                self._by_rating_key[p_rk] = idx
+            if norm:
+                self._by_norm_title.setdefault(norm, []).append(idx)
+                seen_tokens: set[str] = set()
+                for tok in _title_tokens(p_title):
+                    if tok in seen_tokens:
+                        continue
+                    seen_tokens.add(tok)
+                    self._by_token.setdefault(tok, []).append(idx)
+
+    def find(self, rating_key: str | None, title: str) -> dict[str, Any] | None:
+        if not self._entries:
+            return None
+        rk_str = str(rating_key).strip() if rating_key is not None else ""
+        cand_indices: set[int] = set()
+        if rk_str:
+            rk_idx = self._by_rating_key.get(rk_str)
+            if rk_idx is not None:
+                cand_indices.add(rk_idx)
+        norm = _normalize_title(title) if title else ""
+        if norm:
+            cand_indices.update(self._by_norm_title.get(norm, ()))
+            for tok in _title_tokens(title):
+                cand_indices.update(self._by_token.get(tok, ()))
+        for idx in sorted(cand_indices):
+            pending, p_rk, p_title, p_norm = self._entries[idx]
+            if rk_str and p_rk and rk_str == p_rk:
+                return pending
+            if title and p_title and (p_norm == norm or _matches_title(title, p_title)):
+                return pending
         return None
 
 
@@ -480,6 +676,7 @@ def _resolve_held_reason(
     rating_key: str | None,
     limit_summary: dict[str, Any] | None,
     explicitly_held: bool = False,
+    pending_index: _PendingItemIndex | None = None,
 ) -> str | None:
     """Return the hold reason ('quota_exceeded' | 'watchlist_cap' | 'pending_approval') if held."""
     if not limit_summary or in_library or has_file or status_val not in {"queued", "submitted"}:
@@ -496,14 +693,24 @@ def _resolve_held_reason(
                 return "watchlist_cap"
         return default_reason
 
-    rk_str = str(rating_key).strip() if rating_key is not None else ""
-    for pending in limit_summary.get("pending_items") or []:
-        p_rk = str(pending.get("rating_key") or "").strip()
-        p_title = str(pending.get("title") or "").strip()
-        if (rk_str and p_rk and rk_str == p_rk) or (title and p_title and _matches_title(title, p_title)):
-            p_status = str(pending.get("status") or "").strip().lower()
-            fallback = "quota_exceeded" if p_status == "quota_exceeded" else "pending_approval"
-            return _meter_reason(fallback)
+    matched_pending: dict[str, Any] | None = None
+    if pending_index is not None:
+        matched_pending = pending_index.find(rating_key, title)
+    else:
+        rk_str = str(rating_key).strip() if rating_key is not None else ""
+        for pending in limit_summary.get("pending_items") or []:
+            p_rk = str(pending.get("rating_key") or "").strip()
+            p_title = str(pending.get("title") or "").strip()
+            if (rk_str and p_rk and rk_str == p_rk) or (
+                title and p_title and _matches_title(title, p_title)
+            ):
+                matched_pending = pending
+                break
+
+    if matched_pending is not None:
+        p_status = str(matched_pending.get("status") or "").strip().lower()
+        fallback = "quota_exceeded" if p_status == "quota_exceeded" else "pending_approval"
+        return _meter_reason(fallback)
 
     if explicitly_held:
         return _meter_reason("quota_exceeded")
@@ -743,9 +950,6 @@ async def get_my_requests(
     processed_titles: set[str] = set()
     seen_audit_keys: set[str] = set()
 
-    # Index active downloads by title
-    unmatched_dls = list(active_downloads)
-
     # Index user-owned queue records
     user_radarr_queue = []
     for r in radarr_queue or []:
@@ -762,6 +966,11 @@ async def get_my_requests(
             user_sonarr_queue.append(s)
 
     watchlist_index = _WatchlistIndex(watchlist_items)
+    download_index = _DownloadIndex(active_downloads)
+    queue_index = _QueueIndex(user_radarr_queue, user_sonarr_queue)
+    pending_index = _PendingItemIndex(
+        limit_summary.get("pending_items") if isinstance(limit_summary, dict) else None
+    )
 
     # Process RequestAudit records first
     completed_audit_ids: list[int] = []
@@ -848,12 +1057,7 @@ async def get_my_requests(
                         completed_audit_ids.append(audit.id)
             else:
                 # Check active downloads first (especially for partial TV shows)
-                for dl in unmatched_dls:
-                    dl_raw_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or ""
-                    dl_match_name = dl.get("base_title") or _strip_episode_suffix(dl_raw_name) or dl_raw_name
-                    if _matches_title(audit.title, dl_match_name):
-                        matched_dl = dl
-                        break
+                matched_dl = download_index.pop_match(audit.title)
 
                 if matched_dl:
                     status_val = "stuck" if matched_dl.get("stuck") else "downloading"
@@ -861,8 +1065,6 @@ async def get_my_requests(
                     speed_val = matched_dl.get("download_speed_human")
                     eta_val = matched_dl.get("eta_human")
                     stuck_source = matched_dl
-                    if matched_dl in unmatched_dls:
-                        unmatched_dls.remove(matched_dl)
                 else:
                     # Check Radarr / Sonarr queue
                     matched_queue = _match_queue_record(
@@ -870,6 +1072,7 @@ async def get_my_requests(
                         audit.media_type,
                         user_radarr_queue,
                         user_sonarr_queue,
+                        queue_index=queue_index,
                     )
 
                     if matched_queue:
@@ -935,6 +1138,7 @@ async def get_my_requests(
             media_type=req_media_type,
             rating_key=item_rk,
             limit_summary=limit_summary,
+            pending_index=pending_index,
         )
 
         items.append(
@@ -993,7 +1197,7 @@ async def get_my_requests(
 
     if effective_offset == 0:
         # Add active downloads that weren't in audit records
-        for dl in unmatched_dls:
+        for dl in download_index.remaining():
             dl_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or "Unknown"
             dl_media_type = dl.get("media_type") or ("movie" if " - S" not in dl_name else "show")
             dl_lookup_title = dl.get("base_title") or _strip_episode_suffix(dl_name) or dl_name
@@ -1115,6 +1319,7 @@ async def get_my_requests(
                 wl_type,
                 user_radarr_queue,
                 user_sonarr_queue,
+                queue_index=queue_index,
             )
             wl_stuck_info: dict[str, Any] | None = None
             wl_eta: str | None = None
@@ -1145,6 +1350,7 @@ async def get_my_requests(
                 media_type=wl_type,
                 rating_key=wl.get("rating_key"),
                 limit_summary=limit_summary,
+                pending_index=pending_index,
             )
 
             items.append(
