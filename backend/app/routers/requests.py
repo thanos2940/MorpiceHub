@@ -35,6 +35,7 @@ from app.integrations.downloads import (
 from app.integrations.download_health import (
     diagnose as diagnose_download_health,
     diagnose_arr_record,
+    queue_record_identity,
     select_worst_arr_record,
 )
 from app.integrations.maintainerr import maintainerr
@@ -146,33 +147,6 @@ def _progress(record: dict) -> float:
     return round(max(0.0, min(100.0, (size - left) / size * 100)), 1)
 
 
-def _queue_record_identity(record: dict, *, media_type: str | None = None) -> str:
-    """Build a stable tracker identity for a Radarr/Sonarr queue record.
-
-    Prefers lowercase `downloadId` so queue-fallback grace timers share the same
-    identity as active torrent telemetry in `downloads.py`.
-    """
-    download_id = str(record.get("downloadId") or "").strip().lower()
-    if download_id:
-        return download_id
-    inferred_type = (
-        "movie"
-        if (media_type or ("movie" if record.get("movie") else "show")).strip().lower() == "movie"
-        else "show"
-    )
-    record_id = record.get("id")
-    if record_id is not None and str(record_id).strip():
-        return f"{inferred_type}:queue:{str(record_id).strip()}"
-    entity_title = (
-        (record.get("movie") or {}).get("title")
-        or (record.get("series") or {}).get("title")
-        or ""
-    )
-    raw_title = str(record.get("title") or entity_title or "").strip()
-    norm_title = " ".join(_normalize_title(raw_title).split())
-    return f"{inferred_type}:{norm_title}"
-
-
 def _queue_stuck_info(
     record: dict | None,
     *,
@@ -181,7 +155,12 @@ def _queue_stuck_info(
     """Turn a *arr queue record diagnosis into a `_stuck_fields`-compatible dict."""
     if not record:
         return None
-    identity = _queue_record_identity(record, media_type=media_type)
+    inferred_type = (
+        "movie"
+        if (media_type or ("movie" if record.get("movie") else "show")).strip().lower() == "movie"
+        else "show"
+    )
+    identity = queue_record_identity(record, inferred_type)
     verdict = diagnose_download_health(identity=identity, arr_record=record)
     if not verdict:
         return None

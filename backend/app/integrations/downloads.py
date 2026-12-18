@@ -942,11 +942,13 @@ async def get_admin_stuck_downloads_summary() -> dict[str, Any]:
     groups: dict[str, dict[str, Any]] = {}
     for record, media_type in queue_records:
         torrent = torrent_index.match(record)
-        if torrent and torrent.get("hash"):
-            key = torrent["hash"].lower()
-        else:
-            fallback_title = clean_torrent_name(str(record.get("title") or ""))
-            key = f"{media_type}:{_norm_key(record.get('title') or fallback_title)}"
+        fallback_title = clean_torrent_name(str(record.get("title") or ""))
+        key = queue_record_identity(
+            record,
+            media_type,
+            torrent=torrent,
+            fallback_title=fallback_title,
+        )
 
         group = groups.setdefault(key, {"records": [], "torrent": torrent})
         group["records"].append(record)

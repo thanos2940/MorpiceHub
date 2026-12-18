@@ -27,7 +27,13 @@ from app.integrations.base import (
     ServiceClient,
     async_ttl_cache,
 )
-from app.integrations.download_health import diagnose, queue_record_identity
+from app.integrations.download_health import (
+    diagnose,
+    diagnose_arr_record,
+    queue_record_identity,
+    reason_severity,
+    select_worst_arr_record,
+)
 
 log = logging.getLogger(__name__)
 
@@ -68,11 +74,12 @@ def _queue_health_fields(record: dict[str, Any], media_type: str) -> dict[str, A
 
 def queue_status(record: dict) -> str:
     """Collapse *arr's status fields into something a user understands."""
-    status = (record.get("status") or "").lower()
-    tracked = (record.get("trackedDownloadState") or "").lower()
-    tracked_status = (record.get("trackedDownloadStatus") or "").lower()
+    status = str(record.get("status") or "").strip().lower()
+    tracked = str(record.get("trackedDownloadState") or "").strip().lower()
+    tracked_status = str(record.get("trackedDownloadStatus") or "").strip().lower()
+    error_message = str(record.get("errorMessage") or "").strip()
 
-    if tracked_status == "warning" or record.get("errorMessage"):
+    if tracked_status in {"warning", "error"} or status in {"failed", "error"} or error_message:
         return "stalled"
     if status == "completed" or tracked in {"importpending", "importing"}:
         return "importing"
@@ -806,20 +813,25 @@ class RadarrClient(ArrClient):
                 }
             )
 
-            if not library.get("hasFile"):
-                if isinstance(queue_res, BaseException):
+            if isinstance(queue_res, BaseException):
+                if not library.get("hasFile"):
                     raise queue_res
-                for record in queue_res:
-                    if record.get("movieId") == library.get("id"):
-                        result["download"] = {
-                            "status": queue_status(record),
-                            "progress_percent": _progress(record),
-                            "time_left": record.get("timeleft"),
-                            "estimated_completion": record.get("estimatedCompletionTime"),
-                            "error": record.get("errorMessage"),
-                            **_queue_health_fields(record, self.media_type),
-                        }
-                        break
+            else:
+                matches = [
+                    record
+                    for record in queue_res
+                    if record.get("movieId") == library.get("id")
+                ]
+                if matches:
+                    record = select_worst_arr_record(matches)
+                    result["download"] = {
+                        "status": queue_status(record),
+                        "progress_percent": _progress(record),
+                        "time_left": record.get("timeleft"),
+                        "estimated_completion": record.get("estimatedCompletionTime"),
+                        "error": record.get("errorMessage"),
+                        **_queue_health_fields(record, self.media_type),
+                    }
 
         return result
 
@@ -1153,13 +1165,22 @@ class SonarrClient(ArrClient):
 
             if isinstance(queue_res, BaseException):
                 raise queue_res
-            downloads = []
+            matching_records: list[dict[str, Any]] = []
             for record in queue_res:
                 if record.get("seriesId") != library.get("id"):
                     continue
                 episode = record.get("episode") or {}
                 if season is not None and episode.get("seasonNumber") != season:
                     continue
+                matching_records.append(record)
+
+            matching_records.sort(
+                key=lambda r: reason_severity((diagnose_arr_record(r) or (None, None))[0])
+            )
+
+            downloads = []
+            for record in matching_records[:10]:
+                episode = record.get("episode") or {}
                 downloads.append(
                     {
                         "season": episode.get("seasonNumber"),
@@ -1172,7 +1193,7 @@ class SonarrClient(ArrClient):
                     }
                 )
             if downloads:
-                result["downloads"] = downloads[:10]
+                result["downloads"] = downloads
 
         return result
 

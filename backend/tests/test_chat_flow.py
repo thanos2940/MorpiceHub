@@ -1731,17 +1731,17 @@ async def test_check_media_arr_only_multi_episode_show_attaches_per_episode_stuc
     assert isinstance(downloads, list)
     assert len(downloads) == 2
 
-    ep1, ep2 = downloads
-    assert ep1["episode"] == 1
-    assert ep1["stuck"] is False
-    assert ep1["needs_owner"] is False
-
+    ep2, ep1 = downloads
     assert ep2["episode"] == 2
     assert ep2["stuck"] is True
     assert ep2["stuck_reason"] == "import_failed"
     assert ep2["stuck_explanation"]
     assert "/srv/downloads/sev" not in ep2["stuck_explanation"]
     assert ep2["needs_owner"] is True
+
+    assert ep1["episode"] == 1
+    assert ep1["stuck"] is False
+    assert ep1["needs_owner"] is False
 
     widget = payload["_widgets"][0]
     assert widget["kind"] == "media_status"
