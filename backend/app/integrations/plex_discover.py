@@ -12,6 +12,7 @@ one user's request can land on another's list.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -54,6 +55,52 @@ def _iter_metadata(container: dict) -> list[dict]:
     return results
 
 
+def _parse_discover_items(
+    payload: dict[str, Any] | None,
+    *,
+    default_media_type: str | None = None,
+    limit: int | None = None,
+) -> list[dict]:
+    """Extract normalized, deduplicated Discover items from a Plex payload."""
+    if limit is not None and limit <= 0:
+        return []
+
+    container = (payload or {}).get("MediaContainer") or {}
+    results: list[dict] = []
+    seen: set[str] = set()
+
+    for item in _iter_metadata(container):
+        item_type = item.get("type")
+        if item_type not in {"movie", "show"}:
+            if default_media_type is None:
+                continue
+            item_type = default_media_type
+
+        rating_key = item.get("ratingKey") or _rating_key_from_guid(item.get("guid"))
+        if not rating_key:
+            continue
+        rating_key_str = str(rating_key)
+        if rating_key_str in seen:
+            continue
+        seen.add(rating_key_str)
+
+        results.append(
+            {
+                "title": item.get("title"),
+                "year": item.get("year"),
+                "media_type": item_type,
+                "rating_key": rating_key_str,
+                "guid": item.get("guid"),
+                "summary": (item.get("summary") or "")[:300],
+                "thumb": item.get("thumb"),
+            }
+        )
+        if limit is not None and len(results) >= limit:
+            break
+
+    return results
+
+
 class PlexDiscoverClient(ServiceClient):
     name = "plex-discover"
 
@@ -92,47 +139,22 @@ class PlexDiscoverClient(ServiceClient):
             headers=plex_client_headers(user_token),
         )
 
-        container = (payload or {}).get("MediaContainer") or {}
-        results = []
-        seen: set[str] = set()
+        return _parse_discover_items(payload, limit=limit)
 
-        for item in _iter_metadata(container):
-            item_type = item.get("type")
-            if item_type not in {"movie", "show"}:
-                continue
-
-            rating_key = item.get("ratingKey") or _rating_key_from_guid(item.get("guid"))
-            if not rating_key or rating_key in seen:
-                continue
-            seen.add(rating_key)
-
-            results.append(
-                {
-                    "title": item.get("title"),
-                    "year": item.get("year"),
-                    "media_type": item_type,
-                    "rating_key": str(rating_key),
-                    "guid": item.get("guid"),
-                    "summary": (item.get("summary") or "")[:300],
-                    "thumb": item.get("thumb"),
-                }
-            )
-            if len(results) >= limit:
-                break
-
-        return results
-
-    async def add_to_watchlist(self, rating_key: str, user_token: str) -> bool:
-        """Add one Discover item to the calling user's watchlist.
-
-        Plex answers 400 for an item already on the list, which we treat as
-        success — the user's intent is satisfied either way.
-        """
+    async def _mutate_watchlist(
+        self,
+        action_path: str,
+        rating_key: str,
+        user_token: str,
+        *,
+        is_idempotent: Callable[[httpx.Response], bool],
+        idempotent_log_message: str,
+    ) -> bool:
         base = self._require()
         try:
             response = await self._send(
                 "PUT",
-                f"{base}/actions/addToWatchlist",
+                f"{base}{action_path}",
                 params={"ratingKey": rating_key},
                 headers=plex_client_headers(user_token),
                 timeout=build_timeout(10.0),
@@ -143,8 +165,8 @@ class PlexDiscoverClient(ServiceClient):
 
         if response.status_code < 300:
             return True
-        if response.status_code == 400 and "already" in response.text.lower():
-            log.info("Watchlist item %s was already present", rating_key)
+        if is_idempotent(response):
+            log.info(idempotent_log_message, rating_key)
             return True
 
         detail = sanitize_error_message(response.text[:4000])
@@ -155,33 +177,28 @@ class PlexDiscoverClient(ServiceClient):
             status_code=response.status_code,
         )
 
+    async def add_to_watchlist(self, rating_key: str, user_token: str) -> bool:
+        """Add one Discover item to the calling user's watchlist.
+
+        Plex answers 400 for an item already on the list, which we treat as
+        success — the user's intent is satisfied either way.
+        """
+        return await self._mutate_watchlist(
+            "/actions/addToWatchlist",
+            rating_key,
+            user_token,
+            is_idempotent=lambda resp: resp.status_code == 400 and "already" in resp.text.lower(),
+            idempotent_log_message="Watchlist item %s was already present",
+        )
+
     async def remove_from_watchlist(self, rating_key: str, user_token: str) -> bool:
         """Remove one Discover item from the calling user's watchlist."""
-        base = self._require()
-        try:
-            response = await self._send(
-                "PUT",
-                f"{base}/actions/removeFromWatchlist",
-                params={"ratingKey": rating_key},
-                headers=plex_client_headers(user_token),
-                timeout=build_timeout(10.0),
-                connect_only_retries=True,
-            )
-        except (httpx.TimeoutException, httpx.TransportError) as exc:
-            raise IntegrationError(self.name, format_transport_error(exc)) from exc
-
-        if response.status_code < 300:
-            return True
-        if response.status_code in {400, 404}:
-            log.info("Watchlist item %s was not present or already removed", rating_key)
-            return True
-
-        detail = sanitize_error_message(response.text[:4000])
-        msg = f"HTTP {response.status_code}: {detail}" if detail else f"HTTP {response.status_code}"
-        raise IntegrationError(
-            self.name,
-            msg,
-            status_code=response.status_code,
+        return await self._mutate_watchlist(
+            "/actions/removeFromWatchlist",
+            rating_key,
+            user_token,
+            is_idempotent=lambda resp: resp.status_code in {400, 404},
+            idempotent_log_message="Watchlist item %s was not present or already removed",
         )
 
     async def get_watchlist(self, user_token: str, *, limit: int = 50) -> list[dict]:
@@ -192,27 +209,7 @@ class PlexDiscoverClient(ServiceClient):
             params={"includeMetadata": 1, "limit": limit},
             headers=plex_client_headers(user_token),
         )
-        container = (payload or {}).get("MediaContainer") or {}
-        results = []
-        seen: set[str] = set()
-        for item in _iter_metadata(container):
-            item_type = item.get("type")
-            rating_key = item.get("ratingKey") or _rating_key_from_guid(item.get("guid"))
-            if not rating_key or str(rating_key) in seen:
-                continue
-            seen.add(str(rating_key))
-            results.append(
-                {
-                    "title": item.get("title"),
-                    "year": item.get("year"),
-                    "media_type": item_type if item_type in {"movie", "show"} else "movie",
-                    "rating_key": str(rating_key),
-                    "guid": item.get("guid"),
-                    "summary": (item.get("summary") or "")[:300],
-                    "thumb": item.get("thumb"),
-                }
-            )
-        return results
+        return _parse_discover_items(payload, default_media_type="movie")
 
 
 plex_discover = PlexDiscoverClient()

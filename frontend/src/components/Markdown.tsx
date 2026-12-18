@@ -1,6 +1,7 @@
 import { Fragment, memo, useMemo, type ReactNode } from "react";
 import { useNavigate, type NavigateFunction } from "react-router-dom";
 import { Lexer, type Token, type Tokens } from "marked";
+import { balanceStreamingInlineMarkdown } from "../utils/balanceInlineMarkdown";
 import { splitStreamingMarkdownBlocks } from "../utils/markdownBlocks";
 
 const MARKED_OPTIONS = { gfm: true, breaks: false } as const;
@@ -453,15 +454,16 @@ function Markdown({
 
   if (blocks) {
     const reveal = animate ? " prose-reveal" : "";
+    const balancedTail = blocks.tail ? balanceStreamingInlineMarkdown(blocks.tail) : "";
     return (
       <div className={`prose-hub${compact ? " prose-chat" : ""}${reveal}`}>
         {blocks.completed.map((block, index) => (
           <MarkdownBlock key={index} content={block} navigate={navigate} animate={animate} />
         ))}
-        {blocks.tail && (
+        {balancedTail && (
           <MarkdownBlock
             key={blocks.completed.length}
-            content={blocks.tail}
+            content={balancedTail}
             navigate={navigate}
             animate={animate}
           />

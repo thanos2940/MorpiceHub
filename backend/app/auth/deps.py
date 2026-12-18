@@ -42,6 +42,11 @@ def get_current_user(request: Request) -> User:
     return user
 
 
+def get_current_user_detached(request: Request) -> User:
+    """Alias for `get_current_user`, which already loads a detached User snapshot."""
+    return get_current_user(request)
+
+
 def get_optional_user(request: Request) -> User | None:
     """For endpoints that work signed-out, such as the guides index."""
     user_id = read_session(request.cookies.get(COOKIE_NAME))
