@@ -426,6 +426,160 @@ async def test_sonarr_describe_overlaps_library_and_queue_and_handles_errors(mon
         await client.describe("Severance")
 
 
+@pytest.mark.asyncio
+async def test_describe_empty_lookup_returns_none_for_radarr_and_sonarr(monkeypatch):
+    """Both RadarrClient.describe and SonarrClient.describe return None when lookup finds nothing."""
+    for client in (RadarrClient(), SonarrClient()):
+        async def empty_lookup(term: str):
+            return []
+
+        monkeypatch.setattr(client, "lookup", empty_lookup)
+        assert await client.describe("Nonexistent Title") is None
+
+
+@pytest.mark.asyncio
+async def test_describe_alternatives_keys_and_queue_health_fields(monkeypatch):
+    """Both clients emit the right external-id key in alternatives and shared queue health fields."""
+    # --- Radarr ---
+    radarr_client = RadarrClient()
+
+    async def radarr_lookup(term: str):
+        return [
+            {"title": "Dune", "year": 2021, "tmdbId": 438631, "overview": "Desert."},
+            {"title": "Dune", "year": 1984, "tmdbId": 841},
+            {"title": "Dune: Part Two", "year": 2024, "tmdbId": 693134},
+            {"title": "Jodorowsky's Dune", "year": 2013, "tmdbId": 191720},
+            {"title": "Extra Candidate", "year": 2000, "tmdbId": 999999},
+        ]
+
+    async def radarr_library(ext_id: int):
+        return {
+            "id": 12,
+            "tmdbId": ext_id,
+            "monitored": True,
+            "hasFile": False,
+            "sizeOnDisk": 0,
+            "tags": [3],
+        }
+
+    async def radarr_queue():
+        return [
+            {
+                "movieId": 12,
+                "status": "warning",
+                "trackedDownloadStatus": "warning",
+                "trackedDownloadState": "importPending",
+                "errorMessage": "Sample only",
+                "size": 1000,
+                "sizeleft": 500,
+                "timeleft": "00:10:00",
+                "estimatedCompletionTime": "2026-12-18T12:00:00Z",
+            }
+        ]
+
+    monkeypatch.setattr(radarr_client, "lookup", radarr_lookup)
+    monkeypatch.setattr(radarr_client, "get_by_external_id", radarr_library)
+    monkeypatch.setattr(radarr_client, "get_queue", radarr_queue)
+
+    radarr_res = await radarr_client.describe("Dune")
+    assert radarr_res is not None
+    assert radarr_res["media_type"] == "movie"
+    assert radarr_res["tmdb_id"] == 438631
+    assert radarr_res["alternatives"] == [
+        {"title": "Dune", "year": 1984, "tmdb_id": 841},
+        {"title": "Dune: Part Two", "year": 2024, "tmdb_id": 693134},
+        {"title": "Jodorowsky's Dune", "year": 2013, "tmdb_id": 191720},
+    ]
+    dl = radarr_res["download"]
+    assert dl["status"] == "stalled"
+    assert dl["progress_percent"] == 50.0
+    assert dl["time_left"] == "00:10:00"
+    assert dl["estimated_completion"] == "2026-12-18T12:00:00Z"
+    assert dl["error"] == "Sample only"
+    assert {"stuck", "stuck_reason", "stuck_explanation", "needs_owner"} <= set(dl)
+    assert dl["stuck"] is True
+
+    # --- Sonarr ---
+    sonarr_client = SonarrClient()
+
+    async def sonarr_lookup(term: str):
+        return [
+            {"title": "Dark", "year": 2017, "tvdbId": 334824, "overview": "Time travel."},
+            {"title": "Dark Matter", "year": 2024, "tvdbId": 418276},
+            {"title": "Dark Matter", "year": 2015, "tvdbId": 292174},
+        ]
+
+    async def sonarr_library(ext_id: int):
+        return {
+            "id": 55,
+            "tvdbId": ext_id,
+            "monitored": True,
+            "statistics": {"episodeCount": 10, "episodeFileCount": 0, "percentOfEpisodes": 0.0},
+            "seasons": [],
+            "tags": [],
+        }
+
+    async def sonarr_queue():
+        return [
+            {
+                "seriesId": 55,
+                "episode": {"seasonNumber": 1, "episodeNumber": 2},
+                "status": "downloading",
+                "size": 2000,
+                "sizeleft": 1000,
+                "timeleft": "00:04:00",
+                "errorMessage": None,
+            }
+        ]
+
+    monkeypatch.setattr(sonarr_client, "lookup", sonarr_lookup)
+    monkeypatch.setattr(sonarr_client, "get_by_external_id", sonarr_library)
+    monkeypatch.setattr(sonarr_client, "get_queue", sonarr_queue)
+
+    sonarr_res = await sonarr_client.describe("Dark")
+    assert sonarr_res is not None
+    assert sonarr_res["media_type"] == "show"
+    assert sonarr_res["tvdb_id"] == 334824
+    assert sonarr_res["alternatives"] == [
+        {"title": "Dark Matter", "year": 2024, "tvdb_id": 418276},
+        {"title": "Dark Matter", "year": 2015, "tvdb_id": 292174},
+    ]
+    assert len(sonarr_res["downloads"]) == 1
+    ep_dl = sonarr_res["downloads"][0]
+    assert ep_dl["season"] == 1
+    assert ep_dl["episode"] == 2
+    assert ep_dl["status"] == "downloading"
+    assert ep_dl["progress_percent"] == 50.0
+    assert ep_dl["time_left"] == "00:04:00"
+    assert ep_dl["error"] is None
+    assert ep_dl["stuck"] is False
+    assert ep_dl["stuck_reason"] is None
+    assert ep_dl["stuck_explanation"] is None
+    assert ep_dl["needs_owner"] is False
+
+
+@pytest.mark.asyncio
+async def test_describe_propagates_cancelled_error_from_queue(monkeypatch):
+    """Non-Exception BaseException (e.g. CancelledError) from get_queue is always re-raised."""
+    client = RadarrClient()
+
+    async def fake_lookup(term: str):
+        return [{"title": "Inception", "year": 2010, "tmdbId": 27205}]
+
+    async def not_in_library(ext_id: int):
+        return None
+
+    async def cancelled_queue():
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(client, "lookup", fake_lookup)
+    monkeypatch.setattr(client, "get_by_external_id", not_in_library)
+    monkeypatch.setattr(client, "get_queue", cancelled_queue)
+
+    with pytest.raises(asyncio.CancelledError):
+        await client.describe("Inception")
+
+
 # ---------------------------------------------------------------------------
 # 3. End-to-end cold-cache check_media (7 serial hops -> 2 parallel stages)
 # ---------------------------------------------------------------------------
