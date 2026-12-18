@@ -9,11 +9,6 @@ export const SMOOTH_REVEAL_LINGER_MS = 650;
 /** Maximum characters to hold back waiting for an inline Markdown token to close. */
 export const INLINE_TOKEN_HOLD_CAP = 120;
 
-export interface SmoothRevealOptions {
-  /** Immediately reveal all current text and skip the trailing linger (e.g. on Stop). */
-  snap?: boolean;
-}
-
 /**
  * Returns the index just past the next `count` words of `text` after `from`,
  * including the whitespace that follows each word, so a reveal always stops
@@ -308,16 +303,29 @@ function prefersReducedMotion(): boolean {
  * Text that was already complete when the component mounted (history) and
  * users who prefer reduced motion get the full text at once.
  */
+export interface UseSmoothRevealOptions {
+  /** Explicitly stopped by the user; halts reveal and linger immediately. */
+  stopped?: boolean;
+  /** Alias for `stopped`: immediately reveal all current text and skip trailing linger. */
+  snap?: boolean;
+  /** Incremented when the message is replaced/retried in place. */
+  resetKey?: number | string;
+}
+
 export function useSmoothReveal(
   text: string,
   streaming: boolean,
-  options?: SmoothRevealOptions,
+  options?: UseSmoothRevealOptions,
 ): { shown: string; revealing: boolean } {
-  const snap = Boolean(options?.snap);
-  const reduced = useRef(prefersReducedMotion()).current;
-  const [shownLen, setShownLen] = useState(() => (streaming && !reduced && !snap ? 0 : text.length));
-  const [lingering, setLingering] = useState(false);
+  const stopped = Boolean(options?.stopped || options?.snap);
+  const resetKey = options?.resetKey;
 
+  const reduced = useRef(prefersReducedMotion()).current;
+  const [shownLen, setShownLen] = useState(() =>
+    streaming && !reduced && !stopped ? 0 : text.length,
+  );
+  const [lingering, setLingering] = useState(false);
+  const [prevResetKey, setPrevResetKey] = useState(resetKey);
   const prevTextRef = useRef(text);
   const textRef = useRef(text);
   textRef.current = text;
@@ -326,41 +334,43 @@ export function useSmoothReveal(
   const shownRef = useRef(shownLen);
   const heldRef = useRef(false);
   const startLoopRef = useRef<(() => void) | null>(null);
+  const wasActiveRef = useRef(streaming && !reduced && !stopped);
 
-  // Reset progress when Retry clears content in place or replaces the prefix
-  // while streaming, so the new reply animates cleanly from word one.
+  // Reset reveal progress whenever an in-place retry increments resetKey,
+  // text shrinks below the previously revealed offset, or the streaming prefix changes.
   const prevText = prevTextRef.current;
   prevTextRef.current = text;
-  const textCleared = text.length === 0 && shownLen > 0;
+  const resetKeyChanged = resetKey !== prevResetKey;
+  const textShrank = text.length < shownLen;
   const prefixChanged =
     streaming &&
-    !snap &&
+    !stopped &&
     prevText.length > 0 &&
     text.length > 0 &&
     !text.startsWith(prevText) &&
     !prevText.startsWith(text);
-
   let currentShownLen = shownLen;
-  if (snap) {
+  let currentLingering = lingering;
+
+  if (resetKeyChanged || textShrank || prefixChanged) {
+    currentShownLen = streaming && !reduced && !stopped ? 0 : text.length;
+    currentLingering = false;
+    wasActiveRef.current = streaming && !reduced && !stopped;
+    if (resetKeyChanged) setPrevResetKey(resetKey);
+    if (shownLen !== currentShownLen) setShownLen(currentShownLen);
+    if (lingering) setLingering(false);
+  } else if (stopped) {
     currentShownLen = text.length;
-    shownRef.current = text.length;
-    if (shownLen !== text.length) {
-      setShownLen(text.length);
-    }
-  } else if (textCleared || prefixChanged) {
-    currentShownLen = 0;
-    shownRef.current = 0;
-    if (shownLen !== 0) {
-      setShownLen(0);
-    }
-  } else {
-    shownRef.current = shownLen;
+    currentLingering = false;
+    wasActiveRef.current = false;
+    if (shownLen !== text.length) setShownLen(text.length);
+    if (lingering) setLingering(false);
   }
 
-  // If the text was replaced rather than extended (retry, edit), never show a
-  // stale prefix longer than the new text.
+  shownRef.current = currentShownLen;
+
   const effectiveLen = Math.min(currentShownLen, text.length);
-  const caughtUp = reduced || snap || effectiveLen >= text.length;
+  const caughtUp = reduced || stopped || effectiveLen >= text.length;
 
   useEffect(() => {
     if (caughtUp) return;
@@ -419,11 +429,11 @@ export function useSmoothReveal(
   }, [text, streaming]);
 
   // Keep animating for a beat after the reply settles so the last words
-  // finish fading instead of snapping to the final render.
+  // finish fading instead of snapping to the final render. An explicit stop
+  // bypasses linger and clears any pending timer immediately.
   const settled = caughtUp && !streaming;
-  const wasActiveRef = useRef(streaming && !reduced && !snap);
   useEffect(() => {
-    if (reduced || snap) {
+    if (reduced || stopped) {
       wasActiveRef.current = false;
       setLingering(false);
       return;
@@ -438,12 +448,12 @@ export function useSmoothReveal(
     setLingering(true);
     const id = window.setTimeout(() => setLingering(false), SMOOTH_REVEAL_LINGER_MS);
     return () => window.clearTimeout(id);
-  }, [settled, reduced, snap]);
+  }, [settled, reduced, stopped]);
 
-  if (snap) return { shown: text, revealing: false };
+  if (stopped) return { shown: text, revealing: false };
   if (reduced) return { shown: text, revealing: streaming };
   return {
     shown: caughtUp ? text : text.slice(0, effectiveLen),
-    revealing: streaming || !caughtUp || lingering,
+    revealing: streaming || !caughtUp || currentLingering,
   };
 }
