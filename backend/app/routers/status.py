@@ -360,15 +360,13 @@ _TV_UNSUPPORTED_AUDIO = {"dca", "dts", "truehd"}
 _TV_HINTS = ("tizen", "samsung", "webos", "lg", "vidaa", "roku", "android tv", "fire tv", "tv")
 
 
-@async_ttl_cache(ttl=TTL_METADATA)
-async def _compute_playback_checkup(tautulli_user_id: str) -> dict | None:
-    rows = await tautulli.get_user_history(tautulli_user_id, length=10, grouping=0)
+async def _analyze_playback_checkup_rows(rows: list[dict[str, Any]] | None) -> dict | None:
     if not rows:
         return None
 
     transcode_rows = [
         r for r in rows
-        if (r.get("transcode_decision") or "").lower() == "transcode"
+        if isinstance(r, dict) and (r.get("transcode_decision") or "").lower() == "transcode"
     ]
     if not transcode_rows:
         return None
@@ -440,6 +438,12 @@ async def _compute_playback_checkup(tautulli_user_id: str) -> dict | None:
             "guide_id": "playback-quality",
         }
     return None
+
+
+@async_ttl_cache(ttl=TTL_METADATA)
+async def _compute_playback_checkup(tautulli_user_id: str) -> dict | None:
+    rows = await tautulli.get_user_history(tautulli_user_id, length=10, grouping=0)
+    return await _analyze_playback_checkup_rows(rows)
 
 
 @router.get("/playback-checkup")

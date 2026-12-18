@@ -12,6 +12,7 @@ manager is not responding right now" instead of the whole turn collapsing.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
@@ -593,6 +594,25 @@ async def get_my_playback(ctx: ToolContext) -> dict:
     return out
 
 
+async def _fetch_tautulli_user_history(
+    tautulli_user_id: str,
+    *,
+    length: int,
+) -> list[dict[str, Any]]:
+    """Fetch ungrouped Tautulli history, tolerating legacy test fakes without `grouping`."""
+    fn = tautulli.get_user_history
+    try:
+        params = inspect.signature(fn).parameters
+        supports_grouping = "grouping" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        supports_grouping = True
+    if supports_grouping:
+        return await fn(tautulli_user_id, length=length, grouping=0)
+    return await fn(tautulli_user_id, length=length)
+
+
 async def get_my_playback_history(ctx: ToolContext, limit: int = 8) -> dict:
     """Recent Plex playback history and recurring transcode checkup for the caller."""
     el = ctx.locale == "el"
@@ -614,27 +634,75 @@ async def get_my_playback_history(ctx: ToolContext, limit: int = 8) -> dict:
             "_options": [_escalate_option(ctx.locale)],
         }
 
+    tautulli_uid = ctx.user.tautulli_user_id
     safe_limit = max(1, min(int(limit or 8), 25))
-    try:
-        get_hist_fn = getattr(tautulli, "get_history", None)
-        if callable(get_hist_fn):
-            rows = await get_hist_fn(user_id=ctx.user.tautulli_user_id, length=safe_limit)
-        else:
-            rows = await tautulli.get_user_history(ctx.user.tautulli_user_id, length=safe_limit)
-    except IntegrationError as exc:
-        log.warning("get_my_playback_history failed: %s", exc)
-        return {
-            "error": "The stream monitor is not responding right now.",
-            "_options": [_escalate_option(ctx.locale)],
-        }
+
+    from app.routers import status as status_router
+
+    get_hist_fn = getattr(tautulli, "get_history", None)
+    checkup_fn = status_router._compute_playback_checkup
+    cache_has = getattr(checkup_fn, "cache_has", None)
+    cache_get = getattr(checkup_fn, "cache_get", None)
+    cache_set = getattr(checkup_fn, "cache_set", None)
+    has_cache_api = callable(cache_has) and callable(cache_get) and callable(cache_set)
 
     checkup_issue: dict[str, Any] | None = None
-    try:
-        from app.routers import status as status_router
+    if callable(get_hist_fn) or not has_cache_api:
+        async def _fetch_fallback_history() -> list[dict[str, Any]]:
+            if callable(get_hist_fn):
+                return await get_hist_fn(user_id=tautulli_uid, length=safe_limit)
+            return await _fetch_tautulli_user_history(tautulli_uid, length=safe_limit)
 
-        checkup_issue = await status_router._compute_playback_checkup(ctx.user.tautulli_user_id)
-    except Exception as exc:  # noqa: BLE001 - best-effort checkup
-        log.debug("get_my_playback_history checkup skipped: %s", exc)
+        async def _fetch_fallback_checkup() -> dict[str, Any] | None:
+            try:
+                return await checkup_fn(tautulli_uid)
+            except Exception as exc:  # noqa: BLE001 - best-effort checkup
+                log.debug("get_my_playback_history checkup skipped: %s", exc)
+                return None
+
+        history_res, checkup_res = await asyncio.gather(
+            _fetch_fallback_history(),
+            _fetch_fallback_checkup(),
+            return_exceptions=True,
+        )
+        if isinstance(history_res, IntegrationError):
+            log.warning("get_my_playback_history failed: %s", history_res)
+            return {
+                "error": "The stream monitor is not responding right now.",
+                "_options": [_escalate_option(ctx.locale)],
+            }
+        if isinstance(history_res, BaseException):
+            raise history_res
+        rows = history_res
+        checkup_issue = None if isinstance(checkup_res, BaseException) else checkup_res
+    elif cache_has(tautulli_uid):
+        checkup_issue = cache_get(tautulli_uid)
+        try:
+            rows = await _fetch_tautulli_user_history(tautulli_uid, length=safe_limit)
+        except IntegrationError as exc:
+            log.warning("get_my_playback_history failed: %s", exc)
+            return {
+                "error": "The stream monitor is not responding right now.",
+                "_options": [_escalate_option(ctx.locale)],
+            }
+    else:
+        try:
+            rows = await _fetch_tautulli_user_history(
+                tautulli_uid,
+                length=max(safe_limit, 10),
+            )
+        except IntegrationError as exc:
+            log.warning("get_my_playback_history failed: %s", exc)
+            return {
+                "error": "The stream monitor is not responding right now.",
+                "_options": [_escalate_option(ctx.locale)],
+            }
+
+        try:
+            checkup_issue = await status_router._analyze_playback_checkup_rows((rows or [])[:10])
+            cache_set(checkup_issue, tautulli_uid)
+        except Exception as exc:  # noqa: BLE001 - best-effort checkup
+            log.debug("get_my_playback_history checkup skipped: %s", exc)
 
     history: list[dict[str, Any]] = []
     had_transcode = False
