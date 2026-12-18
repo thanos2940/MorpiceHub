@@ -84,7 +84,7 @@ export default function Layout({ children }: { children: ReactNode }) {
 
   const isAdmin = user?.role === "admin";
   const unseenSubtitles = useUnseenSubtitles(Boolean(user?.id), section);
-  const adminAttentionCount = useAdminAttentionCount(Boolean(user?.id) && isAdmin);
+  const adminAttentionCount = useAdminAttentionCount(Boolean(user?.id) && isAdmin, section);
   const badges: Record<string, number> = {
     "/subtitles": section === "subtitles" ? 0 : unseenSubtitles,
     "/admin": isAdmin ? adminAttentionCount : 0,
@@ -385,6 +385,7 @@ function CountBadge({ count, label, className = "" }: { count: number; label: st
 }
 
 const BADGE_POLL_MS = 60_000;
+const BADGE_IDLE_POLL_MS = 180_000;
 
 /**
  * Finished subtitle requests the user hasn't looked at yet — the in-app
@@ -437,10 +438,12 @@ export function useUnseenSubtitles(signedIn: boolean, section: string): number {
 
 /**
  * Open escalations and pending Pulsarr approvals needing owner action.
- * Polls via `usePolling` without restarting on `section` changes and stays
+ * Polls via `usePolling` off `/admin` (slowing down when idle), pauses polling
+ * while on `/admin` where `Admin.tsx` owns overview refreshes, and stays
  * synchronized whenever `api.adminOverview()` updates from any page.
  */
-export function useAdminAttentionCount(enabled: boolean): number {
+export function useAdminAttentionCount(enabled: boolean, section?: string): number {
+  const onAdmin = section === "admin";
   const [count, setCount] = useState(() => {
     if (!enabled) return 0;
     const cached = peekApiCache<AdminOverview>("/admin/overview");
@@ -470,7 +473,9 @@ export function useAdminAttentionCount(enabled: boolean): number {
 
   usePolling(poll, {
     activeMs: BADGE_POLL_MS,
-    enabled,
+    idleMs: BADGE_IDLE_POLL_MS,
+    isActive: count > 0,
+    enabled: enabled && !onAdmin,
   });
 
   return enabled ? count : 0;

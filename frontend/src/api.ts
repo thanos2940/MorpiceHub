@@ -625,6 +625,10 @@ interface InFlightEntry<T = unknown> {
   controller: AbortController;
   /** Active callers that have not aborted (including callers without a signal). */
   activeCallers: number;
+  /** Whether this in-flight GET was started with `{ force: true }`. */
+  forced: boolean;
+  /** `cacheEpoch` value when this in-flight GET was started. */
+  epoch: number;
 }
 
 const responseCache = new Map<string, CacheEntry>();
@@ -1006,6 +1010,7 @@ function fetchAndCacheGet<T>(
   timeoutMs: number,
   policy: CachePolicy | null,
   callerSignal?: AbortSignal,
+  forced: boolean = false,
 ): Promise<T> {
   const startedEpoch = cacheEpoch;
   const controller = new AbortController();
@@ -1013,6 +1018,8 @@ function fetchAndCacheGet<T>(
     promise: null as unknown as Promise<T>,
     controller,
     activeCallers: 0,
+    forced,
+    epoch: startedEpoch,
   };
 
   const fetchInit: RequestInit = {
@@ -1077,14 +1084,12 @@ async function request<T>(
       }
     }
 
-    if (!force) {
-      const existing = inFlight.get(path);
-      if (existing) {
-        return attachCallerToInFlight(path, existing as InFlightEntry<T>, callerSignal);
-      }
+    const existing = inFlight.get(path);
+    if (existing && (!force || (existing.forced && existing.epoch === cacheEpoch))) {
+      return attachCallerToInFlight(path, existing as InFlightEntry<T>, callerSignal);
     }
 
-    return fetchAndCacheGet<T>(path, init, timeoutMs, policy, callerSignal);
+    return fetchAndCacheGet<T>(path, init, timeoutMs, policy, callerSignal, force);
   }
 
   const effectiveInit = callerSignal ? { ...init, signal: callerSignal } : init;

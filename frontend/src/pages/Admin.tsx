@@ -115,6 +115,8 @@ const CARD_TABS = new Set<Tab>([
 ]);
 
 const LIVE_TABS = new Set<Tab>(["streams", "downloads", "integrations"]);
+/** Tabs whose `loadTab` call already fetches `api.adminOverview` alongside tab data. */
+const OVERVIEW_BUNDLED_TABS = new Set<Tab>(["streams", "downloads"]);
 const LIVE_ACTIVE_POLL_MS = 10_000;
 const LIVE_IDLE_POLL_MS = 45_000;
 
@@ -551,11 +553,19 @@ export default function AdminPage() {
     enabled: isLiveTab,
   });
 
+  const refreshActiveTab = useCallback(async () => {
+    if (OVERVIEW_BUNDLED_TABS.has(tab)) {
+      await loadTab(tab, true);
+      return;
+    }
+    await Promise.all([loadOverview(true), loadTab(tab, true)]);
+  }, [loadOverview, loadTab, tab]);
+
   const handleManualRefresh = async () => {
     if (refreshing) return;
     setRefreshing(true);
     try {
-      await Promise.all([loadOverview(true), loadTab(tab, true)]);
+      await refreshActiveTab();
     } finally {
       setRefreshing(false);
     }
@@ -1212,7 +1222,7 @@ export default function AdminPage() {
         </SidebarSlot>
       )}
 
-      <PullToRefresh onRefresh={() => Promise.all([loadOverview(true), loadTab(tab, true)])} />
+      <PullToRefresh onRefresh={refreshActiveTab} />
       <NavBar
         title={t("admin.title")}
         large
