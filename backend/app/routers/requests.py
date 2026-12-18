@@ -533,6 +533,24 @@ async def remove_watchlist_item(
         ) from exc
 
 
+def _is_show_media_type(media_type: str | None) -> bool:
+    return (media_type or "").strip().lower() in {"show", "series"}
+
+
+def _is_terminal_audit(audit: RequestAudit) -> bool:
+    """Return True when a historical RequestAudit row needs no live upstream calls."""
+    result = (audit.result or "").strip().lower()
+    if result in {"cancelled", "rejected"}:
+        return True
+    return result == "completed" and not _is_show_media_type(audit.media_type)
+
+
+def _can_be_held_audit(audit: RequestAudit) -> bool:
+    """Return True when a non-terminal RequestAudit row can still resolve a held_reason."""
+    result = (audit.result or "").strip().lower()
+    return result not in {"cancelled", "rejected", "completed"}
+
+
 def _resolve_held_reason(
     *,
     status_val: str,
@@ -658,24 +676,48 @@ async def get_my_requests(
             return discovered_pid, None, sanitized
         return discovered_pid, summary, None
 
-    tasks: list[Any] = [get_filtered_download_telemetry(user)]
-    task_keys: list[str] = ["downloads"]
+    if effective_offset == 0:
+        fetch_downloads = True
+        fetch_radarr = radarr.configured
+        fetch_sonarr = sonarr.configured
+        fetch_watchlist = bool(plex_token)
+        fetch_quota = pulsarr.configured
+    else:
+        non_terminal_audits = [a for a in audit_records if not _is_terminal_audit(a)]
+        fetch_downloads = bool(non_terminal_audits)
+        fetch_radarr = radarr.configured and any(
+            (a.media_type or "movie").strip().lower() == "movie" for a in non_terminal_audits
+        )
+        fetch_sonarr = sonarr.configured and any(
+            (a.media_type or "movie").strip().lower() != "movie" for a in non_terminal_audits
+        )
+        fetch_watchlist = False
+        fetch_quota = pulsarr.configured and any(
+            _can_be_held_audit(a) for a in non_terminal_audits
+        )
 
-    if radarr.configured:
+    tasks: list[Any] = []
+    task_keys: list[str] = []
+
+    if fetch_downloads:
+        tasks.append(get_filtered_download_telemetry(user))
+        task_keys.append("downloads")
+
+    if fetch_radarr:
         tasks.extend([radarr.get_queue(), radarr.get_user_tag_ids(username)])
         task_keys.extend(["radarr_queue", "radarr_user_tags"])
-    if sonarr.configured:
+    if fetch_sonarr:
         tasks.extend([sonarr.get_queue(), sonarr.get_user_tag_ids(username)])
         task_keys.extend(["sonarr_queue", "sonarr_user_tags"])
 
     tasks.append(build_availability_index())
     task_keys.append("availability")
 
-    if plex_token:
+    if fetch_watchlist:
         tasks.append(plex_discover.get_watchlist(plex_token))
         task_keys.append("watchlist")
 
-    if pulsarr.configured:
+    if fetch_quota:
         tasks.append(_fetch_pulsarr_quota())
         task_keys.append("quota")
 

@@ -939,3 +939,438 @@ def test_request_audit_index_migration_and_explain_query_plan(tmp_path, monkeypa
         )
 
     test_engine.dispose()
+
+
+def _install_counted_upstreams(
+    monkeypatch,
+    *,
+    delay: float = 0.0,
+    downloads: list[dict] | None = None,
+    radarr_movies: list[dict] | None = None,
+    radarr_queue: list[dict] | None = None,
+    radarr_tags: set[int] | None = None,
+    sonarr_series: list[dict] | None = None,
+    sonarr_queue: list[dict] | None = None,
+    sonarr_tags: set[int] | None = None,
+    watchlist: list[dict] | None = None,
+    limit_summary: dict | None = None,
+) -> dict[str, int]:
+    """Patch all live upstream clients used by get_my_requests and record call counts."""
+    counts = {
+        "downloads": 0,
+        "radarr_queue": 0,
+        "radarr_tags": 0,
+        "sonarr_queue": 0,
+        "sonarr_tags": 0,
+        "watchlist": 0,
+        "pulsarr_quota": 0,
+        "radarr_library": 0,
+        "sonarr_library": 0,
+    }
+
+    async def fake_downloads(_user):
+        counts["downloads"] += 1
+        if delay:
+            await asyncio.sleep(delay)
+        return {"available": True, "downloads": list(downloads or [])}
+
+    async def fake_radarr_library():
+        counts["radarr_library"] += 1
+        return list(radarr_movies or [])
+
+    async def fake_radarr_queue():
+        counts["radarr_queue"] += 1
+        if delay:
+            await asyncio.sleep(delay)
+        return list(radarr_queue or [])
+
+    async def fake_radarr_tags(_username: str):
+        counts["radarr_tags"] += 1
+        if delay:
+            await asyncio.sleep(delay)
+        return set(radarr_tags or set())
+
+    async def fake_sonarr_library():
+        counts["sonarr_library"] += 1
+        return list(sonarr_series or [])
+
+    async def fake_sonarr_queue():
+        counts["sonarr_queue"] += 1
+        if delay:
+            await asyncio.sleep(delay)
+        return list(sonarr_queue or [])
+
+    async def fake_sonarr_tags(_username: str):
+        counts["sonarr_tags"] += 1
+        if delay:
+            await asyncio.sleep(delay)
+        return set(sonarr_tags or set())
+
+    async def fake_watchlist(_token: str):
+        counts["watchlist"] += 1
+        if delay:
+            await asyncio.sleep(delay)
+        return list(watchlist or [])
+
+    async def fake_quota(_pid: str):
+        counts["pulsarr_quota"] += 1
+        if delay:
+            await asyncio.sleep(delay)
+        return limit_summary if limit_summary is not None else {
+            "movie": {"used": 1, "limit": 5, "exceeded": False},
+            "show": {"used": 0, "limit": 5, "exceeded": False},
+            "pending_items": [],
+        }
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(pulsarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(plex), "configured", property(lambda self: False))
+    monkeypatch.setattr(requests_router, "get_filtered_download_telemetry", fake_downloads)
+    monkeypatch.setattr(radarr, "get_library_movies", fake_radarr_library)
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+    monkeypatch.setattr(sonarr, "get_library_series", fake_sonarr_library)
+    monkeypatch.setattr(sonarr, "get_queue", fake_sonarr_queue)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_sonarr_tags)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", fake_quota)
+
+    return counts
+
+
+def test_offset_gt_0_terminal_page_skips_all_live_upstream_fanout(
+    client: TestClient, perf_user: User, db: Session, monkeypatch
+):
+    """offset > 0 page with only completed/cancelled/rejected movies makes zero live
+    upstream calls while preserving availability metadata and response contract.
+    """
+    requests_router.build_availability_index.cache_clear()
+    base_time = datetime(2026, 2, 1, tzinfo=UTC)
+
+    # 50 newer rows (page 1) + 5 older terminal rows (page 2, offset=50)
+    older_specs = [
+        ("Older Completed Movie", "movie", "completed"),
+        ("Older Cancelled Movie", "movie", "cancelled"),
+        ("Older Rejected Movie", "movie", "rejected"),
+        ("Older Cancelled Show", "show", "cancelled"),
+        ("Older Rejected Show", "show", "rejected"),
+    ]
+    for idx, (title, media_type, result) in enumerate(older_specs):
+        db.add(
+            RequestAudit(
+                user_id=perf_user.id,
+                media_type=media_type,
+                title=title,
+                external_id=f"rk-term-{idx}",
+                backend="pulsarr",
+                result=result,
+                detail=json.dumps({"year": 2022, "tmdb_id": 81000 + idx}),
+                created_at=base_time + timedelta(minutes=idx),
+            )
+        )
+    for idx in range(50):
+        db.add(
+            RequestAudit(
+                user_id=perf_user.id,
+                media_type="movie",
+                title=f"Page One Film {idx:02d}",
+                external_id=f"rk-p1-{idx}",
+                backend="pulsarr",
+                result="completed",
+                created_at=base_time + timedelta(hours=1, minutes=idx),
+            )
+        )
+    db.commit()
+
+    counts = _install_counted_upstreams(
+        monkeypatch,
+        radarr_movies=[
+            {
+                "id": 4001,
+                "title": "Older Completed Movie",
+                "year": 2022,
+                "tmdbId": 81000,
+                "hasFile": True,
+                "monitored": True,
+                "images": [{"coverType": "poster", "remoteUrl": "https://img.example/older.jpg"}],
+            }
+        ],
+    )
+
+    client.cookies.set(COOKIE_NAME, issue_session(perf_user.id))
+
+    # Page 2 (offset=50): all rows are terminal -> zero live upstream calls
+    resp_p2 = client.get("/api/requests/me?limit=50&offset=50")
+    assert resp_p2.status_code == 200
+    body2 = resp_p2.json()
+    assert set(body2.keys()) == {"requests", "quota", "has_more", "degraded"}
+    assert body2["quota"] is None
+    assert body2["has_more"] is False
+    assert len(body2["requests"]) == 5
+
+    assert counts["downloads"] == 0
+    assert counts["radarr_queue"] == 0
+    assert counts["radarr_tags"] == 0
+    assert counts["sonarr_queue"] == 0
+    assert counts["sonarr_tags"] == 0
+    assert counts["watchlist"] == 0
+    assert counts["pulsarr_quota"] == 0
+    # Availability index was still fetched for library metadata/posters
+    assert counts["radarr_library"] == 1
+    assert counts["sonarr_library"] == 1
+
+    by_title = {r["title"]: r for r in body2["requests"]}
+    completed_row = by_title["Older Completed Movie"]
+    assert completed_row["status"] == "completed"
+    assert completed_row["has_file"] is True
+    assert completed_row["in_library"] is True
+    assert completed_row["monitored"] is True
+    assert completed_row["poster"] == "https://img.example/older.jpg"
+    assert by_title["Older Cancelled Movie"]["status"] == "cancelled"
+    assert by_title["Older Rejected Movie"]["status"] == "cancelled"
+    assert by_title["Older Cancelled Show"]["status"] == "cancelled"
+    assert by_title["Older Rejected Show"]["status"] == "cancelled"
+
+    # Page 1 (offset=0) still runs the full concurrent fan-out
+    resp_p1 = client.get("/api/requests/me?limit=50&offset=0")
+    assert resp_p1.status_code == 200
+    body1 = resp_p1.json()
+    assert body1["quota"] is not None
+    assert body1["has_more"] is True
+    assert counts["downloads"] == 1
+    assert counts["radarr_queue"] == 1
+    assert counts["radarr_tags"] == 1
+    assert counts["sonarr_queue"] == 1
+    assert counts["sonarr_tags"] == 1
+    assert counts["watchlist"] == 1
+    assert counts["pulsarr_quota"] == 1
+
+
+def test_offset_gt_0_mixed_movie_page_fetches_only_needed_services(
+    client: TestClient, perf_user: User, db: Session, monkeypatch
+):
+    """offset > 0 page containing a submitted movie still reports downloading, stuck,
+    and held statuses while skipping Plex Discover watchlist and Sonarr queue/tags.
+    """
+    requests_router.build_availability_index.cache_clear()
+    base_time = datetime(2026, 2, 2, tzinfo=UTC)
+
+    # Older page (offset=50): 1 completed movie + 3 submitted movies (downloading, stuck, held)
+    older_rows = [
+        ("Old Completed Film", "completed", "rk-old-done"),
+        ("Old Active Download Film", "submitted", "rk-old-dl"),
+        ("Old Stuck Queue Film", "submitted", "rk-old-stuck"),
+        ("Old Held Quota Film", "submitted", "rk-old-held"),
+    ]
+    for idx, (title, result, rk) in enumerate(older_rows):
+        db.add(
+            RequestAudit(
+                user_id=perf_user.id,
+                media_type="movie",
+                title=title,
+                external_id=rk,
+                backend="pulsarr",
+                result=result,
+                created_at=base_time + timedelta(minutes=idx),
+            )
+        )
+    for idx in range(50):
+        db.add(
+            RequestAudit(
+                user_id=perf_user.id,
+                media_type="movie",
+                title=f"Recent Film {idx:02d}",
+                external_id=f"rk-rec-{idx}",
+                backend="pulsarr",
+                result="completed",
+                created_at=base_time + timedelta(hours=1, minutes=idx),
+            )
+        )
+    db.commit()
+
+    counts = _install_counted_upstreams(
+        monkeypatch,
+        downloads=[
+            {
+                "hash": "h-dl-1",
+                "name": "Old Active Download Film",
+                "clean_title": "Old Active Download Film",
+                "media_type": "movie",
+                "progress": 64.5,
+                "download_speed_human": "12 MB/s",
+                "eta_human": "2m",
+                "stuck": False,
+            }
+        ],
+        radarr_tags={42},
+        radarr_queue=[
+            {
+                "id": 901,
+                "title": "Old Stuck Queue Film",
+                "status": "warning",
+                "trackedDownloadStatus": "warning",
+                "trackedDownloadState": "importPending",
+                "statusMessages": [{"title": "Manual import required", "messages": ["Quality mismatch"]}],
+                "size": 1000,
+                "sizeleft": 0,
+                "movie": {"title": "Old Stuck Queue Film", "tags": [42]},
+            }
+        ],
+        limit_summary={
+            "movie": {"used": 5, "limit": 5, "exceeded": True},
+            "show": {"used": 0, "limit": 5, "exceeded": False},
+            "pending_items": [
+                {"rating_key": "rk-old-held", "title": "Old Held Quota Film", "status": "quota_exceeded"}
+            ],
+        },
+    )
+
+    client.cookies.set(COOKIE_NAME, issue_session(perf_user.id))
+
+    resp = client.get("/api/requests/me?limit=50&offset=50")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert set(body.keys()) == {"requests", "quota", "has_more", "degraded"}
+
+    # Only movie-relevant live services were called; watchlist and Sonarr were skipped
+    assert counts["downloads"] == 1
+    assert counts["radarr_queue"] == 1
+    assert counts["radarr_tags"] == 1
+    assert counts["pulsarr_quota"] == 1
+    assert counts["watchlist"] == 0
+    assert counts["sonarr_queue"] == 0
+    assert counts["sonarr_tags"] == 0
+
+    by_title = {r["title"]: r for r in body["requests"]}
+    assert by_title["Old Completed Film"]["status"] == "completed"
+    assert by_title["Old Active Download Film"]["status"] == "downloading"
+    assert by_title["Old Active Download Film"]["progress"] == 64.5
+    assert by_title["Old Stuck Queue Film"]["status"] == "stuck"
+    assert by_title["Old Held Quota Film"]["status"] == "queued"
+    assert by_title["Old Held Quota Film"]["held_reason"] == "quota_exceeded"
+
+
+def test_offset_gt_0_completed_tv_show_checks_downloads_and_sonarr_without_radarr_or_quota(
+    client: TestClient, perf_user: User, db: Session, monkeypatch
+):
+    """Non-cancelled TV shows (even result='completed') still check downloads and Sonarr
+    on offset > 0 pages for partial TV show accuracy, while skipping Radarr, watchlist,
+    and Pulsarr quota.
+    """
+    requests_router.build_availability_index.cache_clear()
+    base_time = datetime(2026, 2, 3, tzinfo=UTC)
+
+    db.add(
+        RequestAudit(
+            user_id=perf_user.id,
+            media_type="show",
+            title="Ongoing Series",
+            external_id="rk-show-1",
+            backend="pulsarr",
+            result="completed",
+            created_at=base_time,
+        )
+    )
+    for idx in range(50):
+        db.add(
+            RequestAudit(
+                user_id=perf_user.id,
+                media_type="movie",
+                title=f"Newer Movie {idx:02d}",
+                external_id=f"rk-nm-{idx}",
+                backend="pulsarr",
+                result="completed",
+                created_at=base_time + timedelta(hours=1, minutes=idx),
+            )
+        )
+    db.commit()
+
+    counts = _install_counted_upstreams(
+        monkeypatch,
+        sonarr_tags={77},
+        sonarr_queue=[
+            {
+                "id": 501,
+                "title": "Ongoing Series S02E01",
+                "status": "downloading",
+                "size": 1000,
+                "sizeleft": 400,
+                "series": {"title": "Ongoing Series", "tags": [77]},
+            }
+        ],
+    )
+
+    client.cookies.set(COOKIE_NAME, issue_session(perf_user.id))
+
+    resp = client.get("/api/requests/me?limit=50&offset=50")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["quota"] is None
+    assert len(body["requests"]) == 1
+    assert body["requests"][0]["title"] == "Ongoing Series"
+    assert body["requests"][0]["status"] == "downloading"
+
+    assert counts["downloads"] == 1
+    assert counts["sonarr_queue"] == 1
+    assert counts["sonarr_tags"] == 1
+    assert counts["radarr_queue"] == 0
+    assert counts["radarr_tags"] == 0
+    assert counts["watchlist"] == 0
+    assert counts["pulsarr_quota"] == 0
+
+
+@pytest.mark.asyncio
+async def test_offset_gt_0_terminal_page_avoids_upstream_latency(
+    perf_user: User, db: Session, monkeypatch
+):
+    """Under simulated 120ms upstream delays, a warm offset > 0 terminal page completes
+    without waiting on live upstream services and is significantly faster than offset == 0.
+    """
+    requests_router.build_availability_index.cache_clear()
+    base_time = datetime(2026, 2, 4, tzinfo=UTC)
+    for idx in range(60):
+        db.add(
+            RequestAudit(
+                user_id=perf_user.id,
+                media_type="movie",
+                title=f"Latency Movie {idx:02d}",
+                external_id=f"rk-lat-{idx}",
+                backend="pulsarr",
+                result="completed",
+                created_at=base_time + timedelta(minutes=idx),
+            )
+        )
+    db.commit()
+
+    delay = 0.12
+    counts = _install_counted_upstreams(monkeypatch, delay=delay)
+
+    # Page 1 warms the availability index and pays the simulated upstream delay
+    t0 = time.monotonic()
+    p1 = await requests_router.get_my_requests(limit=50, offset=0, user=perf_user)
+    p1_elapsed = time.monotonic() - t0
+    assert len(p1["requests"]) == 50
+    assert p1_elapsed >= delay * 0.8
+
+    # Reset counters and measure Page 2 (offset=50, all terminal movies)
+    for k in counts:
+        counts[k] = 0
+
+    t1 = time.monotonic()
+    p2 = await requests_router.get_my_requests(limit=50, offset=50, user=perf_user)
+    p2_elapsed = time.monotonic() - t1
+
+    assert len(p2["requests"]) == 10
+    assert p2["quota"] is None
+    assert p2_elapsed < delay * 0.5, (
+        f"Expected terminal offset > 0 page to avoid {delay:.2f}s upstream delay, "
+        f"took {p2_elapsed:.3f}s (page 1 took {p1_elapsed:.3f}s)"
+    )
+    assert p2_elapsed < p1_elapsed * 0.5
+    assert counts["downloads"] == 0
+    assert counts["radarr_queue"] == 0
+    assert counts["sonarr_queue"] == 0
+    assert counts["watchlist"] == 0
+    assert counts["pulsarr_quota"] == 0
+
