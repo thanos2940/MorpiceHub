@@ -353,3 +353,49 @@ test("widgetI18n helper functions cover all enum values cleanly", async () => {
     "Δεν ήταν δυνατή η φόρτωση: Plex.",
   );
 });
+
+test("DownloadsWidget renders tag-gray for idle 0% downloads, tag-orange for active, and tag-amber for stuck", async () => {
+  const widget = {
+    kind: "downloads",
+    total_download_speed: "12.4 MB/s",
+    items: [
+      {
+        title: "Idle Movie",
+        progress_percent: 0,
+        speed: "0 B/s",
+        eta: "unknown",
+        state: "queued",
+        stuck: false,
+      },
+      {
+        title: "Active Show",
+        progress_percent: 42.6,
+        speed: "12.4 MB/s",
+        eta: "15m",
+        state: "downloading",
+        stuck: false,
+      },
+      {
+        title: "Stuck Movie",
+        progress_percent: 0,
+        speed: "0 B/s",
+        eta: "unknown",
+        state: "stalled",
+        stuck: true,
+      },
+    ],
+  };
+
+  const enHtml = await renderInLang("en", React.createElement(ChatWidgets, { widgets: [widget] }));
+  assert.match(enHtml, /Idle Movie[\s\S]*?tag shrink-0 tag-gray[^>]*>Queued</);
+  assert.match(enHtml, /Active Show[\s\S]*?tag shrink-0 tag-orange[^>]*>Downloading</);
+  assert.match(enHtml, /15 min left/);
+  assert.match(enHtml, />43%</);
+  assert.match(enHtml, /Stuck Movie[\s\S]*?tag shrink-0 tag-amber[^>]*>Stuck</);
+
+  const elHtml = await renderInLang("el", React.createElement(ChatWidgets, { widgets: [widget] }));
+  assert.match(elHtml, /Idle Movie[\s\S]*?tag shrink-0 tag-gray[^>]*>Στην ουρά</);
+  assert.match(elHtml, /Active Show[\s\S]*?tag shrink-0 tag-orange[^>]*>Λήψη</);
+  assert.match(elHtml, /15 λεπτά/);
+  assert.match(elHtml, /Stuck Movie[\s\S]*?tag shrink-0 tag-amber/);
+});

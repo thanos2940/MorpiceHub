@@ -68,12 +68,56 @@ import {
   resolveProbeError,
   type ResolvedAdminError,
 } from "../utils/adminLocalization";
-import { getCleanMediaTitle } from "../utils/media";
+import {
+  getActiveDownloadSpeed,
+  getCleanMediaTitle,
+  humanEtaLabel,
+  isIdleDownloadState,
+} from "../utils/media";
 import {
   formatIntegrationName,
+  localizeDownloadState,
   resolveArrServiceState,
   resolveTelemetryState,
 } from "../utils/statusMappers";
+
+export function getAdminDownloadDisplay(
+  item: Pick<
+    DownloadItem,
+    "progress" | "download_speed_human" | "eta_human" | "size_human" | "state" | "stuck"
+  >,
+  lang: "el" | "en",
+  t: TFunction,
+) {
+  const pct = Math.max(0, Math.min(100, Number(item.progress || 0)));
+  const activeSpeed = getActiveDownloadSpeed(item.download_speed_human);
+  const eta = humanEtaLabel(item.eta_human, lang);
+  const stateLabel = localizeDownloadState(item.state, t);
+  const isIdle = isIdleDownloadState({
+    progress: item.progress,
+    speed: item.download_speed_human,
+    stuck: item.stuck,
+  });
+  const metadataLine =
+    [activeSpeed, eta, item.size_human].filter(Boolean).join(" · ") || stateLabel;
+  const badgeClass = item.stuck ? "tag-amber" : isIdle ? "tag-gray" : "tag-orange";
+  const badgeLabel = item.stuck
+    ? t("status.stuck.badge")
+    : isIdle
+      ? stateLabel
+      : `${Math.round(pct)}%`;
+
+  return {
+    pct,
+    activeSpeed,
+    eta,
+    stateLabel,
+    isIdle,
+    metadataLine,
+    badgeClass,
+    badgeLabel,
+  };
+}
 
 type Tab =
   | "escalations"
@@ -1527,6 +1571,13 @@ export default function AdminPage() {
                     const blocklisting = isDownloadActionBusy(item, "blocklist_and_research");
                     const resuming = isDownloadActionBusy(item, "resume_torrent");
                     const itemBusy = isDownloadItemBusy(item);
+                    const { pct, metadataLine, badgeClass, badgeLabel } = getAdminDownloadDisplay(
+                      item,
+                      lang,
+                      t,
+                    );
+                    const hasDownloadActions =
+                      canBlocklistDownload(item) || canResumeDownload(item);
                     return (
                       <article
                         key={baseKey}
@@ -1540,17 +1591,11 @@ export default function AdminPage() {
                               {cleanTitle}
                             </h2>
                             <p className="mt-0.5 text-footnote text-label-2">
-                              {[
-                                item.download_speed_human,
-                                item.eta_human !== "unknown" ? item.eta_human : null,
-                                item.size_human,
-                              ]
-                                .filter(Boolean)
-                                .join(" · ")}
+                              {metadataLine}
                             </p>
                           </div>
-                          <span className={`tag ${item.stuck ? "tag-amber" : "tag-orange"}`}>
-                            {item.stuck ? t("status.stuck.badge") : `${item.progress}%`}
+                          <span className={`tag ${badgeClass}`}>
+                            {badgeLabel}
                           </span>
                         </div>
 
@@ -1558,7 +1603,7 @@ export default function AdminPage() {
                           className={`hub-progress mt-3 ${
                             item.stuck ? "hub-progress-warn" : ""
                           }`}
-                          value={Math.max(0, Math.min(100, item.progress))}
+                          value={pct}
                           max={100}
                           aria-label={t("chat.widgets.progressLabel", { title: cleanTitle })}
                         />
@@ -1585,35 +1630,37 @@ export default function AdminPage() {
                           );
                         })()}
 
-                        <div className="mt-3 flex flex-wrap gap-2 border-t border-sep pt-3">
-                          {canBlocklistDownload(item) && (
-                            <button
-                              type="button"
-                              disabled={itemBusy}
-                              onClick={() => {
-                                setConfirmError(null);
-                                setPendingConfirm({ kind: "blocklist_download", item, cleanTitle });
-                              }}
-                              aria-label={`${t("admin.ops.blocklistAndResearch")} — ${cleanTitle}`}
-                              className="btn btn-sm btn-destructive gap-1.5"
-                            >
-                              {blocklisting && <Spinner className="h-3.5 w-3.5" />}
-                              <span>{t("admin.ops.blocklistAndResearch")}</span>
-                            </button>
-                          )}
-                          {canResumeDownload(item) && (
-                            <button
-                              type="button"
-                              disabled={itemBusy}
-                              onClick={() => void handleDownloadAction(item, "resume_torrent")}
-                              aria-label={`${t("admin.ops.resumeTorrent")} — ${cleanTitle}`}
-                              className="btn btn-sm btn-tinted gap-1.5"
-                            >
-                              {resuming && <Spinner className="h-3.5 w-3.5" />}
-                              <span>{t("admin.ops.resumeTorrent")}</span>
-                            </button>
-                          )}
-                        </div>
+                        {hasDownloadActions && (
+                          <div className="mt-3 flex flex-wrap gap-2 border-t border-sep pt-3">
+                            {canBlocklistDownload(item) && (
+                              <button
+                                type="button"
+                                disabled={itemBusy}
+                                onClick={() => {
+                                  setConfirmError(null);
+                                  setPendingConfirm({ kind: "blocklist_download", item, cleanTitle });
+                                }}
+                                aria-label={`${t("admin.ops.blocklistAndResearch")} — ${cleanTitle}`}
+                                className="btn btn-sm btn-destructive gap-1.5"
+                              >
+                                {blocklisting && <Spinner className="h-3.5 w-3.5" />}
+                                <span>{t("admin.ops.blocklistAndResearch")}</span>
+                              </button>
+                            )}
+                            {canResumeDownload(item) && (
+                              <button
+                                type="button"
+                                disabled={itemBusy}
+                                onClick={() => void handleDownloadAction(item, "resume_torrent")}
+                                aria-label={`${t("admin.ops.resumeTorrent")} — ${cleanTitle}`}
+                                className="btn btn-sm btn-tinted gap-1.5"
+                              >
+                                {resuming && <Spinner className="h-3.5 w-3.5" />}
+                                <span>{t("admin.ops.resumeTorrent")}</span>
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </article>
                     );
                   })

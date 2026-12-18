@@ -4,8 +4,30 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { createServer } from "vite";
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const FRONTEND_ROOT = path.resolve(__dirname, "..");
 const SRC_DIR = path.resolve(__dirname, "../src");
+
+if (!globalThis.document) {
+  globalThis.document = { documentElement: { lang: "en" } };
+}
+
+const server = await createServer({
+  root: FRONTEND_ROOT,
+  server: { middlewareMode: true, hmr: false },
+  appType: "custom",
+  logLevel: "silent",
+});
+
+const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
+const i18n = i18nMod.default;
+const { formatDegradedServices } = await server.ssrLoadModule("./src/pages/Requests.tsx");
+
+test.after(async () => {
+  await server.close();
+});
 
 test("frontend pages and types propagate degraded state consistently", () => {
   const apiSrc = readFileSync(path.join(SRC_DIR, "api.ts"), "utf8");
@@ -40,4 +62,49 @@ test("frontend pages and types propagate degraded state consistently", () => {
   // AdminHealthWidget surfaces degraded state
   assert.match(widgetsSrc, /widget\.degraded/);
   assert.match(widgetsSrc, /hasDegraded/);
+});
+
+test("formatDegradedServices hides internal service names for non-admins and preserves them for admins", () => {
+  const tEn = i18n.getFixedT("en");
+  const tEl = i18n.getFixedT("el");
+
+  const degradedMap = {
+    qbittorrent: "connection refused",
+    downloads: "timeout",
+    radarr: "502",
+    sonarr: "503",
+    pulsarr: "500",
+    plex: "timeout",
+    availability: "timeout",
+  };
+
+  // Non-admin EN: plain localized labels, deduplicated, no internal tool names
+  const nonAdminEn = formatDegradedServices(degradedMap, false, tEn);
+  assert.equal(
+    nonAdminEn,
+    "download queue, movie tracking, TV tracking, request tracking, media library",
+  );
+  assert.doesNotMatch(nonAdminEn, /qBittorrent|Radarr|Sonarr|Pulsarr|Plex/i);
+
+  // Non-admin EL: plain localized Greek labels, deduplicated
+  const nonAdminEl = formatDegradedServices(degradedMap, false, tEl);
+  assert.equal(
+    nonAdminEl,
+    "ουρά λήψεων, παρακολούθηση ταινιών, παρακολούθηση σειρών, παρακολούθηση αιτημάτων, βιβλιοθήκη πολυμέσων",
+  );
+  assert.doesNotMatch(nonAdminEl, /qBittorrent|Radarr|Sonarr|Pulsarr|Plex/i);
+
+  // Non-admin unknown keys fall back cleanly and deduplicate instead of capitalizing raw keys
+  const unknownEn = formatDegradedServices({ custom_indexer: "err", mystery_worker: "err" }, false, tEn);
+  assert.equal(unknownEn, "other services");
+  const unknownEl = formatDegradedServices({ custom_indexer: "err", mystery_worker: "err" }, false, tEl);
+  assert.equal(unknownEl, "άλλες υπηρεσίες");
+
+  // Admin preserves raw internal service names for diagnostics
+  const adminEn = formatDegradedServices(
+    { radarr: "502", qbittorrent: "down", pulsarr: "500", custom_svc: "err" },
+    true,
+    tEn,
+  );
+  assert.equal(adminEn, "Radarr, qBittorrent, Pulsarr, Custom_svc");
 });
