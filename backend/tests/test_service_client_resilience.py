@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import logging
+import socket
+import ssl
+
 import httpx
 import pytest
 
+from app.auth import plex_oauth as plex_oauth_module
 from app.config import settings
 from app.integrations import base as base_module
 from app.integrations import onboarding as onboarding_module
@@ -12,6 +17,7 @@ from app.integrations import omnisub as omnisub_module
 from app.integrations import plex as plex_module
 from app.integrations import plex_discover as plex_discover_module
 from app.integrations import tautulli as tautulli_module
+from app.services.admin_ops import AdminOpsError, invite_plex_user_and_welcome
 from app.integrations.base import (
     CONNECT_RETRY_ATTEMPTS,
     DEFAULT_CONNECT_TIMEOUT,
@@ -430,7 +436,7 @@ async def test_plex_discover_watchlist_enforces_maintenance_breaker_retries_and_
     assert stub.calls == []
 
 
-async def test_onboarding_uses_shared_client_maintenance_and_breaker(monkeypatch):
+async def test_onboarding_uses_shared_client_maintenance_and_breaker(monkeypatch, caplog):
     def handler(req: httpx.Request, _n: int) -> httpx.Response:
         if req.method == "GET" and "/api/v2/servers/" in str(req.url):
             return httpx.Response(
@@ -456,7 +462,6 @@ async def test_onboarding_uses_shared_client_maintenance_and_breaker(monkeypatch
         raise AssertionError("onboarding must not construct throwaway httpx.AsyncClient")
 
     monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
-    monkeypatch.setattr(onboarding_module, "get_http_client", fake_get_client)
     monkeypatch.setattr(onboarding_module.httpx, "AsyncClient", forbid_async_client)
     monkeypatch.setattr(base_module.asyncio, "sleep", _no_sleep)
     monkeypatch.setattr(settings, "plex_token", "test-plex-tok")
@@ -464,6 +469,7 @@ async def test_onboarding_uses_shared_client_maintenance_and_breaker(monkeypatch
     # Edge case: plex.base_url may be unset when only plex_token & plex_machine_id are configured.
     monkeypatch.setattr(plex_module.plex, "base_url", None)
     plex_module.plex.breaker.reset()
+    plex_oauth_module.plex_tv.breaker.reset()
 
     try:
         # 1. Maintenance mode blocks both calls before any HTTP traffic.
@@ -480,7 +486,7 @@ async def test_onboarding_uses_shared_client_maintenance_and_breaker(monkeypatch
 
         monkeypatch.setattr(onboarding_module, "is_service_in_maintenance", lambda _name: False)
 
-        # 2. Normal library read uses build_timeout(15.0) through plex._send().
+        # 2. Normal library read uses build_timeout(15.0) through plex_tv._send().
         libs = await onboarding_module.get_plex_libraries()
         assert len(libs) == 1 and libs[0]["id"] == 10
         assert len(stub.calls) == 1
@@ -488,7 +494,7 @@ async def test_onboarding_uses_shared_client_maintenance_and_breaker(monkeypatch
         assert stub.calls[0]["timeout"].read == 15.0
         assert stub.calls[0]["timeout"].connect == DEFAULT_CONNECT_TIMEOUT
 
-        # 3. Invite uses build_timeout(20.0) and _lookup_shared_user reuses shared client with build_timeout(15.0).
+        # 3. Invite uses build_timeout(20.0) and _lookup_shared_user routes through plex_tv._send() with 15.0s.
         stub.calls.clear()
         res = await onboarding_module.invite_plex_user("alice", library_section_ids=[10])
         assert res["status"] == "invited"
@@ -503,24 +509,133 @@ async def test_onboarding_uses_shared_client_maintenance_and_breaker(monkeypatch
         assert stub.calls[1]["timeout"].read == 15.0
         assert stub.calls[1]["timeout"].connect == DEFAULT_CONNECT_TIMEOUT
 
-        # 4. Invite ReadTimeout does not retry (connect_only_retries=True).
+        # 4. Opening local plex.breaker does NOT block cloud plex.tv onboarding calls.
         stub.calls.clear()
+        for _ in range(plex_module.plex.breaker.threshold):
+            plex_module.plex.breaker.record_failure()
+        libs_while_lan_open = await onboarding_module.get_plex_libraries()
+        assert len(libs_while_lan_open) == 1
+        res_while_lan_open = await onboarding_module.invite_plex_user("alice", library_section_ids=[10])
+        assert res_while_lan_open["status"] == "invited"
+        assert len(stub.calls) == 3
         plex_module.plex.breaker.reset()
+
+        # 5. Invite ReadTimeout does not retry (connect_only_retries=True) and isolates failures to plex_tv.breaker.
+        stub.calls.clear()
+        plex_oauth_module.plex_tv.breaker.reset()
         stub.handler = lambda req, _n: (_ for _ in ()).throw(
             httpx.ReadTimeout("slow invite", request=req)
         )
         with pytest.raises(IntegrationError):
             await onboarding_module.invite_plex_user("alice", library_section_ids=[10])
         assert len(stub.calls) == 1
+        assert plex_oauth_module.plex_tv.breaker.snapshot()["failures"] == 1
+        assert plex_module.plex.breaker.snapshot()["failures"] == 0
 
-        # 5. Open Plex circuit breaker blocks both onboarding calls without HTTP traffic.
+        # 6. _lookup_shared_user routes through plex_tv._send() (retries safe GET) and redacts secrets in debug logs.
         stub.calls.clear()
-        for _ in range(plex_module.plex.breaker.threshold):
-            plex_module.plex.breaker.record_failure()
+        plex_oauth_module.plex_tv.breaker.reset()
+        stub.handler = lambda req, _n: (_ for _ in ()).throw(
+            httpx.ReadTimeout("lookup failed with X-Plex-Token=test-plex-tok", request=req)
+        )
+        with caplog.at_level(logging.DEBUG, logger=onboarding_module.__name__):
+            looked_up = await onboarding_module._lookup_shared_user("alice")
+        assert looked_up == {"username": None, "email": None}
+        assert len(stub.calls) == SAFE_RETRY_ATTEMPTS
+        assert plex_oauth_module.plex_tv.breaker.snapshot()["failures"] == 1
+        assert plex_module.plex.breaker.snapshot()["failures"] == 0
+        assert any("Shared server user lookup skipped" in r.getMessage() for r in caplog.records)
+        assert all("test-plex-tok" not in r.getMessage() for r in caplog.records)
+        assert any("[redacted]" in r.getMessage() for r in caplog.records)
+
+        # 7. Open plex_tv.breaker blocks onboarding calls without HTTP traffic while plex.breaker stays closed.
+        stub.calls.clear()
+        for _ in range(plex_oauth_module.plex_tv.breaker.threshold):
+            plex_oauth_module.plex_tv.breaker.record_failure()
         with pytest.raises(IntegrationError, match="circuit breaker open"):
             await onboarding_module.get_plex_libraries()
         with pytest.raises(IntegrationError, match="circuit breaker open"):
             await onboarding_module.invite_plex_user("alice", library_section_ids=[10])
+        # _lookup_shared_user must still swallow CircuitBreakerOpenError and return empty dict.
+        assert await onboarding_module._lookup_shared_user("alice") == {"username": None, "email": None}
         assert stub.calls == []
+        assert plex_module.plex.breaker.snapshot()["state"] == "closed"
     finally:
         plex_module.plex.breaker.reset()
+        plex_oauth_module.plex_tv.breaker.reset()
+
+
+_SMTP_OS_ERRORS = [
+    pytest.param(TimeoutError("smtp timed out"), id="timeout"),
+    pytest.param(socket.gaierror(-2, "Name or service not known"), id="gaierror"),
+    pytest.param(ConnectionRefusedError(111, "Connection refused"), id="connection-refused"),
+    pytest.param(ssl.SSLError("TLS handshake failed"), id="ssl-error"),
+]
+
+
+@pytest.mark.parametrize("smtp_exc", _SMTP_OS_ERRORS)
+@pytest.mark.parametrize("port", [587, 465])
+def test_send_welcome_email_sync_wraps_smtp_os_errors(monkeypatch, smtp_exc, port):
+    monkeypatch.setattr(settings, "smtp_host", "smtp.example.com")
+    monkeypatch.setattr(settings, "smtp_port", port)
+    monkeypatch.setattr(settings, "smtp_from", "hub@example.com")
+    monkeypatch.setattr(settings, "smtp_username", "hub@example.com")
+    monkeypatch.setattr(settings, "smtp_password", "secret")
+    monkeypatch.setattr(onboarding_module, "_resolve_welcome_html_path", lambda _loc=None: None)
+
+    def fail_smtp(*_args, **_kwargs):
+        raise smtp_exc
+
+    monkeypatch.setattr(onboarding_module.smtplib, "SMTP", fail_smtp)
+    monkeypatch.setattr(onboarding_module.smtplib, "SMTP_SSL", fail_smtp)
+
+    with pytest.raises(IntegrationError, match="SMTP send failed") as exc_info:
+        onboarding_module._send_welcome_email_sync("alice@example.com", locale="en")
+    assert exc_info.value.service == "email"
+
+
+@pytest.mark.parametrize("smtp_exc", _SMTP_OS_ERRORS)
+async def test_invite_plex_user_and_welcome_handles_smtp_os_errors(monkeypatch, smtp_exc):
+    monkeypatch.setattr(settings, "smtp_host", "smtp.example.com")
+    monkeypatch.setattr(settings, "smtp_port", 587)
+    monkeypatch.setattr(settings, "smtp_from", "hub@example.com")
+    monkeypatch.setattr(settings, "smtp_username", "hub@example.com")
+    monkeypatch.setattr(settings, "smtp_password", "secret")
+    monkeypatch.setattr(onboarding_module, "_resolve_welcome_html_path", lambda _loc=None: None)
+
+    def fail_smtp(*_args, **_kwargs):
+        raise smtp_exc
+
+    async def fake_invite(*, identifier: str, library_section_ids=None):
+        return {
+            "status": "invited",
+            "already_shared": False,
+            "username": identifier,
+            "email": f"{identifier}@example.com",
+            "library_section_ids": library_section_ids or [10],
+        }
+
+    monkeypatch.setattr(onboarding_module.smtplib, "SMTP", fail_smtp)
+    monkeypatch.setattr(onboarding_module, "invite_plex_user", fake_invite)
+
+    # Partial success when Plex invite succeeds and welcome email fails with OSError.
+    res = await invite_plex_user_and_welcome(
+        identifier="alice",
+        send_plex_invite=True,
+        send_welcome_email=True,
+    )
+    assert res["ok"] is True
+    assert res["plex_invited"] is True
+    assert res["email_sent"] is False
+    assert res["email_reason"] == "send_failed"
+    assert res["email_error"]
+
+    # Structured AdminOpsError (upstream -> HTTP 502) when only sending welcome email.
+    with pytest.raises(AdminOpsError) as exc_info:
+        await invite_plex_user_and_welcome(
+            email="alice@example.com",
+            send_plex_invite=False,
+            send_welcome_email=True,
+        )
+    assert exc_info.value.category == "upstream"
+    assert exc_info.value.error_code == "welcome_email_failed"
