@@ -20,6 +20,7 @@ import type { ToastData } from "../components/Toast";
 
 import {
   api,
+  ApiError,
   isAbortError,
   streamChat,
   type ChatEvent,
@@ -167,6 +168,20 @@ interface RetryEscalationPayload {
   forceNew?: boolean;
 }
 
+export type ThreadLoadErrorKind = "not_found" | "load_failed";
+
+export interface ThreadLoadError {
+  conversationId: number;
+  kind: ThreadLoadErrorKind;
+}
+
+export function classifyThreadLoadError(err: unknown): ThreadLoadErrorKind {
+  if (err instanceof ApiError && (err.status === 404 || err.status === 410)) {
+    return "not_found";
+  }
+  return "load_failed";
+}
+
 interface ChatMessage {
   id: string;
   role: "user" | "assistant";
@@ -181,7 +196,6 @@ interface ChatMessage {
   attachedStream?: PlaybackSession;
   imagePreviewUrl?: string;
   retryPayload?: RetryPayload;
-  retryOpenConversationId?: number;
   retryEscalation?: RetryEscalationPayload;
 }
 
@@ -659,6 +673,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadingConversation, setLoadingConversation] = useState(false);
+  const [threadLoadError, setThreadLoadError] = useState<ThreadLoadError | null>(null);
   const {
     busy,
     isBusy,
@@ -717,8 +732,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const loadingConversationRef = useRef(false);
   loadingConversationRef.current = loadingConversation;
   const loadingConversationIdRef = useRef<{ id: number; epoch: number } | null>(null);
+  const threadLoadErrorRef = useRef<ThreadLoadError | null>(threadLoadError);
+  threadLoadErrorRef.current = threadLoadError;
   const pushedChatEntryRef = useRef(false);
-  const didMountHydrateRef = useRef(false);
   const lastHandledKeyRef = useRef<string | null>(null);
 
   // The page stays mounted (hidden) while another tab is open. A hidden pane
@@ -1261,10 +1277,12 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     conversationIdRef.current = null;
     loadingConversationIdRef.current = null;
     loadingConversationRef.current = false;
+    threadLoadErrorRef.current = null;
     pushedChatEntryRef.current = false;
     messagesRef.current = [];
     setLiveAnnouncement("");
     setLoadingConversation(false);
+    setThreadLoadError(null);
     setMessages([]);
     setConversationId(null);
     setPendingImage(null);
@@ -1319,7 +1337,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   // Tapping the Assistant tab icon closes an active chat and returns home,
   // or scrolls to the top when already on the landing screen.
   useTabReselect("/", () => {
-    if (messagesRef.current.length > 0 || loadingConversationRef.current) {
+    if (
+      messagesRef.current.length > 0 ||
+      loadingConversationRef.current ||
+      threadLoadErrorRef.current !== null
+    ) {
       startNewChat();
     } else {
       scrollElementTo(scrollRef.current, { top: 0 });
@@ -1526,7 +1548,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       pendingDoneAnnounceIdRef.current = null;
       setLiveAnnouncement("");
       loadingConversationIdRef.current = null;
+      loadingConversationRef.current = false;
+      threadLoadErrorRef.current = null;
       setLoadingConversation(false);
+      setThreadLoadError(null);
 
       if (forceNew) {
         cancelScheduledTextFlush();
@@ -1686,7 +1711,14 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     cancelPendingScrollUi();
     smoothScrollingRef.current = false;
     pendingTextRef.current = null;
+    conversationIdRef.current = null;
     loadingConversationIdRef.current = { id, epoch };
+    loadingConversationRef.current = true;
+    threadLoadErrorRef.current = null;
+    messagesRef.current = [];
+    setConversationId(null);
+    setMessages([]);
+    setThreadLoadError(null);
     setShowHistory(false);
     setShowJumpToLatest(false);
     setPendingImage(null);
@@ -1726,23 +1758,20 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           ),
         })),
       );
-    } catch {
+    } catch (err) {
       if (!isCurrentRequest(epoch)) return;
-      // Tapping a conversation and having nothing at all happen reads as the
-      // app being broken. Show the thread as failed rather than staying put.
-      setMessages([
-        {
-          id: nextId(),
-          role: "assistant",
-          content: "",
-          tools: [],
-          error: "conversation_load_failed",
-          retryOpenConversationId: id,
-        },
-      ]);
+      // Show a dedicated recovery card instead of injecting a synthetic error
+      // message, keeping conversationIdRef cleared and the composer hidden.
+      const nextError: ThreadLoadError = {
+        conversationId: id,
+        kind: classifyThreadLoadError(err),
+      };
+      threadLoadErrorRef.current = nextError;
+      setThreadLoadError(nextError);
     } finally {
       if (isCurrentRequest(epoch)) {
         loadingConversationIdRef.current = null;
+        loadingConversationRef.current = false;
         setLoadingConversation(false);
       }
     }
@@ -1750,19 +1779,16 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   useEffect(
     () => () => {
-      didMountHydrateRef.current = false;
       loadingConversationIdRef.current = null;
     },
     [],
   );
 
   // Synchronize URL `?chat=<id>` with active thread state across mount hydration,
-  // browser Back/Forward (`POP`), and non-`POP` tab switches back to `/`.
+  // browser Back/Forward (`POP`), PUSH deep-links (e.g. notification taps),
+  // and non-`POP` tab switches back to `/`.
   useEffect(() => {
     if (!active) return;
-
-    const isInitialActiveMount = !didMountHydrateRef.current;
-    didMountHydrateRef.current = true;
 
     // Preserve router location.state handoffs (prompt, escalate, subtitleContext,
     // attachedStream) so the contextual handoff effect can consume them intact.
@@ -1774,19 +1800,18 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     const activeLoadingEntry = loadingConversationIdRef.current;
     const isActivelyLoading =
       activeLoadingEntry !== null && isCurrentRequest(activeLoadingEntry.epoch);
+    const currentLoadError = threadLoadErrorRef.current;
     const hasOpenThread =
-      messagesRef.current.length > 0 || (loadingConversationRef.current && isActivelyLoading);
+      messagesRef.current.length > 0 ||
+      (loadingConversationRef.current && isActivelyLoading) ||
+      currentLoadError !== null;
 
     if (parsed.kind === "id") {
-      if (isInitialActiveMount || navigationType === "POP") {
-        const alreadyLoaded = conversationIdRef.current === parsed.id;
-        const alreadyLoading = isActivelyLoading && activeLoadingEntry.id === parsed.id;
-        const alreadyFailed = messagesRef.current.some(
-          (m) => m.retryOpenConversationId === parsed.id,
-        );
-        if (!alreadyLoaded && !alreadyLoading && !alreadyFailed) {
-          void openConversation(parsed.id);
-        }
+      const alreadyLoaded = conversationIdRef.current === parsed.id;
+      const alreadyLoading = isActivelyLoading && activeLoadingEntry.id === parsed.id;
+      const alreadyFailed = currentLoadError?.conversationId === parsed.id;
+      if (!alreadyLoaded && !alreadyLoading && !alreadyFailed) {
+        void openConversation(parsed.id);
       }
       return;
     }
@@ -1827,8 +1852,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       const restoreTarget =
         conversationIdRef.current ??
         (isActivelyLoading ? activeLoadingEntry.id : null) ??
-        messagesRef.current.find((m) => m.retryOpenConversationId != null)
-          ?.retryOpenConversationId ??
+        currentLoadError?.conversationId ??
         "new";
       pushedChatEntryRef.current = false;
       navigate(
@@ -1930,7 +1954,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       const index = currentHistory.findIndex((c) => c.id === id);
       if (index === -1) return;
       const item = currentHistory[index];
-      const wasActive = id === conversationIdRef.current;
+      const wasActive =
+        id === conversationIdRef.current || threadLoadErrorRef.current?.conversationId === id;
       const previousMessages = wasActive ? [...messagesRef.current] : [];
 
       pendingDeleteRef.current = {
@@ -2097,7 +2122,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       if (isBusy() && !forceNew) return;
       const { epoch, signal } = beginRequest();
       loadingConversationIdRef.current = null;
+      loadingConversationRef.current = false;
+      threadLoadErrorRef.current = null;
       setLoadingConversation(false);
+      setThreadLoadError(null);
       if (forceNew) {
         cancelScheduledTextFlush();
         pendingTextRef.current = null;
@@ -2287,10 +2315,6 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const handleRetryMessage = useCallback(
     (message: ChatMessage) => {
       if (isBusy()) return;
-      if (message.retryOpenConversationId != null) {
-        void openConversation(message.retryOpenConversationId);
-        return;
-      }
       if (message.retryEscalation != null) {
         void triggerDiscordEscalation(
           message.retryEscalation.summary,
@@ -2307,7 +2331,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         });
       }
     },
-    [isBusy, openConversation, send, triggerDiscordEscalation],
+    [isBusy, send, triggerDiscordEscalation],
   );
 
   const openHistory = useCallback(() => {
@@ -2427,7 +2451,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                 <SendIcon className="h-[21px] w-[21px]" />
               )}
             </BarButton>
-            {(messages.length > 0 || loadingConversation) && (
+            {(messages.length > 0 || loadingConversation || threadLoadError !== null) && (
               <BarButton
                 label={t("chat.newChat")}
                 onClick={startNewChat}
@@ -2493,14 +2517,14 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         ref={scrollRef}
         onScroll={handleScroll}
         className={
-          !loadingConversation && messages.length === 0
+          !loadingConversation && threadLoadError === null && messages.length === 0
             ? "flex min-h-0 flex-1 flex-col overflow-hidden sm:touch-pan-y sm:overflow-y-auto sm:overflow-x-hidden sm:overscroll-contain sm:[-webkit-overflow-scrolling:touch]"
             : "min-h-0 flex-1 touch-pan-y overflow-y-auto overflow-x-hidden overscroll-contain [-webkit-overflow-scrolling:touch]"
         }
       >
         <div
           className={
-            !loadingConversation && messages.length === 0
+            !loadingConversation && threadLoadError === null && messages.length === 0
               ? "flex min-h-0 flex-1 flex-col sm:mx-auto sm:min-h-full sm:w-full sm:max-w-3xl sm:flex-none sm:justify-center sm:gap-7 sm:px-6 sm:pb-6 sm:pt-4 lg:px-8"
               : "mx-auto flex min-h-full w-full max-w-3xl flex-col px-5 pb-6 pt-2 sm:px-6 lg:px-8"
           }
@@ -2513,6 +2537,12 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
             >
               <ChatThreadSkeleton />
             </Suspense>
+          ) : threadLoadError !== null ? (
+            <ThreadLoadRecoveryCard
+              error={threadLoadError}
+              onRetry={openConversation}
+              onNewChat={startNewChat}
+            />
           ) : messages.length === 0 ? (
             <>
               <div
@@ -2753,7 +2783,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       <div
         className={`relative z-10 shrink-0 touch-none select-none overscroll-none px-5 pt-2 transition-colors duration-[1600ms] sm:px-6 lg:px-8 ${
           stageActive ? "bg-transparent" : "bg-canvas/95"
-        } ${!loadingConversation && messages.length === 0 ? "hidden" : ""}`}
+        } ${(!loadingConversation && messages.length === 0) || threadLoadError !== null ? "hidden" : ""}`}
         style={{ paddingBottom: "max(var(--tabbar-space), 16px)" }}
       >
         {/* While the stage glows, the bar goes clear so the light runs
@@ -3540,9 +3570,7 @@ export const MessageBubble = memo(function MessageBubble({
   );
   const canRetry = Boolean(
     message.error &&
-      (message.retryPayload ||
-        message.retryOpenConversationId != null ||
-        message.retryEscalation != null),
+      (message.retryPayload || message.retryEscalation != null),
   );
   const showCopy = Boolean(cleanContent) && !revealing;
   const thinkingLabel = message.isThinking
@@ -3805,6 +3833,71 @@ function CopyMessageButton({ text }: { text: string }) {
         {announcement}
       </span>
     </div>
+  );
+}
+
+export function ThreadLoadRecoveryCard({
+  error,
+  onRetry,
+  onNewChat,
+}: {
+  error: ThreadLoadError;
+  onRetry: (id: number) => void;
+  onNewChat: () => void;
+}) {
+  const { t } = useTranslation();
+  const isNotFound = error.kind === "not_found";
+  const title = isNotFound
+    ? t("chat.errors.conversation_not_found_title")
+    : t("chat.errors.conversation_load_failed_title");
+  const description = isNotFound
+    ? t("chat.errors.conversation_not_found")
+    : t("chat.errors.conversation_load_failed");
+
+  return (
+    <section
+      aria-label={title}
+      className="flex flex-1 items-center justify-center py-6"
+    >
+      <div
+        role="alert"
+        className="w-full max-w-[460px] rounded-card border border-accent/25 bg-surface-solid p-6 shadow-[0_20px_50px_rgb(0_0_0/0.45)] sm:p-7"
+      >
+        <div className="flex items-start gap-3.5">
+          <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-accent/25 bg-accent/[0.12] text-accent-text">
+            <AlertIcon className="h-5 w-5" />
+          </div>
+          <div className="flex min-w-0 flex-col gap-1.5">
+            <h2 className="text-body font-semibold tracking-tight text-label">
+              {title}
+            </h2>
+            <p className="text-subhead leading-relaxed text-label-2">
+              {description}
+            </p>
+          </div>
+        </div>
+        <div className="mt-6 flex flex-wrap items-center justify-end gap-3">
+          {!isNotFound && (
+            <button
+              type="button"
+              onClick={() => onRetry(error.conversationId)}
+              className="btn btn-sm btn-gray shrink-0 gap-1.5 border border-sep"
+            >
+              <RefreshIcon className="h-3.5 w-3.5 text-label-2" />
+              <span>{t("common.retry")}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onNewChat}
+            className="btn btn-sm btn-filled shrink-0 gap-1.5"
+          >
+            <ComposeIcon className="h-3.5 w-3.5" />
+            <span>{t("chat.newChat")}</span>
+          </button>
+        </div>
+      </div>
+    </section>
   );
 }
 
