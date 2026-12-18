@@ -89,6 +89,7 @@ const LazyToast = lazy(() =>
 const ChatHistorySheet = lazy(() =>
   import("../components/ChatHistorySheet").then((m) => ({ default: m.ChatHistorySheet })),
 );
+const ReportIssueSheet = lazy(() => import("../components/ReportIssueSheet"));
 const ChatThreadSkeleton = lazy(() =>
   import("../components/ChatThreadSkeleton").then((m) => ({ default: m.ChatThreadSkeleton })),
 );
@@ -98,6 +99,7 @@ const PWAInstallBanner = lazy(() =>
 );
 import type { Confirmation } from "../components/ChatConfirmationCards";
 import type { ChatHistoryItem } from "../components/ChatHistorySheet";
+import type { ReportIssueResult } from "../components/ReportIssueSheet";
 import {
   ChatStage,
   ComposerAuraShell,
@@ -633,6 +635,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   } | null>(null);
   const [showHistory, setShowHistory] = useState(false);
   const [hasOpenedHistory, setHasOpenedHistory] = useState(false);
+  const [showReportSheet, setShowReportSheet] = useState(false);
+  const [hasOpenedReportSheet, setHasOpenedReportSheet] = useState(false);
   const [showPWABanner, setShowPWABanner] = useState(false);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const [atTop, setAtTop] = useState(true);
@@ -2148,6 +2152,56 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     setHasOpenedHistory(true);
     setShowHistory(true);
   }, []);
+
+  const openReportSheet = useCallback(() => {
+    setHasOpenedReportSheet(true);
+    setShowReportSheet(true);
+  }, []);
+
+  const closeReportSheet = useCallback(() => {
+    setShowReportSheet(false);
+  }, []);
+
+  const reportInitialSummary = useMemo(() => {
+    if (conversationId == null) return "";
+    const lastUserMsg = [...messages].reverse().find((m) => m.role === "user");
+    return lastUserMsg?.content.trim() ?? "";
+  }, [conversationId, messages]);
+
+  const handleReportSubmitted = useCallback(
+    (result: ReportIssueResult) => {
+      setShowReportSheet(false);
+      const message =
+        result.message ||
+        (discordConfigured
+          ? t("triage.discordSuccess", { owner: ownerName })
+          : t("triage.reportSuccess", { owner: ownerName }));
+      setToast({
+        id: `report-${Date.now()}`,
+        type: "success",
+        title: t("triage.reportSentTitle"),
+        message,
+      });
+      if (
+        conversationIdRef.current != null &&
+        result.conversation_id === conversationIdRef.current &&
+        result.message
+      ) {
+        scrollFollowRef.current = requestFollowState(scrollFollowRef.current);
+        setMessages((current) => [
+          ...current,
+          {
+            id: nextId(),
+            role: "assistant",
+            content: result.message,
+            tools: [],
+          },
+        ]);
+        void loadHistory();
+      }
+    },
+    [discordConfigured, loadHistory, ownerName, t],
+  );
   const closeHistory = useCallback(() => setShowHistory(false), []);
   const handleAttachImageClick = useCallback(() => {
     fileInputRef.current?.click();
@@ -2251,7 +2305,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   ? t("triage.discordEscalate")
                   : t("triage.reportEscalate", { owner: ownerName })
               }
-              onClick={() => void triggerDiscordEscalation()}
+              onClick={openReportSheet}
             >
               {discordConfigured ? (
                 <DiscordIcon className="h-[21px] w-[21px]" />
@@ -2297,6 +2351,22 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
             onNewChat={startNewChat}
             onOpenConversation={openConversation}
             onRemoveConversation={removeConversation}
+          />
+        </Suspense>
+      )}
+
+      {hasOpenedReportSheet && (
+        <Suspense fallback={null}>
+          <ReportIssueSheet
+            open={showReportSheet}
+            onClose={closeReportSheet}
+            onSubmitted={handleReportSubmitted}
+            username={user?.username || ""}
+            ownerName={ownerName}
+            discordConfigured={discordConfigured}
+            conversationId={conversationId}
+            initialSummary={reportInitialSummary}
+            fallbackSession={activeSession}
           />
         </Suspense>
       )}
