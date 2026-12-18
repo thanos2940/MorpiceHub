@@ -1976,24 +1976,54 @@ async def get_playback_logs(ctx: ToolContext) -> dict:
     own_lower: set[str] = {ctx.user.username.strip().lower()} if ctx.user.username else set()
     watching: str | None = None
 
+    tautulli_configured = tautulli.configured
+    want_sessions = bool(tautulli_configured and ctx.user.tautulli_user_id)
+    want_users = bool(not is_admin and tautulli_configured)
+
+    tasks: list[tuple[str, Any]] = [("plex", plex.get_server_log())]
+    if want_sessions:
+        tasks.append(("sessions", tautulli.get_user_sessions(ctx.user.tautulli_user_id)))
+    if want_users:
+        tasks.append(("users", tautulli.get_users()))
+
+    raw_outcomes = await asyncio.gather(
+        *(coro for _, coro in tasks), return_exceptions=True
+    )
+    outcomes = dict(zip((name for name, _ in tasks), raw_outcomes))
+
+    plex_res = outcomes["plex"]
+    if isinstance(plex_res, IntegrationError):
+        log.warning("get_playback_logs failed: %s", plex_res)
+        return {
+            "error": "The server logs are not reachable right now.",
+            "_options": [_escalate_option(ctx.locale)],
+        }
+    if isinstance(plex_res, BaseException):
+        raise plex_res
+    raw = plex_res
+
     # A user's own markers: their name, the player they are on, and the title
     # they are watching. Without these almost nothing is attributable to them.
-    if tautulli.configured and ctx.user.tautulli_user_id:
-        try:
-            for session in await tautulli.get_user_sessions(ctx.user.tautulli_user_id):
-                watching = watching or session.get("title")
-                own.extend(
-                    str(v)
-                    for v in (
-                        session.get("title"),
-                        session.get("player"),
-                        session.get("product"),
-                        session.get("session_key"),
-                    )
-                    if v
+    if want_sessions:
+        sessions_res = outcomes["sessions"]
+        if isinstance(sessions_res, IntegrationError):
+            sessions: list[dict] = []
+        elif isinstance(sessions_res, BaseException):
+            raise sessions_res
+        else:
+            sessions = sessions_res
+        for session in sessions:
+            watching = watching or session.get("title")
+            own.extend(
+                str(v)
+                for v in (
+                    session.get("title"),
+                    session.get("player"),
+                    session.get("product"),
+                    session.get("session_key"),
                 )
-        except IntegrationError:
-            pass
+                if v
+            )
 
     foreign_markers: list[str] = []
     if not is_admin:
@@ -2009,11 +2039,14 @@ async def get_playback_logs(ctx: ToolContext) -> dict:
                 foreign_markers.append(clean)
 
         tautulli_users: list[dict] = []
-        if tautulli.configured:
-            try:
-                tautulli_users = await tautulli.get_users()
-            except IntegrationError:
+        if want_users:
+            users_res = outcomes["users"]
+            if isinstance(users_res, IntegrationError):
                 tautulli_users = []
+            elif isinstance(users_res, BaseException):
+                raise users_res
+            else:
+                tautulli_users = users_res
 
         for tu in tautulli_users:
             if not isinstance(tu, dict):
@@ -2038,15 +2071,6 @@ async def get_playback_logs(ctx: ToolContext) -> dict:
                 continue
             for key in ("username", "friendly_name"):
                 _add_foreign(tu.get(key))
-
-    try:
-        raw = await plex.get_server_log()
-    except IntegrationError as exc:
-        log.warning("get_playback_logs failed: %s", exc)
-        return {
-            "error": "The server logs are not reachable right now.",
-            "_options": [_escalate_option(ctx.locale)],
-        }
 
     report = await asyncio.to_thread(
         extract_relevant_lines,
