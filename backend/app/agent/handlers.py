@@ -26,7 +26,6 @@ from sqlmodel import Session, col, desc, select
 
 from app import subtitles
 from app.agent.log_analysis import extract_relevant_lines
-from app.async_utils import empty_list
 from app.config import settings
 from app.guides import search_guides as search_guide_docs
 from app.integrations.arr import radarr, sonarr
@@ -46,6 +45,7 @@ from app.media_requests import (
     _type_matches,
     build_availability_index,
     dispatch_arr_auto_search,
+    fetch_upcoming_and_recent,
     is_library_item_research_allowed,
     is_media_available_on_server,
     remove_watchlist_request,
@@ -1471,96 +1471,53 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
     want_recent = clean_kind in {"recent", "both"}
     want_upcoming = clean_kind in {"upcoming", "both"}
 
-    recent_coro = (
-        plex.get_recently_added(limit=12)
-        if (want_recent and plex.configured)
-        else empty_list()
-    )
-    radarr_coro = (
-        radarr.get_calendar(days=14)
-        if (want_upcoming and radarr.configured)
-        else empty_list()
-    )
-    sonarr_coro = (
-        sonarr.get_calendar(days=14)
-        if (want_upcoming and sonarr.configured)
-        else empty_list()
+    calendar = await fetch_upcoming_and_recent(
+        days=14,
+        limit=12,
+        include_recent=want_recent,
+        include_upcoming=want_upcoming,
+        missing_title_fallback=None,
     )
 
-    recent_res, radarr_res, sonarr_res = await asyncio.gather(
-        recent_coro, radarr_coro, sonarr_coro, return_exceptions=True
-    )
-
+    degraded = calendar["degraded"]
     errors: list[str] = []
     partial_sources: list[str] = []
+    for svc_key, label, source_code in (
+        ("plex", "Plex", "plex"),
+        ("radarr", "movies calendar", "radarr_calendar"),
+        ("sonarr", "series calendar", "sonarr_calendar"),
+    ):
+        if svc_key in degraded:
+            errors.append(label)
+            partial_sources.append(source_code)
+
     recently_added: list[dict[str, Any]] = []
     if want_recent:
-        if isinstance(recent_res, Exception):
-            log.warning("get_whats_new_and_upcoming Plex recently added failed: %s", recent_res)
-            errors.append("Plex")
-            partial_sources.append("plex")
-        elif isinstance(recent_res, list):
-            for item in recent_res[:12]:
-                if not isinstance(item, dict):
-                    continue
-                row: dict[str, Any] = {
-                    "title": item.get("title"),
-                    "media_type": item.get("media_type"),
-                    "year": item.get("year"),
-                }
-                if added := _format_unix_iso(item.get("added_at")):
-                    row["added_at"] = added
-                recently_added.append(row)
+        for item in calendar["recently_added"][:12]:
+            if not isinstance(item, dict):
+                continue
+            row: dict[str, Any] = {
+                "title": item.get("title"),
+                "media_type": item.get("media_type"),
+                "year": item.get("year"),
+            }
+            if added := _format_unix_iso(item.get("added_at")):
+                row["added_at"] = added
+            recently_added.append(row)
 
-    upcoming: list[dict[str, Any]] = []
-    if want_upcoming:
-        if isinstance(radarr_res, Exception):
-            log.warning("get_whats_new_and_upcoming Radarr calendar failed: %s", radarr_res)
-            errors.append("movies calendar")
-            partial_sources.append("radarr_calendar")
-        elif isinstance(radarr_res, list):
-            for item in radarr_res:
-                if not isinstance(item, dict):
-                    continue
-                release_date = (
-                    item.get("digitalRelease")
-                    or item.get("physicalRelease")
-                    or item.get("inCinemas")
-                )
-                upcoming.append(
-                    {
-                        "title": item.get("title"),
-                        "year": item.get("year"),
-                        "media_type": "movie",
-                        "release_date": release_date,
-                        "has_file": bool(item.get("hasFile")),
-                    }
-                )
-
-        if isinstance(sonarr_res, Exception):
-            log.warning("get_whats_new_and_upcoming Sonarr calendar failed: %s", sonarr_res)
-            errors.append("series calendar")
-            partial_sources.append("sonarr_calendar")
-        elif isinstance(sonarr_res, list):
-            for item in sonarr_res:
-                if not isinstance(item, dict):
-                    continue
-                series = item.get("series") or {}
-                upcoming.append(
-                    {
-                        "title": series.get("title") or item.get("title"),
-                        "episode_title": item.get("title"),
-                        "season": item.get("seasonNumber"),
-                        "episode": item.get("episodeNumber"),
-                        "year": series.get("year"),
-                        "media_type": "show",
-                        "release_date": item.get("airDateUtc") or item.get("airDate"),
-                        "has_file": bool(item.get("hasFile")),
-                    }
-                )
-
-        upcoming.sort(key=lambda entry: str(entry.get("release_date") or "9999-99-99"))
-        upcoming = upcoming[:15]
+    _show_keys = (
+        "title", "episode_title", "season", "episode", "year",
+        "media_type", "release_date", "has_file",
+    )
+    _movie_keys = ("title", "year", "media_type", "release_date", "has_file")
+    upcoming: list[dict[str, Any]] = (
+        [
+            {k: u.get(k) for k in (_show_keys if u.get("media_type") == "show" else _movie_keys)}
+            for u in calendar["upcoming"][:15]
+        ]
+        if want_upcoming
+        else []
+    )
 
     _max_whats_new_llm = 5
 

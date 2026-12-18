@@ -19,12 +19,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlmodel import Session, col, desc, select
 
-from app.async_utils import empty_list
 from app.auth.deps import get_current_user
 from app.config import settings
 from app.db import engine, get_session
 from app.errors import StructuredHTTPException
-from app.integrations.arr import arr_poster as _arr_poster
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import IntegrationError, NotConfigured, sanitize_error_message
 from app.integrations.downloads import (
@@ -57,6 +55,7 @@ from app.media_requests import (
     _type_matches,
     build_availability_index,
     dispatch_arr_auto_search,
+    fetch_upcoming_and_recent,
     is_media_available_on_server,
     is_media_complete_on_server,
     remove_watchlist_request,
@@ -396,90 +395,13 @@ async def upcoming_and_recent(
     """Return recently added Plex items plus upcoming Radarr/Sonarr calendar releases."""
     safe_days = max(1, min(int(days), 60))
     safe_limit = max(1, min(int(limit), 50))
-
-    recent_res, radarr_res, sonarr_res = await asyncio.gather(
-        plex.get_recently_added(limit=safe_limit) if plex.configured else empty_list(),
-        radarr.get_calendar(days=safe_days) if radarr.configured else empty_list(),
-        sonarr.get_calendar(days=safe_days) if sonarr.configured else empty_list(),
-        return_exceptions=True,
+    return await fetch_upcoming_and_recent(
+        days=safe_days,
+        limit=safe_limit,
+        include_recent=True,
+        include_upcoming=True,
+        missing_title_fallback="Unknown",
     )
-
-    degraded: dict[str, str] = {}
-
-    recently_added: list[dict[str, Any]] = []
-    if isinstance(recent_res, list):
-        recently_added = recent_res
-    elif isinstance(recent_res, Exception):
-        sanitized = sanitize_error_message(recent_res)
-        log.warning("Plex recently added failed: %s", sanitized)
-        degraded["plex"] = sanitized
-
-    movies_upcoming: list[dict[str, Any]] = []
-    if isinstance(radarr_res, list):
-        for item in radarr_res:
-            if not isinstance(item, dict):
-                continue
-            release_date = (
-                item.get("digitalRelease")
-                or item.get("physicalRelease")
-                or item.get("inCinemas")
-            )
-            movies_upcoming.append(
-                {
-                    "title": item.get("title"),
-                    "year": item.get("year"),
-                    "media_type": "movie",
-                    "tmdb_id": item.get("tmdbId"),
-                    "poster": _arr_poster(item),
-                    "release_date": release_date,
-                    "has_file": bool(item.get("hasFile")),
-                    "monitored": bool(item.get("monitored")),
-                }
-            )
-    elif isinstance(radarr_res, Exception):
-        sanitized = sanitize_error_message(radarr_res)
-        log.warning("Radarr calendar failed: %s", sanitized)
-        degraded["radarr"] = sanitized
-
-    shows_upcoming: list[dict[str, Any]] = []
-    if isinstance(sonarr_res, list):
-        for item in sonarr_res:
-            if not isinstance(item, dict):
-                continue
-            series = item.get("series") or {}
-            series_title = series.get("title")
-            ep_title = item.get("title")
-            shows_upcoming.append(
-                {
-                    "title": series_title or ep_title or "Unknown",
-                    "episode_title": ep_title,
-                    "season": item.get("seasonNumber"),
-                    "episode": item.get("episodeNumber"),
-                    "year": series.get("year"),
-                    "media_type": "show",
-                    "tvdb_id": series.get("tvdbId"),
-                    "poster": _arr_poster(series),
-                    "release_date": item.get("airDateUtc") or item.get("airDate"),
-                    "has_file": bool(item.get("hasFile")),
-                    "monitored": bool(item.get("monitored")),
-                }
-            )
-    elif isinstance(sonarr_res, Exception):
-        sanitized = sanitize_error_message(sonarr_res)
-        log.warning("Sonarr calendar failed: %s", sanitized)
-        degraded["sonarr"] = sanitized
-
-    upcoming = sorted(
-        [*movies_upcoming, *shows_upcoming],
-        key=lambda entry: str(entry.get("release_date") or "9999-99-99"),
-    )
-    return {
-        "recently_added": recently_added,
-        "upcoming": upcoming,
-        "movies_upcoming": movies_upcoming,
-        "shows_upcoming": shows_upcoming,
-        "degraded": degraded,
-    }
 
 
 @router.post("/watchlist/remove")
