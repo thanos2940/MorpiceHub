@@ -2,6 +2,7 @@ import { Fragment, memo, useMemo, type ReactNode } from "react";
 import { useNavigate, type NavigateFunction } from "react-router-dom";
 import { Lexer, type Token, type Tokens } from "marked";
 import { splitStreamingMarkdownBlocks } from "../utils/markdownBlocks";
+import "./markdown.css";
 
 const MARKED_OPTIONS = { gfm: true, breaks: false } as const;
 

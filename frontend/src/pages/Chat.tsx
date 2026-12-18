@@ -3428,7 +3428,9 @@ export const MessageBubble = memo(function MessageBubble({
             <div className="min-w-0 space-y-2 [grid-area:1/1]">
               <Suspense
                 fallback={
-                  <div className="prose-hub prose-chat whitespace-pre-wrap">{shownContent}</div>
+                  <div className="text-body text-label leading-[1.55] whitespace-pre-wrap [overflow-wrap:anywhere]">
+                    {shownContent}
+                  </div>
                 }
               >
                 <Markdown compact streaming={revealing} animate={revealing}>

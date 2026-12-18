@@ -43,11 +43,17 @@ test("Login.tsx signed-out welcome hero does not apply animate-fade-up", () => {
   );
 });
 
-test("App.tsx route wrappers do not apply animate-page-in", () => {
+test("App.tsx route wrappers and index.css do not contain animate-page-in", () => {
   const src = fs.readFileSync("./src/App.tsx", "utf-8");
   assert.ok(
     !src.includes("animate-page-in"),
     "App.tsx route wrappers must not apply animate-page-in so initial route paints do not defer LCP",
+  );
+
+  const css = fs.readFileSync("./src/index.css", "utf-8");
+  assert.ok(
+    !css.includes(".animate-page-in"),
+    "index.css must not retain dead .animate-page-in rules",
   );
 });
 

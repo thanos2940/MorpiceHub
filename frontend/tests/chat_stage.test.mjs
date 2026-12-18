@@ -13,13 +13,13 @@ test.after(async () => {
   await server.close();
 });
 
-const indexCss = fs.readFileSync("./src/index.css", "utf8");
+const chatCss = fs.readFileSync("./src/components/chat.css", "utf8");
 const chatSrc = fs.readFileSync("./src/pages/Chat.tsx", "utf8");
 
 function cssBlock(selector) {
-  const start = indexCss.indexOf(`${selector} {`);
+  const start = chatCss.indexOf(`${selector} {`);
   assert.ok(start !== -1, `Expected CSS rule ${selector}`);
-  return indexCss.slice(start, indexCss.indexOf("}", start));
+  return chatCss.slice(start, chatCss.indexOf("}", start));
 }
 
 test("resolveChatStagePhase maps the request lifecycle onto stage moods", async () => {
@@ -99,10 +99,9 @@ test("Chat page hosts the stage behind its content and clears the composer bar w
 });
 
 test("stage motion is compositor-only and opt-in under prefers-reduced-motion", () => {
-  const start = indexCss.indexOf("/* --- Immersive chat stage");
-  const end = indexCss.indexOf("/* Inset grouped list", start);
-  const stageCss = indexCss.slice(start, end);
-  assert.ok(start !== -1 && end > start);
+  const start = chatCss.indexOf("/* --- Immersive chat stage");
+  const stageCss = chatCss.slice(start);
+  assert.ok(start !== -1 && stageCss.length > 0);
 
   const motionBlockStart = stageCss.indexOf("@media (prefers-reduced-motion: no-preference)");
   assert.ok(motionBlockStart !== -1);
@@ -118,7 +117,7 @@ test("stage motion is compositor-only and opt-in under prefers-reduced-motion", 
   assert.match(cssBlock(".chat-stage-glow"), /mask-image:\s*linear-gradient/);
 
   for (const name of ["chat-glow-swell", "chat-glow-breathe", "chat-lobe-a", "chat-lobe-b", "chat-lobe-c", "chat-stage-in"]) {
-    const kf = new RegExp(`@keyframes ${name} \\{([\\s\\S]*?)\\n  \\}`).exec(indexCss);
+    const kf = new RegExp(`@keyframes ${name} \\{([\\s\\S]*?)\\n\\}`).exec(chatCss);
     assert.ok(kf, `missing @keyframes ${name}`);
     const props = [...kf[1].matchAll(/^\s*([a-z-]+):/gm)].map((m) => m[1]);
     for (const prop of props) {
@@ -127,5 +126,5 @@ test("stage motion is compositor-only and opt-in under prefers-reduced-motion", 
   }
   assert.doesNotMatch(stageCss, /backdrop-filter|filter:\s*blur/);
   // The old swirling blobs, sparks and dot rows are gone for good.
-  assert.doesNotMatch(indexCss, /chat-stage-orb|chat-spark-rise|swirl-dot|chat-aura-orb|chat-top-ribbon/);
+  assert.doesNotMatch(chatCss, /chat-stage-orb|chat-spark-rise|swirl-dot|chat-aura-orb|chat-top-ribbon/);
 });

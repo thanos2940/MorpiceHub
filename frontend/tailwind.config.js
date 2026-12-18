@@ -291,13 +291,6 @@ export default {
           "0%": { transform: "translateX(-100%)" },
           "100%": { transform: "translateX(100%)" },
         },
-        // Ends on `transform: none`, not translateY(0): a retained transform
-        // makes the page a containing block, which silently re-anchors any
-        // `position: fixed` descendant to the page instead of the screen.
-        "page-in": {
-          from: { opacity: "0", transform: "translateY(10px) scale(0.985)" },
-          to: { opacity: "1", transform: "none" },
-        },
         rise: {
           from: { opacity: "0", transform: "translateY(14px)" },
           to: { opacity: "1", transform: "none" },
@@ -372,9 +365,6 @@ export default {
         "scale-in": "scale-in 0.4s cubic-bezier(0.16, 1, 0.3, 1) backwards",
         "pulse-soft": "pulse-soft 2.2s cubic-bezier(0.4, 0, 0.6, 1) infinite",
         shimmer: "shimmer 2.5s ease-in-out infinite",
-        // Entrances fill `backwards` only: once finished they leave no
-        // transform behind, so gestures (swipe back) can move the page freely.
-        "page-in": "page-in 0.6s cubic-bezier(0.22, 1, 0.36, 1) backwards",
         rise: "rise 0.8s cubic-bezier(0.22, 1, 0.36, 1) backwards",
         "bubble-user": "bubble-user 0.55s cubic-bezier(0.34, 1.3, 0.64, 1) backwards",
         "bubble-assistant": "bubble-assistant 0.7s cubic-bezier(0.22, 1, 0.36, 1) backwards",

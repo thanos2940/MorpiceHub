@@ -124,7 +124,8 @@ test("interactive UI controls reference semantic control-border and focus-ring t
   assert.match(indexCss, /\.field\s*\{[\s\S]*?var\(--color-control-border\)/);
   assert.match(indexCss, /\.search-field:focus,\s*\.field:focus\s*\{[\s\S]*?2px var\(--color-focus-ring\)/);
 
-  assert.match(indexCss, /\.chat-composer-shell:focus-within[\s\S]*?2px var\(--color-focus-ring\)/);
+  const chatCss = fs.readFileSync(path.join(frontendDir, "src/components/chat.css"), "utf8");
+  assert.match(chatCss, /\.chat-composer-shell:focus-within[\s\S]*?2px var\(--color-focus-ring\)/);
 
   const chatTsx = fs.readFileSync(path.join(frontendDir, "src/pages/Chat.tsx"), "utf8");
   const composerSectionMatch = chatTsx.match(/export const ChatComposer = memo\([\s\S]*?export const ChatHistorySidebar/);

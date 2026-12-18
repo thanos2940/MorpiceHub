@@ -12,7 +12,7 @@ const chatEffectsSrc = fs.readFileSync(
   path.join(frontendDir, "src/components/ChatEffects.tsx"),
   "utf8",
 );
-const indexCss = fs.readFileSync(path.join(frontendDir, "src/index.css"), "utf8");
+const chatCss = fs.readFileSync(path.join(frontendDir, "src/components/chat.css"), "utf8");
 
 function extractCssBlock(css, selectorPattern) {
   const match = selectorPattern.exec(css);
@@ -57,12 +57,12 @@ test("ThinkingPill omits backdrop-blur-* and draws no pill surface or dots", () 
   assert.match(pillMatch[0], /<AssistantSparkle\b/);
   assert.doesNotMatch(pillMatch[0], /SwirlDots|swirl-dot/);
 
-  const pillCss = extractCssBlock(indexCss, /\.chat-thinking-pill\s*\{/);
+  const pillCss = extractCssBlock(chatCss, /\.chat-thinking-pill\s*\{/);
   assert.doesNotMatch(pillCss, /background|backdrop-filter/, "the indicator sits directly on the thread");
 });
 
 test(".chat-composer-shell keeps box-shadow static and delegates active glow to composited ::after opacity", () => {
-  const shellCss = extractCssBlock(indexCss, /\.chat-composer-shell\s*\{/);
+  const shellCss = extractCssBlock(chatCss, /\.chat-composer-shell\s*\{/);
   const transitionMatch = /transition\s*:([^;]+);/.exec(shellCss);
   assert.ok(transitionMatch, "Expected transition property on .chat-composer-shell");
   assert.doesNotMatch(
@@ -78,19 +78,19 @@ test(".chat-composer-shell keeps box-shadow static and delegates active glow to 
 
   // Active states should not override box-shadow or background-color on .chat-composer-shell
   assert.doesNotMatch(
-    indexCss,
+    chatCss,
     /\.chat-composer-stage\[data-chat-state="[^"]+"\]\s+\.chat-composer-shell\s*\{[^}]*(?:box-shadow|background-color)/,
     ".chat-composer-shell should not mutate box-shadow or background-color across chat states",
   );
 
   // Outer glow should be on .chat-composer-stage::after transitioning opacity
-  const glowCss = extractCssBlock(indexCss, /\.chat-composer-stage::after\s*\{/);
+  const glowCss = extractCssBlock(chatCss, /\.chat-composer-stage::after\s*\{/);
   assert.match(glowCss, /box-shadow\s*:/);
   assert.match(glowCss, /pointer-events\s*:\s*none/);
   assert.match(glowCss, /transition\s*:[^;]*\bopacity\b/);
   for (const state of ["focused", "typing", "replying"]) {
     assert.match(
-      indexCss,
+      chatCss,
       new RegExp(`\\.chat-composer-stage\\[data-chat-state="${state}"\\]::after\\s*\\{[^}]*opacity\\s*:`),
       `Expected opacity progression on .chat-composer-stage[data-chat-state="${state}"]::after`,
     );
@@ -98,7 +98,7 @@ test(".chat-composer-shell keeps box-shadow static and delegates active glow to 
 });
 
 test(".chat-rim-spinner uses inset linear-gradient and opacity pulse instead of 130% rotating square", () => {
-  const rimCss = extractCssBlock(indexCss, /\.chat-rim-spinner\s*\{/);
+  const rimCss = extractCssBlock(chatCss, /\.chat-rim-spinner\s*\{/);
   assert.doesNotMatch(rimCss, /width\s*:\s*130%/, ".chat-rim-spinner must not use width: 130%");
   assert.doesNotMatch(
     rimCss,
@@ -114,12 +114,12 @@ test(".chat-rim-spinner uses inset linear-gradient and opacity pulse instead of 
   assert.match(rimCss, /linear-gradient\s*\(/);
 
   assert.doesNotMatch(
-    indexCss,
+    chatCss,
     /chat-rim-orbit/,
     "Rotating chat-rim-orbit animation should be replaced by opacity pulse",
   );
   assert.match(
-    indexCss,
+    chatCss,
     /@media\s*\(prefers-reduced-motion:\s*no-preference\)[\s\S]*?\.chat-composer-stage\[data-chat-state="focused"\]\s+\.chat-rim-spinner\s*\{[^}]*animation\s*:\s*chat-rim-pulse/,
     "Expected opacity pulse animation gated behind prefers-reduced-motion: no-preference",
   );

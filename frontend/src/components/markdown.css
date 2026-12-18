@@ -1,0 +1,79 @@
+/* ==========================================================================
+   Markdown (assistant answers)
+   ========================================================================== */
+
+.prose-hub {
+  @apply text-body text-label;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.prose-hub > * + * {
+  @apply mt-4;
+}
+.prose-hub h1 {
+  @apply text-title2 font-bold text-label;
+}
+.prose-hub h2 {
+  @apply mt-7 text-title3 font-bold text-label;
+}
+.prose-hub h3 {
+  @apply mt-5 text-body font-semibold text-label;
+}
+.prose-hub p {
+  @apply text-label;
+}
+.prose-hub strong {
+  @apply font-semibold text-label;
+}
+.prose-hub a {
+  @apply font-medium text-accent-text underline decoration-accent/40 underline-offset-4;
+}
+.prose-hub ul {
+  @apply list-disc space-y-2 pl-6 marker:text-accent;
+}
+.prose-hub ol {
+  @apply list-decimal space-y-2 pl-6 marker:font-semibold marker:text-accent-text;
+}
+.prose-hub li {
+  @apply pl-1;
+}
+.prose-hub li > ul,
+.prose-hub li > ol {
+  @apply mt-2;
+}
+.prose-hub code {
+  @apply rounded-md bg-fill-2 px-1.5 py-0.5 font-mono text-[0.88em] text-label;
+}
+.prose-hub pre {
+  @apply overflow-x-auto rounded-[14px] bg-surface p-4 text-subhead;
+}
+.prose-hub pre code {
+  @apply bg-transparent p-0;
+}
+.prose-hub blockquote {
+  @apply rounded-r-xl border-l-[3px] border-accent/60 bg-accent/[0.06] py-2 pl-4 pr-3 text-label-2;
+}
+.prose-hub hr {
+  @apply border-sep;
+}
+.prose-hub table {
+  @apply block w-full overflow-x-auto border-collapse text-subhead;
+}
+.prose-hub th,
+.prose-hub td {
+  @apply border-b border-sep px-3 py-2 text-left;
+}
+.prose-hub th {
+  @apply font-semibold text-label;
+}
+
+/* Tighter rhythm inside a conversation. */
+.prose-hub.prose-chat > * + * {
+  @apply mt-3;
+}
+.prose-hub.prose-chat h2 {
+  @apply mt-5 text-body;
+}
+.prose-hub.prose-chat h3 {
+  @apply mt-4 text-body;
+}

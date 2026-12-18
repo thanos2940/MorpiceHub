@@ -15,7 +15,7 @@ import { useEffect, useRef, useState } from "react";
  */
 export type ChatStagePhase = "idle" | "thinking" | "answering" | "settling";
 
-/** Matches the `.chat-stage` opacity transition in index.css. */
+/** Matches the `.chat-stage` opacity transition in chat.css. */
 export const CHAT_STAGE_SETTLE_MS = 1600;
 
 export function resolveChatStagePhase(

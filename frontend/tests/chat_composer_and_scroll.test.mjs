@@ -8,7 +8,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const frontendDir = path.resolve(__dirname, "..");
 
 const chatSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Chat.tsx"), "utf8");
-const indexCss = fs.readFileSync(path.join(frontendDir, "src/index.css"), "utf8");
+const chatCss = fs.readFileSync(path.join(frontendDir, "src/components/chat.css"), "utf8");
 
 // Scroll-follow resets (new chat / open conversation / jump to latest) are owned by the
 // scrollFollow state machine and covered by its own tests; these checks cover the
@@ -31,7 +31,7 @@ test("ChatComposer uses semantic surface tokens and avoids touch-none on its tex
 
 test("focused .chat-composer-shell draws a 2px var(--color-focus-ring) perimeter", () => {
   assert.match(
-    indexCss,
+    chatCss,
     /\.chat-composer-shell:focus-within[\s\S]*?0 0 0 2px var\(--color-focus-ring\)/,
   );
 });

@@ -15,7 +15,7 @@ test.after(() => server.close());
 
 const { default: Markdown } = await server.ssrLoadModule("./src/components/Markdown.tsx");
 const { advanceWords, countWords } = await server.ssrLoadModule("./src/hooks/useSmoothReveal.ts");
-const indexCss = fs.readFileSync("./src/index.css", "utf8");
+const chatCss = fs.readFileSync("./src/components/chat.css", "utf8");
 const chatSrc = fs.readFileSync("./src/pages/Chat.tsx", "utf8");
 
 function render(content, props) {
@@ -65,28 +65,28 @@ test("MessageBubble reveals streamed text smoothly and crossfades the thinking p
 });
 
 test("word and pill motion is compositor-friendly and opt-in under reduced motion", () => {
-  const blockStart = indexCss.indexOf(".prose-reveal .chat-word {");
+  const blockStart = chatCss.indexOf(".prose-reveal .chat-word {");
   assert.ok(blockStart !== -1);
-  const mqStart = indexCss.lastIndexOf("@media (prefers-reduced-motion: no-preference)", blockStart);
+  const mqStart = chatCss.lastIndexOf("@media (prefers-reduced-motion: no-preference)", blockStart);
   assert.ok(mqStart !== -1 && mqStart < blockStart, "word animation sits inside the no-preference block");
   // No animation is attached to words or the pill sheen outside that block.
-  const outside = indexCss.slice(0, mqStart);
+  const outside = chatCss.slice(0, mqStart);
   assert.doesNotMatch(outside, /\.chat-word\s*\{[^}]*animation/);
 
   for (const name of ["chat-word-in", "chat-block-in", "chat-thinking-in", "chat-sparkle-turn"]) {
-    const start = indexCss.indexOf(`@keyframes ${name} {`);
+    const start = chatCss.indexOf(`@keyframes ${name} {`);
     assert.ok(start !== -1, `missing @keyframes ${name}`);
     let depth = 0;
     let end = start;
-    for (let i = indexCss.indexOf("{", start); i < indexCss.length; i += 1) {
-      if (indexCss[i] === "{") depth += 1;
-      if (indexCss[i] === "}") depth -= 1;
+    for (let i = chatCss.indexOf("{", start); i < chatCss.length; i += 1) {
+      if (chatCss[i] === "{") depth += 1;
+      if (chatCss[i] === "}") depth -= 1;
       if (depth === 0) {
         end = i;
         break;
       }
     }
-    const props = [...indexCss.slice(start, end).matchAll(/([a-z-]+)\s*:/g)].map((m) => m[1]);
+    const props = [...chatCss.slice(start, end).matchAll(/([a-z-]+)\s*:/g)].map((m) => m[1]);
     for (const prop of props) {
       assert.ok(["opacity", "transform", "color"].includes(prop), `${name} animates ${prop}`);
     }

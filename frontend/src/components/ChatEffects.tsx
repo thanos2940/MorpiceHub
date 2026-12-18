@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, type ReactNode } from "react";
 import type { ChatStagePhase } from "../hooks/useChatStagePhase";
 import { DOT_LEVELS, drawChatDots, parseColor, tintTowardWhite, type Rgb } from "../utils/chatDots";
+import "./chat.css";
 
 export type ChatComposerState = "idle" | "focused" | "typing" | "replying";
 
