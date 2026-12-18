@@ -1123,8 +1123,3 @@ async def housekeeping_loop() -> None:
             except Exception as exc:  # noqa: BLE001
                 log.warning("Quality coach pass failed: %s", exc)
             next_coach_at = time.monotonic() + QUALITY_COACH_INTERVAL_SECONDS
-
-
-async def watchdog_loop() -> None:
-    """Backward-compatible alias for the decoupled housekeeping loop."""
-    await housekeeping_loop()

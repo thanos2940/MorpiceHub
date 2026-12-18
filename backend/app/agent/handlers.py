@@ -4512,7 +4512,6 @@ async def admin_get_server_health(ctx: ToolContext) -> dict:
         return {"error": "Admin access required."}
 
     health = await admin_ops.get_server_health(
-        ctx.user,
         ctx.session,
         include_activity=False,
     )
@@ -4796,7 +4795,7 @@ async def admin_get_all_quotas(ctx: ToolContext) -> dict:
     if ctx.user.role != Role.ADMIN:
         return {"error": "Admin access required."}
 
-    res = await admin_ops.get_quotas(ctx.session)
+    res = await admin_ops.get_quotas()
     configured = bool(res.get("configured"))
     raw_users = list(res.get("users") or [])
     _max_quota_users = 25

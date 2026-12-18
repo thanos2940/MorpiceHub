@@ -18,7 +18,7 @@ from app.integrations.pulsarr import (
     pulsarr,
 )
 from app.models import Role, User
-from app.routers.admin import _MISSING_HELD_CONCURRENCY, admin_quotas
+from app.routers.admin import admin_quotas
 from app.services import admin_ops
 
 
@@ -390,7 +390,7 @@ async def test_admin_quotas_missing_held_pids_bounded_by_semaphore(
     db: Session,
     owner: User,
 ):
-    """admin_quotas caps concurrent get_pending_held_count calls at _MISSING_HELD_CONCURRENCY."""
+    """admin_quotas caps concurrent get_pending_held_count calls at admin_ops.MISSING_HELD_CONCURRENCY."""
     _enable_pulsarr(monkeypatch)
     owner.pulsarr_user_id = "999"
     db.add(owner)
@@ -423,7 +423,7 @@ async def test_admin_quotas_missing_held_pids_bounded_by_semaphore(
 
     assert result["configured"] is True
     assert calls == 31  # 30 seeded users + owner
-    assert peak_in_flight <= _MISSING_HELD_CONCURRENCY
+    assert peak_in_flight <= admin_ops.MISSING_HELD_CONCURRENCY
     assert peak_in_flight >= 2  # confirms concurrent execution up to semaphore bound
     for entry in result["users"]:
         assert entry["pending_held"] == {"movie": 1, "show": 2}
@@ -500,7 +500,7 @@ async def test_admin_quotas_releases_sqlite_session_before_upstream_awaits_and_p
     monkeypatch.setattr(pulsarr, "get_bulk_quota_status", fake_bulk)
     monkeypatch.setattr(pulsarr, "get_pending_held_count", fake_held)
 
-    res = await admin_quotas(owner, db)
+    res = await admin_quotas(owner)
 
     assert active_sessions == 0
     assert sessions_seen_during_upstream == {

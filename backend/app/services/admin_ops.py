@@ -154,7 +154,6 @@ def _count_escalations(session: Session) -> tuple[int, int]:
 
 
 async def get_server_health(
-    admin: User,
     session: Session | None,
     *,
     include_activity: bool = False,
@@ -167,7 +166,6 @@ async def get_server_health(
     endpoint, stuck downloads via the lightweight counter. With ``session``
     None, a short-lived session is used so none is held across upstream calls.
     """
-    del admin  # kept for call-site compatibility; the counters are not per-user
     if session is None:
         with Session(engine) as db:
             open_escalations, unresolved_escalations = _count_escalations(db)
@@ -1041,15 +1039,13 @@ async def revert_subtitle_timing(
 MISSING_HELD_CONCURRENCY = 6
 
 
-async def get_quotas(session: Session | None = None) -> dict[str, Any]:
+async def get_quotas() -> dict[str, Any]:
     """Per-user Pulsarr quota meters and pending-held counts across registered users.
 
     Users are snapshotted in a short-lived session and any newly discovered
     Pulsarr ids are written back in another, so no SQLite session is held open
-    across the Pulsarr calls. ``session`` is accepted for call-site
-    compatibility and not used.
+    across the Pulsarr calls.
     """
-    del session
     with Session(engine, expire_on_commit=False) as db:
         db_users = list(db.exec(select(User).order_by(col(User.username))).all())
 

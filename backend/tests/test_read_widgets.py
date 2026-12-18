@@ -216,7 +216,7 @@ async def test_admin_get_all_quotas_emits_admin_quotas_widget(db, monkeypatch):
 
     from app.services import admin_ops
 
-    async def fake_admin_quotas(_session):
+    async def fake_admin_quotas():
         return {
             "configured": True,
             "users": [

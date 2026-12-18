@@ -229,10 +229,6 @@ class ArrClient(ServiceClient):
                 legacy_id = int(tag["id"])
         return legacy_id
 
-    async def get_or_create_user_tag(self, username: str) -> int | None:
-        """Read-only lookup for an existing user tag; never creates pulsarr-* tags."""
-        return await self.get_tag_id_for_user(username)
-
     async def get_category_tag_ids(self) -> dict[str, int]:
         """Return existing tag IDs for 'anime' and/or 'non-anime'."""
         out: dict[str, int] = {}
