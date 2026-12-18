@@ -96,13 +96,43 @@ test("Admin.tsx renders grouped SidebarSlot navigation, compact mobile picker, a
   // pushes the section's content below the first phone screen.
   assert.match(
     admin,
-    /<h2\s+id=\{`admin-tab-\$\{tab\}`\}/,
-    "Mobile picker heading must label the tabpanel",
+    /has-\[:focus-visible\]:ring-2 has-\[:focus-visible\]:ring-focus-ring lg:hidden/,
+    "Mobile picker wrapper must use the WCAG focus-ring token on keyboard focus",
+  );
+  assert.doesNotMatch(
+    admin,
+    /has-\[:focus-visible\]:ring-accent/,
+    "Mobile picker wrapper must not use ring-accent for its focus ring",
   );
   assert.match(
     admin,
-    /<select\s+aria-label=\{t\("admin\.tabsAria"\)\}\s+value=\{tab\}/,
-    "Mobile picker must be a labelled native select bound to the active tab",
+    /<h2\s+id=\{`admin-tab-\$\{tab\}`\}/,
+    "Mobile picker heading must label the section landmark",
+  );
+  assert.match(
+    admin,
+    /\{attentionElsewhere > 0 && \(\s*<span id="admin-mobile-attention" className="sr-only">\s*\{t\("admin\.attentionElsewhere", \{ count: attentionElsewhere \}\)\}\s*<\/span>\s*\)\}/,
+    "Mobile picker must expose attentionElsewhere to screen readers via .sr-only when > 0",
+  );
+  assert.match(
+    admin,
+    /<select\s+aria-label=\{t\("admin\.tabsAria"\)\}\s+aria-describedby=\{attentionElsewhere > 0 \? "admin-mobile-attention" : undefined\}\s+value=\{tab\}/,
+    "Mobile picker must be a labelled native select bound to the active tab and attention description",
+  );
+  assert.match(
+    admin,
+    /<AdminPanelContainer isDesktop=\{isDesktop\} tab=\{tab\}>/,
+    "Admin content container must switch between desktop tabpanel and mobile section",
+  );
+  assert.match(
+    admin,
+    /if \(isDesktop\)\s*\{[\s\S]*?<div[\s\S]*?role="tabpanel"[\s\S]*?id=\{`admin-panel-\$\{tab\}`\}[\s\S]*?aria-labelledby=\{`admin-tab-\$\{tab\}`\}/,
+    "Desktop Admin content must render a role=tabpanel div",
+  );
+  assert.match(
+    admin,
+    /<section\s+id=\{`admin-panel-\$\{tab\}`\}\s+aria-labelledby=\{`admin-tab-\$\{tab\}`\}/,
+    "Mobile Admin content must render a named <section> without role=tabpanel",
   );
   assert.match(
     admin,
@@ -151,6 +181,10 @@ test("i18n.ts includes EN and EL labels for all admin groups and Server & Stream
     'liveServer: "Ζωντανός server"',
     'governance: "Διακυβέρνηση"',
     'serverStreamsTab: "Server & Προβολές"',
+    'attentionElsewhere: "{{count}} item needs attention in other sections"',
+    'attentionElsewhere_other: "{{count}} items need attention in other sections"',
+    'attentionElsewhere: "{{count}} εκκρεμότητα σε άλλες ενότητες"',
+    'attentionElsewhere_other: "{{count}} εκκρεμότητες σε άλλες ενότητες"',
   ]) {
     assert.ok(i18n.includes(token), `i18n.ts must contain ${token}`);
   }

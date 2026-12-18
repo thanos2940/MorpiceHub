@@ -43,7 +43,16 @@ test("Custom widgets expose required ARIA roles and keyboard navigation", () => 
   const admin = readSrc("pages/Admin.tsx");
   assert.match(admin, /role="tablist"[\s\S]*?aria-label=/, "Admin switcher must use role=tablist with aria-label");
   assert.match(admin, /role="tab"[\s\S]*?aria-selected=\{selected\}[\s\S]*?aria-controls=\{`admin-panel-\$\{key\}`\}/, "Admin tabs must expose role=tab, aria-selected, and aria-controls");
-  assert.match(admin, /role="tabpanel"[\s\S]*?id=\{`admin-panel-\$\{tab\}`\}[\s\S]*?aria-labelledby=\{`admin-tab-\$\{tab\}`\}/, "Admin content must use role=tabpanel linked to active tab");
+  assert.match(
+    admin,
+    /if \(isDesktop\)\s*\{[\s\S]*?<div[\s\S]*?role="tabpanel"[\s\S]*?id=\{`admin-panel-\$\{tab\}`\}[\s\S]*?aria-labelledby=\{`admin-tab-\$\{tab\}`\}/,
+    "Desktop Admin content must use role=tabpanel linked to active tab",
+  );
+  assert.match(
+    admin,
+    /<section\s+id=\{`admin-panel-\$\{tab\}`\}\s+aria-labelledby=\{`admin-tab-\$\{tab\}`\}/,
+    "Mobile Admin content must render a named <section> landmark without role=tabpanel",
+  );
   for (const key of ["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp", "Home", "End"]) {
     assert.ok(admin.includes(`"${key}"`), `Admin tablist must handle ${key}`);
   }
@@ -112,6 +121,10 @@ test("Status indicators pair non-color icons with localized screen-reader text i
     "Πρόοδος υποτίτλων για {{title}}",
     "Admin sections",
     "Ενότητες διαχείρισης",
+    "{{count}} item needs attention in other sections",
+    "{{count}} items need attention in other sections",
+    "{{count}} εκκρεμότητα σε άλλες ενότητες",
+    "{{count}} εκκρεμότητες σε άλλες ενότητες",
     "Not linked",
     "Μη συνδεδεμένο",
   ]) {
