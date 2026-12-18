@@ -13,11 +13,11 @@ import respx
 from sqlmodel import Session
 
 from app.integrations.downloads import find_user_download
+from app.media_requests import _type_matches
 from app.models import User
 from app.routers.requests import (
     _AvailabilityIndex,
     _matches_title,
-    _type_matches,
     is_media_available_on_server,
 )
 

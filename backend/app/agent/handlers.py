@@ -37,7 +37,7 @@ from app.integrations.plex import plex
 from app.integrations.plex_discover import plex_discover
 from app.integrations.pulsarr import ensure_pulsarr_user_id, is_limited_for, pulsarr
 from app.integrations.qbittorrent import qbittorrent
-from app.integrations.tautulli import normalise_session, tautulli
+from app.integrations.tautulli import tautulli
 from app.media_requests import (
     _AvailabilityIndex,
     _matches_title,
@@ -56,13 +56,11 @@ from app.models import (
     Escalation,
     EscalationStatus,
     Message,
-    RequestAudit,
     Role,
     SharedMutationAudit,
     SubtitleRequest,
     User,
     ensure_utc,
-    utcnow,
 )
 from app.security import decrypt_token
 from app.services import admin_ops
