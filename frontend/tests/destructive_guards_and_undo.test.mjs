@@ -101,17 +101,17 @@ test("Admin.tsx guards reject, blocklist_and_research, and revert_mutation with 
 
 test("Chat.tsx and Requests.tsx implement delayed commit with 5s undo, flush on dismiss/leave/unmount, and error restoration", () => {
   const chatSrc = readSrc("pages/Chat.tsx");
-  assert.match(chatSrc, /pendingDeleteRef/);
+  assert.match(chatSrc, /useUndoableDelete/);
   assert.match(chatSrc, /undoConversationDelete/);
-  assert.match(chatSrc, /flushPendingDelete/);
+  assert.match(chatSrc, /flushConversationDeleteIfToast/);
   assert.match(chatSrc, /durationMs:\s*5000/);
   assert.match(chatSrc, /undoLabel:\s*t\("common\.undo"\)/);
   assert.match(chatSrc, /onClose=\{handleToastClose\}/);
 
   const reqSrc = readSrc("pages/Requests.tsx");
-  assert.match(reqSrc, /pendingWatchlistDeleteRef/);
+  assert.match(reqSrc, /useUndoableDelete/);
   assert.match(reqSrc, /undoWatchlistRemove/);
-  assert.match(reqSrc, /flushPendingWatchlistDelete/);
+  assert.match(reqSrc, /flushWatchlistDeleteIfToast/);
   assert.match(reqSrc, /durationMs:\s*5000/);
   assert.match(reqSrc, /undoLabel:\s*t\("common\.undo"\)/);
   assert.match(reqSrc, /onClose=\{handleToastClose\}/);
