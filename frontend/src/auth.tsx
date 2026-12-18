@@ -52,7 +52,7 @@ interface AuthState {
   refresh: () => Promise<void>;
   signOut: () => Promise<void>;
   requireSignIn: () => void;
-  setLocale: (locale: string) => Promise<void>;
+  setLocale: (locale: string) => Promise<boolean>;
 }
 
 const AuthContext = createContext<AuthState | null>(null);
@@ -154,15 +154,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const setLocale = useCallback(
-    async (locale: string) => {
+    async (locale: string): Promise<boolean> => {
       // Switch the UI first so the tap feels instant, then persist.
       await i18n.changeLanguage(locale);
-      if (!user) return;
+      if (!user) return true;
       try {
         setUser(await api.setLocale(locale));
+        return true;
       } catch {
-        // The language still changed on screen; it just will not survive a
-        // reload. Not worth an error dialog over a preference.
+        // The language still changed on this device, but couldn't sync to the
+        // account right now. Return false so callers can show an inline note.
+        return false;
       }
     },
     [i18n, user],
