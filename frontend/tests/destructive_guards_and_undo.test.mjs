@@ -118,7 +118,7 @@ test("Admin.tsx guards reject, blocklist_and_research, and revert_mutation with 
 
   assert.match(adminSrc, /import \{ ConfirmSheet \} from "\.\.\/components\/Sheet"/);
   assert.match(adminSrc, /<ConfirmSheet\b/);
-  assert.match(adminSrc, /setPendingConfirm\(\{ kind: "reject_approval", item \}\)/);
+  assert.match(adminSrc, /setPendingConfirm\(\{ kind: "reject_approval", item, note \}\)/);
   assert.match(adminSrc, /setPendingConfirm\(\{ kind: "blocklist_download", item, cleanTitle \}\)/);
   assert.match(adminSrc, /setPendingConfirm\(\{ kind: "revert_mutation", item \}\)/);
 
