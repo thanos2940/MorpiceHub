@@ -2422,7 +2422,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   return (
     <div className="relative isolate flex h-full min-h-0 flex-1 flex-col overflow-hidden">
-      <ChatStage phase={stagePhase} invokeKey={stageInvokeKey} />
+      <ChatStage phase={stagePhase} invokeKey={stageInvokeKey} active={active} />
       <NavBar
         title={t("chat.title")}
         scrolled={!atTop}
