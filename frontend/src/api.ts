@@ -561,6 +561,32 @@ export interface GetRequestOptions {
   signal?: AbortSignal;
 }
 
+export interface ConversationDetailOptions extends GetRequestOptions {
+  /** Maximum number of messages to return (backend default 40, bounded 1..100). */
+  limit?: number;
+  /** Cursor message id; returns messages with id < beforeId. */
+  beforeId?: number;
+}
+
+export interface ConversationMessage {
+  id: number;
+  role: string;
+  content: string;
+  tools: { name: string }[];
+  widgets?: ChatWidget[];
+  options?: ChatOption[];
+  confirmations?: PersistedConfirmation[];
+  created_at: string;
+}
+
+export interface ConversationDetailResponse {
+  id: number;
+  title: string;
+  has_more: boolean;
+  next_before_id: number | null;
+  messages: ConversationMessage[];
+}
+
 interface CachePolicy {
   /** Fresh window (ms): return cached response with zero network request. */
   ttlMs: number;
@@ -803,13 +829,26 @@ function invalidationTargetsForMutation(path: string, method: string): string[] 
     return ["/chat/conversations", path];
   }
   if (path === "/chat/confirm") {
-    return ["/requests/", "/subtitles/", "/status", "/admin/", "/chat/conversations"];
+    return [
+      "/requests/",
+      "/subtitles/",
+      "/status",
+      "/admin/",
+      "/chat/conversations",
+      "/chat/conversations/",
+    ];
   }
   if (path === "/chat/confirm/cancel") {
-    return ["/chat/conversations"];
+    return ["/chat/conversations", "/chat/conversations/"];
   }
   if (path === "/chat/prepare-escalation") {
-    return ["/status/escalations/mine", "/admin/escalations", "/admin/overview", "/chat/conversations"];
+    return [
+      "/status/escalations/mine",
+      "/admin/escalations",
+      "/admin/overview",
+      "/chat/conversations",
+      "/chat/conversations/",
+    ];
   }
 
   if (path === "/requests/watchlist/remove") {
@@ -1207,20 +1246,22 @@ export const api = {
       DEFAULT_TIMEOUT_MS,
       options,
     ),
-  conversation: (id: number, options?: GetRequestOptions) =>
-    request<{
-      id: number;
-      title: string;
-      messages: {
-        role: string;
-        content: string;
-        tools: { name: string }[];
-        widgets?: ChatWidget[];
-        options?: ChatOption[];
-        confirmations?: PersistedConfirmation[];
-        created_at: string;
-      }[];
-    }>(`/chat/conversations/${id}`, undefined, DEFAULT_TIMEOUT_MS, options),
+  conversation: (id: number, options?: ConversationDetailOptions) => {
+    const params = new URLSearchParams();
+    if (options?.limit != null) params.set("limit", String(options.limit));
+    if (options?.beforeId != null) params.set("before_id", String(options.beforeId));
+    const qs = params.toString();
+    const requestOptions: GetRequestOptions | undefined =
+      options && (options.force !== undefined || options.signal !== undefined)
+        ? { force: options.force, signal: options.signal }
+        : undefined;
+    return request<ConversationDetailResponse>(
+      qs ? `/chat/conversations/${id}?${qs}` : `/chat/conversations/${id}`,
+      undefined,
+      DEFAULT_TIMEOUT_MS,
+      requestOptions,
+    );
+  },
   deleteConversation: (id: number) =>
     request<{ status: string }>(`/chat/conversations/${id}`, { method: "DELETE" }),
   confirm: (token: string, ratingKey?: string) =>

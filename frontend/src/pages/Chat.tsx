@@ -27,6 +27,7 @@ import {
   type ChatWidget,
   type ConfirmationKind,
   type ConfirmationPayload,
+  type ConversationMessage,
   type DownloadItem,
   type PersistedConfirmation,
   type PlaybackCheckupIssue,
@@ -44,10 +45,13 @@ import {
   pinToBottomState,
   requestFollowState,
   resetThreadScrollState,
+  resolvePrependScrollTop,
   resolveTabReturnScroll,
   smoothScrollToBottomState,
+  syncPrependScrollState,
   syncTabReturnScrollState,
   type ChatScrollFollowState,
+  type PrependScrollAnchor,
 } from "../utils/chatScrollFollow";
 import { scrollElementTo } from "../utils/scroll";
 import {
@@ -328,6 +332,27 @@ function toConfirmation(
     revert: payload.revert,
     state,
     outcome: raw.outcome ?? undefined,
+  };
+}
+
+function mapHistoryMessage(m: ConversationMessage): ChatMessage {
+  return {
+    id: m.id != null ? `msg-${m.id}` : nextId(),
+    role: m.role === "user" ? "user" : "assistant",
+    content: m.content,
+    // The backend sends the tool trace back; dropping it meant a
+    // reloaded conversation silently lost the "checked your stream"
+    // chips that explain how the answer was reached.
+    tools: (m.tools ?? []).map((tool, idx) => ({
+      id: `hist-${idx}-${tool.name}`,
+      name: tool.name,
+      status: "done" as const,
+    })),
+    widgets: m.widgets ?? [],
+    options: m.options ?? [],
+    confirmations: (m.confirmations ?? []).map((c: PersistedConfirmation) =>
+      toConfirmation(c, c.state),
+    ),
   };
 }
 
@@ -612,6 +637,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadingConversation, setLoadingConversation] = useState(false);
+  const [hasMoreMessages, setHasMoreMessages] = useState(false);
+  const [nextBeforeId, setNextBeforeId] = useState<number | null>(null);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const [loadEarlierError, setLoadEarlierError] = useState(false);
   const {
     busy,
     isBusy,
@@ -630,6 +659,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     wasActive: boolean;
     previousMessages: ChatMessage[];
     previousConversationId: number | null;
+    previousHasMoreMessages: boolean;
+    previousNextBeforeId: number | null;
   } | null>(null);
   const [showHistory, setShowHistory] = useState(false);
   const [hasOpenedHistory, setHasOpenedHistory] = useState(false);
@@ -705,6 +736,15 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const scrollRafRef = useRef<number | null>(null);
   const autoScrollRafRef = useRef<number | null>(null);
   const pendingScrollRestoreRef = useRef(false);
+  const pendingPrependAnchorRef = useRef<PrependScrollAnchor | null>(null);
+  const skipAutoScrollAfterPrependRef = useRef(false);
+  const hasMoreMessagesRef = useRef(hasMoreMessages);
+  hasMoreMessagesRef.current = hasMoreMessages;
+  const nextBeforeIdRef = useRef(nextBeforeId);
+  nextBeforeIdRef.current = nextBeforeId;
+  const loadingEarlierRef = useRef(false);
+  const paginationEpochRef = useRef(0);
+  const earlierAbortRef = useRef<AbortController | null>(null);
   const showJumpToLatestRef = useRef(showJumpToLatest);
   showJumpToLatestRef.current = showJumpToLatest;
 
@@ -956,6 +996,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         cancelAnimationFrame(autoScrollRafRef.current);
         autoScrollRafRef.current = null;
       }
+      paginationEpochRef.current += 1;
+      earlierAbortRef.current?.abort();
+      earlierAbortRef.current = null;
+      loadingEarlierRef.current = false;
     };
   }, [cancelScheduledTextFlush]);
 
@@ -991,6 +1035,20 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   }, [active, cancelScheduledTextFlush, flushPendingText]);
 
   useLayoutEffect(() => {
+    const prependAnchor = pendingPrependAnchorRef.current;
+    if (prependAnchor && activeRef.current) {
+      pendingPrependAnchorRef.current = null;
+      const el = scrollRef.current;
+      if (el) {
+        el.scrollTop = resolvePrependScrollTop(prependAnchor, el.scrollHeight);
+        scrollFollowRef.current = syncPrependScrollState(
+          scrollFollowRef.current,
+          el.scrollTop,
+        );
+        skipAutoScrollAfterPrependRef.current = true;
+      }
+      return;
+    }
     if (!pendingScrollRestoreRef.current || !activeRef.current) return;
     pendingScrollRestoreRef.current = false;
     const el = scrollRef.current;
@@ -1029,6 +1087,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   // reader if they intentionally scroll up mid-reply.
   useEffect(() => {
     if (!activeRef.current || messages.length === 0) return;
+    if (skipAutoScrollAfterPrependRef.current) {
+      skipAutoScrollAfterPrependRef.current = false;
+      return;
+    }
     if (!scrollFollowRef.current.follow && !scrollFollowRef.current.autoFollow) {
       if (!showJumpToLatestRef.current) {
         setShowJumpToLatest(true);
@@ -1107,10 +1169,20 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     conversationIdRef.current = null;
     loadingConversationIdRef.current = null;
     loadingConversationRef.current = false;
+    paginationEpochRef.current += 1;
+    earlierAbortRef.current?.abort();
+    earlierAbortRef.current = null;
+    loadingEarlierRef.current = false;
+    pendingPrependAnchorRef.current = null;
+    skipAutoScrollAfterPrependRef.current = false;
     pushedChatEntryRef.current = false;
     messagesRef.current = [];
     setLiveAnnouncement("");
     setLoadingConversation(false);
+    setHasMoreMessages(false);
+    setNextBeforeId(null);
+    setLoadingEarlier(false);
+    setLoadEarlierError(false);
     setMessages([]);
     setConversationId(null);
     setPendingImage(null);
@@ -1520,6 +1592,12 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   const openConversation = useCallback(async (id: number) => {
     const { epoch } = beginRequest({ busy: false });
+    paginationEpochRef.current += 1;
+    earlierAbortRef.current?.abort();
+    earlierAbortRef.current = null;
+    loadingEarlierRef.current = false;
+    pendingPrependAnchorRef.current = null;
+    skipAutoScrollAfterPrependRef.current = false;
     cancelScheduledTextFlush();
     pendingTextRef.current = null;
     loadingConversationIdRef.current = { id, epoch };
@@ -1527,6 +1605,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     setShowJumpToLatest(false);
     setPendingImage(null);
     setImageError(null);
+    setHasMoreMessages(false);
+    setNextBeforeId(null);
+    setLoadingEarlier(false);
+    setLoadEarlierError(false);
     setLoadingConversation(true);
     scrollFollowRef.current = openConversationScrollState();
     syncChatUrl(id);
@@ -1542,28 +1624,15 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       setConversationId(id);
       setShowJumpToLatest(false);
       scrollFollowRef.current = openConversationScrollState();
-      setMessages(
-        conversation.messages.map((m) => ({
-          id: nextId(),
-          role: m.role === "user" ? "user" : "assistant",
-          content: m.content,
-          // The backend sends the tool trace back; dropping it meant a
-          // reloaded conversation silently lost the "checked your stream"
-          // chips that explain how the answer was reached.
-          tools: (m.tools ?? []).map((tool, idx) => ({
-            id: `hist-${idx}-${tool.name}`,
-            name: tool.name,
-            status: "done" as const,
-          })),
-          widgets: m.widgets ?? [],
-          options: m.options ?? [],
-          confirmations: (m.confirmations ?? []).map((c: PersistedConfirmation) =>
-            toConfirmation(c, c.state),
-          ),
-        })),
-      );
+      setHasMoreMessages(Boolean(conversation.has_more));
+      setNextBeforeId(conversation.next_before_id ?? null);
+      setLoadEarlierError(false);
+      setMessages(conversation.messages.map(mapHistoryMessage));
     } catch {
       if (!isCurrentRequest(epoch)) return;
+      setHasMoreMessages(false);
+      setNextBeforeId(null);
+      setLoadEarlierError(false);
       // Tapping a conversation and having nothing at all happen reads as the
       // app being broken. Show the thread as failed rather than staying put.
       setMessages([
@@ -1583,6 +1652,71 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       }
     }
   }, [beginRequest, isCurrentRequest, cancelScheduledTextFlush, syncChatUrl]);
+
+  const loadEarlierMessages = useCallback(async () => {
+    if (loadingEarlierRef.current) return;
+    const targetConvId = conversationIdRef.current;
+    const cursor = nextBeforeIdRef.current;
+    if (targetConvId == null || cursor == null || !hasMoreMessagesRef.current) {
+      return;
+    }
+
+    const requestEpoch = ++paginationEpochRef.current;
+    earlierAbortRef.current?.abort();
+    const controller = new AbortController();
+    earlierAbortRef.current = controller;
+    loadingEarlierRef.current = true;
+    setLoadingEarlier(true);
+    setLoadEarlierError(false);
+
+    try {
+      const page = await api.conversation(targetConvId, {
+        beforeId: cursor,
+        signal: controller.signal,
+      });
+      if (
+        !mountedRef.current ||
+        paginationEpochRef.current !== requestEpoch ||
+        conversationIdRef.current !== targetConvId
+      ) {
+        return;
+      }
+
+      const el = scrollRef.current;
+      if (el) {
+        pendingPrependAnchorRef.current = {
+          prevScrollHeight: el.scrollHeight,
+          prevScrollTop: el.scrollTop,
+        };
+      }
+      const earlierMessages = page.messages.map(mapHistoryMessage);
+      setHasMoreMessages(Boolean(page.has_more));
+      setNextBeforeId(page.next_before_id ?? null);
+      if (earlierMessages.length > 0) {
+        setMessages((prev) => [...earlierMessages, ...prev]);
+      }
+    } catch (err) {
+      if (
+        isAbortError(err) ||
+        !mountedRef.current ||
+        paginationEpochRef.current !== requestEpoch ||
+        conversationIdRef.current !== targetConvId
+      ) {
+        return;
+      }
+      setLoadEarlierError(true);
+    } finally {
+      if (paginationEpochRef.current === requestEpoch) {
+        if (earlierAbortRef.current === controller) {
+          earlierAbortRef.current = null;
+        }
+        loadingEarlierRef.current = false;
+        if (mountedRef.current) {
+          setLoadingEarlier(false);
+        }
+      }
+    }
+  }, []);
 
   useEffect(
     () => () => {
@@ -1751,6 +1885,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     ) {
       conversationIdRef.current = pending.previousConversationId;
       setConversationId(pending.previousConversationId);
+      setHasMoreMessages(pending.previousHasMoreMessages);
+      setNextBeforeId(pending.previousNextBeforeId);
+      setLoadEarlierError(false);
       setMessages(pending.previousMessages);
     }
     setToast(null);
@@ -1775,6 +1912,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         wasActive,
         previousMessages,
         previousConversationId: wasActive ? id : null,
+        previousHasMoreMessages: wasActive ? hasMoreMessagesRef.current : false,
+        previousNextBeforeId: wasActive ? nextBeforeIdRef.current : null,
       };
 
       setHistory((prev) => prev.filter((c) => c.id !== id));
@@ -2534,6 +2673,41 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
               })}
               className="space-y-6 pb-2 pt-3"
             >
+              {hasMoreMessages && (
+                <div className="flex flex-col items-center gap-2 pb-1">
+                  {loadEarlierError && (
+                    <p
+                      role="status"
+                      className="text-center text-caption1 text-danger-text"
+                    >
+                      {t("chat.loadEarlierFailed")}
+                    </p>
+                  )}
+                  <button
+                    type="button"
+                    disabled={loadingEarlier}
+                    aria-busy={loadingEarlier}
+                    onClick={() => void loadEarlierMessages()}
+                    className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-full bg-surface-2 px-4 py-2 text-footnote font-medium text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.12),inset_0_0_0_1px_rgb(255_255_255/0.08)] backdrop-blur-md transition-[transform,background-color,opacity] duration-300 ease-spring hover:bg-surface-3 active:scale-95 disabled:pointer-events-none disabled:opacity-60"
+                  >
+                    {loadingEarlier ? (
+                      <>
+                        <Spinner className="h-4 w-4 text-accent-text" />
+                        <span>{t("chat.loadingEarlier")}</span>
+                      </>
+                    ) : (
+                      <>
+                        <ArrowUpIcon className="h-4 w-4 text-label-2" />
+                        <span>
+                          {loadEarlierError
+                            ? t("chat.retryLoadEarlier")
+                            : t("chat.loadEarlier")}
+                        </span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
               {messages.map((message, idx) => (
                 <MessageBubble
                   key={message.id}
