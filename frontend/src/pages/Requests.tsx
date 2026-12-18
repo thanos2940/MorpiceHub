@@ -274,6 +274,11 @@ export default function RequestsPage() {
   const [toast, setToast] = useState<ToastData | null>(null);
   const mountedRef = useRef(true);
   const pendingWatchlistDeleteRef = useRef<{ ratingKey: string; title: string } | null>(null);
+  const flushPendingWatchlistDeleteRef = useRef<() => void>(() => {});
+  const showToast = useCallback((next: ToastData | null) => {
+    flushPendingWatchlistDeleteRef.current();
+    setToast(next);
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -490,7 +495,7 @@ export default function RequestsPage() {
   const handleRescue = async (item: LeavingSoonItem) => {
     const key = `${item.collection_id}:${item.media_server_id}`;
     setRescuingIds((prev) => ({ ...prev, [key]: true }));
-    setToast(null);
+    showToast(null);
     try {
       await api.rescueLeavingSoon({
         media_server_id: item.media_server_id,
@@ -503,7 +508,7 @@ export default function RequestsPage() {
             !(x.collection_id === item.collection_id && x.media_server_id === item.media_server_id),
         ),
       );
-      setToast({
+      showToast({
         id: `rescue-${Date.now()}-${item.media_server_id}`,
         type: "success",
         title: t("requests.rescuedTitle"),
@@ -517,7 +522,7 @@ export default function RequestsPage() {
           : errorCode
             ? t(`requests.errors.${errorCode}`, { defaultValue: t("requests.rescueFailedToast") })
             : t("requests.rescueFailedToast");
-      setToast({
+      showToast({
         id: `rescue-err-${Date.now()}-${item.media_server_id}`,
         type: "error",
         title: t("common.error"),
@@ -636,7 +641,7 @@ export default function RequestsPage() {
       const id = keyId || ratingKey || title;
       if (autoSearchingKeysRef.current[id] || kickstartCooldownKeysRef.current[id]) return;
       setAutoSearchingKeys((prev) => ({ ...prev, [id]: true }));
-      setToast(null);
+      showToast(null);
       try {
         const res = await api.autoSearch({
           title,
@@ -674,7 +679,7 @@ export default function RequestsPage() {
           const isMonitored = res.monitored !== false;
 
           if (!isMonitored || res.warning) {
-            setToast({
+            showToast({
               id: `${Date.now()}-${id}`,
               type: "error",
               title: t("requests.kickstartMonitorWarningTitle"),
@@ -684,7 +689,7 @@ export default function RequestsPage() {
               diagnostic: res.diagnostic || res.warning || undefined,
             });
           } else {
-            setToast({
+            showToast({
               id: `${Date.now()}-${id}`,
               type: "success",
               title: isCreatedNew
@@ -707,7 +712,7 @@ export default function RequestsPage() {
           res.status === "quota_exceeded" ||
           res.reason_code === "quota_exceeded"
         ) {
-          setToast({
+          showToast({
             id: `${Date.now()}-${id}`,
             type: "warning",
             title: t("requests.quotaBannerTitle"),
@@ -719,7 +724,7 @@ export default function RequestsPage() {
             ),
           });
         } else if (res.status === "watchlist_only" || res.reason_code === "watchlist_only") {
-          setToast({
+          showToast({
             id: `${Date.now()}-${id}`,
             type: "info",
             title: t("requests.watchlistOnlyTitle"),
@@ -738,7 +743,7 @@ export default function RequestsPage() {
             t("requests.errors.auto_search_failed"),
             res.message,
           );
-          setToast({
+          showToast({
             id: `${Date.now()}-${id}`,
             type: "error",
             title: t("requests.kickstartFailedTitle"),
@@ -765,7 +770,7 @@ export default function RequestsPage() {
           diagnostic = { detail: t("common.offline") };
         }
 
-        setToast({
+        showToast({
           id: `${Date.now()}-${id}`,
           type: "error",
           title: t("requests.kickstartFailedTitle"),
@@ -776,12 +781,12 @@ export default function RequestsPage() {
         setAutoSearchingKeys((prev) => ({ ...prev, [id]: false }));
       }
     },
-    [t, resolveApiMessage, startKickstartCooldown, activatePostKickstartFastPoll, fetchMyRequests],
+    [t, resolveApiMessage, startKickstartCooldown, activatePostKickstartFastPoll, fetchMyRequests, showToast],
   );
 
   const handleCreateRequest = async (candidate: RequestSearchCandidate) => {
     setRequestingKeys((prev) => ({ ...prev, [candidate.rating_key]: true }));
-    setToast(null);
+    showToast(null);
     try {
       const res = await api.createRequest({
         rating_key: candidate.rating_key,
@@ -795,7 +800,7 @@ export default function RequestsPage() {
       }
       setRequestedKeys((prev) => ({ ...prev, [candidate.rating_key]: true }));
       if (res.quota_exceeded || res.reason_code === "quota_exceeded") {
-        setToast({
+        showToast({
           id: `${Date.now()}-${candidate.rating_key}`,
           type: "warning",
           title: t("requests.requestQuotaTitle"),
@@ -817,7 +822,7 @@ export default function RequestsPage() {
           t("requests.requestSuccess"),
           res.message,
         );
-        setToast({
+        showToast({
           id: `${Date.now()}-${candidate.rating_key}`,
           type: "success",
           title: t("requests.requestCreatedTitle"),
@@ -843,7 +848,7 @@ export default function RequestsPage() {
         localizedErr = t("common.offline");
         diagnostic = { detail: t("common.offline") };
       }
-      setToast({
+      showToast({
         id: `${Date.now()}-${candidate.rating_key}`,
         type: "error",
         title: t("requests.requestFailedTitle"),
@@ -863,7 +868,7 @@ export default function RequestsPage() {
     try {
       const res = await api.cancelRequest(itemToCancel.id);
       setItemToCancel(null);
-      setToast({
+      showToast({
         id: `cancel-${Date.now()}`,
         type: "success",
         title: resolveApiMessage(
@@ -875,9 +880,16 @@ export default function RequestsPage() {
         message: cancelledTitle,
       });
       void fetchMyRequests();
-    } catch (err) {
+    } catch (err: unknown) {
       console.error("Cancel request failed:", err);
-      setCancelError(t("requests.failedToCancel"));
+      const errorCode = err instanceof ApiError ? err.errorCode : undefined;
+      const errMsg =
+        err instanceof NetworkError
+          ? t("common.offline")
+          : errorCode
+            ? t(`requests.errors.${errorCode}`, { defaultValue: t("requests.failedToCancel") })
+            : t("requests.failedToCancel");
+      setCancelError(errMsg);
     } finally {
       setCancelling(false);
     }
@@ -912,7 +924,7 @@ export default function RequestsPage() {
                   defaultValue: t("requests.watchlistRemoveFailed"),
                 })
               : t("requests.watchlistRemoveFailed");
-        setToast({
+        showToast({
           id: `wl-rm-err-${Date.now()}-${ratingKey}`,
           type: "error",
           title: t("common.error"),
@@ -929,7 +941,7 @@ export default function RequestsPage() {
         }
       }
     },
-    [t, fetchMyRequests],
+    [t, fetchMyRequests, showToast],
   );
 
   const flushPendingWatchlistDelete = useCallback(() => {
@@ -939,7 +951,6 @@ export default function RequestsPage() {
     void commitWatchlistRemove(pending.ratingKey, pending.title);
   }, [commitWatchlistRemove]);
 
-  const flushPendingWatchlistDeleteRef = useRef(flushPendingWatchlistDelete);
   flushPendingWatchlistDeleteRef.current = flushPendingWatchlistDelete;
 
   useEffect(() => {
@@ -1094,13 +1105,21 @@ export default function RequestsPage() {
   // Pre-index user subtitle jobs by media type + normalized title for O(1) card badge lookups
   const subtitleIndex = useMemo(() => buildSubtitleIndex(mySubtitles), [mySubtitles]);
 
-  // Single-pass status counts and stuck list over `requests`
+  // Exclude optimistically removed watchlist entries so tab counts and lists stay in sync
+  const visibleRequests = useMemo(() => {
+    return requests.filter(
+      (r) =>
+        !(r.id.startsWith("wl-") && Boolean(removedWatchlistKeys[r.id.replace(/^wl-/, "").trim()])),
+    );
+  }, [requests, removedWatchlistKeys]);
+
+  // Single-pass status counts and stuck list over `visibleRequests`
   const { countDownloading, countQueued, countCompleted, stuckRequests } = useMemo(() => {
     let downloading = 0;
     let queued = 0;
     let completed = 0;
     const stuck: UserRequestItem[] = [];
-    for (const r of requests) {
+    for (const r of visibleRequests) {
       if (r.status === "downloading") downloading++;
       else if (r.status === "queued") queued++;
       else if (r.status === "completed") completed++;
@@ -1112,23 +1131,20 @@ export default function RequestsPage() {
       countCompleted: completed,
       stuckRequests: stuck,
     };
-  }, [requests]);
+  }, [visibleRequests]);
 
   // Filter requests according to tab
   const filteredRequests = useMemo<RequestItemWithKey[]>(() => {
     if (activeTab === "watchlist") return watchlistHeldItems;
-    const isHiddenWatchlist = (r: UserRequestItem) =>
-      r.id.startsWith("wl-") && Boolean(removedWatchlistKeys[r.id.replace(/^wl-/, "").trim()]);
-    if (activeTab === "all") return requests.filter((r) => !isHiddenWatchlist(r));
-    if (activeTab === "stuck") return stuckRequests.filter((r) => !isHiddenWatchlist(r));
-    return requests.filter((r) => {
-      if (isHiddenWatchlist(r)) return false;
+    if (activeTab === "all") return visibleRequests;
+    if (activeTab === "stuck") return stuckRequests;
+    return visibleRequests.filter((r) => {
       if (activeTab === "downloading") return r.status === "downloading";
       if (activeTab === "queued") return r.status === "queued";
       if (activeTab === "completed") return r.status === "completed";
       return true;
     });
-  }, [requests, watchlistHeldItems, activeTab, stuckRequests, removedWatchlistKeys]);
+  }, [visibleRequests, watchlistHeldItems, activeTab, stuckRequests]);
 
   // A stuck request is the one thing on this page nobody can resolve by
   // waiting, so it gets its own tab and a summary the owner can act on.
@@ -1160,7 +1176,7 @@ export default function RequestsPage() {
   const requestsDegradedServices = formatDegradedServices(requestsDegraded);
 
   const tabs: { key: TabKey; label: string; count: number; live?: boolean }[] = [
-    { key: "all", label: t("requests.tabs.all"), count: requests.length },
+    { key: "all", label: t("requests.tabs.all"), count: visibleRequests.length },
     {
       key: "downloading",
       label: t("requests.tabs.downloading"),
@@ -1183,7 +1199,7 @@ export default function RequestsPage() {
   // An empty account has nothing to filter; the pills would only be noise.
   const showFilters =
     !loading &&
-    (requests.length > 0 ||
+    (visibleRequests.length > 0 ||
       watchlistHeldItems.length > 0 ||
       (leavingConfigured && (leavingItems.length > 0 || hasLeavingDegraded)) ||
       activeTab !== "all");

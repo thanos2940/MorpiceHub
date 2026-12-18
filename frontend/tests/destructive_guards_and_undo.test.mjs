@@ -142,3 +142,65 @@ test("i18n.ts defines EN and EL translations for all new admin confirm and undo 
     assert.equal(typeof el.admin.ops[key], "string", `Missing el.admin.ops.${key}`);
   }
 });
+
+test("Requests.tsx maps NetworkError and ApiError.errorCode in handleConfirmCancel", async () => {
+  const reqSrc = readSrc("pages/Requests.tsx");
+  const cancelMatch = reqSrc.match(
+    /const handleConfirmCancel = async \(\) => \{[\s\S]*?finally \{\s*setCancelling\(false\);\s*\}\s*\};/,
+  );
+  assert.ok(cancelMatch, "handleConfirmCancel handler must exist");
+  const block = cancelMatch[0];
+  assert.match(block, /err instanceof ApiError \? err\.errorCode : undefined/);
+  assert.match(block, /err instanceof NetworkError/);
+  assert.match(block, /t\("common\.offline"\)/);
+  assert.match(
+    block,
+    /t\(`requests\.errors\.\$\{errorCode\}`, \{ defaultValue: t\("requests\.failedToCancel"\) \}\)/,
+  );
+  assert.match(block, /setCancelError\(errMsg\)/);
+
+  const { en, el } = await server.ssrLoadModule("./src/i18n.ts");
+  for (const code of ["plex_token_missing", "watchlist_remove_failed"]) {
+    assert.equal(typeof en.requests.errors[code], "string", `Missing en.requests.errors.${code}`);
+    assert.equal(typeof el.requests.errors[code], "string", `Missing el.requests.errors.${code}`);
+  }
+});
+
+test("Requests.tsx flushes pending watchlist deletes via showToast before overwriting toasts", () => {
+  const reqSrc = readSrc("pages/Requests.tsx");
+  assert.match(
+    reqSrc,
+    /const showToast = useCallback\(\(next: ToastData \| null\) => \{\s*flushPendingWatchlistDeleteRef\.current\(\);\s*setToast\(next\);\s*\}, \[\]\);/,
+  );
+
+  // Non-undo handlers must route through showToast rather than raw setToast
+  const nonUndoSection = reqSrc.slice(
+    reqSrc.indexOf("const handleRescue ="),
+    reqSrc.indexOf("const flushPendingWatchlistDelete ="),
+  );
+  assert.equal(
+    /\bsetToast\(/.test(nonUndoSection),
+    false,
+    "Non-undo handlers must call showToast instead of setToast directly",
+  );
+  assert.match(nonUndoSection, /\bshowToast\(/);
+
+  // undoWatchlistRemove clears pendingWatchlistDeleteRef before calling setToast(null)
+  const undoMatch = reqSrc.match(
+    /const undoWatchlistRemove = useCallback\([\s\S]*?\}, \[\]\);/,
+  );
+  assert.ok(undoMatch, "undoWatchlistRemove must exist");
+  assert.match(undoMatch[0], /pendingWatchlistDeleteRef\.current = null;[\s\S]*?setToast\(null\);/);
+});
+
+test("Requests.tsx excludes removedWatchlistKeys from tab counts and filteredRequests via visibleRequests", () => {
+  const reqSrc = readSrc("pages/Requests.tsx");
+  assert.match(
+    reqSrc,
+    /const visibleRequests = useMemo\(\(\) => \{\s*return requests\.filter\(\s*\(r\) =>\s*!\(r\.id\.startsWith\("wl-"\) && Boolean\(removedWatchlistKeys\[r\.id\.replace\(\/\^wl-\/, ""\)\.trim\(\)\]\)\),\s*\);\s*\}, \[requests, removedWatchlistKeys\]\);/,
+  );
+  assert.match(reqSrc, /for \(const r of visibleRequests\)/);
+  assert.match(reqSrc, /if \(activeTab === "all"\) return visibleRequests;/);
+  assert.match(reqSrc, /key: "all", label: t\("requests\.tabs\.all"\), count: visibleRequests\.length/);
+});
+
