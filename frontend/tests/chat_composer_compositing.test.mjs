@@ -47,7 +47,7 @@ test("chat composer forms inside ComposerAuraShell omit backdrop-blur-*", () => 
 });
 
 test("ThinkingPill omits backdrop-blur-* and draws no pill surface or dots", () => {
-  const pillMatch = /export function ThinkingPill[\s\S]*?\n}\n/.exec(chatEffectsSrc);
+  const pillMatch = /export function ThinkingPill[\s\S]*?\r?\n}\r?\n/.exec(chatEffectsSrc);
   assert.ok(pillMatch, "Expected ThinkingPill component in ChatEffects.tsx");
   assert.doesNotMatch(
     pillMatch[0],

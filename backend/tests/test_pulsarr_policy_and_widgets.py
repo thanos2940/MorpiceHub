@@ -285,11 +285,11 @@ async def test_arr_read_only_user_tag_lookup_prefers_pulsarr_user_and_never_post
     tag_post = respx.post("http://radarr.test:7878/api/v3/tag").respond(status_code=201, json={"id": 99})
 
     assert await radarr.get_tag_id_for_user("  Nikos ") == 20
-    assert await radarr.get_or_create_user_tag("nikos") == 20
+    assert await radarr.get_tag_id_for_user("nikos") == 20
     assert await radarr.get_user_tag_ids("nikos") == {10, 20}
-    assert await radarr.get_or_create_user_tag("alex") == 30
+    assert await radarr.get_tag_id_for_user("alex") == 30
     assert await radarr.get_user_tag_ids("alex") == {30}
-    assert await radarr.get_or_create_user_tag("nobody") is None
+    assert await radarr.get_tag_id_for_user("nobody") is None
     assert await radarr.get_user_tag_ids("nobody") == set()
     assert tag_post.called is False
 

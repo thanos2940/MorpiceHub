@@ -27,7 +27,13 @@ from app.integrations.base import (
     ServiceClient,
     async_ttl_cache,
 )
-from app.integrations.download_health import diagnose, queue_record_identity
+from app.integrations.download_health import (
+    diagnose,
+    diagnose_arr_record,
+    queue_record_identity,
+    reason_severity,
+    select_worst_arr_record,
+)
 
 log = logging.getLogger(__name__)
 
@@ -68,11 +74,12 @@ def _queue_health_fields(record: dict[str, Any], media_type: str) -> dict[str, A
 
 def queue_status(record: dict) -> str:
     """Collapse *arr's status fields into something a user understands."""
-    status = (record.get("status") or "").lower()
-    tracked = (record.get("trackedDownloadState") or "").lower()
-    tracked_status = (record.get("trackedDownloadStatus") or "").lower()
+    status = str(record.get("status") or "").strip().lower()
+    tracked = str(record.get("trackedDownloadState") or "").strip().lower()
+    tracked_status = str(record.get("trackedDownloadStatus") or "").strip().lower()
+    error_message = str(record.get("errorMessage") or "").strip()
 
-    if tracked_status == "warning" or record.get("errorMessage"):
+    if tracked_status in {"warning", "error"} or status in {"failed", "error"} or error_message:
         return "stalled"
     if status == "completed" or tracked in {"importpending", "importing"}:
         return "importing"
@@ -228,10 +235,6 @@ class ArrClient(ServiceClient):
             if label == legacy and tag.get("id") is not None and legacy_id is None:
                 legacy_id = int(tag["id"])
         return legacy_id
-
-    async def get_or_create_user_tag(self, username: str) -> int | None:
-        """Read-only lookup for an existing user tag; never creates pulsarr-* tags."""
-        return await self.get_tag_id_for_user(username)
 
     async def get_category_tag_ids(self) -> dict[str, int]:
         """Return existing tag IDs for 'anime' and/or 'non-anime'."""
@@ -653,6 +656,62 @@ class ArrClient(ServiceClient):
             "message": added_info["message"],
         }
 
+    async def _resolve_describe_base(
+        self, term: str
+    ) -> tuple[dict[str, Any], dict[str, Any] | None, list[dict[str, Any]] | BaseException] | None:
+        """Look up a title, concurrently fetch its library entry and queue, and build the base summary."""
+        candidates = await self.lookup(term)
+        if not candidates:
+            return None
+
+        best = candidates[0]
+        external_id = best.get(self.id_field)
+        library: dict[str, Any] | None = None
+        queue_res: list[dict[str, Any]] | BaseException = []
+        if external_id:
+            library_res, queue_res = await asyncio.gather(
+                self.get_by_external_id(external_id),
+                self.get_queue(),
+                return_exceptions=True,
+            )
+            if isinstance(library_res, BaseException):
+                raise library_res
+            if isinstance(queue_res, BaseException) and not isinstance(queue_res, Exception):
+                raise queue_res
+            library = library_res
+
+        result: dict[str, Any] = {
+            "media_type": self.media_type,
+            "title": best.get("title"),
+            "year": best.get("year"),
+            "overview": best.get("overview"),
+            self.external_id_key: external_id,
+            "poster": arr_poster(library) or arr_poster(best),
+            "in_library": library is not None,
+            "available": False,
+            "tags": library.get("tags") or best.get("tags") or [] if library else (best.get("tags") or []),
+            "alternatives": [
+                {
+                    "title": c.get("title"),
+                    "year": c.get("year"),
+                    self.external_id_key: c.get(self.id_field),
+                }
+                for c in candidates[1:4]
+            ],
+        }
+        return result, library, queue_res
+
+    def _format_queue_entry(self, record: dict[str, Any], **extra: Any) -> dict[str, Any]:
+        """Serialize shared queue status, progress, and health fields for a queue record."""
+        return {
+            **extra,
+            "status": queue_status(record),
+            "progress_percent": _progress(record),
+            "time_left": record.get("timeleft"),
+            "error": record.get("errorMessage"),
+            **_queue_health_fields(record, self.media_type),
+        }
+
 
 class RadarrClient(ArrClient):
     name = "radarr"
@@ -757,47 +816,17 @@ class RadarrClient(ArrClient):
 
         Returns a flat, agent-friendly summary rather than raw Radarr JSON.
         """
-        candidates = await self.lookup(term)
-        if not candidates:
+        resolved = await self._resolve_describe_base(term)
+        if resolved is None:
             return None
-
-        best = candidates[0]
-        tmdb_id = best.get("tmdbId")
-        library: dict[str, Any] | None = None
-        queue_res: list[dict[str, Any]] | BaseException = []
-        if tmdb_id:
-            library_res, queue_res = await asyncio.gather(
-                self.get_by_external_id(tmdb_id),
-                self.get_queue(),
-                return_exceptions=True,
-            )
-            if isinstance(library_res, BaseException):
-                raise library_res
-            if isinstance(queue_res, BaseException) and not isinstance(queue_res, Exception):
-                raise queue_res
-            library = library_res
-
-        result: dict[str, Any] = {
-            "media_type": "movie",
-            "title": best.get("title"),
-            "year": best.get("year"),
-            "overview": best.get("overview"),
-            "tmdb_id": tmdb_id,
-            "poster": arr_poster(library) or arr_poster(best),
-            "in_library": library is not None,
-            "available": bool(library and library.get("hasFile")),
-            "tags": library.get("tags") or best.get("tags") or [] if library else (best.get("tags") or []),
-            "alternatives": [
-                {"title": c.get("title"), "year": c.get("year"), "tmdb_id": c.get("tmdbId")}
-                for c in candidates[1:4]
-            ],
-        }
+        result, library, queue_res = resolved
 
         if library:
             movie_file = library.get("movieFile") or {}
             quality = (movie_file.get("quality") or {}).get("quality") or {}
             result.update(
                 {
+                    "available": bool(library.get("hasFile")),
                     "monitored": library.get("monitored"),
                     "resolution": quality.get("name"),
                     "size_gb": round((library.get("sizeOnDisk") or 0) / 1_073_741_824, 2),
@@ -806,20 +835,21 @@ class RadarrClient(ArrClient):
                 }
             )
 
-            if not library.get("hasFile"):
-                if isinstance(queue_res, BaseException):
+            if isinstance(queue_res, BaseException):
+                if not library.get("hasFile"):
                     raise queue_res
-                for record in queue_res:
-                    if record.get("movieId") == library.get("id"):
-                        result["download"] = {
-                            "status": queue_status(record),
-                            "progress_percent": _progress(record),
-                            "time_left": record.get("timeleft"),
-                            "estimated_completion": record.get("estimatedCompletionTime"),
-                            "error": record.get("errorMessage"),
-                            **_queue_health_fields(record, self.media_type),
-                        }
-                        break
+            else:
+                matches = [
+                    record
+                    for record in queue_res
+                    if record.get("movieId") == library.get("id")
+                ]
+                if matches:
+                    record = select_worst_arr_record(matches)
+                    result["download"] = self._format_queue_entry(
+                        record,
+                        estimated_completion=record.get("estimatedCompletionTime"),
+                    )
 
         return result
 
@@ -1083,41 +1113,10 @@ class SonarrClient(ArrClient):
         )
 
     async def describe(self, term: str, season: int | None = None) -> dict | None:
-        candidates = await self.lookup(term)
-        if not candidates:
+        resolved = await self._resolve_describe_base(term)
+        if resolved is None:
             return None
-
-        best = candidates[0]
-        tvdb_id = best.get("tvdbId")
-        library: dict[str, Any] | None = None
-        queue_res: list[dict[str, Any]] | BaseException = []
-        if tvdb_id:
-            library_res, queue_res = await asyncio.gather(
-                self.get_by_external_id(tvdb_id),
-                self.get_queue(),
-                return_exceptions=True,
-            )
-            if isinstance(library_res, BaseException):
-                raise library_res
-            if isinstance(queue_res, BaseException) and not isinstance(queue_res, Exception):
-                raise queue_res
-            library = library_res
-
-        result: dict[str, Any] = {
-            "media_type": "show",
-            "title": best.get("title"),
-            "year": best.get("year"),
-            "overview": best.get("overview"),
-            "tvdb_id": tvdb_id,
-            "poster": arr_poster(library) or arr_poster(best),
-            "in_library": library is not None,
-            "available": False,
-            "tags": library.get("tags") or best.get("tags") or [] if library else (best.get("tags") or []),
-            "alternatives": [
-                {"title": c.get("title"), "year": c.get("year"), "tvdb_id": c.get("tvdbId")}
-                for c in candidates[1:4]
-            ],
-        }
+        result, library, queue_res = resolved
 
         if library:
             stats = library.get("statistics") or {}
@@ -1153,26 +1152,31 @@ class SonarrClient(ArrClient):
 
             if isinstance(queue_res, BaseException):
                 raise queue_res
-            downloads = []
+            matching_records: list[dict[str, Any]] = []
             for record in queue_res:
                 if record.get("seriesId") != library.get("id"):
                     continue
                 episode = record.get("episode") or {}
                 if season is not None and episode.get("seasonNumber") != season:
                     continue
+                matching_records.append(record)
+
+            matching_records.sort(
+                key=lambda r: reason_severity((diagnose_arr_record(r) or (None, None))[0])
+            )
+
+            downloads = []
+            for record in matching_records[:10]:
+                episode = record.get("episode") or {}
                 downloads.append(
-                    {
-                        "season": episode.get("seasonNumber"),
-                        "episode": episode.get("episodeNumber"),
-                        "status": queue_status(record),
-                        "progress_percent": _progress(record),
-                        "time_left": record.get("timeleft"),
-                        "error": record.get("errorMessage"),
-                        **_queue_health_fields(record, self.media_type),
-                    }
+                    self._format_queue_entry(
+                        record,
+                        season=episode.get("seasonNumber"),
+                        episode=episode.get("episodeNumber"),
+                    )
                 )
             if downloads:
-                result["downloads"] = downloads[:10]
+                result["downloads"] = downloads
 
         return result
 

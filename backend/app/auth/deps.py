@@ -3,17 +3,26 @@
 from __future__ import annotations
 
 from fastapi import Depends, HTTPException, Request, status
-from sqlmodel import Session
 
-from app.db import get_session
+from app.db import open_session
 from app.models import Role, User
 from app.security import COOKIE_NAME, read_session
 
 
-def get_current_user(
-    request: Request,
-    session: Session = Depends(get_session),
-) -> User:
+def _load_user_snapshot(user_id: int) -> User | None:
+    """Load a detached User snapshot in a short-lived session.
+
+    Closing the session before returning ensures the SQLite QueuePool
+    connection is released before route handlers await upstream services.
+    """
+    with open_session() as session:
+        user = session.get(User, user_id)
+        if user is not None:
+            session.expunge(user)
+        return user
+
+
+def get_current_user(request: Request) -> User:
     """Resolve the signed session cookie to a User row.
 
     Everything the agent does is scoped by this identity. No route and no tool
@@ -25,7 +34,7 @@ def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Not signed in"
         )
 
-    user = session.get(User, user_id)
+    user = _load_user_snapshot(user_id)
     if user is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Session no longer valid"
@@ -33,15 +42,16 @@ def get_current_user(
     return user
 
 
-def get_optional_user(
-    request: Request,
-    session: Session = Depends(get_session),
-) -> User | None:
+# Backwards-compatible alias: get_current_user already returns a detached snapshot.
+get_current_user_detached = get_current_user
+
+
+def get_optional_user(request: Request) -> User | None:
     """For endpoints that work signed-out, such as the guides index."""
     user_id = read_session(request.cookies.get(COOKIE_NAME))
     if user_id is None:
         return None
-    return session.get(User, user_id)
+    return _load_user_snapshot(user_id)
 
 
 def require_admin(user: User = Depends(get_current_user)) -> User:

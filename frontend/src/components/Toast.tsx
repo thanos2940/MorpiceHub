@@ -39,6 +39,7 @@ interface ToastProps {
   toast: ToastData | null;
   onClose: () => void;
   showDiagnostics?: boolean;
+  onPauseChange?: (paused: boolean, toastId: string | null) => void;
 }
 
 const EXIT_MS = 240;
@@ -46,7 +47,7 @@ const SNAP_BACK_FALLBACK_MS = 400;
 const DISMISS_OFFSET = -36;
 const DISMISS_VELOCITY = -0.3; // px per ms (-300 px/s)
 
-export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
+export function Toast({ toast, onClose, showDiagnostics = false, onPauseChange }: ToastProps) {
   const { t, i18n } = useTranslation();
   const canPortal = typeof document !== "undefined";
   const [renderedToast, setRenderedToast] = useState<ToastData | null>(toast);
@@ -57,6 +58,8 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
   const hapticFiredRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onPauseChangeRef = useRef(onPauseChange);
+  onPauseChangeRef.current = onPauseChange;
   const dragRef = useRef<{
     pointerId: number;
     startY: number;
@@ -158,6 +161,16 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
     setIsPaused(false);
     remainingRef.current = durationMs;
   }, [toast?.id, durationMs]);
+
+  useEffect(() => {
+    onPauseChangeRef.current?.(isPaused, toast?.id ?? null);
+  }, [isPaused, toast?.id]);
+
+  useEffect(() => {
+    return () => {
+      onPauseChangeRef.current?.(false, null);
+    };
+  }, []);
 
   useEffect(() => {
     if (!toast || isPersistent) return;
@@ -346,7 +359,7 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
 
           {showDiagnostics && diagnosticText && (
             <div className="mt-2.5 rounded-[12px] bg-danger/[0.1] px-3 py-2">
-              <div className="flex items-center justify-between gap-2 text-caption font-semibold text-danger">
+              <div className="flex items-center justify-between gap-2 text-caption font-semibold text-danger-text">
                 <span>{tr("requests.diagnosticLabel", "Diagnostics")}</span>
                 {typeof item.diagnostic === "object" && item.diagnostic?.code && (
                   <span className="font-mono">{item.diagnostic.code}</span>
@@ -368,7 +381,7 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
                 e.stopPropagation();
                 item.onUndo?.();
               }}
-              className="flex min-h-[36px] shrink-0 items-center justify-center rounded-full bg-accent/[0.18] px-3.5 py-1.5 text-footnote font-semibold text-accent-text ring-1 ring-inset ring-accent/35 transition-transform hover:bg-accent/[0.26] active:scale-95"
+              className="flex min-h-[44px] shrink-0 items-center justify-center rounded-full bg-accent/[0.18] px-3.5 py-1.5 text-footnote font-semibold text-accent-text ring-1 ring-inset ring-accent/35 transition-transform hover:bg-accent/[0.26] active:scale-95"
             >
               {item.undoLabel}
             </button>
@@ -406,6 +419,7 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
       className="pointer-events-none fixed inset-x-0 top-0 z-[70] flex justify-center px-3 pt-[calc(var(--safe-top)+8px)]"
       role="region"
       aria-label={tr("common.notifications", "Notifications")}
+      data-toast-region="true"
     >
       {canPortal
         ? activeToast && (

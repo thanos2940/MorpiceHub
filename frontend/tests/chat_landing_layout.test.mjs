@@ -74,3 +74,53 @@ test("Greek landing composer placeholder is concise enough for single-line mobil
     "Greek home.placeholder should use concise single-line phrasing",
   );
 });
+
+test("landing cards and StatusCard use rounded-card without backdrop blur and semantic play badge tokens", () => {
+  assert.match(
+    chatSrc,
+    /\{ownerReply && \(\s*<div className="rounded-card bg-surface p-3\.5 sm:p-4">/,
+    "Owner reply landing card should use rounded-card bg-surface without backdrop blur or duplicate inset border",
+  );
+  assert.match(
+    chatSrc,
+    /\{checkup && \(\s*<div className="rounded-card bg-surface p-3\.5 sm:p-4">/,
+    "Playback checkup landing card should use rounded-card bg-surface without backdrop blur or duplicate inset border",
+  );
+  assert.match(
+    chatSrc,
+    /return \(\s*<div className="overflow-hidden rounded-card bg-surface">/,
+    "StatusCard should use rounded-card bg-surface without backdrop blur or duplicate inset border",
+  );
+  assert.doesNotMatch(
+    chatSrc,
+    /min-h-\[44px\] min-w-\[44px\] whitespace-nowrap rounded-full bg-surface-2[^"]*backdrop-blur-md/,
+    "Quick-ask chips should not apply backdrop-blur-md",
+  );
+  assert.match(
+    chatSrc,
+    /bg-accent-grad-to opacity-60 blur-\[10px\]/,
+    "StatusCard play badge glow should use bg-accent-grad-to",
+  );
+  assert.match(
+    chatSrc,
+    /bg-gradient-to-br from-surface-bubble to-surface-solid text-accent-grad-from/,
+    "StatusCard play badge should use semantic surface and accent gradient tokens",
+  );
+});
+
+test("landing card dismiss buttons provide active:scale-90 press feedback with transform transitions", () => {
+  const dismissButtons =
+    chatSrc.match(
+      /aria-label=\{t\("home\.dismiss"\)\}\s+className="[^"]*"/g,
+    ) ?? [];
+  assert.equal(dismissButtons.length, 2, "Expected both ownerReply and checkup dismiss buttons");
+  for (const btn of dismissButtons) {
+    assert.match(btn, /\bh-11 w-11\b/, "Dismiss button must preserve 44x44px touch target");
+    assert.match(
+      btn,
+      /transition-\[transform,background-color,color\]/,
+      "Dismiss button must animate transform along with colors",
+    );
+    assert.match(btn, /\bactive:scale-90\b/, "Dismiss button must provide active:scale-90 press feedback");
+  }
+});

@@ -36,12 +36,6 @@ from app.services.admin_ops import AdminOpsError
 
 log = logging.getLogger(__name__)
 router = APIRouter(tags=["admin"])
-_MISSING_HELD_CONCURRENCY = admin_ops.MISSING_HELD_CONCURRENCY
-
-
-def _no_session() -> None:
-    """Placeholder dependency so admin_quotas does not hold a DB session across upstream awaits."""
-    return None
 
 _ERROR_STATUS_MAP = {
     "bad_request": status.HTTP_400_BAD_REQUEST,
@@ -60,9 +54,14 @@ def _upstream_error_code(exc: BaseException | None, default_code: str) -> str:
 
 
 def _raise_http_error(exc: AdminOpsError, log_context: str | None = None) -> NoReturn:
-    if log_context and (exc.cause is not None or exc.category == "upstream"):
-        log.warning("%s: %s", log_context, exc.cause or exc.message)
-    code = _ERROR_STATUS_MAP.get(exc.category, status.HTTP_502_BAD_GATEWAY)
+    if isinstance(exc.cause, ServiceMaintenanceError):
+        if log_context:
+            log.info("%s (maintenance mode): %s", log_context, exc.cause)
+        code = status.HTTP_503_SERVICE_UNAVAILABLE
+    else:
+        if log_context and (exc.cause is not None or exc.category == "upstream"):
+            log.warning("%s: %s", log_context, exc.cause or exc.message)
+        code = _ERROR_STATUS_MAP.get(exc.category, status.HTTP_502_BAD_GATEWAY)
     raise StructuredHTTPException(
         status_code=code,
         error_code=_upstream_error_code(exc.cause, exc.error_code or "error"),
@@ -274,6 +273,13 @@ async def pulsarr_spec(_: User = Depends(require_admin)) -> dict:
         )
     try:
         spec = await pulsarr.fetch_openapi()
+    except ServiceMaintenanceError as exc:
+        log.info("Pulsarr OpenAPI lookup skipped (maintenance mode): %s", exc)
+        raise StructuredHTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            error_code="service_in_maintenance",
+            detail=exc.public_message,
+        ) from exc
     except IntegrationError as exc:
         log.warning("Pulsarr OpenAPI lookup failed: %s", exc)
         raise StructuredHTTPException(
@@ -290,6 +296,13 @@ async def plex_libraries(_: User = Depends(require_admin)) -> dict:
     """List Plex cloud library sections for the admin invite form."""
     try:
         libraries = await onboarding.get_plex_libraries()
+    except ServiceMaintenanceError as exc:
+        log.info("Plex library listing skipped (maintenance mode): %s", exc)
+        raise StructuredHTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            error_code="service_in_maintenance",
+            detail=exc.public_message,
+        ) from exc
     except IntegrationError as exc:
         log.warning("Plex library listing failed: %s", exc)
         raise StructuredHTTPException(
@@ -334,11 +347,10 @@ async def invite_user(
 
 @router.get("/overview")
 async def admin_overview(
-    admin: User = Depends(require_admin),
+    _: User = Depends(require_admin),
 ) -> dict[str, Any]:
     """Unified Owner Ops summary: escalations, approvals, downloads, streams, health, disks."""
     health = await admin_ops.get_server_health(
-        admin,
         None,
         include_activity=True,
         probe_integrations_fn=_probe_integrations,
@@ -503,28 +515,14 @@ async def admin_approve_request(
     _: User = Depends(require_admin),
 ) -> dict[str, Any]:
     """Approve a held Pulsarr request."""
-    if not pulsarr.configured:
-        raise StructuredHTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            error_code="pulsarr_not_configured",
-            detail="Pulsarr is not configured",
-        )
-    notes = payload.notes.strip() if payload and payload.notes else None
     try:
-        res = await pulsarr.approve_request(request_id, notes=notes)
-    except IntegrationError as exc:
-        log.warning("Admin approve request %s failed: %s", request_id, exc)
-        code = status.HTTP_404_NOT_FOUND if exc.status_code == 404 else status.HTTP_502_BAD_GATEWAY
-        err_code = (
-            "approval_not_found"
-            if exc.status_code == 404
-            else _upstream_error_code(exc, "approval_action_failed")
+        res = await admin_ops.review_pulsarr_approval(
+            request_id,
+            "approve",
+            notes=payload.notes if payload else None,
         )
-        raise StructuredHTTPException(
-            status_code=code,
-            error_code=err_code,
-            detail=exc.public_message,
-        ) from exc
+    except AdminOpsError as exc:
+        _raise_http_error(exc, f"Admin approve request {request_id} failed")
     return {"ok": True, "request_id": request_id, "decision": "approved", "result": res}
 
 
@@ -535,35 +533,20 @@ async def admin_reject_request(
     _: User = Depends(require_admin),
 ) -> dict[str, Any]:
     """Reject a held Pulsarr request."""
-    if not pulsarr.configured:
-        raise StructuredHTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            error_code="pulsarr_not_configured",
-            detail="Pulsarr is not configured",
-        )
-    notes = payload.notes.strip() if payload and payload.notes else None
     try:
-        res = await pulsarr.reject_request(request_id, notes=notes)
-    except IntegrationError as exc:
-        log.warning("Admin reject request %s failed: %s", request_id, exc)
-        code = status.HTTP_404_NOT_FOUND if exc.status_code == 404 else status.HTTP_502_BAD_GATEWAY
-        err_code = (
-            "approval_not_found"
-            if exc.status_code == 404
-            else _upstream_error_code(exc, "approval_action_failed")
+        res = await admin_ops.review_pulsarr_approval(
+            request_id,
+            "reject",
+            notes=payload.notes if payload else None,
         )
-        raise StructuredHTTPException(
-            status_code=code,
-            error_code=err_code,
-            detail=exc.public_message,
-        ) from exc
+    except AdminOpsError as exc:
+        _raise_http_error(exc, f"Admin reject request {request_id} failed")
     return {"ok": True, "request_id": request_id, "decision": "rejected", "result": res}
 
 
 @router.get("/quotas")
 async def admin_quotas(
     _: User = Depends(require_admin),
-    _session: Any = Depends(_no_session),
 ) -> dict[str, Any]:
     """Per-user Pulsarr quota meters and pending-held counts across registered users."""
     return await admin_ops.get_quotas()
@@ -695,7 +678,7 @@ class ApplyUpdateRequest(BaseModel):
 @router.get("/update/status")
 async def admin_update_status(_: User = Depends(require_admin)) -> dict[str, Any]:
     """Current version, latest GitHub release, and auto-updater status."""
-    return updater.get_status()
+    return await updater.get_status_async()
 
 
 @router.post("/update/check")

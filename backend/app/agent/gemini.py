@@ -451,16 +451,19 @@ class GeminiClient:
                         fallback_reasons = {
                             "assistant_rate_limited",
                             "assistant_retryable_model_error",
+                            "assistant_retryable_timeout",
                         }
                         if event.text in fallback_reasons:
                             last_fallback_reason = event.text
+                            if event.text == "assistant_rate_limited":
+                                mapped_error = "assistant_rate_limited"
+                            elif event.text == "assistant_retryable_timeout":
+                                mapped_error = "assistant_unreachable"
+                            else:
+                                mapped_error = "assistant_error"
                             last_error = Event(
                                 kind="error",
-                                text=(
-                                    "assistant_rate_limited"
-                                    if event.text == "assistant_rate_limited"
-                                    else "assistant_error"
-                                ),
+                                text=mapped_error,
                             )
                             if not emitted and position + 1 < len(candidate_models):
                                 should_fallback = True
@@ -489,6 +492,7 @@ class GeminiClient:
             if last_fallback_reason in {
                 "assistant_rate_limited",
                 "assistant_retryable_model_error",
+                "assistant_retryable_timeout",
             }:
                 breaker.record_failure()
             yield last_error or Event(kind="error", text="assistant_error")
@@ -788,7 +792,7 @@ class GeminiClient:
                     )
                     continue
 
-                if status_code in (500, 503) or (
+                if status_code in (500, 502, 503, 504, 529) or (
                     status_code == 404
                     and (_is_model_not_found_error(status_code, detail) or not previous_interaction_id)
                 ):
@@ -800,10 +804,16 @@ class GeminiClient:
                 return
 
             except (
-                interactions_errors.APIConnectionError,
                 interactions_errors.APITimeoutError,
-                httpx.TransportError,
                 httpx.TimeoutException,
+            ) as exc:
+                log.error("Gemini timeout (%s): %s", model, exc)
+                yield Event(kind="error", text="assistant_retryable_timeout")
+                return
+
+            except (
+                interactions_errors.APIConnectionError,
+                httpx.TransportError,
             ) as exc:
                 breaker.record_failure()
                 log.error("Gemini unreachable: %s", exc)
