@@ -125,6 +125,7 @@ export const en = {
     signInHere: "Sign in in this browser instead",
     openPlexAgain: "Open Plex Sign-In",
     freeAccountNote: "Sign in with the free Plex account that was invited to Morpice.",
+    sessionExpired: "Your session expired. Sign in again to continue.",
   },
   pwa: {
     modalTitle: "Install MorpiceHub",
@@ -1275,6 +1276,7 @@ export const en = {
     undo: "Undo",
     offline: "Can't reach the hub right now — showing the last thing it said.",
     offlineBanner: "Can't reach the hub right now.",
+    sessionExpiredBanner: "Your session expired. Sign in again to continue.",
     notifications: "Notifications",
     dialog: "Dialog",
     pullReleaseToRefresh: "Release to refresh",
@@ -1381,6 +1383,7 @@ export const el: typeof en = {
     signInHere: "Σύνδεση σε αυτόν τον browser",
     openPlexAgain: "Άνοιξε το Plex ξανά",
     freeAccountNote: "Συνδέσου με τον δωρεάν λογαριασμό Plex που έλαβε την πρόσκληση.",
+    sessionExpired: "Η συνεδρία σου έληξε. Συνδέσου ξανά για να συνεχίσεις.",
   },
   pwa: {
     modalTitle: "Εγκατάσταση MorpiceHub",
@@ -2531,6 +2534,7 @@ export const el: typeof en = {
     undo: "Αναίρεση",
     offline: "Δεν βλέπω τον server αυτή τη στιγμή — δείχνω ό,τι είχε πει τελευταία.",
     offlineBanner: "Χωρίς σύνδεση με τον server.",
+    sessionExpiredBanner: "Η συνεδρία σου έληξε. Συνδέσου ξανά για να συνεχίσεις.",
     notifications: "Ειδοποιήσεις",
     dialog: "Παράθυρο διαλόγου",
     pullReleaseToRefresh: "Άφησε για ανανέωση",
