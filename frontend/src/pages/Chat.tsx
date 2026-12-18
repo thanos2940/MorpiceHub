@@ -1785,7 +1785,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         type: "info",
         title: t("chat.deletedToastTitle"),
         message: item.title,
-        durationMs: 5000,
+        durationMs: 10000,
         undoLabel: t("common.undo"),
         onUndo: () => undoConversationDelete(id),
       });
@@ -3439,10 +3439,12 @@ export const MessageBubble = memo(function MessageBubble({
                 <div
                   role="status"
                   aria-live="polite"
-                  aria-label={t("chat.replying", { defaultValue: "Replying…" })}
                   className="flex items-center gap-2 pt-0.5 animate-fade-in"
                 >
                   <AssistantSparkle size={14} />
+                  <span className="sr-only">
+                    {t("chat.replying", { defaultValue: "Replying…" })}
+                  </span>
                 </div>
               )}
               {showCopy && <CopyMessageButton text={cleanContent} />}

@@ -45,6 +45,27 @@ const EXIT_MS = 240;
 const SNAP_BACK_FALLBACK_MS = 400;
 const DISMISS_OFFSET = -36;
 const DISMISS_VELOCITY = -0.3; // px per ms (-300 px/s)
+const UNDO_MIN_DURATION_MS = 10_000;
+
+function isEditableElement(el: Element | null): boolean {
+  if (!el) return false;
+  const tag = el.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if ((el as HTMLElement).isContentEditable) return true;
+  const contentEditable = el.getAttribute?.("contenteditable");
+  if (
+    contentEditable === "" ||
+    contentEditable === "true" ||
+    contentEditable === "plaintext-only"
+  ) {
+    return true;
+  }
+  return Boolean(
+    el.closest?.(
+      '[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]',
+    ),
+  );
+}
 
 export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
   const { t, i18n } = useTranslation();
@@ -125,9 +146,18 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
           activeToast.type === "error" &&
           Boolean(diagnosticText))),
   );
+  const rawDurationMs =
+    activeToast?.durationMs ??
+    (activeToast?.type === "error"
+      ? 12_000
+      : activeToast?.onUndo
+        ? UNDO_MIN_DURATION_MS
+        : 5000);
   const durationMs = isPersistent
     ? 0
-    : (activeToast?.durationMs ?? (activeToast?.type === "error" ? 12_000 : 5000));
+    : activeToast?.onUndo
+      ? Math.max(rawDurationMs, UNDO_MIN_DURATION_MS)
+      : rawDurationMs;
   const remainingRef = useRef(durationMs);
   const startedAtRef = useRef(0);
   const lastToastIdRef = useRef<string | null>(null);
@@ -190,6 +220,33 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
       }
     };
   }, [toast, isPaused, durationMs, isPersistent]);
+
+  useEffect(() => {
+    const onUndo = toast?.onUndo;
+    if (!onUndo) return;
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.repeat) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === "z"
+      ) {
+        if (isEditableElement(document.activeElement)) return;
+        event.preventDefault();
+        onUndo();
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [toast]);
 
   const tone =
     activeToast?.type === "success"
@@ -363,12 +420,13 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
           {item.onUndo && item.undoLabel && (
             <button
               type="button"
+              aria-keyshortcuts="Control+Z Meta+Z"
               onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation();
                 item.onUndo?.();
               }}
-              className="flex min-h-[36px] shrink-0 items-center justify-center rounded-full bg-accent/[0.18] px-3.5 py-1.5 text-footnote font-semibold text-accent-text ring-1 ring-inset ring-accent/35 transition-transform hover:bg-accent/[0.26] active:scale-95"
+              className="flex min-h-11 shrink-0 items-center justify-center rounded-full bg-accent/[0.18] px-3.5 py-1.5 text-footnote font-semibold text-accent-text ring-1 ring-inset ring-accent/35 transition-transform hover:bg-accent/[0.26] active:scale-95"
             >
               {item.undoLabel}
             </button>

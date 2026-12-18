@@ -42,9 +42,39 @@ test("Toast renders interactive Undo pill button when undoLabel and onUndo are p
   );
 
   assert.match(withUndoHtml, />Undo<\/button>/, "Toast must render the interactive Undo button");
+  assert.match(
+    withUndoHtml,
+    /aria-keyshortcuts="Control\+Z Meta\+Z"/,
+    "Undo button must advertise Control+Z Meta+Z via aria-keyshortcuts",
+  );
+  assert.match(withUndoHtml, /\bmin-h-11\b/, "Undo button must meet 44px minimum height");
+  assert.match(
+    withUndoHtml,
+    /animation-duration:10000ms/,
+    "Toast must enforce a 10000ms minimum duration for onUndo toasts even when 5000ms is passed",
+  );
   assert.match(withUndoHtml, /Conversation deleted/);
   assert.match(withUndoHtml, /Buffering on Dune Part Two/);
   assert.match(withUndoHtml, /bg-accent\/85/, "Undo toast progress bar should use warm accent tone");
+
+  const defaultUndoHtml = renderToStaticMarkup(
+    React.createElement(Toast, {
+      toast: {
+        id: "undo-default",
+        type: "info",
+        title: "Conversation deleted",
+        message: "Default duration",
+        undoLabel: "Undo",
+        onUndo: () => {},
+      },
+      onClose: () => {},
+    }),
+  );
+  assert.match(
+    defaultUndoHtml,
+    /animation-duration:10000ms/,
+    "Toast must default to 10000ms when durationMs is omitted on an Undo toast",
+  );
 
   const withoutUndoHtml = renderToStaticMarkup(
     React.createElement(Toast, {
@@ -61,13 +91,21 @@ test("Toast renders interactive Undo pill button when undoLabel and onUndo are p
   assert.doesNotMatch(withoutUndoHtml, />Undo<\/button>/, "Plain toast must not render Undo button");
 });
 
-test("Toast preserves hover/focus pause synced with countdown timer", () => {
+test("Toast preserves hover/focus pause synced with countdown timer and wires Ctrl+Z/Meta+Z + Escape shortcuts", () => {
   const toastSrc = readSrc("components/Toast.tsx");
   assert.match(toastSrc, /undoLabel\?: string/);
   assert.match(toastSrc, /onUndo\?: \(\) => void/);
   assert.match(toastSrc, /onMouseEnter=\{\(\) => setIsPaused\(true\)\}/);
   assert.match(toastSrc, /onFocus=\{\(\) => setIsPaused\(true\)\}/);
   assert.match(toastSrc, /e\.currentTarget\.contains\(e\.relatedTarget as Node \| null\)/);
+  assert.match(toastSrc, /window\.addEventListener\("keydown", handleKeyDown\)/);
+  assert.match(toastSrc, /event\.key === "Escape"[\s\S]*?onCloseRef\.current\(\)/);
+  assert.match(
+    toastSrc,
+    /\(event\.ctrlKey \|\| event\.metaKey\)[\s\S]*?event\.key\.toLowerCase\(\) === "z"[\s\S]*?isEditableElement\(document\.activeElement\)[\s\S]*?onUndo\(\)/,
+  );
+  assert.match(toastSrc, /tag === "INPUT" \|\| tag === "TEXTAREA"/);
+  assert.match(toastSrc, /isContentEditable/);
 });
 
 test("SwipeRow removes full-swipe auto-trigger and preserves a11y attributes", () => {
@@ -99,12 +137,12 @@ test("Admin.tsx guards reject, blocklist_and_research, and revert_mutation with 
   assert.doesNotMatch(blocklistBtn[1], /\bbtn-filled\b/);
 });
 
-test("Chat.tsx and Requests.tsx implement delayed commit with 5s undo, flush on dismiss/leave/unmount, and error restoration", () => {
+test("Chat.tsx and Requests.tsx implement delayed commit with 10s undo, flush on dismiss/leave/unmount, and error restoration", () => {
   const chatSrc = readSrc("pages/Chat.tsx");
   assert.match(chatSrc, /pendingDeleteRef/);
   assert.match(chatSrc, /undoConversationDelete/);
   assert.match(chatSrc, /flushPendingDelete/);
-  assert.match(chatSrc, /durationMs:\s*5000/);
+  assert.match(chatSrc, /durationMs:\s*10000/);
   assert.match(chatSrc, /undoLabel:\s*t\("common\.undo"\)/);
   assert.match(chatSrc, /onClose=\{handleToastClose\}/);
 
@@ -112,7 +150,7 @@ test("Chat.tsx and Requests.tsx implement delayed commit with 5s undo, flush on 
   assert.match(reqSrc, /pendingWatchlistDeleteRef/);
   assert.match(reqSrc, /undoWatchlistRemove/);
   assert.match(reqSrc, /flushPendingWatchlistDelete/);
-  assert.match(reqSrc, /durationMs:\s*5000/);
+  assert.match(reqSrc, /durationMs:\s*10000/);
   assert.match(reqSrc, /undoLabel:\s*t\("common\.undo"\)/);
   assert.match(reqSrc, /onClose=\{handleToastClose\}/);
 });

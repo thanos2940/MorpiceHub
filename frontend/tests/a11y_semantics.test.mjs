@@ -209,7 +209,51 @@ test("Admin degraded-service banner button meets 44px touch target floor", () =>
   assert.ok(bannerBtnMatch, "Admin.tsx must render the degraded-service banner button");
   assert.match(
     bannerBtnMatch[0],
-    /\b(?:hit-44|min-h-\[44px\])\b/,
-    "Admin degraded-service banner button must include hit-44 or min-h-[44px]",
+    /\b(?:hit-44|min-h-\[44px\]|min-h-11)\b/,
+    "Admin degraded-service banner button must include hit-44 or 44px min-height",
+  );
+
+  // Quotas degraded banner Retry and Check Services buttons must both meet the 44px floor
+  const quotasBannerMatch = admin.match(
+    /\{quotasConfigured && Object\.keys\(quotasDegraded\)\.length > 0 && \([\s\S]*?<\/div>\s*\)\}/,
+  );
+  assert.ok(quotasBannerMatch, "Admin.tsx must render the Quotas degraded banner");
+  const quotasButtons = [...quotasBannerMatch[0].matchAll(/<button\b[\s\S]*?<\/button>/g)].map(
+    (m) => m[0],
+  );
+  assert.equal(quotasButtons.length, 2, "Quotas degraded banner must render Retry and Check Services buttons");
+  for (const btn of quotasButtons) {
+    assert.match(
+      btn,
+      /\b(?:hit-44|min-h-\[44px\]|min-h-11)\b/,
+      "Quotas degraded banner buttons must include hit-44 or 44px min-height",
+    );
+  }
+});
+
+test("Toast Undo button and OfflineBanner Retry button meet 44px touch target floor", () => {
+  const toast = readSrc("components/Toast.tsx");
+  const undoBtnMatch = toast.match(
+    /\{item\.onUndo && item\.undoLabel && \(\s*<button[\s\S]*?<\/button>\s*\)\}/,
+  );
+  assert.ok(undoBtnMatch, "Toast.tsx must render the Undo button");
+  assert.match(
+    undoBtnMatch[0],
+    /\b(?:min-h-11|min-h-\[44px\])\b/,
+    "Toast Undo button must use min-h-11 (44px) to match the close button without clipping",
+  );
+  assert.doesNotMatch(
+    undoBtnMatch[0],
+    /\bmin-h-\[36px\]\b/,
+    "Toast Undo button must not regress to min-h-[36px]",
+  );
+
+  const offlineBanner = readSrc("components/OfflineBanner.tsx");
+  const retryBtnMatch = offlineBanner.match(/<button[\s\S]*?handleRetry[\s\S]*?<\/button>/);
+  assert.ok(retryBtnMatch, "OfflineBanner.tsx must render the Retry button");
+  assert.match(
+    retryBtnMatch[0],
+    /\b(?:hit-44|min-h-11|min-h-\[44px\])\b/,
+    "OfflineBanner Retry button must include hit-44 or 44px min-height",
   );
 });
