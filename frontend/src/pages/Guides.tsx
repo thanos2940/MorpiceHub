@@ -412,7 +412,7 @@ export default function GuidesPage() {
 function GuestBrand() {
   return (
     <Link
-      to="/"
+      to="/login"
       className="hit-44 -ml-1.5 flex h-11 w-11 items-center justify-center rounded-full"
       aria-label="MorpiceHub"
     >
@@ -440,7 +440,10 @@ function GuestActions({
       >
         {t("guides.switchLanguageShort")}
       </button>
-      <Link to="/" className="bar-btn bg-accent px-4 text-subhead text-accent-on hover:bg-accent-hover">
+      <Link
+        to="/login"
+        className="bar-btn whitespace-nowrap bg-accent px-3.5 text-subhead text-accent-on hover:bg-accent-hover sm:px-4"
+      >
         {t("guides.signIn")}
       </Link>
     </>
@@ -483,7 +486,7 @@ function GuestHelpSection({
             <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
           </a>
         )}
-        <Link to="/" className="row row-press py-3">
+        <Link to="/login" className="row row-press py-3">
           <span className="icon-tile tile-orange">
             <ChatIcon className="h-[18px] w-[18px] [stroke-width:2]" />
           </span>
@@ -545,6 +548,7 @@ function InteractiveGuideViewer({
   const [toast, setToast] = useState<ToastData | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const viewerRef = useRef<HTMLDivElement>(null);
+  const platformButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   // Collapsible explanation toggle
   const [showWhy, setShowWhy] = useState(false);
@@ -583,10 +587,21 @@ function InteractiveGuideViewer({
     };
   }, [guide.id, lang, reloadToken]);
 
-  // Reset celebration when switching platforms
+  // Reset celebration when switching platforms and scroll the active device pill into view
   useEffect(() => {
     setShowCelebration(false);
-  }, [platformId]);
+    const activePill = platformButtonRefs.current[platformId];
+    if (!activePill || typeof activePill.scrollIntoView !== "function") return;
+    const prefersReducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    activePill.scrollIntoView({
+      behavior: prefersReducedMotion ? "auto" : "smooth",
+      inline: "center",
+      block: "nearest",
+    });
+  }, [platformId, guide.id]);
 
   const activePlatformIndex = useMemo(() => {
     return guide.platforms.find((p) => p.id === platformId) || guide.platforms[0];
@@ -619,6 +634,7 @@ function InteractiveGuideViewer({
       { device: activePlatformIndex.id, step: String(clamped + 1) },
       { replace: true },
     );
+    scrollPaneToTop(viewerRef.current);
   };
 
   // Use native Web Share sheet when available, otherwise copy the link with confirmation feedback.
@@ -675,6 +691,24 @@ function InteractiveGuideViewer({
       ? t("guides.linkCopied")
       : t("guides.copyLink");
 
+  const inlineShareButton = !signedIn ? (
+    <button
+      type="button"
+      onClick={() => void share()}
+      aria-label={shareLabel}
+      title={shareLabel}
+      className="hit-44 relative z-[1] inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-sep bg-fill text-label-2 transition-[background-color,color,transform] duration-200 hover:bg-fill-2 hover:text-label active:scale-95"
+    >
+      {canShare ? (
+        <ShareIcon className="h-4 w-4" />
+      ) : copied ? (
+        <CheckIcon className="h-4 w-4 text-positive" />
+      ) : (
+        <LinkIcon className="h-4 w-4" />
+      )}
+    </button>
+  ) : null;
+
   return (
     <div ref={viewerRef} className={`${pageClass} animate-push-in`}>
       <Toast toast={toast} onClose={() => setToast(null)} />
@@ -683,7 +717,7 @@ function InteractiveGuideViewer({
         large
         back={{ label: t("nav.guides"), onClick: () => navigate(backTarget) }}
         trailing={
-          <>
+          signedIn ? (
             <BarButton label={shareLabel} onClick={() => void share()}>
               {canShare ? (
                 <ShareIcon className="h-5 w-5" />
@@ -693,8 +727,9 @@ function InteractiveGuideViewer({
                 <LinkIcon className="h-5 w-5" />
               )}
             </BarButton>
-            {guest}
-          </>
+          ) : (
+            guest
+          )
         }
       >
         <p className="mt-1 text-body text-label-2">{guide.subtitle[lang]}</p>
@@ -707,12 +742,16 @@ function InteractiveGuideViewer({
             {guide.platforms.map((p) => (
               <button
                 key={p.id}
+                ref={(el) => {
+                  platformButtonRefs.current[p.id] = el;
+                }}
                 type="button"
                 aria-pressed={platformId === p.id}
                 title={p.name[lang]}
                 onClick={() => {
                   setShowCelebration(false);
                   setSearchParams({ device: p.id, step: "1" }, { replace: true });
+                  scrollPaneToTop(viewerRef.current);
                 }}
                 className="pill"
               >
@@ -736,7 +775,7 @@ function InteractiveGuideViewer({
             </p>
             <div className="mt-8 flex w-full max-w-sm flex-col gap-2.5">
               {!signedIn && (
-                <Link to="/" className="btn btn-lg btn-filled w-full">
+                <Link to="/login" className="btn btn-lg btn-filled w-full">
                   {t("guides.signInWithPlex")}
                 </Link>
               )}
@@ -771,12 +810,15 @@ function InteractiveGuideViewer({
             className="rounded-card bg-surface p-4 sm:p-6"
           >
             <div className="flex items-center justify-between gap-3 text-footnote">
-              <span className="font-semibold text-accent-text">
+              <span className="shrink-0 font-semibold text-accent-text">
                 {t("guides.stepOf", { current: safeStepIndex + 1, total: totalSteps })}
               </span>
-              <span className="truncate text-label-2">{activePlatformIndex.name[lang]}</span>
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="truncate text-label-2">{activePlatformIndex.name[lang]}</span>
+                {inlineShareButton}
+              </div>
             </div>
-            <div className="-my-2.5 mt-0.5 flex gap-2">
+            <div className="-my-2.5 mt-1 flex gap-2">
               {Array.from({ length: totalSteps }, (_, idx) => (
                 <div key={idx} className="flex min-h-[44px] flex-1 items-center">
                   <span
@@ -802,15 +844,18 @@ function InteractiveGuideViewer({
         ) : (
           <div className="rounded-card bg-surface p-4 sm:p-6">
             {/* Step progress */}
-            <div className="flex items-baseline justify-between gap-3 text-footnote">
+            <div className="flex items-center justify-between gap-3 text-footnote">
               <span className="shrink-0 font-semibold text-accent-text">
                 {t("guides.stepOf", { current: safeStepIndex + 1, total: totalSteps })}
               </span>
-              <span className="min-w-0 break-words text-right text-label-2">
-                {activePlatformIndex.name[lang]}
-              </span>
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="min-w-0 break-words text-right text-label-2">
+                  {activePlatformIndex.name[lang]}
+                </span>
+                {inlineShareButton}
+              </div>
             </div>
-            <div className="-my-2.5 mt-0.5 flex gap-2">
+            <div className="-my-2.5 mt-1 flex gap-2">
               {activePlatformContent.steps.map((_, idx) => (
                 <button
                   key={idx}

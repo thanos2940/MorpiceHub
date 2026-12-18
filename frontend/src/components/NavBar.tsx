@@ -101,6 +101,12 @@ export function NavBar({
 
   const isScrolled = scrolledOverride ?? scrolled;
   const showInlineTitle = !large || isScrolled;
+  const hasLeading = Boolean(back || leading);
+  const leadingMinWidth = !hasLeading
+    ? "min-w-0"
+    : back?.desktop === false && !leading
+      ? "min-w-[44px] lg:min-w-0"
+      : "min-w-[44px]";
 
   return (
     <>
@@ -111,9 +117,11 @@ export function NavBar({
       >
         <div className="pt-2">
           <div
-            className={`mx-auto flex h-14 w-full items-center gap-2 px-5 sm:px-6 lg:px-8 ${width}`}
+            className={`mx-auto flex h-14 w-full items-center gap-1.5 px-5 sm:gap-2 sm:px-6 lg:px-8 ${width}`}
           >
-            <div className="nav-leading flex min-w-0 flex-1 basis-0 items-center justify-start gap-2">
+            <div
+              className={`nav-leading flex ${leadingMinWidth} flex-1 basis-0 items-center justify-start gap-1.5 sm:gap-2`}
+            >
               {back &&
                 (back.desktop === false ? (
                   <div className="min-w-0 lg:hidden">
@@ -129,7 +137,7 @@ export function NavBar({
                 aria-hidden="true"
                 // Takes no width until it is shown, so a back button with a long
                 // label is not squeezed by a title nobody can see yet.
-                className={`min-w-0 truncate text-center text-body font-semibold text-label transition-[opacity,transform] duration-300 ease-smooth ${
+                className={`min-w-0 shrink truncate text-center text-body font-semibold text-label transition-[opacity,transform] duration-300 ease-smooth ${
                   showInlineTitle
                     ? "max-w-[60%] translate-y-0 opacity-100"
                     : "max-w-0 translate-y-1 opacity-0"
@@ -138,11 +146,11 @@ export function NavBar({
                 {title}
               </p>
             ) : (
-              <h1 className="min-w-0 max-w-[60%] truncate text-center text-body font-semibold text-label">
+              <h1 className="min-w-0 max-w-[60%] shrink truncate text-center text-body font-semibold text-label">
                 {title}
               </h1>
             )}
-            <div className="flex min-w-0 flex-1 basis-0 items-center justify-end gap-2">
+            <div className="flex min-w-max flex-1 basis-0 items-center justify-end gap-1.5 sm:gap-2">
               {trailing}
             </div>
           </div>
