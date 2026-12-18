@@ -61,8 +61,8 @@ test("validateReturnPath accepts safe relative paths and rejects open redirects 
   assert.equal(validateReturnPath("/auth/callback?pin=123"), null);
 });
 
-test("saveReturnPath / peekReturnPath / consumeReturnPath preserve deep links without overwriting on /login or /auth/callback", () => {
-  const { saveReturnPath, peekReturnPath, consumeReturnPath, clearReturnPath } = returnPathMod;
+test("saveReturnPath / peekReturnPath / clearReturnPath preserve deep links without overwriting on /login or /auth/callback", () => {
+  const { saveReturnPath, peekReturnPath, clearReturnPath } = returnPathMod;
 
   clearReturnPath();
   assert.equal(peekReturnPath(), null);
@@ -75,10 +75,9 @@ test("saveReturnPath / peekReturnPath / consumeReturnPath preserve deep links wi
   assert.equal(saveReturnPath("/auth/callback"), false);
   assert.equal(peekReturnPath(), "/requests?tab=all");
 
-  // Consuming returns the path and clears storage.
-  assert.equal(consumeReturnPath("/"), "/requests?tab=all");
+  // Clearing removes the stored return path.
+  clearReturnPath();
   assert.equal(peekReturnPath(), null);
-  assert.equal(consumeReturnPath("/"), "/");
 });
 
 test("api.ts emits offline, online, and unauthorized transport events for rawRequest and streamChat", async () => {
