@@ -4487,14 +4487,20 @@ async def admin_get_server_health(ctx: ToolContext) -> dict:
         if not isinstance(svc_info, dict):
             compact_services[svc_name] = svc_info
             continue
+        if svc_info.get("configured") is False:
+            continue
         compact_services[svc_name] = {
             k: v
             for k, v in svc_info.items()
             if k != "checked_at"
-            and not (k in {"error", "status_code", "latency_ms"} and v is None)
+            and not (k in {"error", "error_code", "status_code", "latency_ms"} and v is None)
+            and not (
+                k == "circuit_breaker"
+                and isinstance(v, dict)
+                and v.get("state") == "closed"
+                and v.get("failures") == 0
+            )
         }
-        if svc_info.get("configured") is False:
-            continue
         if "reachable" in svc_info:
             is_healthy = bool(svc_info.get("reachable")) and not bool(
                 svc_info.get("maintenance")
@@ -4576,21 +4582,25 @@ async def admin_get_pulsarr_approvals(
             "_widgets": [{"kind": "admin_approvals", "title": widget_title, "items": []}],
         }
 
+    _max_approvals = 15
     items = [item for item in res["approvals"] if isinstance(item, dict)]
+    truncated = len(items) > _max_approvals
     compact_items = [
-        {
-            "id": it.get("id") or it.get("request_id"),
-            "title": it.get("title"),
-            "media_type": it.get("media_type"),
-            "username": it.get("username") or it.get("requester"),
-            "status": it.get("status") or (status or "pending"),
-            "reason": it.get("reason"),
-            "notes": it.get("notes"),
-            "created_at": it.get("created_at"),
-        }
-        for it in items[:25]
+        _strip_none(
+            {
+                "id": it.get("id") or it.get("request_id"),
+                "title": it.get("title"),
+                "media_type": it.get("media_type"),
+                "username": it.get("username") or it.get("requester"),
+                "status": it.get("status") or (status or "pending"),
+                "reason": _truncate_text(it.get("reason"), 90),
+                "notes": _truncate_text(it.get("notes"), 60),
+                "created_at": it.get("created_at"),
+            }
+        )
+        for it in items[:_max_approvals]
     ]
-    return {
+    out_approvals: dict[str, Any] = {
         "configured": True,
         "status": status or "pending",
         "count": len(items),
@@ -4603,6 +4613,9 @@ async def admin_get_pulsarr_approvals(
             }
         ],
     }
+    if truncated:
+        out_approvals["truncated"] = True
+    return out_approvals
 
 
 async def prepare_admin_review_pulsarr_approval(
@@ -5051,29 +5064,53 @@ async def admin_get_escalations(
         rows = list(s.exec(stmt).all())
     truncated = len(rows) > _max_escalations
     rows = rows[:_max_escalations]
-    items: list[dict[str, Any]] = []
+    compact_items: list[dict[str, Any]] = []
+    widget_items: list[dict[str, Any]] = []
     for esc, user in rows:
-        item: dict[str, Any] = {
+        username = user.username if user else f"user#{esc.user_id}"
+        esc_status = str(getattr(esc.status, "value", esc.status))
+        created_at = ensure_utc(esc.created_at).isoformat(timespec="seconds")
+        replied_at = (
+            ensure_utc(esc.replied_at).isoformat(timespec="seconds")
+            if esc.replied_at
+            else None
+        )
+
+        compact_item: dict[str, Any] = {
             "id": esc.id,
-            "user": user.username if user else f"user#{esc.user_id}",
+            "user": username,
             "summary": _truncate_text(esc.summary, 90) or "",
-            "status": str(getattr(esc.status, "value", esc.status)),
-            "created_at": ensure_utc(esc.created_at).isoformat(timespec="seconds"),
+            "status": esc_status,
+            "created_at": created_at,
         }
         if reply := _truncate_text(esc.admin_reply, 60):
-            item["admin_reply"] = reply
-        if esc.replied_at:
-            item["replied_at"] = ensure_utc(esc.replied_at).isoformat(timespec="seconds")
-        items.append(item)
+            compact_item["admin_reply"] = reply
+        if replied_at:
+            compact_item["replied_at"] = replied_at
+        compact_items.append(compact_item)
+
+        widget_item: dict[str, Any] = {
+            "id": esc.id,
+            "user": username,
+            "summary": esc.summary or "",
+            "status": esc_status,
+            "created_at": created_at,
+        }
+        if esc.admin_reply and str(esc.admin_reply).strip():
+            widget_item["admin_reply"] = esc.admin_reply
+        if replied_at:
+            widget_item["replied_at"] = replied_at
+        widget_items.append(widget_item)
+
     out_esc: dict[str, Any] = {
-        "count": len(items),
-        "escalations": items,
+        "count": len(compact_items),
+        "escalations": compact_items,
         "_widgets": [
             {
                 "kind": "admin_escalations",
                 "title": "Αναφορές χρηστών" if ctx.locale == "el" else "User escalations",
                 "status_filter": status.strip().lower() if status else None,
-                "items": items,
+                "items": widget_items,
             }
         ],
     }

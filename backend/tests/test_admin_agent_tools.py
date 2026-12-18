@@ -207,14 +207,13 @@ async def test_admin_get_server_health_compacts_llm_payload_and_keeps_raw_widget
 
     res = await admin_get_server_health(ToolContext(user=owner, session=db))
 
-    # Top-level services strip checked_at and null error/status_code/latency_ms
+    # Top-level services omit unconfigured entries and strip checked_at and null fields
     assert "checked_at" not in res["services"]["plex"]
     assert "error" not in res["services"]["plex"]
     assert res["services"]["plex"]["status_code"] == 200
     assert res["services"]["radarr"]["error"] == "Bad Gateway"
     assert res["services"]["radarr"]["status_code"] == 502
-    assert "status_code" not in res["services"]["omnisub"]
-    assert "error" not in res["services"]["omnisub"]
+    assert "omnisub" not in res["services"]
     assert res["healthy_services_count"] == 1
     assert res["unhealthy_services"] == ["radarr"]
 
