@@ -242,8 +242,8 @@ describe("Session-expired recovery & badge polling pause", () => {
       { signedIn: true, section: "", paused: true },
     );
     const adminHook = renderHook(
-      ({ enabled, paused }) => layoutMod.useAdminAttentionCount(enabled, paused),
-      { enabled: true, paused: true },
+      ({ enabled, section, paused }) => layoutMod.useAdminAttentionCount(enabled, section, paused),
+      { enabled: true, section: "", paused: true },
     );
     await flushMicrotasks();
 
@@ -252,7 +252,7 @@ describe("Session-expired recovery & badge polling pause", () => {
 
     // Flipping paused to false (session restored) resumes polling immediately.
     subHook.rerender({ signedIn: true, section: "", paused: false });
-    adminHook.rerender({ enabled: true, paused: false });
+    adminHook.rerender({ enabled: true, section: "", paused: false });
     await flushMicrotasks();
 
     assert.equal(fetchCalls.filter((c) => c.url.endsWith("/subtitles/unseen")).length, 1);
@@ -318,7 +318,10 @@ describe("Session-expired recovery & badge polling pause", () => {
 
     // Layout passes sessionExpired into badge hooks
     assert.match(layoutSrc, /useUnseenSubtitles\(Boolean\(user\?\.id\),\s*section,\s*sessionExpired\)/);
-    assert.match(layoutSrc, /useAdminAttentionCount\(Boolean\(user\?\.id\)\s*&&\s*isAdmin,\s*sessionExpired\)/);
+    assert.match(
+      layoutSrc,
+      /useAdminAttentionCount\(\s*Boolean\(user\?\.id\)\s*&&\s*isAdmin,\s*section,\s*sessionExpired,?\s*\)/,
+    );
 
     // LoginPage renders session-expired alert banner when sessionExpired is true
     assert.match(loginSrc, /sessionExpired\s*&&\s*phase\s*===\s*"idle"/);

@@ -5,6 +5,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock
 
 import pytest
+import respx
 from fastapi.testclient import TestClient
 from sqlmodel import Session
 
@@ -116,6 +117,60 @@ def test_admin_quotas_healthy_returns_empty_degraded(
     assert resp.status_code == 200
     data = resp.json()
     assert data["degraded"] == {}
+
+
+@respx.mock
+def test_admin_quotas_http_503_propagates_degraded_with_zero_fanout(
+    as_owner: TestClient,
+    owner: User,
+    db: Session,
+    monkeypatch,
+):
+    """End-to-end: real PulsarrClient fails fast on bulk 503 with zero per-user fan-out."""
+    owner.pulsarr_user_id = "1"
+    u1 = User(
+        plex_uuid="uuid-e2e-q1",
+        plex_user_id="201",
+        username="dana",
+        role=Role.USER,
+        pulsarr_user_id="2",
+    )
+    u2 = User(
+        plex_uuid="uuid-e2e-q2",
+        plex_user_id="202",
+        username="evan",
+        role=Role.USER,
+        pulsarr_user_id="3",
+    )
+    db.add(owner)
+    db.add(u1)
+    db.add(u2)
+    db.commit()
+
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test:3003")
+    monkeypatch.setattr(pulsarr, "api_key", "pulsarr-key")
+
+    bulk_route = respx.post("http://pulsarr.test:3003/v1/quota/users/status/bulk").respond(
+        status_code=503,
+        text="upstream unavailable",
+    )
+    status_route = respx.get(url__regex=r"http://pulsarr\.test:3003/v1/quota/users/\d+/status").respond(
+        status_code=503,
+    )
+    held_route = respx.get(
+        url__regex=r"http://pulsarr\.test:3003/v1/quota/users/\d+/pending-held-count"
+    ).respond(status_code=503)
+
+    resp = as_owner.get("/api/admin/quotas")
+    assert resp.status_code == 200
+    data = resp.json()
+
+    assert data["configured"] is True
+    assert "pulsarr" in data["degraded"]
+    assert "503" in data["degraded"]["pulsarr"]
+    assert bulk_route.call_count == 1
+    assert status_route.call_count == 0
+    assert held_route.call_count == 0
 
 
 # ---------------------------------------------------------------------------
@@ -399,6 +454,64 @@ def test_requests_me_returns_degraded_when_upstreams_fail(
     assert "radarr" in data["degraded"]
     assert "plex_discover" in data["degraded"]
     assert "pulsarr" in data["degraded"]
+
+
+@respx.mock
+def test_requests_me_pulsarr_http_503_propagates_degraded_end_to_end(
+    as_viewer: TestClient,
+    viewer: User,
+    db: Session,
+    monkeypatch,
+):
+    """End-to-end: real PulsarrClient.get_user_limit_summary raises on 503 and populates degraded['pulsarr']."""
+    viewer.plex_token_encrypted = encrypt_token("viewer-plex-token")
+    viewer.pulsarr_user_id = "42"
+    db.add(viewer)
+    db.commit()
+
+    media_requests._availability_index_cache.clear()
+
+    monkeypatch.setattr(radarr, "base_url", "")
+    monkeypatch.setattr(radarr, "api_key", "")
+    monkeypatch.setattr(sonarr, "base_url", "")
+    monkeypatch.setattr(sonarr, "api_key", "")
+    monkeypatch.setattr(qbittorrent, "base_url", "")
+    monkeypatch.setattr(plex, "base_url", "")
+    monkeypatch.setattr(plex, "token", "")
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test:3003")
+    monkeypatch.setattr(pulsarr, "api_key", "pulsarr-key")
+    monkeypatch.setattr(plex_discover, "get_watchlist", AsyncMock(return_value=[]))
+
+    movie_route = respx.get(
+        "http://pulsarr.test:3003/v1/quota/users/42/status",
+        params={"contentType": "movie"},
+    ).respond(status_code=503, text="service unavailable")
+    show_route = respx.get(
+        "http://pulsarr.test:3003/v1/quota/users/42/status",
+        params={"contentType": "show"},
+    ).respond(status_code=503, text="service unavailable")
+    held_route = respx.get("http://pulsarr.test:3003/v1/quota/users/42/pending-held-count").respond(
+        status_code=503, text="service unavailable"
+    )
+    wl_route = respx.get("http://pulsarr.test:3003/v1/users/42/watchlist").respond(
+        status_code=503, text="service unavailable"
+    )
+
+    resp = as_viewer.get("/api/requests/me")
+    assert resp.status_code == 200
+    data = resp.json()
+
+    assert data["quota"] is None
+    assert "pulsarr" in data["degraded"]
+    assert "503" in data["degraded"]["pulsarr"]
+    # Circuit breaker opens after 3 consecutive 503s, short-circuiting the 4th sub-call.
+    total_calls = (
+        movie_route.call_count
+        + show_route.call_count
+        + held_route.call_count
+        + wl_route.call_count
+    )
+    assert total_calls == 3
 
 
 def test_requests_search_returns_degraded_on_plex_discover_failure(

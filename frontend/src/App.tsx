@@ -87,6 +87,16 @@ export function prefetchRouteChunk(
   return loader().catch(() => undefined);
 }
 
+export function shouldHoldOfflineSession(
+  user: unknown,
+  offline: boolean,
+  pathname: string,
+  signedInHint: boolean = hasSignedInHint(),
+): boolean {
+  if (user || !offline || !signedInHint) return false;
+  return pathname !== "/guides" && !pathname.startsWith("/guides/");
+}
+
 function SignedOutLoginGate() {
   const location = useLocation();
 
@@ -119,7 +129,7 @@ function RouteFallback() {
 
 export default function App() {
   const { t } = useTranslation();
-  const { user, loading } = useAuth();
+  const { user, loading, offline } = useAuth();
   const location = useLocation();
   const onChat = location.pathname === "/";
   const [hasVisitedChat, setHasVisitedChat] = useState(
@@ -146,7 +156,9 @@ export default function App() {
     }
   }, [user, onChat]);
 
-  if (loading) {
+  const holdingOfflineSession = shouldHoldOfflineSession(user, offline, location.pathname);
+
+  if (loading || holdingOfflineSession) {
     // Same mark, size and place as the launch image and the boot screen in
     // index.html, so starting the app reads as one continuous picture. The
     // spinner hangs below it without moving it off centre.
@@ -155,8 +167,12 @@ export default function App() {
         <OfflineBanner />
         <div role="status" aria-live="polite" className="relative flex h-full items-center justify-center bg-canvas">
           <BrandMark size={72} />
-          <Spinner className="absolute left-1/2 top-[calc(50%+68px)] h-5 w-5 -translate-x-1/2 text-label-3" />
-          <span className="sr-only">{t("common.loading", { defaultValue: "Loading…" })}</span>
+          {loading && (
+            <>
+              <Spinner className="absolute left-1/2 top-[calc(50%+68px)] h-5 w-5 -translate-x-1/2 text-label-3" />
+              <span className="sr-only">{t("common.loading", { defaultValue: "Loading…" })}</span>
+            </>
+          )}
         </div>
       </>
     );

@@ -483,14 +483,18 @@ def _fmt(text: str, **values: Any) -> str:
     return text.format(**values)
 
 
+def _has_subscriptions(session: Session, user_id: int) -> bool:
+    return (
+        session.exec(
+            select(PushSubscription.id).where(PushSubscription.user_id == user_id)
+        ).first()
+        is not None
+    )
+
+
 def has_subscriptions(user_id: int) -> bool:
     with Session(engine) as session:
-        return (
-            session.exec(
-                select(PushSubscription.id).where(PushSubscription.user_id == user_id)
-            ).first()
-            is not None
-        )
+        return _has_subscriptions(session, user_id)
 
 
 async def notify_test(user_id: int) -> int:
@@ -521,14 +525,14 @@ async def notify_subtitles(
     subtitles.push_scope. The tag is per request (or batch), so a later message
     about the same request replaces the earlier one on the device.
     """
-    if not has_subscriptions(user_id):
-        return
-    with Session(engine) as session:
-        copy = _copy(session, user_id)
     key = {"completed": "subs", "redo": "subs_redo", "partial": "subs_partial",
            "failed": "subs_failed", "progress": "subs_progress"}.get(kind)
     if key is None:
         return
+    with Session(engine) as session:
+        if not _has_subscriptions(session, user_id):
+            return
+        copy = _copy(session, user_id)
     title_key = f"{key}_title" if f"{key}_title" in copy else "subs_title"
     body = _fmt(copy[f"{key}_body"], title=title, scope=scope, done=str(done), total=str(total))
     await notify_user(user_id, copy[title_key], body, "/subtitles", f"subs-{request_id}")

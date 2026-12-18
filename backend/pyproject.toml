@@ -36,7 +36,7 @@ line-length = 100
 target-version = "py311"
 
 [tool.ruff.lint]
-select = ["UP", "FURB162", "FURB167"]
+select = ["F401", "UP", "FURB162", "FURB167"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

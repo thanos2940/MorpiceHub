@@ -15,10 +15,12 @@ Two properties hold across every viewer declaration here:
 from __future__ import annotations
 
 from app.integrations.arr import radarr, sonarr
+from app.integrations.downloads import download_monitoring_configured
 from app.integrations.maintainerr import maintainerr
 from app.integrations.omnisub import omnisub
+from app.integrations.plex import plex
 from app.integrations.pulsarr import pulsarr
-from app.integrations.qbittorrent import qbittorrent
+from app.integrations.tautulli import tautulli
 from app.models import Role, User
 
 VIEWER_WRITE_TOOLS = {
@@ -520,8 +522,19 @@ _PULSARR_TOOLS = frozenset({
     "get_my_requests",
     "admin_get_pulsarr_approvals",
     "admin_review_pulsarr_approval",
+    "admin_get_all_quotas",
 })
-_QBITTORRENT_TOOLS = frozenset({"get_download_status"})
+_DOWNLOAD_TOOLS = frozenset({"get_download_status", "admin_fix_stuck_download"})
+_TAUTULLI_TOOLS = frozenset({
+    "get_my_playback",
+    "get_my_playback_history",
+    "get_server_load",
+    "admin_get_live_sessions",
+})
+_PLEX_TOOLS = frozenset({
+    "get_media_tracks",
+    "get_playback_logs",
+})
 _REQUEST_TOOLS = frozenset({"request_media", "download_media"})
 
 
@@ -532,7 +545,11 @@ def _is_tool_available(name: str, *, is_admin: bool, can_request: bool) -> bool:
         return False
     if name in _PULSARR_TOOLS and not pulsarr.configured:
         return False
-    if name in _QBITTORRENT_TOOLS and not qbittorrent.configured:
+    if name in _DOWNLOAD_TOOLS and not download_monitoring_configured():
+        return False
+    if name in _TAUTULLI_TOOLS and not tautulli.configured:
+        return False
+    if name in _PLEX_TOOLS and not plex.configured:
         return False
     if name == "download_media" and not (radarr.configured or sonarr.configured):
         return False

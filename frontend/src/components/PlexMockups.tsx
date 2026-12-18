@@ -68,10 +68,6 @@ export function getSceneGroup(scene: PlexSceneId): GuideId {
   return SCENE_GROUP_MAP[scene];
 }
 
-export function warmMockupScenes(guideId: GuideId): void {
-  void SCENE_LOADERS[guideId]().catch(() => {});
-}
-
 export function MockupFallback() {
   const { t } = useTranslation();
 

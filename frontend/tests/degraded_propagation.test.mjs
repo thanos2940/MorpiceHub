@@ -41,3 +41,29 @@ test("frontend pages and types propagate degraded state consistently", () => {
   assert.match(widgetsSrc, /widget\.degraded/);
   assert.match(widgetsSrc, /hasDegraded/);
 });
+
+test("Requests renders EmptyState below degraded warning and in degraded empty Leaving Soon", () => {
+  const requestsSrc = readFileSync(path.join(SRC_DIR, "pages/Requests.tsx"), "utf8");
+
+  // Keeps the amber InlineErrorBanner for partial degradation on the main requests list
+  assert.match(
+    requestsSrc,
+    /!loadFailed && hasRequestsDegraded && \(\s*<InlineErrorBanner[\s\S]*?requests\.degradedWarning[\s\S]*?\/>/,
+  );
+
+  // Does not suppress EmptyState with a null branch when requests are empty during partial degradation
+  assert.doesNotMatch(
+    requestsSrc,
+    /hasRequestsDegraded\s*&&\s*requests\.length\s*===\s*0\s*\?\s*null\s*:/,
+  );
+
+  // Degraded empty Leaving Soon branch renders an amber EmptyState with retry and All tab recovery actions
+  assert.match(
+    requestsSrc,
+    /\)\s*:\s*hasLeavingDegraded\s*\?\s*\(\s*<EmptyState\s+tone="amber"[\s\S]*?<AlertIcon[\s\S]*?requests\.leavingDegradedWarning[\s\S]*?fetchLeavingSoon\(true\)[\s\S]*?selectTab\("all"\)[\s\S]*?\/>/,
+  );
+  assert.doesNotMatch(
+    requestsSrc,
+    /\)\s*:\s*hasLeavingDegraded\s*\?\s*\(\s*<InlineErrorBanner/,
+  );
+});

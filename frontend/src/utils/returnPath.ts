@@ -72,10 +72,3 @@ export function clearReturnPath(): void {
     /* ignore restricted storage */
   }
 }
-
-/** Read, remove, and validate the stored return path, falling back to `/`. */
-export function consumeReturnPath(fallback = "/"): string {
-  const valid = peekReturnPath();
-  clearReturnPath();
-  return valid ?? fallback;
-}

@@ -3,6 +3,37 @@ import { initReactI18next } from "react-i18next";
 
 const DEFAULT_OWNER = "Thanos";
 
+export const LOCALE_STORAGE_KEY = "morpice_locale";
+export type SupportedLocale = "el" | "en";
+
+export function readStoredLocale(): SupportedLocale {
+  try {
+    if (typeof localStorage === "undefined") return "el";
+    const stored = localStorage.getItem(LOCALE_STORAGE_KEY);
+    if (stored === "en" || stored === "el") return stored;
+    return "el";
+  } catch {
+    return "el";
+  }
+}
+
+export function persistLocale(lng?: string): void {
+  const normalized: SupportedLocale | null =
+    lng === "en" || lng?.startsWith("en-")
+      ? "en"
+      : lng === "el" || lng?.startsWith("el-")
+        ? "el"
+        : null;
+  if (!normalized) return;
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(LOCALE_STORAGE_KEY, normalized);
+    }
+  } catch {
+    // Private mode or blocked storage — fall back to in-memory locale only.
+  }
+}
+
 const META_DESCRIPTION = {
   el: "Ο κόμβος του Plex server σου — κάνε ερωτήσεις, ζήτησε ταινίες και σειρές, βρες βοήθεια.",
   en: "Your Plex server's hub — ask questions, request content, find help.",
@@ -39,7 +70,6 @@ export const en = {
     chat: "Assistant",
     requests: "Requests",
     subtitles: "Subtitles",
-    status: "Server",
     guides: "Help",
     admin: "Admin",
     account: "Profile",
@@ -52,9 +82,8 @@ export const en = {
     member: "Plex member",
     owner: "Server owner",
     language: "Language",
+    languageSyncFailed: "Changed on this device, but couldn't save to your account right now.",
     ownerTools: "Owner tools",
-    serverStatus: "Server status",
-    serverStatusSub: "Streams, load and downloads",
     adminPanel: "Admin",
     adminPanelSub: "Reports, server health, requests and users",
     app: "App",
@@ -103,6 +132,8 @@ export const en = {
     test: "Send a test notification",
     testSent: "Sent — it should arrive in a moment.",
     failed: "Couldn't turn notifications on. Try again.",
+    disableFailed: "Couldn't turn notifications off. Try again.",
+    testFailed: "Couldn't send a test notification. Try again.",
     promptTitle: "Want a heads-up when it's ready?",
     promptBody: "You'll get a notification the moment it lands on Plex.",
     promptSubsBody: "You'll get a notification when the subtitles are ready.",
@@ -137,10 +168,11 @@ export const en = {
     iosStep1After: "in Safari's toolbar.",
     iosStep2Before: "Choose",
     iosStep2Action: "Add to Home Screen",
-    chromeStep1Before: "Open Chrome's",
-    chromeStep1After: "menu (top right).",
-    chromeStep2Before: "Choose",
-    chromeStep2Action: "Install app",
+    browserStep1: "Open your browser's menu or address bar options.",
+    browserStep2Before: "Choose",
+    browserStep2Action: "Install app",
+    browserStep2Or: "or",
+    browserStep2AltAction: "Add to Home Screen",
     bannerTitle: "Add it to your Home Screen",
     bannerSub: "Opens like an app",
     bannerHow: "How",
@@ -340,7 +372,6 @@ export const en = {
       makeGreekSubtitles: "Make Greek subtitles",
       makeGreekSubtitlesPrompt: "Make Greek subtitles for {{title}}",
       mediaTracksTitle: "Media tracks",
-      videoTrack: "Video",
       audioTracks: "Audio",
       subtitleTracks: "Subtitles",
       noAudioTracks: "No audio tracks reported.",
@@ -466,7 +497,10 @@ export const en = {
       rate_limited_countdown: "You've sent a lot of messages. Try again in {{time}}.",
       cooldown_ready: "You can try again now.",
       generation_stopped: "Response stopped before anything arrived.",
-      conversation_load_failed: "That conversation couldn't be loaded. It's still saved — try again in a moment.",
+      conversation_load_failed_title: "Couldn't load this conversation",
+      conversation_load_failed: "It's still saved — try again in a moment, or start a fresh chat.",
+      conversation_not_found_title: "Conversation unavailable",
+      conversation_not_found: "This conversation is no longer available. It may have been deleted — start a new chat to continue.",
       escalation_failed: "Couldn't prepare the report for the server owner right now. Try again in a moment.",
       unauthorized: "Your session expired. Sign in again to continue.",
       signIn: "Sign in",
@@ -518,27 +552,17 @@ export const en = {
     transcoding: "Transcoding",
     transcodesCount: "{{count}} transcode",
     transcodesCount_other: "{{count}} transcodes",
-    sessionState: {
-      playing: "Playing",
-      paused: "Paused",
-      buffering: "Buffering",
-      stopped: "Stopped",
-      unknown: "Active",
-    },
     askAboutIt: "Ask about this",
     activeTranscoding: "Active transcoding",
     gpuIdle: "0% GPU load",
     throughput: "Outbound throughput",
     normalOps: "Normal operation",
-    fixInTv: "Fix in TV Settings",
     qualityGuide: "Quality Guide",
     watchedPercent: "{{percent}}% watched",
-    downloadsTitle: "Downloads in Progress",
     noDownloads: "No active downloads in progress right now.",
     downloadsUnavailable: "Download telemetry is currently unavailable.",
     downloadsUnavailableServices: "Download telemetry is currently unavailable ({{services}} unreachable).",
     downloadsPartialWarning: "Partial download telemetry: {{services}} unreachable, so some downloads may be missing.",
-    progress: "Progress",
     stateDownloading: "Downloading",
     stateStalled: "Stalled",
     statePaused: "Paused",
@@ -625,11 +649,6 @@ export const en = {
       },
       bannerTitle: "{{count}} download stopped",
     },
-    opsTitle: "Server Operations",
-    opsSubtitle: "Live telemetry, disk capacity, all active streams and download fixes",
-    opsDownloadsSubtitle: "Active and stopped transfers across Radarr, Sonarr and qBittorrent",
-    servicesTitle: "Services",
-    servicesConfiguredCount: "{{configured}} of {{total}} configured",
     integrationState: {
       reachable: "Reachable",
       unreachable: "Unreachable",
@@ -640,7 +659,6 @@ export const en = {
     diskFree: "{{free}} GB free of {{total}} GB",
     diskUsageAria: "Disk {{path}} {{pct}}% used",
     arrHealthTitle: "Arr Health Warnings",
-    arrHealthClean: "Radarr and Sonarr report no health issues.",
     arrHealthUnconfiguredSub: "Health checks run automatically once Radarr or Sonarr is configured.",
     arrHealthErrorFallback: "Could not complete health check.",
     arrServiceBadge: "{{service}}: {{state}}",
@@ -653,11 +671,8 @@ export const en = {
     },
     allStreamsTitle: "Active Streams (All Users)",
     noActiveStreams: "No active streams",
-    noActiveStreamsSub: "Nobody is streaming from Plex right now.",
     askAboutAdminTranscodePrompt: "{{user}} is transcoding “{{title}}”. Why is it transcoding and can it Direct Play?",
     askAboutAdminStreamPrompt: "Inspect {{user}}'s active stream of “{{title}}”.",
-    askDownloadStuckPrompt: "The download for “{{title}}” is stuck. What's wrong and how should we fix it?",
-    askDownloadStatusPrompt: "Check the download progress and health for “{{title}}”.",
   },
   guides: {
     title: "Help & Guides",
@@ -729,10 +744,17 @@ export const en = {
     discordDefaultIssue: "Technical playback difficulty",
     discordDefaultStream: "Stream",
     discordDefaultPlayer: "Player",
+    reportIssuePlaceholder: "Describe what happened (e.g. audio out of sync, buffering, missing subtitles)…",
+    reportIssueHint: "Enter a short description of the issue before sending.",
+    reportDiagnosticsLoading: "Checking active playback…",
+    reportSendFailed: "Could not send your report right now. Please try again.",
+    reportSentTitle: "Report sent",
   },
   admin: {
     title: "Admin",
     tabsAria: "Admin sections",
+    attentionElsewhere: "{{count}} item needs attention in other sections",
+    attentionElsewhere_other: "{{count}} items need attention in other sections",
     groups: {
       inbox: "Inbox",
       liveServer: "Live server",
@@ -893,15 +915,6 @@ export const en = {
       serverStreamsTab: "Server & Streams",
       quotasTab: "Quotas",
       mutationsTab: "Reverts",
-      stuckLabel: "Stuck",
-      stuckCountTag: "{{count}} stuck",
-      stuckCountTag_other: "{{count}} stuck",
-      openEscalationsChip: "{{count}} open report",
-      openEscalationsChip_other: "{{count}} open reports",
-      pendingApprovalsChip: "{{count}} pending approval",
-      pendingApprovalsChip_other: "{{count}} pending approvals",
-      stuckDownloadsChip: "{{count}} stuck download",
-      stuckDownloadsChip_other: "{{count}} stuck downloads",
       blocklistAndResearch: "Blocklist & Re-search",
       resumeTorrent: "Resume torrent",
       blocklistSuccessTitle: "Blocklisted & re-searched",
@@ -988,7 +1001,6 @@ export const en = {
     leavingSoonBlurb: "Unwatched titles scheduled for cleanup. Tap “Keep it” on anything you still plan to watch.",
     leavingEmpty: "Nothing is leaving soon",
     leavingEmptyBlurb: "Nothing is currently scheduled for automatic cleanup on the server.",
-    leavingToday: "Leaves today",
     daysLeftToday: "Leaves today",
     daysLeftOne: "1 day left",
     daysLeft: "{{days}} days left",
@@ -1021,7 +1033,6 @@ export const en = {
     emptyCompletedBlurb: "Media that has finished downloading and is available in Plex will show here.",
     refresh: "Refresh",
     autoSearchFailed: "Failed to search for {{title}}: {{error}}",
-    autoSearchFailedPlain: "Could not start search for {{title}}. Please try again.",
     season: "Season",
     searchNow: "Search Now",
     searchDispatched: "Search Sent",
@@ -1297,7 +1308,6 @@ export const el: typeof en = {
     chat: "Βοηθός",
     requests: "Αιτήματα",
     subtitles: "Υπότιτλοι",
-    status: "Server",
     guides: "Βοήθεια",
     admin: "Διαχείριση",
     account: "Προφίλ",
@@ -1310,9 +1320,8 @@ export const el: typeof en = {
     member: "Μέλος Plex",
     owner: "Ιδιοκτήτης server",
     language: "Γλώσσα",
+    languageSyncFailed: "Άλλαξε σε αυτή τη συσκευή, αλλά δεν αποθηκεύτηκε στον λογαριασμό σου αυτή τη στιγμή.",
     ownerTools: "Εργαλεία ιδιοκτήτη",
-    serverStatus: "Κατάσταση server",
-    serverStatusSub: "Streams, φόρτος και λήψεις",
     adminPanel: "Διαχείριση",
     adminPanelSub: "Αναφορές, server, αιτήματα και χρήστες",
     app: "Εφαρμογή",
@@ -1361,6 +1370,8 @@ export const el: typeof en = {
     test: "Στείλε δοκιμαστική ειδοποίηση",
     testSent: "Στάλθηκε — θα φτάσει σε λίγο.",
     failed: "Δεν ενεργοποιήθηκαν οι ειδοποιήσεις. Δοκίμασε ξανά.",
+    disableFailed: "Δεν απενεργοποιήθηκαν οι ειδοποιήσεις. Δοκίμασε ξανά.",
+    testFailed: "Δεν στάλθηκε η δοκιμαστική ειδοποίηση. Δοκίμασε ξανά.",
     promptTitle: "Να σε ειδοποιήσω όταν είναι έτοιμο;",
     promptBody: "Θα λάβεις ειδοποίηση μόλις μπει στο Plex.",
     promptSubsBody: "Θα λάβεις ειδοποίηση μόλις είναι έτοιμοι οι υπότιτλοι.",
@@ -1395,10 +1406,11 @@ export const el: typeof en = {
     iosStep1After: "στη μπάρα του Safari.",
     iosStep2Before: "Επίλεξε",
     iosStep2Action: "Προσθήκη στην οθόνη αφετηρίας",
-    chromeStep1Before: "Άνοιξε το μενού",
-    chromeStep1After: "του Chrome (πάνω δεξιά).",
-    chromeStep2Before: "Επίλεξε",
-    chromeStep2Action: "Εγκατάσταση εφαρμογής",
+    browserStep1: "Άνοιξε το μενού του browser ή τις επιλογές στη γραμμή διευθύνσεων.",
+    browserStep2Before: "Επίλεξε",
+    browserStep2Action: "Εγκατάσταση εφαρμογής",
+    browserStep2Or: "ή",
+    browserStep2AltAction: "Προσθήκη στην αρχική οθόνη",
     bannerTitle: "Βάλ' το στην αρχική οθόνη",
     bannerSub: "Ανοίγει σαν εφαρμογή",
     bannerHow: "Πώς;",
@@ -1598,7 +1610,6 @@ export const el: typeof en = {
       makeGreekSubtitles: "Φτιάξε ελληνικούς υπότιτλους",
       makeGreekSubtitlesPrompt: "Φτιάξε ελληνικούς υπότιτλους για το {{title}}",
       mediaTracksTitle: "Κομμάτια ήχου & υποτίτλων",
-      videoTrack: "Βίντεο",
       audioTracks: "Ήχος",
       subtitleTracks: "Υπότιτλοι",
       noAudioTracks: "Δεν βρέθηκαν κομμάτια ήχου.",
@@ -1724,7 +1735,10 @@ export const el: typeof en = {
       rate_limited_countdown: "Έστειλες πολλά μηνύματα. Δοκίμασε ξανά σε {{time}}.",
       cooldown_ready: "Μπορείς να δοκιμάσεις ξανά τώρα.",
       generation_stopped: "Η απάντηση σταμάτησε πριν φτάσει κάποιο κείμενο.",
-      conversation_load_failed: "Δεν φόρτωσε αυτή η συζήτηση. Είναι ακόμα αποθηκευμένη — δοκίμασε ξανά σε λίγο.",
+      conversation_load_failed_title: "Δεν φόρτωσε αυτή η συζήτηση",
+      conversation_load_failed: "Είναι ακόμα αποθηκευμένη — δοκίμασε ξανά σε λίγο ή ξεκίνα μια νέα συζήτηση.",
+      conversation_not_found_title: "Η συζήτηση δεν είναι διαθέσιμη",
+      conversation_not_found: "Αυτή η συζήτηση δεν είναι πλέον διαθέσιμη. Μπορεί να έχει διαγραφεί — ξεκίνα μια νέα συζήτηση για να συνεχίσεις.",
       escalation_failed: "Δεν μπόρεσα να ετοιμάσω την αναφορά προς τον διαχειριστή αυτή τη στιγμή. Δοκίμασε ξανά σε λίγο.",
       unauthorized: "Η συνεδρία σου έληξε. Συνδέσου ξανά για να συνεχίσεις.",
       signIn: "Σύνδεση",
@@ -1776,27 +1790,17 @@ export const el: typeof en = {
     transcoding: "Transcoding",
     transcodesCount: "{{count}} μετατροπή",
     transcodesCount_other: "{{count}} μετατροπές",
-    sessionState: {
-      playing: "Αναπαραγωγή",
-      paused: "Σε παύση",
-      buffering: "Φόρτωση",
-      stopped: "Σταματημένο",
-      unknown: "Ενεργή",
-    },
     askAboutIt: "Ρώτα γι' αυτό",
     activeTranscoding: "Ενεργή μετατροπή",
     gpuIdle: "0% φόρτος GPU",
     throughput: "Ρυθμός εξόδου",
     normalOps: "Ομαλή λειτουργία",
-    fixInTv: "Πώς να το διορθώσεις",
     qualityGuide: "Οδηγός Ποιότητας",
     watchedPercent: "Έχεις δει το {{percent}}%",
-    downloadsTitle: "Λήψεις σε εξέλιξη",
     noDownloads: "Δεν υπάρχουν ενεργές λήψεις αυτή τη στιγμή.",
     downloadsUnavailable: "Η τηλεμετρία λήψεων δεν είναι διαθέσιμη αυτή τη στιγμή.",
     downloadsUnavailableServices: "Η τηλεμετρία λήψεων δεν είναι διαθέσιμη αυτή τη στιγμή ({{services}} εκτός σύνδεσης).",
     downloadsPartialWarning: "Μερική τηλεμετρία λήψεων: {{services}} εκτός σύνδεσης, οπότε ενδέχεται να λείπουν κάποιες λήψεις.",
-    progress: "Πρόοδος",
     stateDownloading: "Λήψη",
     stateStalled: "Στάσιμη",
     statePaused: "Σε παύση",
@@ -1883,11 +1887,6 @@ export const el: typeof en = {
       },
       bannerTitle: "{{count}} λήψη σταμάτησε",
     },
-    opsTitle: "Λειτουργία Διακομιστή",
-    opsSubtitle: "Ζωντανή τηλεμετρία, χώρος δίσκων, όλες οι προβολές και διορθώσεις λήψεων",
-    opsDownloadsSubtitle: "Ενεργές και σταματημένες μεταφορές σε Radarr, Sonarr και qBittorrent",
-    servicesTitle: "Υπηρεσίες",
-    servicesConfiguredCount: "{{configured}} από {{total}} ρυθμισμένες",
     integrationState: {
       reachable: "Προσβάσιμο",
       unreachable: "Μη προσβάσιμο",
@@ -1898,7 +1897,6 @@ export const el: typeof en = {
     diskFree: "{{free}} GB ελεύθερα από {{total}} GB",
     diskUsageAria: "Δίσκος {{path}} {{pct}}% σε χρήση",
     arrHealthTitle: "Ειδοποιήσεις Radarr / Sonarr",
-    arrHealthClean: "Radarr και Sonarr λειτουργούν χωρίς σφάλματα.",
     arrHealthUnconfiguredSub: "Οι έλεγχοι υγείας εκτελούνται αυτόματα μόλις ρυθμιστούν το Radarr ή το Sonarr.",
     arrHealthErrorFallback: "Ο έλεγχος υγείας απέτυχε.",
     arrServiceBadge: "{{service}}: {{state}}",
@@ -1911,11 +1909,8 @@ export const el: typeof en = {
     },
     allStreamsTitle: "Ενεργές Προβολές (Όλοι οι Χρήστες)",
     noActiveStreams: "Καμία ενεργή προβολή",
-    noActiveStreamsSub: "Κανείς δεν βλέπει Plex αυτή τη στιγμή.",
     askAboutAdminTranscodePrompt: "Ο/Η {{user}} κάνει transcoding στο «{{title}}». Γιατί μετατρέπεται και πώς παίζει Direct Play;",
     askAboutAdminStreamPrompt: "Έλεγξε την ενεργή προβολή του/της {{user}} στο «{{title}}».",
-    askDownloadStuckPrompt: "Η λήψη για το «{{title}}» έχει κολλήσει. Τι φταίει και πώς το διορθώνουμε;",
-    askDownloadStatusPrompt: "Έλεγξε την πρόοδο και κατάσταση λήψης για το «{{title}}».",
   },
   guides: {
     title: "Βοήθεια & Οδηγοί",
@@ -1987,10 +1982,17 @@ export const el: typeof en = {
     discordDefaultIssue: "Τεχνικό πρόβλημα αναπαραγωγής",
     discordDefaultStream: "Προβολή",
     discordDefaultPlayer: "Συσκευή αναπαραγωγής",
+    reportIssuePlaceholder: "Περίγραψε τι συνέβη (π.χ. ήχος εκτός συγχρονισμού, κολλήματα, υπότιτλοι)…",
+    reportIssueHint: "Γράψε μια σύντομη περιγραφή του προβλήματος πριν την αποστολή.",
+    reportDiagnosticsLoading: "Έλεγχος ενεργής αναπαραγωγής…",
+    reportSendFailed: "Δεν ήταν δυνατή η αποστολή της αναφοράς αυτή τη στιγμή. Δοκίμασε ξανά.",
+    reportSentTitle: "Η αναφορά στάλθηκε",
   },
   admin: {
     title: "Διαχείριση",
     tabsAria: "Ενότητες διαχείρισης",
+    attentionElsewhere: "{{count}} εκκρεμότητα σε άλλες ενότητες",
+    attentionElsewhere_other: "{{count}} εκκρεμότητες σε άλλες ενότητες",
     groups: {
       inbox: "Εισερχόμενα",
       liveServer: "Ζωντανός server",
@@ -2151,15 +2153,6 @@ export const el: typeof en = {
       serverStreamsTab: "Server & Προβολές",
       quotasTab: "Όρια",
       mutationsTab: "Αλλαγές",
-      stuckLabel: "Κολλημένες",
-      stuckCountTag: "{{count}} κολλημένη",
-      stuckCountTag_other: "{{count}} κολλημένες",
-      openEscalationsChip: "{{count}} ανοιχτή αναφορά",
-      openEscalationsChip_other: "{{count}} ανοιχτές αναφορές",
-      pendingApprovalsChip: "{{count}} προς έγκριση",
-      pendingApprovalsChip_other: "{{count}} προς έγκριση",
-      stuckDownloadsChip: "{{count}} κολλημένη λήψη",
-      stuckDownloadsChip_other: "{{count}} κολλημένες λήψεις",
       blocklistAndResearch: "Blocklist & Νέα αναζήτηση",
       resumeTorrent: "Συνέχιση torrent",
       blocklistSuccessTitle: "Αποκλείστηκε & έγινε νέα αναζήτηση",
@@ -2246,7 +2239,6 @@ export const el: typeof en = {
     leavingSoonBlurb: "Τίτλοι που προγραμματίστηκαν για εκκαθάριση. Πάτα «Κράτησέ το» αν θέλεις να μείνει στον server.",
     leavingEmpty: "Τίποτα δεν φεύγει σύντομα",
     leavingEmptyBlurb: "Δεν υπάρχει κάποιος τίτλος προγραμματισμένος για αυτόματη αφαίρεση αυτή τη στιγμή.",
-    leavingToday: "Διαγράφεται σήμερα",
     daysLeftToday: "Φεύγει σήμερα",
     daysLeftOne: "Μένει 1 μέρα",
     daysLeft: "Μένουν {{days}} μέρες",
@@ -2279,7 +2271,6 @@ export const el: typeof en = {
     emptyCompletedBlurb: "Ταινίες και σειρές που ολοκληρώθηκαν και είναι έτοιμες για προβολή στο Plex.",
     refresh: "Ανανέωση",
     autoSearchFailed: "Αποτυχία αναζήτησης για το «{{title}}»: {{error}}",
-    autoSearchFailedPlain: "Δεν ήταν δυνατή η αναζήτηση για το «{{title}}». Δοκίμασε ξανά.",
     season: "Σεζόν",
     searchNow: "Αναζήτηση τώρα",
     searchDispatched: "Στάλθηκε",
@@ -2559,11 +2550,14 @@ declare module "i18next" {
   }
 }
 
-i18n.on("languageChanged", syncDocumentLang);
+i18n.on("languageChanged", (lng) => {
+  syncDocumentLang(lng);
+  persistLocale(lng);
+});
 
 void i18n.use(initReactI18next).init({
   resources: { en: { translation: en }, el: { translation: el } },
-  lng: "el",
+  lng: readStoredLocale(),
   fallbackLng: "en",
   interpolation: {
     escapeValue: false,

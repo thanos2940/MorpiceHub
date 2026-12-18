@@ -19,7 +19,6 @@ Verifies:
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import sqlite3
 import time
@@ -939,3 +938,859 @@ def test_request_audit_index_migration_and_explain_query_plan(tmp_path, monkeypa
         )
 
     test_engine.dispose()
+
+
+def _install_counted_upstreams(
+    monkeypatch,
+    *,
+    delay: float = 0.0,
+    downloads: list[dict] | None = None,
+    radarr_movies: list[dict] | None = None,
+    radarr_queue: list[dict] | None = None,
+    radarr_tags: set[int] | None = None,
+    sonarr_series: list[dict] | None = None,
+    sonarr_queue: list[dict] | None = None,
+    sonarr_tags: set[int] | None = None,
+    watchlist: list[dict] | None = None,
+    limit_summary: dict | None = None,
+) -> dict[str, int]:
+    """Patch all live upstream clients used by get_my_requests and record call counts."""
+    counts = {
+        "downloads": 0,
+        "radarr_queue": 0,
+        "radarr_tags": 0,
+        "sonarr_queue": 0,
+        "sonarr_tags": 0,
+        "watchlist": 0,
+        "pulsarr_quota": 0,
+        "radarr_library": 0,
+        "sonarr_library": 0,
+    }
+
+    async def fake_downloads(_user):
+        counts["downloads"] += 1
+        if delay:
+            await asyncio.sleep(delay)
+        return {"available": True, "downloads": list(downloads or [])}
+
+    async def fake_radarr_library():
+        counts["radarr_library"] += 1
+        return list(radarr_movies or [])
+
+    async def fake_radarr_queue():
+        counts["radarr_queue"] += 1
+        if delay:
+            await asyncio.sleep(delay)
+        return list(radarr_queue or [])
+
+    async def fake_radarr_tags(_username: str):
+        counts["radarr_tags"] += 1
+        if delay:
+            await asyncio.sleep(delay)
+        return set(radarr_tags or set())
+
+    async def fake_sonarr_library():
+        counts["sonarr_library"] += 1
+        return list(sonarr_series or [])
+
+    async def fake_sonarr_queue():
+        counts["sonarr_queue"] += 1
+        if delay:
+            await asyncio.sleep(delay)
+        return list(sonarr_queue or [])
+
+    async def fake_sonarr_tags(_username: str):
+        counts["sonarr_tags"] += 1
+        if delay:
+            await asyncio.sleep(delay)
+        return set(sonarr_tags or set())
+
+    async def fake_watchlist(_token: str):
+        counts["watchlist"] += 1
+        if delay:
+            await asyncio.sleep(delay)
+        return list(watchlist or [])
+
+    async def fake_quota(_pid: str):
+        counts["pulsarr_quota"] += 1
+        if delay:
+            await asyncio.sleep(delay)
+        return limit_summary if limit_summary is not None else {
+            "movie": {"used": 1, "limit": 5, "exceeded": False},
+            "show": {"used": 0, "limit": 5, "exceeded": False},
+            "pending_items": [],
+        }
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(pulsarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(plex), "configured", property(lambda self: False))
+    monkeypatch.setattr(requests_router, "get_filtered_download_telemetry", fake_downloads)
+    monkeypatch.setattr(radarr, "get_library_movies", fake_radarr_library)
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+    monkeypatch.setattr(sonarr, "get_library_series", fake_sonarr_library)
+    monkeypatch.setattr(sonarr, "get_queue", fake_sonarr_queue)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_sonarr_tags)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", fake_quota)
+
+    return counts
+
+
+def test_offset_gt_0_terminal_page_skips_all_live_upstream_fanout(
+    client: TestClient, perf_user: User, db: Session, monkeypatch
+):
+    """offset > 0 page with only completed/cancelled/rejected movies makes zero live
+    upstream calls while preserving availability metadata and response contract.
+    """
+    requests_router.build_availability_index.cache_clear()
+    base_time = datetime(2026, 2, 1, tzinfo=UTC)
+
+    # 50 newer rows (page 1) + 5 older terminal rows (page 2, offset=50)
+    older_specs = [
+        ("Older Completed Movie", "movie", "completed"),
+        ("Older Cancelled Movie", "movie", "cancelled"),
+        ("Older Rejected Movie", "movie", "rejected"),
+        ("Older Cancelled Show", "show", "cancelled"),
+        ("Older Rejected Show", "show", "rejected"),
+    ]
+    for idx, (title, media_type, result) in enumerate(older_specs):
+        db.add(
+            RequestAudit(
+                user_id=perf_user.id,
+                media_type=media_type,
+                title=title,
+                external_id=f"rk-term-{idx}",
+                backend="pulsarr",
+                result=result,
+                detail=json.dumps({"year": 2022, "tmdb_id": 81000 + idx}),
+                created_at=base_time + timedelta(minutes=idx),
+            )
+        )
+    for idx in range(50):
+        db.add(
+            RequestAudit(
+                user_id=perf_user.id,
+                media_type="movie",
+                title=f"Page One Film {idx:02d}",
+                external_id=f"rk-p1-{idx}",
+                backend="pulsarr",
+                result="completed",
+                created_at=base_time + timedelta(hours=1, minutes=idx),
+            )
+        )
+    db.commit()
+
+    counts = _install_counted_upstreams(
+        monkeypatch,
+        radarr_movies=[
+            {
+                "id": 4001,
+                "title": "Older Completed Movie",
+                "year": 2022,
+                "tmdbId": 81000,
+                "hasFile": True,
+                "monitored": True,
+                "images": [{"coverType": "poster", "remoteUrl": "https://img.example/older.jpg"}],
+            }
+        ],
+    )
+
+    client.cookies.set(COOKIE_NAME, issue_session(perf_user.id))
+
+    # Page 2 (offset=50): all rows are terminal -> zero live upstream calls
+    resp_p2 = client.get("/api/requests/me?limit=50&offset=50")
+    assert resp_p2.status_code == 200
+    body2 = resp_p2.json()
+    assert set(body2.keys()) == {"requests", "quota", "has_more", "degraded"}
+    assert body2["quota"] is None
+    assert body2["has_more"] is False
+    assert len(body2["requests"]) == 5
+
+    assert counts["downloads"] == 0
+    assert counts["radarr_queue"] == 0
+    assert counts["radarr_tags"] == 0
+    assert counts["sonarr_queue"] == 0
+    assert counts["sonarr_tags"] == 0
+    assert counts["watchlist"] == 0
+    assert counts["pulsarr_quota"] == 0
+    # Availability index was still fetched for library metadata/posters
+    assert counts["radarr_library"] == 1
+    assert counts["sonarr_library"] == 1
+
+    by_title = {r["title"]: r for r in body2["requests"]}
+    completed_row = by_title["Older Completed Movie"]
+    assert completed_row["status"] == "completed"
+    assert completed_row["has_file"] is True
+    assert completed_row["in_library"] is True
+    assert completed_row["monitored"] is True
+    assert completed_row["poster"] == "https://img.example/older.jpg"
+    assert by_title["Older Cancelled Movie"]["status"] == "cancelled"
+    assert by_title["Older Rejected Movie"]["status"] == "cancelled"
+    assert by_title["Older Cancelled Show"]["status"] == "cancelled"
+    assert by_title["Older Rejected Show"]["status"] == "cancelled"
+
+    # Page 1 (offset=0) still runs the full concurrent fan-out
+    resp_p1 = client.get("/api/requests/me?limit=50&offset=0")
+    assert resp_p1.status_code == 200
+    body1 = resp_p1.json()
+    assert body1["quota"] is not None
+    assert body1["has_more"] is True
+    assert counts["downloads"] == 1
+    assert counts["radarr_queue"] == 1
+    assert counts["radarr_tags"] == 1
+    assert counts["sonarr_queue"] == 1
+    assert counts["sonarr_tags"] == 1
+    assert counts["watchlist"] == 1
+    assert counts["pulsarr_quota"] == 1
+
+
+def test_offset_gt_0_mixed_movie_page_fetches_only_needed_services(
+    client: TestClient, perf_user: User, db: Session, monkeypatch
+):
+    """offset > 0 page containing a submitted movie still reports downloading, stuck,
+    and held statuses while skipping Plex Discover watchlist and Sonarr queue/tags.
+    """
+    requests_router.build_availability_index.cache_clear()
+    base_time = datetime(2026, 2, 2, tzinfo=UTC)
+
+    # Older page (offset=50): 1 completed movie + 3 submitted movies (downloading, stuck, held)
+    older_rows = [
+        ("Old Completed Film", "completed", "rk-old-done"),
+        ("Old Active Download Film", "submitted", "rk-old-dl"),
+        ("Old Stuck Queue Film", "submitted", "rk-old-stuck"),
+        ("Old Held Quota Film", "submitted", "rk-old-held"),
+    ]
+    for idx, (title, result, rk) in enumerate(older_rows):
+        db.add(
+            RequestAudit(
+                user_id=perf_user.id,
+                media_type="movie",
+                title=title,
+                external_id=rk,
+                backend="pulsarr",
+                result=result,
+                created_at=base_time + timedelta(minutes=idx),
+            )
+        )
+    for idx in range(50):
+        db.add(
+            RequestAudit(
+                user_id=perf_user.id,
+                media_type="movie",
+                title=f"Recent Film {idx:02d}",
+                external_id=f"rk-rec-{idx}",
+                backend="pulsarr",
+                result="completed",
+                created_at=base_time + timedelta(hours=1, minutes=idx),
+            )
+        )
+    db.commit()
+
+    counts = _install_counted_upstreams(
+        monkeypatch,
+        downloads=[
+            {
+                "hash": "h-dl-1",
+                "name": "Old Active Download Film",
+                "clean_title": "Old Active Download Film",
+                "media_type": "movie",
+                "progress": 64.5,
+                "download_speed_human": "12 MB/s",
+                "eta_human": "2m",
+                "stuck": False,
+            }
+        ],
+        radarr_tags={42},
+        radarr_queue=[
+            {
+                "id": 901,
+                "title": "Old Stuck Queue Film",
+                "status": "warning",
+                "trackedDownloadStatus": "warning",
+                "trackedDownloadState": "importPending",
+                "statusMessages": [{"title": "Manual import required", "messages": ["Quality mismatch"]}],
+                "size": 1000,
+                "sizeleft": 0,
+                "movie": {"title": "Old Stuck Queue Film", "tags": [42]},
+            }
+        ],
+        limit_summary={
+            "movie": {"used": 5, "limit": 5, "exceeded": True},
+            "show": {"used": 0, "limit": 5, "exceeded": False},
+            "pending_items": [
+                {"rating_key": "rk-old-held", "title": "Old Held Quota Film", "status": "quota_exceeded"}
+            ],
+        },
+    )
+
+    client.cookies.set(COOKIE_NAME, issue_session(perf_user.id))
+
+    resp = client.get("/api/requests/me?limit=50&offset=50")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert set(body.keys()) == {"requests", "quota", "has_more", "degraded"}
+
+    # Only movie-relevant live services were called; watchlist and Sonarr were skipped
+    assert counts["downloads"] == 1
+    assert counts["radarr_queue"] == 1
+    assert counts["radarr_tags"] == 1
+    assert counts["pulsarr_quota"] == 1
+    assert counts["watchlist"] == 0
+    assert counts["sonarr_queue"] == 0
+    assert counts["sonarr_tags"] == 0
+
+    by_title = {r["title"]: r for r in body["requests"]}
+    assert by_title["Old Completed Film"]["status"] == "completed"
+    assert by_title["Old Active Download Film"]["status"] == "downloading"
+    assert by_title["Old Active Download Film"]["progress"] == 64.5
+    assert by_title["Old Stuck Queue Film"]["status"] == "stuck"
+    assert by_title["Old Held Quota Film"]["status"] == "queued"
+    assert by_title["Old Held Quota Film"]["held_reason"] == "quota_exceeded"
+
+
+def test_offset_gt_0_completed_tv_show_checks_downloads_and_sonarr_without_radarr_or_quota(
+    client: TestClient, perf_user: User, db: Session, monkeypatch
+):
+    """Non-cancelled TV shows (even result='completed') still check downloads and Sonarr
+    on offset > 0 pages for partial TV show accuracy, while skipping Radarr, watchlist,
+    and Pulsarr quota.
+    """
+    requests_router.build_availability_index.cache_clear()
+    base_time = datetime(2026, 2, 3, tzinfo=UTC)
+
+    db.add(
+        RequestAudit(
+            user_id=perf_user.id,
+            media_type="show",
+            title="Ongoing Series",
+            external_id="rk-show-1",
+            backend="pulsarr",
+            result="completed",
+            created_at=base_time,
+        )
+    )
+    for idx in range(50):
+        db.add(
+            RequestAudit(
+                user_id=perf_user.id,
+                media_type="movie",
+                title=f"Newer Movie {idx:02d}",
+                external_id=f"rk-nm-{idx}",
+                backend="pulsarr",
+                result="completed",
+                created_at=base_time + timedelta(hours=1, minutes=idx),
+            )
+        )
+    db.commit()
+
+    counts = _install_counted_upstreams(
+        monkeypatch,
+        sonarr_tags={77},
+        sonarr_queue=[
+            {
+                "id": 501,
+                "title": "Ongoing Series S02E01",
+                "status": "downloading",
+                "size": 1000,
+                "sizeleft": 400,
+                "series": {"title": "Ongoing Series", "tags": [77]},
+            }
+        ],
+    )
+
+    client.cookies.set(COOKIE_NAME, issue_session(perf_user.id))
+
+    resp = client.get("/api/requests/me?limit=50&offset=50")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["quota"] is None
+    assert len(body["requests"]) == 1
+    assert body["requests"][0]["title"] == "Ongoing Series"
+    assert body["requests"][0]["status"] == "downloading"
+
+    assert counts["downloads"] == 1
+    assert counts["sonarr_queue"] == 1
+    assert counts["sonarr_tags"] == 1
+    assert counts["radarr_queue"] == 0
+    assert counts["radarr_tags"] == 0
+    assert counts["watchlist"] == 0
+    assert counts["pulsarr_quota"] == 0
+
+
+@pytest.mark.asyncio
+async def test_offset_gt_0_terminal_page_avoids_upstream_latency(
+    perf_user: User, db: Session, monkeypatch
+):
+    """Under simulated 120ms upstream delays, a warm offset > 0 terminal page completes
+    without waiting on live upstream services and is significantly faster than offset == 0.
+    """
+    requests_router.build_availability_index.cache_clear()
+    base_time = datetime(2026, 2, 4, tzinfo=UTC)
+    for idx in range(60):
+        db.add(
+            RequestAudit(
+                user_id=perf_user.id,
+                media_type="movie",
+                title=f"Latency Movie {idx:02d}",
+                external_id=f"rk-lat-{idx}",
+                backend="pulsarr",
+                result="completed",
+                created_at=base_time + timedelta(minutes=idx),
+            )
+        )
+    db.commit()
+
+    delay = 0.12
+    counts = _install_counted_upstreams(monkeypatch, delay=delay)
+
+    # Page 1 warms the availability index and pays the simulated upstream delay
+    t0 = time.monotonic()
+    p1 = await requests_router.get_my_requests(limit=50, offset=0, user=perf_user)
+    p1_elapsed = time.monotonic() - t0
+    assert len(p1["requests"]) == 50
+    assert p1_elapsed >= delay * 0.8
+
+    # Reset counters and measure Page 2 (offset=50, all terminal movies)
+    for k in counts:
+        counts[k] = 0
+
+    t1 = time.monotonic()
+    p2 = await requests_router.get_my_requests(limit=50, offset=50, user=perf_user)
+    p2_elapsed = time.monotonic() - t1
+
+    assert len(p2["requests"]) == 10
+    assert p2["quota"] is None
+    assert p2_elapsed < delay * 0.5, (
+        f"Expected terminal offset > 0 page to avoid {delay:.2f}s upstream delay, "
+        f"took {p2_elapsed:.3f}s (page 1 took {p1_elapsed:.3f}s)"
+    )
+    assert p2_elapsed < p1_elapsed * 0.5
+    assert counts["downloads"] == 0
+    assert counts["radarr_queue"] == 0
+    assert counts["sonarr_queue"] == 0
+    assert counts["watchlist"] == 0
+    assert counts["pulsarr_quota"] == 0
+
+def test_download_index_lookup_and_consumption_parity():
+    """_DownloadIndex matches and consumes active downloads identically to linear scan + remove."""
+    downloads = [
+        {"hash": "h1", "clean_title": "The Matrix (1999)", "progress": 10.0},
+        {"hash": "h2", "title": "Inception 2010 1080p WEB-DL", "progress": 20.0},
+        {"hash": "h3", "title": "Inception", "progress": 30.0},
+        {"hash": "h4", "title": "Dune: Part Two", "progress": 40.0},
+        {"hash": "h5", "title": "Dune 2021 2160p REMUX", "progress": 50.0},
+        {"hash": "h6", "clean_title": "Severance - S02E01", "progress": 60.0},
+        {"hash": "h7", "title": "Some Release", "base_title": "Andor", "progress": 70.0},
+        {"hash": "h8", "title": "The", "progress": 80.0},
+        {"hash": "h9", "title": "", "progress": 90.0},
+        {"hash": "h10", "title": "Unmatched Film", "progress": 95.0},
+    ]
+
+    index = requests_router._DownloadIndex(downloads)
+    linear_unmatched = list(downloads)
+
+    def linear_pop(title: str):
+        for dl in linear_unmatched:
+            dl_raw_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or ""
+            dl_match_name = (
+                dl.get("base_title")
+                or requests_router._strip_episode_suffix(dl_raw_name)
+                or dl_raw_name
+            )
+            if requests_router._matches_title(title, dl_match_name):
+                linear_unmatched.remove(dl)
+                return dl
+        return None
+
+    probes = [
+        "The Matrix",
+        "Dune",  # must skip "Dune: Part Two" and match "Dune 2021 2160p REMUX"
+        "Inception",  # earlier fuzzy match h2 wins before exact match h3
+        "Inception",  # second query consumes h3
+        "Severance",
+        "Andor",
+        "The",  # stop-word-only title
+        "",
+        "!!!",
+        "Nonexistent Movie",
+    ]
+
+    for probe in probes:
+        assert index.pop_match(probe) == linear_pop(probe), (
+            f"_DownloadIndex mismatch for probe={probe!r}"
+        )
+
+    assert index.remaining() == linear_unmatched
+    assert [d["hash"] for d in index.remaining()] == ["h4", "h9", "h10"]
+
+
+def test_queue_index_lookup_severity_and_single_diagnosis_parity(monkeypatch):
+    """_QueueIndex preserves multi-episode worst-severity selection and diagnoses once per match."""
+    radarr_queue = [
+        {
+            "id": 1,
+            "title": "Dune.2021.1080p.WEB-DL",
+            "status": "downloading",
+            "trackedDownloadStatus": "ok",
+            "trackedDownloadState": "downloading",
+            "movie": {"title": "Dune"},
+        },
+        {
+            "id": 2,
+            "title": "Dune.Part.Two.2024.1080p",
+            "status": "delay",
+            "trackedDownloadStatus": "ok",
+            "trackedDownloadState": "queued",
+            "movie": {"title": "Dune: Part Two"},
+        },
+        {
+            "id": 3,
+            "title": "The.2020.1080p",
+            "status": "downloading",
+            "trackedDownloadStatus": "ok",
+            "trackedDownloadState": "downloading",
+            "movie": {"title": "The"},
+        },
+        {
+            "id": 4,
+            "title": "Inception 2010 1080p",
+            "status": "delay",
+            "trackedDownloadStatus": "ok",
+            "trackedDownloadState": "queued",
+        },
+    ]
+    sonarr_queue = [
+        {
+            "id": 101,
+            "title": "Severance.S02E01.1080p",
+            "status": "completed",
+            "trackedDownloadStatus": "ok",
+            "trackedDownloadState": "importPending",
+            "series": {"title": "Severance"},
+        },
+        {
+            "id": 102,
+            "title": "Severance.S02E02.1080p",
+            "status": "completed",
+            "trackedDownloadStatus": "warning",
+            "trackedDownloadState": "importBlocked",
+            "statusMessages": [{"title": "x", "messages": ["Not enough free space to import"]}],
+            "series": {"title": "Severance (2022)"},
+        },
+        {
+            "id": 103,
+            "title": "Severance.S02E03.1080p",
+            "status": "completed",
+            "trackedDownloadStatus": "warning",
+            "trackedDownloadState": "importFailed",
+            "statusMessages": [{"title": "x", "messages": ["No files found are eligible for import"]}],
+            "series": {"title": "Severance"},
+        },
+        {
+            "id": 201,
+            "title": "Andor.S01E01.1080p",
+            "status": "delay",
+            "trackedDownloadStatus": "ok",
+            "trackedDownloadState": "queued",
+            "series": {"title": "Andor"},
+        },
+        {
+            "id": 202,
+            "title": "Andor.S01E02.1080p",
+            "status": "downloading",
+            "trackedDownloadStatus": "ok",
+            "trackedDownloadState": "downloading",
+            "series": {"title": "Andor"},
+        },
+    ]
+
+    queue_index = requests_router._QueueIndex(radarr_queue, sonarr_queue)
+    probes = [
+        ("Dune", "movie"),
+        ("Dune Part Two", "movie"),
+        ("The", "movie"),
+        ("Inception", "movie"),
+        ("Severance", "show"),
+        ("Andor", "series"),
+        ("Severance", "movie"),
+        ("", "movie"),
+        ("Unknown Title", "show"),
+    ]
+    for title, media_type in probes:
+        indexed = requests_router._match_queue_record(
+            title, media_type, radarr_queue, sonarr_queue, queue_index=queue_index
+        )
+        linear = requests_router._match_queue_record(
+            title, media_type, radarr_queue, sonarr_queue
+        )
+        assert indexed == linear, (
+            f"_QueueIndex mismatch for title={title!r}, media_type={media_type!r}"
+        )
+
+    # Confirm multi-episode Severance picks the worst severity (id=102 NO_SPACE)
+    # and only invokes diagnose_arr_record once per matched episode (3 calls, not 6).
+    real_diagnose = requests_router.diagnose_arr_record
+    diag_calls = 0
+
+    def counting_diagnose(record):
+        nonlocal diag_calls
+        diag_calls += 1
+        return real_diagnose(record)
+
+    monkeypatch.setattr(requests_router, "diagnose_arr_record", counting_diagnose)
+    best = queue_index.find("Severance", "show")
+    assert best is not None and best["id"] == 102
+    assert diag_calls == 3, f"Expected 1 diagnose_arr_record call per matched record, got {diag_calls}"
+
+
+def test_pending_item_index_lookup_and_precedence_parity():
+    """_PendingItemIndex matches rating_key and titles in original list order identically to linear scan."""
+    pending_items = [
+        {"title": "Dune", "rating_key": "rk-other", "status": "pending_approval"},
+        {"title": "Unrelated Movie", "rating_key": "rk-dune", "status": "quota_exceeded"},
+        {"title": "Inception 2010", "rating_key": "rk-inc", "status": "quota_exceeded"},
+        {"title": "The", "rating_key": "rk-the", "status": "pending_approval"},
+        {"title": "   ", "rating_key": "rk-blank-title", "status": "quota_exceeded"},
+    ]
+    limit_summary = {
+        "movie": {"exceeded": False, "watchlist_cap_exceeded": False},
+        "show": {"exceeded": False, "watchlist_cap_exceeded": False},
+        "pending_items": pending_items,
+    }
+    pending_index = requests_router._PendingItemIndex(pending_items)
+
+    probes = [
+        # Earlier title match beats later rating_key match (preserves linear order)
+        ("rk-dune", "Dune"),
+        # Rating-key-only match when title doesn't match earlier items
+        ("rk-dune", "Completely Different Title"),
+        # Single-word title with year
+        (None, "Inception"),
+        # Stop-word-only title
+        (None, "The"),
+        # Blank-title item matched via rating_key
+        ("rk-blank-title", ""),
+        # Non-matching probe
+        ("rk-missing", "Unknown Film"),
+        # Empty probe
+        (None, ""),
+    ]
+
+    for rk, title in probes:
+        indexed = requests_router._resolve_held_reason(
+            status_val="queued",
+            in_library=False,
+            has_file=False,
+            title=title,
+            media_type="movie",
+            rating_key=rk,
+            limit_summary=limit_summary,
+            pending_index=pending_index,
+        )
+        linear = requests_router._resolve_held_reason(
+            status_val="queued",
+            in_library=False,
+            has_file=False,
+            title=title,
+            media_type="movie",
+            rating_key=rk,
+            limit_summary=limit_summary,
+        )
+        assert indexed == linear, f"_PendingItemIndex mismatch for rk={rk!r}, title={title!r}"
+
+    # Guard None / missing pending_items safely
+    empty_index = requests_router._PendingItemIndex(None)
+    assert empty_index.find("rk-1", "Dune") is None
+
+
+@pytest.mark.asyncio
+async def test_get_my_requests_indexed_title_scans_bounded_calls_and_cache_reuse(
+    perf_user: User, db: Session, monkeypatch
+):
+    """GET /api/requests/me keeps _matches_title calls bounded and reuses the LRU cache across polls."""
+    requests_router.build_availability_index.cache_clear()
+    requests_router._resolve_plex_url.cache_clear()
+
+    # Create 50 audit rows + 150 watchlist items + 60 downloads + 60 radarr + 60 sonarr + 60 pending.
+    # An unindexed scan would run >25,000 _matches_title calls per poll and evict the 16,384 cache.
+    for i in range(50):
+        db.add(
+            RequestAudit(
+                user_id=perf_user.id,
+                media_type="show" if i % 5 == 0 else "movie",
+                title=f"Chronicle{i:03d} Solaris{i:03d}",
+                external_id=f"rk-audit-{i:03d}",
+                backend="pulsarr",
+                result="submitted",
+                detail=json.dumps({"year": 2024}),
+            )
+        )
+    db.commit()
+
+    active_downloads = [
+        # Fuzzy matches (year / episode suffix) for first 5 audit rows
+        {
+            "hash": f"dl-audit-{i}",
+            "clean_title": f"Chronicle{i:03d} Solaris{i:03d} - S01E01"
+            if i % 5 == 0
+            else f"Chronicle{i:03d} Solaris{i:03d} 2024 1080p",
+            "progress": 42.0,
+        }
+        for i in range(5)
+    ] + [
+        {
+            "hash": f"dl-extra-{i}",
+            "clean_title": f"Nebula{i:03d} Drift{i:03d} 2024",
+            "progress": 15.0,
+        }
+        for i in range(55)
+    ]
+
+    radarr_queue = [
+        {
+            "id": 1000 + i,
+            "title": f"Chronicle{i:03d} Solaris{i:03d} 2024 1080p",
+            "status": "downloading",
+            "trackedDownloadStatus": "ok",
+            "trackedDownloadState": "downloading",
+            "movie": {"title": f"Chronicle{i:03d} Solaris{i:03d} 2024", "tags": [1]},
+        }
+        for i in range(5, 10)
+    ] + [
+        {
+            "id": 2000 + i,
+            "title": f"Vortex{i:03d} Echo{i:03d}",
+            "status": "delay",
+            "trackedDownloadStatus": "ok",
+            "trackedDownloadState": "queued",
+            "movie": {"title": f"Vortex{i:03d} Echo{i:03d}", "tags": [1]},
+        }
+        for i in range(55)
+    ]
+
+    sonarr_queue = [
+        {
+            "id": 3000 + i,
+            "title": f"Citadel{i:03d} Meridian{i:03d}",
+            "status": "delay",
+            "trackedDownloadStatus": "ok",
+            "trackedDownloadState": "queued",
+            "series": {"title": f"Citadel{i:03d} Meridian{i:03d}", "tags": [2]},
+        }
+        for i in range(60)
+    ]
+
+    watchlist_items = [
+        {
+            "rating_key": f"rk-wl-{i:03d}",
+            "title": f"Horizon{i:03d} Voyager{i:03d}",
+            "year": 2023,
+            "media_type": "movie" if i % 2 == 0 else "show",
+        }
+        for i in range(150)
+    ]
+
+    pending_items = [
+        {
+            "rating_key": f"rk-pending-only-{i:03d}",
+            "title": f"Chronicle{i:03d} Solaris{i:03d} 2024",
+            "status": "quota_exceeded",
+        }
+        for i in range(10, 15)
+    ] + [
+        {
+            "rating_key": f"rk-other-pending-{i:03d}",
+            "title": f"Lantern{i:03d} Summit{i:03d}",
+            "status": "pending_approval",
+        }
+        for i in range(55)
+    ]
+
+    limit_summary = {
+        "movie": {"exceeded": True, "watchlist_cap_exceeded": False},
+        "show": {"exceeded": False, "watchlist_cap_exceeded": False},
+        "pending_items": pending_items,
+    }
+
+    async def fake_dl(_user):
+        return {"available": True, "downloads": active_downloads}
+
+    async def fake_empty_list():
+        return []
+
+    async def fake_radarr_queue():
+        return radarr_queue
+
+    async def fake_radarr_tags(_username: str):
+        return {1}
+
+    async def fake_sonarr_queue():
+        return sonarr_queue
+
+    async def fake_sonarr_tags(_username: str):
+        return {2}
+
+    async def fake_watchlist(_token: str):
+        return watchlist_items
+
+    async def fake_limit_summary(_pid: str):
+        return limit_summary
+
+    async def fake_resolve_pid(_user):
+        return "pul-perf"
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(pulsarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(plex), "configured", property(lambda self: False))
+    monkeypatch.setattr(requests_router, "get_filtered_download_telemetry", fake_dl)
+    monkeypatch.setattr(radarr, "get_library_movies", fake_empty_list)
+    monkeypatch.setattr(sonarr, "get_library_series", fake_empty_list)
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+    monkeypatch.setattr(sonarr, "get_queue", fake_sonarr_queue)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_sonarr_tags)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", fake_limit_summary)
+    monkeypatch.setattr(requests_router, "resolve_pulsarr_user_id", fake_resolve_pid)
+
+    real_matches_title = requests_router._matches_title
+    real_matches_title.cache_clear()
+    call_count = 0
+
+    def counting_matches_title(title_a: str, title_b: str) -> bool:
+        nonlocal call_count
+        call_count += 1
+        return real_matches_title(title_a, title_b)
+
+    monkeypatch.setattr(requests_router, "_matches_title", counting_matches_title)
+
+    # Poll 1: warm the cache
+    payload1 = await requests_router.get_my_requests(limit=50, offset=0, user=perf_user)
+    poll1_calls = call_count
+    info1 = real_matches_title.cache_info()
+
+    by_title = {item["title"]: item for item in payload1["requests"]}
+    assert by_title["Chronicle001 Solaris001"]["status"] == "downloading"
+    assert by_title["Chronicle006 Solaris006"]["status"] == "downloading"
+    assert by_title["Chronicle011 Solaris011"]["held_reason"] == "quota_exceeded"
+    assert 0 < poll1_calls < 200, f"Expected tightly bounded _matches_title calls, got {poll1_calls}"
+    assert info1.currsize < info1.maxsize
+
+    # Poll 2: repeated poll must reuse the warm LRU cache with zero new misses
+    call_count = 0
+    payload2 = await requests_router.get_my_requests(limit=50, offset=0, user=perf_user)
+    poll2_calls = call_count
+    info2 = real_matches_title.cache_info()
+
+    assert len(payload2["requests"]) == len(payload1["requests"])
+    assert poll2_calls == poll1_calls
+    assert info2.hits > info1.hits, (
+        f"Expected non-zero _matches_title cache hits on repeated poll, got {info1} -> {info2}"
+    )
+    assert info2.misses == info1.misses, (
+        f"Expected zero new _matches_title cache misses on repeated poll, got {info1} -> {info2}"
+    )
+

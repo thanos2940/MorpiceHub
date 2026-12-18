@@ -15,6 +15,7 @@ import {
   api,
   ApiError,
   clearApiCache,
+  emitConnectivityRecovery,
   NetworkError,
   subscribeApiTransport,
   type User,
@@ -54,7 +55,7 @@ interface AuthState {
   refresh: () => Promise<void>;
   signOut: () => Promise<void>;
   requireSignIn: () => void;
-  setLocale: (locale: string) => Promise<void>;
+  setLocale: (locale: string) => Promise<boolean>;
 }
 
 const AuthContext = createContext<AuthState | null>(null);
@@ -70,16 +71,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const location = useLocation();
   const activeRouteRef = useRef(`${location.pathname}${location.search}`);
   activeRouteRef.current = `${location.pathname}${location.search}`;
-  const userRef = useRef<User | null>(null);
+  const offlineRef = useRef(offline);
+  const userRef = useRef<User | null>(user);
   userRef.current = user;
 
   const refresh = useCallback(async () => {
+    const recoveringFromOffline = offlineRef.current;
     try {
       const me = await api.me();
       setUser(me);
       setSignedInHint(true);
       setSessionExpired(false);
+      offlineRef.current = false;
       setOffline(false);
+      if (recoveringFromOffline) {
+        emitConnectivityRecovery();
+      }
       // The account's saved language wins over the browser default.
       if (me.locale && me.locale !== i18n.language) {
         await i18n.changeLanguage(me.locale);
@@ -90,9 +97,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // clearing the user over it stranded people on the sign-in screen
       // holding a perfectly valid session.
       if (error instanceof NetworkError) {
+        offlineRef.current = true;
         setOffline(true);
+        if (!userRef.current && hasSignedInHint()) {
+          saveReturnPath(activeRouteRef.current);
+        }
       } else if (error instanceof ApiError && error.status === 401) {
         setSignedInHint(false);
+        offlineRef.current = false;
         setOffline(false);
         if (userRef.current) {
           saveReturnPath(activeRouteRef.current);
@@ -100,9 +112,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         } else {
           setUser(null);
         }
+        if (recoveringFromOffline) {
+          emitConnectivityRecovery();
+        }
       } else {
         // A 5xx is the hub misbehaving, not the session expiring. Keep
         // whoever is signed in and let the next call settle it.
+        offlineRef.current = false;
         setOffline(false);
       }
     } finally {
@@ -115,7 +131,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [refresh]);
 
   useEffect(() => {
-    const onOffline = () => setOffline(true);
+    const onOffline = () => {
+      offlineRef.current = true;
+      setOffline(true);
+    };
     const onOnline = () => {
       setOffline(false);
       void refresh();
@@ -125,14 +144,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     const unsubscribe = subscribeApiTransport((event) => {
       if (event.type === "offline") {
+        offlineRef.current = true;
         setOffline(true);
       } else if (event.type === "online") {
+        offlineRef.current = false;
         setOffline(false);
       } else if (event.type === "unauthorized") {
+        offlineRef.current = false;
         if (userRef.current) {
           saveReturnPath(activeRouteRef.current);
           setSignedInHint(false);
           setSessionExpired(true);
+          setOffline(false);
+        } else {
           setOffline(false);
         }
       }
@@ -151,6 +175,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setSignedInHint(false);
     setSessionExpired(true);
     setUser(null);
+    offlineRef.current = false;
     setOffline(false);
   }, []);
 
@@ -171,15 +196,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const setLocale = useCallback(
-    async (locale: string) => {
+    async (locale: string): Promise<boolean> => {
       // Switch the UI first so the tap feels instant, then persist.
       await i18n.changeLanguage(locale);
-      if (!user) return;
+      if (!user) return true;
       try {
         setUser(await api.setLocale(locale));
+        return true;
       } catch {
-        // The language still changed on screen; it just will not survive a
-        // reload. Not worth an error dialog over a preference.
+        // The language still changed on this device, but couldn't sync to the
+        // account right now. Return false so callers can show an inline note.
+        return false;
       }
     },
     [i18n, user],

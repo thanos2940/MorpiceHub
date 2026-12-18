@@ -92,10 +92,221 @@ test("the dot field swirls, grows from the bottom and fades with the stage level
 });
 
 test("Chat page hosts the stage behind its content and clears the composer bar while active", () => {
-  assert.match(chatSrc, /className="relative isolate flex h-full[^"]*">\s*<ChatStage phase=\{stagePhase\}/);
+  assert.match(chatSrc, /className="relative isolate flex h-full[^"]*">\s*<ChatStage phase=\{stagePhase\} invokeKey=\{stageInvokeKey\} active=\{active\}/);
   assert.match(chatSrc, /stageActive \? "bg-transparent" : "bg-canvas\/95"/);
   assert.match(cssBlock(".chat-stage"), /z-index:\s*-1/);
   assert.match(cssBlock(".chat-stage"), /pointer-events:\s*none/);
+});
+
+test("drawChatDots bounds ctx.fill() calls to the quantized bucket cap across viewports", async () => {
+  const { drawChatDots, MAX_DOT_BUCKETS } = await server.ssrLoadModule("./src/utils/chatDots.ts");
+  assert.equal(MAX_DOT_BUCKETS, 50);
+
+  const palette = [
+    [255, 214, 176],
+    [246, 190, 214],
+    [204, 196, 255],
+    [186, 210, 240],
+    [250, 198, 170],
+  ];
+
+  for (const [width, height, pitch, maxRadius] of [
+    [390, 420, 10, 1.9],
+    [768, 420, 11, 2.1],
+    [990, 420, 11, 2.1],
+  ]) {
+    let fills = 0;
+    const fillStyles = new Set();
+    const ctx = {
+      fillStyle: "",
+      beginPath() {},
+      moveTo() {},
+      arc() {},
+      fill() {
+        fills += 1;
+        fillStyles.add(this.fillStyle);
+      },
+    };
+    const drawn = drawChatDots(ctx, width, height, 2.5, 1, { pitch, maxRadius, palette });
+    assert.ok(drawn > 0, `expected dots at ${width}x${height}`);
+    assert.ok(fills > 0 && fills <= MAX_DOT_BUCKETS, `expected <= ${MAX_DOT_BUCKETS} fills at ${width}x${height}, got ${fills}`);
+    for (const style of fillStyles) {
+      assert.match(String(style), /^rgba\(\d+,\d+,\d+,(0(\.\d+)?|1)\)$/);
+    }
+  }
+});
+
+test("ChatStageDots caches size via ResizeObserver, throttles to 30fps, and pauses when settling or inactive", async () => {
+  const { createChatStageDotsController, CHAT_DOTS_FRAME_INTERVAL_MS } = await server.ssrLoadModule(
+    "./src/components/ChatEffects.tsx",
+  );
+  assert.equal(CHAT_DOTS_FRAME_INTERVAL_MS, 33);
+
+  const palette = [
+    [255, 214, 176],
+    [246, 190, 214],
+    [204, 196, 255],
+  ];
+
+  let clientWidthReads = 0;
+  let clientHeightReads = 0;
+  let domW = 390;
+  let domH = 420;
+  let clearCount = 0;
+  let fillCount = 0;
+  const ctx = {
+    fillStyle: "",
+    setTransform() {},
+    clearRect() {
+      clearCount += 1;
+    },
+    beginPath() {},
+    moveTo() {},
+    arc() {},
+    fill() {
+      fillCount += 1;
+    },
+  };
+  const canvas = {
+    width: 0,
+    height: 0,
+    get clientWidth() {
+      clientWidthReads += 1;
+      return domW;
+    },
+    get clientHeight() {
+      clientHeightReads += 1;
+      return domH;
+    },
+    getContext() {
+      return ctx;
+    },
+  };
+
+  let now = 1000;
+  let nextRafId = 1;
+  const rafQueue = new Map();
+  let roCallback = null;
+  let roDisconnected = false;
+  class FakeResizeObserver {
+    constructor(cb) {
+      roCallback = cb;
+    }
+    observe() {}
+    disconnect() {
+      roDisconnected = true;
+    }
+  }
+  let hidden = false;
+  let onVisibility = null;
+
+  const controller = createChatStageDotsController(
+    canvas,
+    { phase: "thinking", active: true },
+    {
+      reducedMotion: false,
+      palette,
+      getDevicePixelRatio: () => 2,
+      now: () => now,
+      requestAnimationFrame: (cb) => {
+        const id = nextRafId++;
+        rafQueue.set(id, cb);
+        return id;
+      },
+      cancelAnimationFrame: (id) => {
+        rafQueue.delete(id);
+      },
+      ResizeObserverCtor: FakeResizeObserver,
+      isDocumentHidden: () => hidden,
+      addVisibilityListener: (cb) => {
+        onVisibility = cb;
+        return () => {
+          onVisibility = null;
+        };
+      },
+    },
+  );
+  assert.ok(controller);
+  assert.equal(canvas.width, 780);
+  assert.equal(canvas.height, 840);
+  assert.equal(clientWidthReads, 1);
+  assert.equal(clientHeightReads, 1);
+  assert.equal(rafQueue.size, 1);
+
+  const stepRaf = (ts) => {
+    now = ts;
+    const entries = [...rafQueue.entries()];
+    rafQueue.clear();
+    for (const [, cb] of entries) cb(ts);
+  };
+
+  // First rAF tick draws immediately without reading layout.
+  stepRaf(1016);
+  assert.equal(clearCount, 1);
+  assert.equal(clientWidthReads, 1);
+  assert.equal(clientHeightReads, 1);
+  assert.equal(rafQueue.size, 1);
+
+  // Tick 16ms later is skipped by the 33ms timestamp gate.
+  stepRaf(1032);
+  assert.equal(clearCount, 1);
+  assert.equal(clientWidthReads, 1);
+  assert.equal(clientHeightReads, 1);
+
+  // Tick 34ms after last draw renders the next frame with zero layout reads.
+  stepRaf(1050);
+  assert.equal(clearCount, 2);
+  assert.equal(clientWidthReads, 1);
+  assert.equal(clientHeightReads, 1);
+
+  // ResizeObserver updates backing buffer and redraws without reading clientWidth/Height.
+  roCallback([{ contentRect: { width: 768, height: 420 } }]);
+  assert.equal(canvas.width, 1536);
+  assert.equal(canvas.height, 840);
+  assert.equal(clearCount, 3);
+  assert.equal(clientWidthReads, 1);
+  assert.equal(clientHeightReads, 1);
+
+  // Entering settling cancels rAF and stops redrawing (CSS fades the last frame).
+  controller.update({ phase: "settling", active: true });
+  assert.equal(rafQueue.size, 0);
+  const clearsAtSettling = clearCount;
+
+  // Sending a follow-up while settling restarts the loop immediately.
+  controller.update({ phase: "thinking", active: true });
+  assert.equal(rafQueue.size, 1);
+  stepRaf(1090);
+  assert.equal(clearCount, clearsAtSettling + 1);
+
+  // Switching to another tab (active=false) pauses rAF.
+  controller.update({ phase: "answering", active: false });
+  assert.equal(rafQueue.size, 0);
+  const clearsWhileInactive = clearCount;
+
+  // Returning to the chat tab refreshes dimensions and draws immediately (no blank frame).
+  domW = 990;
+  domH = 420;
+  now = 1200;
+  controller.update({ phase: "answering", active: true });
+  assert.equal(canvas.width, 1980);
+  assert.equal(canvas.height, 840);
+  assert.equal(clearCount, clearsWhileInactive + 1);
+  assert.equal(rafQueue.size, 1);
+
+  // Browser tab hidden pauses rAF; returning visible resumes.
+  hidden = true;
+  onVisibility();
+  assert.equal(rafQueue.size, 0);
+  hidden = false;
+  now = 1300;
+  onVisibility();
+  assert.equal(rafQueue.size, 1);
+  assert.ok(fillCount > 0);
+
+  controller.destroy();
+  assert.equal(rafQueue.size, 0);
+  assert.equal(roDisconnected, true);
+  assert.equal(onVisibility, null);
 });
 
 test("stage motion is compositor-only and opt-in under prefers-reduced-motion", () => {
