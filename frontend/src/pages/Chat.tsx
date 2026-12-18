@@ -23,6 +23,7 @@ import {
   ApiError,
   isAbortError,
   streamChat,
+  subscribeApiTransport,
   type ChatEvent,
   type ChatOption,
   type ChatWidget,
@@ -887,6 +888,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     enabled: active,
   });
 
+  const historyLoadedOkRef = useRef(false);
   const loadHistory = useCallback(async () => {
     try {
       const { conversations } = await api.conversations();
@@ -896,7 +898,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           ? conversations.filter((c) => c.id !== pendingId)
           : conversations,
       );
+      historyLoadedOkRef.current = true;
     } catch {
+      historyLoadedOkRef.current = false;
       /* history is a convenience; failing to load it is not worth surfacing */
     }
   }, []);
@@ -916,26 +920,40 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     void loadHistory();
   }, [active, loadHistory]);
 
+  const alertsLoadedOkRef = useRef(false);
+  const applyAlertsResult = useCallback(
+    ([checkupRes, escalationsRes]: [
+      PromiseSettledResult<{ issue: PlaybackCheckupIssue | null }>,
+      PromiseSettledResult<{ escalations: UserEscalation[] }>,
+    ]) => {
+      if (!mountedRef.current) return;
+      if (checkupRes.status === "fulfilled" && checkupRes.value.issue) {
+        const issue = checkupRes.value.issue;
+        if (!isCheckupDismissed(issue)) setCheckup(issue);
+      }
+      if (escalationsRes.status === "fulfilled") {
+        const match = (escalationsRes.value.escalations ?? []).find(
+          (esc) => Boolean(esc.admin_reply?.trim()) && !isReplyDismissed(esc),
+        );
+        if (match) setOwnerReply(match);
+      }
+      alertsLoadedOkRef.current =
+        checkupRes.status === "fulfilled" && escalationsRes.status === "fulfilled";
+    },
+    [],
+  );
+
+  const loadAlerts = useCallback(async () => {
+    const results = await Promise.allSettled([api.playbackCheckup(), api.myEscalations()]);
+    applyAlertsResult(results);
+  }, [applyAlertsResult]);
+
   const hasLoadedAlertsRef = useRef(false);
   useEffect(() => {
     if (!active || hasLoadedAlertsRef.current) return;
     hasLoadedAlertsRef.current = true;
-    void Promise.allSettled([api.playbackCheckup(), api.myEscalations()]).then(
-      ([checkupRes, escalationsRes]) => {
-        if (!mountedRef.current) return;
-        if (checkupRes.status === "fulfilled" && checkupRes.value.issue) {
-          const issue = checkupRes.value.issue;
-          if (!isCheckupDismissed(issue)) setCheckup(issue);
-        }
-        if (escalationsRes.status === "fulfilled") {
-          const match = (escalationsRes.value.escalations ?? []).find(
-            (esc) => Boolean(esc.admin_reply?.trim()) && !isReplyDismissed(esc),
-          );
-          if (match) setOwnerReply(match);
-        }
-      },
-    );
-  }, [active]);
+    void Promise.allSettled([api.playbackCheckup(), api.myEscalations()]).then(applyAlertsResult);
+  }, [active, applyAlertsResult]);
   const patchMessageById = useCallback(
     (messageId: string, update: (m: ChatMessage) => ChatMessage) => {
       setMessages((current) =>
@@ -1792,6 +1810,29 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     },
     [],
   );
+
+  // Re-fetch failed non-polling loaders after OfflineBanner Retry without
+  // unmounting ChatPage or discarding unsent composer drafts.
+  useEffect(() => {
+    return subscribeApiTransport((event) => {
+      if (event.type !== "reconnect" || !activeRef.current) return;
+      if (!historyLoadedOkRef.current) {
+        void loadHistory();
+      }
+      if (!alertsLoadedOkRef.current) {
+        void loadAlerts();
+      }
+      const currentMessages = messagesRef.current;
+      const retryId =
+        currentMessages.length === 1 &&
+        currentMessages[0].error === "conversation_load_failed"
+          ? currentMessages[0].retryOpenConversationId
+          : undefined;
+      if (retryId != null && !loadingConversationRef.current) {
+        void openConversation(retryId);
+      }
+    });
+  }, [loadHistory, loadAlerts, openConversation]);
 
   // Synchronize URL `?chat=<id>` with active thread state across mount hydration,
   // browser Back/Forward (`POP`), PUSH deep-links (e.g. notification taps),
