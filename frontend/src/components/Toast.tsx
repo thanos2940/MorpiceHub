@@ -39,6 +39,7 @@ interface ToastProps {
   toast: ToastData | null;
   onClose: () => void;
   showDiagnostics?: boolean;
+  onPauseChange?: (paused: boolean, toastId: string | null) => void;
 }
 
 const EXIT_MS = 240;
@@ -46,7 +47,7 @@ const SNAP_BACK_FALLBACK_MS = 400;
 const DISMISS_OFFSET = -36;
 const DISMISS_VELOCITY = -0.3; // px per ms (-300 px/s)
 
-export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
+export function Toast({ toast, onClose, showDiagnostics = false, onPauseChange }: ToastProps) {
   const { t, i18n } = useTranslation();
   const canPortal = typeof document !== "undefined";
   const [renderedToast, setRenderedToast] = useState<ToastData | null>(toast);
@@ -57,6 +58,8 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
   const hapticFiredRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onPauseChangeRef = useRef(onPauseChange);
+  onPauseChangeRef.current = onPauseChange;
   const dragRef = useRef<{
     pointerId: number;
     startY: number;
@@ -158,6 +161,16 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
     setIsPaused(false);
     remainingRef.current = durationMs;
   }, [toast?.id, durationMs]);
+
+  useEffect(() => {
+    onPauseChangeRef.current?.(isPaused, toast?.id ?? null);
+  }, [isPaused, toast?.id]);
+
+  useEffect(() => {
+    return () => {
+      onPauseChangeRef.current?.(false, null);
+    };
+  }, []);
 
   useEffect(() => {
     if (!toast || isPersistent) return;
@@ -406,6 +419,7 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
       className="pointer-events-none fixed inset-x-0 top-0 z-[70] flex justify-center px-3 pt-[calc(var(--safe-top)+8px)]"
       role="region"
       aria-label={tr("common.notifications", "Notifications")}
+      data-toast-region="true"
     >
       {canPortal
         ? activeToast && (

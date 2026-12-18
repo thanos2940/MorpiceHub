@@ -889,29 +889,37 @@ async function rawRequest<T>(
     throw new RequestAbortedError();
   }
 
-  const controller = new AbortController();
+  const keepalive = Boolean(init?.keepalive);
+  const controller = keepalive ? null : new AbortController();
   let abortedByCaller = false;
 
   const onCallerAbort = () => {
     abortedByCaller = true;
-    controller.abort();
+    controller?.abort();
   };
 
-  if (callerSignal) {
+  if (callerSignal && controller) {
     callerSignal.addEventListener("abort", onCallerAbort, { once: true });
   }
 
-  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  const timer = controller
+    ? globalThis.setTimeout(() => controller.abort(), timeoutMs)
+    : null;
 
   let response: Response;
   try {
-    response = await fetch(`${API_PREFIX}${path}`, {
+    const fetchInit: RequestInit = {
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
       ...init,
+    };
+    if (controller) {
       // Composed signal carries both the internal timeout and any caller AbortSignal.
-      signal: controller.signal,
-    });
+      fetchInit.signal = controller.signal;
+    } else if (!callerSignal) {
+      delete fetchInit.signal;
+    }
+    response = await fetch(`${API_PREFIX}${path}`, fetchInit);
   } catch {
     if (abortedByCaller || callerSignal?.aborted) {
       throw new RequestAbortedError();
@@ -919,8 +927,10 @@ async function rawRequest<T>(
     emitApiTransport({ type: "offline" });
     throw new NetworkError();
   } finally {
-    globalThis.clearTimeout(timer);
-    if (callerSignal) {
+    if (timer !== null) {
+      globalThis.clearTimeout(timer);
+    }
+    if (callerSignal && controller) {
       callerSignal.removeEventListener("abort", onCallerAbort);
     }
   }
@@ -1233,8 +1243,11 @@ export const api = {
         created_at: string;
       }[];
     }>(`/chat/conversations/${id}`, undefined, DEFAULT_TIMEOUT_MS, options),
-  deleteConversation: (id: number) =>
-    request<{ status: string }>(`/chat/conversations/${id}`, { method: "DELETE" }),
+  deleteConversation: (id: number, options?: { keepalive?: boolean }) =>
+    request<{ status: string }>(`/chat/conversations/${id}`, {
+      method: "DELETE",
+      ...(options?.keepalive ? { keepalive: true } : {}),
+    }),
   confirm: (token: string, ratingKey?: string) =>
     // offer_push: a subtitle request went through and this account has no device
     // set up for notifications yet.
@@ -1324,12 +1337,17 @@ export const api = {
       Object.keys(reqOptions).length > 0 ? reqOptions : undefined,
     );
   },
-  removeWatchlistItem: (ratingKey: string, title?: string) =>
+  removeWatchlistItem: (
+    ratingKey: string,
+    title?: string,
+    options?: { keepalive?: boolean },
+  ) =>
     request<{ ok: boolean; rating_key: string; quota?: UserQuotaSummary | null }>(
       "/requests/watchlist/remove",
       {
         method: "POST",
         body: JSON.stringify({ rating_key: ratingKey, title: title ?? null }),
+        ...(options?.keepalive ? { keepalive: true } : {}),
       },
     ),
   leavingSoon: (options?: GetRequestOptions) =>

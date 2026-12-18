@@ -5,6 +5,7 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
 import { useAuth } from "../auth";
 import { usePolling } from "../hooks/usePolling";
+import { useUndoableDelete } from "../hooks/useUndoableDelete";
 import { useAppConfig } from "../appConfig";
 import { getActiveDownloadSpeed, humanEtaLabel, isIdleDownloadSpeed } from "../utils/media";
 
@@ -403,11 +404,10 @@ export default function RequestsPage() {
   const [autoSearchingKeys, setAutoSearchingKeys] = useState<Record<string, boolean>>({});
   const [kickstartCooldownKeys, setKickstartCooldownKeys] = useState<Record<string, boolean>>({});
   const [postKickstartFastPoll, setPostKickstartFastPoll] = useState(false);
-  const [removingWatchlistKeys, setRemovingWatchlistKeys] = useState<Record<string, boolean>>({});
-  const [removedWatchlistKeys, setRemovedWatchlistKeys] = useState<Record<string, boolean>>({});
   const [toast, setToast] = useState<ToastData | null>(null);
+  const toastRef = useRef<ToastData | null>(toast);
+  toastRef.current = toast;
   const mountedRef = useRef(true);
-  const pendingWatchlistDeleteRef = useRef<{ ratingKey: string; title: string } | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -567,8 +567,6 @@ export default function RequestsPage() {
       setQuota(res.quota ?? null);
       setRequestsDegraded(res.degraded ?? {});
       setHasMore(Boolean(res.has_more));
-      const pendingKey = pendingWatchlistDeleteRef.current?.ratingKey;
-      setRemovedWatchlistKeys(pendingKey ? { [pendingKey]: true } : {});
       setLoadFailed(false);
     } catch (err) {
       if (isAbortError(err) || seq !== requestsSeqRef.current) return;
@@ -995,74 +993,84 @@ export default function RequestsPage() {
     }
   };
 
+  const hasPendingWatchlistDeleteRef = useRef<() => boolean>(() => false);
+
   const commitWatchlistRemove = useCallback(
-    async (ratingKey: string, title: string) => {
-      if (mountedRef.current) {
-        setRemovingWatchlistKeys((prev) => ({ ...prev, [ratingKey]: true }));
+    async (
+      payload: { ratingKey: string; title: string },
+      options: { keepalive: boolean },
+    ) => {
+      const res = await api.removeWatchlistItem(payload.ratingKey, payload.title, {
+        keepalive: options.keepalive,
+      });
+      if (options.keepalive || !mountedRef.current) return;
+      if (res.quota !== undefined) {
+        setQuota(res.quota ?? null);
       }
-      try {
-        const res = await api.removeWatchlistItem(ratingKey, title);
-        if (!mountedRef.current) return;
-        if (res.quota !== undefined) {
-          setQuota(res.quota ?? null);
-        }
-        setRemovedWatchlistKeys((prev) => ({ ...prev, [ratingKey]: true }));
-        void fetchMyRequests();
-      } catch (err) {
-        if (!mountedRef.current) return;
-        setRemovedWatchlistKeys((prev) => {
-          const next = { ...prev };
-          delete next[ratingKey];
-          return next;
-        });
-        const { message, diagnostic } = resolveRequestMutationError(
-          err,
-          t,
-          t("requests.watchlistRemoveFailed"),
-        );
-        setToast({
-          id: `wl-rm-err-${Date.now()}-${ratingKey}`,
-          type: "error",
-          title: t("common.error"),
-          message,
-          diagnostic,
-        });
-      } finally {
-        if (mountedRef.current) {
-          setRemovingWatchlistKeys((prev) => ({ ...prev, [ratingKey]: false }));
-        }
-      }
+      const wlId = `wl-${payload.ratingKey}`;
+      olderRequestsRef.current = olderRequestsRef.current.filter((r) => r.id !== wlId);
+      setRequests((prev) => prev.filter((r) => r.id !== wlId));
+      void fetchMyRequests();
     },
-    [t, fetchMyRequests],
+    [fetchMyRequests],
   );
 
-  const flushPendingWatchlistDelete = useCallback(() => {
-    const pending = pendingWatchlistDeleteRef.current;
-    if (!pending) return;
-    pendingWatchlistDeleteRef.current = null;
-    void commitWatchlistRemove(pending.ratingKey, pending.title);
-  }, [commitWatchlistRemove]);
+  const handleWatchlistCommitError = useCallback(
+    (payload: { ratingKey: string; title: string }, err: unknown) => {
+      if (!mountedRef.current || hasPendingWatchlistDeleteRef.current()) return;
+      const errorCode = err instanceof ApiError ? err.errorCode : undefined;
+      const errMsg =
+        err instanceof NetworkError
+          ? t("common.offline")
+          : errorCode
+            ? t(`requests.errors.${errorCode}`, {
+                defaultValue: t("requests.watchlistRemoveFailed"),
+              })
+            : t("requests.watchlistRemoveFailed");
+      setToast({
+        id: `wl-rm-err-${Date.now()}-${payload.ratingKey}`,
+        type: "error",
+        title: t("common.error"),
+        message: errMsg,
+        diagnostic: errorCode
+          ? { code: errorCode }
+          : err instanceof ApiError
+            ? { code: err.status }
+            : undefined,
+      });
+    },
+    [t],
+  );
 
-  const flushPendingWatchlistDeleteRef = useRef(flushPendingWatchlistDelete);
-  flushPendingWatchlistDeleteRef.current = flushPendingWatchlistDelete;
-
-  useEffect(() => {
-    return () => {
-      flushPendingWatchlistDeleteRef.current();
-    };
+  const handleWatchlistFlush = useCallback((toastId: string) => {
+    setToast((cur) => (cur?.id === toastId ? null : cur));
   }, []);
 
-  const undoWatchlistRemove = useCallback((ratingKey: string) => {
-    const pending = pendingWatchlistDeleteRef.current;
-    if (!pending || pending.ratingKey !== ratingKey) return;
-    pendingWatchlistDeleteRef.current = null;
-    setRemovedWatchlistKeys((prev) => {
-      const next = { ...prev };
-      delete next[ratingKey];
-      return next;
-    });
-    setToast(null);
-  }, []);
+  const {
+    hiddenKeys: hiddenWatchlistKeys,
+    inFlightKeys: inFlightWatchlistKeys,
+    schedule: scheduleWatchlistDelete,
+    undo: undoWatchlistDelete,
+    flushIfToast: flushWatchlistDeleteIfToast,
+    setToastPaused: setWatchlistToastPaused,
+    hasPending: hasPendingWatchlistDelete,
+  } = useUndoableDelete<string, { ratingKey: string; title: string }>({
+    durationMs: 5000,
+    commit: commitWatchlistRemove,
+    onCommitError: handleWatchlistCommitError,
+    onFlush: handleWatchlistFlush,
+    onUndo: () => {
+      setToast(null);
+    },
+  });
+  hasPendingWatchlistDeleteRef.current = hasPendingWatchlistDelete;
+
+  const undoWatchlistRemove = useCallback(
+    (ratingKey: string) => {
+      undoWatchlistDelete(ratingKey);
+    },
+    [undoWatchlistDelete],
+  );
 
   const handleRemoveWatchlist = useCallback(
     (item: RequestItemWithKey, explicitRatingKey?: string | null) => {
@@ -1071,14 +1079,12 @@ export default function RequestsPage() {
         item.rating_key ||
         (item.id.startsWith("wl-") ? item.id.replace(/^wl-/, "") : "");
       if (!ratingKey) return;
-      if (pendingWatchlistDeleteRef.current) {
-        if (pendingWatchlistDeleteRef.current.ratingKey === ratingKey) return;
-        flushPendingWatchlistDelete();
+      const toastId = `wl-rm-${Date.now()}-${ratingKey}`;
+      if (!scheduleWatchlistDelete(ratingKey, { ratingKey, title: item.title }, toastId)) {
+        return;
       }
-      pendingWatchlistDeleteRef.current = { ratingKey, title: item.title };
-      setRemovedWatchlistKeys((prev) => ({ ...prev, [ratingKey]: true }));
       setToast({
-        id: `wl-rm-${Date.now()}-${ratingKey}`,
+        id: toastId,
         type: "info",
         title: t("requests.watchlistRemovedTitle"),
         message: t("requests.watchlistRemovedToast", { title: item.title }),
@@ -1087,13 +1093,16 @@ export default function RequestsPage() {
         onUndo: () => undoWatchlistRemove(ratingKey),
       });
     },
-    [flushPendingWatchlistDelete, t, undoWatchlistRemove],
+    [scheduleWatchlistDelete, t, undoWatchlistRemove],
   );
 
   const handleToastClose = useCallback(() => {
-    flushPendingWatchlistDelete();
+    const currentToast = toastRef.current;
+    if (currentToast) {
+      flushWatchlistDeleteIfToast(currentToast.id);
+    }
     setToast(null);
-  }, [flushPendingWatchlistDelete]);
+  }, [flushWatchlistDeleteIfToast]);
 
   // Index watchlist rating_keys from `quota.watchlist_items` / `quota.pending_items`
   // so completed or held audit items on the user's watchlist can also be removed in 1 tap.
@@ -1102,24 +1111,24 @@ export default function RequestsPage() {
     for (const w of [...(quota?.watchlist_items ?? []), ...(quota?.pending_items ?? [])]) {
       const rk = w.rating_key?.trim();
       const norm = normalizeTitleKey(w.title);
-      if (rk && norm && !removedWatchlistKeys[rk] && !map.has(norm)) {
+      if (rk && norm && !hiddenWatchlistKeys.has(rk) && !map.has(norm)) {
         map.set(norm, rk);
       }
     }
     return map;
-  }, [quota, removedWatchlistKeys]);
+  }, [quota, hiddenWatchlistKeys]);
 
   const resolveRatingKey = useCallback(
     (item: RequestItemWithKey): string | null => {
       const direct = item.rating_key?.trim();
-      if (direct && !removedWatchlistKeys[direct]) return direct;
+      if (direct && !hiddenWatchlistKeys.has(direct)) return direct;
       if (item.id.startsWith("wl-")) {
         const wlKey = item.id.replace(/^wl-/, "").trim();
-        if (wlKey && !removedWatchlistKeys[wlKey]) return wlKey;
+        if (wlKey && !hiddenWatchlistKeys.has(wlKey)) return wlKey;
       }
       return watchlistKeyByTitle.get(normalizeTitleKey(item.title)) ?? null;
     },
-    [watchlistKeyByTitle, removedWatchlistKeys],
+    [watchlistKeyByTitle, hiddenWatchlistKeys],
   );
 
   // Build unified Watchlist / Held list across `requests` + `quota.watchlist_items` / `pending_items`.
@@ -1132,7 +1141,7 @@ export default function RequestsPage() {
       const rawKey =
         (r as RequestItemWithKey).rating_key?.trim() ||
         (r.id.startsWith("wl-") ? r.id.replace(/^wl-/, "").trim() : "");
-      if (rawKey && removedWatchlistKeys[rawKey]) continue;
+      if (rawKey && hiddenWatchlistKeys.has(rawKey)) continue;
       const rk = resolveRatingKey(r);
       const isWatchlisted = r.id.startsWith("wl-") || Boolean(rk);
       const isHeld = Boolean(r.held_reason);
@@ -1146,7 +1155,7 @@ export default function RequestsPage() {
     for (const w of [...(quota?.pending_items ?? []), ...(quota?.watchlist_items ?? [])]) {
       const rk = w.rating_key?.trim() || null;
       const norm = normalizeTitleKey(w.title);
-      if (rk && (removedWatchlistKeys[rk] || seenKeys.has(rk))) continue;
+      if (rk && (hiddenWatchlistKeys.has(rk) || seenKeys.has(rk))) continue;
       if (norm && seenTitles.has(norm)) continue;
       if (rk) seenKeys.add(rk);
       if (norm) seenTitles.add(norm);
@@ -1180,7 +1189,7 @@ export default function RequestsPage() {
     }
 
     return out;
-  }, [requests, quota, resolveRatingKey, removedWatchlistKeys]);
+  }, [requests, quota, resolveRatingKey, hiddenWatchlistKeys]);
 
   // Existing request status lookup for Discover search candidates
   const requestStatusByNorm = useMemo(() => {
@@ -1198,13 +1207,26 @@ export default function RequestsPage() {
   // Pre-index user subtitle jobs by media type + normalized title for O(1) card badge lookups
   const subtitleIndex = useMemo(() => buildSubtitleIndex(mySubtitles), [mySubtitles]);
 
-  // Single-pass status counts and stuck list over `requests`
+  // Filter hidden (pending or in-flight) watchlist items before computing tab counts and cards
+  const visibleRequests = useMemo(
+    () =>
+      requests.filter(
+        (r) =>
+          !(
+            r.id.startsWith("wl-") &&
+            hiddenWatchlistKeys.has(r.id.replace(/^wl-/, "").trim())
+          ),
+      ),
+    [requests, hiddenWatchlistKeys],
+  );
+
+  // Single-pass status counts and stuck list over `visibleRequests`
   const { countDownloading, countQueued, countCompleted, stuckRequests } = useMemo(() => {
     let downloading = 0;
     let queued = 0;
     let completed = 0;
     const stuck: UserRequestItem[] = [];
-    for (const r of requests) {
+    for (const r of visibleRequests) {
       if (r.status === "downloading") downloading++;
       else if (r.status === "queued") queued++;
       else if (r.status === "completed") completed++;
@@ -1216,23 +1238,20 @@ export default function RequestsPage() {
       countCompleted: completed,
       stuckRequests: stuck,
     };
-  }, [requests]);
+  }, [visibleRequests]);
 
   // Filter requests according to tab
   const filteredRequests = useMemo<RequestItemWithKey[]>(() => {
     if (activeTab === "watchlist") return watchlistHeldItems;
-    const isHiddenWatchlist = (r: UserRequestItem) =>
-      r.id.startsWith("wl-") && Boolean(removedWatchlistKeys[r.id.replace(/^wl-/, "").trim()]);
-    if (activeTab === "all") return requests.filter((r) => !isHiddenWatchlist(r));
-    if (activeTab === "stuck") return stuckRequests.filter((r) => !isHiddenWatchlist(r));
-    return requests.filter((r) => {
-      if (isHiddenWatchlist(r)) return false;
+    if (activeTab === "all") return visibleRequests;
+    if (activeTab === "stuck") return stuckRequests;
+    return visibleRequests.filter((r) => {
       if (activeTab === "downloading") return r.status === "downloading";
       if (activeTab === "queued") return r.status === "queued";
       if (activeTab === "completed") return r.status === "completed";
       return true;
     });
-  }, [requests, watchlistHeldItems, activeTab, stuckRequests, removedWatchlistKeys]);
+  }, [visibleRequests, watchlistHeldItems, activeTab, stuckRequests]);
 
   // A stuck request is the one thing on this page nobody can resolve by
   // waiting, so it gets its own tab and a summary the owner can act on.
@@ -1264,7 +1283,7 @@ export default function RequestsPage() {
   const requestsDegradedServices = formatDegradedServices(requestsDegraded);
 
   const tabs: { key: TabKey; label: string; count: number; live?: boolean }[] = [
-    { key: "all", label: t("requests.tabs.all"), count: requests.length },
+    { key: "all", label: t("requests.tabs.all"), count: visibleRequests.length },
     {
       key: "downloading",
       label: t("requests.tabs.downloading"),
@@ -1665,7 +1684,7 @@ export default function RequestsPage() {
                               lang={lang}
                               searchingNow={Boolean(autoSearchingKeys[item.id])}
                               kickstartCooldown={Boolean(kickstartCooldownKeys[item.id])}
-                              removingWatchlist={Boolean(rk && removingWatchlistKeys[rk])}
+                              removingWatchlist={Boolean(rk && inFlightWatchlistKeys.has(rk))}
                               subtitlesConfigured={subtitlesConfigured}
                               subBadge={subBadge}
                               onSearchNow={handleCardSearchNow}
@@ -1835,7 +1854,12 @@ export default function RequestsPage() {
       />
 
       {/* Floating Viewport-Sticky Toast Notification */}
-      <Toast toast={toast} showDiagnostics={isAdmin} onClose={handleToastClose} />
+      <Toast
+        toast={toast}
+        showDiagnostics={isAdmin}
+        onClose={handleToastClose}
+        onPauseChange={setWatchlistToastPaused}
+      />
     </div>
   );
 }
