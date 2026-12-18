@@ -14,7 +14,7 @@ test.after(async () => {
 });
 
 const indexCss = fs.readFileSync("./src/index.css", "utf8");
-const chatSrc = fs.readFileSync("./src/pages/Chat.tsx", "utf8");
+const chatSrc = fs.readFileSync("./src/pages/ChatThread.tsx", "utf8");
 
 function cssBlock(selector) {
   const start = indexCss.indexOf(`${selector} {`);

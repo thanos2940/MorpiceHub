@@ -46,7 +46,7 @@ export function isLineHexExempt(relPath, line) {
     return true;
   }
   if (
-    posix === "src/pages/Chat.tsx" &&
+    (posix === "src/pages/Chat.tsx" || posix === "src/pages/ChatThread.tsx") &&
     (/bg-\[#c7743f\]\s+opacity-60\s+blur-\[10px\]/.test(line) ||
       /from-\[#5a3a2a\]\s+to-\[#2a1c16\]\s+text-\[#f0b58a\]/.test(line))
   ) {

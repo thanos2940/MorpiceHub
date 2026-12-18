@@ -127,7 +127,7 @@ test("interactive UI controls reference semantic control-border and focus-ring t
   assert.match(indexCss, /\.chat-composer-shell:focus-within[\s\S]*?2px var\(--color-focus-ring\)/);
 
   const chatTsx = fs.readFileSync(path.join(frontendDir, "src/pages/Chat.tsx"), "utf8");
-  const composerSectionMatch = chatTsx.match(/export const ChatComposer = memo\([\s\S]*?export const ChatHistorySidebar/);
+  const composerSectionMatch = chatTsx.match(/export const ChatComposer = memo\([\s\S]*?const ChatPage = memo\(/);
   assert.ok(composerSectionMatch, "ChatComposer definition should exist in Chat.tsx");
   const composerSection = composerSectionMatch[0];
   const shellMatches = composerSection.match(/<ComposerAuraShell\b/g) ?? [];

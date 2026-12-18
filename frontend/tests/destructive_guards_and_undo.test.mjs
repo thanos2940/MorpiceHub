@@ -100,7 +100,7 @@ test("Admin.tsx guards reject, blocklist_and_research, and revert_mutation with 
 });
 
 test("Chat.tsx and Requests.tsx implement delayed commit with 5s undo, flush on dismiss/leave/unmount, and error restoration", () => {
-  const chatSrc = readSrc("pages/Chat.tsx");
+  const chatSrc = readSrc("pages/ChatThread.tsx");
   assert.match(chatSrc, /pendingDeleteRef/);
   assert.match(chatSrc, /undoConversationDelete/);
   assert.match(chatSrc, /flushPendingDelete/);

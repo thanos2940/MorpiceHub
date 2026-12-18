@@ -524,7 +524,7 @@ describe("Chat URL hydration and guarded history flows", () => {
 // ---------------------------------------------------------------------------
 describe("Chat.tsx URL hydration & history guard wiring", () => {
   it("removes hardcoded ?chat=1, avoids window.history.replaceState, and wires syncChatUrl + guards", () => {
-    const src = fs.readFileSync(new URL("../src/pages/Chat.tsx", import.meta.url), "utf-8");
+    const src = fs.readFileSync(new URL("../src/pages/ChatThread.tsx", import.meta.url), "utf-8");
 
     const codeOnly = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
     assert.doesNotMatch(codeOnly, /\?chat=1/, "Chat.tsx must not hardcode ?chat=1");

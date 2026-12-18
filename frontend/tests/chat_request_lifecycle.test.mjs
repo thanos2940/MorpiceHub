@@ -643,7 +643,7 @@ describe("Forced handoff preemption and stale callback isolation", () => {
 // ---------------------------------------------------------------------------
 describe("Chat.tsx lifecycle wiring", () => {
   it("routes exclusive operations through useChatRequestLifecycle", () => {
-    const src = fs.readFileSync(new URL("../src/pages/Chat.tsx", import.meta.url), "utf-8");
+    const src = fs.readFileSync(new URL("../src/pages/ChatThread.tsx", import.meta.url), "utf-8");
 
     assert.match(src, /import\s+\{\s*useChatRequestLifecycle\s*\}\s+from\s+"\.\.\/hooks\/useChatRequestLifecycle"/);
     assert.match(src, /useChatRequestLifecycle\(\)/);

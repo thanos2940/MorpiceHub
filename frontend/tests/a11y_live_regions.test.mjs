@@ -12,7 +12,7 @@ function readSrc(relPath) {
 }
 
 test("Chat.tsx and ChatHistorySheet.tsx expose mobile delete button (>=44px), updates swipe hint, and sets role=log + sr-only live region", () => {
-  const chat = readSrc("pages/Chat.tsx");
+  const chat = readSrc("pages/ChatThread.tsx");
   const historySheet = readSrc("components/ChatHistorySheet.tsx");
 
   // Delete button must not be hidden on non-hover devices

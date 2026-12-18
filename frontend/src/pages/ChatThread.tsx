@@ -1,0 +1,3490 @@
+import {
+  Suspense,
+  lazy,
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+} from "react";
+import { useTranslation } from "react-i18next";
+import { Link, useLocation, useNavigate, useNavigationType } from "react-router-dom";
+
+import type { ToastData } from "../components/Toast";
+
+import {
+  api,
+  isAbortError,
+  streamChat,
+  type ChatEvent,
+  type ChatOption,
+  type ChatWidget,
+  type ConfirmationKind,
+  type ConfirmationPayload,
+  type DownloadItem,
+  type PersistedConfirmation,
+  type PlaybackCheckupIssue,
+  type PlaybackSession,
+  type StreamChatOptions,
+  type UserEscalation,
+} from "../api";
+import { useAppConfig } from "../appConfig";
+import { useAuth } from "../auth";
+import {
+  applyScrollEvent,
+  createChatScrollFollowState,
+  jumpToLatestState,
+  openConversationScrollState,
+  pinToBottomState,
+  requestFollowState,
+  resetThreadScrollState,
+  resolveTabReturnScroll,
+  smoothScrollToBottomState,
+  syncTabReturnScrollState,
+  type ChatScrollFollowState,
+} from "../utils/chatScrollFollow";
+import { scrollElementTo } from "../utils/scroll";
+import {
+  AlertIcon,
+  ArrowDownIcon,
+  CheckIcon,
+  ChevronRight,
+  ComposeIcon,
+  DiscordIcon,
+  FilmIcon,
+  HistoryIcon,
+  LightbulbIcon,
+  PlayIcon,
+  SendIcon,
+  SparklesIcon,
+  Spinner,
+  TrashIcon,
+  XIcon,
+} from "../components/Icons";
+// The marked-backed Markdown renderer is kept in an async chunk because the
+// landing screen — the most-visited view in the app — renders no markdown at
+// all. Deferred so the first paint doesn't pay for it, and warmed on send so
+// it has almost always arrived by the time the first token does.
+const Markdown = lazy(() => import("../components/Markdown"));
+const warmMarkdown = () => void import("../components/Markdown");
+// ChatWidgets and the confirmation cards only render once a reply arrives;
+// like Markdown they are split off the landing screen and warmed on send.
+const ChatWidgets = lazy(() =>
+  import("../components/ChatWidgets").then((m) => ({ default: m.ChatWidgets })),
+);
+const warmChatWidgets = () => void import("../components/ChatWidgets");
+const ConfirmationCard = lazy(() => import("../components/ChatConfirmationCards"));
+const warmConfirmationCards = () => void import("../components/ChatConfirmationCards");
+const LazyToast = lazy(() =>
+  import("../components/Toast").then((m) => ({ default: m.Toast })),
+);
+const ChatHistorySheet = lazy(() =>
+  import("../components/ChatHistorySheet").then((m) => ({ default: m.ChatHistorySheet })),
+);
+const ChatThreadSkeleton = lazy(() =>
+  import("../components/ChatThreadSkeleton").then((m) => ({ default: m.ChatThreadSkeleton })),
+);
+const warmChatThreadSkeleton = () => void import("../components/ChatThreadSkeleton");
+const PWAInstallBanner = lazy(() =>
+  import("../components/PWAInstallPrompt").then((m) => ({ default: m.PWAInstallBanner })),
+);
+import type { Confirmation } from "../components/ChatConfirmationCards";
+import type { ChatHistoryItem } from "../components/ChatHistorySheet";
+import {
+  ChatStage,
+  AssistantSparkle,
+  ThinkingPill,
+} from "../components/ChatEffects";
+import { BarButton, NavBar } from "../components/NavBar";
+import { SidebarSlot } from "../components/SidebarSlot";
+import { useChatRequestLifecycle } from "../hooks/useChatRequestLifecycle";
+import { useChatStagePhase } from "../hooks/useChatStagePhase";
+import { useSmoothReveal } from "../hooks/useSmoothReveal";
+import { usePresence } from "../hooks/usePresence";
+import { usePolling } from "../hooks/usePolling";
+import { useTabReselect } from "../hooks/useTabReselect";
+import { evaluatePWAInstallBanner } from "../utils/pwaInstall";
+import {
+  classifyOptionIntent,
+  resolveEscalationPrompt,
+  type ResolvedChipIntent,
+} from "../utils/chatOptions";
+import {
+  formatCooldownDuration,
+  isCooldownErrorCode,
+  parseCooldownSeconds,
+} from "../utils/chatErrors";
+import {
+  buildResolvedEscalationsMap,
+  type ResolvedEscalationState,
+} from "../utils/chatWidgets";
+import {
+  ChatComposer,
+  buildChatSearch,
+  canSafelyPopChatEntry,
+  hasContextualChatNavState,
+  parseChatSearchParam,
+  pinScrollToBottom,
+  resolveConfirmationErrorText,
+  type ChatComposerHandle,
+  type ChatLandingHandoff,
+} from "./Chat";
+
+interface PendingImage {
+  base64: string;
+  mimeType: "image/jpeg" | "image/png" | "image/webp";
+  previewUrl: string;
+  name: string;
+}
+
+interface RetryPayload {
+  text: string;
+  stream?: PlaybackSession | null;
+  options?: StreamChatOptions;
+  imagePreviewUrl?: string;
+}
+
+interface RetryEscalationPayload {
+  summary?: string;
+  forceNew?: boolean;
+}
+
+interface ChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  tools: { id: string; name: string; status: "running" | "done" }[];
+  widgets?: ChatWidget[];
+  options?: ChatOption[];
+  confirmations?: Confirmation[];
+  isThinking?: boolean;
+  error?: string;
+  errorText?: string;
+  attachedStream?: PlaybackSession;
+  imagePreviewUrl?: string;
+  retryPayload?: RetryPayload;
+  retryOpenConversationId?: number;
+  retryEscalation?: RetryEscalationPayload;
+}
+
+function isStreamConnectivityError(err: unknown): boolean {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return true;
+  }
+  if (err instanceof TypeError) {
+    return true;
+  }
+  if (
+    typeof DOMException !== "undefined" &&
+    err instanceof DOMException &&
+    (err.name === "NetworkError" || err.name === "TimeoutError")
+  ) {
+    return true;
+  }
+  if (err instanceof Error) {
+    return /network|fetch|offline|connection|timeout|stream|socket|reset|closed|eof|load failed/i.test(
+      err.message,
+    );
+  }
+  return false;
+}
+
+let messageCounter = 0;
+const nextId = () => `m${++messageCounter}`;
+let toolCounter = 0;
+const nextToolId = () => `t${++toolCounter}`;
+
+const ALLOWED_IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
+const MAX_IMAGE_DIM = 1280;
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const KEEP_ORIGINAL_BYTES = 900 * 1024;
+
+function dataUrlToBase64(dataUrl: string): { base64: string; byteLength: number } {
+  const commaIdx = dataUrl.indexOf(",");
+  const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+  const padding = base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0;
+  const byteLength = Math.floor((base64.length * 3) / 4) - padding;
+  return { base64, byteLength };
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("read_failed"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function loadImageElement(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("decode_failed"));
+    img.src = src;
+  });
+}
+
+async function compressImageFile(file: File): Promise<PendingImage> {
+  if (!ALLOWED_IMAGE_MIMES.has(file.type)) {
+    throw new Error("unsupported_type");
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await loadImageElement(objectUrl);
+    const width = img.naturalWidth || img.width || 1;
+    const height = img.naturalHeight || img.height || 1;
+    const scale = Math.min(1, MAX_IMAGE_DIM / Math.max(width, height));
+
+    if (file.type !== "image/jpeg" && scale === 1 && file.size <= KEEP_ORIGINAL_BYTES) {
+      const dataUrl = await readFileAsDataUrl(file);
+      const { base64, byteLength } = dataUrlToBase64(dataUrl);
+      if (byteLength > 0 && byteLength < MAX_IMAGE_BYTES) {
+        return {
+          base64,
+          mimeType: file.type as "image/png" | "image/webp",
+          previewUrl: dataUrl,
+          name: file.name || "screenshot",
+        };
+      }
+    }
+
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(width * scale));
+    canvas.height = Math.max(1, Math.round(height * scale));
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("canvas_unavailable");
+    ctx.fillStyle =
+      getComputedStyle(document.documentElement).getPropertyValue("--color-canvas").trim() ||
+      "rgb(20, 18, 17)";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+    let dataUrl = canvas.toDataURL("image/jpeg", 0.82);
+    let parsed = dataUrlToBase64(dataUrl);
+    if (parsed.byteLength >= MAX_IMAGE_BYTES) {
+      dataUrl = canvas.toDataURL("image/jpeg", 0.65);
+      parsed = dataUrlToBase64(dataUrl);
+    }
+    if (parsed.byteLength <= 0 || parsed.byteLength >= MAX_IMAGE_BYTES) {
+      throw new Error("too_large");
+    }
+
+    return {
+      base64: parsed.base64,
+      mimeType: "image/jpeg",
+      previewUrl: dataUrl,
+      name: file.name || "screenshot.jpg",
+    };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+function toConfirmation(
+  raw: {
+    token: string;
+    kind: ConfirmationKind;
+    payload: ConfirmationPayload;
+    outcome?: string | null;
+  },
+  state: Confirmation["state"],
+): Confirmation {
+  const payload = raw.payload ?? {};
+  return {
+    token: raw.token,
+    kind: raw.kind,
+    candidates: payload.candidates,
+    download: payload.download,
+    subtitle: payload.subtitle,
+    timing: payload.timing,
+    remove: payload.remove,
+    rescue: payload.rescue,
+    quotaWarning: payload.quota_warning ?? null,
+    summary: payload.summary,
+    sessionCount: payload.session_count,
+    activeStream: payload.active_stream,
+    approval: payload.approval,
+    remediation: payload.remediation,
+    escalation: payload.escalation,
+    invite: payload.invite,
+    revert: payload.revert,
+    state,
+    outcome: raw.outcome ?? undefined,
+  };
+}
+
+const CopyIcon = ({ className = "h-4 w-4" }: { className?: string }) => (
+  <svg
+    className={className}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.75"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <rect x="9" y="9" width="13" height="13" rx="2" />
+    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+  </svg>
+);
+
+const RefreshIcon = ({ className = "h-4 w-4" }: { className?: string }) => (
+  <svg
+    className={className}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.75"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M21 12a9 9 0 1 1-3-6.7L21 8" />
+    <path d="M21 3v5h-5" />
+  </svg>
+);
+
+const CHECKUP_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+function checkupStorageKey(issue: PlaybackCheckupIssue): string {
+  return `morpicehub:checkup-dismiss:${issue.kind}:${issue.device}`;
+}
+
+function isCheckupDismissed(issue: PlaybackCheckupIssue): boolean {
+  try {
+    const raw = window.localStorage.getItem(checkupStorageKey(issue));
+    if (!raw) return false;
+    const ts = Number(raw);
+    if (Number.isFinite(ts) && Date.now() - ts < CHECKUP_TTL_MS) return true;
+    window.localStorage.removeItem(checkupStorageKey(issue));
+  } catch {
+    /* ignore storage errors */
+  }
+  return false;
+}
+
+function dismissCheckupStorage(issue: PlaybackCheckupIssue): void {
+  try {
+    window.localStorage.setItem(checkupStorageKey(issue), String(Date.now()));
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+function replyStorageKey(esc: UserEscalation): string {
+  return `morpicehub:reply-dismiss:${esc.id}:${esc.replied_at ?? ""}`;
+}
+
+function isReplyDismissed(esc: UserEscalation): boolean {
+  try {
+    return window.localStorage.getItem(replyStorageKey(esc)) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function dismissReplyStorage(esc: UserEscalation): void {
+  try {
+    window.localStorage.setItem(replyStorageKey(esc), "1");
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+type MediaHelpers = Pick<
+  typeof import("../utils/media"),
+  "getCleanMediaTitle" | "humanTimeLeft" | "parseOptions"
+>;
+let cachedMediaHelpers: MediaHelpers | null = null;
+let mediaHelpersPromise: Promise<MediaHelpers> | null = null;
+function loadMediaHelpers(): Promise<MediaHelpers> {
+  if (cachedMediaHelpers) return Promise.resolve(cachedMediaHelpers);
+  if (!mediaHelpersPromise) {
+    mediaHelpersPromise = import("../utils/media").then((mod) => {
+      cachedMediaHelpers = mod;
+      return mod;
+    });
+  }
+  return mediaHelpersPromise;
+}
+
+type StatusMapperHelpers = Pick<
+  typeof import("../utils/statusMappers"),
+  "localizeStreamTitle"
+>;
+let cachedStatusMappers: StatusMapperHelpers | null = null;
+let statusMappersPromise: Promise<StatusMapperHelpers> | null = null;
+function loadStatusMappers(): Promise<StatusMapperHelpers> {
+  if (cachedStatusMappers) return Promise.resolve(cachedStatusMappers);
+  if (!statusMappersPromise) {
+    statusMappersPromise = import("../utils/statusMappers").then((mod) => {
+      cachedStatusMappers = mod;
+      return mod;
+    });
+  }
+  return statusMappersPromise;
+}
+
+const STREAM_FLUSH_INTERVAL_MS = 64;
+
+const ChatThread = memo(function ChatThread({
+  active = true,
+  initialHandoff = null,
+  onConsumeHandoff,
+}: {
+  active?: boolean;
+  initialHandoff?: ChatLandingHandoff | null;
+  onConsumeHandoff?: () => void;
+}) {
+  const { t, i18n } = useTranslation();
+  const { user, refresh } = useAuth();
+  const { owner_name: ownerName, discord_configured: discordConfigured } = useAppConfig();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const navigationType = useNavigationType();
+
+  /**
+   * Clear the one-shot router state a hand-off arrived with.
+   *
+   * Not `window.history.replaceState({}, …)`: react-router keeps `{usr, key,
+   * idx}` in `history.state`, and replacing the whole object drops `idx`,
+   * which is what the router uses to track its position in the stack. Doing
+   * that desynced back-navigation for the rest of the session.
+   */
+  const clearNavState = useCallback(() => {
+    navigate({ pathname: location.pathname, search: location.search }, { replace: true, state: null });
+  }, [navigate, location.pathname, location.search]);
+
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [loadingConversation, setLoadingConversation] = useState(false);
+  const {
+    busy,
+    isBusy,
+    begin: beginRequest,
+    abort: abortRequest,
+    isCurrent: isCurrentRequest,
+    finish: finishRequest,
+  } = useChatRequestLifecycle();
+  const [conversationId, setConversationId] = useState<number | null>(null);
+  const [history, setHistory] = useState<ChatHistoryItem[]>([]);
+  const historyRef = useRef<ChatHistoryItem[]>(history);
+  historyRef.current = history;
+  const pendingDeleteRef = useRef<{
+    item: ChatHistoryItem;
+    index: number;
+    wasActive: boolean;
+    previousMessages: ChatMessage[];
+    previousConversationId: number | null;
+  } | null>(null);
+  const [showHistory, setShowHistory] = useState(false);
+  const [hasOpenedHistory, setHasOpenedHistory] = useState(false);
+  const [showPWABanner, setShowPWABanner] = useState(false);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+  const [atTop, setAtTop] = useState(true);
+  const [toast, setToast] = useState<ToastData | null>(null);
+  const [hasShownToast, setHasShownToast] = useState(false);
+  const [liveAnnouncement, setLiveAnnouncement] = useState("");
+  const pendingDoneAnnounceIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setShowPWABanner(evaluatePWAInstallBanner());
+  }, []);
+
+  useEffect(() => {
+    if (toast) setHasShownToast(true);
+  }, [toast]);
+
+  // Live Stream Telemetry & Active Downloads State
+  const [activeSession, setActiveSession] = useState<PlaybackSession | null>(null);
+  const [activeDownloads, setActiveDownloads] = useState<DownloadItem[]>([]);
+  const [checkup, setCheckup] = useState<PlaybackCheckupIssue | null>(null);
+  const [ownerReply, setOwnerReply] = useState<UserEscalation | null>(null);
+
+  // Attached Stream & Ephemeral Image UX State
+  const [attachedStream, setAttachedStream] = useState<PlaybackSession | null>(null);
+  const [pendingImage, setPendingImage] = useState<PendingImage | null>(null);
+  const [imageError, setImageError] = useState<string | null>(null);
+  const userDetachedRef = useRef(false);
+
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const landingScrollRef = useRef<HTMLDivElement>(null);
+  const landingComposerRef = useRef<ChatComposerHandle>(null);
+  const threadComposerRef = useRef<ChatComposerHandle>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const loadingConversationRef = useRef(false);
+  loadingConversationRef.current = loadingConversation;
+  const loadingConversationIdRef = useRef<{ id: number; epoch: number } | null>(null);
+  const pushedChatEntryRef = useRef(false);
+  const didMountHydrateRef = useRef(false);
+  const lastHandledKeyRef = useRef<string | null>(null);
+
+  // The page stays mounted (hidden) while another tab is open. A hidden pane
+  // reports a zero scroll height, so these remember where the reader was.
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  // Tracks whether streaming output should keep pinning the viewport to the
+  // newest token, plus the saved scroll position across hidden tabs and
+  // explicit follow requests when the user sends/escalates.
+  const scrollFollowRef = useRef<ChatScrollFollowState>(createChatScrollFollowState());
+
+  // Read by callbacks that need the current state without changing identity
+  // when it updates, preserving React.memo bail-out on MessageBubble and history views.
+  const messagesRef = useRef<ChatMessage[]>(messages);
+  messagesRef.current = messages;
+  const pendingImageRef = useRef<PendingImage | null>(pendingImage);
+  pendingImageRef.current = pendingImage;
+  const conversationIdRef = useRef(conversationId);
+  conversationIdRef.current = conversationId;
+  const attachedStreamRef = useRef<PlaybackSession | null>(attachedStream);
+  attachedStreamRef.current = attachedStream;
+  const activeSessionRef = useRef<PlaybackSession | null>(activeSession);
+  activeSessionRef.current = activeSession;
+  const locationRef = useRef(location);
+  locationRef.current = location;
+
+  // Throttled SSE text buffer and scroll/auto-scroll frame handles.
+  const pendingTextRef = useRef<{ messageId: string; text: string } | null>(null);
+  const textFlushRafRef = useRef<number | null>(null);
+  const textFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTextFlushAtRef = useRef(0);
+  const scrollRafRef = useRef<number | null>(null);
+  const autoScrollRafRef = useRef<number | null>(null);
+  const pendingScrollRestoreRef = useRef(false);
+  const showJumpToLatestRef = useRef(showJumpToLatest);
+  showJumpToLatestRef.current = showJumpToLatest;
+
+  const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
+
+  const attachImageFile = useCallback(
+    async (file: File) => {
+      setImageError(null);
+      try {
+        const prepared = await compressImageFile(file);
+        setPendingImage(prepared);
+      } catch (err) {
+        const code = err instanceof Error ? err.message : "read_failed";
+        if (code === "unsupported_type") {
+          setImageError(
+            t("chat.imageUnsupported", {
+              defaultValue:
+                lang === "el"
+                  ? "Υποστηρίζονται μόνο εικόνες JPG, PNG ή WebP."
+                  : "Only JPG, PNG, or WebP images are supported.",
+            }),
+          );
+        } else if (code === "too_large") {
+          setImageError(
+            t("chat.imageTooLarge", {
+              defaultValue:
+                lang === "el"
+                  ? "Η εικόνα πρέπει να είναι κάτω από 4 MB."
+                  : "Image must be under 4 MB.",
+            }),
+          );
+        } else {
+          setImageError(
+            t("chat.imageFailed", {
+              defaultValue:
+                lang === "el"
+                  ? "Δεν μπόρεσα να διαβάσω αυτή την εικόνα. Δοκίμασε άλλο αρχείο."
+                  : "Couldn't read that image. Try another file.",
+            }),
+          );
+        }
+      }
+    },
+    [lang, t],
+  );
+
+  const handlePaste = useCallback(
+    (event: ClipboardEvent<HTMLTextAreaElement>) => {
+      const items = event.clipboardData?.items;
+      if (!items) return;
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (item.kind === "file" && item.type.startsWith("image/")) {
+          const file = item.getAsFile();
+          if (file) {
+            event.preventDefault();
+            void attachImageFile(file);
+            return;
+          }
+        }
+      }
+    },
+    [attachImageFile],
+  );
+
+  // Poll for active stream session & active torrent downloads
+  const checkTelemetry = useCallback(async (signal?: AbortSignal) => {
+    const opts = signal ? { signal } : undefined;
+    try {
+      const [mineRes, dlRes] = await Promise.allSettled([
+        api.myStatus(opts),
+        api.downloads(opts),
+      ]);
+      if (signal?.aborted) return;
+      if (mineRes.status === "fulfilled" && mineRes.value.sessions?.length > 0) {
+        const sessions = mineRes.value.sessions;
+        const firstSession = sessions[0];
+        setActiveSession(firstSession);
+        setAttachedStream((prev) => {
+          if (prev) {
+            const match = sessions.find((s: PlaybackSession) => s.session_key === prev.session_key);
+            return match || prev;
+          }
+          return userDetachedRef.current ? null : firstSession;
+        });
+      } else if (!(mineRes.status === "rejected" && isAbortError(mineRes.reason))) {
+        setActiveSession(null);
+      }
+      if (dlRes.status === "fulfilled" && dlRes.value.downloads?.length > 0) {
+        setActiveDownloads(dlRes.value.downloads);
+      } else if (!(dlRes.status === "rejected" && isAbortError(dlRes.reason))) {
+        setActiveDownloads([]);
+      }
+    } catch (err) {
+      if (isAbortError(err) || signal?.aborted) return;
+      setActiveSession(null);
+      setActiveDownloads([]);
+    }
+  }, []);
+
+  // Backs right off when there is nothing playing and nothing downloading —
+  // which, for most people most of the time, is the normal state of the hub.
+  // Paused entirely while another tab is in front.
+  usePolling(checkTelemetry, {
+    activeMs: 12_000,
+    idleMs: 45_000,
+    isActive: Boolean(activeSession) || activeDownloads.length > 0,
+    enabled: active,
+  });
+
+  const loadHistory = useCallback(async () => {
+    try {
+      const { conversations } = await api.conversations();
+      const pendingId = pendingDeleteRef.current?.item.id;
+      setHistory(
+        pendingId != null
+          ? conversations.filter((c) => c.id !== pendingId)
+          : conversations,
+      );
+    } catch {
+      /* history is a convenience; failing to load it is not worth surfacing */
+    }
+  }, []);
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const hasLoadedHistoryRef = useRef(false);
+  useEffect(() => {
+    if (!active || hasLoadedHistoryRef.current) return;
+    hasLoadedHistoryRef.current = true;
+    void loadHistory();
+  }, [active, loadHistory]);
+
+  const hasLoadedAlertsRef = useRef(false);
+  useEffect(() => {
+    if (!active || hasLoadedAlertsRef.current) return;
+    hasLoadedAlertsRef.current = true;
+    void Promise.allSettled([api.playbackCheckup(), api.myEscalations()]).then(
+      ([checkupRes, escalationsRes]) => {
+        if (!mountedRef.current) return;
+        if (checkupRes.status === "fulfilled" && checkupRes.value.issue) {
+          const issue = checkupRes.value.issue;
+          if (!isCheckupDismissed(issue)) setCheckup(issue);
+        }
+        if (escalationsRes.status === "fulfilled") {
+          const match = (escalationsRes.value.escalations ?? []).find(
+            (esc) => Boolean(esc.admin_reply?.trim()) && !isReplyDismissed(esc),
+          );
+          if (match) setOwnerReply(match);
+        }
+      },
+    );
+  }, [active]);
+  const patchMessageById = useCallback(
+    (messageId: string, update: (m: ChatMessage) => ChatMessage) => {
+      setMessages((current) =>
+        current.map((m) => (m.id === messageId ? update(m) : m)),
+      );
+    },
+    [],
+  );
+
+  const patchLast = useCallback((update: (m: ChatMessage) => ChatMessage) => {
+    setMessages((current) => {
+      if (current.length === 0) return current;
+      const copy = [...current];
+      copy[copy.length - 1] = update(copy[copy.length - 1]);
+      return copy;
+    });
+  }, []);
+
+  const cancelScheduledTextFlush = useCallback(() => {
+    if (textFlushTimerRef.current !== null) {
+      clearTimeout(textFlushTimerRef.current);
+      textFlushTimerRef.current = null;
+    }
+    if (textFlushRafRef.current !== null) {
+      cancelAnimationFrame(textFlushRafRef.current);
+      textFlushRafRef.current = null;
+    }
+  }, []);
+
+  const flushPendingText = useCallback(
+    (expectedMessageId?: string): boolean => {
+      cancelScheduledTextFlush();
+      const pending = pendingTextRef.current;
+      if (!pending || !pending.text) {
+        if (!expectedMessageId || pending?.messageId === expectedMessageId) {
+          pendingTextRef.current = null;
+        }
+        return false;
+      }
+      if (expectedMessageId && pending.messageId !== expectedMessageId) {
+        return false;
+      }
+      const { messageId, text } = pending;
+      pendingTextRef.current = null;
+      lastTextFlushAtRef.current = performance.now();
+      patchMessageById(messageId, (m) => ({
+        ...m,
+        isThinking: false,
+        content: m.content + text,
+      }));
+      return true;
+    },
+    [cancelScheduledTextFlush, patchMessageById],
+  );
+
+  const scheduleTextFlush = useCallback(() => {
+    if (
+      !activeRef.current ||
+      textFlushTimerRef.current !== null ||
+      textFlushRafRef.current !== null
+    ) {
+      return;
+    }
+    const elapsed = performance.now() - lastTextFlushAtRef.current;
+    const remaining = STREAM_FLUSH_INTERVAL_MS - elapsed;
+    if (remaining <= 0) {
+      textFlushRafRef.current = requestAnimationFrame(() => {
+        textFlushRafRef.current = null;
+        if (!activeRef.current) return;
+        flushPendingText();
+      });
+    } else {
+      textFlushTimerRef.current = setTimeout(() => {
+        textFlushTimerRef.current = null;
+        if (!activeRef.current) return;
+        flushPendingText();
+      }, remaining);
+    }
+  }, [flushPendingText]);
+
+  // Cancel any pending rAF handles on unmount.
+  useEffect(() => {
+    return () => {
+      cancelScheduledTextFlush();
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+      if (autoScrollRafRef.current !== null) {
+        cancelAnimationFrame(autoScrollRafRef.current);
+        autoScrollRafRef.current = null;
+      }
+    };
+  }, [cancelScheduledTextFlush]);
+
+  // Coming back to the tab: flush any tokens buffered while hidden and pick up
+  // where the reader left off, or at the newest message if they were following
+  // along. While hidden, pause visual rAF flushes so background streams cause
+  // zero hidden ChatPage renders.
+  const wasActiveRef = useRef(active);
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    const returned = active && !wasActiveRef.current;
+    wasActiveRef.current = active;
+    if (!active) {
+      cancelScheduledTextFlush();
+      return;
+    }
+    if (!returned) return;
+    const flushed = flushPendingText();
+    if (flushed) {
+      pendingScrollRestoreRef.current = true;
+      return;
+    }
+    if (!el) return;
+    const restore = resolveTabReturnScroll(scrollFollowRef.current, {
+      hasMessages: messagesRef.current.length > 0,
+      scrollHeight: el.scrollHeight,
+    });
+    el.scrollTop = restore.targetScrollTop;
+    scrollFollowRef.current = syncTabReturnScrollState(scrollFollowRef.current, {
+      restoredScrollTop: el.scrollTop,
+      pinnedToBottom: restore.pinnedToBottom,
+    });
+  }, [active, cancelScheduledTextFlush, flushPendingText]);
+
+  useLayoutEffect(() => {
+    if (!pendingScrollRestoreRef.current || !activeRef.current) return;
+    pendingScrollRestoreRef.current = false;
+    const el = scrollRef.current;
+    if (!el) return;
+    const restore = resolveTabReturnScroll(scrollFollowRef.current, {
+      hasMessages: messagesRef.current.length > 0,
+      scrollHeight: el.scrollHeight,
+    });
+    el.scrollTop = restore.targetScrollTop;
+    scrollFollowRef.current = syncTabReturnScrollState(scrollFollowRef.current, {
+      restoredScrollTop: el.scrollTop,
+      pinnedToBottom: restore.pinnedToBottom,
+    });
+  }, [messages]);
+
+  // Keep the thread pinned to the bottom when the scroll pane resizes (soft
+  // keyboard opening/closing, multi-line draft growing, attachment preview)
+  // if the reader was already following the bottom.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (!activeRef.current || messagesRef.current.length === 0) return;
+      if (scrollFollowRef.current.autoFollow) {
+        scrollFollowRef.current = pinToBottomState(scrollFollowRef.current, pinScrollToBottom(el));
+      }
+    });
+    ro.observe(el);
+    // Also follow the thread content itself: a smoothly revealed reply keeps
+    // growing for a moment after the last streamed chunk.
+    if (el.firstElementChild) ro.observe(el.firstElementChild);
+    return () => ro.disconnect();
+  }, []);
+
+  // Keep the newest message in view as tokens stream in without fighting the
+  // reader if they intentionally scroll up mid-reply.
+  useEffect(() => {
+    if (!activeRef.current || messages.length === 0) return;
+    if (!scrollFollowRef.current.follow && !scrollFollowRef.current.autoFollow) {
+      if (!showJumpToLatestRef.current) {
+        setShowJumpToLatest(true);
+      }
+      return;
+    }
+    if (autoScrollRafRef.current !== null) {
+      cancelAnimationFrame(autoScrollRafRef.current);
+    }
+    autoScrollRafRef.current = requestAnimationFrame(() => {
+      autoScrollRafRef.current = null;
+      const el = scrollRef.current;
+      if (!el || !activeRef.current || messagesRef.current.length === 0) return;
+      if (!scrollFollowRef.current.follow && !scrollFollowRef.current.autoFollow) {
+        if (!showJumpToLatestRef.current) {
+          setShowJumpToLatest(true);
+        }
+        return;
+      }
+      const { scrollHeight } = el;
+      if (scrollFollowRef.current.follow) {
+        scrollFollowRef.current = smoothScrollToBottomState(
+          scrollFollowRef.current,
+          el.scrollTop,
+        );
+        scrollElementTo(el, { top: scrollHeight });
+        setShowJumpToLatest((prev) => (prev ? false : prev));
+      } else if (scrollFollowRef.current.autoFollow) {
+        if (isBusy()) {
+          scrollFollowRef.current = pinToBottomState(scrollFollowRef.current, pinScrollToBottom(el));
+        } else {
+          scrollFollowRef.current = smoothScrollToBottomState(
+            scrollFollowRef.current,
+            el.scrollTop,
+          );
+          scrollElementTo(el, { top: scrollHeight });
+        }
+      }
+    });
+    return () => {
+      if (autoScrollRafRef.current !== null) {
+        cancelAnimationFrame(autoScrollRafRef.current);
+        autoScrollRafRef.current = null;
+      }
+    };
+  }, [messages, busy]);
+
+  // Scrolling back up during a long answer shouldn't strand the reader or yank
+  // them back down on the next streamed token.
+  // Coalesced per animation frame and only triggers state updates on boolean flips.
+  const handleScroll = useCallback(() => {
+    if (!activeRef.current || scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const el = scrollRef.current;
+      if (!el || !activeRef.current) return;
+      const result = applyScrollEvent(scrollFollowRef.current, {
+        scrollTop: el.scrollTop,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+        hasMessages: messagesRef.current.length > 0,
+      });
+      scrollFollowRef.current = result.state;
+      setAtTop((prev) => (prev === result.atTop ? prev : result.atTop));
+      setShowJumpToLatest((prev) =>
+        prev === result.showJumpToLatest ? prev : result.showJumpToLatest,
+      );
+    });
+  }, []);
+
+  const resetChatLocal = useCallback(() => {
+    abortRequest();
+    cancelScheduledTextFlush();
+    pendingTextRef.current = null;
+    pendingDoneAnnounceIdRef.current = null;
+    conversationIdRef.current = null;
+    loadingConversationIdRef.current = null;
+    loadingConversationRef.current = false;
+    pushedChatEntryRef.current = false;
+    messagesRef.current = [];
+    setLiveAnnouncement("");
+    setLoadingConversation(false);
+    setMessages([]);
+    setConversationId(null);
+    setPendingImage(null);
+    setImageError(null);
+    setShowHistory(false);
+    setShowJumpToLatest(false);
+    scrollFollowRef.current = resetThreadScrollState();
+    scrollRef.current?.scrollTo({ top: 0 });
+    landingScrollRef.current?.scrollTo({ top: 0 });
+    setAtTop(true);
+  }, [abortRequest, cancelScheduledTextFlush]);
+
+  const syncChatUrl = useCallback(
+    (target: number | "new", options?: { replace?: boolean }) => {
+      if (locationRef.current.pathname !== "/") return;
+      const parsed = parseChatSearchParam(locationRef.current.search);
+      const nextSearch = buildChatSearch(locationRef.current.search, target);
+      if (locationRef.current.search === nextSearch) return;
+
+      const shouldReplace = Boolean(options?.replace) || parsed.kind !== "none";
+      if (!shouldReplace) {
+        pushedChatEntryRef.current = true;
+      }
+      navigate({ pathname: "/", search: nextSearch }, { replace: shouldReplace });
+    },
+    [navigate],
+  );
+
+  const startNewChat = useCallback(() => {
+    const currentSearch = locationRef.current.search;
+    const hadChatEntry =
+      locationRef.current.pathname === "/" &&
+      parseChatSearchParam(currentSearch).kind !== "none";
+    const shouldPop = hadChatEntry && canSafelyPopChatEntry(pushedChatEntryRef.current);
+    resetChatLocal();
+    if (hadChatEntry) {
+      if (shouldPop) {
+        navigate(-1);
+      } else {
+        navigate(
+          { pathname: "/", search: buildChatSearch(currentSearch, null) },
+          { replace: true },
+        );
+      }
+    }
+  }, [navigate, resetChatLocal]);
+
+  // Tapping the Assistant tab icon closes an active chat and returns home,
+  // or scrolls to the top when already on the landing screen.
+  useTabReselect("/", () => {
+    if (messagesRef.current.length > 0 || loadingConversationRef.current) {
+      startNewChat();
+    } else {
+      scrollElementTo(scrollRef.current, { top: 0 });
+    }
+  });
+
+  const jumpToLatest = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    scrollFollowRef.current = jumpToLatestState(scrollFollowRef.current, el.scrollTop);
+    scrollElementTo(el, { top: el.scrollHeight });
+    setShowJumpToLatest(false);
+  }, []);
+
+  const handleEventFor = useCallback(
+    (assistantMessageId: string, event: ChatEvent) => {
+      const targetPatch = (fn: (m: ChatMessage) => ChatMessage) =>
+        patchMessageById(assistantMessageId, fn);
+
+      switch (event.type) {
+        case "thinking":
+          flushPendingText(assistantMessageId);
+          targetPatch((m) => ({ ...m, isThinking: true }));
+          setLiveAnnouncement(
+            t("chat.thinking", { defaultValue: lang === "el" ? "Σκέφτομαι…" : "Thinking…" }),
+          );
+          break;
+
+        case "text": {
+          const current = pendingTextRef.current;
+          if (current && current.messageId === assistantMessageId) {
+            current.text += event.text;
+          } else {
+            if (current && current.text) {
+              flushPendingText();
+            }
+            pendingTextRef.current = { messageId: assistantMessageId, text: event.text };
+          }
+          scheduleTextFlush();
+          break;
+        }
+
+        case "tool":
+          flushPendingText(assistantMessageId);
+          if (event.status === "running") {
+            setLiveAnnouncement(
+              t(`chat.tools.${event.name}`, {
+                defaultValue: t("chat.tools.generic", {
+                  defaultValue: lang === "el" ? "Έλεγχος…" : "Checking…",
+                }),
+              }),
+            );
+          }
+          targetPatch((m) => {
+            const tools = [...m.tools];
+            if (event.status === "running") {
+              tools.push({ id: nextToolId(), name: event.name, status: "running" });
+            } else {
+              const runningIdx = tools.findIndex(
+                (tool) => tool.name === event.name && tool.status === "running",
+              );
+              if (runningIdx !== -1) {
+                tools[runningIdx] = { ...tools[runningIdx], status: "done" };
+              } else {
+                tools.push({ id: nextToolId(), name: event.name, status: "done" });
+              }
+            }
+            return { ...m, isThinking: false, tools };
+          });
+          break;
+
+        case "widget":
+          flushPendingText(assistantMessageId);
+          targetPatch((m) => {
+            const existing = m.widgets ?? [];
+            const incomingTitle = "title" in event.widget ? event.widget.title : "";
+            const dup = existing.some(
+              (w) =>
+                w.kind === event.widget.kind &&
+                ("title" in w ? w.title : "") === incomingTitle,
+            );
+            if (dup) return m;
+            return { ...m, widgets: [...existing, event.widget] };
+          });
+          break;
+
+        case "options":
+          flushPendingText(assistantMessageId);
+          targetPatch((m) => ({
+            ...m,
+            options: Array.isArray(event.options) ? event.options : [],
+          }));
+          break;
+
+        case "confirmation":
+          flushPendingText(assistantMessageId);
+          targetPatch((m) => {
+            const existing = m.confirmations ?? [];
+            if (existing.some((c) => c.token === event.token)) return m;
+            return {
+              ...m,
+              isThinking: false,
+              confirmations: [...existing, toConfirmation(event, "pending")],
+            };
+          });
+          break;
+
+        case "done":
+          flushPendingText(assistantMessageId);
+          pendingDoneAnnounceIdRef.current = assistantMessageId;
+          targetPatch((m) => ({ ...m, isThinking: false }));
+          conversationIdRef.current = event.conversation_id;
+          setConversationId(event.conversation_id);
+          syncChatUrl(event.conversation_id, { replace: true });
+          void loadHistory();
+          break;
+
+        case "error":
+          flushPendingText(assistantMessageId);
+          targetPatch((m) => ({ ...m, isThinking: false, error: event.code, errorText: undefined }));
+          if (event.code === "unauthorized") {
+            void refresh();
+          }
+          break;
+      }
+    },
+    [patchMessageById, flushPendingText, scheduleTextFlush, syncChatUrl, loadHistory, refresh, t, lang],
+  );
+
+  // Announce completed assistant replies once streaming finishes instead of
+  // flooding screen readers on every streamed token.
+  useEffect(() => {
+    if (busy || !pendingDoneAnnounceIdRef.current) return;
+    const targetId = pendingDoneAnnounceIdRef.current;
+    pendingDoneAnnounceIdRef.current = null;
+    const completed = messages.find((m) => m.id === targetId);
+    if (!completed || completed.error) return;
+    let cancelled = false;
+    void loadMediaHelpers().then(({ parseOptions }) => {
+      if (cancelled) return;
+      const { cleanContent } = parseOptions(completed.content);
+      const trimmedReply = cleanContent.trim();
+      if (trimmedReply) {
+        setLiveAnnouncement(
+          t("chat.assistantReplied", {
+            reply: trimmedReply,
+            defaultValue:
+              lang === "el"
+                ? `Απάντηση βοηθού: ${trimmedReply}`
+                : `Assistant replied: ${trimmedReply}`,
+          }),
+        );
+      } else if (completed.widgets?.length || completed.confirmations?.length) {
+        setLiveAnnouncement(
+          t("chat.assistantReplyReady", {
+            defaultValue:
+              lang === "el"
+                ? "Η απάντηση του βοηθού είναι έτοιμη."
+                : "Assistant reply ready.",
+          }),
+        );
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [busy, messages, t, lang]);
+
+  const send = useCallback(
+    async (
+      text: string,
+      streamOverride?: PlaybackSession | null,
+      chatOptions?: StreamChatOptions,
+      extra?: {
+        forceNewConversation?: boolean;
+        retryMessageId?: string;
+        imagePreviewUrl?: string;
+      },
+    ) => {
+      const trimmed = text.trim();
+      const imageToUse =
+        extra?.retryMessageId != null
+          ? null
+          : chatOptions?.imageBase64 && chatOptions?.imageMimeType
+            ? {
+                base64: chatOptions.imageBase64,
+                mimeType: chatOptions.imageMimeType as PendingImage["mimeType"],
+                previewUrl: extra?.imagePreviewUrl ?? "",
+                name: "screenshot",
+              }
+            : pendingImageRef.current;
+
+      const hasImage = Boolean(
+        imageToUse?.base64 || (chatOptions?.imageBase64 && chatOptions?.imageMimeType),
+      );
+      const forceNew = Boolean(extra?.forceNewConversation);
+      if ((!trimmed && !hasImage) || (isBusy() && !forceNew)) return;
+
+      const { epoch, signal } = beginRequest();
+      pendingDoneAnnounceIdRef.current = null;
+      setLiveAnnouncement("");
+      loadingConversationIdRef.current = null;
+      setLoadingConversation(false);
+
+      if (forceNew) {
+        cancelScheduledTextFlush();
+        pendingTextRef.current = null;
+        conversationIdRef.current = null;
+        setConversationId(null);
+        setShowJumpToLatest(false);
+        scrollFollowRef.current = resetThreadScrollState();
+      }
+
+      const streamToAttach =
+        streamOverride !== undefined ? streamOverride : attachedStreamRef.current;
+      const mergedContext: Record<string, unknown> | null =
+        chatOptions?.context || streamToAttach
+          ? {
+              ...(chatOptions?.context ?? {}),
+              ...(streamToAttach ? { attached_stream: streamToAttach } : {}),
+            }
+          : null;
+
+      const effectiveOptions: StreamChatOptions = {
+        subtitleRequestId: chatOptions?.subtitleRequestId ?? null,
+        context: mergedContext,
+        imageBase64: chatOptions?.imageBase64 ?? imageToUse?.base64 ?? null,
+        imageMimeType: chatOptions?.imageMimeType ?? imageToUse?.mimeType ?? null,
+      };
+      const previewUrl = extra?.imagePreviewUrl ?? imageToUse?.previewUrl;
+
+      const retryPayload: RetryPayload = {
+        text: trimmed,
+        stream: streamToAttach ?? null,
+        options: effectiveOptions,
+        imagePreviewUrl: previewUrl,
+      };
+
+      syncChatUrl(forceNew || conversationIdRef.current == null ? "new" : conversationIdRef.current);
+      if (!extra?.retryMessageId) {
+        landingComposerRef.current?.clear();
+        threadComposerRef.current?.clear();
+        setPendingImage(null);
+        setImageError(null);
+      }
+      setShowHistory(false);
+      scrollFollowRef.current = requestFollowState(scrollFollowRef.current);
+      warmMarkdown();
+      warmChatWidgets();
+      warmConfirmationCards();
+      warmChatThreadSkeleton();
+      void loadMediaHelpers();
+
+      const assistantId = extra?.retryMessageId ?? nextId();
+      if (extra?.retryMessageId) {
+        patchMessageById(assistantId, (m) => ({
+          ...m,
+          content: "",
+          tools: [],
+          widgets: undefined,
+          options: undefined,
+          confirmations: undefined,
+          isThinking: false,
+          error: undefined,
+          errorText: undefined,
+          retryPayload,
+        }));
+      } else {
+        const userMsg: ChatMessage = {
+          id: nextId(),
+          role: "user",
+          content: trimmed,
+          tools: [],
+          attachedStream: streamToAttach ? { ...streamToAttach } : undefined,
+          imagePreviewUrl: previewUrl,
+        };
+        const assistantMsg: ChatMessage = {
+          id: assistantId,
+          role: "assistant",
+          content: "",
+          tools: [],
+          retryPayload,
+        };
+        setMessages((current) =>
+          forceNew ? [userMsg, assistantMsg] : [...current, userMsg, assistantMsg],
+        );
+      }
+
+      try {
+        await streamChat({
+          message: trimmed,
+          conversationId: forceNew ? null : conversationIdRef.current,
+          onEvent: (ev) => {
+            if (!isCurrentRequest(epoch) || signal.aborted) return;
+            handleEventFor(assistantId, ev);
+          },
+          signal,
+          ...effectiveOptions,
+        });
+      } catch (err) {
+        if (isCurrentRequest(epoch) && !signal.aborted) {
+          flushPendingText(assistantId);
+          patchMessageById(assistantId, (m) => ({
+            ...m,
+            isThinking: false,
+            error: isStreamConnectivityError(err) ? "assistant_unreachable" : "assistant_error",
+            errorText: undefined,
+          }));
+        }
+      } finally {
+        if (isCurrentRequest(epoch)) {
+          flushPendingText(assistantId);
+          patchMessageById(assistantId, (m) => ({
+            ...m,
+            isThinking: false,
+            tools: m.tools.map((tool) => ({ ...tool, status: "done" as const })),
+          }));
+          finishRequest(epoch);
+        }
+      }
+    },
+    [
+      isBusy,
+      beginRequest,
+      isCurrentRequest,
+      finishRequest,
+      handleEventFor,
+      patchMessageById,
+      syncChatUrl,
+      flushPendingText,
+      cancelScheduledTextFlush,
+    ],
+  );
+
+  const stopGenerating = useCallback(() => {
+    pendingDoneAnnounceIdRef.current = null;
+    abortRequest();
+    flushPendingText();
+    patchLast((m) => {
+      const isEmptyAssistant =
+        m.role === "assistant" &&
+        m.content.trim().length === 0 &&
+        !m.error &&
+        !m.errorText &&
+        (!m.confirmations || m.confirmations.length === 0) &&
+        (!m.widgets || m.widgets.length === 0) &&
+        (!m.options || m.options.length === 0);
+      return {
+        ...m,
+        isThinking: false,
+        tools: m.tools.map((tool) => ({ ...tool, status: "done" as const })),
+        ...(isEmptyAssistant ? { error: "generation_stopped", errorText: undefined } : {}),
+      };
+    });
+  }, [abortRequest, flushPendingText, patchLast]);
+
+  const openConversation = useCallback(async (id: number) => {
+    const { epoch } = beginRequest({ busy: false });
+    cancelScheduledTextFlush();
+    pendingTextRef.current = null;
+    loadingConversationIdRef.current = { id, epoch };
+    setShowHistory(false);
+    setShowJumpToLatest(false);
+    setPendingImage(null);
+    setImageError(null);
+    setLoadingConversation(true);
+    scrollFollowRef.current = openConversationScrollState();
+    syncChatUrl(id);
+    warmMarkdown();
+    warmChatWidgets();
+    warmConfirmationCards();
+    warmChatThreadSkeleton();
+    void loadMediaHelpers();
+    try {
+      const conversation = await api.conversation(id);
+      if (!isCurrentRequest(epoch)) return;
+      conversationIdRef.current = id;
+      setConversationId(id);
+      setShowJumpToLatest(false);
+      scrollFollowRef.current = openConversationScrollState();
+      setMessages(
+        conversation.messages.map((m) => ({
+          id: nextId(),
+          role: m.role === "user" ? "user" : "assistant",
+          content: m.content,
+          // The backend sends the tool trace back; dropping it meant a
+          // reloaded conversation silently lost the "checked your stream"
+          // chips that explain how the answer was reached.
+          tools: (m.tools ?? []).map((tool, idx) => ({
+            id: `hist-${idx}-${tool.name}`,
+            name: tool.name,
+            status: "done" as const,
+          })),
+          widgets: m.widgets ?? [],
+          options: m.options ?? [],
+          confirmations: (m.confirmations ?? []).map((c: PersistedConfirmation) =>
+            toConfirmation(c, c.state),
+          ),
+        })),
+      );
+    } catch {
+      if (!isCurrentRequest(epoch)) return;
+      // Tapping a conversation and having nothing at all happen reads as the
+      // app being broken. Show the thread as failed rather than staying put.
+      setMessages([
+        {
+          id: nextId(),
+          role: "assistant",
+          content: "",
+          tools: [],
+          error: "conversation_load_failed",
+          retryOpenConversationId: id,
+        },
+      ]);
+    } finally {
+      if (isCurrentRequest(epoch)) {
+        loadingConversationIdRef.current = null;
+        setLoadingConversation(false);
+      }
+    }
+  }, [beginRequest, isCurrentRequest, cancelScheduledTextFlush, syncChatUrl]);
+
+  useEffect(
+    () => () => {
+      didMountHydrateRef.current = false;
+      loadingConversationIdRef.current = null;
+    },
+    [],
+  );
+
+  // Synchronize URL `?chat=<id>` with active thread state across mount hydration,
+  // browser Back/Forward (`POP`), and non-`POP` tab switches back to `/`.
+  useEffect(() => {
+    if (!active) return;
+
+    const isInitialActiveMount = !didMountHydrateRef.current;
+    didMountHydrateRef.current = true;
+
+    // Preserve router location.state handoffs (prompt, escalate, subtitleContext,
+    // attachedStream) so the contextual handoff effect can consume them intact.
+    if (hasContextualChatNavState(location.state) && lastHandledKeyRef.current !== location.key) {
+      return;
+    }
+
+    const parsed = parseChatSearchParam(location.search);
+    const activeLoadingEntry = loadingConversationIdRef.current;
+    const isActivelyLoading =
+      activeLoadingEntry !== null && isCurrentRequest(activeLoadingEntry.epoch);
+    const hasOpenThread =
+      messagesRef.current.length > 0 || (loadingConversationRef.current && isActivelyLoading);
+
+    if (parsed.kind === "id") {
+      if (isInitialActiveMount || navigationType === "POP") {
+        const alreadyLoaded = conversationIdRef.current === parsed.id;
+        const alreadyLoading = isActivelyLoading && activeLoadingEntry.id === parsed.id;
+        const alreadyFailed = messagesRef.current.some(
+          (m) => m.retryOpenConversationId === parsed.id,
+        );
+        if (!alreadyLoaded && !alreadyLoading && !alreadyFailed) {
+          void openConversation(parsed.id);
+        }
+      }
+      return;
+    }
+
+    if (parsed.kind === "new") {
+      if (!hasOpenThread && !isBusy()) {
+        pushedChatEntryRef.current = false;
+        navigate(
+          { pathname: "/", search: buildChatSearch(location.search, null) },
+          { replace: true },
+        );
+      } else if (hasOpenThread && conversationIdRef.current != null) {
+        navigate(
+          { pathname: "/", search: buildChatSearch(location.search, conversationIdRef.current) },
+          { replace: true },
+        );
+      }
+      return;
+    }
+
+    if (parsed.kind === "invalid") {
+      if (navigationType === "POP" && hasOpenThread) {
+        resetChatLocal();
+      } else {
+        pushedChatEntryRef.current = false;
+      }
+      navigate(
+        { pathname: "/", search: buildChatSearch(location.search, null) },
+        { replace: true },
+      );
+      return;
+    }
+
+    // parsed.kind === "none"
+    if (navigationType === "POP" && hasOpenThread) {
+      resetChatLocal();
+    } else if (navigationType !== "POP" && hasOpenThread) {
+      const restoreTarget =
+        conversationIdRef.current ??
+        (isActivelyLoading ? activeLoadingEntry.id : null) ??
+        messagesRef.current.find((m) => m.retryOpenConversationId != null)
+          ?.retryOpenConversationId ??
+        "new";
+      pushedChatEntryRef.current = false;
+      navigate(
+        { pathname: "/", search: buildChatSearch(location.search, restoreTarget) },
+        { replace: true },
+      );
+    }
+  }, [
+    active,
+    navigationType,
+    location.search,
+    location.state,
+    location.key,
+    navigate,
+    resetChatLocal,
+    openConversation,
+    isBusy,
+    isCurrentRequest,
+  ]);
+
+  const commitConversationDelete = useCallback(
+    async (pending: NonNullable<typeof pendingDeleteRef.current>) => {
+      try {
+        await api.deleteConversation(pending.item.id);
+        if (mountedRef.current) {
+          void loadHistory();
+        }
+      } catch {
+        if (!mountedRef.current) return;
+        setHistory((prev) => {
+          if (prev.some((c) => c.id === pending.item.id)) return prev;
+          const next = [...prev];
+          next.splice(Math.min(pending.index, next.length), 0, pending.item);
+          return next;
+        });
+        setToast({
+          id: `delete-chat-${pending.item.id}-${Date.now()}`,
+          type: "error",
+          title: t("chat.deleteFailedTitle"),
+          message: t("chat.deleteFailedMessage"),
+        });
+      }
+    },
+    [loadHistory, t],
+  );
+
+  const flushPendingDelete = useCallback(() => {
+    const pending = pendingDeleteRef.current;
+    if (!pending) return;
+    pendingDeleteRef.current = null;
+    void commitConversationDelete(pending);
+  }, [commitConversationDelete]);
+
+  const flushPendingDeleteRef = useRef(flushPendingDelete);
+  flushPendingDeleteRef.current = flushPendingDelete;
+
+  useEffect(() => {
+    if (!active) {
+      flushPendingDelete();
+      setToast((cur) => (cur?.onUndo ? null : cur));
+    }
+  }, [active, flushPendingDelete]);
+
+  useEffect(() => {
+    return () => {
+      flushPendingDeleteRef.current();
+    };
+  }, []);
+
+  const undoConversationDelete = useCallback((id: number) => {
+    const pending = pendingDeleteRef.current;
+    if (!pending || pending.item.id !== id) return;
+    pendingDeleteRef.current = null;
+    setHistory((prev) => {
+      if (prev.some((c) => c.id === pending.item.id)) return prev;
+      const next = [...prev];
+      next.splice(Math.min(pending.index, next.length), 0, pending.item);
+      return next;
+    });
+    if (
+      pending.wasActive &&
+      conversationIdRef.current === null &&
+      messagesRef.current.length === 0
+    ) {
+      conversationIdRef.current = pending.previousConversationId;
+      setConversationId(pending.previousConversationId);
+      setMessages(pending.previousMessages);
+    }
+    setToast(null);
+  }, []);
+
+  const removeConversation = useCallback(
+    (id: number) => {
+      if (pendingDeleteRef.current) {
+        if (pendingDeleteRef.current.item.id === id) return;
+        flushPendingDelete();
+      }
+      const currentHistory = historyRef.current;
+      const index = currentHistory.findIndex((c) => c.id === id);
+      if (index === -1) return;
+      const item = currentHistory[index];
+      const wasActive = id === conversationIdRef.current;
+      const previousMessages = wasActive ? [...messagesRef.current] : [];
+
+      pendingDeleteRef.current = {
+        item,
+        index,
+        wasActive,
+        previousMessages,
+        previousConversationId: wasActive ? id : null,
+      };
+
+      setHistory((prev) => prev.filter((c) => c.id !== id));
+      if (wasActive) startNewChat();
+
+      setToast({
+        id: `undo-chat-${id}-${Date.now()}`,
+        type: "info",
+        title: t("chat.deletedToastTitle"),
+        message: item.title,
+        durationMs: 5000,
+        undoLabel: t("common.undo"),
+        onUndo: () => undoConversationDelete(id),
+      });
+    },
+    [flushPendingDelete, startNewChat, t, undoConversationDelete],
+  );
+
+  const handleToastClose = useCallback(() => {
+    flushPendingDelete();
+    setToast(null);
+  }, [flushPendingDelete]);
+
+  const resolveConfirmation = useCallback(
+    async (messageId: string, token: string, ratingKey?: string) => {
+      if (isBusy()) return;
+      const target = messagesRef.current.find((m) => m.id === messageId);
+      const targetConfirm = target?.confirmations?.find((c) => c.token === token);
+      if (!targetConfirm) return;
+
+      setMessages((current) =>
+        current.map((m) =>
+          m.id === messageId
+            ? {
+                ...m,
+                error: undefined,
+                errorText: undefined,
+                confirmations: (m.confirmations ?? []).map((c) =>
+                  c.token === token ? { ...c, state: "sending" as const } : c,
+                ),
+              }
+            : m,
+        ),
+      );
+
+      try {
+        const result = await api.confirm(token, ratingKey);
+        if (result.ok) {
+          setMessages((current) =>
+            current.map((m) =>
+              m.id === messageId
+                ? {
+                    ...m,
+                    error: undefined,
+                    errorText: undefined,
+                    confirmations: (m.confirmations ?? []).map((c) =>
+                      c.token === token
+                        ? {
+                            ...c,
+                            state: "resolved" as const,
+                            outcome: result.message,
+                            offerPush: Boolean(result.offer_push),
+                          }
+                        : c,
+                    ),
+                  }
+                : m,
+            ),
+          );
+        } else {
+          const retryable = result.retryable !== false;
+          const errorText = resolveConfirmationErrorText(result, t);
+          setMessages((current) =>
+            current.map((m) =>
+              m.id === messageId
+                ? {
+                    ...m,
+                    confirmations: (m.confirmations ?? []).map((c) =>
+                      c.token === token
+                        ? retryable
+                          ? { ...c, state: "pending" as const }
+                          : {
+                              ...c,
+                              state: "cancelled" as const,
+                              outcome: t("chat.confirm.closed"),
+                            }
+                        : c,
+                    ),
+                    error: undefined,
+                    errorText,
+                  }
+                : m,
+            ),
+          );
+        }
+      } catch {
+        setMessages((current) =>
+          current.map((m) =>
+            m.id === messageId
+              ? {
+                  ...m,
+                  confirmations: (m.confirmations ?? []).map((c) =>
+                    c.token === token ? { ...c, state: "pending" as const } : c,
+                  ),
+                  error: undefined,
+                  errorText: t("common.error"),
+                }
+              : m,
+          ),
+        );
+      }
+    },
+    [isBusy, t],
+  );
+
+  const cancelConfirmation = useCallback(
+    async (messageId: string, token: string) => {
+      if (isBusy()) return;
+      setMessages((current) =>
+      current.map((m) =>
+        m.id === messageId
+          ? {
+              ...m,
+              confirmations: (m.confirmations ?? []).map((c) =>
+                c.token === token ? { ...c, state: "cancelled" as const } : c,
+              ),
+            }
+          : m,
+      ),
+    );
+    try {
+      const res = await api.cancelChatConfirmation(token);
+      if (res.message) {
+        setMessages((current) =>
+          current.map((m) =>
+            m.id === messageId
+              ? {
+                  ...m,
+                  confirmations: (m.confirmations ?? []).map((c) =>
+                    c.token === token
+                      ? { ...c, state: "cancelled" as const, outcome: res.message }
+                      : c,
+                  ),
+                }
+              : m,
+          ),
+        );
+      }
+    } catch {
+      /* keep local cancelled state so the card stays dismissed */
+    }
+  }, [isBusy]);
+
+  const triggerDiscordEscalation = useCallback(
+    async (summary?: string, forceNew = false, retryMessageId?: string) => {
+      if (isBusy() && !forceNew) return;
+      const { epoch, signal } = beginRequest();
+      loadingConversationIdRef.current = null;
+      setLoadingConversation(false);
+      if (forceNew) {
+        cancelScheduledTextFlush();
+        pendingTextRef.current = null;
+        conversationIdRef.current = null;
+        setConversationId(null);
+        setShowJumpToLatest(false);
+        scrollFollowRef.current = resetThreadScrollState();
+      }
+      setShowHistory(false);
+      syncChatUrl(forceNew || conversationIdRef.current == null ? "new" : conversationIdRef.current);
+      warmConfirmationCards();
+      if (retryMessageId) {
+        patchMessageById(retryMessageId, (m) => ({
+          ...m,
+          error: undefined,
+          confirmations: undefined,
+        }));
+      }
+      try {
+        const resp = await api.prepareEscalation(
+          summary,
+          forceNew ? null : conversationIdRef.current,
+          signal,
+        );
+        if (!isCurrentRequest(epoch) || signal.aborted) return;
+        conversationIdRef.current = resp.conversation_id;
+        setConversationId(resp.conversation_id);
+        syncChatUrl(resp.conversation_id, { replace: true });
+        scrollFollowRef.current = requestFollowState(scrollFollowRef.current);
+        const confirmation: Confirmation = {
+          token: resp.token,
+          kind: "contact_owner",
+          summary: resp.payload.summary,
+          sessionCount: resp.payload.session_count,
+          activeStream: resp.payload.active_stream,
+          state: "pending",
+        };
+        if (retryMessageId) {
+          patchMessageById(retryMessageId, (m) => ({
+            ...m,
+            error: undefined,
+            retryEscalation: undefined,
+            confirmations: [confirmation],
+          }));
+        } else {
+          const escalationMsg: ChatMessage = {
+            id: nextId(),
+            role: "assistant",
+            content: "",
+            tools: [],
+            confirmations: [confirmation],
+          };
+          setMessages((current) => (forceNew ? [escalationMsg] : [...current, escalationMsg]));
+        }
+        void loadHistory();
+      } catch {
+        if (!isCurrentRequest(epoch) || signal.aborted) return;
+        scrollFollowRef.current = requestFollowState(scrollFollowRef.current);
+        const retryEscalation: RetryEscalationPayload = { summary, forceNew };
+        if (retryMessageId) {
+          patchMessageById(retryMessageId, (m) => ({
+            ...m,
+            error: "escalation_failed",
+            retryEscalation,
+          }));
+        } else {
+          const errorMsg: ChatMessage = {
+            id: nextId(),
+            role: "assistant",
+            content: "",
+            tools: [],
+            error: "escalation_failed",
+            retryEscalation,
+          };
+          setMessages((current) => (forceNew ? [errorMsg] : [...current, errorMsg]));
+        }
+      } finally {
+        finishRequest(epoch);
+      }
+    },
+    [
+      isBusy,
+      beginRequest,
+      isCurrentRequest,
+      finishRequest,
+      syncChatUrl,
+      patchMessageById,
+      cancelScheduledTextFlush,
+      loadHistory,
+    ],
+  );
+
+  // Handle incoming contextual navigation state (prompt, escalate, subtitleContext, attachedStream).
+  // Contextual jumps from other pages always start a clean new conversation.
+  useEffect(() => {
+    const state = location.state as {
+      prompt?: string;
+      escalate?: string;
+      attachedStream?: PlaybackSession;
+      subtitleRequestId?: number;
+      subtitleContext?: Record<string, unknown>;
+    } | null;
+
+    if (!state || lastHandledKeyRef.current === location.key) return;
+    const hasContextualState = Boolean(
+      state.prompt || state.escalate || state.subtitleContext || state.attachedStream,
+    );
+    if (!hasContextualState) return;
+
+    lastHandledKeyRef.current = location.key;
+
+    if (state.attachedStream) {
+      setAttachedStream(state.attachedStream);
+      userDetachedRef.current = false;
+    } else if (state.prompt || state.escalate || state.subtitleContext) {
+      setAttachedStream(null);
+      userDetachedRef.current = false;
+    }
+
+    if (state.escalate) {
+      clearNavState();
+      void triggerDiscordEscalation(state.escalate, true);
+      return;
+    }
+
+    if (state.prompt) {
+      const options: StreamChatOptions | undefined =
+        state.subtitleRequestId != null || state.subtitleContext != null
+          ? {
+              subtitleRequestId: state.subtitleRequestId ?? null,
+              context: state.subtitleContext ?? null,
+            }
+          : undefined;
+      clearNavState();
+      void send(state.prompt, state.attachedStream ?? null, options, {
+        forceNewConversation: true,
+      });
+      return;
+    }
+
+    // Arrived with attachedStream or subtitleContext only (no immediate prompt)
+    resetChatLocal();
+    clearNavState();
+  }, [
+    location.key,
+    location.state,
+    send,
+    triggerDiscordEscalation,
+    resetChatLocal,
+    clearNavState,
+  ]);
+
+  const handleSelectOption = useCallback(
+    (option: ChatOption, resolvedIntent: ResolvedChipIntent) => {
+      const prompt = typeof option === "string" ? option : option.prompt || option.label;
+      if (resolvedIntent === "other") {
+        threadComposerRef.current?.focus();
+      } else if (resolvedIntent === "escalate") {
+        const lastUserMsg = [...messagesRef.current]
+          .reverse()
+          .find((m) => m.role === "user");
+        const issueSummary = resolveEscalationPrompt(option, lastUserMsg?.content);
+        void triggerDiscordEscalation(issueSummary);
+      } else {
+        void send(prompt);
+      }
+    },
+    [send, triggerDiscordEscalation],
+  );
+
+  const handleWidgetActionPrompt = useCallback(
+    (prompt: string) => {
+      void send(prompt);
+    },
+    [send],
+  );
+
+  const handleWidgetEscalate = useCallback(
+    (summary: string) => {
+      void triggerDiscordEscalation(summary);
+    },
+    [triggerDiscordEscalation],
+  );
+
+  const handleRetryMessage = useCallback(
+    (message: ChatMessage) => {
+      if (isBusy()) return;
+      if (message.retryOpenConversationId != null) {
+        void openConversation(message.retryOpenConversationId);
+        return;
+      }
+      if (message.retryEscalation != null) {
+        void triggerDiscordEscalation(
+          message.retryEscalation.summary,
+          Boolean(message.retryEscalation.forceNew),
+          message.id,
+        );
+        return;
+      }
+      if (message.retryPayload) {
+        const rp = message.retryPayload;
+        void send(rp.text, rp.stream, rp.options, {
+          retryMessageId: message.id,
+          imagePreviewUrl: rp.imagePreviewUrl,
+        });
+      }
+    },
+    [isBusy, openConversation, send, triggerDiscordEscalation],
+  );
+
+  const openHistory = useCallback(() => {
+    setHasOpenedHistory(true);
+    setShowHistory(true);
+  }, []);
+  const closeHistory = useCallback(() => setShowHistory(false), []);
+  const handleAttachImageClick = useCallback(() => {
+    fileInputRef.current?.click();
+  }, []);
+  const handleToggleStream = useCallback(() => {
+    if (attachedStreamRef.current) {
+      userDetachedRef.current = true;
+      setAttachedStream(null);
+    } else if (activeSessionRef.current) {
+      userDetachedRef.current = false;
+      setAttachedStream(activeSessionRef.current);
+    }
+  }, []);
+  const handleLandingBlur = useCallback(() => {
+    scrollElementTo(scrollRef.current, { top: 0 });
+    scrollElementTo(landingScrollRef.current, { top: 0 });
+  }, []);
+  const handleLandingContextScroll = useCallback((event: React.UIEvent<HTMLDivElement>) => {
+    if (!activeRef.current) return;
+    const nextAtTop = event.currentTarget.scrollTop < 4;
+    setAtTop((prev) => (prev === nextAtTop ? prev : nextAtTop));
+  }, []);
+  const handleComposerSubmit = useCallback(
+    (text: string) => {
+      void send(text);
+    },
+    [send],
+  );
+  const handleRemovePendingImage = useCallback(() => setPendingImage(null), []);
+  const handleDismissImageError = useCallback(() => setImageError(null), []);
+
+  // Consume any one-shot hand-off from the lightweight landing shell (prompt
+  // submit, quick-ask chip, pending image attachment, draft text, history open,
+  // or escalation) so no user input is lost during the lazy module transition.
+  const consumedHandoffRef = useRef(false);
+  useEffect(() => {
+    if (!initialHandoff || consumedHandoffRef.current) return;
+    consumedHandoffRef.current = true;
+    onConsumeHandoff?.();
+
+    const { prompt, draft, imageFile, openHistory: shouldOpenHistory, escalate, focusComposer } =
+      initialHandoff;
+
+    if (draft) {
+      landingComposerRef.current?.setValue(draft);
+    }
+
+    if (escalate) {
+      void triggerDiscordEscalation();
+      return;
+    }
+
+    if (shouldOpenHistory) {
+      openHistory();
+    }
+
+    if (prompt !== undefined) {
+      if (imageFile) {
+        void (async () => {
+          try {
+            const prepared = await compressImageFile(imageFile);
+            if (!mountedRef.current) return;
+            await send(
+              prompt,
+              undefined,
+              {
+                imageBase64: prepared.base64,
+                imageMimeType: prepared.mimeType,
+              },
+              { imagePreviewUrl: prepared.previewUrl },
+            );
+          } catch {
+            if (!mountedRef.current) return;
+            await attachImageFile(imageFile);
+            if (prompt.trim()) {
+              landingComposerRef.current?.setValue(prompt);
+            }
+          }
+        })();
+      } else {
+        void send(prompt);
+      }
+      return;
+    }
+
+    if (imageFile) {
+      void attachImageFile(imageFile);
+    }
+
+    if (focusComposer) {
+      landingComposerRef.current?.focus();
+    }
+  }, [
+    initialHandoff,
+    onConsumeHandoff,
+    send,
+    attachImageFile,
+    openHistory,
+    triggerDiscordEscalation,
+  ]);
+
+  let lastAssistantIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === "assistant") {
+      lastAssistantIdx = i;
+      break;
+    }
+  }
+  const { phase: stagePhase, invokeKey: stageInvokeKey } = useChatStagePhase(
+    busy,
+    lastAssistantIdx >= 0 && messages[lastAssistantIdx].content.trim().length > 0,
+  );
+  const stageActive = stagePhase === "thinking" || stagePhase === "answering";
+
+  const resolvedApprovalIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const msg of messages) {
+      for (const conf of msg.confirmations ?? []) {
+        if (
+          conf.kind === "admin_review_pulsarr_approval" &&
+          conf.state === "resolved" &&
+          conf.approval?.request_id
+        ) {
+          ids.add(String(conf.approval.request_id));
+        }
+      }
+    }
+    return ids;
+  }, [messages]);
+
+  const resolvedEscalations = useMemo(
+    () => buildResolvedEscalationsMap(messages),
+    [messages],
+  );
+
+  // Three quick starts under the question. Everything else the person says
+  // in their own words: the old four-row menu asked them to read and choose
+  // before they had said anything.
+  const quickAsks = [
+    { key: "stuck", label: t("home.chipStuck"), prompt: t("triage.bufferingPrompt"), stream: true },
+    { key: "subs", label: t("home.chipSubs"), prompt: t("triage.subtitlesPrompt"), stream: true },
+    { key: "request", label: t("home.chipRequest"), prompt: t("triage.requestPrompt"), stream: false },
+  ];
+
+  const hour = new Date().getHours();
+  const greeting = t(hour < 12 ? "home.morning" : hour < 18 ? "home.afternoon" : "home.evening", {
+    name: user?.username || "",
+  });
+
+
+  return (
+    <div className="relative isolate flex h-full min-h-0 flex-1 flex-col overflow-hidden">
+      <ChatStage phase={stagePhase} invokeKey={stageInvokeKey} />
+      <NavBar
+        title={t("chat.title")}
+        scrolled={!atTop}
+        leading={
+          <BarButton
+            label={t("chat.history")}
+            onClick={openHistory}
+            className="lg:hidden"
+          >
+            <HistoryIcon className="h-[22px] w-[22px]" />
+          </BarButton>
+        }
+        trailing={
+          <>
+            <BarButton
+              label={
+                discordConfigured
+                  ? t("triage.discordEscalate")
+                  : t("triage.reportEscalate", { owner: ownerName })
+              }
+              onClick={() => void triggerDiscordEscalation()}
+            >
+              {discordConfigured ? (
+                <DiscordIcon className="h-[21px] w-[21px]" />
+              ) : (
+                <SendIcon className="h-[21px] w-[21px]" />
+              )}
+            </BarButton>
+            {(messages.length > 0 || loadingConversation) && (
+              <BarButton
+                label={t("chat.newChat")}
+                onClick={startNewChat}
+                className="animate-scale-in lg:hidden"
+              >
+                <ComposeIcon className="h-[21px] w-[21px]" />
+              </BarButton>
+            )}
+          </>
+        }
+      />
+
+      {/* Conversation history lives in the desktop sidebar rather than behind
+          a button — on a wide screen there is room for it to simply be there. */}
+      {active && (
+        <ChatHistorySidebar
+          history={history}
+          conversationId={conversationId}
+          lang={lang}
+          onNewChat={startNewChat}
+          onOpenConversation={openConversation}
+          onRemoveConversation={removeConversation}
+        />
+      )}
+
+      {/* History sheet (phones and tablets) */}
+      {hasOpenedHistory && (
+        <Suspense fallback={null}>
+          <ChatHistorySheet
+            open={showHistory}
+            onClose={closeHistory}
+            history={history}
+            conversationId={conversationId}
+            lang={lang}
+            onNewChat={startNewChat}
+            onOpenConversation={openConversation}
+            onRemoveConversation={removeConversation}
+          />
+        </Suspense>
+      )}
+
+      <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+        {liveAnnouncement}
+      </div>
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/jpeg,image/png,image/webp"
+        className="sr-only"
+        aria-label={t("chat.attachImage", {
+          defaultValue: lang === "el" ? "Επισύναψη εικόνας" : "Attach screenshot",
+        })}
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          event.target.value = "";
+          if (file) void attachImageFile(file);
+        }}
+      />
+
+      {/* Conversation */}
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        className={
+          !loadingConversation && messages.length === 0
+            ? "flex min-h-0 flex-1 flex-col overflow-hidden sm:touch-pan-y sm:overflow-y-auto sm:overflow-x-hidden sm:overscroll-contain sm:[-webkit-overflow-scrolling:touch]"
+            : "min-h-0 flex-1 touch-pan-y overflow-y-auto overflow-x-hidden overscroll-contain [-webkit-overflow-scrolling:touch]"
+        }
+      >
+        <div
+          className={
+            !loadingConversation && messages.length === 0
+              ? "flex min-h-0 flex-1 flex-col sm:mx-auto sm:min-h-full sm:w-full sm:max-w-3xl sm:flex-none sm:justify-center sm:gap-7 sm:px-6 sm:pb-6 sm:pt-4 lg:px-8"
+              : "mx-auto flex min-h-full w-full max-w-3xl flex-col px-5 pb-6 pt-2 sm:px-6 lg:px-8"
+          }
+        >
+          {loadingConversation ? (
+            <Suspense
+              fallback={
+                <div role="status" aria-label={t("common.loading")} className="space-y-6 pb-2 pt-3" />
+              }
+            >
+              <ChatThreadSkeleton />
+            </Suspense>
+          ) : messages.length === 0 ? (
+            <>
+              <div
+                ref={landingScrollRef}
+                onScroll={handleLandingContextScroll}
+                className="min-h-0 flex-1 touch-pan-y overflow-y-auto overflow-x-hidden overscroll-contain [-webkit-overflow-scrolling:touch] sm:flex-none sm:overflow-visible"
+              >
+                <div className="mx-auto flex w-full max-w-3xl flex-col gap-3.5 px-4 pb-4 pt-1.5 sm:gap-7 sm:px-0 sm:pb-0 sm:pt-0">
+                  <div className="min-w-0 px-0.5">
+                    <p className="break-words [overflow-wrap:anywhere] text-subhead text-label-2 sm:text-body">{greeting}</p>
+                    <h2 className="headline-gradient mt-1 text-[calc(31px*var(--dt,1))] font-bold leading-[1.15] tracking-[-0.026em] sm:mt-1.5 sm:text-large md:text-[calc(44px*var(--dt,1))]">
+                      {t("home.question")}
+                    </h2>
+                  </div>
+
+                  {/* What is happening right now, if anything — small, and only
+                      when there is something to say. */}
+                  {activeSession || activeDownloads.length > 0 ? (
+                    <StatusCard
+                      session={activeSession}
+                      downloads={activeDownloads}
+                      lang={lang}
+                      onAsk={(prompt, stream) => {
+                        if (stream) {
+                          userDetachedRef.current = false;
+                          setAttachedStream(stream);
+                        }
+                        void send(prompt, stream ?? undefined);
+                      }}
+                    />
+                  ) : (
+                    <p className="flex items-center gap-2 text-subhead text-label-2">
+                      <span className="h-[7px] w-[7px] rounded-full bg-positive" />
+                      {t("home.readyToHelp", {
+                        defaultValue: lang === "el" ? "Έτοιμος να βοηθήσω" : "Ready to help",
+                      })}
+                    </p>
+                  )}
+
+                  {(ownerReply || checkup) && (
+                    <div className="flex flex-col gap-3">
+                      {ownerReply && (
+                        <div className="rounded-[22px] bg-surface p-3.5 shadow-[inset_0_0_0_1px_rgb(255_255_255/0.08)] backdrop-blur-xl sm:p-4">
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="flex min-w-0 items-start gap-3">
+                              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent/[0.15] text-accent-text">
+                                <SparklesIcon className="h-[18px] w-[18px]" />
+                              </span>
+                              <div className="min-w-0">
+                                <p className="text-subhead font-semibold text-label">
+                                  {t("home.ownerReplyTitle", { owner: ownerName })}
+                                </p>
+                                {ownerReply.summary && (
+                                  <p className="mt-0.5 line-clamp-1 text-footnote text-label-3">
+                                    {ownerReply.summary}
+                                  </p>
+                                )}
+                                <p className="mt-1.5 text-subhead text-label-2">
+                                  {ownerReply.admin_reply}
+                                </p>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                dismissReplyStorage(ownerReply);
+                                setOwnerReply(null);
+                              }}
+                              aria-label={t("home.dismiss")}
+                              className="-mr-2 -mt-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-colors hover:bg-fill-2 hover:text-label"
+                            >
+                              <XIcon className="h-4 w-4" />
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {checkup && (
+                        <div className="rounded-[22px] bg-surface p-3.5 shadow-[inset_0_0_0_1px_rgb(255_255_255/0.08)] backdrop-blur-xl sm:p-4">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-warning/[0.15] text-warning">
+                                <LightbulbIcon className="h-[18px] w-[18px]" />
+                              </span>
+                              <span className="tag tag-amber">{t("home.checkup.badge")}</span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                dismissCheckupStorage(checkup);
+                                setCheckup(null);
+                              }}
+                              aria-label={t("home.dismiss")}
+                              className="-mr-2 -mt-1 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-colors hover:bg-fill-2 hover:text-label"
+                            >
+                              <XIcon className="h-4 w-4" />
+                            </button>
+                          </div>
+                          <div className="mt-2 min-w-0 sm:mt-2.5">
+                            <p className="text-subhead font-semibold leading-snug text-label">
+                              {t(`home.checkup.${checkup.kind}Title`, {
+                                device: checkup.device,
+                                count: checkup.count,
+                                from_res: checkup.from_res ?? "",
+                                to_res: checkup.to_res ?? "",
+                                codec: checkup.codec ?? "DTS",
+                              })}
+                            </p>
+                            <p className="mt-1 text-footnote leading-[1.42] text-label-2">
+                              {t(`home.checkup.${checkup.kind}Blurb`, {
+                                device: checkup.device,
+                                count: checkup.count,
+                                from_res: checkup.from_res ?? "",
+                                to_res: checkup.to_res ?? "",
+                                codec: checkup.codec ?? "DTS",
+                              })}
+                            </p>
+                            <Link
+                              to={`/guides/${checkup.guide_id}`}
+                              className="btn btn-tinted mt-2.5 flex min-h-[44px] w-full items-center justify-center gap-1 px-4 py-2 text-footnote sm:mt-3 sm:inline-flex sm:w-auto sm:text-subhead"
+                            >
+                              <span className="min-w-0">{t("home.checkup.openGuide")}</span>
+                              <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+                            </Link>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {showPWABanner && (
+                    <Suspense fallback={null}>
+                      <PWAInstallBanner />
+                    </Suspense>
+                  )}
+                </div>
+              </div>
+
+              <div
+                className="relative z-10 shrink-0 touch-none select-none overscroll-none bg-canvas/95 px-4 pt-2 sm:static sm:z-auto sm:touch-auto sm:select-auto sm:bg-transparent sm:px-0 sm:pt-0"
+                style={{ paddingBottom: "max(var(--tabbar-space), 12px)" }}
+              >
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-x-0 -top-7 h-7 bg-gradient-to-t from-canvas/95 to-transparent sm:hidden"
+                />
+                <div className="mx-auto flex w-full max-w-3xl flex-col gap-2.5 sm:gap-4">
+                  <ImageAttachmentPreview
+                    image={pendingImage}
+                    error={imageError}
+                    onRemove={handleRemovePendingImage}
+                    onDismissError={handleDismissImageError}
+                    lang={lang}
+                  />
+                  <ChatComposer
+                    ref={landingComposerRef}
+                    variant="landing"
+                    hasPendingImage={Boolean(pendingImage)}
+                    onAttachImageClick={handleAttachImageClick}
+                    onPaste={handlePaste}
+                    onSubmit={handleComposerSubmit}
+                    onBlur={handleLandingBlur}
+                    lang={lang}
+                  />
+
+                  <div className="flex flex-wrap items-center justify-center gap-2 sm:justify-start sm:gap-2.5">
+                    {quickAsks.map(({ key, label, prompt, stream }) => (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => void send(prompt, stream ? (activeSession ?? undefined) : undefined)}
+                        className="min-h-[44px] min-w-[44px] whitespace-nowrap rounded-full bg-surface-2 px-3.5 py-2 text-footnote font-medium text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.12),inset_0_0_0_1px_rgb(255_255_255/0.08)] backdrop-blur-md transition-[transform,background-color] duration-500 ease-spring hover:bg-surface-3 active:scale-95 sm:px-4 sm:py-2.5 sm:text-subhead"
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </>
+          ) : (
+            <div
+              role="log"
+              aria-live="off"
+              aria-label={t("chat.transcriptAria", {
+                defaultValue: lang === "el" ? "Μηνύματα συνομιλίας" : "Chat messages",
+              })}
+              className="space-y-6 pb-2 pt-3"
+            >
+              {messages.map((message, idx) => (
+                <MessageBubble
+                  key={message.id}
+                  message={message}
+                  username={user?.username ?? ""}
+                  ownerName={ownerName}
+                  discordConfigured={discordConfigured}
+                  attachedStreamContext={
+                    message.role === "assistant" && idx > 0
+                      ? messages[idx - 1]?.attachedStream
+                      : undefined
+                  }
+                  isLatestAssistant={idx === lastAssistantIdx}
+                  onConfirm={resolveConfirmation}
+                  onCancel={cancelConfirmation}
+                  onSelectOption={handleSelectOption}
+                  onActionPrompt={handleWidgetActionPrompt}
+                  onEscalate={handleWidgetEscalate}
+                  onRetry={handleRetryMessage}
+                  resolvedApprovalIds={
+                    message.widgets?.some((w) => w.kind === "admin_approvals")
+                      ? resolvedApprovalIds
+                      : undefined
+                  }
+                  resolvedEscalations={
+                    message.widgets?.some((w) => w.kind === "admin_escalations")
+                      ? resolvedEscalations
+                      : undefined
+                  }
+                  isBusy={
+                    busy &&
+                    (idx === lastAssistantIdx ||
+                      Boolean(message.error) ||
+                      Boolean(message.widgets?.length) ||
+                      Boolean(message.confirmations?.some((c) => c.state === "pending")))
+                  }
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Composer. Leaves room below for the floating tab bar, or sits right on
+          the keyboard while typing (see --tabbar-space in index.css). On the
+          home screen the question field above takes its place. `touch-none`
+          stops drags on the bar from chaining into viewport or shell scroll. */}
+      <div
+        className={`relative z-10 shrink-0 touch-none select-none overscroll-none px-5 pt-2 transition-colors duration-[1600ms] sm:px-6 lg:px-8 ${
+          stageActive ? "bg-transparent" : "bg-canvas/95"
+        } ${!loadingConversation && messages.length === 0 ? "hidden" : ""}`}
+        style={{ paddingBottom: "max(var(--tabbar-space), 16px)" }}
+      >
+        {/* While the stage glows, the bar goes clear so the light runs
+            unbroken behind the composer instead of stopping at a seam. */}
+        <div
+          aria-hidden="true"
+          className={`pointer-events-none absolute inset-x-0 -top-7 h-7 bg-gradient-to-t from-canvas/95 to-transparent transition-opacity duration-[1600ms] ${
+            stageActive ? "opacity-0" : "opacity-100"
+          }`}
+        />
+
+        {showJumpToLatest && (
+          <button
+            type="button"
+            onClick={jumpToLatest}
+            className="glass absolute -top-[52px] left-1/2 z-20 flex h-11 w-11 -translate-x-1/2 items-center justify-center rounded-full text-label animate-scale-in active:scale-90"
+            aria-label={t("chat.jumpToLatest")}
+            title={t("chat.jumpToLatest")}
+          >
+            <ArrowDownIcon className="h-5 w-5 [stroke-width:2.2]" />
+          </button>
+        )}
+
+        <div className="mx-auto mb-2 w-full max-w-3xl empty:mb-0">
+          <ImageAttachmentPreview
+            image={pendingImage}
+            error={imageError}
+            onRemove={handleRemovePendingImage}
+            onDismissError={handleDismissImageError}
+            lang={lang}
+          />
+        </div>
+
+        {/* The stream the next answer will be about: a film button inside the
+            field that lights up when attached, and one quiet line naming it.
+            The old full-width chip row cost a line of screen on every small
+            phone; a placeholder could not hold the title without clipping it. */}
+        {attachedStream && (
+          <p className="mx-auto mb-2 flex w-full max-w-3xl items-center gap-1.5 px-4 text-footnote text-label-3 animate-fade-in">
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
+            <span className="min-w-0 truncate">
+              {t("now.askingAbout")}{" "}
+              <span className="text-label-2">{attachedStream.title || "Plex"}</span>
+            </span>
+          </p>
+        )}
+        <ChatComposer
+          ref={threadComposerRef}
+          variant="thread"
+          busy={busy}
+          hasPendingImage={Boolean(pendingImage)}
+          attachedStream={attachedStream}
+          activeSession={activeSession}
+          onToggleStream={handleToggleStream}
+          onAttachImageClick={handleAttachImageClick}
+          onPaste={handlePaste}
+          onSubmit={handleComposerSubmit}
+          onStop={stopGenerating}
+          lang={lang}
+        />
+      </div>
+      {hasShownToast && (
+        <Suspense fallback={null}>
+          <LazyToast toast={toast} onClose={handleToastClose} />
+        </Suspense>
+      )}
+    </div>
+  );
+});
+
+export default ChatThread;
+
+export const ChatHistorySidebar = memo(function ChatHistorySidebar({
+  history,
+  conversationId,
+  lang,
+  onNewChat,
+  onOpenConversation,
+  onRemoveConversation,
+}: {
+  history: ChatHistoryItem[];
+  conversationId: number | null;
+  lang: "el" | "en";
+  onNewChat: () => void;
+  onOpenConversation: (id: number) => void;
+  onRemoveConversation: (id: number) => void;
+}) {
+  const { t } = useTranslation();
+
+  return (
+    <SidebarSlot>
+      <div className="flex min-h-0 flex-1 flex-col">
+        <div className="flex items-center justify-between px-5 pb-2 pt-2">
+          <span className="text-footnote font-medium uppercase tracking-[0.04em] text-label-2">
+            {t("chat.history")}
+          </span>
+          <button
+            type="button"
+            onClick={onNewChat}
+            className="flex h-8 items-center gap-1.5 rounded-full px-2.5 text-subhead font-semibold text-accent-text transition-colors hover:bg-fill"
+          >
+            <ComposeIcon className="h-4 w-4" />
+            <span>{t("chat.newChat")}</span>
+          </button>
+        </div>
+
+        <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-3 pb-3">
+          {history.length === 0 ? (
+            <p className="px-2 py-3 text-subhead text-label-3">
+              {t("chat.historyEmpty", {
+                defaultValue:
+                  lang === "el"
+                    ? "Οι συζητήσεις σου θα εμφανίζονται εδώ."
+                    : "Your conversations will show up here.",
+              })}
+            </p>
+          ) : (
+            history.map((conversation) => {
+              const current = conversationId === conversation.id;
+              return (
+                <div
+                  key={conversation.id}
+                  className={[
+                    "group flex items-center gap-1 rounded-xl pr-1 transition-colors",
+                    current
+                      ? "bg-fill-2 text-label"
+                      : "text-label-2 hover:bg-fill hover:text-label",
+                  ].join(" ")}
+                >
+                  <button
+                    type="button"
+                    aria-current={current ? "true" : undefined}
+                    onClick={() => onOpenConversation(conversation.id)}
+                    className="min-w-0 flex-1 truncate px-3 py-2.5 text-left text-subhead"
+                    title={conversation.title}
+                  >
+                    {conversation.title}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onRemoveConversation(conversation.id)}
+                    className="hit-44 shrink-0 rounded-lg p-2 text-label-3 opacity-0 transition-all hover:text-danger focus-visible:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100"
+                    aria-label={`${t("chat.delete", { defaultValue: lang === "el" ? "Διαγραφή" : "Delete" })} ${conversation.title}`}
+                  >
+                    <TrashIcon className="h-4 w-4" />
+                  </button>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </div>
+    </SidebarSlot>
+  );
+});
+
+function ImageAttachmentPreview({
+  image,
+  error,
+  onRemove,
+  onDismissError,
+  lang,
+}: {
+  image: PendingImage | null;
+  error: string | null;
+  onRemove: () => void;
+  onDismissError: () => void;
+  lang: "el" | "en";
+}) {
+  const { t } = useTranslation();
+  if (!image && !error) return null;
+
+  return (
+    <div className="space-y-2">
+      {error && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-2 rounded-[16px] bg-danger/[0.12] px-3.5 py-2 text-footnote text-danger"
+        >
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={onDismissError}
+            aria-label={t("common.close")}
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-danger hover:bg-danger/[0.14]"
+          >
+            <XIcon className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+      {image && (
+        <div className="inline-flex max-w-full items-center gap-2.5 rounded-[18px] bg-surface-2 py-1.5 pl-2 pr-1 ring-1 ring-inset ring-white/10 animate-fade-up">
+          <img
+            src={image.previewUrl}
+            alt={t("chat.attachedImageAlt", {
+              defaultValue:
+                lang === "el" ? "Προεπισκόπηση συνημμένης εικόνας" : "Attached screenshot preview",
+            })}
+            className="h-11 w-11 shrink-0 rounded-[10px] object-cover ring-1 ring-white/10"
+          />
+          <span className="min-w-0 max-w-[180px] truncate text-footnote font-medium text-label-2">
+            {image.name}
+          </span>
+          <button
+            type="button"
+            onClick={onRemove}
+            aria-label={t("chat.removeImage", {
+              defaultValue: lang === "el" ? "Αφαίρεση εικόνας" : "Remove image",
+            })}
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-colors hover:bg-fill-2 hover:text-label"
+          >
+            <XIcon className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * What is happening right now, in one small glass card: the stream being
+ * watched (and one button to fix it when it struggles) and what is
+ * downloading. Only rendered when there is something to show.
+ */
+function StatusCard({
+  session,
+  downloads,
+  lang,
+  onAsk,
+}: {
+  session: PlaybackSession | null;
+  downloads: DownloadItem[];
+  lang: "el" | "en";
+  onAsk: (prompt: string, stream?: PlaybackSession | null) => void;
+}) {
+  const { t } = useTranslation();
+  const [mediaHelpers, setMediaHelpers] = useState<MediaHelpers | null>(() => cachedMediaHelpers);
+
+  useEffect(() => {
+    if (downloads.length === 0 || mediaHelpers) return;
+    let cancelled = false;
+    void loadMediaHelpers().then((mod) => {
+      if (!cancelled) setMediaHelpers(mod);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [downloads.length, mediaHelpers]);
+
+  const struggling = Boolean(
+    session &&
+      (session.diagnosis.is_transcoding ||
+        session.state === "buffering" ||
+        (session.diagnosis.transcode_speed !== null && session.diagnosis.transcode_speed < 1)),
+  );
+  // Stuck items sort first server-side, so the lead decides what this says.
+  const stuckCount = downloads.filter((d) => d.stuck).length;
+  const lead = downloads[0];
+  const leadTime =
+    lead && !lead.stuck && mediaHelpers ? mediaHelpers.humanTimeLeft(lead.eta, lang) : null;
+  const leadTitle = lead
+    ? mediaHelpers
+      ? mediaHelpers.getCleanMediaTitle(lead)
+      : lead.clean_title || lead.title || lead.name
+    : "";
+  const progress = lead ? Math.max(2, Math.min(100, lead.progress)) : 0;
+
+  return (
+    <div className="overflow-hidden rounded-[24px] bg-surface shadow-[inset_0_0_0_1px_rgb(255_255_255/0.08),inset_0_1px_0_rgb(255_255_255/0.1),0_24px_48px_-24px_rgb(0_0_0/0.7)] backdrop-blur-xl">
+      {session && (
+        <div className="flex items-center gap-3.5 p-3.5 sm:p-4">
+          <span className="relative h-[54px] w-[38px] shrink-0">
+            <span className="absolute inset-x-0.5 bottom-0 top-2 rounded-lg bg-[#c7743f] opacity-60 blur-[10px]" />
+            <span className="relative flex h-full w-full items-center justify-center rounded-lg bg-gradient-to-br from-[#5a3a2a] to-[#2a1c16] text-[#f0b58a] shadow-[inset_0_0_0_1px_rgb(255_255_255/0.1)]">
+              <PlayIcon className="h-4 w-4 fill-current [stroke-width:1.5]" />
+            </span>
+          </span>
+          <span className="min-w-0 flex-1">
+            <span
+              className={`flex items-center gap-1.5 text-footnote ${struggling ? "text-warning" : "text-positive"}`}
+            >
+              <span className="dot-live h-[7px] w-[7px] shrink-0 rounded-full bg-current" />
+              {struggling ? t("home.lowQuality") : t("now.playingFine")}
+            </span>
+            <span className="line-clamp-2 break-words text-callout font-semibold text-label">
+              {session.title || "Plex"}
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={() =>
+              onAsk(
+                struggling
+                  ? t("triage.streamFixPrompt", { title: session.title || "Plex" })
+                  : t("triage.whyTranscodingPrompt"),
+                session,
+              )
+            }
+            className={`btn min-h-[44px] min-w-[44px] shrink-0 px-4 py-2 text-subhead ${struggling ? "btn-filled" : "btn-gray"}`}
+          >
+            {struggling && (
+              <span
+                aria-hidden="true"
+                className="sheen pointer-events-none absolute inset-0 rounded-full"
+              />
+            )}
+            <span className="relative">{struggling ? t("home.fix") : t("home.ask")}</span>
+          </button>
+        </div>
+      )}
+
+      {session && lead && <div className="mx-4 h-px bg-sep sm:ml-[68px] sm:mr-0" />}
+
+      {lead && (
+        <button
+          type="button"
+          onClick={() =>
+            onAsk(
+              stuckCount > 0
+                ? t("chat.downloadsStuckPrompt", {
+                    defaultValue:
+                      lang === "el"
+                        ? "Γιατί έχουν κολλήσει τα downloads μου;"
+                        : "Why are my downloads stuck?",
+                  })
+                : t("chat.downloadsEtaPrompt", {
+                    defaultValue:
+                      lang === "el"
+                        ? "Πότε θα είναι έτοιμα αυτά που κατεβαίνουν;"
+                        : "When will the things being downloaded be ready?",
+                  }),
+            )
+          }
+          className={`row-press flex min-h-[44px] w-full flex-col justify-center gap-1.5 px-4 py-3 text-left sm:pr-5 ${session ? "sm:pl-[68px]" : "sm:pl-5"}`}
+        >
+          <span className="flex w-full flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 text-footnote">
+            <span
+              className={`min-w-0 break-words text-label ${downloads.length === 1 ? "line-clamp-2" : ""}`}
+            >
+              {downloads.length === 1
+                ? leadTitle
+                : t("now.downloadingMany", { count: downloads.length })}
+            </span>
+            <span
+              className={`min-w-0 break-words tabular-nums ${stuckCount > 0 ? "text-warning" : "text-label-2"}`}
+            >
+              {stuckCount > 0
+                ? stuckCount === 1
+                  ? t("now.stuckOne")
+                  : t("now.stuckMany", { count: stuckCount })
+                : (leadTime ?? `${lead.progress}%`)}
+            </span>
+          </span>
+          <span
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(lead.progress)}
+            aria-label={t("chat.widgets.progressLabel", {
+              title:
+                downloads.length === 1
+                  ? leadTitle
+                  : t("now.downloadingMany", { count: downloads.length }),
+            })}
+            className="block h-[3px] w-full overflow-hidden rounded-full bg-fill-2"
+          >
+            <span
+              aria-hidden="true"
+              className={`block h-full rounded-full transition-[width] duration-1000 ease-smooth ${
+                lead.stuck
+                  ? "bg-warning/70"
+                  : "bg-gradient-to-r from-accent to-accent-glow shadow-[0_0_8px_rgb(240_180_130/0.6)]"
+              }`}
+              style={{ width: `${progress}%` }}
+            />
+          </span>
+        </button>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Memoised: a streaming answer re-renders this list on every token, and
+ * without a bail-out each token re-parsed the Markdown and re-ran the option
+ * regexes for every message already on screen.
+ */
+export const MessageBubble = memo(function MessageBubble({
+  message,
+  username,
+  ownerName,
+  discordConfigured = false,
+  attachedStreamContext,
+  isLatestAssistant = false,
+  onConfirm,
+  onCancel,
+  onSelectOption,
+  onActionPrompt,
+  onEscalate,
+  onRetry,
+  resolvedApprovalIds,
+  resolvedEscalations,
+  isBusy,
+}: {
+  message: ChatMessage;
+  username: string;
+  ownerName: string;
+  discordConfigured?: boolean;
+  attachedStreamContext?: PlaybackSession;
+  isLatestAssistant?: boolean;
+  onConfirm: (id: string, token: string, ratingKey?: string) => void;
+  onCancel: (id: string, token: string) => void;
+  onSelectOption?: (option: ChatOption, resolvedIntent: ResolvedChipIntent) => void;
+  onActionPrompt?: (prompt: string) => void;
+  onEscalate?: (summary: string) => void;
+  onRetry?: (message: ChatMessage) => void;
+  resolvedApprovalIds?: ReadonlySet<string>;
+  resolvedEscalations?: ReadonlyMap<string, ResolvedEscalationState>;
+  isBusy?: boolean;
+}) {
+  const { t } = useTranslation();
+  const [mediaHelpers, setMediaHelpers] = useState<MediaHelpers | null>(() => cachedMediaHelpers);
+  const [statusMappers, setStatusMappers] = useState<StatusMapperHelpers | null>(
+    () => cachedStatusMappers,
+  );
+
+  useEffect(() => {
+    if (message.role !== "assistant" || mediaHelpers) return;
+    let cancelled = false;
+    void loadMediaHelpers().then((mod) => {
+      if (!cancelled) setMediaHelpers(mod);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [message.role, mediaHelpers]);
+
+  const hasStreamLabel = Boolean(message.attachedStream || attachedStreamContext);
+  useEffect(() => {
+    if (!hasStreamLabel || statusMappers) return;
+    let cancelled = false;
+    void loadStatusMappers().then((mod) => {
+      if (!cancelled) setStatusMappers(mod);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasStreamLabel, statusMappers]);
+
+  const formatStreamTitle = (title: string | null | undefined) =>
+    statusMappers
+      ? statusMappers.localizeStreamTitle(title, t)
+      : title?.trim() || t("chat.attachedStream.defaultTitle");
+
+  const { cleanContent, options: parsedOptions } = useMemo(
+    () =>
+      message.role === "assistant"
+        ? mediaHelpers
+          ? mediaHelpers.parseOptions(message.content)
+          : { cleanContent: message.content, options: [] }
+        : { cleanContent: "", options: [] },
+    [message.role, message.content, mediaHelpers],
+  );
+
+  const handleRetry = useCallback(() => {
+    onRetry?.(message);
+  }, [onRetry, message]);
+
+  // Streamed text flows in at a steady pace, word by word, rather than in
+  // network-sized bursts. History and reduced-motion users get it at once.
+  const isStreaming = Boolean(isLatestAssistant && isBusy);
+  const { shown: shownContent, revealing } = useSmoothReveal(cleanContent, isStreaming);
+
+  const hasError = Boolean(message.error || message.errorText);
+  const confirmations = message.confirmations ?? [];
+  const running = message.tools.filter((tool) => tool.status === "running");
+  const thinking =
+    message.role === "assistant" &&
+    Boolean(isLatestAssistant && isBusy) &&
+    message.content.length === 0 &&
+    !hasError &&
+    confirmations.length === 0 &&
+    (!message.widgets || message.widgets.length === 0);
+  // The pill lingers briefly once the answer starts so it can crossfade out.
+  const thinkingPill = usePresence(thinking && running.length === 0, 420);
+
+  if (message.role === "user") {
+    return (
+      <div className="flex origin-bottom-right flex-col items-end gap-1.5 animate-bubble-user">
+        {message.attachedStream && (
+          <div className="flex max-w-[85%] items-center gap-1.5 text-footnote text-label-2">
+            <FilmIcon className="h-3.5 w-3.5 shrink-0 text-warning" />
+            <span className="truncate">
+              {formatStreamTitle(message.attachedStream.title)}
+              {" · "}
+              {message.attachedStream.diagnosis.is_transcoding
+                ? t("chat.attachedStream.transcoding")
+                : t("chat.attachedStream.directPlay")}
+            </span>
+          </div>
+        )}
+        {message.imagePreviewUrl && (
+          <img
+            src={message.imagePreviewUrl}
+            alt={t("chat.attachedImageAlt", { defaultValue: "Attached screenshot" })}
+            className="max-h-56 max-w-[75%] rounded-[18px] object-contain ring-1 ring-white/10 shadow-[0_4px_16px_-6px_rgb(0_0_0/0.4)]"
+          />
+        )}
+        {message.content && (
+          <div className="max-w-[82%] whitespace-pre-wrap rounded-[22px] rounded-br-[8px] bg-surface-bubble px-4 py-3 text-body text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.1),0_4px_16px_-6px_rgb(0_0_0/0.35)] [overflow-wrap:anywhere] sm:max-w-[75%]">
+            {message.content}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const effectiveOptions: ChatOption[] =
+    message.options && message.options.length > 0 ? message.options : parsedOptions;
+  const hasPendingConfirmation = confirmations.some(
+    (c) => c.state === "pending" || c.state === "sending",
+  );
+  const canRetry = Boolean(
+    message.error &&
+      (message.retryPayload ||
+        message.retryOpenConversationId != null ||
+        message.retryEscalation != null),
+  );
+  const showCopy = Boolean(cleanContent) && !revealing;
+  const thinkingLabel = message.isThinking
+    ? t("chat.thinking", { defaultValue: "Thinking…" })
+    : t("common.loading");
+
+  return (
+    <div className="min-w-0 space-y-3 animate-bubble-assistant">
+      {attachedStreamContext && (
+        <div className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-warning/[0.1] px-3 py-1 text-footnote font-medium text-warning">
+          <FilmIcon className="h-3.5 w-3.5 shrink-0 text-warning" />
+          <span className="truncate">
+            {t("chat.attachedStream.analyzedForStream", {
+              title: formatStreamTitle(attachedStreamContext.title),
+            })}
+          </span>
+        </div>
+      )}
+      {message.tools.length > 0 && (
+        <div role="status" aria-live="polite" className="flex flex-wrap gap-1.5">
+          {message.tools.map((tool) => (
+            <span
+              key={tool.id}
+              className={`inline-flex h-7 items-center gap-1.5 rounded-full bg-fill px-3 text-footnote text-label-2 ${
+                tool.status === "running" ? "animate-pulse-soft" : ""
+              }`}
+            >
+              {tool.status === "running" ? (
+                <Spinner className="h-3.5 w-3.5 text-accent-text" />
+              ) : (
+                <CheckIcon className="h-3.5 w-3.5 text-positive [stroke-width:2.4]" />
+              )}
+              {t(`chat.tools.${tool.name}`, { defaultValue: t("chat.tools.generic") })}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {/* Thinking pill and answer share one grid cell, so the pill crossfades
+          away over the first words of the reply instead of the text jumping up
+          when it unmounts. */}
+      {(thinkingPill.mounted || cleanContent) && (
+        <div className="grid">
+          {thinking && running.length === 0 && (
+            <ThinkingPill label={thinkingLabel} showLabel={Boolean(message.isThinking)} />
+          )}
+          {thinkingPill.leaving && (
+            <div className="pointer-events-none [grid-area:1/1]">
+              <ThinkingPill label={thinkingLabel} showLabel={Boolean(message.isThinking)} leaving />
+            </div>
+          )}
+
+          {cleanContent && (
+            // The fallback is the same text unstyled, so a slow chunk shows the
+            // answer rather than a gap.
+            <div className="min-w-0 space-y-2 [grid-area:1/1]">
+              <Suspense
+                fallback={
+                  <div className="prose-hub prose-chat whitespace-pre-wrap">{shownContent}</div>
+                }
+              >
+                <Markdown compact streaming={revealing} animate={revealing}>
+                  {shownContent}
+                </Markdown>
+              </Suspense>
+              {isLatestAssistant && isBusy && running.length === 0 && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  aria-label={t("chat.replying", { defaultValue: "Replying…" })}
+                  className="flex items-center gap-2 pt-0.5 animate-fade-in"
+                >
+                  <AssistantSparkle size={14} />
+                </div>
+              )}
+              {showCopy && <CopyMessageButton text={cleanContent} />}
+            </div>
+          )}
+        </div>
+      )}
+
+      {message.widgets && message.widgets.length > 0 && (
+        <Suspense fallback={<ChatWidgetsFallback count={message.widgets.length} />}>
+          <ChatWidgets
+            widgets={message.widgets}
+            onActionPrompt={onActionPrompt}
+            onEscalate={onEscalate}
+            resolvedApprovalIds={resolvedApprovalIds}
+            resolvedEscalations={resolvedEscalations}
+            disabled={isBusy}
+          />
+        </Suspense>
+      )}
+
+      {isLatestAssistant && !hasPendingConfirmation && effectiveOptions.length > 0 && (
+        <div className="flex flex-wrap gap-2.5 pt-1.5 animate-fade-up">
+          {effectiveOptions.map((option, i) => {
+            const label = typeof option === "string" ? option : option.label;
+            const resolvedIntent = classifyOptionIntent(option, ownerName);
+            const chipToneClass =
+              resolvedIntent === "escalate"
+                ? "bg-violet/[0.14] text-violet hover:bg-violet/20"
+                : resolvedIntent === "solved"
+                  ? "bg-positive/[0.12] text-positive hover:bg-positive/20"
+                  : resolvedIntent === "failed"
+                    ? "bg-warning/[0.14] text-warning hover:bg-warning/20"
+                    : "btn-gray";
+            const chipIcon =
+              resolvedIntent === "escalate" ? (
+                discordConfigured ? (
+                  <DiscordIcon className="h-4 w-4 shrink-0" />
+                ) : (
+                  <SendIcon className="h-4 w-4 shrink-0" />
+                )
+              ) : resolvedIntent === "solved" ? (
+                <CheckIcon className="h-4 w-4 shrink-0 [stroke-width:2.4]" />
+              ) : resolvedIntent === "failed" ? (
+                <AlertIcon className="h-4 w-4 shrink-0" />
+              ) : null;
+            return (
+              <button
+                key={`${label}-${i}`}
+                type="button"
+                disabled={isBusy}
+                onClick={() => onSelectOption?.(option, resolvedIntent)}
+                className={[
+                  "btn h-auto min-h-[44px] whitespace-normal px-4 py-2.5 text-left shadow-[inset_0_0_0_1px_rgb(255_255_255/0.07)]",
+                  chipToneClass,
+                ].join(" ")}
+              >
+                {chipIcon}
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {hasError && (
+        <ErrorNotice
+          code={message.error}
+          rawMessage={message.errorText}
+          onRetry={canRetry ? handleRetry : undefined}
+          disabled={Boolean(isBusy)}
+        />
+      )}
+
+      {confirmations.map((confirmation) => (
+        <Suspense
+          key={confirmation.token}
+          fallback={
+            <ConfirmationCardFallback
+              compact={confirmation.state === "cancelled" || confirmation.state === "resolved"}
+            />
+          }
+        >
+          <ConfirmationCard
+            confirmation={confirmation}
+            username={username}
+            isBusy={Boolean(isBusy)}
+            onConfirm={(ratingKey) => onConfirm(message.id, confirmation.token, ratingKey)}
+            onCancel={() => onCancel(message.id, confirmation.token)}
+          />
+        </Suspense>
+      ))}
+    </div>
+  );
+});
+
+function legacyCopyText(text: string): boolean {
+  if (typeof document === "undefined") return false;
+  const previousFocus = document.activeElement as HTMLElement | null;
+  const field = document.createElement("textarea");
+  field.value = text;
+  field.setAttribute("readonly", "");
+  field.style.cssText = "position:fixed;inset-block-start:0;opacity:0";
+  document.body.append(field);
+  field.select();
+  try {
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    field.remove();
+    previousFocus?.focus?.({ preventScroll: true });
+  }
+}
+
+let lastCopyAnnouncement = "";
+
+function CopyMessageButton({ text }: { text: string }) {
+  const { t } = useTranslation();
+  const [status, setStatus] = useState<"idle" | "copied" | "failed">("idle");
+  const [announcement, setAnnouncement] = useState("");
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current != null) window.clearTimeout(timerRef.current);
+    },
+    [],
+  );
+
+  const handleCopy = async () => {
+    if (timerRef.current != null) window.clearTimeout(timerRef.current);
+    let ok = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      }
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      ok = legacyCopyText(text);
+    }
+
+    let msg = ok
+      ? t("chat.copied", { defaultValue: "Copied" })
+      : t("chat.copyFailed", { defaultValue: "Copy failed" });
+    if (msg === lastCopyAnnouncement) msg += "\u00A0";
+    lastCopyAnnouncement = msg;
+
+    setStatus(ok ? "copied" : "failed");
+    setAnnouncement("");
+    requestAnimationFrame(() => setAnnouncement(msg));
+
+    timerRef.current = window.setTimeout(() => {
+      setStatus("idle");
+      setAnnouncement("");
+    }, 2000);
+  };
+
+  return (
+    <div className="flex items-center gap-2 pt-0.5">
+      <button
+        type="button"
+        onClick={() => void handleCopy()}
+        aria-label={t("chat.copyMessage", { defaultValue: "Copy reply" })}
+        className="btn-sm inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-fill px-3 text-footnote font-medium text-label-2 transition-colors hover:bg-fill-2 hover:text-label"
+      >
+        {status === "copied" ? (
+          <CheckIcon className="h-3.5 w-3.5 text-positive [stroke-width:2.5]" />
+        ) : (
+          <CopyIcon className="h-3.5 w-3.5" />
+        )}
+        <span>{t("chat.copyMessage", { defaultValue: "Copy" })}</span>
+      </button>
+      <span
+        role="status"
+        className={`text-footnote transition-opacity duration-200 ${
+          status === "copied"
+            ? "text-positive opacity-100"
+            : status === "failed"
+              ? "text-danger opacity-100"
+              : "sr-only opacity-0"
+        }`}
+      >
+        {announcement}
+      </span>
+    </div>
+  );
+}
+
+function ErrorNotice({
+  code,
+  rawMessage,
+  onRetry,
+  disabled = false,
+}: {
+  code?: string;
+  rawMessage?: string;
+  onRetry?: () => void;
+  disabled?: boolean;
+}) {
+  const { t, i18n } = useTranslation();
+  const { requireSignIn } = useAuth();
+  const base = code ? code.split(":")[0] : "";
+  const isCooldown = !rawMessage && isCooldownErrorCode(code);
+  const initialSeconds = useMemo(
+    () => (isCooldown ? parseCooldownSeconds(code) : 0),
+    [code, isCooldown],
+  );
+  const [remainingSeconds, setRemainingSeconds] = useState(initialSeconds);
+
+  useEffect(() => {
+    setRemainingSeconds(initialSeconds);
+    if (initialSeconds <= 0) return;
+    const deadline = Date.now() + initialSeconds * 1000;
+    const timer = window.setInterval(() => {
+      const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      setRemainingSeconds(left);
+      if (left <= 0) {
+        window.clearInterval(timer);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [code, initialSeconds]);
+
+  const countdownLabel = formatCooldownDuration(remainingSeconds, i18n.language || "en");
+  const isCoolingDown = isCooldown && remainingSeconds > 0;
+
+  let text: string;
+  if (rawMessage) {
+    text = rawMessage;
+  } else if (base === "rate_limited") {
+    text =
+      remainingSeconds > 0
+        ? t("chat.errors.rate_limited_countdown", { time: countdownLabel })
+        : t("chat.errors.cooldown_ready");
+  } else if (base === "assistant_unavailable") {
+    text =
+      remainingSeconds > 0
+        ? t("chat.errors.assistant_unavailable", { seconds: remainingSeconds })
+        : t("chat.errors.cooldown_ready");
+  } else if (base === "unauthorized") {
+    text = t("chat.errors.unauthorized", {
+      defaultValue: "Your session expired. Sign in again to continue.",
+    });
+  } else {
+    text = t(`chat.errors.${base}`, { defaultValue: t("chat.errors.assistant_error") });
+  }
+
+  const showHelp =
+    !rawMessage &&
+    (base === "assistant_unreachable" ||
+      base === "assistant_not_configured" ||
+      base === "assistant_rate_limited" ||
+      base === "assistant_unavailable" ||
+      base === "assistant_error" ||
+      base === "escalation_failed" ||
+      base === "rate_limited");
+  const showRetry =
+    Boolean(onRetry) && base !== "assistant_not_configured" && base !== "unauthorized";
+  const showSignIn = !rawMessage && base === "unauthorized";
+  const retryLabel = isCoolingDown
+    ? t("chat.errors.retryIn", { time: countdownLabel })
+    : base === "escalation_failed"
+      ? t("chat.errors.retryEscalation")
+      : t("common.retry");
+
+  return (
+    <div
+      role="alert"
+      className="flex flex-col gap-3.5 rounded-[18px] border border-warning/25 bg-warning/[0.1] p-4"
+    >
+      <div className="flex min-w-0 items-start gap-3">
+        <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+        <p className="text-subhead text-label">{text}</p>
+      </div>
+      {(showHelp || showRetry || showSignIn) && (
+        <div className="flex flex-wrap items-center justify-end gap-2.5">
+          {showHelp && (
+            <Link
+              to="/guides"
+              className={`btn btn-sm shrink-0 ${showRetry ? "btn-gray" : "btn-tinted"}`}
+            >
+              {t("chat.errors.openHelp")}
+            </Link>
+          )}
+          {showRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              disabled={disabled || isCoolingDown}
+              className="btn btn-sm btn-tinted shrink-0 gap-1.5"
+            >
+              <RefreshIcon className="h-3.5 w-3.5" />
+              <span>{retryLabel}</span>
+            </button>
+          )}
+          {showSignIn && (
+            <button
+              type="button"
+              onClick={requireSignIn}
+              className="btn btn-sm btn-filled shrink-0"
+            >
+              {t("chat.errors.signIn")}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Height-reserved stand-ins while the lazy widget/card chunks arrive. */
+function ChatWidgetsFallback({ count }: { count: number }) {
+  const { t } = useTranslation();
+  return (
+    <div role="status" aria-label={t("common.loading")} className="space-y-3 pt-1">
+      {Array.from({ length: count }, (_, i) => (
+        <div
+          key={i}
+          className="min-h-[128px] rounded-card bg-surface p-4 sm:p-5"
+        >
+          <div className="flex items-start gap-3">
+            <div className="skeleton h-10 w-10 shrink-0 rounded-[11px]" />
+            <div className="min-w-0 flex-1 space-y-2 pt-0.5">
+              <div className="skeleton h-4 w-2/5" />
+              <div className="skeleton h-3.5 w-3/5" />
+            </div>
+          </div>
+          <div className="mt-4 space-y-2 rounded-[16px] bg-surface-2 p-3.5">
+            <div className="skeleton h-3.5 w-3/4" />
+            <div className="skeleton h-3 w-1/2" />
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function ConfirmationCardFallback({ compact = false }: { compact?: boolean }) {
+  const { t } = useTranslation();
+  if (compact) {
+    return (
+      <div
+        role="status"
+        aria-label={t("common.loading")}
+        className="flex min-h-[56px] items-center gap-3 rounded-card bg-surface px-4 py-3"
+      >
+        <div className="skeleton h-8 w-8 shrink-0 rounded-[10px]" />
+        <div className="skeleton h-4 w-2/3" />
+      </div>
+    );
+  }
+  return (
+    <div
+      role="status"
+      aria-label={t("common.loading")}
+      className="min-h-[216px] rounded-card bg-surface p-4 sm:p-5"
+    >
+      <div className="flex items-start gap-3">
+        <div className="skeleton h-10 w-10 shrink-0 rounded-[11px]" />
+        <div className="min-w-0 flex-1 space-y-2 pt-0.5">
+          <div className="skeleton h-4 w-1/2" />
+          <div className="skeleton h-3.5 w-3/4" />
+        </div>
+      </div>
+      <div className="mt-4 flex items-center gap-3.5 rounded-[16px] bg-surface-2 p-3">
+        <div className="skeleton h-[60px] w-10 shrink-0 rounded-lg" />
+        <div className="min-w-0 flex-1 space-y-2">
+          <div className="skeleton h-4 w-2/3" />
+          <div className="skeleton h-3.5 w-1/3" />
+        </div>
+      </div>
+      <div className="mt-4 flex gap-2.5">
+        <div className="skeleton h-11 w-24 rounded-full" />
+        <div className="skeleton h-11 flex-1 rounded-full" />
+      </div>
+    </div>
+  );
+}

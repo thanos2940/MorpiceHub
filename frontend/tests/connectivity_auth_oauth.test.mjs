@@ -256,7 +256,7 @@ test("Root OfflineBanner, AuthProvider listeners, App deep-link callback, and Ch
   const layoutSrc = fs.readFileSync("./src/components/Layout.tsx", "utf-8");
   const authSrc = fs.readFileSync("./src/auth.tsx", "utf-8");
   const bannerSrc = fs.readFileSync("./src/components/OfflineBanner.tsx", "utf-8");
-  const chatSrc = fs.readFileSync("./src/pages/Chat.tsx", "utf-8");
+  const chatSrc = fs.readFileSync("./src/pages/ChatThread.tsx", "utf-8");
 
   // OfflineBanner mounted at App root and removed from Layout.
   assert.match(appSrc, /<OfflineBanner\s*\/>/);

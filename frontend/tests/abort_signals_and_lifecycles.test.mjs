@@ -833,7 +833,7 @@ describe("Search, subtitle lookup, closeSelection, and page polling abort lifecy
     const adminSrc = fs.readFileSync("./src/pages/Admin.tsx", "utf-8");
     const requestsSrc = fs.readFileSync("./src/pages/Requests.tsx", "utf-8");
     const subtitlesSrc = fs.readFileSync("./src/pages/Subtitles.tsx", "utf-8");
-    const chatSrc = fs.readFileSync("./src/pages/Chat.tsx", "utf-8");
+    const chatSrc = fs.readFileSync("./src/pages/ChatThread.tsx", "utf-8");
 
     // Admin.tsx
     assert.ok(adminSrc.includes("isAbortError"), "Admin.tsx must import/use isAbortError");

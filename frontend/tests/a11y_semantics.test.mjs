@@ -60,7 +60,7 @@ test("All visual progress bars expose progressbar role, value bounds, and access
   const motion = readSrc("components/Motion.tsx");
   assert.match(motion, /role="progressbar"[\s\S]*?aria-valuemin=\{0\}[\s\S]*?aria-valuemax=\{100\}[\s\S]*?aria-valuenow=/, "AnimatedProgress must expose progressbar ARIA semantics");
 
-  const chat = readSrc("pages/Chat.tsx");
+  const chat = readSrc("pages/ChatThread.tsx");
   assert.match(chat, /role="progressbar"[\s\S]*?aria-valuemin=\{0\}[\s\S]*?aria-valuemax=\{100\}[\s\S]*?aria-valuenow=[\s\S]*?aria-label=/, "Chat inline download progress bar must expose progressbar ARIA semantics");
 
   const requests = readSrc("pages/Requests.tsx");
@@ -148,7 +148,7 @@ test("Zero raw behavior: smooth literals remain in frontend/src and scroll helpe
 });
 
 test("ChatHistorySidebar and ChatHistorySheet expose aria-current and touch-safe delete control", () => {
-  const chat = readSrc("pages/Chat.tsx");
+  const chat = readSrc("pages/ChatThread.tsx");
   const sheet = readSrc("components/ChatHistorySheet.tsx");
   const sidebarStart = chat.indexOf("export const ChatHistorySidebar");
   const sheetStart = sheet.indexOf("export const ChatHistorySheet");

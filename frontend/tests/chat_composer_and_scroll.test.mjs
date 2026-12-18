@@ -16,7 +16,7 @@ const indexCss = fs.readFileSync(path.join(frontendDir, "src/index.css"), "utf8"
 
 test("ChatComposer uses semantic surface tokens and avoids touch-none on its textarea", () => {
   const composerStart = chatSrc.indexOf("export const ChatComposer = memo(");
-  const composerEnd = chatSrc.indexOf("export const ChatHistorySidebar = memo(");
+  const composerEnd = chatSrc.indexOf("const ChatPage = memo(");
   assert.ok(composerStart !== -1 && composerEnd > composerStart, "ChatComposer block must exist");
   const composerSrc = chatSrc.slice(composerStart, composerEnd);
 

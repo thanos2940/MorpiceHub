@@ -368,7 +368,7 @@ describe("chatScrollFollow pure state transitions", () => {
 
 describe("Chat.tsx deterministic scroll-follow wiring", () => {
   it("removes programmaticScrollUntilRef and wires chatScrollFollow helpers", () => {
-    const src = fs.readFileSync(new URL("../src/pages/Chat.tsx", import.meta.url), "utf-8");
+    const src = fs.readFileSync(new URL("../src/pages/ChatThread.tsx", import.meta.url), "utf-8");
 
     assert.doesNotMatch(
       src,

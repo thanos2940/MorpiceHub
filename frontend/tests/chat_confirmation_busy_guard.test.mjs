@@ -94,7 +94,7 @@ test("ConfirmationCard disables both Confirm and Cancel and shows localized EN/E
 });
 
 test("Chat.tsx guards resolveConfirmation/cancelConfirmation with isBusy() and passes isBusy to ConfirmationCard and pending MessageRows", () => {
-  const source = fs.readFileSync(new URL("../src/pages/Chat.tsx", import.meta.url), "utf8");
+  const source = fs.readFileSync(new URL("../src/pages/ChatThread.tsx", import.meta.url), "utf8");
 
   assert.match(
     source,

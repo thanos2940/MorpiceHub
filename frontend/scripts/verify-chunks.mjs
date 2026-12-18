@@ -5,8 +5,10 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const appSrc = fs.readFileSync(path.join(root, "src/App.tsx"), "utf8");
 const chatSrc = fs.readFileSync(path.join(root, "src/pages/Chat.tsx"), "utf8");
+const chatThreadSrc = fs.readFileSync(path.join(root, "src/pages/ChatThread.tsx"), "utf8");
 const guidesSrc = fs.readFileSync(path.join(root, "src/pages/Guides.tsx"), "utf8");
 const assetsDir = path.join(root, "dist/assets");
+const distIndexHtmlPath = path.join(root, "dist/index.html");
 
 const failures = [];
 
@@ -49,93 +51,124 @@ checkNoStaticImport(appSrc, "src/App.tsx", "\\./pages/Login", "LoginPage (./page
 checkHasLazyImport(appSrc, "src/App.tsx", "\\./pages/Chat", "ChatPage (./pages/Chat)");
 checkHasLazyImport(appSrc, "src/App.tsx", "\\./pages/Login", "LoginPage (./pages/Login)");
 
+// Chat.tsx is the lightweight landing shell: it must lazy-load ChatThread and
+// keep all active-thread streaming, animation, and interaction modules out.
+checkNoStaticImport(chatSrc, "src/pages/Chat.tsx", "\\./ChatThread", "ChatThread (./ChatThread)");
+checkHasLazyImport(chatSrc, "src/pages/Chat.tsx", "\\./ChatThread", "ChatThread (./ChatThread)");
+for (const [pattern, desc] of [
+  ["\\.\\./components/ChatEffects", "ChatEffects (../components/ChatEffects)"],
+  ["\\.\\./utils/chatDots", "chatDots (../utils/chatDots)"],
+  ["\\.\\./hooks/useSmoothReveal", "useSmoothReveal (../hooks/useSmoothReveal)"],
+  ["\\.\\./utils/chatScrollFollow", "chatScrollFollow (../utils/chatScrollFollow)"],
+  ["\\.\\./utils/chatOptions", "chatOptions (../utils/chatOptions)"],
+  ["\\.\\./hooks/useChatRequestLifecycle", "useChatRequestLifecycle (../hooks/useChatRequestLifecycle)"],
+  ["\\.\\./utils/chatWidgets", "chatWidgets (../utils/chatWidgets)"],
+  ["\\.\\./utils/chatErrors", "chatErrors (../utils/chatErrors)"],
+  ["\\.\\./hooks/useChatStagePhase", "useChatStagePhase (../hooks/useChatStagePhase)"],
+  ["\\.\\./hooks/usePresence", "usePresence (../hooks/usePresence)"],
+  ["\\.\\./components/Markdown", "Markdown (../components/Markdown)"],
+  ["\\.\\./components/ChatWidgets", "ChatWidgets (../components/ChatWidgets)"],
+  ["\\.\\./components/ChatConfirmationCards", "ChatConfirmationCards (../components/ChatConfirmationCards)"],
+  ["\\.\\./components/Toast", "Toast (../components/Toast)"],
+  ["\\.\\./components/Sheet", "Sheet (../components/Sheet)"],
+  ["\\.\\./components/Skeleton", "Skeleton (../components/Skeleton)"],
+  ["\\.\\./components/ChatThreadSkeleton", "ChatThreadSkeleton (../components/ChatThreadSkeleton)"],
+  ["\\.\\./components/ChatHistorySheet", "ChatHistorySheet (../components/ChatHistorySheet)"],
+  ["\\.\\./components/PWAInstallPrompt", "PWAInstallPrompt (../components/PWAInstallPrompt)"],
+  ["\\.\\./components/PWAInstallModal", "PWAInstallModal (../components/PWAInstallModal)"],
+  ["\\.\\./utils/media", "media helpers (../utils/media)"],
+  ["\\.\\./utils/statusMappers", "statusMappers (../utils/statusMappers)"],
+]) {
+  checkNoStaticImport(chatSrc, "src/pages/Chat.tsx", pattern, desc);
+}
+
 checkNoStaticImport(
-  chatSrc,
-  "src/pages/Chat.tsx",
+  chatThreadSrc,
+  "src/pages/ChatThread.tsx",
   "\\.\\./components/Markdown",
   "Markdown (../components/Markdown)",
 );
 checkNoStaticImport(
-  chatSrc,
-  "src/pages/Chat.tsx",
+  chatThreadSrc,
+  "src/pages/ChatThread.tsx",
   "\\.\\./components/ChatWidgets",
   "ChatWidgets (../components/ChatWidgets)",
 );
 checkNoStaticImport(
-  chatSrc,
-  "src/pages/Chat.tsx",
+  chatThreadSrc,
+  "src/pages/ChatThread.tsx",
   "\\.\\./components/ChatConfirmationCards",
   "ChatConfirmationCards (../components/ChatConfirmationCards)",
 );
 checkNoStaticImport(
-  chatSrc,
-  "src/pages/Chat.tsx",
+  chatThreadSrc,
+  "src/pages/ChatThread.tsx",
   "\\.\\./components/Toast",
   "Toast (../components/Toast)",
 );
 checkNoStaticImport(
-  chatSrc,
-  "src/pages/Chat.tsx",
+  chatThreadSrc,
+  "src/pages/ChatThread.tsx",
   "\\.\\./components/Sheet",
   "Sheet (../components/Sheet)",
 );
 checkNoStaticImport(
-  chatSrc,
-  "src/pages/Chat.tsx",
+  chatThreadSrc,
+  "src/pages/ChatThread.tsx",
   "\\.\\./components/Skeleton",
   "Skeleton (../components/Skeleton)",
 );
 checkNoStaticImport(
-  chatSrc,
-  "src/pages/Chat.tsx",
+  chatThreadSrc,
+  "src/pages/ChatThread.tsx",
   "\\.\\./components/ChatThreadSkeleton",
   "ChatThreadSkeleton (../components/ChatThreadSkeleton)",
 );
 checkNoStaticImport(
-  chatSrc,
-  "src/pages/Chat.tsx",
+  chatThreadSrc,
+  "src/pages/ChatThread.tsx",
   "\\.\\./components/ChatHistorySheet",
   "ChatHistorySheet (../components/ChatHistorySheet)",
 );
 checkNoStaticImport(
-  chatSrc,
-  "src/pages/Chat.tsx",
+  chatThreadSrc,
+  "src/pages/ChatThread.tsx",
   "\\.\\./components/PWAInstallPrompt",
   "PWAInstallPrompt (../components/PWAInstallPrompt)",
 );
 checkNoStaticImport(
-  chatSrc,
-  "src/pages/Chat.tsx",
+  chatThreadSrc,
+  "src/pages/ChatThread.tsx",
   "\\.\\./components/PWAInstallModal",
   "PWAInstallModal (../components/PWAInstallModal)",
 );
 checkNoStaticImport(
-  chatSrc,
-  "src/pages/Chat.tsx",
+  chatThreadSrc,
+  "src/pages/ChatThread.tsx",
   "\\.\\./utils/media",
   "media helpers (../utils/media)",
 );
 checkNoStaticImport(
-  chatSrc,
-  "src/pages/Chat.tsx",
+  chatThreadSrc,
+  "src/pages/ChatThread.tsx",
   "\\.\\./utils/statusMappers",
   "statusMappers (../utils/statusMappers)",
 );
 checkHasLazyImport(
-  chatSrc,
-  "src/pages/Chat.tsx",
+  chatThreadSrc,
+  "src/pages/ChatThread.tsx",
   "\\.\\./components/Markdown",
   "Markdown (../components/Markdown)",
 );
 checkHasLazyImport(
-  chatSrc,
-  "src/pages/Chat.tsx",
+  chatThreadSrc,
+  "src/pages/ChatThread.tsx",
   "\\.\\./components/ChatWidgets",
   "ChatWidgets (../components/ChatWidgets)",
 );
 checkHasLazyImport(
-  chatSrc,
-  "src/pages/Chat.tsx",
+  chatThreadSrc,
+  "src/pages/ChatThread.tsx",
   "\\.\\./components/ChatConfirmationCards",
   "ChatConfirmationCards (../components/ChatConfirmationCards)",
 );
@@ -192,6 +225,7 @@ if (!fs.existsSync(assetsDir)) {
 
   const requiredAsyncChunks = [
     "Chat",
+    "ChatThread",
     "Login",
     "Markdown",
     "ChatWidgets",
@@ -229,8 +263,67 @@ if (!fs.existsSync(assetsDir)) {
     }
   }
 
+  const MAX_CHAT_LANDING_BYTES = 15 * 1024;
   if (foundChunks.Chat) {
-    const chatCode = fs.readFileSync(path.join(assetsDir, foundChunks.Chat), "utf8");
+    const chatPath = path.join(assetsDir, foundChunks.Chat);
+    const chatBytes = fs.statSync(chatPath).size;
+    if (chatBytes > MAX_CHAT_LANDING_BYTES) {
+      failures.push(
+        `Chat landing shell chunk ${foundChunks.Chat} is ${(chatBytes / 1024).toFixed(2)} kB raw, exceeding ${(MAX_CHAT_LANDING_BYTES / 1024).toFixed(0)} kB ceiling`,
+      );
+    }
+    const chatCode = fs.readFileSync(chatPath, "utf8");
+    for (const name of [
+      "ChatThread",
+      "Markdown",
+      "ChatWidgets",
+      "ChatConfirmationCards",
+      "ChatHistorySheet",
+      "ChatThreadSkeleton",
+      "Sheet",
+      "useModalDialog",
+      "Skeleton",
+      "Toast",
+      "PWAInstallPrompt",
+      "PWAInstallModal",
+      "media",
+      "statusMappers",
+    ]) {
+      checkNoStaticChunkEdge(`Chat landing chunk ${foundChunks.Chat}`, chatCode, name, foundChunks[name]);
+    }
+    for (const forbidden of [
+      "chatDots",
+      "drawChatDots",
+      "chat-stage-dots",
+      "useSmoothReveal",
+      "chatScrollFollow",
+      "MessageBubble",
+    ]) {
+      if (chatCode.includes(forbidden)) {
+        failures.push(`Chat landing chunk ${foundChunks.Chat} must not reference ${forbidden}`);
+      }
+    }
+
+    if (!fs.existsSync(distIndexHtmlPath)) {
+      failures.push("dist/index.html not found — run `vite build` first");
+    } else {
+      const distIndexHtml = fs.readFileSync(distIndexHtmlPath, "utf8");
+      const base = process.env.VITE_BASE_PATH || "/hub/";
+      const normalizedBase = base.endsWith("/") ? base : `${base}/`;
+      const expectedHref = `${normalizedBase}assets/${foundChunks.Chat}`;
+      const preloadRe = new RegExp(
+        `<link\\b[^>]*rel=["']modulepreload["'][^>]*href=["']${escapeRegex(expectedHref)}["']|<link\\b[^>]*href=["']${escapeRegex(expectedHref)}["'][^>]*rel=["']modulepreload["']`,
+      );
+      if (!preloadRe.test(distIndexHtml)) {
+        failures.push(
+          `dist/index.html must include <link rel="modulepreload" href="${expectedHref}"> for the Chat landing shell`,
+        );
+      }
+    }
+  }
+
+  if (foundChunks.ChatThread) {
+    const chatThreadCode = fs.readFileSync(path.join(assetsDir, foundChunks.ChatThread), "utf8");
     for (const name of [
       "Markdown",
       "ChatWidgets",
@@ -246,7 +339,12 @@ if (!fs.existsSync(assetsDir)) {
       "media",
       "statusMappers",
     ]) {
-      checkNoStaticChunkEdge(`Chat chunk ${foundChunks.Chat}`, chatCode, name, foundChunks[name]);
+      checkNoStaticChunkEdge(
+        `ChatThread chunk ${foundChunks.ChatThread}`,
+        chatThreadCode,
+        name,
+        foundChunks[name],
+      );
     }
   }
 
@@ -289,5 +387,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  "Chunk split verification passed: Chat, Login, Markdown (<=60 kB raw), ChatWidgets, ChatConfirmationCards, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks.",
+  "Chunk split verification passed: Chat landing shell (<=15 kB raw, modulepreloaded), ChatThread, Login, Markdown (<=60 kB raw), ChatWidgets, ChatConfirmationCards, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks.",
 );

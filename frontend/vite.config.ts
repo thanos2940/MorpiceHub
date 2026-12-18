@@ -1,16 +1,60 @@
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 
 const base = process.env.VITE_BASE_PATH || "/hub/";
 const basePrefix = base.replace(/\/$/, "");
+const normalizedBase = base.endsWith("/") ? base : `${base}/`;
 const apiProxy = {
   target: "http://127.0.0.1:2940",
   changeOrigin: true,
 };
 
+/**
+ * Emit a `<link rel="modulepreload">` for the lightweight Chat landing shell
+ * chunk in `dist/index.html` so the browser fetches it in parallel with the
+ * entry and vendor bundles instead of waiting for JS execution + auth.
+ */
+function preloadChatLandingShellPlugin(): Plugin {
+  return {
+    name: "morpicehub-preload-chat-shell",
+    enforce: "post",
+    transformIndexHtml: {
+      order: "post",
+      handler(html, ctx) {
+        if (!ctx.bundle) return html;
+        const chatChunk = Object.values(ctx.bundle).find(
+          (item) =>
+            item.type === "chunk" &&
+            item.name === "Chat" &&
+            item.fileName.endsWith(".js"),
+        );
+        if (!chatChunk) return html;
+        const toPreload = [chatChunk.fileName, ...chatChunk.imports];
+        const tags = [];
+        for (const fileName of toPreload) {
+          if (!fileName.endsWith(".js")) continue;
+          const href = `${normalizedBase}${fileName}`;
+          if (html.includes(href)) continue;
+          tags.push({
+            tag: "link",
+            attrs: {
+              rel: "modulepreload",
+              crossorigin: "",
+              href,
+            },
+            injectTo: "head" as const,
+          });
+        }
+        if (tags.length === 0) return html;
+        return { html, tags };
+      },
+    },
+  };
+}
+
 export default defineConfig({
   base,
-  plugins: [react()],
+  plugins: [react(), preloadChatLandingShellPlugin()],
   server: {
     port: 5173,
     proxy: {

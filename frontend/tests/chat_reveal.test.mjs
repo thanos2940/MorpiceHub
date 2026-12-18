@@ -16,7 +16,7 @@ test.after(() => server.close());
 const { default: Markdown } = await server.ssrLoadModule("./src/components/Markdown.tsx");
 const { advanceWords, countWords } = await server.ssrLoadModule("./src/hooks/useSmoothReveal.ts");
 const indexCss = fs.readFileSync("./src/index.css", "utf8");
-const chatSrc = fs.readFileSync("./src/pages/Chat.tsx", "utf8");
+const chatSrc = fs.readFileSync("./src/pages/ChatThread.tsx", "utf8");
 
 function render(content, props) {
   return renderToStaticMarkup(

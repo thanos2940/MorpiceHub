@@ -1,35 +1,7 @@
-import { useEffect, useId, useRef, type ReactNode } from "react";
+import { useEffect, useId, useRef } from "react";
 import type { ChatStagePhase } from "../hooks/useChatStagePhase";
 import { DOT_LEVELS, drawChatDots, parseColor, tintTowardWhite, type Rgb } from "../utils/chatDots";
-
-export type ChatComposerState = "idle" | "focused" | "typing" | "replying";
-
-/**
- * Calm luminous frame around the chat composer: a soft warm gradient outline
- * (opacity-pulsed) and a static glow layer whose opacity follows focus,
- * typing and replying, without ever shifting layout geometry.
- */
-export function ComposerAuraShell({
-  state,
-  className = "",
-  children,
-}: {
-  state: ChatComposerState;
-  className?: string;
-  children: ReactNode;
-}) {
-  return (
-    <div
-      data-chat-state={state}
-      className={`chat-composer-stage mx-auto w-full max-w-3xl ${className}`}
-    >
-      <div className="chat-composer-shell">
-        <span className="chat-rim-spinner" aria-hidden="true" />
-        {children}
-      </div>
-    </div>
-  );
-}
+export { ComposerAuraShell, type ChatComposerState } from "./ComposerAuraShell";
 
 const SPARKLE_PATH =
   "M12 2.5c.55 4.6 2.9 6.95 7.5 7.5-4.6.55-6.95 2.9-7.5 7.5-.55-4.6-2.9-6.95-7.5-7.5 4.6-.55 6.95-2.9 7.5-7.5z";

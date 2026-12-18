@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useState, type ComponentType } from "react";
 import { useTranslation } from "react-i18next";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 
@@ -13,7 +13,12 @@ import { clearReturnPath, peekReturnPath, saveReturnPath } from "./utils/returnP
 // Split off route pages so signed-out visitors on /login or /guides never
 // download ChatPage, and signed-in users never download LoginPage, Guides,
 // or owner-only dashboards on initial load.
-const ChatPage = lazy(() => import("./pages/Chat"));
+const LazyChatPage = lazy(() => import("./pages/Chat"));
+let preloadedChatPage: ComponentType<{ active?: boolean }> | null = null;
+function ChatPage({ active }: { active?: boolean }) {
+  const Component = preloadedChatPage ?? LazyChatPage;
+  return <Component active={active} />;
+}
 const LoginPage = lazy(() => import("./pages/Login"));
 const RequestsPage = lazy(() => import("./pages/Requests"));
 const SubtitlesPage = lazy(() => import("./pages/Subtitles"));
@@ -31,7 +36,11 @@ export type RouteChunkKey =
   | "guides";
 
 const ROUTE_PREFETCHERS: Record<RouteChunkKey, () => Promise<unknown>> = {
-  chat: () => import("./pages/Chat"),
+  chat: () =>
+    import("./pages/Chat").then((mod) => {
+      preloadedChatPage = mod.default;
+      return mod;
+    }),
   login: () => import("./pages/Login"),
   requests: () => import("./pages/Requests"),
   subtitles: () => import("./pages/Subtitles"),
@@ -71,15 +80,23 @@ export function prefetchRouteChunk(
   const key = resolveRouteChunkKey(pathname);
   if (!key) return null;
 
-  let targetKey: RouteChunkKey | null = key;
   if (!PUBLIC_ROUTE_CHUNK_KEYS.has(key) && !signedInHint) {
-    // Signed-out visits to "/" land on Login once /api/auth/me returns 401;
-    // skip Chat and other authenticated chunks to avoid bandwidth contention.
-    targetKey = key === "chat" ? "login" : null;
+    if (key === "chat") {
+      // Unhinted visits to "/" may still hold a valid session cookie (cold
+      // mobile visit) or receive 401 and fall back to LoginPage. Prefetch the
+      // lightweight Chat landing shell in parallel with Login so neither blocks
+      // or defers the other.
+      const loaders = [prefetchers.chat, prefetchers.login].filter(
+        (fn): fn is () => Promise<unknown> => typeof fn === "function",
+      );
+      if (loaders.length === 0) return null;
+      return Promise.all(loaders.map((fn) => fn().catch(() => undefined)));
+    }
+    // Skip other authenticated chunks when signed out to avoid bandwidth contention.
+    return null;
   }
-  if (!targetKey) return null;
 
-  const loader = prefetchers[targetKey];
+  const loader = prefetchers[key];
   if (!loader) return null;
   // Swallow network/offline rejections during speculative prefetch; React.lazy
   // and ErrorBoundary will handle real load failures once auth settles.

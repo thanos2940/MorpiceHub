@@ -126,23 +126,25 @@ test("prefetchRouteChunk gates authenticated routes behind signed-in hint and sk
     },
   };
 
-  // Signed-out (signedInHint === false):
-  // - "/" must NOT prefetch Chat; it prefetches Login instead.
+  // Signed-out / unhinted (signedInHint === false):
+  // - "/" prefetches the lightweight Chat landing shell in parallel with Login
+  //   so cold visits with a valid cookie are not blocked behind Login while 401
+  //   redirects still stay fast.
   const rootSignedOut = await prefetchRouteChunk("/", prefetchers, false);
-  assert.equal(rootSignedOut, "login-mod");
-  assert.deepEqual(called, ["login"]);
+  assert.deepEqual(rootSignedOut, ["chat-mod", "login-mod"]);
+  assert.deepEqual(called, ["chat", "login"]);
 
   // - Other authenticated routes must NOT prefetch when signed out.
   for (const path of ["/requests", "/subtitles", "/account", "/status", "/admin"]) {
     assert.equal(prefetchRouteChunk(path, prefetchers, false), null);
   }
-  assert.deepEqual(called, ["login"]);
+  assert.deepEqual(called, ["chat", "login"]);
 
   // - Public routes (/login, /guides, /guides/*) prefetch unconditionally, swallowing errors.
   const guideResult = await prefetchRouteChunk("/guides/tvos", prefetchers, false);
   assert.equal(guideResult, undefined);
   await prefetchRouteChunk("/login", prefetchers, false);
-  assert.deepEqual(called, ["login", "guides", "login"]);
+  assert.deepEqual(called, ["chat", "login", "guides", "login"]);
 
   // Signed-in (signedInHint === true):
   // - Authenticated routes prefetch their matched chunk.
@@ -150,11 +152,11 @@ test("prefetchRouteChunk gates authenticated routes behind signed-in hint and sk
   assert.equal(chatResult, "chat-mod");
   const reqResult = await prefetchRouteChunk("/requests", prefetchers, true);
   assert.equal(reqResult, "requests-mod");
-  assert.deepEqual(called, ["login", "guides", "login", "chat", "requests"]);
+  assert.deepEqual(called, ["chat", "login", "guides", "login", "chat", "requests"]);
 
   // Unknown paths return null without invoking any loader.
   assert.equal(prefetchRouteChunk("/does-not-exist", prefetchers, true), null);
-  assert.deepEqual(called, ["login", "guides", "login", "chat", "requests"]);
+  assert.deepEqual(called, ["chat", "login", "guides", "login", "chat", "requests"]);
 });
 
 test("App.tsx wires parallel auth-loading prefetch and deferred ChatPage mount with sign-out reset", () => {
@@ -273,8 +275,8 @@ test("Chat.tsx and built Chat-*.js have no static edge to interaction-only sub-c
   }
 });
 
-test("Chat.tsx gates loadHistory and playbackCheckup/myEscalations behind active with one-time guards", () => {
-  const chatSrc = fs.readFileSync("./src/pages/Chat.tsx", "utf-8");
+test("ChatThread.tsx gates loadHistory and playbackCheckup/myEscalations behind active with one-time guards", () => {
+  const chatSrc = fs.readFileSync("./src/pages/ChatThread.tsx", "utf-8");
 
   assert.match(
     chatSrc,

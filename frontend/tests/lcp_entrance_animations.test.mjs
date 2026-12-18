@@ -80,7 +80,7 @@ test("Global prefers-reduced-motion accessibility rule and post-load interactive
   );
 
   // Confirm post-load interactive motion remains on chat bubbles, confirmation cards, and dialogs/sheets.
-  const chatSrc = fs.readFileSync("./src/pages/Chat.tsx", "utf-8");
+  const chatSrc = fs.readFileSync("./src/pages/ChatThread.tsx", "utf-8");
   assert.match(chatSrc, /animate-bubble-user/, "Chat.tsx should keep animate-bubble-user on chat messages");
   assert.match(chatSrc, /animate-bubble-assistant/, "Chat.tsx should keep animate-bubble-assistant on chat messages");
 
