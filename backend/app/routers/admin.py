@@ -503,28 +503,14 @@ async def admin_approve_request(
     _: User = Depends(require_admin),
 ) -> dict[str, Any]:
     """Approve a held Pulsarr request."""
-    if not pulsarr.configured:
-        raise StructuredHTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            error_code="pulsarr_not_configured",
-            detail="Pulsarr is not configured",
-        )
-    notes = payload.notes.strip() if payload and payload.notes else None
     try:
-        res = await pulsarr.approve_request(request_id, notes=notes)
-    except IntegrationError as exc:
-        log.warning("Admin approve request %s failed: %s", request_id, exc)
-        code = status.HTTP_404_NOT_FOUND if exc.status_code == 404 else status.HTTP_502_BAD_GATEWAY
-        err_code = (
-            "approval_not_found"
-            if exc.status_code == 404
-            else _upstream_error_code(exc, "approval_action_failed")
+        res = await admin_ops.review_pulsarr_approval(
+            request_id,
+            "approve",
+            notes=payload.notes if payload else None,
         )
-        raise StructuredHTTPException(
-            status_code=code,
-            error_code=err_code,
-            detail=exc.public_message,
-        ) from exc
+    except AdminOpsError as exc:
+        _raise_http_error(exc, f"Admin approve request {request_id} failed")
     return {"ok": True, "request_id": request_id, "decision": "approved", "result": res}
 
 
@@ -535,28 +521,14 @@ async def admin_reject_request(
     _: User = Depends(require_admin),
 ) -> dict[str, Any]:
     """Reject a held Pulsarr request."""
-    if not pulsarr.configured:
-        raise StructuredHTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            error_code="pulsarr_not_configured",
-            detail="Pulsarr is not configured",
-        )
-    notes = payload.notes.strip() if payload and payload.notes else None
     try:
-        res = await pulsarr.reject_request(request_id, notes=notes)
-    except IntegrationError as exc:
-        log.warning("Admin reject request %s failed: %s", request_id, exc)
-        code = status.HTTP_404_NOT_FOUND if exc.status_code == 404 else status.HTTP_502_BAD_GATEWAY
-        err_code = (
-            "approval_not_found"
-            if exc.status_code == 404
-            else _upstream_error_code(exc, "approval_action_failed")
+        res = await admin_ops.review_pulsarr_approval(
+            request_id,
+            "reject",
+            notes=payload.notes if payload else None,
         )
-        raise StructuredHTTPException(
-            status_code=code,
-            error_code=err_code,
-            detail=exc.public_message,
-        ) from exc
+    except AdminOpsError as exc:
+        _raise_http_error(exc, f"Admin reject request {request_id} failed")
     return {"ok": True, "request_id": request_id, "decision": "rejected", "result": res}
 
 

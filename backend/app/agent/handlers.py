@@ -4688,26 +4688,27 @@ async def execute_admin_review_pulsarr_approval(
     """Apply a confirmed Pulsarr approval or rejection."""
     if ctx.user.role != Role.ADMIN:
         return _admin_denied_execute(ctx.locale)
-    if not pulsarr.configured:
-        return _admin_exec_error(ctx.locale, "pulsarr_not_configured")
 
     el = ctx.locale == "el"
     request_id = str(payload.get("request_id") or "").strip()
     decision = str(payload.get("decision") or "").strip().lower()
-    notes = (payload.get("notes") or "").strip() or None
     title = str(payload.get("title") or request_id)
-    if not request_id or decision not in {"approve", "reject"}:
-        return _admin_exec_error(ctx.locale, "invalid_approval_payload")
 
     try:
-        if decision == "approve":
-            res = await pulsarr.approve_request(request_id, notes=notes)
-        else:
-            res = await pulsarr.reject_request(request_id, notes=notes)
-    except IntegrationError as exc:
-        log.warning("Chat admin %s request %s failed: %s", decision, request_id, exc)
-        err_code = "approval_not_found" if exc.status_code == 404 else "approval_action_failed"
-        return _admin_exec_error(ctx.locale, err_code)
+        res = await admin_ops.review_pulsarr_approval(
+            request_id,
+            decision,  # type: ignore[arg-type]
+            notes=payload.get("notes"),
+        )
+    except AdminOpsError as exc:
+        if exc.cause is not None:
+            log.warning(
+                "Chat admin %s request %s failed: %s",
+                decision,
+                request_id,
+                exc.cause,
+            )
+        return _admin_ops_exec_error(ctx.locale, exc)
 
     if decision == "approve":
         msg = (
