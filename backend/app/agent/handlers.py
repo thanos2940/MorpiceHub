@@ -2594,12 +2594,6 @@ def _my_recent_requests_with_note_code(
     return out, first_note_code
 
 
-def _my_recent_requests(ctx: ToolContext, item: dict) -> list[dict]:
-    """The caller's own requests for this title, newest first — 'are mine ready?'."""
-    entries, _ = _my_recent_requests_with_note_code(ctx, item)
-    return entries
-
-
 async def check_subtitles(
     ctx: ToolContext,
     title: str,

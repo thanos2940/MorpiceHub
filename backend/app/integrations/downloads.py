@@ -168,9 +168,6 @@ def is_arr_record_importing(record: dict) -> bool:
     return status in {"importing", "importpending"} or tracked_state in {"importing", "importpending"}
 
 
-_is_arr_record_importing = is_arr_record_importing
-
-
 async def user_can_see_media_download(
     user: User,
     media_type: str | None,
@@ -1015,7 +1012,3 @@ async def find_user_download(
 
     scored.sort(key=lambda s: s[0], reverse=True)
     return scored[0][1]
-
-
-async def _empty_set() -> set[int]:
-    return set()

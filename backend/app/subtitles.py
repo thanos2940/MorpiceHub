@@ -871,10 +871,6 @@ async def _refresh_plex_many(
         log.info("Refreshed %d Plex item(s) for subtitle request(s) %s", refreshed_count, row_ids)
 
 
-async def _refresh_plex(session: Session, row: SubtitleRequest, episodes: list[dict]) -> None:
-    await _refresh_plex_many(session, [(row, episodes)])
-
-
 async def cancel_request(session: Session, row: SubtitleRequest) -> list[SubtitleRequest]:
     """Cancel an active subtitle request (or its whole batch) on Omnisub and locally."""
     rows = batch_rows(session, row)

@@ -289,7 +289,7 @@ def test_get_subtitle_request_refreshes_batch_concurrently_in_one_commit(
 
 
 # --------------------------------------------------------------------------
-# 3. Plex allLeaves TTL cache + _refresh_plex bounded parallelism & dedup
+# 3. Plex allLeaves TTL cache + _refresh_plex_many bounded parallelism & dedup
 # --------------------------------------------------------------------------
 
 
@@ -365,7 +365,7 @@ async def test_plex_episode_keys_caches_all_leaves_and_refreshes_concurrently(
     ]
 
     t0 = time.monotonic()
-    await subtitles._refresh_plex(db, row, episodes)
+    await subtitles._refresh_plex_many(db, [(row, episodes)])
     elapsed = time.monotonic() - t0
 
     assert all_leaves_calls == 1, f"Expected 1 allLeaves fetch, got {all_leaves_calls}"

@@ -669,11 +669,6 @@ class RadarrClient(ArrClient):
         self.api_key = settings.radarr_api_key
 
     @async_ttl_cache(ttl=TTL_QUERY)
-    async def get_movie(self, movie_id: int) -> dict | None:
-        """Fetch movie details by Radarr internal ID."""
-        return await self.get(f"/api/v3/movie/{movie_id}")
-
-    @async_ttl_cache(ttl=TTL_QUERY)
     async def get_library_movies(self) -> list[dict]:
         """Fetch all movies in the Radarr library."""
         payload = await self.get(self.entity_path)
@@ -838,11 +833,6 @@ class SonarrClient(ArrClient):
     def __init__(self) -> None:
         super().__init__(settings.sonarr_url)
         self.api_key = settings.sonarr_api_key
-
-    @async_ttl_cache(ttl=TTL_QUERY)
-    async def get_series(self, series_id: int) -> dict | None:
-        """Fetch series details by Sonarr internal ID."""
-        return await self.get(f"/api/v3/series/{series_id}")
 
     @async_ttl_cache(ttl=TTL_QUERY)
     async def get_library_series(self) -> list[dict]:

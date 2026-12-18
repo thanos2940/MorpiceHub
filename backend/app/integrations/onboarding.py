@@ -57,7 +57,6 @@ WELCOME_PLAIN: dict[str, str] = {
     ),
 }
 DEFAULT_WELCOME_SUBJECT = WELCOME_SUBJECTS["el"]
-DEFAULT_WELCOME_PLAIN = WELCOME_PLAIN["el"]
 DEFAULT_LIBRARY_KEYS = {2, 7}
 DEFAULT_LIBRARY_TITLES = {"ταινίες", "σειρές", "movies", "tv shows"}
 

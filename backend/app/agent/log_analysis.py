@@ -31,7 +31,6 @@ LINE_RE = re.compile(
     r"(?P<level>[A-Z]+)\s+-\s+"
     r"(?P<message>.*)$"
 )
-TS_FORMAT = "%b %d, %Y %H:%M:%S.%f"
 _MONTHS = {
     "Jan": 1,
     "Feb": 2,
@@ -123,14 +122,6 @@ def _parse_timestamp(raw: str) -> datetime | None:
 
 def _normalize_markers(needles: Sequence[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(cleaned.lower() for n in needles if n and (cleaned := n.strip())))
-
-
-def _mentions(message: str, needles: Sequence[str]) -> bool:
-    normalized = _normalize_markers(needles)
-    if not normalized:
-        return False
-    lowered = message.lower()
-    return any(n in lowered for n in normalized)
 
 
 def extract_relevant_lines(

@@ -47,7 +47,6 @@ def _clear_all_caches() -> None:
         (
             radarr,
             (
-                "get_movie",
                 "get_by_external_id",
                 "get_library_movies",
                 "get_tags",
@@ -59,7 +58,6 @@ def _clear_all_caches() -> None:
         (
             sonarr,
             (
-                "get_series",
                 "get_by_external_id",
                 "get_library_series",
                 "get_tags",

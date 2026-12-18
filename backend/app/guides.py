@@ -122,9 +122,6 @@ class Guide:
     def as_full(self) -> dict:
         return {**self.as_index_entry(), "body": self.body}
 
-    def section_headings(self) -> list[str]:
-        return [sec.heading for sec in self.sections]
-
     def find_section(self, section: str) -> GuideSection | None:
         """Match a section by slug, exact heading, or substring (accent-insensitive)."""
         raw = (section or "").strip()
