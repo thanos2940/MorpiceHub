@@ -123,28 +123,6 @@ export function localizeDownloadState(
 }
 
 /**
- * Map a raw Plex/Tautulli playback session state to plain-language localized copy.
- */
-export function localizeSessionState(
-  rawState: string | null | undefined,
-  t: TFunction,
-): string {
-  const normalized = (rawState || "").trim().toLowerCase();
-  switch (normalized) {
-    case "playing":
-      return t("status.sessionState.playing");
-    case "paused":
-      return t("status.sessionState.paused");
-    case "buffering":
-      return t("status.sessionState.buffering");
-    case "stopped":
-      return t("status.sessionState.stopped");
-    default:
-      return t("status.sessionState.unknown");
-  }
-}
-
-/**
  * Resolve a localized display label for an audio or subtitle track, falling back
  * to the localized track category name when language and title are missing.
  */

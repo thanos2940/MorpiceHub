@@ -178,7 +178,7 @@ test("Unmonitored badge is hidden on completed and cancelled items and shown on 
 });
 
 test("Requests.tsx deduplicates Search Now from overflow Sheet, gates Discord escalation, and guards empty stuck footer", () => {
-  const src = fs.readFileSync("./src/pages/Requests.tsx", "utf-8");
+  const src = fs.readFileSync("./src/pages/Requests.tsx", "utf-8").replace(/\r\n/g, "\n");
   const cardStart = src.indexOf("export const RequestCard = memo(function RequestCard(");
   assert.ok(cardStart !== -1, "Must find RequestCard");
   const cardSrc = src.slice(cardStart, src.indexOf("function LeavingSoonCard(", cardStart));

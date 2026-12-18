@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 
@@ -30,6 +30,8 @@ export default function AccountPage() {
   const { isStandalone } = usePWAInstall();
   const [showInstall, setShowInstall] = useState(false);
   const [confirmSignOut, setConfirmSignOut] = useState(false);
+  const [localeSyncFailed, setLocaleSyncFailed] = useState(false);
+  const localeReqRef = useRef(0);
 
   const isAdmin = user?.role === "admin";
   const language = i18n.language === "el" ? "el" : "en";
@@ -58,15 +60,28 @@ export default function AccountPage() {
           <Segmented
             label={t("account.language")}
             value={language}
-            onChange={(code) => void setLocale(code)}
+            onChange={(code) => {
+              const reqId = ++localeReqRef.current;
+              setLocaleSyncFailed(false);
+              void setLocale(code).then((saved) => {
+                if (reqId === localeReqRef.current && !saved) {
+                  setLocaleSyncFailed(true);
+                }
+              });
+            }}
             options={[
               { value: "el", label: "Ελληνικά" },
               { value: "en", label: "English" },
             ]}
           />
+          {localeSyncFailed && (
+            <p className="group-footer" aria-live="polite">
+              {t("account.languageSyncFailed")}
+            </p>
+          )}
         </section>
 
-        <NotificationSettings />
+        <NotificationSettings onRequestInstall={() => setShowInstall(true)} />
 
         {isAdmin && (
           <section>

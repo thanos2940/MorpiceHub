@@ -12,6 +12,7 @@ manager is not responding right now" instead of the whole turn collapsing.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
@@ -26,7 +27,6 @@ from sqlmodel import Session, col, desc, select
 
 from app import subtitles
 from app.agent.log_analysis import extract_relevant_lines
-from app.async_utils import empty_list
 from app.config import settings
 from app.guides import search_guides as search_guide_docs
 from app.integrations.arr import radarr, sonarr
@@ -41,7 +41,7 @@ from app.integrations.plex import plex
 from app.integrations.plex_discover import plex_discover
 from app.integrations.pulsarr import ensure_pulsarr_user_id, is_limited_for, pulsarr
 from app.integrations.qbittorrent import qbittorrent
-from app.integrations.tautulli import normalise_session, tautulli
+from app.integrations.tautulli import tautulli
 from app.media_requests import (
     _AvailabilityIndex,
     _matches_title,
@@ -50,6 +50,7 @@ from app.media_requests import (
     _type_matches,
     build_availability_index,
     dispatch_arr_auto_search,
+    fetch_upcoming_and_recent,
     is_library_item_research_allowed,
     is_media_available_on_server,
     remove_watchlist_request,
@@ -60,13 +61,11 @@ from app.models import (
     Escalation,
     EscalationStatus,
     Message,
-    RequestAudit,
     Role,
     SharedMutationAudit,
     SubtitleRequest,
     User,
     ensure_utc,
-    utcnow,
 )
 from app.security import decrypt_token
 from app.services import admin_ops
@@ -661,6 +660,25 @@ async def get_my_playback(ctx: ToolContext) -> dict:
     return out
 
 
+async def _fetch_tautulli_user_history(
+    tautulli_user_id: str,
+    *,
+    length: int,
+) -> list[dict[str, Any]]:
+    """Fetch ungrouped Tautulli history, tolerating legacy test fakes without `grouping`."""
+    fn = tautulli.get_user_history
+    try:
+        params = inspect.signature(fn).parameters
+        supports_grouping = "grouping" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        supports_grouping = True
+    if supports_grouping:
+        return await fn(tautulli_user_id, length=length, grouping=0)
+    return await fn(tautulli_user_id, length=length)
+
+
 async def get_my_playback_history(ctx: ToolContext, limit: int = 8) -> dict:
     """Recent Plex playback history and recurring transcode checkup for the caller."""
     el = ctx.locale == "el"
@@ -682,29 +700,80 @@ async def get_my_playback_history(ctx: ToolContext, limit: int = 8) -> dict:
             "_options": [_escalate_option(ctx.locale)],
         }
 
+    tautulli_uid = ctx.user.tautulli_user_id
     safe_limit = max(1, min(int(limit or 8), 25))
-    try:
-        get_hist_fn = getattr(tautulli, "get_history", None)
-        if callable(get_hist_fn):
-            rows = await get_hist_fn(user_id=ctx.user.tautulli_user_id, length=safe_limit)
-        else:
-            rows = await tautulli.get_user_history(ctx.user.tautulli_user_id, length=safe_limit)
-    except ServiceMaintenanceError:
-        raise
-    except IntegrationError as exc:
-        log.warning("get_my_playback_history failed: %s", exc)
-        return {
-            "error": "The stream monitor is not responding right now.",
-            "_options": [_escalate_option(ctx.locale)],
-        }
+    from app.routers import status as status_router
+
+    get_hist_fn = getattr(tautulli, "get_history", None)
+    checkup_fn = status_router._compute_playback_checkup
+    cache_has = getattr(checkup_fn, "cache_has", None)
+    cache_get = getattr(checkup_fn, "cache_get", None)
+    cache_set = getattr(checkup_fn, "cache_set", None)
+    has_cache_api = callable(cache_has) and callable(cache_get) and callable(cache_set)
 
     checkup_issue: dict[str, Any] | None = None
-    try:
-        from app.routers import status as status_router
+    if callable(get_hist_fn) or not has_cache_api:
+        async def _fetch_fallback_history() -> list[dict[str, Any]]:
+            if callable(get_hist_fn):
+                return await get_hist_fn(user_id=tautulli_uid, length=safe_limit)
+            return await _fetch_tautulli_user_history(tautulli_uid, length=safe_limit)
 
-        checkup_issue = await status_router._compute_playback_checkup(ctx.user.tautulli_user_id)
-    except Exception as exc:  # noqa: BLE001 - best-effort checkup
-        log.debug("get_my_playback_history checkup skipped: %s", exc)
+        async def _fetch_fallback_checkup() -> dict[str, Any] | None:
+            try:
+                return await checkup_fn(tautulli_uid)
+            except Exception as exc:  # noqa: BLE001 - best-effort checkup
+                log.debug("get_my_playback_history checkup skipped: %s", exc)
+                return None
+
+        history_res, checkup_res = await asyncio.gather(
+            _fetch_fallback_history(),
+            _fetch_fallback_checkup(),
+            return_exceptions=True,
+        )
+        if isinstance(history_res, ServiceMaintenanceError):
+            raise history_res
+        if isinstance(history_res, IntegrationError):
+            log.warning("get_my_playback_history failed: %s", history_res)
+            return {
+                "error": "The stream monitor is not responding right now.",
+                "_options": [_escalate_option(ctx.locale)],
+            }
+        if isinstance(history_res, BaseException):
+            raise history_res
+        rows = history_res
+        checkup_issue = None if isinstance(checkup_res, BaseException) else checkup_res
+    elif cache_has(tautulli_uid):
+        checkup_issue = cache_get(tautulli_uid)
+        try:
+            rows = await _fetch_tautulli_user_history(tautulli_uid, length=safe_limit)
+        except ServiceMaintenanceError:
+            raise
+        except IntegrationError as exc:
+            log.warning("get_my_playback_history failed: %s", exc)
+            return {
+                "error": "The stream monitor is not responding right now.",
+                "_options": [_escalate_option(ctx.locale)],
+            }
+    else:
+        try:
+            rows = await _fetch_tautulli_user_history(
+                tautulli_uid,
+                length=max(safe_limit, 10),
+            )
+        except ServiceMaintenanceError:
+            raise
+        except IntegrationError as exc:
+            log.warning("get_my_playback_history failed: %s", exc)
+            return {
+                "error": "The stream monitor is not responding right now.",
+                "_options": [_escalate_option(ctx.locale)],
+            }
+
+        try:
+            checkup_issue = await status_router._analyze_playback_checkup_rows((rows or [])[:10])
+            cache_set(checkup_issue, tautulli_uid)
+        except Exception as exc:  # noqa: BLE001 - best-effort checkup
+            log.debug("get_my_playback_history checkup skipped: %s", exc)
 
     history: list[dict[str, Any]] = []
     had_transcode = False
@@ -1585,27 +1654,17 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
     want_recent = clean_kind in {"recent", "both"}
     want_upcoming = clean_kind in {"upcoming", "both"}
 
-    recent_coro = (
-        plex.get_recently_added(limit=12)
-        if (want_recent and plex.configured)
-        else empty_list()
-    )
-    radarr_coro = (
-        radarr.get_calendar(days=14)
-        if (want_upcoming and radarr.configured)
-        else empty_list()
-    )
-    sonarr_coro = (
-        sonarr.get_calendar(days=14)
-        if (want_upcoming and sonarr.configured)
-        else empty_list()
-    )
-
-    recent_res, radarr_res, sonarr_res = await asyncio.gather(
-        recent_coro, radarr_coro, sonarr_coro, return_exceptions=True
+    calendar = await fetch_upcoming_and_recent(
+        days=14,
+        limit=12,
+        include_recent=want_recent,
+        include_upcoming=want_upcoming,
+        missing_title_fallback=None,
     )
 
     el = ctx.locale == "el"
+    degraded = calendar["degraded"]
+    maint_services = set(calendar.get("maintenance") or ())
     errors: list[str] = []
     partial_sources: list[str] = []
     maintenance_labels: list[str] = []
@@ -1615,86 +1674,45 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
         + (1 if (want_upcoming and radarr.configured) else 0)
         + (1 if (want_upcoming and sonarr.configured) else 0)
     )
+    for svc_key, en_label, el_label, source_code in (
+        ("plex", "Plex", "το Plex", "plex"),
+        ("radarr", "movies calendar", "το ημερολόγιο ταινιών", "radarr_calendar"),
+        ("sonarr", "series calendar", "το ημερολόγιο σειρών", "sonarr_calendar"),
+    ):
+        if svc_key in maint_services:
+            maintenance_errors.append(ServiceMaintenanceError(svc_key))
+            maintenance_labels.append(el_label if el else en_label)
+        elif svc_key in degraded:
+            errors.append(en_label)
+            partial_sources.append(source_code)
+
     recently_added: list[dict[str, Any]] = []
     if want_recent:
-        if isinstance(recent_res, ServiceMaintenanceError):
-            log.info("get_whats_new_and_upcoming Plex skipped: service in maintenance mode")
-            maintenance_errors.append(recent_res)
-            maintenance_labels.append("το Plex" if el else "Plex")
-        elif isinstance(recent_res, Exception):
-            log.warning("get_whats_new_and_upcoming Plex recently added failed: %s", recent_res)
-            errors.append("Plex")
-            partial_sources.append("plex")
-        elif isinstance(recent_res, list):
-            for item in recent_res[:12]:
-                if not isinstance(item, dict):
-                    continue
-                row: dict[str, Any] = {
-                    "title": item.get("title"),
-                    "media_type": item.get("media_type"),
-                    "year": item.get("year"),
-                }
-                if added := _format_unix_iso(item.get("added_at")):
-                    row["added_at"] = added
-                recently_added.append(row)
+        for item in calendar["recently_added"][:12]:
+            if not isinstance(item, dict):
+                continue
+            row: dict[str, Any] = {
+                "title": item.get("title"),
+                "media_type": item.get("media_type"),
+                "year": item.get("year"),
+            }
+            if added := _format_unix_iso(item.get("added_at")):
+                row["added_at"] = added
+            recently_added.append(row)
 
-    upcoming: list[dict[str, Any]] = []
-    if want_upcoming:
-        if isinstance(radarr_res, ServiceMaintenanceError):
-            log.info("get_whats_new_and_upcoming Radarr calendar skipped: service in maintenance mode")
-            maintenance_errors.append(radarr_res)
-            maintenance_labels.append("το ημερολόγιο ταινιών" if el else "movies calendar")
-        elif isinstance(radarr_res, Exception):
-            log.warning("get_whats_new_and_upcoming Radarr calendar failed: %s", radarr_res)
-            errors.append("movies calendar")
-            partial_sources.append("radarr_calendar")
-        elif isinstance(radarr_res, list):
-            for item in radarr_res:
-                if not isinstance(item, dict):
-                    continue
-                release_date = (
-                    item.get("digitalRelease")
-                    or item.get("physicalRelease")
-                    or item.get("inCinemas")
-                )
-                upcoming.append(
-                    {
-                        "title": item.get("title"),
-                        "year": item.get("year"),
-                        "media_type": "movie",
-                        "release_date": release_date,
-                        "has_file": bool(item.get("hasFile")),
-                    }
-                )
-
-        if isinstance(sonarr_res, ServiceMaintenanceError):
-            log.info("get_whats_new_and_upcoming Sonarr calendar skipped: service in maintenance mode")
-            maintenance_errors.append(sonarr_res)
-            maintenance_labels.append("το ημερολόγιο σειρών" if el else "series calendar")
-        elif isinstance(sonarr_res, Exception):
-            log.warning("get_whats_new_and_upcoming Sonarr calendar failed: %s", sonarr_res)
-            errors.append("series calendar")
-            partial_sources.append("sonarr_calendar")
-        elif isinstance(sonarr_res, list):
-            for item in sonarr_res:
-                if not isinstance(item, dict):
-                    continue
-                series = item.get("series") or {}
-                upcoming.append(
-                    {
-                        "title": series.get("title") or item.get("title"),
-                        "episode_title": item.get("title"),
-                        "season": item.get("seasonNumber"),
-                        "episode": item.get("episodeNumber"),
-                        "year": series.get("year"),
-                        "media_type": "show",
-                        "release_date": item.get("airDateUtc") or item.get("airDate"),
-                        "has_file": bool(item.get("hasFile")),
-                    }
-                )
-
-        upcoming.sort(key=lambda entry: str(entry.get("release_date") or "9999-99-99"))
-        upcoming = upcoming[:15]
+    _show_keys = (
+        "title", "episode_title", "season", "episode", "year",
+        "media_type", "release_date", "has_file",
+    )
+    _movie_keys = ("title", "year", "media_type", "release_date", "has_file")
+    upcoming: list[dict[str, Any]] = (
+        [
+            {k: u.get(k) for k in (_show_keys if u.get("media_type") == "show" else _movie_keys)}
+            for u in calendar["upcoming"][:15]
+        ]
+        if want_upcoming
+        else []
+    )
 
     _max_whats_new_llm = 5
 
@@ -2126,24 +2144,56 @@ async def get_playback_logs(ctx: ToolContext) -> dict:
     own_lower: set[str] = {ctx.user.username.strip().lower()} if ctx.user.username else set()
     watching: str | None = None
 
+    tautulli_configured = tautulli.configured
+    want_sessions = bool(tautulli_configured and ctx.user.tautulli_user_id)
+    want_users = bool(not is_admin and tautulli_configured)
+
+    tasks: list[tuple[str, Any]] = [("plex", plex.get_server_log())]
+    if want_sessions:
+        tasks.append(("sessions", tautulli.get_user_sessions(ctx.user.tautulli_user_id)))
+    if want_users:
+        tasks.append(("users", tautulli.get_users()))
+
+    raw_outcomes = await asyncio.gather(
+        *(coro for _, coro in tasks), return_exceptions=True
+    )
+    outcomes = dict(zip((name for name, _ in tasks), raw_outcomes))
+
+    plex_res = outcomes["plex"]
+    if isinstance(plex_res, ServiceMaintenanceError):
+        raise plex_res
+    if isinstance(plex_res, IntegrationError):
+        log.warning("get_playback_logs failed: %s", plex_res)
+        return {
+            "error": "The server logs are not reachable right now.",
+            "_options": [_escalate_option(ctx.locale)],
+        }
+    if isinstance(plex_res, BaseException):
+        raise plex_res
+    raw = plex_res
+
     # A user's own markers: their name, the player they are on, and the title
     # they are watching. Without these almost nothing is attributable to them.
-    if tautulli.configured and ctx.user.tautulli_user_id:
-        try:
-            for session in await tautulli.get_user_sessions(ctx.user.tautulli_user_id):
-                watching = watching or session.get("title")
-                own.extend(
-                    str(v)
-                    for v in (
-                        session.get("title"),
-                        session.get("player"),
-                        session.get("product"),
-                        session.get("session_key"),
-                    )
-                    if v
+    if want_sessions:
+        sessions_res = outcomes["sessions"]
+        if isinstance(sessions_res, IntegrationError):
+            sessions: list[dict] = []
+        elif isinstance(sessions_res, BaseException):
+            raise sessions_res
+        else:
+            sessions = sessions_res
+        for session in sessions:
+            watching = watching or session.get("title")
+            own.extend(
+                str(v)
+                for v in (
+                    session.get("title"),
+                    session.get("player"),
+                    session.get("product"),
+                    session.get("session_key"),
                 )
-        except IntegrationError:
-            pass
+                if v
+            )
 
     foreign_markers: list[str] = []
     if not is_admin:
@@ -2159,11 +2209,14 @@ async def get_playback_logs(ctx: ToolContext) -> dict:
                 foreign_markers.append(clean)
 
         tautulli_users: list[dict] = []
-        if tautulli.configured:
-            try:
-                tautulli_users = await tautulli.get_users()
-            except IntegrationError:
+        if want_users:
+            users_res = outcomes["users"]
+            if isinstance(users_res, IntegrationError):
                 tautulli_users = []
+            elif isinstance(users_res, BaseException):
+                raise users_res
+            else:
+                tautulli_users = users_res
 
         for tu in tautulli_users:
             if not isinstance(tu, dict):
@@ -2188,17 +2241,6 @@ async def get_playback_logs(ctx: ToolContext) -> dict:
                 continue
             for key in ("username", "friendly_name"):
                 _add_foreign(tu.get(key))
-
-    try:
-        raw = await plex.get_server_log()
-    except ServiceMaintenanceError:
-        raise
-    except IntegrationError as exc:
-        log.warning("get_playback_logs failed: %s", exc)
-        return {
-            "error": "The server logs are not reachable right now.",
-            "_options": [_escalate_option(ctx.locale)],
-        }
 
     report = await asyncio.to_thread(
         extract_relevant_lines,
@@ -4243,11 +4285,11 @@ async def execute_request_subtitles(ctx: ToolContext, payload: dict) -> dict:
     retranslate = bool(payload.get("retranslate"))
     try:
         if payload.get("whole_show"):
-            rows, responses = await subtitles.submit_show(ctx.session, ctx.user, item, retranslate)
+            rows, responses = await subtitles.submit_show(None, ctx.user, item, retranslate)
             message = subtitles.show_outcome_message(rows, responses, ctx.locale)
         else:
             row, response = await subtitles.submit(
-                ctx.session, ctx.user, item, payload.get("season"), payload.get("episodes"), retranslate,
+                None, ctx.user, item, payload.get("season"), payload.get("episodes"), retranslate,
             )
             message = subtitles.outcome_message(row, response, ctx.locale)
     except subtitles.SubtitleError as exc:
@@ -4657,7 +4699,6 @@ async def admin_get_server_health(ctx: ToolContext) -> dict:
         return {"error": "Admin access required."}
 
     health = await admin_ops.get_server_health(
-        ctx.user,
         ctx.session,
         include_activity=False,
     )
@@ -4679,14 +4720,20 @@ async def admin_get_server_health(ctx: ToolContext) -> dict:
         if not isinstance(svc_info, dict):
             compact_services[svc_name] = svc_info
             continue
+        if svc_info.get("configured") is False:
+            continue
         compact_services[svc_name] = {
             k: v
             for k, v in svc_info.items()
             if k != "checked_at"
-            and not (k in {"error", "status_code", "latency_ms"} and v is None)
+            and not (k in {"error", "error_code", "status_code", "latency_ms"} and v is None)
+            and not (
+                k == "circuit_breaker"
+                and isinstance(v, dict)
+                and v.get("state") == "closed"
+                and v.get("failures") == 0
+            )
         }
-        if svc_info.get("configured") is False:
-            continue
         if "reachable" in svc_info:
             is_healthy = bool(svc_info.get("reachable")) and not bool(
                 svc_info.get("maintenance")
@@ -4768,21 +4815,25 @@ async def admin_get_pulsarr_approvals(
             "_widgets": [{"kind": "admin_approvals", "title": widget_title, "items": []}],
         }
 
+    _max_approvals = 15
     items = [item for item in res["approvals"] if isinstance(item, dict)]
+    truncated = len(items) > _max_approvals
     compact_items = [
-        {
-            "id": it.get("id") or it.get("request_id"),
-            "title": it.get("title"),
-            "media_type": it.get("media_type"),
-            "username": it.get("username") or it.get("requester"),
-            "status": it.get("status") or (status or "pending"),
-            "reason": it.get("reason"),
-            "notes": it.get("notes"),
-            "created_at": it.get("created_at"),
-        }
-        for it in items[:25]
+        _strip_none(
+            {
+                "id": it.get("id") or it.get("request_id"),
+                "title": it.get("title"),
+                "media_type": it.get("media_type"),
+                "username": it.get("username") or it.get("requester"),
+                "status": it.get("status") or (status or "pending"),
+                "reason": _truncate_text(it.get("reason"), 90),
+                "notes": _truncate_text(it.get("notes"), 60),
+                "created_at": it.get("created_at"),
+            }
+        )
+        for it in items[:_max_approvals]
     ]
-    return {
+    out_approvals: dict[str, Any] = {
         "configured": True,
         "status": status or "pending",
         "count": len(items),
@@ -4795,6 +4846,9 @@ async def admin_get_pulsarr_approvals(
             }
         ],
     }
+    if truncated:
+        out_approvals["truncated"] = True
+    return out_approvals
 
 
 async def prepare_admin_review_pulsarr_approval(
@@ -4880,28 +4934,31 @@ async def execute_admin_review_pulsarr_approval(
     """Apply a confirmed Pulsarr approval or rejection."""
     if ctx.user.role != Role.ADMIN:
         return _admin_denied_execute(ctx.locale)
-    if not pulsarr.configured:
-        return _admin_exec_error(ctx.locale, "pulsarr_not_configured")
 
     el = ctx.locale == "el"
     request_id = str(payload.get("request_id") or "").strip()
     decision = str(payload.get("decision") or "").strip().lower()
-    notes = (payload.get("notes") or "").strip() or None
     title = str(payload.get("title") or request_id)
-    if not request_id or decision not in {"approve", "reject"}:
-        return _admin_exec_error(ctx.locale, "invalid_approval_payload")
 
     try:
-        if decision == "approve":
-            res = await pulsarr.approve_request(request_id, notes=notes)
-        else:
-            res = await pulsarr.reject_request(request_id, notes=notes)
+        res = await admin_ops.review_pulsarr_approval(
+            request_id,
+            decision,  # type: ignore[arg-type]
+            notes=payload.get("notes"),
+        )
     except ServiceMaintenanceError:
         raise
-    except IntegrationError as exc:
-        log.warning("Chat admin %s request %s failed: %s", decision, request_id, exc)
-        err_code = "approval_not_found" if exc.status_code == 404 else "approval_action_failed"
-        return _admin_exec_error(ctx.locale, err_code)
+    except AdminOpsError as exc:
+        if isinstance(exc.cause, ServiceMaintenanceError):
+            raise exc.cause
+        if exc.cause is not None:
+            log.warning(
+                "Chat admin %s request %s failed: %s",
+                decision,
+                request_id,
+                exc.cause,
+            )
+        return _admin_ops_exec_error(ctx.locale, exc)
 
     if decision == "approve":
         msg = (
@@ -4929,7 +4986,7 @@ async def admin_get_all_quotas(ctx: ToolContext) -> dict:
     if ctx.user.role != Role.ADMIN:
         return {"error": "Admin access required."}
 
-    res = await admin_ops.get_quotas(ctx.session)
+    res = await admin_ops.get_quotas()
     configured = bool(res.get("configured"))
     raw_users = list(res.get("users") or [])
     _max_quota_users = 25
@@ -5245,29 +5302,53 @@ async def admin_get_escalations(
         rows = list(s.exec(stmt).all())
     truncated = len(rows) > _max_escalations
     rows = rows[:_max_escalations]
-    items: list[dict[str, Any]] = []
+    compact_items: list[dict[str, Any]] = []
+    widget_items: list[dict[str, Any]] = []
     for esc, user in rows:
-        item: dict[str, Any] = {
+        username = user.username if user else f"user#{esc.user_id}"
+        esc_status = str(getattr(esc.status, "value", esc.status))
+        created_at = ensure_utc(esc.created_at).isoformat(timespec="seconds")
+        replied_at = (
+            ensure_utc(esc.replied_at).isoformat(timespec="seconds")
+            if esc.replied_at
+            else None
+        )
+
+        compact_item: dict[str, Any] = {
             "id": esc.id,
-            "user": user.username if user else f"user#{esc.user_id}",
+            "user": username,
             "summary": _truncate_text(esc.summary, 90) or "",
-            "status": str(getattr(esc.status, "value", esc.status)),
-            "created_at": ensure_utc(esc.created_at).isoformat(timespec="seconds"),
+            "status": esc_status,
+            "created_at": created_at,
         }
         if reply := _truncate_text(esc.admin_reply, 60):
-            item["admin_reply"] = reply
-        if esc.replied_at:
-            item["replied_at"] = ensure_utc(esc.replied_at).isoformat(timespec="seconds")
-        items.append(item)
+            compact_item["admin_reply"] = reply
+        if replied_at:
+            compact_item["replied_at"] = replied_at
+        compact_items.append(compact_item)
+
+        widget_item: dict[str, Any] = {
+            "id": esc.id,
+            "user": username,
+            "summary": esc.summary or "",
+            "status": esc_status,
+            "created_at": created_at,
+        }
+        if esc.admin_reply and str(esc.admin_reply).strip():
+            widget_item["admin_reply"] = esc.admin_reply
+        if replied_at:
+            widget_item["replied_at"] = replied_at
+        widget_items.append(widget_item)
+
     out_esc: dict[str, Any] = {
-        "count": len(items),
-        "escalations": items,
+        "count": len(compact_items),
+        "escalations": compact_items,
         "_widgets": [
             {
                 "kind": "admin_escalations",
                 "title": "Αναφορές χρηστών" if ctx.locale == "el" else "User escalations",
                 "status_filter": status.strip().lower() if status else None,
-                "items": items,
+                "items": widget_items,
             }
         ],
     }

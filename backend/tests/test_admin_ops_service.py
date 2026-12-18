@@ -30,15 +30,19 @@ from app.agent.handlers import (
     execute_admin_fix_stuck_download,
     execute_admin_invite_plex_user,
     execute_admin_reply_escalation,
+    execute_admin_review_pulsarr_approval,
     execute_admin_revert_subtitle_timing,
     prepare_admin_revert_subtitle_timing,
 )
 from app.integrations import onboarding
 from app.integrations.arr import sonarr
-from app.integrations.base import IntegrationError
+from app.integrations.base import IntegrationError, ServiceMaintenanceError
 from app.integrations.omnisub import OmnisubError, omnisub
+from app.integrations.pulsarr import pulsarr
 from app.integrations.qbittorrent import qbittorrent
 from app.models import Escalation, EscalationStatus, SharedMutationAudit, User
+from app.services import admin_ops
+from app.services.admin_ops import AdminOpsError
 
 BACKEND_APP_DIR = Path(__file__).resolve().parents[1] / "app"
 
@@ -360,3 +364,141 @@ async def test_escalation_reply_and_conditional_push_parity(
     assert esc_agent.status == EscalationStatus.RESOLVED
     assert esc_agent.admin_reply == "Fixed!"
     assert esc_agent.replied_at is not None
+
+
+# ---------------------------------------------------------------------------
+# 6. Pulsarr approval review parity (service + router + agent)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_review_pulsarr_approval_validation_and_error_mapping(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # Unconfigured check runs before payload validation.
+    monkeypatch.setattr(type(pulsarr), "configured", property(lambda self: False))
+    with pytest.raises(AdminOpsError) as unconf_exc:
+        await admin_ops.review_pulsarr_approval("", "invalid")  # type: ignore[arg-type]
+    assert unconf_exc.value.category == "bad_request"
+    assert unconf_exc.value.error_code == "pulsarr_not_configured"
+
+    monkeypatch.setattr(type(pulsarr), "configured", property(lambda self: True))
+
+    # Empty request_id or invalid decision raises invalid_approval_payload.
+    with pytest.raises(AdminOpsError) as empty_id_exc:
+        await admin_ops.review_pulsarr_approval("   ", "approve")
+    assert empty_id_exc.value.category == "bad_request"
+    assert empty_id_exc.value.error_code == "invalid_approval_payload"
+
+    with pytest.raises(AdminOpsError) as bad_dec_exc:
+        await admin_ops.review_pulsarr_approval("req-1", "maybe")  # type: ignore[arg-type]
+    assert bad_dec_exc.value.category == "bad_request"
+    assert bad_dec_exc.value.error_code == "invalid_approval_payload"
+
+    # Notes trimming and dispatch.
+    calls: list[tuple[str, str, str | None]] = []
+
+    async def fake_approve(req_id: str, notes: str | None = None):
+        calls.append(("approve", req_id, notes))
+        return {"ok": True}
+
+    async def fake_reject(req_id: str, notes: str | None = None):
+        calls.append(("reject", req_id, notes))
+        return {"ok": True}
+
+    monkeypatch.setattr(pulsarr, "approve_request", fake_approve)
+    monkeypatch.setattr(pulsarr, "reject_request", fake_reject)
+
+    assert await admin_ops.review_pulsarr_approval(" req-1 ", "APPROVE", notes="  ship it  ") == {"ok": True}  # type: ignore[arg-type]
+    assert await admin_ops.review_pulsarr_approval("req-2", "reject", notes="   ") == {"ok": True}
+    assert calls == [("approve", "req-1", "ship it"), ("reject", "req-2", None)]
+
+    # 404 IntegrationError -> not_found / approval_not_found preserving public_message and cause.
+    err_404 = IntegrationError("pulsarr", "not found", status_code=404)
+
+    async def fail_404(_req_id: str, notes: str | None = None):
+        raise err_404
+
+    monkeypatch.setattr(pulsarr, "approve_request", fail_404)
+    with pytest.raises(AdminOpsError) as not_found_exc:
+        await admin_ops.review_pulsarr_approval("req-404", "approve")
+    assert not_found_exc.value.category == "not_found"
+    assert not_found_exc.value.error_code == "approval_not_found"
+    assert not_found_exc.value.public_message == err_404.public_message
+    assert not_found_exc.value.cause is err_404
+
+    # ServiceMaintenanceError -> upstream / approval_action_failed preserving cause.
+    maint_err = ServiceMaintenanceError("pulsarr")
+
+    async def fail_maint(_req_id: str, notes: str | None = None):
+        raise maint_err
+
+    monkeypatch.setattr(pulsarr, "reject_request", fail_maint)
+    with pytest.raises(AdminOpsError) as maint_exc:
+        await admin_ops.review_pulsarr_approval("req-maint", "reject")
+    assert maint_exc.value.category == "upstream"
+    assert maint_exc.value.error_code == "approval_action_failed"
+    assert maint_exc.value.public_message == maint_err.public_message
+    assert maint_exc.value.cause is maint_err
+
+
+@pytest.mark.asyncio
+async def test_pulsarr_approval_rest_and_chat_404_and_maintenance_mapping(
+    as_owner: TestClient,
+    owner: User,
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(type(pulsarr), "configured", property(lambda self: True))
+    err_404 = IntegrationError("pulsarr", "missing approval", status_code=404)
+
+    async def fail_404(_req_id: str, notes: str | None = None):
+        raise err_404
+
+    monkeypatch.setattr(pulsarr, "approve_request", fail_404)
+    monkeypatch.setattr(pulsarr, "reject_request", fail_404)
+
+    r_app_404 = as_owner.post("/api/admin/approvals/req-404/approve", json={})
+    assert r_app_404.status_code == 404
+    assert r_app_404.json()["error_code"] == "approval_not_found"
+    assert r_app_404.json()["detail"] == err_404.public_message
+
+    r_rej_404 = as_owner.post("/api/admin/approvals/req-404/reject", json={"notes": "nope"})
+    assert r_rej_404.status_code == 404
+    assert r_rej_404.json()["error_code"] == "approval_not_found"
+    assert r_rej_404.json()["detail"] == err_404.public_message
+
+    ctx = ToolContext(user=owner, session=db)
+    chat_404 = await execute_admin_review_pulsarr_approval(
+        ctx, {"request_id": "req-404", "decision": "approve", "title": "Dune"}
+    )
+    assert chat_404["ok"] is False
+    assert chat_404["error_code"] == "approval_not_found"
+
+    # ServiceMaintenanceError maps to HTTP 502 + service_in_maintenance on both REST routes.
+    maint_err = ServiceMaintenanceError("pulsarr")
+
+    async def fail_maint(_req_id: str, notes: str | None = None):
+        raise maint_err
+
+    monkeypatch.setattr(pulsarr, "approve_request", fail_maint)
+    monkeypatch.setattr(pulsarr, "reject_request", fail_maint)
+
+    r_app_maint = as_owner.post("/api/admin/approvals/req-1/approve", json={})
+    assert r_app_maint.status_code == 502
+    assert r_app_maint.json()["error_code"] == "service_in_maintenance"
+    assert r_app_maint.json()["detail"] == maint_err.public_message
+
+    r_rej_maint = as_owner.post("/api/admin/approvals/req-1/reject", json={})
+    assert r_rej_maint.status_code == 502
+    assert r_rej_maint.json()["error_code"] == "service_in_maintenance"
+    assert r_rej_maint.json()["detail"] == maint_err.public_message
+
+    # In chat, ServiceMaintenanceError propagates to execute_confirmation so it is
+    # handled centrally (INFO log, retryable maintenance response, no false outage).
+    with pytest.raises(ServiceMaintenanceError) as exc_info:
+        await execute_admin_review_pulsarr_approval(
+            ctx, {"request_id": "req-1", "decision": "reject", "title": "Dune"}
+        )
+    assert exc_info.value.service == "pulsarr"
+
