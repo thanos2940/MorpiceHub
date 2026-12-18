@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { after, before, describe, it } from "node:test";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 
 // Minimal DOM/browser stubs for Vite SSR loading of Chat.tsx in Node
@@ -31,6 +33,10 @@ let buildChatSearch;
 let getHistoryStateIdx;
 let canSafelyPopChatEntry;
 let hasContextualChatNavState;
+let classifyThreadLoadError;
+let ThreadLoadRecoveryCard;
+let ApiError;
+let i18n;
 
 before(async () => {
   viteServer = await createServer({
@@ -38,12 +44,20 @@ before(async () => {
     appType: "custom",
     logLevel: "error",
   });
-  const chatMod = await viteServer.ssrLoadModule("/src/pages/Chat.tsx");
+  const [chatMod, apiMod, i18nMod] = await Promise.all([
+    viteServer.ssrLoadModule("/src/pages/Chat.tsx"),
+    viteServer.ssrLoadModule("/src/api.ts"),
+    viteServer.ssrLoadModule("/src/i18n.ts"),
+  ]);
   parseChatSearchParam = chatMod.parseChatSearchParam;
   buildChatSearch = chatMod.buildChatSearch;
   getHistoryStateIdx = chatMod.getHistoryStateIdx;
   canSafelyPopChatEntry = chatMod.canSafelyPopChatEntry;
   hasContextualChatNavState = chatMod.hasContextualChatNavState;
+  classifyThreadLoadError = chatMod.classifyThreadLoadError;
+  ThreadLoadRecoveryCard = chatMod.ThreadLoadRecoveryCard;
+  ApiError = apiMod.ApiError;
+  i18n = i18nMod.default;
 });
 
 after(async () => {
@@ -113,6 +127,59 @@ describe("Chat URL query parsing and building helpers", () => {
     assert.equal(hasContextualChatNavState({ subtitleContext: { title: "Dune" } }), true);
     assert.equal(hasContextualChatNavState({ attachedStream: { title: "Dune" } }), true);
   });
+
+  it("classifies 404/410 ApiError as not_found and all other errors as load_failed", () => {
+    assert.equal(classifyThreadLoadError(new ApiError(404, "Not found")), "not_found");
+    assert.equal(classifyThreadLoadError(new ApiError(410, "Gone")), "not_found");
+    assert.equal(classifyThreadLoadError(new ApiError(500, "Server error")), "load_failed");
+    assert.equal(classifyThreadLoadError(new ApiError(503, "Unavailable")), "load_failed");
+    assert.equal(classifyThreadLoadError(new Error("Network error")), "load_failed");
+    assert.equal(classifyThreadLoadError(null), "load_failed");
+  });
+});
+
+describe("ThreadLoadRecoveryCard rendering", () => {
+  it("renders Retry and New chat for load_failed, and only New chat for not_found", async () => {
+    await i18n.changeLanguage("en");
+
+    const loadFailedHtml = renderToStaticMarkup(
+      React.createElement(ThreadLoadRecoveryCard, {
+        error: { conversationId: 42, kind: "load_failed" },
+        onRetry: () => {},
+        onNewChat: () => {},
+      }),
+    );
+    assert.match(loadFailedHtml, /role="alert"/);
+    assert.match(loadFailedHtml, /Couldn&#x27;t load this conversation/);
+    assert.match(loadFailedHtml, /Retry/);
+    assert.match(loadFailedHtml, /New chat/);
+
+    const notFoundHtml = renderToStaticMarkup(
+      React.createElement(ThreadLoadRecoveryCard, {
+        error: { conversationId: 404, kind: "not_found" },
+        onRetry: () => {},
+        onNewChat: () => {},
+      }),
+    );
+    assert.match(notFoundHtml, /role="alert"/);
+    assert.match(notFoundHtml, /Conversation unavailable/);
+    assert.match(notFoundHtml, /no longer available/i);
+    assert.match(notFoundHtml, /New chat/);
+    assert.doesNotMatch(notFoundHtml, /Retry/);
+
+    await i18n.changeLanguage("el");
+    const elNotFoundHtml = renderToStaticMarkup(
+      React.createElement(ThreadLoadRecoveryCard, {
+        error: { conversationId: 404, kind: "not_found" },
+        onRetry: () => {},
+        onNewChat: () => {},
+      }),
+    );
+    assert.match(elNotFoundHtml, /Η συζήτηση δεν είναι διαθέσιμη/);
+    assert.doesNotMatch(elNotFoundHtml, /Επανάληψη/);
+
+    await i18n.changeLanguage("en");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -148,10 +215,10 @@ function createChatNavHarness({
   let conversationId = null;
   let loadingConversation = false;
   let loadingConversationId = null;
+  let threadLoadError = null;
   let busy = false;
   let messages = [];
   let pushedChatEntry = false;
-  let didMountHydrate = false;
   let lastHandledKey = null;
   let exitedApp = false;
   const openCalls = [];
@@ -202,6 +269,7 @@ function createChatNavHarness({
     conversationId = null;
     loadingConversation = false;
     loadingConversationId = null;
+    threadLoadError = null;
     busy = false;
     pushedChatEntry = false;
     messages = [];
@@ -241,6 +309,9 @@ function createChatNavHarness({
 
   async function openConversation(id) {
     openCalls.push(id);
+    conversationId = null;
+    messages = [];
+    threadLoadError = null;
     loadingConversationId = id;
     loadingConversation = true;
     syncChatUrl(id);
@@ -248,8 +319,11 @@ function createChatNavHarness({
       const conv = await fetchConversation(id);
       conversationId = id;
       messages = conv.messages;
-    } catch {
-      messages = [{ role: "assistant", content: "", error: "conversation_load_failed", retryOpenConversationId: id }];
+    } catch (err) {
+      threadLoadError = {
+        conversationId: id,
+        kind: classifyThreadLoadError(err),
+      };
     } finally {
       loadingConversationId = null;
       loadingConversation = false;
@@ -259,25 +333,20 @@ function createChatNavHarness({
   function runNavEffect() {
     if (!active) return;
 
-    const isInitialActiveMount = !didMountHydrate;
-    didMountHydrate = true;
-
     const loc = currentLocation();
     if (hasContextualChatNavState(loc.state) && lastHandledKey !== loc.key) {
       return;
     }
 
     const parsed = parseChatSearchParam(loc.search);
-    const hasOpenThread = messages.length > 0 || loadingConversation;
+    const hasOpenThread = messages.length > 0 || loadingConversation || threadLoadError !== null;
 
     if (parsed.kind === "id") {
-      if (isInitialActiveMount || navigationType === "POP") {
-        const alreadyLoaded = conversationId === parsed.id;
-        const alreadyLoading = loadingConversationId === parsed.id;
-        const alreadyFailed = messages.some((m) => m.retryOpenConversationId === parsed.id);
-        if (!alreadyLoaded && !alreadyLoading && !alreadyFailed) {
-          void openConversation(parsed.id);
-        }
+      const alreadyLoaded = conversationId === parsed.id;
+      const alreadyLoading = loadingConversationId === parsed.id;
+      const alreadyFailed = threadLoadError?.conversationId === parsed.id;
+      if (!alreadyLoaded && !alreadyLoading && !alreadyFailed) {
+        void openConversation(parsed.id);
       }
       return;
     }
@@ -317,7 +386,7 @@ function createChatNavHarness({
       const restoreTarget =
         conversationId ??
         loadingConversationId ??
-        messages.find((m) => m.retryOpenConversationId != null)?.retryOpenConversationId ??
+        threadLoadError?.conversationId ??
         "new";
       pushedChatEntry = false;
       navigate(
@@ -362,6 +431,8 @@ function createChatNavHarness({
         stackLength: stack.length,
         cursor,
         conversationId,
+        threadLoadError,
+        composerVisible: !((!loadingConversation && messages.length === 0) || threadLoadError !== null),
         messages,
         pushedChatEntry,
         exitedApp,
@@ -387,26 +458,87 @@ describe("Chat URL hydration and guarded history flows", () => {
     assert.equal(h.state.stackLength, 1);
   });
 
-  it("shows conversation_load_failed on mount 404/network error and lets startNewChat replace to / cleanly", async () => {
+  it("shows not_found recovery state on mount 404 and lets startNewChat replace to / cleanly", async () => {
     const h = createChatNavHarness({
       initialSearch: "?chat=404",
       initialIdx: 0,
       fetchConversation: async () => {
-        throw new Error("HTTP 404");
+        throw new ApiError(404, "Conversation not found");
       },
     });
     h.mount();
     await new Promise((r) => setTimeout(r, 0));
 
     assert.deepEqual(h.state.openCalls, [404]);
-    assert.equal(h.state.messages[0].error, "conversation_load_failed");
-    assert.equal(h.state.messages[0].retryOpenConversationId, 404);
+    assert.deepEqual(h.state.threadLoadError, { conversationId: 404, kind: "not_found" });
+    assert.equal(h.state.conversationId, null);
+    assert.equal(h.state.messages.length, 0);
+    assert.equal(h.state.composerVisible, false);
 
     // Clicking New chat after a reloaded 404 replaces to "/" without exiting app
     h.startNewChat();
     assert.equal(h.state.exitedApp, false);
     assert.equal(h.state.location.search, "");
+    assert.equal(h.state.threadLoadError, null);
     assert.equal(h.state.messages.length, 0);
+  });
+
+  it("clears previous conversationId and hides composer when opening thread B fails while thread A is active", async () => {
+    const h = createChatNavHarness({
+      initialSearch: "",
+      initialIdx: 0,
+      fetchConversation: async (id) => {
+        if (id === 20) {
+          throw new ApiError(500, "Internal Server Error");
+        }
+        return {
+          id,
+          messages: [
+            { role: "user", content: `Prompt for ${id}` },
+            { role: "assistant", content: `Answer for ${id}` },
+          ],
+        };
+      },
+    });
+    h.mount();
+
+    await h.openConversation(10);
+    assert.equal(h.state.conversationId, 10);
+    assert.equal(h.state.messages.length, 2);
+    assert.equal(h.state.composerVisible, true);
+
+    await h.openConversation(20);
+    assert.equal(h.state.conversationId, null, "stale conversationId 10 must be cleared on failure");
+    assert.equal(h.state.messages.length, 0, "prior thread messages must be cleared");
+    assert.deepEqual(h.state.threadLoadError, { conversationId: 20, kind: "load_failed" });
+    assert.equal(h.state.composerVisible, false, "thread composer must be hidden during recovery");
+
+    // Tab switch away and back preserves the recovery state without refetching
+    h.navigate({ pathname: "/requests", search: "" });
+    h.navigate({ pathname: "/", search: "" });
+    assert.equal(h.state.location.search, "?chat=20");
+    assert.deepEqual(h.state.openCalls, [10, 20]);
+  });
+
+  it("hydrates PUSH deep-links (e.g. notification taps) on an already-mounted ChatPage without duplicate fetches", async () => {
+    const h = createChatNavHarness({ initialSearch: "", initialIdx: 0 });
+    h.mount();
+
+    await h.openConversation(10);
+    assert.equal(h.state.conversationId, 10);
+    assert.deepEqual(h.state.openCalls, [10]);
+
+    // Switch to /requests while ChatPage remains mounted
+    h.navigate({ pathname: "/requests", search: "" });
+
+    // Service-worker open-path triggers PUSH navigate("/?chat=77")
+    h.navigate({ pathname: "/", search: "?chat=77" });
+    await new Promise((r) => setTimeout(r, 0));
+
+    assert.deepEqual(h.state.openCalls, [10, 77]);
+    assert.equal(h.state.conversationId, 77);
+    assert.equal(h.state.location.search, "?chat=77");
+    assert.equal(h.state.messages[0].content, "Prompt for 77");
   });
 
   it("pushes ?chat=new on first send and replaces with ?chat=<id> on stream done without duplicate history entries", () => {
@@ -538,5 +670,13 @@ describe("Chat.tsx URL hydration & history guard wiring", () => {
     assert.match(src, /syncChatUrl\(id\)/);
     assert.match(src, /canSafelyPopChatEntry\(pushedChatEntryRef\.current\)/);
     assert.match(src, /hasContextualChatNavState\(location\.state\)/);
+    assert.match(src, /classifyThreadLoadError\(err\)/);
+    assert.match(src, /<ThreadLoadRecoveryCard/);
+    assert.match(src, /threadLoadError !== null \? "hidden" : ""/);
+    assert.doesNotMatch(
+      codeOnly,
+      /isInitialActiveMount \|\| navigationType === "POP"/,
+      "Chat.tsx must hydrate PUSH ?chat=<id> deep-links on mounted ChatPage",
+    );
   });
 });

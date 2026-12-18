@@ -1,6 +1,7 @@
 import { Fragment, memo, useMemo, useRef, type ReactNode } from "react";
 import { useNavigate, type NavigateFunction } from "react-router-dom";
 import { Lexer, type Token, type Tokens } from "marked";
+import { balanceStreamingInlineMarkdown } from "../utils/balanceInlineMarkdown";
 import {
   advanceStreamingMarkdownBlocks,
   createStreamingMarkdownBlocksState,
@@ -474,11 +475,16 @@ function Markdown({
     const blockElements: ReactNode[] = blocks.completed.map((block, index) => (
       <MarkdownBlock key={index} content={block} navigate={navigate} animate={animate} />
     ));
-    if (blocks.tail) {
+    const tailContent = blocks.tail
+      ? streaming
+        ? balanceStreamingInlineMarkdown(blocks.tail)
+        : blocks.tail
+      : "";
+    if (tailContent) {
       blockElements.push(
         <MarkdownBlock
           key={blocks.completed.length}
-          content={blocks.tail}
+          content={tailContent}
           navigate={navigate}
           animate={animate}
         />,

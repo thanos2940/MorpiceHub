@@ -209,13 +209,17 @@ _check_lock = asyncio.Lock()
 _trigger_lock = asyncio.Lock()
 
 
-def get_status() -> dict[str, Any]:
-    """Return a snapshot of the current auto-updater state."""
-    persisted = _load_persisted_state()
+def _read_local_status() -> tuple[dict[str, Any], bool]:
+    """Read persisted updater state and lock/process status without mutating `_state`."""
+    return _load_persisted_state(), _is_update_in_progress()
+
+
+def _apply_status_snapshot(persisted: dict[str, Any], updating: bool) -> dict[str, Any]:
+    """Apply locally read updater status onto shared `_state` on the caller thread."""
     _state.current_version = __version__
     _state.repo = settings.auto_update_repo
     _state.auto_update_enabled = settings.auto_update_enabled
-    _state.updating = _is_update_in_progress()
+    _state.updating = updating
     if persisted.get("last_applied_tag"):
         _state.last_applied_tag = persisted["last_applied_tag"]
     if persisted.get("last_updated_at"):
@@ -225,16 +229,27 @@ def get_status() -> dict[str, Any]:
     return _state.to_public_dict()
 
 
+def get_status() -> dict[str, Any]:
+    """Return a snapshot of the current auto-updater state."""
+    persisted, updating = _read_local_status()
+    return _apply_status_snapshot(persisted, updating)
+
+
+async def get_status_async() -> dict[str, Any]:
+    """Return a snapshot of the current auto-updater state off the event loop."""
+    persisted, updating = await asyncio.to_thread(_read_local_status)
+    return _apply_status_snapshot(persisted, updating)
+
+
 async def check_for_update(*, bypass_etag: bool = False) -> dict[str, Any]:
     """Query GitHub Releases for the latest release and refresh local state."""
     async with _check_lock:
         repo = (settings.auto_update_repo or "").strip().strip("/")
+        persisted, updating = await asyncio.to_thread(_read_local_status)
         _state.repo = repo
         _state.auto_update_enabled = settings.auto_update_enabled
         _state.current_version = __version__
-        _state.updating = _is_update_in_progress()
-
-        persisted = _load_persisted_state()
+        _state.updating = updating
         _state.last_applied_tag = persisted.get("last_applied_tag")
         _state.last_updated_at = persisted.get("last_updated_at")
 
@@ -374,7 +389,7 @@ def _build_restart_command() -> list[str]:
 async def trigger_update(*, tag: str | None = None, force: bool = False) -> dict[str, Any]:
     """Spawn the detached `scripts/apply_update.py` worker to update & restart."""
     async with _trigger_lock:
-        if _is_update_in_progress():
+        if await asyncio.to_thread(_is_update_in_progress):
             return {"started": False, "reason": "An update is already in progress."}
 
         target_tag = (tag or _state.latest_tag or "").strip()
@@ -399,7 +414,7 @@ async def trigger_update(*, tag: str | None = None, force: bool = False) -> dict
             return {"started": False, "reason": msg}
 
         worker_script = REPO_ROOT / "scripts" / "apply_update.py"
-        if not worker_script.is_file():
+        if not await asyncio.to_thread(worker_script.is_file):
             msg = f"Update worker script missing: {worker_script}"
             _state.last_error = msg
             log.error("%s", msg)
