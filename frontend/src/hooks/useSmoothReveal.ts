@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { usePrefersReducedMotion } from "./usePrefersReducedMotion";
 
 /** Words per second the reveal never drops below while text is waiting. */
 export const SMOOTH_REVEAL_BASE_WPS = 26;
@@ -31,14 +32,6 @@ export function countWords(text: string, from: number): number {
   return rest ? rest.split(/\s+/).length : 0;
 }
 
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  );
-}
-
 /**
  * Smooths a streamed answer so it flows in at a steady, readable pace instead
  * of jumping forward in network-sized bursts.
@@ -57,7 +50,7 @@ export function useSmoothReveal(
   text: string,
   streaming: boolean,
 ): { shown: string; revealing: boolean } {
-  const reduced = useRef(prefersReducedMotion()).current;
+  const reduced = usePrefersReducedMotion();
   const [shownLen, setShownLen] = useState(() => (streaming && !reduced ? 0 : text.length));
   const [lingering, setLingering] = useState(false);
   const textRef = useRef(text);
@@ -69,6 +62,13 @@ export function useSmoothReveal(
   // stale prefix longer than the new text.
   const effectiveLen = Math.min(shownLen, text.length);
   const caughtUp = reduced || effectiveLen >= text.length;
+
+  useEffect(() => {
+    if (!reduced) return;
+    shownRef.current = textRef.current.length;
+    setShownLen(textRef.current.length);
+    setLingering(false);
+  }, [reduced]);
 
   useEffect(() => {
     if (caughtUp) return;
@@ -103,7 +103,11 @@ export function useSmoothReveal(
   const settled = caughtUp && !streaming;
   const wasActiveRef = useRef(streaming && !reduced);
   useEffect(() => {
-    if (reduced) return;
+    if (reduced) {
+      wasActiveRef.current = false;
+      setLingering(false);
+      return;
+    }
     if (!settled) {
       wasActiveRef.current = true;
       setLingering(false);

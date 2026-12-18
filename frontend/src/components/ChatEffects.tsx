@@ -1,6 +1,15 @@
 import { useEffect, useId, useRef, type ReactNode } from "react";
 import type { ChatStagePhase } from "../hooks/useChatStagePhase";
-import { DOT_LEVELS, drawChatDots, parseColor, tintTowardWhite, type Rgb } from "../utils/chatDots";
+import { usePrefersReducedMotion } from "../hooks/usePrefersReducedMotion";
+import {
+  createChatDotsScratch,
+  DOT_LEVELS,
+  drawChatDots,
+  parseColor,
+  tintTowardWhite,
+  type ChatDotsScratch,
+  type Rgb,
+} from "../utils/chatDots";
 
 export type ChatComposerState = "idle" | "focused" | "typing" | "replying";
 
@@ -114,14 +123,6 @@ function readDotPalette(el: Element): Rgb[] {
   return out;
 }
 
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  );
-}
-
 /**
  * Gemini-style halftone dots over the horizon glow, drawn on one canvas. The
  * field grows with the glow while thinking, dims while answering and fades
@@ -129,26 +130,39 @@ function prefersReducedMotion(): boolean {
  */
 export function ChatStageDots({ phase }: { phase: ChatStagePhase }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const reduced = usePrefersReducedMotion();
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
-  const redrawRef = useRef<(() => void) | null>(null);
+  const scratchRef = useRef<ChatDotsScratch | null>(null);
+  const levelRef = useRef(0);
+  const syncRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     const ctx = canvas?.getContext("2d");
     if (!canvas || !ctx) return;
-    const reduced = prefersReducedMotion();
+    const scratch = (scratchRef.current ??= createChatDotsScratch());
     const palette = readDotPalette(canvas);
     const start = performance.now();
-    let level = 0;
+    let width = canvas.clientWidth;
+    let height = canvas.clientHeight;
     let raf = 0;
     let frame = 0;
 
+    const isVisibleAndSized = () =>
+      (typeof document === "undefined" || !document.hidden) && width > 0 && height > 0;
+
+    const isSettledToZero = () => DOT_LEVELS[phaseRef.current] === 0 && levelRef.current <= 0.01;
+
+    const stop = () => {
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+    };
+
     const draw = (now: number) => {
-      const width = canvas.clientWidth;
-      const height = canvas.clientHeight;
-      // The chat pane stays mounted (hidden) under other tabs.
-      if (!width || !height) return;
+      if (width <= 0 || height <= 0) return;
       const dpr = Math.min(2, window.devicePixelRatio || 1);
       const pw = Math.round(width * dpr);
       const ph = Math.round(height * dpr);
@@ -157,37 +171,98 @@ export function ChatStageDots({ phase }: { phase: ChatStagePhase }) {
         canvas.height = ph;
       }
       const target = DOT_LEVELS[phaseRef.current];
-      level = reduced ? target : level + (target - level) * 0.035;
+      if (reduced) {
+        levelRef.current = target;
+      } else {
+        levelRef.current = levelRef.current + (target - levelRef.current) * 0.035;
+        if (target === 0 && levelRef.current <= 0.01) {
+          levelRef.current = 0;
+        }
+      }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, width, height);
+      if (levelRef.current <= 0.01) return;
       const wide = width >= 640;
-      drawChatDots(ctx, width, height, reduced ? 4 : (now - start) / 1000, level, {
-        pitch: wide ? 8 : 7,
-        maxRadius: wide ? 1.9 : 1.7,
-        palette,
-      });
+      drawChatDots(
+        ctx,
+        width,
+        height,
+        reduced ? 4 : (now - start) / 1000,
+        levelRef.current,
+        {
+          pitch: wide ? 8 : 7,
+          maxRadius: wide ? 1.9 : 1.7,
+          palette,
+        },
+        scratch,
+      );
     };
-
-    if (reduced) {
-      redrawRef.current = () => draw(performance.now());
-      draw(start);
-      return () => {
-        redrawRef.current = null;
-      };
-    }
 
     const loop = (now: number) => {
+      raf = 0;
+      if (!isVisibleAndSized()) return;
       frame += 1;
       // Very wide screens draw at half rate: the motion is slow enough.
-      if (canvas.clientWidth * canvas.clientHeight < 420_000 || frame % 2 === 0) draw(now);
-      raf = requestAnimationFrame(loop);
+      if (width * height < 420_000 || frame % 2 === 0) draw(now);
+      if (!isSettledToZero() && isVisibleAndSized()) {
+        raf = requestAnimationFrame(loop);
+      }
     };
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
-  }, []);
+
+    const sync = () => {
+      if (!isVisibleAndSized()) {
+        stop();
+        return;
+      }
+      if (reduced) {
+        stop();
+        draw(performance.now());
+        return;
+      }
+      if (isSettledToZero()) {
+        stop();
+        return;
+      }
+      if (!raf) {
+        raf = requestAnimationFrame(loop);
+      }
+    };
+
+    syncRef.current = sync;
+
+    const ro =
+      typeof ResizeObserver === "function"
+        ? new ResizeObserver((entries) => {
+            const entry = entries[entries.length - 1];
+            if (!entry) return;
+            const nextWidth = Math.max(0, Math.round(entry.contentRect.width));
+            const nextHeight = Math.max(0, Math.round(entry.contentRect.height));
+            if (nextWidth === width && nextHeight === height) return;
+            width = nextWidth;
+            height = nextHeight;
+            sync();
+          })
+        : null;
+    ro?.observe(canvas);
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", sync);
+    }
+
+    sync();
+
+    return () => {
+      stop();
+      syncRef.current = null;
+      ro?.disconnect();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", sync);
+      }
+    };
+  }, [reduced]);
 
   useEffect(() => {
-    redrawRef.current?.();
+    syncRef.current?.();
   }, [phase]);
 
   return <canvas ref={canvasRef} className="chat-stage-dots" aria-hidden="true" />;
