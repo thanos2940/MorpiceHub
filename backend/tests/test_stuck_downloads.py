@@ -1010,3 +1010,304 @@ def test_requests_me_queue_fallback_multi_episode_and_admin_stuck_detail(
     assert o_sev["stuck_reason"] == health.NO_SPACE
     assert o_sev["stuck_detail"] == raw_show_err
 
+
+# ---------------------------------------------------------------------------
+# Non-seeding filters in admin summaries & Arr hash-miss fallback telemetry
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_admin_stuck_summary_qbittorrent_only_counts_paused_error_and_missing_files(
+    monkeypatch,
+):
+    """qBittorrent-only admin stuck summary counts paused, error, and missingFiles torrents."""
+    import time
+
+    import httpx
+
+    from app.integrations.downloads import get_admin_stuck_downloads_summary
+
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(radarr, "api_key", None)
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(sonarr, "api_key", None)
+
+    old_activity = int(time.time()) - (health.GRACE_SECONDS[health.PAUSED] + 120)
+    by_filter: dict[str, list[dict]] = {
+        "downloading": [TORRENT_HEALTHY],
+        "paused": [
+            {
+                **TORRENT_HEALTHY,
+                "hash": "hash-paused",
+                "name": "Paused.Movie.2024.1080p",
+                "state": "pausedDL",
+                "dlspeed": 0,
+                "last_activity": old_activity,
+            }
+        ],
+        "errored": [
+            {
+                **TORRENT_HEALTHY,
+                "hash": "hash-error",
+                "name": "Errored.Movie.2024.1080p",
+                "state": "error",
+                "dlspeed": 0,
+            },
+            {
+                **TORRENT_HEALTHY,
+                "hash": "hash-missing",
+                "name": "Missing.Files.Movie.2024.1080p",
+                "state": "missingFiles",
+                "dlspeed": 0,
+            },
+        ],
+    }
+    queried_filters: list[str] = []
+
+    def _responder(request: httpx.Request) -> httpx.Response:
+        filt = request.url.params.get("filter")
+        assert filt in by_filter, f"Unexpected torrents query params: {dict(request.url.params)}"
+        queried_filters.append(filt)
+        return httpx.Response(200, json=by_filter[filt])
+
+    respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").mock(side_effect=_responder)
+
+    summary = await get_admin_stuck_downloads_summary()
+
+    assert summary == {"stuck_count": 3, "needs_owner_count": 3, "degraded": {}}
+    assert set(queried_filters) == {"downloading", "paused", "errored"}
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_admin_stuck_summary_hashless_arr_mode_diagnoses_paused_and_errored():
+    """Hashless Arr queue records fetch non-seeding torrents and diagnose paused and errored items."""
+    import time
+
+    import httpx
+
+    from app.integrations.downloads import get_admin_stuck_downloads_summary
+
+    old_activity = int(time.time()) - (health.GRACE_SECONDS[health.PAUSED] + 120)
+    paused_movie_rec = {
+        "id": 401,
+        "title": "Paused.Movie.2024.1080p.WEB-DL",
+        "downloadId": "",
+        "status": "downloading",
+        "trackedDownloadStatus": "ok",
+        "trackedDownloadState": "downloading",
+        "movie": {"id": 41, "title": "Paused Movie", "year": 2024, "tags": [VIEWER_TAG_ID]},
+    }
+    errored_show_rec = {
+        "id": 402,
+        "title": "Broken.Show.S01E01.1080p.WEB-DL",
+        "downloadId": "",
+        "status": "downloading",
+        "trackedDownloadStatus": "ok",
+        "trackedDownloadState": "downloading",
+        "series": {"id": 42, "title": "Broken Show", "year": 2024, "tags": [VIEWER_TAG_ID]},
+        "episode": {"seasonNumber": 1, "episodeNumber": 1},
+    }
+    healthy_hashed_rec = sonarr_record(download_id="HASH-SEVERANCE")
+
+    by_filter: dict[str, list[dict]] = {
+        "downloading": [TORRENT_HEALTHY],
+        "paused": [
+            {
+                **TORRENT_HEALTHY,
+                "hash": "hash-paused-arr",
+                "name": "Paused.Movie.2024.1080p.WEB-DL",
+                "state": "pausedDL",
+                "dlspeed": 0,
+                "last_activity": old_activity,
+            }
+        ],
+        "errored": [
+            {
+                **TORRENT_HEALTHY,
+                "hash": "hash-errored-arr",
+                "name": "Broken.Show.S01E01.1080p.WEB-DL",
+                "state": "error",
+                "dlspeed": 0,
+            }
+        ],
+    }
+    queried_filters: list[str] = []
+
+    def _responder(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        if "hashes" in params:
+            return httpx.Response(200, json=[TORRENT_HEALTHY])
+        filt = params.get("filter")
+        assert filt in by_filter, f"Unfiltered/seeding query forbidden: {params}"
+        queried_filters.append(filt)
+        return httpx.Response(200, json=by_filter[filt])
+
+    respx.get(f"{MOCK_QB_URL}/api/v2/transfer/info").respond(200, json=TRANSFER_DATA)
+    respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").mock(side_effect=_responder)
+    respx.get(f"{MOCK_RADARR_URL}/api/v3/queue").respond(
+        200, json={"records": [paused_movie_rec]}
+    )
+    respx.get(f"{MOCK_SONARR_URL}/api/v3/queue").respond(
+        200, json={"records": [errored_show_rec, healthy_hashed_rec]}
+    )
+
+    summary = await get_admin_stuck_downloads_summary()
+
+    assert summary == {"stuck_count": 2, "needs_owner_count": 2, "degraded": {}}
+    assert set(queried_filters) == {"downloading", "paused", "errored"}
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_filtered_telemetry_hash_miss_resolves_torrent_by_title_from_non_seeding(
+    viewer: User, monkeypatch
+):
+    """When all_have_hash is True and a hash misses, fallback fetches non-seeding torrents for title match."""
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    unfiltered_spy = AsyncMock(
+        side_effect=AssertionError("get_all_torrents_summary must not be called")
+    )
+    monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", unfiltered_spy)
+
+    matched_rec = sonarr_record(download_id="HASH-SEVERANCE")
+    mismatched_rec = {
+        "id": 501,
+        "title": "Dune.Part.Two.2024.1080p.WEB-DL-FLUX",
+        "downloadId": "STALE-HASH-999",
+        "size": 5000000000,
+        "sizeleft": 2500000000,
+        "status": "downloading",
+        "trackedDownloadStatus": "ok",
+        "trackedDownloadState": "downloading",
+        "statusMessages": [],
+        "movie": {"id": 55, "title": "Dune: Part Two", "year": 2024, "tags": [VIEWER_TAG_ID]},
+    }
+    dune_downloading = {
+        "hash": "real-dune-hash",
+        "name": "Dune.Part.Two.2024.1080p.WEB-DL-FLUX",
+        "progress": 0.62,
+        "dlspeed": 10_485_760,
+        "upspeed": 0,
+        "eta": 300,
+        "state": "downloading",
+        "size": 5000000000,
+        "total_size": 5000000000,
+        "downloaded": 3100000000,
+        "num_seeds": 20,
+        "num_leechs": 3,
+    }
+    queried_filters: list[str] = []
+
+    def _responder(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        if "hashes" in params:
+            # Only hash-severance exists under its Arr downloadId; stale-hash-999 misses.
+            return httpx.Response(200, json=[TORRENT_HEALTHY])
+        filt = params.get("filter")
+        assert filt in {"downloading", "paused", "errored"}, f"Unexpected params: {params}"
+        queried_filters.append(filt)
+        if filt == "downloading":
+            return httpx.Response(200, json=[TORRENT_HEALTHY, dune_downloading])
+        return httpx.Response(200, json=[])
+
+    respx.get(f"{MOCK_QB_URL}/api/v2/transfer/info").respond(200, json=TRANSFER_DATA)
+    respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").mock(side_effect=_responder)
+    respx.get(f"{MOCK_RADARR_URL}/api/v3/queue").respond(
+        200, json={"records": [mismatched_rec]}
+    )
+    respx.get(f"{MOCK_SONARR_URL}/api/v3/queue").respond(
+        200, json={"records": [matched_rec]}
+    )
+    for base in (MOCK_RADARR_URL, MOCK_SONARR_URL):
+        respx.get(f"{base}/api/v3/tag").respond(
+            200,
+            json=[{"id": VIEWER_TAG_ID, "label": "pulsarr-nikos"}],
+        )
+
+    telemetry = await get_filtered_download_telemetry(viewer)
+
+    assert unfiltered_spy.await_count == 0
+    assert set(queried_filters) == {"downloading", "paused", "errored"}
+    assert telemetry["available"] is True
+    assert telemetry["active_count"] == 2
+    by_title = {d["title"]: d for d in telemetry["downloads"]}
+    assert "Dune: Part Two (2024)" in by_title
+    assert by_title["Dune: Part Two (2024)"]["hash"] == "real-dune-hash"
+    assert by_title["Dune: Part Two (2024)"]["progress"] == 62.0
+    assert by_title["Dune: Part Two (2024)"]["download_speed"] == 10_485_760
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_filtered_telemetry_keeps_healthy_arr_record_when_no_torrent_matches(viewer: User):
+    """Healthy downloading Arr records stay visible via _item_from_record if no torrent matches."""
+    mock_upstreams(
+        torrents=[],
+        sonarr_queue=[sonarr_record(download_id="MISSING-HASH")],
+    )
+
+    telemetry = await get_filtered_download_telemetry(viewer)
+
+    assert telemetry["available"] is True
+    assert telemetry["stuck_count"] == 0
+    assert telemetry["active_count"] == 1
+    item = telemetry["downloads"][0]
+    assert item["title"] == "Severance - S02E01"
+    assert item["state"] == "downloading"
+    assert item["progress"] == 40.0
+    assert item["download_speed"] == 0
+    assert item["stuck"] is False
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_filtered_telemetry_skips_non_seeding_and_seeding_fetches_when_all_hashes_match(
+    viewer: User, monkeypatch
+):
+    """When every requested hash matches, no non-seeding or unfiltered torrent fetch is performed."""
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    unfiltered_spy = AsyncMock(
+        side_effect=AssertionError("get_all_torrents_summary must not be called")
+    )
+    non_seeding_spy = AsyncMock(
+        side_effect=AssertionError("get_non_seeding_torrents_summary must not be called")
+    )
+    monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", unfiltered_spy)
+    monkeypatch.setattr(qbittorrent, "get_non_seeding_torrents_summary", non_seeding_spy)
+
+    seen_params: list[dict[str, str]] = []
+
+    def _responder(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        seen_params.append(params)
+        return httpx.Response(200, json=[TORRENT_HEALTHY])
+
+    respx.get(f"{MOCK_QB_URL}/api/v2/transfer/info").respond(200, json=TRANSFER_DATA)
+    respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").mock(side_effect=_responder)
+    respx.get(f"{MOCK_RADARR_URL}/api/v3/queue").respond(200, json={"records": []})
+    respx.get(f"{MOCK_SONARR_URL}/api/v3/queue").respond(
+        200, json={"records": [sonarr_record(download_id="HASH-SEVERANCE")]}
+    )
+    for base in (MOCK_RADARR_URL, MOCK_SONARR_URL):
+        respx.get(f"{base}/api/v3/tag").respond(
+            200,
+            json=[{"id": VIEWER_TAG_ID, "label": "pulsarr-nikos"}],
+        )
+
+    telemetry = await get_filtered_download_telemetry(viewer)
+
+    assert telemetry["available"] is True
+    assert telemetry["active_count"] == 1
+    assert unfiltered_spy.await_count == 0
+    assert non_seeding_spy.await_count == 0
+    assert seen_params == [{"hashes": "hash-severance"}]
+
+
