@@ -18,22 +18,42 @@ import { Link, useLocation, useNavigate, useNavigationType } from "react-router-
 
 import type { ToastData } from "../components/Toast";
 
-import {
-  api,
-  isAbortError,
-  streamChat,
-  type ChatEvent,
-  type ChatOption,
-  type ChatWidget,
-  type ConfirmationKind,
-  type ConfirmationPayload,
-  type DownloadItem,
-  type PersistedConfirmation,
-  type PlaybackCheckupIssue,
-  type PlaybackSession,
-  type StreamChatOptions,
-  type UserEscalation,
+import type {
+  ChatEvent,
+  ChatOption,
+  ChatWidget,
+  ConfirmationKind,
+  ConfirmationPayload,
+  DownloadItem,
+  PersistedConfirmation,
+  PlaybackCheckupIssue,
+  PlaybackSession,
+  StreamChatOptions,
+  UserEscalation,
 } from "../api";
+import {
+  cancelChatConfirmation,
+  confirm,
+  conversation,
+  conversations,
+  deleteConversation,
+  prepareEscalation,
+} from "../api/chat";
+import { isAbortError } from "../api/core";
+import { downloads, myEscalations, myStatus, playbackCheckup } from "../api/status";
+
+const api = {
+  conversations,
+  conversation,
+  deleteConversation,
+  confirm,
+  cancelChatConfirmation,
+  prepareEscalation,
+  downloads,
+  myStatus,
+  playbackCheckup,
+  myEscalations,
+};
 import { useAppConfig } from "../appConfig";
 import { useAuth } from "../auth";
 import {
@@ -51,7 +71,6 @@ import {
 } from "../utils/chatScrollFollow";
 import { scrollElementTo } from "../utils/scroll";
 import {
-  AlertIcon,
   ArrowDownIcon,
   ArrowUpIcon,
   CheckIcon,
@@ -64,11 +83,11 @@ import {
   PlayIcon,
   SendIcon,
   SparklesIcon,
-  Spinner,
   StopIcon,
   TrashIcon,
   XIcon,
-} from "../components/Icons";
+} from "../components/icons/ActionIcons";
+import { AlertIcon, Spinner } from "../components/icons/CoreIcons";
 // The marked-backed Markdown renderer is kept in an async chunk because the
 // landing screen — the most-visited view in the app — renders no markdown at
 // all. Deferred so the first paint doesn't pay for it, and warmed on send so
@@ -1451,6 +1470,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       }
 
       try {
+        const { streamChat } = await import("../api/streamChat");
         await streamChat({
           message: trimmed,
           conversationId: forceNew ? null : conversationIdRef.current,

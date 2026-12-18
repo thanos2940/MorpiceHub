@@ -155,6 +155,24 @@ test("prefetchRouteChunk gates authenticated routes behind signed-in hint and sk
   // Unknown paths return null without invoking any loader.
   assert.equal(prefetchRouteChunk("/does-not-exist", prefetchers, true), null);
   assert.deepEqual(called, ["login", "guides", "login", "chat", "requests"]);
+
+  // Signed-in hint prefetches Layout in parallel with the matched route chunk;
+  // signed-out visits never prefetch Layout.
+  const layoutCalls = [];
+  const withLayout = {
+    ...prefetchers,
+    layout: async () => {
+      layoutCalls.push("layout");
+      return "layout-mod";
+    },
+  };
+  await prefetchRouteChunk("/login", withLayout, false);
+  await prefetchRouteChunk("/guides", withLayout, false);
+  await prefetchRouteChunk("/", withLayout, false);
+  assert.deepEqual(layoutCalls, [], "signed-out visits must not prefetch Layout");
+
+  await prefetchRouteChunk("/", withLayout, true);
+  assert.deepEqual(layoutCalls, ["layout"], "signed-in visit to / must prefetch Layout in parallel");
 });
 
 test("App.tsx wires parallel auth-loading prefetch and deferred ChatPage mount with sign-out reset", () => {

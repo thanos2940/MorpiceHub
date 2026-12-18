@@ -42,7 +42,10 @@ function isMockupExempt(relPath) {
  */
 export function isLineHexExempt(relPath, line) {
   const posix = toPosix(relPath);
-  if (posix === "src/components/Layout.tsx" && /<stop\b[^>]*stopColor="/.test(line)) {
+  if (
+    (posix === "src/components/BrandMark.tsx" || posix === "src/components/Layout.tsx") &&
+    /<stop\b[^>]*stopColor="/.test(line)
+  ) {
     return true;
   }
   if (

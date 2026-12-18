@@ -3,30 +3,34 @@ import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
-import {
-  api,
-  isAbortError,
-  peekApiCache,
-  subscribeApiCache,
-  type AdminApprovalItem,
-  type AdminApprovalsResponse,
-  type AdminEscalation,
-  type AdminOverview,
-  type AdminQuotaUser,
-  type AdminQuotasResponse,
-  type AdminRequest,
-  type AdminSessionsResponse,
-  type AdminUser,
-  type DownloadItem,
-  type DownloadTelemetry,
-  type GetRequestOptions,
-  type IntegrationDiagnostic,
-  type PlaybackSession,
-  type PlexLibrarySection,
-  type QuotaMeter,
-  type ServerLoad,
-  type SharedMutationItem,
+import type {
+  AdminApprovalItem,
+  AdminApprovalsResponse,
+  AdminEscalation,
+  AdminOverview,
+  AdminQuotaUser,
+  AdminQuotasResponse,
+  AdminRequest,
+  AdminSessionsResponse,
+  AdminUser,
+  DownloadItem,
+  DownloadTelemetry,
+  GetRequestOptions,
+  IntegrationDiagnostic,
+  PlaybackSession,
+  PlexLibrarySection,
+  QuotaMeter,
+  ServerLoad,
+  SharedMutationItem,
 } from "../api";
+import * as adminApi from "../api/admin";
+import { isAbortError, peekApiCache, subscribeApiCache } from "../api/core";
+import { integrations } from "../api/status";
+
+const api = {
+  ...adminApi,
+  integrations,
+};
 import {
   AlertIcon,
   BookmarkIcon,

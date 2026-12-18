@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { api } from "../api";
+import { pushTest } from "../api/push";
 import { useAppConfig } from "../appConfig";
 import { disablePush, enablePush, getPushState, syncPush, type PushState } from "../utils/push";
 import { BellIcon, SendIcon, Spinner } from "./Icons";
@@ -44,10 +44,10 @@ export function NotificationSettings() {
     setBusy(true);
     setNote(null);
     try {
-      let res = await api.pushTest();
+      let res = await pushTest();
       if (!res.delivered) {
         await syncPush();
-        res = await api.pushTest();
+        res = await pushTest();
       }
       setNote(res.delivered > 0 ? t("push.testSent") : t("push.failed"));
     } catch {

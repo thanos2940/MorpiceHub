@@ -7,19 +7,27 @@ import { usePolling } from "../hooks/usePolling";
 import { useAppConfig } from "../appConfig";
 import { getActiveDownloadSpeed, humanEtaLabel, isIdleDownloadSpeed } from "../utils/media";
 
+import type {
+  LeavingSoonItem,
+  RequestSearchCandidate,
+  SubtitleRequestItem,
+  UserQuotaSummary,
+  UserRequestItem,
+} from "../api";
 import {
-  api,
   ApiError,
   isAbortError,
   NetworkError,
   peekApiCache,
   subscribeApiCache,
-  type LeavingSoonItem,
-  type RequestSearchCandidate,
-  type SubtitleRequestItem,
-  type UserQuotaSummary,
-  type UserRequestItem,
-} from "../api";
+} from "../api/core";
+import * as requestsApi from "../api/requests";
+import { mySubtitles } from "../api/subtitles";
+
+const api = {
+  ...requestsApi,
+  mySubtitles,
+};
 import {
   AlertIcon,
   BookmarkIcon,

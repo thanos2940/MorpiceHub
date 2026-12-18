@@ -4,15 +4,15 @@ import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 
 import { hasSignedInHint, useAuth } from "./auth";
 import { Ambient } from "./components/Ambient";
+import { BrandMark } from "./components/BrandMark";
 import ErrorBoundary from "./components/ErrorBoundary";
-import Layout, { BrandMark } from "./components/Layout";
 import { SkipToContentLink } from "./components/SkipToContentLink";
-import { Spinner } from "./components/Icons";
+import { Spinner } from "./components/icons/CoreIcons";
 import { OfflineBanner } from "./components/OfflineBanner";
 import { clearReturnPath, peekReturnPath, saveReturnPath } from "./utils/returnPath";
-// Split off route pages so signed-out visitors on /login or /guides never
-// download ChatPage, and signed-in users never download LoginPage, Guides,
-// or owner-only dashboards on initial load.
+// Split off the authenticated shell and route pages so signed-out visitors on
+// /login or /guides never download Layout, push sync, badge polling, or ChatPage.
+const Layout = lazy(() => import("./components/Layout"));
 const ChatPage = lazy(() => import("./pages/Chat"));
 const LoginPage = lazy(() => import("./pages/Login"));
 const RequestsPage = lazy(() => import("./pages/Requests"));
@@ -30,7 +30,10 @@ export type RouteChunkKey =
   | "admin"
   | "guides";
 
-const ROUTE_PREFETCHERS: Record<RouteChunkKey, () => Promise<unknown>> = {
+export type PrefetchChunkKey = RouteChunkKey | "layout";
+
+const ROUTE_PREFETCHERS: Record<PrefetchChunkKey, () => Promise<unknown>> = {
+  layout: () => import("./components/Layout"),
   chat: () => import("./pages/Chat"),
   login: () => import("./pages/Login"),
   requests: () => import("./pages/Requests"),
@@ -65,7 +68,7 @@ const PUBLIC_ROUTE_CHUNK_KEYS = new Set<RouteChunkKey>(["login", "guides"]);
 
 export function prefetchRouteChunk(
   pathname: string,
-  prefetchers: Partial<Record<RouteChunkKey, () => Promise<unknown>>> = ROUTE_PREFETCHERS,
+  prefetchers: Partial<Record<PrefetchChunkKey, () => Promise<unknown>>> = ROUTE_PREFETCHERS,
   signedInHint: boolean = hasSignedInHint(),
 ): Promise<unknown> | null {
   const key = resolveRouteChunkKey(pathname);
@@ -81,6 +84,11 @@ export function prefetchRouteChunk(
 
   const loader = prefetchers[targetKey];
   if (!loader) return null;
+  if (signedInHint && prefetchers.layout) {
+    // Download the authenticated shell in parallel with /api/auth/me and the
+    // matched route chunk so returning users avoid a serial waterfall.
+    void prefetchers.layout().catch(() => undefined);
+  }
   // Swallow network/offline rejections during speculative prefetch; React.lazy
   // and ErrorBoundary will handle real load failures once auth settles.
   return loader().catch(() => undefined);
@@ -145,6 +153,14 @@ export default function App() {
     }
   }, [user, onChat]);
 
+  const bootFallback = (
+    <div role="status" aria-live="polite" className="relative flex h-full items-center justify-center bg-canvas">
+      <BrandMark size={72} />
+      <Spinner className="absolute left-1/2 top-[calc(50%+68px)] h-5 w-5 -translate-x-1/2 text-label-3" />
+      <span className="sr-only">{t("common.loading", { defaultValue: "Loading…" })}</span>
+    </div>
+  );
+
   if (loading) {
     // Same mark, size and place as the launch image and the boot screen in
     // index.html, so starting the app reads as one continuous picture. The
@@ -152,11 +168,7 @@ export default function App() {
     return (
       <>
         <OfflineBanner />
-        <div role="status" aria-live="polite" className="relative flex h-full items-center justify-center bg-canvas">
-          <BrandMark size={72} />
-          <Spinner className="absolute left-1/2 top-[calc(50%+68px)] h-5 w-5 -translate-x-1/2 text-label-3" />
-          <span className="sr-only">{t("common.loading", { defaultValue: "Loading…" })}</span>
-        </div>
+        {bootFallback}
       </>
     );
   }
@@ -202,6 +214,7 @@ export default function App() {
   return (
     <>
       <OfflineBanner />
+      <Suspense fallback={bootFallback}>
       <Layout>
       {shouldMountChat && (
         <div className={onChat ? "flex h-full min-h-0 flex-1 flex-col overflow-hidden" : "hidden"}>
@@ -252,6 +265,7 @@ export default function App() {
         </ErrorBoundary>
       )}
       </Layout>
+      </Suspense>
     </>
   );
 }

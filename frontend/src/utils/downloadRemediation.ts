@@ -1,4 +1,5 @@
-import { ApiError, type DownloadItem, type DownloadRemediatePayload } from "../api";
+import type { DownloadItem, DownloadRemediatePayload } from "../api";
+import { ApiError } from "../api/core";
 import { getCleanMediaTitle } from "./media";
 
 export type DownloadRemediationAction = "blocklist_and_research" | "resume_torrent";

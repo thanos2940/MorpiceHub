@@ -1,34 +1,14 @@
 import { useEffect, useState } from "react";
 
 import { isIOS as detectIOS, isStandalone } from "./platform";
+import {
+  clearCapturedPrompt,
+  getCapturedPrompt,
+  subscribeCapturedPrompt,
+  type BeforeInstallPromptEvent,
+} from "./pwaInstallBoot";
 
-// Event interface for Chromium beforeinstallprompt
-export interface BeforeInstallPromptEvent extends Event {
-  prompt: () => Promise<void>;
-  userChoice: Promise<{ outcome: "accepted" | "dismissed"; platform: string }>;
-}
-
-/**
- * `beforeinstallprompt` fires once, early, and only the captured event can
- * trigger the native installer. Holding it module-side (rather than in each
- * hook instance) means a modal mounted *after* the event still sees it —
- * otherwise Android users fall through to the "use the ⋮ menu" instructions
- * even though a one-tap install was available.
- */
-let capturedPrompt: BeforeInstallPromptEvent | null = null;
-const promptSubscribers = new Set<(event: BeforeInstallPromptEvent | null) => void>();
-
-if (typeof window !== "undefined") {
-  window.addEventListener("beforeinstallprompt", (event) => {
-    event.preventDefault();
-    capturedPrompt = event as BeforeInstallPromptEvent;
-    promptSubscribers.forEach((notify) => notify(capturedPrompt));
-  });
-  window.addEventListener("appinstalled", () => {
-    capturedPrompt = null;
-    promptSubscribers.forEach((notify) => notify(null));
-  });
-}
+export type { BeforeInstallPromptEvent } from "./pwaInstallBoot";
 
 export function isStandaloneMode(): boolean {
   return isStandalone();
@@ -36,7 +16,7 @@ export function isStandaloneMode(): boolean {
 
 export function usePWAInstall() {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(
-    capturedPrompt,
+    getCapturedPrompt,
   );
   const [isStandalone, setIsStandalone] = useState(false);
   const [isIOS, setIsIOS] = useState(false);
@@ -46,11 +26,8 @@ export function usePWAInstall() {
 
     setIsIOS(detectIOS());
 
-    promptSubscribers.add(setDeferredPrompt);
-    setDeferredPrompt(capturedPrompt);
-    return () => {
-      promptSubscribers.delete(setDeferredPrompt);
-    };
+    setDeferredPrompt(getCapturedPrompt());
+    return subscribeCapturedPrompt(setDeferredPrompt);
   }, []);
 
   const installPWA = async (): Promise<boolean> => {
@@ -58,13 +35,11 @@ export function usePWAInstall() {
       try {
         await deferredPrompt.prompt();
         const choice = await deferredPrompt.userChoice;
-        capturedPrompt = null;
-        promptSubscribers.forEach((notify) => notify(null));
+        clearCapturedPrompt();
         return choice.outcome === "accepted";
       } catch (err) {
         console.warn("[PWA] Install prompt failed", err);
-        capturedPrompt = null;
-        promptSubscribers.forEach((notify) => notify(null));
+        clearCapturedPrompt();
         return false;
       }
     }

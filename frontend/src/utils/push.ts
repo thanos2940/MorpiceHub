@@ -9,7 +9,7 @@
  * - "denied": the user said no, and only the OS settings can undo that.
  * - "off" / "on": whether this device is subscribed.
  */
-import { api } from "../api";
+import { pushKey, pushSubscribe, pushUnsubscribe } from "../api/push";
 import { isIOS, isStandalone } from "./platform";
 
 export type PushState = "unsupported" | "needs-install" | "denied" | "off" | "on";
@@ -103,7 +103,7 @@ async function register(subscription: PushSubscription): Promise<void> {
   if (!json.endpoint || !json.keys?.p256dh || !json.keys.auth) {
     throw new Error("incomplete subscription");
   }
-  await api.pushSubscribe({
+  await pushSubscribe({
     endpoint: json.endpoint,
     keys: { p256dh: json.keys.p256dh, auth: json.keys.auth },
   });
@@ -115,7 +115,7 @@ async function register(subscription: PushSubscription): Promise<void> {
  * already granted and the user has not explicitly opted out.
  */
 async function ensureSubscribed(registration: ServiceWorkerRegistration): Promise<PushSubscription> {
-  const { public_key } = await api.pushKey();
+  const { public_key } = await pushKey();
   let subscription = await registration.pushManager.getSubscription();
   if (subscription && !keysMatch(subscription.options.applicationServerKey, public_key)) {
     await subscription.unsubscribe().catch(() => undefined);
@@ -175,7 +175,7 @@ export async function disablePush(): Promise<PushState> {
   setOptedOut(true);
   const subscription = await currentSubscription().catch(() => null);
   if (subscription) {
-    await api.pushUnsubscribe(subscription.endpoint).catch(() => undefined);
+    await pushUnsubscribe(subscription.endpoint).catch(() => undefined);
     await subscription.unsubscribe().catch(() => undefined);
   }
   return getPushState();

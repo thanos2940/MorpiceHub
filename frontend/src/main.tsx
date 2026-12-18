@@ -7,7 +7,7 @@ import { AuthProvider } from "./auth";
 import { isIOS } from "./utils/platform";
 import "./i18n";
 import "./index.css";
-import "./utils/pwaInstall";
+import "./utils/pwaInstallBoot";
 
 /**
  * Follow the reader's text-size preference, as native apps do.

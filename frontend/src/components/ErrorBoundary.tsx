@@ -2,8 +2,8 @@ import { Component, type ErrorInfo, type ReactNode } from "react";
 
 import i18n from "i18next";
 
-import { api } from "../api";
-import { AlertIcon } from "./Icons";
+import { config as fetchConfig } from "../api/config";
+import { AlertIcon } from "./icons/CoreIcons";
 
 interface Props {
   children: ReactNode;
@@ -49,8 +49,7 @@ export default class ErrorBoundary extends Component<Props, State> {
 
   componentDidMount() {
     this.mounted = true;
-    void api
-      .config()
+    void fetchConfig()
       .then((cfg) => {
         if (this.mounted && cfg.owner_name) {
           this.setState({ ownerName: cfg.owner_name });

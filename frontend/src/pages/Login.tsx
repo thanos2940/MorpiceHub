@@ -2,10 +2,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 
-import { api, ApiError, PIN_PENDING } from "../api";
+import { claimLogin, PIN_PENDING, startLogin } from "../api/authLogin";
+import { ApiError } from "../api/core";
 import { useAuth } from "../auth";
-import { AlertIcon, BookIcon, CheckIcon, Spinner } from "../components/Icons";
-import { BrandMark } from "../components/Layout";
+import { BrandMark } from "../components/BrandMark";
+import { CheckIcon } from "../components/icons/ActionIcons";
+import { AlertIcon, Spinner } from "../components/icons/CoreIcons";
+import { BookIcon } from "../components/icons/NavIcons";
 import { Segmented } from "../components/Segmented";
 import { isStandalone } from "../utils/platform";
 
@@ -71,7 +74,7 @@ export default function LoginPage() {
       inFlight.current = true;
       let shouldScheduleNext = false;
       try {
-        const result = await api.claimLogin();
+        const result = await claimLogin();
         if (cancelled.current) return;
         consecutiveServerErrors = 0;
         if (result !== PIN_PENDING) {
@@ -149,7 +152,7 @@ export default function LoginPage() {
   const signIn = useCallback(async () => {
     setPhase("waiting");
     try {
-      const { auth_url } = await api.startLogin();
+      const { auth_url } = await startLogin();
       setAuthUrl(auth_url);
       // The installed app signs in within its own window: Plex opens in the
       // app's in-app browser and its redirect comes straight back here, with

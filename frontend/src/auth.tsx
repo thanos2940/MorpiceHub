@@ -11,14 +11,14 @@ import {
 import { useTranslation } from "react-i18next";
 import { useLocation } from "react-router-dom";
 
+import type { User } from "./api";
+import { logout as logoutRequest, me as fetchMe, setLocale as saveLocale } from "./api/auth";
 import {
-  api,
   ApiError,
   clearApiCache,
   NetworkError,
   subscribeApiTransport,
-  type User,
-} from "./api";
+} from "./api/core";
 import { clearReturnPath, saveReturnPath } from "./utils/returnPath";
 
 export const SIGNED_IN_HINT_KEY = "morpice_signed_in_hint";
@@ -70,7 +70,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const refresh = useCallback(async () => {
     try {
-      const me = await api.me();
+      const me = await fetchMe();
       setUser(me);
       setSignedInHint(true);
       setOffline(false);
@@ -140,7 +140,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signOut = useCallback(async () => {
     try {
-      await api.logout();
+      await logoutRequest();
     } catch {
       // Signing out must always work locally. If the request never landed the
       // cookie may outlive this, but leaving someone stuck in a session they
@@ -159,7 +159,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       await i18n.changeLanguage(locale);
       if (!user) return;
       try {
-        setUser(await api.setLocale(locale));
+        setUser(await saveLocale(locale));
       } catch {
         // The language still changed on screen; it just will not survive a
         // reload. Not worth an error dialog over a preference.

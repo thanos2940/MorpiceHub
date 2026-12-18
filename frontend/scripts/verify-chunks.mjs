@@ -3,7 +3,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const mainSrc = fs.readFileSync(path.join(root, "src/main.tsx"), "utf8");
 const appSrc = fs.readFileSync(path.join(root, "src/App.tsx"), "utf8");
+const layoutSrc = fs.readFileSync(path.join(root, "src/components/Layout.tsx"), "utf8");
 const chatSrc = fs.readFileSync(path.join(root, "src/pages/Chat.tsx"), "utf8");
 const guidesSrc = fs.readFileSync(path.join(root, "src/pages/Guides.tsx"), "utf8");
 const assetsDir = path.join(root, "dist/assets");
@@ -44,10 +46,29 @@ function checkNoStaticChunkEdge(parentLabel, parentCode, targetName, targetFile)
 }
 
 // 1. Guard source files against reverting to eager static imports.
+checkNoStaticImport(appSrc, "src/App.tsx", "\\./components/Layout", "Layout (./components/Layout)");
 checkNoStaticImport(appSrc, "src/App.tsx", "\\./pages/Chat", "ChatPage (./pages/Chat)");
 checkNoStaticImport(appSrc, "src/App.tsx", "\\./pages/Login", "LoginPage (./pages/Login)");
+checkHasLazyImport(appSrc, "src/App.tsx", "\\./components/Layout", "Layout (./components/Layout)");
 checkHasLazyImport(appSrc, "src/App.tsx", "\\./pages/Chat", "ChatPage (./pages/Chat)");
 checkHasLazyImport(appSrc, "src/App.tsx", "\\./pages/Login", "LoginPage (./pages/Login)");
+
+checkNoStaticImport(
+  layoutSrc,
+  "src/components/Layout.tsx",
+  "\\.\\./utils/push",
+  "push utilities (../utils/push)",
+);
+if (/^\s*import\s+["']\.\/utils\/pwaInstall["']/m.test(mainSrc)) {
+  failures.push("src/main.tsx must import ./utils/pwaInstallBoot instead of ./utils/pwaInstall");
+}
+
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./api/streamChat",
+  "streamChat (../api/streamChat)",
+);
 
 checkNoStaticImport(
   chatSrc,
@@ -191,6 +212,9 @@ if (!fs.existsSync(assetsDir)) {
   }
 
   const requiredAsyncChunks = [
+    "Layout",
+    "push",
+    "streamChat",
     "Chat",
     "Login",
     "Markdown",
@@ -212,26 +236,38 @@ if (!fs.existsSync(assetsDir)) {
     ...guideLocaleChunks,
   ];
   const foundChunks = {};
+  const foundChunkLists = {};
   for (const name of requiredAsyncChunks) {
     const escapedName = escapeRegex(name);
-    const match = files.find((f) => new RegExp(`^${escapedName}-[^.]+\\.js$`).test(f));
-    if (!match) {
+    const matches = files.filter((f) => new RegExp(`^${escapedName}-[^.]+\\.js$`).test(f));
+    if (matches.length === 0) {
       failures.push(`Missing separate async chunk for ${name} (${name}-*.js) in dist/assets`);
     } else {
-      foundChunks[name] = match;
+      foundChunks[name] = matches[0];
+      foundChunkLists[name] = matches;
     }
   }
 
   if (entryChunk) {
     const entryCode = fs.readFileSync(path.join(assetsDir, entryChunk), "utf8");
-    for (const [name, chunkFile] of Object.entries(foundChunks)) {
-      checkNoStaticChunkEdge(`Entry chunk ${entryChunk}`, entryCode, name, chunkFile);
+    for (const [name, chunkFiles] of Object.entries(foundChunkLists)) {
+      for (const chunkFile of chunkFiles) {
+        checkNoStaticChunkEdge(`Entry chunk ${entryChunk}`, entryCode, name, chunkFile);
+      }
+    }
+  }
+
+  if (foundChunks.Layout && foundChunkLists.push) {
+    const layoutCode = fs.readFileSync(path.join(assetsDir, foundChunks.Layout), "utf8");
+    for (const pushChunk of foundChunkLists.push) {
+      checkNoStaticChunkEdge(`Layout chunk ${foundChunks.Layout}`, layoutCode, "push", pushChunk);
     }
   }
 
   if (foundChunks.Chat) {
     const chatCode = fs.readFileSync(path.join(assetsDir, foundChunks.Chat), "utf8");
     for (const name of [
+      "streamChat",
       "Markdown",
       "ChatWidgets",
       "ChatConfirmationCards",
@@ -289,5 +325,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  "Chunk split verification passed: Chat, Login, Markdown (<=60 kB raw), ChatWidgets, ChatConfirmationCards, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks.",
+  "Chunk split verification passed: Layout, push, streamChat, Chat, Login, Markdown (<=60 kB raw), ChatWidgets, ChatConfirmationCards, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks.",
 );

@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import { useLocation } from "react-router-dom";
 
 import { useAuth } from "../auth";
-import { AlertIcon } from "./Icons";
+import { AlertIcon } from "./icons/CoreIcons";
 
 /**
  * Root-level floating frosted-glass offline banner.

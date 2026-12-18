@@ -16,25 +16,27 @@ import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom"
 import { useAppConfig } from "../appConfig";
 import { useAuth } from "../auth";
 import {
-  AlertIcon,
-  ChatIcon,
   CheckIcon,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   DiscordIcon,
-  SendIcon,
-  GuideIcon,
   InfoIcon,
+  SendIcon,
+  SparklesIcon,
+} from "../components/icons/ActionIcons";
+import { AlertIcon } from "../components/icons/CoreIcons";
+import {
+  GuideIcon,
   LinkIcon,
   MonitorIcon,
   PhoneIcon,
   ShareIcon,
-  SparklesIcon,
   TvIcon,
-} from "../components/Icons";
+} from "../components/icons/GuideIcons";
+import { ChatIcon } from "../components/icons/NavIcons";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
-import { BrandMark } from "../components/Layout";
+import { BrandMark } from "../components/BrandMark";
 import { BarButton, NavBar } from "../components/NavBar";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { Toast, type ToastData } from "../components/Toast";

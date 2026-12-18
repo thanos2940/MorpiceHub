@@ -2,18 +2,17 @@ import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 
-import {
-  api,
-  ApiError,
-  isAbortError,
-  peekApiCache,
-  subscribeApiCache,
-  type SubtitleCandidate,
-  type SubtitleEpisode,
-  type SubtitleLookup,
-  type SubtitleRequestItem,
-  type SubtitleThroughput,
+import type {
+  SubtitleCandidate,
+  SubtitleEpisode,
+  SubtitleLookup,
+  SubtitleRequestItem,
+  SubtitleThroughput,
 } from "../api";
+import { ApiError, isAbortError, peekApiCache, subscribeApiCache } from "../api/core";
+import * as subtitlesApi from "../api/subtitles";
+
+const api = subtitlesApi;
 import { useAppConfig } from "../appConfig";
 import { useAuth } from "../auth";
 import {

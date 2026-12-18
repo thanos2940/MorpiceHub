@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 
-import { api, type AppConfig } from "./api";
+import type { AppConfig } from "./api";
+import { config as fetchConfig } from "./api/config";
 
 /**
  * Server-provided bits the UI needs before it can address anyone by name.
@@ -26,7 +27,7 @@ export function useAppConfig(): AppConfig {
 
   useEffect(() => {
     if (resolved) return;
-    pending ??= api.config();
+    pending ??= fetchConfig();
     let active = true;
     void pending
       .then((value) => {

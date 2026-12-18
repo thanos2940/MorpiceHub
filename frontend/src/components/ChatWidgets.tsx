@@ -2,14 +2,9 @@ import { memo, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 
-import {
-  api,
-  ApiError,
-  NetworkError,
-  type ChatWidget,
-  type QuotaMeter,
-  type StuckReason,
-} from "../api";
+import type { ChatWidget, QuotaMeter, StuckReason } from "../api";
+import { ApiError, NetworkError } from "../api/core";
+import { removeWatchlistItem } from "../api/requests";
 import { useAppConfig } from "../appConfig";
 import {
   getActiveDownloadSpeed,
@@ -481,7 +476,7 @@ function QuotaWatchlistWidget({
     });
 
     try {
-      const res = await api.removeWatchlistItem(ratingKey, item.title);
+      const res = await removeWatchlistItem(ratingKey, item.title);
       setRemovedKeys((prev) => ({ ...prev, [itemKey]: true }));
       if (res.quota) {
         setQuotaState({
