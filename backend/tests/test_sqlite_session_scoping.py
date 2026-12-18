@@ -3,22 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import time
 from pathlib import Path
 
 import httpx
 import pytest
+from fastapi.dependencies.utils import get_dependant
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
 from sqlmodel import Session, SQLModel, col, create_engine, select
 
+from app import push as push_module
 from app.agent import loop as loop_module
 from app.agent.gemini import Event, FunctionCall, InteractionResult, gemini
 from app.agent.handlers import ToolContext
 from app.agent.loop import run_turn
+from app.auth.deps import get_current_user, get_optional_user, require_admin
 from app.config import settings
 from app.db import engine as app_engine
+from app.db import get_session, open_session
 from app.integrations.pulsarr import ensure_pulsarr_user_id, pulsarr
 from app.integrations.tautulli import tautulli
 from app.main import app
@@ -26,10 +31,12 @@ from app.models import (
     Conversation,
     Message,
     MessageRole,
+    PushSubscription,
     RateLimitEvent,
     Role,
     User,
 )
+from app.routers import admin as admin_router
 from app.routers import chat as chat_router
 from app.security import COOKIE_NAME, issue_session
 
@@ -513,3 +520,294 @@ async def test_ensure_pulsarr_user_id_short_lived_session_closes_immediately(
         refreshed = s.get(User, viewer_id)
         assert refreshed is not None
         assert refreshed.pulsarr_user_id == "p-777"
+
+
+@pytest.mark.asyncio
+async def test_auth_dependencies_do_not_inject_get_session(viewer, db):
+    """Auth dependencies must not depend on get_session and must preserve error contracts."""
+    for dep_fn in (get_current_user, get_optional_user, require_admin):
+        sig = inspect.signature(dep_fn)
+        for param in sig.parameters.values():
+            assert getattr(param.default, "dependency", None) is not get_session
+        dependant = get_dependant(path="/_check", call=dep_fn)
+        sub_calls: list = []
+
+        def _collect(dep) -> None:
+            for sub in dep.dependencies:
+                sub_calls.append(sub.call)
+                _collect(sub)
+
+        _collect(dependant)
+        assert get_session not in sub_calls
+
+    viewer_id = viewer.id
+    db.commit()
+    db.close()
+    assert app_engine.pool.checkedout() == 0
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://testserver",
+    ) as client:
+        # Missing cookie -> 401 Not signed in
+        r_missing = await client.get("/api/auth/me")
+        assert r_missing.status_code == 401
+        assert r_missing.json()["detail"] == "Not signed in"
+        assert app_engine.pool.checkedout() == 0
+
+        # Valid cookie for unknown user -> 401 Session no longer valid
+        client.cookies.set(COOKIE_NAME, issue_session(999_999))
+        r_unknown = await client.get("/api/auth/me")
+        assert r_unknown.status_code == 401
+        assert r_unknown.json()["detail"] == "Session no longer valid"
+        assert app_engine.pool.checkedout() == 0
+
+        # Anonymous access to get_optional_user route -> 200
+        client.cookies.clear()
+        r_anon = await client.get("/api/guides")
+        assert r_anon.status_code == 200
+        assert app_engine.pool.checkedout() == 0
+
+        # Signed-in access to get_optional_user route -> 200
+        client.cookies.set(COOKIE_NAME, issue_session(viewer_id))
+        r_signed_guides = await client.get("/api/guides")
+        assert r_signed_guides.status_code == 200
+        assert app_engine.pool.checkedout() == 0
+
+        # Non-admin access to require_admin route -> 403 Owner access required
+        r_forbidden = await client.get("/api/admin/overview")
+        assert r_forbidden.status_code == 403
+        assert r_forbidden.json()["detail"] == "Owner access required"
+        assert app_engine.pool.checkedout() == 0
+
+
+@pytest.mark.asyncio
+async def test_auth_only_routes_hold_zero_checkedout_pool_connections_during_upstream_awaits(
+    viewer, owner, db, monkeypatch
+):
+    """Representative auth-only routes must hold 0 QueuePool connections during upstream awaits
+    and never hold 2 connections concurrently on admin_overview or send_test.
+    """
+    viewer_id = viewer.id
+    owner_id = owner.id
+    db.add(
+        PushSubscription(
+            user_id=viewer_id,
+            endpoint="https://fcm.googleapis.com/fcm/send/test-sub-1",
+            p256dh="p256dh-key",
+            auth="auth-secret",
+        )
+    )
+    db.commit()
+    db.close()
+    assert app_engine.pool.checkedout() == 0
+
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli.local")
+    monkeypatch.setattr(tautulli, "api_key", "secret")
+
+    checkedout_samples: dict[str, int] = {}
+
+    async def fake_server_load():
+        await asyncio.sleep(0.01)
+        checkedout_samples["status"] = app_engine.pool.checkedout()
+        return {
+            "stream_count": 0,
+            "total_bandwidth_kbps": 0,
+            "transcode_count": 0,
+            "direct_play_count": 0,
+            "direct_stream_count": 0,
+        }
+
+    async def fake_probe_integrations():
+        await asyncio.sleep(0.01)
+        checkedout_samples["admin_overview_probe"] = app_engine.pool.checkedout()
+        return {}
+
+    async def fake_arr_health():
+        await asyncio.sleep(0.01)
+        checkedout_samples["admin_overview_arr"] = app_engine.pool.checkedout()
+        return {"radarr": [], "sonarr": [], "degraded": False, "status": {}}
+
+    async def fake_activity():
+        await asyncio.sleep(0.01)
+        checkedout_samples["admin_overview_activity"] = app_engine.pool.checkedout()
+        return []
+
+    async def fake_deliver(subscription, message):
+        await asyncio.sleep(0.01)
+        checkedout_samples["push_test"] = app_engine.pool.checkedout()
+        return 201, ""
+
+    monkeypatch.setattr(tautulli, "get_server_load", fake_server_load)
+    monkeypatch.setattr(tautulli, "get_activity", fake_activity)
+    monkeypatch.setattr(admin_router, "_probe_integrations", fake_probe_integrations)
+    monkeypatch.setattr(admin_router, "get_arr_health_summary", fake_arr_health)
+    monkeypatch.setattr(push_module, "_deliver", fake_deliver)
+
+    peak_checkedout = 0
+
+    def _on_checkout(_dbapi_conn, _conn_record, _conn_proxy) -> None:
+        nonlocal peak_checkedout
+        current = app_engine.pool.checkedout()
+        if current > peak_checkedout:
+            peak_checkedout = current
+
+    event.listen(app_engine.pool, "checkout", _on_checkout)
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+        ) as client:
+            # 1. GET /api/status
+            peak_checkedout = 0
+            client.cookies.set(COOKIE_NAME, issue_session(viewer_id))
+            r_status = await client.get("/api/status")
+            assert r_status.status_code == 200
+            assert peak_checkedout <= 1
+            assert app_engine.pool.checkedout() == 0
+
+            # 2. GET /api/admin/overview (must never hold 2 connections concurrently)
+            peak_checkedout = 0
+            client.cookies.set(COOKIE_NAME, issue_session(owner_id))
+            r_overview = await client.get("/api/admin/overview")
+            assert r_overview.status_code == 200
+            assert peak_checkedout <= 1
+            assert app_engine.pool.checkedout() == 0
+
+            # 3. POST /api/push/test (must never hold 2 connections concurrently)
+            peak_checkedout = 0
+            client.cookies.set(COOKIE_NAME, issue_session(viewer_id))
+            r_push = await client.post("/api/push/test")
+            assert r_push.status_code == 200
+            assert r_push.json() == {"delivered": 1}
+            assert peak_checkedout <= 1
+            assert app_engine.pool.checkedout() == 0
+    finally:
+        event.remove(app_engine.pool, "checkout", _on_checkout)
+
+    assert checkedout_samples == {
+        "status": 0,
+        "admin_overview_probe": 0,
+        "admin_overview_arr": 0,
+        "admin_overview_activity": 0,
+        "push_test": 0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_detached_user_mutations_patch_me_and_ensure_pulsarr_user_id(
+    viewer, db, monkeypatch
+):
+    """Detached User instances from get_current_user persist cleanly in PATCH /api/auth/me
+    and ensure_pulsarr_user_id(detached_user, session).
+    """
+    viewer_id = viewer.id
+    viewer.pulsarr_user_id = None
+    db.add(viewer)
+    db.commit()
+    db.close()
+    assert app_engine.pool.checkedout() == 0
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://testserver",
+        cookies={COOKIE_NAME: issue_session(viewer_id)},
+    ) as client:
+        r_ok = await client.patch("/api/auth/me", json={"locale": "en"})
+        assert r_ok.status_code == 200
+        assert r_ok.json()["locale"] == "en"
+
+        r_bad = await client.patch("/api/auth/me", json={"locale": "fr"})
+        assert r_bad.status_code == 400
+
+    assert app_engine.pool.checkedout() == 0
+    with open_session() as s:
+        refreshed = s.get(User, viewer_id)
+        assert refreshed is not None
+        assert refreshed.locale == "en"
+        s.expunge(refreshed)
+        detached_user = refreshed
+
+    assert app_engine.pool.checkedout() == 0
+
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.local")
+    monkeypatch.setattr(pulsarr, "api_key", "secret")
+
+    async def fake_find_user(username: str, plex_uuid: str | None = None):
+        return {"id": "p-999"}
+
+    monkeypatch.setattr(pulsarr, "find_user", fake_find_user)
+
+    # Pass a detached User alongside an active Session that already holds User in its
+    # identity map — ensure_pulsarr_user_id must re-fetch rather than call session.add(user).
+    with open_session() as active_session:
+        assert active_session.get(User, viewer_id) is not None
+        pid = await ensure_pulsarr_user_id(detached_user, active_session)
+        assert pid == "p-999"
+        assert detached_user.pulsarr_user_id == "p-999"
+
+    assert app_engine.pool.checkedout() == 0
+    with open_session() as s:
+        persisted = s.get(User, viewer_id)
+        assert persisted is not None
+        assert persisted.pulsarr_user_id == "p-999"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_authenticated_requests_do_not_exhaust_sqlite_pool(
+    viewer, db, monkeypatch
+):
+    """20 simultaneous authenticated requests awaiting a 500ms upstream call must not
+    exhaust SQLAlchemy's 15-connection default QueuePool or block behind it.
+    """
+    viewer_id = viewer.id
+    db.commit()
+    db.close()
+    assert app_engine.pool.checkedout() == 0
+
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli.local")
+    monkeypatch.setattr(tautulli, "api_key", "secret")
+
+    concurrency = 20
+    entered = 0
+    all_entered = asyncio.Event()
+    checkedout_during_await: list[int] = []
+
+    async def slow_server_load():
+        nonlocal entered
+        entered += 1
+        if entered == concurrency:
+            all_entered.set()
+        await asyncio.wait_for(all_entered.wait(), timeout=3.0)
+        checkedout_during_await.append(app_engine.pool.checkedout())
+        await asyncio.sleep(0.5)
+        return {
+            "stream_count": 0,
+            "total_bandwidth_kbps": 0,
+            "transcode_count": 0,
+            "direct_play_count": 0,
+            "direct_stream_count": 0,
+        }
+
+    monkeypatch.setattr(tautulli, "get_server_load", slow_server_load)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://testserver",
+        cookies={COOKIE_NAME: issue_session(viewer_id)},
+    ) as client:
+        t0 = time.perf_counter()
+        responses = await asyncio.gather(
+            *(client.get("/api/status") for _ in range(concurrency))
+        )
+        elapsed = time.perf_counter() - t0
+
+    assert len(responses) == concurrency
+    assert all(r.status_code == 200 for r in responses)
+    assert checkedout_during_await == [0] * concurrency
+    assert elapsed < 2.0, f"20 concurrent 500ms requests took {elapsed:.2f}s"
+    assert app_engine.pool.checkedout() == 0

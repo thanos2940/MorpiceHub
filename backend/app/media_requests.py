@@ -1376,6 +1376,11 @@ async def submit_watchlist_request(
     session.commit()
     if refresh_audit:
         session.refresh(audit)
+        # Release the read transaction opened by refresh() immediately so
+        # concurrent async requests do not pin QueuePool connections across
+        # the subsequent await or FastAPI's threadpool dependency teardown.
+        session.expunge(audit)
+        session.rollback()
 
     if result == "error":
         return {

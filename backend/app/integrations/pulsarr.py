@@ -615,10 +615,21 @@ async def ensure_pulsarr_user_id(
     pid = await resolve_pulsarr_user_id(user)
     if not pid:
         return None
+    from app.models import User as UserModel
+
     if session is not None:
         try:
             user.pulsarr_user_id = pid
-            session.add(user)
+            db_user = (
+                session.get(UserModel, user.id)
+                if getattr(user, "id", None) is not None
+                else None
+            )
+            if db_user is not None:
+                db_user.pulsarr_user_id = pid
+                session.add(db_user)
+            else:
+                session.add(user)
             session.commit()
             return user.pulsarr_user_id
         except Exception as exc:  # noqa: BLE001 - best-effort user resolution
@@ -633,16 +644,9 @@ async def ensure_pulsarr_user_id(
                 pass
         return None
 
-    from sqlmodel import Session as SQLModelSession
+    from app.db import open_session
 
-    from app.db import engine
-    from app.models import User as UserModel
-
-    cm = (
-        session_factory()
-        if session_factory is not None
-        else SQLModelSession(engine, expire_on_commit=False)
-    )
+    cm = session_factory() if session_factory is not None else open_session()
     with cm as own_session:
         try:
             user.pulsarr_user_id = pid
