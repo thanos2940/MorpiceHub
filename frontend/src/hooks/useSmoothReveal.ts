@@ -6,6 +6,13 @@ export const SMOOTH_REVEAL_BASE_WPS = 26;
 export const SMOOTH_REVEAL_CATCHUP_S = 0.9;
 /** How long word animations keep running after the last word is shown. */
 export const SMOOTH_REVEAL_LINGER_MS = 650;
+/** Maximum characters to hold back waiting for an inline Markdown token to close. */
+export const INLINE_TOKEN_HOLD_CAP = 120;
+
+export interface SmoothRevealOptions {
+  /** Immediately reveal all current text and skip the trailing linger (e.g. on Stop). */
+  snap?: boolean;
+}
 
 /**
  * Returns the index just past the next `count` words of `text` after `from`,
@@ -29,6 +36,254 @@ export function advanceWords(text: string, from: number, count: number): number 
 export function countWords(text: string, from: number): number {
   const rest = text.slice(from).trim();
   return rest ? rest.split(/\s+/).length : 0;
+}
+
+function isWordChar(ch: string | undefined): boolean {
+  return ch !== undefined && /[A-Za-z0-9]/.test(ch);
+}
+
+/**
+ * Scans `fullLine.slice(0, limit)` and returns the index of the earliest
+ * unclosed inline Markdown delimiter (`**`, `__`, `` ` ``, `~~`, or
+ * `[...](...)`), or `-1` when all inline delimiters up to `limit` are closed.
+ */
+function findFirstUnclosedDelimiter(fullLine: string, limit: number): number {
+  const openPairs: { token: "**" | "__" | "~~"; pos: number }[] = [];
+  let earliest = -1;
+  const recordUnclosed = (pos: number) => {
+    if (earliest === -1 || pos < earliest) earliest = pos;
+  };
+
+  let i = 0;
+  while (i < limit) {
+    const ch = fullLine[i];
+
+    // Escaped character: skip delimiter meaning.
+    if (ch === "\\" && i + 1 < limit) {
+      i += 2;
+      continue;
+    }
+
+    // Inline code span (`...`, ``...``). Ignore fenced code blocks (``` at line start).
+    if (ch === "`") {
+      let run = 1;
+      while (i + run < limit && fullLine[i + run] === "`") run += 1;
+      const isFence = run >= 3 && /^[ \t]*$/.test(fullLine.slice(0, i));
+      if (isFence) {
+        i += run;
+        continue;
+      }
+      // Look for a matching closing run of exactly `run` backticks within `limit`.
+      let j = i + run;
+      let closedAt = -1;
+      while (j < limit) {
+        if (fullLine[j] === "`") {
+          let closeRun = 1;
+          while (j + closeRun < limit && fullLine[j + closeRun] === "`") closeRun += 1;
+          if (closeRun === run) {
+            closedAt = j + closeRun;
+            break;
+          }
+          j += closeRun;
+        } else {
+          j += 1;
+        }
+      }
+      if (closedAt !== -1) {
+        i = closedAt;
+        continue;
+      }
+      recordUnclosed(i);
+      break;
+    }
+
+    // Inline link or image: [label](url) / ![alt](url).
+    if (ch === "[" || (ch === "!" && i + 1 < limit && fullLine[i + 1] === "[")) {
+      const tokenStart = i;
+      let j = ch === "!" ? i + 2 : i + 1;
+      let bracketDepth = 1;
+      let closeBracket = -1;
+      while (j < limit) {
+        if (fullLine[j] === "\\" && j + 1 < limit) {
+          j += 2;
+          continue;
+        }
+        if (fullLine[j] === "`") {
+          let run = 1;
+          while (j + run < limit && fullLine[j + run] === "`") run += 1;
+          let k = j + run;
+          let codeEnd = -1;
+          while (k < limit) {
+            if (fullLine[k] === "`") {
+              let closeRun = 1;
+              while (k + closeRun < limit && fullLine[k + closeRun] === "`") closeRun += 1;
+              if (closeRun === run) {
+                codeEnd = k + closeRun;
+                break;
+              }
+              k += closeRun;
+            } else {
+              k += 1;
+            }
+          }
+          if (codeEnd === -1) break;
+          j = codeEnd;
+          continue;
+        }
+        if (fullLine[j] === "[") {
+          bracketDepth += 1;
+        } else if (fullLine[j] === "]") {
+          bracketDepth -= 1;
+          if (bracketDepth === 0) {
+            closeBracket = j;
+            break;
+          }
+        }
+        j += 1;
+      }
+
+      if (closeBracket === -1) {
+        recordUnclosed(tokenStart);
+        break;
+      }
+
+      const nextIdx = closeBracket + 1;
+      if (nextIdx < limit && fullLine[nextIdx] === "(") {
+        // Scan for matching closing parenthesis, allowing nested parens in URLs.
+        let p = nextIdx + 1;
+        let parenDepth = 1;
+        let closeParen = -1;
+        while (p < limit) {
+          if (fullLine[p] === "\\" && p + 1 < limit) {
+            p += 2;
+            continue;
+          }
+          if (fullLine[p] === "(") {
+            parenDepth += 1;
+          } else if (fullLine[p] === ")") {
+            parenDepth -= 1;
+            if (parenDepth === 0) {
+              closeParen = p;
+              break;
+            }
+          }
+          p += 1;
+        }
+        if (closeParen !== -1) {
+          i = closeParen + 1;
+          continue;
+        }
+        recordUnclosed(tokenStart);
+        break;
+      }
+
+      // If `]` sits at the end of the slice and either `(` follows in `fullLine`
+      // or nothing follows yet (still streaming), hold before `[` in case `(...)` arrives.
+      if (nextIdx === limit && (fullLine[nextIdx] === "(" || nextIdx === fullLine.length)) {
+        recordUnclosed(tokenStart);
+        break;
+      }
+
+      // Plain `[text]` not followed by `(` — advance past the opener only.
+      i = ch === "!" ? i + 2 : i + 1;
+      continue;
+    }
+
+    // Paired two-character delimiters: **, __, ~~.
+    if (i + 1 < limit && (ch === "*" || ch === "_" || ch === "~") && fullLine[i + 1] === ch) {
+      // Ignore intraword `__` (e.g. `snake__case`).
+      if (ch === "_" && isWordChar(fullLine[i - 1]) && isWordChar(fullLine[i + 2])) {
+        i += 2;
+        continue;
+      }
+      const token = (ch + ch) as "**" | "__" | "~~";
+      let matchIdx = -1;
+      for (let k = openPairs.length - 1; k >= 0; k -= 1) {
+        if (openPairs[k].token === token) {
+          matchIdx = k;
+          break;
+        }
+      }
+      if (matchIdx !== -1) {
+        openPairs.splice(matchIdx, 1);
+      } else {
+        openPairs.push({ token, pos: i });
+      }
+      i += 2;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  for (const pair of openPairs) {
+    recordUnclosed(pair.pos);
+  }
+  return earliest;
+}
+
+/**
+ * Clamps a word-reveal candidate index so incomplete inline Markdown tokens
+ * (`**`, `__`, `` ` ``, `~~`, `[...](...)`) are held until their closing
+ * delimiter arrives while `streaming` is true. Releases once the token closes,
+ * once the held span exceeds `maxHoldChars`, or when streaming ends.
+ */
+export function clampUnclosedInlineMarkdown(
+  text: string,
+  from: number,
+  candidate: number,
+  streaming: boolean,
+  maxHoldChars = INLINE_TOKEN_HOLD_CAP,
+): number {
+  if (!streaming || candidate <= from) return candidate;
+
+  const lineStart = text.lastIndexOf("\n", candidate - 1) + 1;
+  const lineEndIdx = text.indexOf("\n", candidate);
+  const lineEnd = lineEndIdx === -1 ? text.length : lineEndIdx;
+  const fullLine = text.slice(lineStart, lineEnd);
+  const localCandidate = candidate - lineStart;
+
+  const unclosedLocal = findFirstUnclosedDelimiter(fullLine, localCandidate);
+  if (unclosedLocal === -1) return candidate;
+
+  const holdPos = lineStart + unclosedLocal;
+
+  // Check whether the unclosed token already closes later on this line within the cap.
+  let closedAt = -1;
+  let probe = candidate;
+  while (probe < lineEnd && probe - holdPos <= maxHoldChars) {
+    const nextProbe = Math.min(lineEnd, advanceWords(text, probe, 1));
+    if (nextProbe <= probe) break;
+    probe = nextProbe;
+    if (probe - holdPos > maxHoldChars) break;
+    if (findFirstUnclosedDelimiter(fullLine, probe - lineStart) === -1) {
+      closedAt = probe;
+      break;
+    }
+  }
+  if (
+    closedAt === -1 &&
+    lineEnd > candidate &&
+    lineEnd - holdPos <= maxHoldChars &&
+    findFirstUnclosedDelimiter(fullLine, lineEnd - lineStart) === -1
+  ) {
+    closedAt = lineEnd;
+  }
+
+  if (closedAt !== -1) {
+    // If there is clean text before the opening delimiter, reveal up to it first;
+    // once we are at the opener, release the complete closed token atomically.
+    if (holdPos > from) return holdPos;
+    let end = closedAt;
+    while (end < text.length && /\s/.test(text[end])) end += 1;
+    return end;
+  }
+
+  // Token has not closed yet: fall back to normal word reveal if it exceeds the cap.
+  if (text.length - holdPos > maxHoldChars) return candidate;
+
+  // Hold right before the unclosed delimiter (or stay at `from` if already there).
+  return holdPos > from ? holdPos : from;
 }
 
 function prefersReducedMotion(): boolean {
@@ -56,19 +311,56 @@ function prefersReducedMotion(): boolean {
 export function useSmoothReveal(
   text: string,
   streaming: boolean,
+  options?: SmoothRevealOptions,
 ): { shown: string; revealing: boolean } {
+  const snap = Boolean(options?.snap);
   const reduced = useRef(prefersReducedMotion()).current;
-  const [shownLen, setShownLen] = useState(() => (streaming && !reduced ? 0 : text.length));
+  const [shownLen, setShownLen] = useState(() => (streaming && !reduced && !snap ? 0 : text.length));
   const [lingering, setLingering] = useState(false);
+
+  const prevTextRef = useRef(text);
   const textRef = useRef(text);
   textRef.current = text;
+  const streamingRef = useRef(streaming);
+  streamingRef.current = streaming;
   const shownRef = useRef(shownLen);
-  shownRef.current = shownLen;
+  const heldRef = useRef(false);
+  const startLoopRef = useRef<(() => void) | null>(null);
+
+  // Reset progress when Retry clears content in place or replaces the prefix
+  // while streaming, so the new reply animates cleanly from word one.
+  const prevText = prevTextRef.current;
+  prevTextRef.current = text;
+  const textCleared = text.length === 0 && shownLen > 0;
+  const prefixChanged =
+    streaming &&
+    !snap &&
+    prevText.length > 0 &&
+    text.length > 0 &&
+    !text.startsWith(prevText) &&
+    !prevText.startsWith(text);
+
+  let currentShownLen = shownLen;
+  if (snap) {
+    currentShownLen = text.length;
+    shownRef.current = text.length;
+    if (shownLen !== text.length) {
+      setShownLen(text.length);
+    }
+  } else if (textCleared || prefixChanged) {
+    currentShownLen = 0;
+    shownRef.current = 0;
+    if (shownLen !== 0) {
+      setShownLen(0);
+    }
+  } else {
+    shownRef.current = shownLen;
+  }
 
   // If the text was replaced rather than extended (retry, edit), never show a
   // stale prefix longer than the new text.
-  const effectiveLen = Math.min(shownLen, text.length);
-  const caughtUp = reduced || effectiveLen >= text.length;
+  const effectiveLen = Math.min(currentShownLen, text.length);
+  const caughtUp = reduced || snap || effectiveLen >= text.length;
 
   useEffect(() => {
     if (caughtUp) return;
@@ -76,6 +368,7 @@ export function useSmoothReveal(
     let last = 0;
     let budget = 0;
     const tick = (now: number) => {
+      raf = 0;
       const target = textRef.current;
       const from = Math.min(shownRef.current, target.length);
       if (from >= target.length) return;
@@ -86,24 +379,55 @@ export function useSmoothReveal(
       budget += wps * dt;
       const whole = Math.floor(budget);
       if (whole > 0) {
+        const candidate = advanceWords(target, from, whole);
+        const next = clampUnclosedInlineMarkdown(target, from, candidate, streamingRef.current);
+        if (next <= from) {
+          // Pause rAF while waiting for an unclosed inline token to close;
+          // the effect below resumes as soon as `text` or `streaming` changes.
+          heldRef.current = true;
+          return;
+        }
         budget -= whole;
-        const next = advanceWords(target, from, whole);
         shownRef.current = next;
         setShownLen(next);
         if (next >= target.length) return;
       }
       raf = requestAnimationFrame(tick);
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    const start = () => {
+      if (raf === 0) {
+        last = 0;
+        raf = requestAnimationFrame(tick);
+      }
+    };
+    startLoopRef.current = start;
+    heldRef.current = false;
+    start();
+    return () => {
+      if (raf !== 0) cancelAnimationFrame(raf);
+      raf = 0;
+      startLoopRef.current = null;
+      heldRef.current = false;
+    };
   }, [caughtUp]);
+
+  useEffect(() => {
+    if (heldRef.current && startLoopRef.current) {
+      heldRef.current = false;
+      startLoopRef.current();
+    }
+  }, [text, streaming]);
 
   // Keep animating for a beat after the reply settles so the last words
   // finish fading instead of snapping to the final render.
   const settled = caughtUp && !streaming;
-  const wasActiveRef = useRef(streaming && !reduced);
+  const wasActiveRef = useRef(streaming && !reduced && !snap);
   useEffect(() => {
-    if (reduced) return;
+    if (reduced || snap) {
+      wasActiveRef.current = false;
+      setLingering(false);
+      return;
+    }
     if (!settled) {
       wasActiveRef.current = true;
       setLingering(false);
@@ -114,8 +438,9 @@ export function useSmoothReveal(
     setLingering(true);
     const id = window.setTimeout(() => setLingering(false), SMOOTH_REVEAL_LINGER_MS);
     return () => window.clearTimeout(id);
-  }, [settled, reduced]);
+  }, [settled, reduced, snap]);
 
+  if (snap) return { shown: text, revealing: false };
   if (reduced) return { shown: text, revealing: streaming };
   return {
     shown: caughtUp ? text : text.slice(0, effectiveLen),

@@ -40,14 +40,11 @@ test("Chat.tsx and ChatHistorySheet.tsx expose mobile delete button (>=44px), up
     chat,
     /\{message\.tools\.length > 0 && \(\s*<div role="status" aria-live="polite" className="flex flex-wrap gap-1\.5">/,
   );
+  // Single stable ThinkingPill wrapper preserves the DOM node for crossfade and
+  // toggles `leaving` so the exiting indicator is hidden from assistive tech.
   assert.match(
     chat,
-    /\{thinking && running\.length === 0 && \(\s*<ThinkingPill\b/,
-  );
-  // The pill that crossfades out is hidden from assistive tech.
-  assert.match(
-    chat,
-    /\{thinkingPill\.leaving && \([\s\S]*?<ThinkingPill\b[^>]*\bleaving\b/,
+    /\{thinkingPill\.mounted && \(\s*<div[\s\S]*?\[grid-area:1\/1\][\s\S]*?<ThinkingPill[\s\S]*?leaving=\{thinkingPill\.leaving\}/,
   );
   const chatEffects = readSrc("components/ChatEffects.tsx");
   assert.match(

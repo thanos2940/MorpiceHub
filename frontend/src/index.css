@@ -618,10 +618,6 @@
   }
   .chat-thinking-pill[data-leaving] {
     opacity: 0;
-    transform: translate3d(0, -6px, 0);
-    transition:
-      opacity 420ms cubic-bezier(0.32, 0.72, 0, 1),
-      transform 420ms cubic-bezier(0.32, 0.72, 0, 1);
   }
   .chat-thinking-label {
     color: var(--color-label-2);
@@ -829,6 +825,12 @@
 
     .chat-thinking-pill {
       animation: chat-thinking-in 600ms cubic-bezier(0.22, 1, 0.36, 1) 260ms backwards;
+    }
+    .chat-thinking-pill[data-leaving] {
+      transform: translate3d(0, -6px, 0);
+      transition:
+        opacity 420ms cubic-bezier(0.32, 0.72, 0, 1),
+        transform 420ms cubic-bezier(0.32, 0.72, 0, 1);
     }
     .chat-sparkle {
       animation: chat-sparkle-turn 3.2s cubic-bezier(0.45, 0, 0.25, 1) infinite;

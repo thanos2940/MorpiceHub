@@ -174,6 +174,7 @@ interface ChatMessage {
   options?: ChatOption[];
   confirmations?: Confirmation[];
   isThinking?: boolean;
+  stopped?: boolean;
   error?: string;
   errorText?: string;
   attachedStream?: PlaybackSession;
@@ -1425,6 +1426,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           options: undefined,
           confirmations: undefined,
           isThinking: false,
+          stopped: false,
           error: undefined,
           errorText: undefined,
           retryPayload,
@@ -1512,6 +1514,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       return {
         ...m,
         isThinking: false,
+        stopped: m.role === "assistant" ? true : m.stopped,
         tools: m.tools.map((tool) => ({ ...tool, status: "done" as const })),
         ...(isEmptyAssistant ? { error: "generation_stopped", errorText: undefined } : {}),
       };
@@ -3314,7 +3317,9 @@ export const MessageBubble = memo(function MessageBubble({
   // Streamed text flows in at a steady pace, word by word, rather than in
   // network-sized bursts. History and reduced-motion users get it at once.
   const isStreaming = Boolean(isLatestAssistant && isBusy);
-  const { shown: shownContent, revealing } = useSmoothReveal(cleanContent, isStreaming);
+  const { shown: shownContent, revealing } = useSmoothReveal(cleanContent, isStreaming, {
+    snap: Boolean(message.stopped),
+  });
 
   const hasError = Boolean(message.error || message.errorText);
   const confirmations = message.confirmations ?? [];
@@ -3413,12 +3418,15 @@ export const MessageBubble = memo(function MessageBubble({
           when it unmounts. */}
       {(thinkingPill.mounted || cleanContent) && (
         <div className="grid">
-          {thinking && running.length === 0 && (
-            <ThinkingPill label={thinkingLabel} showLabel={Boolean(message.isThinking)} />
-          )}
-          {thinkingPill.leaving && (
-            <div className="pointer-events-none [grid-area:1/1]">
-              <ThinkingPill label={thinkingLabel} showLabel={Boolean(message.isThinking)} leaving />
+          {thinkingPill.mounted && (
+            <div
+              className={`[grid-area:1/1]${thinkingPill.leaving ? " pointer-events-none" : ""}`}
+            >
+              <ThinkingPill
+                label={thinkingLabel}
+                showLabel={Boolean(message.isThinking)}
+                leaving={thinkingPill.leaving}
+              />
             </div>
           )}
 
