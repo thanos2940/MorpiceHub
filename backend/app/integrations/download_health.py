@@ -430,13 +430,29 @@ def queue_record_identity(
 ) -> str:
     """Return the stable `_StuckTracker` identity key for an Arr queue record.
 
-    Shared between `downloads.py` and `arr.py` so soft-failure grace periods
-    (like `import_stuck`) accumulate against the same key regardless of which
-    code path inspects the queue first.
+    Shared across `downloads.py`, `arr.py`, and `requests.py` so soft-failure
+    grace periods (like `import_stuck`) accumulate against the same key
+    regardless of which code path inspects the queue first.
     """
-    if torrent and torrent.get("hash"):
-        return str(torrent["hash"]).lower()
-    raw_title = str(record.get("title") or fallback_title or "Unknown")
+    torrent_hash = str((torrent or {}).get("hash") or "").strip().lower()
+    if torrent_hash:
+        return torrent_hash
+
+    download_id = str(record.get("downloadId") or "").strip().lower()
+    if download_id:
+        return download_id
+
+    record_id = record.get("id")
+    if record_id is not None and not isinstance(record_id, bool):
+        id_text = str(record_id).strip()
+        if id_text:
+            return f"{media_type}:queue:{id_text}"
+
+    entity_title = (
+        (record.get("movie") or {}).get("title")
+        or (record.get("series") or {}).get("title")
+    )
+    raw_title = str(record.get("title") or fallback_title or entity_title or "Unknown")
     norm = _IDENTITY_NORM_RE.sub(" ", raw_title.lower()).strip()
     return f"{media_type}:{norm}"
 

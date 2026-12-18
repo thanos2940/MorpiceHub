@@ -23,8 +23,10 @@ from app.integrations.base import (
     TTL_LIVE,
     TTL_METADATA,
     TTL_QUERY,
+    CircuitBreakerOpenError,
     IntegrationError,
     ServiceClient,
+    ServiceMaintenanceError,
     async_ttl_cache,
 )
 
@@ -40,6 +42,7 @@ _RESOLVED_STATES = {"approved", "auto_approved", "rejected", "expired"}
 _PENDING_WATCHLIST_STATUSES = {"pending_approval", "pending", "held", "quota_exceeded"}
 _TMDB_THUMB_BASE = "https://image.tmdb.org/t/p/w342"
 _BULK_FALLBACK_CONCURRENCY = 4
+_BULK_FALLBACK_STATUS_CODES = {404, 405, 501}
 
 
 class _EmptyBulkQuotaResult(Exception):
@@ -124,6 +127,8 @@ class PulsarrClient(ServiceClient):
                 spec = await self.get(path)
                 if isinstance(spec, dict) and spec.get("paths"):
                     return spec
+            except ServiceMaintenanceError:
+                raise
             except IntegrationError:
                 continue
         raise IntegrationError(self.name, "could not locate the OpenAPI spec")
@@ -346,6 +351,11 @@ class PulsarrClient(ServiceClient):
                 if parsed:
                     return parsed
             except IntegrationError as exc:
+                if (
+                    isinstance(exc, (CircuitBreakerOpenError, ServiceMaintenanceError))
+                    or exc.status_code not in _BULK_FALLBACK_STATUS_CODES
+                ):
+                    raise
                 log.debug("Pulsarr bulk quota endpoint unavailable (%s); falling back per user", exc)
 
         sem = asyncio.Semaphore(_BULK_FALLBACK_CONCURRENCY)
@@ -359,12 +369,17 @@ class PulsarrClient(ServiceClient):
             return_exceptions=True,
         )
         out: dict[str, dict[str, Any]] = {}
+        first_error: Exception | None = None
         for uid, res in zip(clean_ids, results, strict=True):
             if isinstance(res, dict):
                 out[uid] = res
             else:
+                if isinstance(res, Exception) and first_error is None:
+                    first_error = res
                 log.warning("Pulsarr quota fallback failed for user %s: %s", uid, res)
         if not out:
+            if first_error is not None:
+                raise first_error
             raise _EmptyBulkQuotaResult
         return out
 
@@ -497,21 +512,26 @@ class PulsarrClient(ServiceClient):
     ) -> dict[str, Any]:
         """Fetch per-type quota meters, held counts, and optionally normalized watchlist state."""
         if include_watchlist:
-            movie_q_res, show_q_res, held_res, watchlist_res = await asyncio.gather(
+            sub_results = await asyncio.gather(
                 self.get_quota_status(pulsarr_user_id, content_type="movie"),
                 self.get_quota_status(pulsarr_user_id, content_type="show"),
                 self.get_pending_held_count(pulsarr_user_id),
                 self.get_user_watchlist(pulsarr_user_id),
                 return_exceptions=True,
             )
+            movie_q_res, show_q_res, held_res, watchlist_res = sub_results
         else:
-            movie_q_res, show_q_res, held_res = await asyncio.gather(
+            sub_results = await asyncio.gather(
                 self.get_quota_status(pulsarr_user_id, content_type="movie"),
                 self.get_quota_status(pulsarr_user_id, content_type="show"),
                 self.get_pending_held_count(pulsarr_user_id),
                 return_exceptions=True,
             )
-            watchlist_res = []
+            movie_q_res, show_q_res, held_res = sub_results
+            watchlist_res: Any = []
+
+        if all(isinstance(res, Exception) for res in sub_results):
+            raise sub_results[0]
 
         if isinstance(movie_q_res, Exception):
             log.warning("Pulsarr movie quota fetch failed for %s: %s", pulsarr_user_id, movie_q_res)
@@ -615,10 +635,21 @@ async def ensure_pulsarr_user_id(
     pid = await resolve_pulsarr_user_id(user)
     if not pid:
         return None
+    from app.models import User as UserModel
+
     if session is not None:
         try:
             user.pulsarr_user_id = pid
-            session.add(user)
+            db_user = (
+                session.get(UserModel, user.id)
+                if getattr(user, "id", None) is not None
+                else None
+            )
+            if db_user is not None:
+                db_user.pulsarr_user_id = pid
+                session.add(db_user)
+            else:
+                session.add(user)
             session.commit()
             return user.pulsarr_user_id
         except Exception as exc:  # noqa: BLE001 - best-effort user resolution
@@ -633,16 +664,9 @@ async def ensure_pulsarr_user_id(
                 pass
         return None
 
-    from sqlmodel import Session as SQLModelSession
+    from app.db import open_session
 
-    from app.db import engine
-    from app.models import User as UserModel
-
-    cm = (
-        session_factory()
-        if session_factory is not None
-        else SQLModelSession(engine, expire_on_commit=False)
-    )
+    cm = session_factory() if session_factory is not None else open_session()
     with cm as own_session:
         try:
             user.pulsarr_user_id = pid

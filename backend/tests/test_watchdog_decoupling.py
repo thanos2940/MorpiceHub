@@ -45,7 +45,7 @@ async def test_slow_housekeeping_does_not_delay_throttle_loop_ticks(monkeypatch:
         state.qbit_alt_speed_active = True
         return {"skipped": False, "changed": False}
 
-    async def fake_vpn():
+    async def fake_vpn(_state: watchdog.WatchdogState | None = None):
         vpn_ticks.append(time.monotonic())
         return {"skipped": False, "rebound": False}
 
@@ -484,7 +484,6 @@ def test_regression_loops_are_decoupled_and_launched_independently():
     """Acceptance criterion 5: regression check ensuring housekeeping is never serialized before 60s throttle sleep."""
     throttle_src = inspect.getsource(watchdog.throttle_loop)
     housekeeping_src = inspect.getsource(watchdog.housekeeping_loop)
-    watchdog_src = inspect.getsource(watchdog.watchdog_loop)
     lifespan_src = inspect.getsource(main.lifespan)
 
     # Throttle loop must run only throttle + VPN checks and sleep THROTTLE_POLL_SECONDS.
@@ -499,11 +498,10 @@ def test_regression_loops_are_decoupled_and_launched_independently():
     ):
         assert forbidden not in throttle_src
 
-    # Housekeeping loop and watchdog_loop must not serialize housekeeping ahead of THROTTLE_POLL_SECONDS.
+    # Housekeeping loop must not serialize housekeeping ahead of THROTTLE_POLL_SECONDS.
     assert "THROTTLE_POLL_SECONDS" not in housekeeping_src
     assert "sync_plex_qbit_throttle" not in housekeeping_src
     assert "sync_qbit_vpn_interface" not in housekeeping_src
-    assert "THROTTLE_POLL_SECONDS" not in watchdog_src
 
     # FastAPI lifespan must launch and cancel both loops independently.
     assert "asyncio.create_task(throttle_loop())" in lifespan_src

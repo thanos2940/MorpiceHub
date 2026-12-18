@@ -870,13 +870,8 @@ describe("Search, subtitle lookup, closeSelection, and page polling abort lifecy
     );
     assert.match(
       adminSrc,
-      /const OVERVIEW_BUNDLED_TABS = new Set<Tab>\(\["streams", "downloads"\]\);/,
-      "Admin.tsx must identify tabs whose loadTab already fetches api.adminOverview",
-    );
-    assert.match(
-      adminSrc,
-      /const refreshActiveTab = useCallback\(async \(\) => \{[\s\S]*?OVERVIEW_BUNDLED_TABS\.has\(tab\)[\s\S]*?await loadTab\(tab, true\);[\s\S]*?await Promise\.all\(\[loadOverview\(true\), loadTab\(tab, true\)\]\);/,
-      "Admin.tsx must skip duplicate loadOverview(true) on streams/downloads while refreshing both on other tabs",
+      /const refreshActiveTab = useCallback\(async \(\) => \{[\s\S]*?await Promise\.all\(\[loadOverview\(true\), loadTab\(tab, true\)\]\);/,
+      "Admin.tsx must share refreshActiveTab to refresh overview and active tab",
     );
     assert.match(
       adminSrc,

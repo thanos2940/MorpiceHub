@@ -10,6 +10,7 @@ Allows authenticated users to:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 from datetime import UTC, datetime
@@ -19,12 +20,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlmodel import Session, col, desc, select
 
-from app.async_utils import empty_list
 from app.auth.deps import get_current_user
 from app.config import settings
 from app.db import engine, get_session
 from app.errors import StructuredHTTPException
-from app.integrations.arr import arr_poster as _arr_poster
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import IntegrationError, NotConfigured, sanitize_error_message
 from app.integrations.downloads import (
@@ -35,6 +34,8 @@ from app.integrations.downloads import (
 from app.integrations.download_health import (
     diagnose as diagnose_download_health,
     diagnose_arr_record,
+    queue_record_identity,
+    reason_severity,
     select_worst_arr_record,
 )
 from app.integrations.maintainerr import maintainerr
@@ -46,17 +47,15 @@ from app.integrations.pulsarr import (
 )
 from app.integrations.qbittorrent import qbittorrent
 from app.media_requests import (
-    COMMON_STOP_WORDS,
     _AvailabilityIndex,
     _matches_title,
     _normalize_title,
     _resolve_plex_url,
-    _season_missing_and_monitored,
     _strip_episode_suffix,
     _title_tokens,
-    _type_matches,
     build_availability_index,
     dispatch_arr_auto_search,
+    fetch_upcoming_and_recent,
     is_media_available_on_server,
     is_media_complete_on_server,
     remove_watchlist_request,
@@ -146,33 +145,6 @@ def _progress(record: dict) -> float:
     return round(max(0.0, min(100.0, (size - left) / size * 100)), 1)
 
 
-def _queue_record_identity(record: dict, *, media_type: str | None = None) -> str:
-    """Build a stable tracker identity for a Radarr/Sonarr queue record.
-
-    Prefers lowercase `downloadId` so queue-fallback grace timers share the same
-    identity as active torrent telemetry in `downloads.py`.
-    """
-    download_id = str(record.get("downloadId") or "").strip().lower()
-    if download_id:
-        return download_id
-    inferred_type = (
-        "movie"
-        if (media_type or ("movie" if record.get("movie") else "show")).strip().lower() == "movie"
-        else "show"
-    )
-    record_id = record.get("id")
-    if record_id is not None and str(record_id).strip():
-        return f"{inferred_type}:queue:{str(record_id).strip()}"
-    entity_title = (
-        (record.get("movie") or {}).get("title")
-        or (record.get("series") or {}).get("title")
-        or ""
-    )
-    raw_title = str(record.get("title") or entity_title or "").strip()
-    norm_title = " ".join(_normalize_title(raw_title).split())
-    return f"{inferred_type}:{norm_title}"
-
-
 def _queue_stuck_info(
     record: dict | None,
     *,
@@ -181,7 +153,12 @@ def _queue_stuck_info(
     """Turn a *arr queue record diagnosis into a `_stuck_fields`-compatible dict."""
     if not record:
         return None
-    identity = _queue_record_identity(record, media_type=media_type)
+    inferred_type = (
+        "movie"
+        if (media_type or ("movie" if record.get("movie") else "show")).strip().lower() == "movie"
+        else "show"
+    )
+    identity = queue_record_identity(record, inferred_type)
     verdict = diagnose_download_health(identity=identity, arr_record=record)
     if not verdict:
         return None
@@ -197,11 +174,37 @@ def _queue_stuck_info(
     return info
 
 
+def _select_best_queue_match(matches: list[dict]) -> dict | None:
+    """Pick the highest-severity diagnosed record, then active/importing, else first."""
+    if not matches:
+        return None
+    worst_record: dict | None = None
+    worst_severity: int | None = None
+    for m in matches:
+        verdict = diagnose_arr_record(m)
+        if verdict:
+            sev = reason_severity(verdict[0])
+            if worst_severity is None or sev < worst_severity:
+                worst_record = m
+                worst_severity = sev
+    if worst_record is not None:
+        return worst_record
+    return (
+        next(
+            (m for m in matches if is_arr_record_downloading(m) or is_arr_record_importing(m)),
+            None,
+        )
+        or matches[0]
+    )
+
+
 def _match_queue_record(
     title: str,
     media_type: str | None,
     user_radarr_queue: list[dict],
     user_sonarr_queue: list[dict],
+    *,
+    queue_index: _QueueIndex | None = None,
 ) -> dict | None:
     """Find the most relevant Radarr/Sonarr queue record for a title.
 
@@ -209,6 +212,9 @@ def _match_queue_record(
     importing ones, and active records over queued ones, so a severe failure on
     one episode in a multi-episode queue is never shadowed.
     """
+    if queue_index is not None:
+        return queue_index.find(title, media_type)
+
     is_movie = (media_type or "movie").strip().lower() == "movie"
     matches: list[dict] = []
     if is_movie:
@@ -222,18 +228,7 @@ def _match_queue_record(
             if _matches_title(title, s_title):
                 matches.append(s)
 
-    if not matches:
-        return None
-    diagnosed = [m for m in matches if diagnose_arr_record(m)]
-    if diagnosed:
-        return select_worst_arr_record(diagnosed)
-    return (
-        next(
-            (m for m in matches if is_arr_record_downloading(m) or is_arr_record_importing(m)),
-            None,
-        )
-        or matches[0]
-    )
+    return _select_best_queue_match(matches)
 
 
 def _extract_timestamp(item: dict | None, *keys: str) -> str | None:
@@ -300,6 +295,184 @@ class _WatchlistIndex:
             wl = candidates[idx]
             if _matches_title(title, wl.get("title") or ""):
                 return wl
+        return None
+
+
+class _DownloadIndex:
+    """Index active downloads by normalized match title and title tokens."""
+
+    def __init__(self, active_downloads: list[dict[str, Any]] | None) -> None:
+        self._entries: list[tuple[dict[str, Any], str, str]] = []
+        self._consumed: set[int] = set()
+        self._by_norm_title: dict[str, list[int]] = {}
+        self._by_token: dict[str, list[int]] = {}
+        for idx, dl in enumerate(active_downloads or ()):
+            dl_raw_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or ""
+            dl_match_name = (
+                dl.get("base_title") or _strip_episode_suffix(dl_raw_name) or dl_raw_name
+            )
+            norm = _normalize_title(dl_match_name)
+            self._entries.append((dl, dl_match_name, norm))
+            if norm:
+                self._by_norm_title.setdefault(norm, []).append(idx)
+            seen_tokens: set[str] = set()
+            for tok in _title_tokens(dl_match_name):
+                if tok in seen_tokens:
+                    continue
+                seen_tokens.add(tok)
+                self._by_token.setdefault(tok, []).append(idx)
+
+    def pop_match(self, title: str) -> dict[str, Any] | None:
+        norm = _normalize_title(title)
+        if not norm:
+            return None
+        cand_indices: set[int] = set()
+        for idx in self._by_norm_title.get(norm, ()):
+            if idx not in self._consumed:
+                cand_indices.add(idx)
+        for tok in _title_tokens(title):
+            for idx in self._by_token.get(tok, ()):
+                if idx not in self._consumed:
+                    cand_indices.add(idx)
+        for idx in sorted(cand_indices):
+            dl, match_name, dl_norm = self._entries[idx]
+            if dl_norm == norm or _matches_title(title, match_name):
+                self._consumed.add(idx)
+                return dl
+        return None
+
+    def remaining(self) -> list[dict[str, Any]]:
+        return [
+            dl
+            for idx, (dl, _, _) in enumerate(self._entries)
+            if idx not in self._consumed
+        ]
+
+
+class _QueueIndex:
+    """Index Radarr/Sonarr queue records separately by normalized title and title tokens."""
+
+    def __init__(
+        self,
+        user_radarr_queue: list[dict[str, Any]] | None,
+        user_sonarr_queue: list[dict[str, Any]] | None,
+    ) -> None:
+        self._movie_entries, self._movie_by_norm, self._movie_by_token = self._build_bucket(
+            user_radarr_queue or (),
+            entity_key="movie",
+        )
+        self._show_entries, self._show_by_norm, self._show_by_token = self._build_bucket(
+            user_sonarr_queue or (),
+            entity_key="series",
+        )
+
+    @staticmethod
+    def _build_bucket(
+        records: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+        *,
+        entity_key: str,
+    ) -> tuple[
+        list[tuple[dict[str, Any], str, str]],
+        dict[str, list[int]],
+        dict[str, list[int]],
+    ]:
+        entries: list[tuple[dict[str, Any], str, str]] = []
+        by_norm: dict[str, list[int]] = {}
+        by_token: dict[str, list[int]] = {}
+        for idx, rec in enumerate(records):
+            rec_title = (rec.get(entity_key) or {}).get("title") or rec.get("title") or ""
+            norm = _normalize_title(rec_title)
+            entries.append((rec, rec_title, norm))
+            if norm:
+                by_norm.setdefault(norm, []).append(idx)
+            seen_tokens: set[str] = set()
+            for tok in _title_tokens(rec_title):
+                if tok in seen_tokens:
+                    continue
+                seen_tokens.add(tok)
+                by_token.setdefault(tok, []).append(idx)
+        return entries, by_norm, by_token
+
+    def find_matches(self, title: str, media_type: str | None) -> list[dict[str, Any]]:
+        norm = _normalize_title(title)
+        if not norm:
+            return []
+        is_movie = (media_type or "movie").strip().lower() == "movie"
+        if is_movie:
+            entries, by_norm, by_token = (
+                self._movie_entries,
+                self._movie_by_norm,
+                self._movie_by_token,
+            )
+        else:
+            entries, by_norm, by_token = (
+                self._show_entries,
+                self._show_by_norm,
+                self._show_by_token,
+            )
+        if not entries:
+            return []
+        cand_indices: set[int] = set(by_norm.get(norm, ()))
+        for tok in _title_tokens(title):
+            cand_indices.update(by_token.get(tok, ()))
+        matches: list[dict[str, Any]] = []
+        for idx in sorted(cand_indices):
+            rec, rec_title, rec_norm = entries[idx]
+            if rec_norm == norm or _matches_title(title, rec_title):
+                matches.append(rec)
+        return matches
+
+    def find(self, title: str, media_type: str | None) -> dict[str, Any] | None:
+        return _select_best_queue_match(self.find_matches(title, media_type))
+
+
+class _PendingItemIndex:
+    """Index Pulsarr pending items by rating_key, normalized title, and title tokens."""
+
+    def __init__(self, pending_items: list[dict[str, Any]] | None) -> None:
+        self._entries: list[tuple[dict[str, Any], str, str, str]] = []
+        self._by_rating_key: dict[str, int] = {}
+        self._by_norm_title: dict[str, list[int]] = {}
+        self._by_token: dict[str, list[int]] = {}
+        for pending in pending_items or ():
+            if not isinstance(pending, dict):
+                continue
+            idx = len(self._entries)
+            p_rk = str(pending.get("rating_key") or "").strip()
+            p_title = str(pending.get("title") or "").strip()
+            norm = _normalize_title(p_title) if p_title else ""
+            self._entries.append((pending, p_rk, p_title, norm))
+            if p_rk and p_rk not in self._by_rating_key:
+                self._by_rating_key[p_rk] = idx
+            if norm:
+                self._by_norm_title.setdefault(norm, []).append(idx)
+                seen_tokens: set[str] = set()
+                for tok in _title_tokens(p_title):
+                    if tok in seen_tokens:
+                        continue
+                    seen_tokens.add(tok)
+                    self._by_token.setdefault(tok, []).append(idx)
+
+    def find(self, rating_key: str | None, title: str) -> dict[str, Any] | None:
+        if not self._entries:
+            return None
+        rk_str = str(rating_key).strip() if rating_key is not None else ""
+        cand_indices: set[int] = set()
+        if rk_str:
+            rk_idx = self._by_rating_key.get(rk_str)
+            if rk_idx is not None:
+                cand_indices.add(rk_idx)
+        norm = _normalize_title(title) if title else ""
+        if norm:
+            cand_indices.update(self._by_norm_title.get(norm, ()))
+            for tok in _title_tokens(title):
+                cand_indices.update(self._by_token.get(tok, ()))
+        for idx in sorted(cand_indices):
+            pending, p_rk, p_title, p_norm = self._entries[idx]
+            if rk_str and p_rk and rk_str == p_rk:
+                return pending
+            if title and p_title and (p_norm == norm or _matches_title(title, p_title)):
+                return pending
         return None
 
 
@@ -396,90 +569,13 @@ async def upcoming_and_recent(
     """Return recently added Plex items plus upcoming Radarr/Sonarr calendar releases."""
     safe_days = max(1, min(int(days), 60))
     safe_limit = max(1, min(int(limit), 50))
-
-    recent_res, radarr_res, sonarr_res = await asyncio.gather(
-        plex.get_recently_added(limit=safe_limit) if plex.configured else empty_list(),
-        radarr.get_calendar(days=safe_days) if radarr.configured else empty_list(),
-        sonarr.get_calendar(days=safe_days) if sonarr.configured else empty_list(),
-        return_exceptions=True,
+    return await fetch_upcoming_and_recent(
+        days=safe_days,
+        limit=safe_limit,
+        include_recent=True,
+        include_upcoming=True,
+        missing_title_fallback="Unknown",
     )
-
-    degraded: dict[str, str] = {}
-
-    recently_added: list[dict[str, Any]] = []
-    if isinstance(recent_res, list):
-        recently_added = recent_res
-    elif isinstance(recent_res, Exception):
-        sanitized = sanitize_error_message(recent_res)
-        log.warning("Plex recently added failed: %s", sanitized)
-        degraded["plex"] = sanitized
-
-    movies_upcoming: list[dict[str, Any]] = []
-    if isinstance(radarr_res, list):
-        for item in radarr_res:
-            if not isinstance(item, dict):
-                continue
-            release_date = (
-                item.get("digitalRelease")
-                or item.get("physicalRelease")
-                or item.get("inCinemas")
-            )
-            movies_upcoming.append(
-                {
-                    "title": item.get("title"),
-                    "year": item.get("year"),
-                    "media_type": "movie",
-                    "tmdb_id": item.get("tmdbId"),
-                    "poster": _arr_poster(item),
-                    "release_date": release_date,
-                    "has_file": bool(item.get("hasFile")),
-                    "monitored": bool(item.get("monitored")),
-                }
-            )
-    elif isinstance(radarr_res, Exception):
-        sanitized = sanitize_error_message(radarr_res)
-        log.warning("Radarr calendar failed: %s", sanitized)
-        degraded["radarr"] = sanitized
-
-    shows_upcoming: list[dict[str, Any]] = []
-    if isinstance(sonarr_res, list):
-        for item in sonarr_res:
-            if not isinstance(item, dict):
-                continue
-            series = item.get("series") or {}
-            series_title = series.get("title")
-            ep_title = item.get("title")
-            shows_upcoming.append(
-                {
-                    "title": series_title or ep_title or "Unknown",
-                    "episode_title": ep_title,
-                    "season": item.get("seasonNumber"),
-                    "episode": item.get("episodeNumber"),
-                    "year": series.get("year"),
-                    "media_type": "show",
-                    "tvdb_id": series.get("tvdbId"),
-                    "poster": _arr_poster(series),
-                    "release_date": item.get("airDateUtc") or item.get("airDate"),
-                    "has_file": bool(item.get("hasFile")),
-                    "monitored": bool(item.get("monitored")),
-                }
-            )
-    elif isinstance(sonarr_res, Exception):
-        sanitized = sanitize_error_message(sonarr_res)
-        log.warning("Sonarr calendar failed: %s", sanitized)
-        degraded["sonarr"] = sanitized
-
-    upcoming = sorted(
-        [*movies_upcoming, *shows_upcoming],
-        key=lambda entry: str(entry.get("release_date") or "9999-99-99"),
-    )
-    return {
-        "recently_added": recently_added,
-        "upcoming": upcoming,
-        "movies_upcoming": movies_upcoming,
-        "shows_upcoming": shows_upcoming,
-        "degraded": degraded,
-    }
 
 
 @router.post("/watchlist/remove")
@@ -533,6 +629,24 @@ async def remove_watchlist_item(
         ) from exc
 
 
+def _is_show_media_type(media_type: str | None) -> bool:
+    return (media_type or "").strip().lower() in {"show", "series"}
+
+
+def _is_terminal_audit(audit: RequestAudit) -> bool:
+    """Return True when a historical RequestAudit row needs no live upstream calls."""
+    result = (audit.result or "").strip().lower()
+    if result in {"cancelled", "rejected"}:
+        return True
+    return result == "completed" and not _is_show_media_type(audit.media_type)
+
+
+def _can_be_held_audit(audit: RequestAudit) -> bool:
+    """Return True when a non-terminal RequestAudit row can still resolve a held_reason."""
+    result = (audit.result or "").strip().lower()
+    return result not in {"cancelled", "rejected", "completed"}
+
+
 def _resolve_held_reason(
     *,
     status_val: str,
@@ -543,6 +657,7 @@ def _resolve_held_reason(
     rating_key: str | None,
     limit_summary: dict[str, Any] | None,
     explicitly_held: bool = False,
+    pending_index: _PendingItemIndex | None = None,
 ) -> str | None:
     """Return the hold reason ('quota_exceeded' | 'watchlist_cap' | 'pending_approval') if held."""
     if not limit_summary or in_library or has_file or status_val not in {"queued", "submitted"}:
@@ -559,19 +674,102 @@ def _resolve_held_reason(
                 return "watchlist_cap"
         return default_reason
 
-    rk_str = str(rating_key).strip() if rating_key is not None else ""
-    for pending in limit_summary.get("pending_items") or []:
-        p_rk = str(pending.get("rating_key") or "").strip()
-        p_title = str(pending.get("title") or "").strip()
-        if (rk_str and p_rk and rk_str == p_rk) or (title and p_title and _matches_title(title, p_title)):
-            p_status = str(pending.get("status") or "").strip().lower()
-            fallback = "quota_exceeded" if p_status == "quota_exceeded" else "pending_approval"
-            return _meter_reason(fallback)
+    matched_pending: dict[str, Any] | None = None
+    if pending_index is not None:
+        matched_pending = pending_index.find(rating_key, title)
+    else:
+        rk_str = str(rating_key).strip() if rating_key is not None else ""
+        for pending in limit_summary.get("pending_items") or []:
+            p_rk = str(pending.get("rating_key") or "").strip()
+            p_title = str(pending.get("title") or "").strip()
+            if (rk_str and p_rk and rk_str == p_rk) or (
+                title and p_title and _matches_title(title, p_title)
+            ):
+                matched_pending = pending
+                break
+
+    if matched_pending is not None:
+        p_status = str(matched_pending.get("status") or "").strip().lower()
+        fallback = "quota_exceeded" if p_status == "quota_exceeded" else "pending_approval"
+        return _meter_reason(fallback)
 
     if explicitly_held:
         return _meter_reason("quota_exceeded")
 
     return None
+
+
+def _deduplicate_audit_rows(
+    rows: list[RequestAudit],
+    *,
+    max_unique: int | None = None,
+    collect_all_keys: bool = False,
+) -> tuple[list[RequestAudit], set[str], set[str]]:
+    """Deduplicate RequestAudit rows by external_id or normalized title.
+
+    Expects ``rows`` ordered newest-first (``created_at DESC, id DESC``) and keeps
+    the newest row per key. When ``collect_all_keys`` is True, scans all rows to
+    return the complete sets of normalized titles and external IDs across the
+    user's history so page-1 synthetic items do not duplicate older audit rows.
+    """
+    deduped: list[RequestAudit] = []
+    seen_audit_keys: set[str] = set()
+    seen_norm_titles: set[str] = set()
+    all_audit_titles: set[str] = set()
+    all_audit_external_ids: set[str] = set()
+
+    for audit in rows:
+        norm_title = _normalize_title(audit.title)
+        ext_id = str(audit.external_id).strip() if audit.external_id else ""
+        dedup_key = ext_id or norm_title
+
+        if collect_all_keys:
+            if norm_title:
+                all_audit_titles.add(norm_title)
+            if ext_id:
+                all_audit_external_ids.add(ext_id)
+
+        if (dedup_key and dedup_key in seen_audit_keys) or (
+            norm_title and norm_title in seen_norm_titles
+        ):
+            continue
+
+        if dedup_key:
+            seen_audit_keys.add(dedup_key)
+        if norm_title:
+            seen_norm_titles.add(norm_title)
+
+        if max_unique is None or len(deduped) < max_unique:
+            deduped.append(audit)
+        elif not collect_all_keys:
+            break
+
+    return deduped, all_audit_titles, all_audit_external_ids
+
+
+def _synthetic_download_id(
+    dl: dict[str, Any],
+    *,
+    dl_name: str,
+    dl_media_type: str,
+    dl_season: int | None,
+) -> str:
+    """Return a stable synthetic ID for an unmatched download item.
+
+    Uses the download hash when available; otherwise derives a deterministic
+    digest from normalized title, media type, and season so downloads without a
+    hash never collide on ``dl-unknown``.
+    """
+    raw_hash = str(dl.get("hash") or "").strip()
+    if raw_hash:
+        return f"dl-{raw_hash}"
+    norm_title = _normalize_title(dl_name) or "untitled"
+    media_part = (dl_media_type or "movie").strip().lower() or "movie"
+    season_part = str(dl_season) if dl_season is not None else "none"
+    digest = hashlib.sha256(
+        f"{norm_title}|{media_part}|{season_part}".encode()
+    ).hexdigest()[:12]
+    return f"dl-synth-{digest}"
 
 
 @router.get("/me")
@@ -601,28 +799,32 @@ async def get_my_requests(
         str(user.pulsarr_user_id) if getattr(user, "pulsarr_user_id", None) else None
     )
 
-    # 1. Fetch a bounded page of the user's RequestAudit records and release the
-    #    SQLite connection before upstream awaits. Reusing FastAPI's injected
-    #    session (shared with get_current_user) avoids checking out a second
-    #    QueuePool connection concurrently, while expunge_all() + close()
+    # 1. Fetch and deduplicate the user's RequestAudit records before slicing and
+    #    release the SQLite connection before upstream awaits. Reusing FastAPI's
+    #    injected session (shared with get_current_user) avoids checking out a
+    #    second QueuePool connection concurrently, while expunge_all() + close()
     #    immediately returns the connection to the pool before asyncio.gather.
     audit_stmt = (
         select(RequestAudit)
         .where(RequestAudit.user_id == user.id)
         .order_by(desc(col(RequestAudit.created_at)), desc(col(RequestAudit.id)))
-        .offset(effective_offset)
-        .limit(effective_limit + 1)
     )
     if isinstance(session, Session):
-        audit_rows = list(session.exec(audit_stmt).all())
+        raw_audit_rows = list(session.exec(audit_stmt).all())
         session.expunge_all()
         session.close()
     else:
         with Session(engine, expire_on_commit=False) as db_session:
-            audit_rows = list(db_session.exec(audit_stmt).all())
+            raw_audit_rows = list(db_session.exec(audit_stmt).all())
 
-    has_more = len(audit_rows) > effective_limit
-    audit_records = audit_rows[:effective_limit]
+    deduped_audits, all_audit_titles, all_audit_external_ids = _deduplicate_audit_rows(
+        raw_audit_rows,
+        max_unique=effective_offset + effective_limit + 1,
+        collect_all_keys=(effective_offset == 0),
+    )
+    sliced_audits = deduped_audits[effective_offset : effective_offset + effective_limit + 1]
+    has_more = len(sliced_audits) > effective_limit
+    audit_records = sliced_audits[:effective_limit]
 
     if effective_offset > 0 and not audit_records:
         return {"requests": [], "quota": None, "has_more": False, "degraded": {}}
@@ -658,24 +860,48 @@ async def get_my_requests(
             return discovered_pid, None, sanitized
         return discovered_pid, summary, None
 
-    tasks: list[Any] = [get_filtered_download_telemetry(user)]
-    task_keys: list[str] = ["downloads"]
+    if effective_offset == 0:
+        fetch_downloads = True
+        fetch_radarr = radarr.configured
+        fetch_sonarr = sonarr.configured
+        fetch_watchlist = bool(plex_token)
+        fetch_quota = pulsarr.configured
+    else:
+        non_terminal_audits = [a for a in audit_records if not _is_terminal_audit(a)]
+        fetch_downloads = bool(non_terminal_audits)
+        fetch_radarr = radarr.configured and any(
+            (a.media_type or "movie").strip().lower() == "movie" for a in non_terminal_audits
+        )
+        fetch_sonarr = sonarr.configured and any(
+            (a.media_type or "movie").strip().lower() != "movie" for a in non_terminal_audits
+        )
+        fetch_watchlist = False
+        fetch_quota = pulsarr.configured and any(
+            _can_be_held_audit(a) for a in non_terminal_audits
+        )
 
-    if radarr.configured:
+    tasks: list[Any] = []
+    task_keys: list[str] = []
+
+    if fetch_downloads:
+        tasks.append(get_filtered_download_telemetry(user))
+        task_keys.append("downloads")
+
+    if fetch_radarr:
         tasks.extend([radarr.get_queue(), radarr.get_user_tag_ids(username)])
         task_keys.extend(["radarr_queue", "radarr_user_tags"])
-    if sonarr.configured:
+    if fetch_sonarr:
         tasks.extend([sonarr.get_queue(), sonarr.get_user_tag_ids(username)])
         task_keys.extend(["sonarr_queue", "sonarr_user_tags"])
 
     tasks.append(build_availability_index())
     task_keys.append("availability")
 
-    if plex_token:
+    if fetch_watchlist:
         tasks.append(plex_discover.get_watchlist(plex_token))
         task_keys.append("watchlist")
 
-    if pulsarr.configured:
+    if fetch_quota:
         tasks.append(_fetch_pulsarr_quota())
         task_keys.append("quota")
 
@@ -763,12 +989,24 @@ async def get_my_requests(
         for dl in active_downloads:
             dl_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or ""
             dl_lookup_title = dl.get("base_title") or _strip_episode_suffix(dl_name) or dl_name
+            norm_dl = _normalize_title(dl_name)
+            norm_lookup = _normalize_title(dl_lookup_title)
+            if (norm_dl and norm_dl in all_audit_titles) or (
+                norm_lookup and norm_lookup in all_audit_titles
+            ):
+                continue
             if dl_lookup_title:
                 dl_lookup_titles.append(dl_lookup_title)
 
     warm_candidates = [a.title for a in audit_records]
     if effective_offset == 0:
-        warm_candidates += dl_lookup_titles + [w.get("title") or "" for w in watchlist_items]
+        wl_warm_titles = [
+            w.get("title") or ""
+            for w in watchlist_items
+            if _normalize_title(w.get("title") or "") not in all_audit_titles
+            and str(w.get("rating_key") or "").strip() not in all_audit_external_ids
+        ]
+        warm_candidates += dl_lookup_titles + wl_warm_titles
 
     await warm_plex_lookups(
         [
@@ -781,9 +1019,6 @@ async def get_my_requests(
     items: list[dict[str, Any]] = []
     processed_titles: set[str] = set()
     seen_audit_keys: set[str] = set()
-
-    # Index active downloads by title
-    unmatched_dls = list(active_downloads)
 
     # Index user-owned queue records
     user_radarr_queue = []
@@ -801,6 +1036,11 @@ async def get_my_requests(
             user_sonarr_queue.append(s)
 
     watchlist_index = _WatchlistIndex(watchlist_items)
+    download_index = _DownloadIndex(active_downloads)
+    queue_index = _QueueIndex(user_radarr_queue, user_sonarr_queue)
+    pending_index = _PendingItemIndex(
+        limit_summary.get("pending_items") if isinstance(limit_summary, dict) else None
+    )
 
     # Process RequestAudit records first
     completed_audit_ids: list[int] = []
@@ -887,12 +1127,7 @@ async def get_my_requests(
                         completed_audit_ids.append(audit.id)
             else:
                 # Check active downloads first (especially for partial TV shows)
-                for dl in unmatched_dls:
-                    dl_raw_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or ""
-                    dl_match_name = dl.get("base_title") or _strip_episode_suffix(dl_raw_name) or dl_raw_name
-                    if _matches_title(audit.title, dl_match_name):
-                        matched_dl = dl
-                        break
+                matched_dl = download_index.pop_match(audit.title)
 
                 if matched_dl:
                     status_val = "stuck" if matched_dl.get("stuck") else "downloading"
@@ -900,8 +1135,6 @@ async def get_my_requests(
                     speed_val = matched_dl.get("download_speed_human")
                     eta_val = matched_dl.get("eta_human")
                     stuck_source = matched_dl
-                    if matched_dl in unmatched_dls:
-                        unmatched_dls.remove(matched_dl)
                 else:
                     # Check Radarr / Sonarr queue
                     matched_queue = _match_queue_record(
@@ -909,6 +1142,7 @@ async def get_my_requests(
                         audit.media_type,
                         user_radarr_queue,
                         user_sonarr_queue,
+                        queue_index=queue_index,
                     )
 
                     if matched_queue:
@@ -974,6 +1208,7 @@ async def get_my_requests(
             media_type=req_media_type,
             rating_key=item_rk,
             limit_summary=limit_summary,
+            pending_index=pending_index,
         )
 
         items.append(
@@ -1031,16 +1266,23 @@ async def get_my_requests(
                     pass
 
     if effective_offset == 0:
+        # Include all historical audit titles so synthetic page-1 items never
+        # duplicate titles that live on older pages.
+        processed_titles.update(all_audit_titles)
+
         # Add active downloads that weren't in audit records
-        for dl in unmatched_dls:
+        for dl in download_index.remaining():
             dl_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or "Unknown"
             dl_media_type = dl.get("media_type") or ("movie" if " - S" not in dl_name else "show")
             dl_lookup_title = dl.get("base_title") or _strip_episode_suffix(dl_name) or dl_name
             norm = _normalize_title(dl_name)
-            if norm in processed_titles:
-                continue
-            processed_titles.add(norm)
             norm_lookup = _normalize_title(dl_lookup_title)
+            if (norm and norm in processed_titles) or (
+                norm_lookup and norm_lookup in all_audit_titles
+            ):
+                continue
+            if norm:
+                processed_titles.add(norm)
             if norm_lookup:
                 processed_titles.add(norm_lookup)
             dl_year = dl.get("year")
@@ -1082,7 +1324,12 @@ async def get_my_requests(
 
             items.append(
                 {
-                    "id": f"dl-{dl.get('hash', 'unknown')}",
+                    "id": _synthetic_download_id(
+                        dl,
+                        dl_name=dl_name,
+                        dl_media_type=dl_media_type,
+                        dl_season=dl_season,
+                    ),
                     "audit_id": None,
                     "title": dl_name,
                     "year": dl_year,
@@ -1109,10 +1356,14 @@ async def get_my_requests(
         # Add remaining watchlist items not yet captured
         for wl in watchlist_items:
             wl_title = wl.get("title") or ""
+            wl_rk = str(wl.get("rating_key") or "").strip()
             norm = _normalize_title(wl_title)
-            if norm in processed_titles:
+            if (norm and norm in processed_titles) or (
+                wl_rk and wl_rk in all_audit_external_ids
+            ):
                 continue
-            processed_titles.add(norm)
+            if norm:
+                processed_titles.add(norm)
 
             wl_year = wl.get("year")
             wl_type = wl.get("media_type") or "movie"
@@ -1154,6 +1405,7 @@ async def get_my_requests(
                 wl_type,
                 user_radarr_queue,
                 user_sonarr_queue,
+                queue_index=queue_index,
             )
             wl_stuck_info: dict[str, Any] | None = None
             wl_eta: str | None = None
@@ -1184,6 +1436,7 @@ async def get_my_requests(
                 media_type=wl_type,
                 rating_key=wl.get("rating_key"),
                 limit_summary=limit_summary,
+                pending_index=pending_index,
             )
 
             items.append(

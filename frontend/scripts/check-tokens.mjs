@@ -38,18 +38,10 @@ function isMockupExempt(relPath) {
 /**
  * Documented line-level exemptions per DESIGN.md:
  * 1. BrandMark SVG gradient stops in Layout.tsx
- * 2. Decorative media card glow gradients in Chat.tsx
  */
 export function isLineHexExempt(relPath, line) {
   const posix = toPosix(relPath);
   if (posix === "src/components/Layout.tsx" && /<stop\b[^>]*stopColor="/.test(line)) {
-    return true;
-  }
-  if (
-    posix === "src/pages/Chat.tsx" &&
-    (/bg-\[#c7743f\]\s+opacity-60\s+blur-\[10px\]/.test(line) ||
-      /from-\[#5a3a2a\]\s+to-\[#2a1c16\]\s+text-\[#f0b58a\]/.test(line))
-  ) {
     return true;
   }
   return false;

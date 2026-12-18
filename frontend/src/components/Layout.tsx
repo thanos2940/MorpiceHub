@@ -332,7 +332,8 @@ export default function Layout({ children }: { children: ReactNode }) {
                       <CountBadge
                         count={badges[to]}
                         label={t("subtitles.tabBadge", { count: badges[to] })}
-                        className="absolute -right-2.5 -top-1.5"
+                        compact
+                        className="absolute -right-2 -top-1"
                       />
                     )}
                   </span>
@@ -348,17 +349,20 @@ export default function Layout({ children }: { children: ReactNode }) {
               data-active={accountActive}
               aria-current={accountActive ? "page" : undefined}
             >
-              <span className="relative tab-icon flex items-center justify-center">
-                <Avatar
-                  user={user}
-                  size={24}
-                  className={accountActive ? "ring-2 !ring-accent-text" : ""}
-                />
+              <span className="relative">
+                <span className="tab-icon flex items-center justify-center">
+                  <Avatar
+                    user={user}
+                    size={20}
+                    className={accountActive ? "ring-[1.5px] !ring-accent-text" : ""}
+                  />
+                </span>
                 {isAdmin && adminAttentionCount > 0 && (
                   <CountBadge
                     count={adminAttentionCount}
                     label={t("admin.tabBadge", { count: adminAttentionCount })}
-                    className="absolute -right-2.5 -top-1.5"
+                    compact
+                    className="absolute -right-2 -top-1"
                   />
                 )}
               </span>
@@ -372,12 +376,30 @@ export default function Layout({ children }: { children: ReactNode }) {
 }
 
 /** A small count on a tab, like an app-icon badge. */
-function CountBadge({ count, label, className = "" }: { count: number; label: string; className?: string }) {
+export function CountBadge({
+  count,
+  label,
+  compact = false,
+  className = "",
+}: {
+  count: number;
+  label: string;
+  compact?: boolean;
+  className?: string;
+}) {
   return (
     <span
       role="status"
       aria-label={label}
-      className={`flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-accent px-1 text-[11px] font-bold leading-none tabular-nums text-accent-on shadow-[0_0_0_2px_rgb(23_21_20)] animate-scale-in ${className}`}
+      className={[
+        "flex items-center justify-center rounded-full bg-accent px-1 font-bold leading-none tabular-nums text-accent-on animate-scale-in",
+        compact
+          ? "h-4 min-w-[16px] text-[10px] shadow-[0_0_0_1.5px_var(--color-surface-pill)]"
+          : "h-[18px] min-w-[18px] text-[11px] shadow-[0_0_0_2px_var(--color-surface-pill)]",
+        className,
+      ]
+        .filter(Boolean)
+        .join(" ")}
     >
       {count > 9 ? "9+" : count}
     </span>
@@ -438,12 +460,12 @@ export function useUnseenSubtitles(signedIn: boolean, section: string): number {
 
 /**
  * Open escalations and pending Pulsarr approvals needing owner action.
- * Polls via `usePolling` off `/admin` (slowing down when idle), pauses polling
- * while on `/admin` where `Admin.tsx` owns overview refreshes, and stays
- * synchronized whenever `api.adminOverview()` updates from any page.
+ * Polls via `usePolling` while away from `/admin` (slowing down when idle),
+ * pauses on `/admin` where `AdminPage` owns the 60s overview timer, and stays
+ * synchronized via cache subscription whenever `api.adminOverview()` updates
+ * from any page.
  */
-export function useAdminAttentionCount(enabled: boolean, section?: string): number {
-  const onAdmin = section === "admin";
+export function useAdminAttentionCount(enabled: boolean, section = ""): number {
   const [count, setCount] = useState(() => {
     if (!enabled) return 0;
     const cached = peekApiCache<AdminOverview>("/admin/overview");
@@ -475,7 +497,7 @@ export function useAdminAttentionCount(enabled: boolean, section?: string): numb
     activeMs: BADGE_POLL_MS,
     idleMs: BADGE_IDLE_POLL_MS,
     isActive: count > 0,
-    enabled: enabled && !onAdmin,
+    enabled: enabled && section !== "admin",
   });
 
   return enabled ? count : 0;

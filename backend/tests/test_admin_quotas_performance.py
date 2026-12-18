@@ -11,13 +11,14 @@ from sqlmodel import Session, select
 
 from app.agent import handlers
 from app.agent.handlers import ToolContext
+from app.integrations.base import CircuitBreakerOpenError, ServiceMaintenanceError
 from app.integrations.pulsarr import (
     _BULK_FALLBACK_CONCURRENCY,
     IntegrationError,
     pulsarr,
 )
 from app.models import Role, User
-from app.routers.admin import _MISSING_HELD_CONCURRENCY, admin_quotas
+from app.routers.admin import admin_quotas
 from app.services import admin_ops
 
 
@@ -139,24 +140,57 @@ async def test_bulk_quota_inflight_deduplication_across_concurrent_callers(
 async def test_bulk_quota_does_not_cache_unconfigured_or_empty_failures(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Unconfigured client and all-failed fallbacks must not poison the TTL cache."""
+    """Outages fail fast without fallback or caching; 404 fallback raises and does not cache all-failed results."""
     # 1. Unconfigured returns {} without caching.
     monkeypatch.setattr(pulsarr, "base_url", None)
     monkeypatch.setattr(pulsarr, "api_key", None)
     assert await pulsarr.get_bulk_quota_status(["1", "2"]) == {}
 
-    # 2. Configure client, then simulate bulk failure + all per-user failures.
+    # 2. Configure client; 503, CircuitBreakerOpenError, and ServiceMaintenanceError
+    # must raise immediately with zero per-user fallback calls and without caching.
     _enable_pulsarr(monkeypatch)
+    fallback_calls = 0
+
+    async def unexpected_fallback(uid: str, include_watchlist: bool = True) -> dict[str, Any]:
+        nonlocal fallback_calls
+        fallback_calls += 1
+        return {}
+
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", unexpected_fallback)
+
+    for exc in (
+        IntegrationError("pulsarr", "bulk unavailable", status_code=503),
+        CircuitBreakerOpenError("pulsarr", retry_after=30),
+        ServiceMaintenanceError("pulsarr"),
+    ):
+        post_calls = 0
+
+        async def failing_outage_post(path: str, _exc: Exception = exc, **_kwargs: Any) -> Any:
+            nonlocal post_calls
+            post_calls += 1
+            raise _exc
+
+        monkeypatch.setattr(pulsarr, "post", failing_outage_post)
+
+        with pytest.raises(type(exc)):
+            await pulsarr.get_bulk_quota_status(["1", "2"])
+        with pytest.raises(type(exc)):
+            await pulsarr.get_bulk_quota_status(["1", "2"])
+
+        assert post_calls == 2  # Not cached on failure
+        assert fallback_calls == 0
+
+    # 3. 404 triggers per-user fallback; when every user fails, raises first error without caching.
     attempts = 0
 
-    async def failing_post(path: str, **_kwargs: Any) -> Any:
-        raise IntegrationError("pulsarr", "bulk unavailable", status_code=503)
+    async def missing_bulk_post(path: str, **_kwargs: Any) -> Any:
+        raise IntegrationError("pulsarr", "bulk endpoint not found", status_code=404)
 
     async def flaky_summary(uid: str, include_watchlist: bool = True) -> dict[str, Any]:
         nonlocal attempts
         attempts += 1
         if attempts <= 2:
-            raise RuntimeError("transient failure")
+            raise IntegrationError("pulsarr", "HTTP 503: transient failure", status_code=503)
         return {
             "movie": {"used": 1, "limit": 5, "exceeded": False, "pending_held": 0},
             "show": None,
@@ -167,17 +201,93 @@ async def test_bulk_quota_does_not_cache_unconfigured_or_empty_failures(
             "watchlist_items": [],
         }
 
-    monkeypatch.setattr(pulsarr, "post", failing_post)
+    monkeypatch.setattr(pulsarr, "post", missing_bulk_post)
     monkeypatch.setattr(pulsarr, "get_user_limit_summary", flaky_summary)
 
-    # First call: both users raise -> returns {} and does NOT cache.
-    assert await pulsarr.get_bulk_quota_status(["1", "2"]) == {}
+    # First call: both users raise -> raises IntegrationError and does NOT cache.
+    with pytest.raises(IntegrationError) as exc_info:
+        await pulsarr.get_bulk_quota_status(["1", "2"])
+    assert exc_info.value.status_code == 503
     assert attempts == 2
 
     # Second call: retries instead of serving a cached empty dict.
     recovered = await pulsarr.get_bulk_quota_status(["1", "2"])
     assert set(recovered.keys()) == {"1", "2"}
     assert attempts == 4
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_user_limit_summary_raises_on_total_failure_and_keeps_partial_and_404(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """get_user_limit_summary raises when all sub-calls fail, but preserves partial success and 404s."""
+    _enable_pulsarr(monkeypatch)
+
+    # 1. Total failure with include_watchlist=True raises.
+    respx.get(
+        "http://pulsarr.test:3003/v1/quota/users/10/status",
+        params={"contentType": "movie"},
+    ).respond(status_code=503, text="service unavailable")
+    respx.get(
+        "http://pulsarr.test:3003/v1/quota/users/10/status",
+        params={"contentType": "show"},
+    ).respond(status_code=503, text="service unavailable")
+    respx.get("http://pulsarr.test:3003/v1/quota/users/10/pending-held-count").respond(
+        status_code=503, text="service unavailable"
+    )
+    respx.get("http://pulsarr.test:3003/v1/users/10/watchlist").respond(
+        status_code=503, text="service unavailable"
+    )
+
+    with pytest.raises(IntegrationError) as exc_info:
+        await pulsarr.get_user_limit_summary("10", include_watchlist=True)
+    assert exc_info.value.status_code == 503
+
+    # 2. Total failure with include_watchlist=False also raises (does not treat skipped watchlist as success).
+    pulsarr.breaker.reset()
+    with pytest.raises(IntegrationError) as exc_info_no_wl:
+        await pulsarr.get_user_limit_summary("10", include_watchlist=False)
+    assert exc_info_no_wl.value.status_code == 503
+
+    # 3. Partial failure (movie quota succeeds, others fail) still returns summary.
+    pulsarr.breaker.reset()
+    respx.get(
+        "http://pulsarr.test:3003/v1/quota/users/11/status",
+        params={"contentType": "movie"},
+    ).respond(json={"quotaStatus": {"quotaLimit": 5, "currentUsage": 2, "exceeded": False}})
+    respx.get(
+        "http://pulsarr.test:3003/v1/quota/users/11/status",
+        params={"contentType": "show"},
+    ).respond(status_code=503)
+    respx.get("http://pulsarr.test:3003/v1/quota/users/11/pending-held-count").respond(
+        status_code=503
+    )
+    respx.get("http://pulsarr.test:3003/v1/users/11/watchlist").respond(status_code=503)
+
+    partial = await pulsarr.get_user_limit_summary("11", include_watchlist=True)
+    assert partial["movie"]["used"] == 2
+    assert partial["show"] is None
+
+    # 4. All 404s (no quota configured) return valid empty-quota dict without raising.
+    pulsarr.breaker.reset()
+    respx.get(
+        "http://pulsarr.test:3003/v1/quota/users/12/status",
+        params={"contentType": "movie"},
+    ).respond(status_code=404)
+    respx.get(
+        "http://pulsarr.test:3003/v1/quota/users/12/status",
+        params={"contentType": "show"},
+    ).respond(status_code=404)
+    respx.get("http://pulsarr.test:3003/v1/quota/users/12/pending-held-count").respond(
+        status_code=404
+    )
+    respx.get("http://pulsarr.test:3003/v1/users/12/watchlist").respond(status_code=404)
+
+    empty_ok = await pulsarr.get_user_limit_summary("12", include_watchlist=True)
+    assert empty_ok["movie"] is None
+    assert empty_ok["show"] is None
+    assert empty_ok["any_exceeded"] is False
 
 
 @pytest.mark.asyncio
@@ -280,7 +390,7 @@ async def test_admin_quotas_missing_held_pids_bounded_by_semaphore(
     db: Session,
     owner: User,
 ):
-    """admin_quotas caps concurrent get_pending_held_count calls at _MISSING_HELD_CONCURRENCY."""
+    """admin_quotas caps concurrent get_pending_held_count calls at admin_ops.MISSING_HELD_CONCURRENCY."""
     _enable_pulsarr(monkeypatch)
     owner.pulsarr_user_id = "999"
     db.add(owner)
@@ -313,7 +423,7 @@ async def test_admin_quotas_missing_held_pids_bounded_by_semaphore(
 
     assert result["configured"] is True
     assert calls == 31  # 30 seeded users + owner
-    assert peak_in_flight <= _MISSING_HELD_CONCURRENCY
+    assert peak_in_flight <= admin_ops.MISSING_HELD_CONCURRENCY
     assert peak_in_flight >= 2  # confirms concurrent execution up to semaphore bound
     for entry in result["users"]:
         assert entry["pending_held"] == {"movie": 1, "show": 2}
@@ -390,7 +500,7 @@ async def test_admin_quotas_releases_sqlite_session_before_upstream_awaits_and_p
     monkeypatch.setattr(pulsarr, "get_bulk_quota_status", fake_bulk)
     monkeypatch.setattr(pulsarr, "get_pending_held_count", fake_held)
 
-    res = await admin_quotas(owner, db)
+    res = await admin_quotas(owner)
 
     assert active_sessions == 0
     assert sessions_seen_during_upstream == {

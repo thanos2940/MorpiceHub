@@ -1,8 +1,9 @@
-import { useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
 
 import { haptic } from "../utils/haptics";
 
 const ACTION_WIDTH = 96;
+const HIDE_FALLBACK_MS = 400;
 
 /**
  * A list row that slides left to reveal one destructive action, as in Mail
@@ -27,18 +28,38 @@ export function SwipeRow({
 }) {
   const contentRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
+  const [actionVisible, setActionVisible] = useState(false);
+  const hideTimer = useRef<number | null>(null);
   const drag = useRef<{ x: number; y: number; base: number; active: boolean; dx: number } | null>(
     null,
   );
   const suppressClick = useRef(false);
 
+  const clearHideTimer = () => {
+    if (hideTimer.current !== null) {
+      window.clearTimeout(hideTimer.current);
+      hideTimer.current = null;
+    }
+  };
+
+  useEffect(() => clearHideTimer, []);
+
   const settle = (toOpen: boolean) => {
+    clearHideTimer();
     const el = contentRef.current;
     if (el) {
       el.style.transition = "transform 0.35s cubic-bezier(0.32, 0.72, 0, 1)";
       el.style.transform = toOpen ? `translate3d(${-ACTION_WIDTH}px, 0, 0)` : "";
     }
     setOpen(toOpen);
+    if (toOpen) {
+      setActionVisible(true);
+    } else {
+      hideTimer.current = window.setTimeout(() => {
+        hideTimer.current = null;
+        setActionVisible(false);
+      }, HIDE_FALLBACK_MS);
+    }
   };
 
   const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
@@ -65,6 +86,8 @@ export function SwipeRow({
       }
       if (Math.abs(mx) < 8) return;
       d.active = true;
+      clearHideTimer();
+      setActionVisible(true);
       try {
         event.currentTarget.setPointerCapture(event.pointerId);
       } catch {
@@ -89,6 +112,8 @@ export function SwipeRow({
     settle(toOpen);
   };
 
+  const showAction = open || actionVisible;
+
   return (
     <div className="relative overflow-hidden">
       <button
@@ -99,7 +124,7 @@ export function SwipeRow({
         }}
         tabIndex={-1}
         aria-hidden="true"
-        className="absolute inset-y-0 right-0 flex items-center justify-center bg-danger text-subhead font-semibold text-danger-on"
+        className={`absolute inset-y-0 right-0 flex items-center justify-center bg-danger text-subhead font-semibold text-danger-on${showAction ? "" : " invisible pointer-events-none"}`}
         style={{ width: ACTION_WIDTH }}
       >
         {actionLabel}
@@ -110,6 +135,13 @@ export function SwipeRow({
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
         onPointerCancel={onPointerUp}
+        onTransitionEnd={(event) => {
+          if (event.target !== event.currentTarget || event.propertyName !== "transform") return;
+          if (!open && !drag.current?.active) {
+            clearHideTimer();
+            setActionVisible(false);
+          }
+        }}
         onClickCapture={(event) => {
           // A drag must not also count as a tap, and a tap on an open row
           // only closes it.

@@ -285,10 +285,22 @@ test("memoization and indexing regressions are guarded in Requests.tsx, Subtitle
   assert.ok(subSrc.includes("onCancel={handleCancelRequest}"), "Must pass stable handleCancelRequest to RequestCard");
 
   // Admin.tsx guards
+  assert.match(adminSrc, /const \[initialCache\] = useState\(\(\) => \(\{[\s\S]*?peekApiCache/);
+  assert.ok(!adminSrc.includes("const cachedOverview = peekApiCache"), "Must not call peekApiCache unconditionally in AdminPage render body");
+  assert.match(adminSrc, /const \{\s*degradedKeys,\s*degradedNames,\s*approvalsDegraded,\s*downloadsDegraded,\s*streamsDegraded,?\s*\} = useMemo\(/);
+  assert.match(adminSrc, /const \{ sectionGroups, tabs, tabIndexByKey \} = useMemo\(/);
   assert.match(adminSrc, /const \{ openEscalationsCount, resolvedEscalationsCount \} = useMemo\(/);
   assert.match(adminSrc, /const filteredEscalations = useMemo\(/);
   assert.match(adminSrc, /const EscalationCard = memo\(function EscalationCard/);
+  assert.match(adminSrc, /const ApprovalCard = memo\(function ApprovalCard/);
+  assert.match(adminSrc, /const UserInviteForm = memo\(function UserInviteForm/);
+  assert.match(adminSrc, /const UserRow = memo\(function UserRow/);
+  assert.ok(!adminSrc.includes("setApprovalNotes"), "Approval note state must be isolated inside ApprovalCard");
   assert.ok(adminSrc.includes("onReplyChange={handleReplyChange}"), "Must pass stable handleReplyChange to EscalationCard");
   assert.ok(adminSrc.includes("onUpdateStatus={handleUpdateEscalation}"), "Must pass stable handleUpdateEscalation to EscalationCard");
+  assert.ok(adminSrc.includes("onApprove={handleApproveItem}"), "Must pass stable handleApproveItem to ApprovalCard");
+  assert.ok(adminSrc.includes("onRequestReject={handleRequestRejectApproval}"), "Must pass stable handleRequestRejectApproval to ApprovalCard");
+  assert.ok(adminSrc.includes("onToggleLibrary={toggleLibrary}"), "Must pass stable toggleLibrary to UserInviteForm");
+  assert.ok(adminSrc.includes("onToggleCanRequest={handleToggleCanRequest}"), "Must pass stable handleToggleCanRequest to UserRow");
   assert.ok(!adminSrc.includes("[replies, t, loadOverview]"), "updateEscalation must not depend on replies state");
 });

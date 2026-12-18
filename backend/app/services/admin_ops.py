@@ -154,7 +154,6 @@ def _count_escalations(session: Session) -> tuple[int, int]:
 
 
 async def get_server_health(
-    admin: User,
     session: Session | None,
     *,
     include_activity: bool = False,
@@ -167,7 +166,6 @@ async def get_server_health(
     endpoint, stuck downloads via the lightweight counter. With ``session``
     None, a short-lived session is used so none is held across upstream calls.
     """
-    del admin  # kept for call-site compatibility; the counters are not per-user
     if session is None:
         with Session(engine) as db:
             open_escalations, unresolved_escalations = _count_escalations(db)
@@ -385,6 +383,52 @@ async def get_pulsarr_approvals(
 
     stats = stats_res if isinstance(stats_res, dict) else {}
     return {"configured": True, "approvals": approvals_res or [], "stats": stats}
+
+
+async def review_pulsarr_approval(
+    request_id: str,
+    decision: Literal["approve", "reject"],
+    *,
+    notes: str | None = None,
+) -> dict[str, Any]:
+    """Approve or reject a held Pulsarr request."""
+    if not pulsarr.configured:
+        raise AdminOpsError(
+            "bad_request",
+            "Pulsarr is not configured",
+            error_code="pulsarr_not_configured",
+        )
+
+    clean_request_id = str(request_id or "").strip()
+    norm_decision = str(decision or "").strip().lower()
+    if not clean_request_id or norm_decision not in {"approve", "reject"}:
+        raise AdminOpsError(
+            "bad_request",
+            "Invalid approval payload",
+            error_code="invalid_approval_payload",
+        )
+
+    clean_notes = (notes or "").strip() or None
+    try:
+        if norm_decision == "approve":
+            return await pulsarr.approve_request(clean_request_id, notes=clean_notes)
+        return await pulsarr.reject_request(clean_request_id, notes=clean_notes)
+    except IntegrationError as exc:
+        if exc.status_code == 404:
+            raise AdminOpsError(
+                "not_found",
+                str(exc),
+                public_message=exc.public_message,
+                cause=exc,
+                error_code="approval_not_found",
+            ) from exc
+        raise AdminOpsError(
+            "upstream",
+            str(exc),
+            public_message=exc.public_message,
+            cause=exc,
+            error_code="approval_action_failed",
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -995,15 +1039,13 @@ async def revert_subtitle_timing(
 MISSING_HELD_CONCURRENCY = 6
 
 
-async def get_quotas(session: Session | None = None) -> dict[str, Any]:
+async def get_quotas() -> dict[str, Any]:
     """Per-user Pulsarr quota meters and pending-held counts across registered users.
 
     Users are snapshotted in a short-lived session and any newly discovered
     Pulsarr ids are written back in another, so no SQLite session is held open
-    across the Pulsarr calls. ``session`` is accepted for call-site
-    compatibility and not used.
+    across the Pulsarr calls.
     """
-    del session
     with Session(engine, expire_on_commit=False) as db:
         db_users = list(db.exec(select(User).order_by(col(User.username))).all())
 
@@ -1035,7 +1077,27 @@ async def get_quotas(session: Session | None = None) -> dict[str, Any]:
             "degraded": {},
         }
 
+    if is_service_in_maintenance("pulsarr"):
+        return {
+            "configured": True,
+            "maintenance": True,
+            "users": [
+                {
+                    "user_id": u["id"],
+                    "username": u["username"],
+                    "role": u["role"],
+                    "pulsarr_user_id": str(u["pulsarr_user_id"]) if u["pulsarr_user_id"] else None,
+                    "can_request": u["can_request"],
+                    "quota": None,
+                    "pending_held": {"movie": 0, "show": 0},
+                }
+                for u in user_snapshots
+            ],
+            "degraded": {},
+        }
+
     degraded: dict[str, str] = {}
+    pulsarr_in_maintenance = False
 
     # Lazily map any unmapped Hub users in a single list_users() call.
     unmapped = [u for u in user_snapshots if not u["pulsarr_user_id"]]
@@ -1072,6 +1134,9 @@ async def get_quotas(session: Session | None = None) -> dict[str, Any]:
                             db_user.pulsarr_user_id = matched_id
                             db.add(db_user)
                     db.commit()
+        except ServiceMaintenanceError:
+            pulsarr_in_maintenance = True
+            log.debug("Admin quotas skipped Pulsarr user mapping (maintenance mode)")
         except Exception as exc:  # noqa: BLE001
             sanitized = sanitize_error_message(exc)
             log.warning("Could not refresh Pulsarr user mappings: %s", sanitized)
@@ -1080,9 +1145,13 @@ async def get_quotas(session: Session | None = None) -> dict[str, Any]:
     pids = [str(u["pulsarr_user_id"]) for u in user_snapshots if u["pulsarr_user_id"]]
     bulk_map: dict[str, dict[str, Any]] = {}
     bulk_failed = False
-    if pids:
+    if pids and not pulsarr_in_maintenance:
         try:
             bulk_map = await pulsarr.get_bulk_quota_status(pids)
+        except ServiceMaintenanceError:
+            pulsarr_in_maintenance = True
+            bulk_failed = True
+            log.debug("Admin quotas skipped bulk quota fetch (Pulsarr in maintenance mode)")
         except Exception as exc:  # noqa: BLE001
             bulk_failed = True
             sanitized = sanitize_error_message(exc)
@@ -1092,7 +1161,7 @@ async def get_quotas(session: Session | None = None) -> dict[str, Any]:
     # Ensure pending_held counts exist even when the bulk endpoint returned raw status only,
     # but short-circuit per-user fallback calls if the bulk Pulsarr fetch already failed.
     held_by_pid: dict[str, dict[str, int]] = {}
-    if not bulk_failed:
+    if not bulk_failed and not pulsarr_in_maintenance:
         missing_held_pids = [
             pid
             for pid in pids
@@ -1122,6 +1191,12 @@ async def get_quotas(session: Session | None = None) -> dict[str, Any]:
                         "movie": int(hres.get("movie") or 0),
                         "show": int(hres.get("show") or 0),
                     }
+                elif isinstance(hres, ServiceMaintenanceError):
+                    pulsarr_in_maintenance = True
+                    log.debug(
+                        "Pending held count skipped for Pulsarr user %s (maintenance mode)",
+                        pid,
+                    )
                 elif isinstance(hres, Exception):
                     sanitized = sanitize_error_message(hres)
                     log.warning("Pending held count failed for Pulsarr user %s: %s", pid, sanitized)
@@ -1156,7 +1231,10 @@ async def get_quotas(session: Session | None = None) -> dict[str, Any]:
                 "pending_held": held,
             }
         )
-    return {"configured": True, "users": items, "degraded": degraded}
+    response: dict[str, Any] = {"configured": True, "users": items, "degraded": degraded}
+    if pulsarr_in_maintenance:
+        response["maintenance"] = True
+    return response
 
 
 # ---------------------------------------------------------------------------

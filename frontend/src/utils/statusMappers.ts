@@ -34,7 +34,7 @@ export type ResolvedTelemetryState = TelemetryState | "unreachable";
  * preserving backward compatibility with payloads that omit `telemetry_state`.
  */
 export function resolveTelemetryState(
-  load: Pick<ServerLoad, "available" | "is_online" | "load" | "telemetry_state"> | null | undefined,
+  load: Pick<ServerLoad, "available" | "is_online" | "load" | "maintenance" | "telemetry_state"> | null | undefined,
   hubUnreachable: boolean,
 ): ResolvedTelemetryState {
   if (hubUnreachable) return "unreachable";
@@ -42,11 +42,15 @@ export function resolveTelemetryState(
   if (
     explicit === "online" ||
     explicit === "degraded" ||
+    explicit === "maintenance" ||
     explicit === "offline" ||
     explicit === "unconfigured" ||
     explicit === "error"
   ) {
     return explicit;
+  }
+  if (load?.maintenance) {
+    return "maintenance";
   }
   if (!load || load.available === false || load.is_online === false) {
     return "offline";
@@ -61,12 +65,13 @@ export function resolveTelemetryState(
 export function resolveArrServiceState(
   arrHealth: ArrHealthSummary | null | undefined,
   service: "radarr" | "sonarr",
-  integrations?: Record<string, { configured: boolean; reachable: boolean }>,
+  integrations?: Record<string, { configured: boolean; reachable: boolean; maintenance?: boolean }>,
 ): ArrServiceState {
   const explicit = arrHealth?.status?.[service];
   if (
     explicit === "healthy" ||
     explicit === "warnings" ||
+    explicit === "maintenance" ||
     explicit === "unconfigured" ||
     explicit === "error"
   ) {
@@ -78,6 +83,9 @@ export function resolveArrServiceState(
   const probe = integrations?.[service];
   if (probe && !probe.configured) {
     return "unconfigured";
+  }
+  if (probe?.maintenance) {
+    return "maintenance";
   }
   const warnings = arrHealth?.[service] ?? [];
   if (warnings.length > 0) {
@@ -119,28 +127,6 @@ export function localizeDownloadState(
       return t("status.stateError");
     default:
       return t("status.stateUnknown");
-  }
-}
-
-/**
- * Map a raw Plex/Tautulli playback session state to plain-language localized copy.
- */
-export function localizeSessionState(
-  rawState: string | null | undefined,
-  t: TFunction,
-): string {
-  const normalized = (rawState || "").trim().toLowerCase();
-  switch (normalized) {
-    case "playing":
-      return t("status.sessionState.playing");
-    case "paused":
-      return t("status.sessionState.paused");
-    case "buffering":
-      return t("status.sessionState.buffering");
-    case "stopped":
-      return t("status.sessionState.stopped");
-    default:
-      return t("status.sessionState.unknown");
   }
 }
 

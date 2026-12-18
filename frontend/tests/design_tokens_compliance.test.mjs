@@ -92,4 +92,71 @@ test("check-tokens scanner catches non-exempt hex literals, legacy color scales,
     isLineHexExempt("src/components/Layout.tsx", '<span className="bg-[#141211]" />'),
     false,
   );
+  assert.equal(
+    isLineHexExempt(
+      "src/pages/Chat.tsx",
+      '<span className="absolute inset-x-0.5 bottom-0 top-2 rounded-lg bg-[#c7743f] opacity-60 blur-[10px]" />',
+    ),
+    false,
+    "Former Chat.tsx StatusCard hex exemption must stay removed",
+  );
+  assert.equal(
+    isLineHexExempt(
+      "src/pages/Chat.tsx",
+      '<span className="bg-gradient-to-br from-[#5a3a2a] to-[#2a1c16] text-[#f0b58a]" />',
+    ),
+    false,
+    "Former Chat.tsx StatusCard gradient hex exemption must stay removed",
+  );
+});
+
+test("tinted danger surfaces across Admin, Chat, Guides, and Toast use text-danger-text", () => {
+  const adminSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Admin.tsx"), "utf8");
+  const chatSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Chat.tsx"), "utf8");
+  const guidesSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Guides.tsx"), "utf8");
+  const toastSrc = fs.readFileSync(path.join(frontendDir, "src/components/Toast.tsx"), "utf8");
+
+  // Admin.tsx: sidebar danger badge, invite error feedback, integration probe error
+  assert.match(adminSrc, /"bg-danger\/\[0\.15\] text-danger-text"/);
+  assert.match(adminSrc, /"bg-danger\/\[0\.12\] text-danger-text"/);
+  assert.match(adminSrc, /"border-danger\/25 bg-danger\/\[0\.09\] text-danger-text"/);
+  assert.doesNotMatch(adminSrc, /bg-danger\/\[0\.(?:09|12|15)\][^"]*text-danger(?!-text)\b/);
+
+  // Chat.tsx: image attachment error banner and its close button
+  assert.match(chatSrc, /bg-danger\/\[0\.12\] px-3\.5 py-2 text-footnote text-danger-text/);
+  assert.match(chatSrc, /rounded-full text-danger-text hover:bg-danger\/\[0\.14\]/);
+
+  // Guides.tsx: Watch Out callout icon and label inside bg-danger/[0.1]
+  assert.match(
+    guidesSrc,
+    /bg-danger\/\[0\.1\] p-4 animate-fade-down">\s*<AlertIcon className="[^"]*text-danger-text" \/>[\s\S]*?<span className="font-semibold text-danger-text">\{t\("guides\.watchOut"\)\}/,
+  );
+
+  // Toast.tsx: diagnostics header inside bg-danger/[0.1]
+  assert.match(
+    toastSrc,
+    /bg-danger\/\[0\.1\] px-3 py-2">\s*<div className="[^"]*text-danger-text">/,
+  );
+});
+
+test("Admin Quotas degraded banner and Toast Undo buttons enforce 44px tap targets and press feedback", () => {
+  const adminSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Admin.tsx"), "utf8");
+  const toastSrc = fs.readFileSync(path.join(frontendDir, "src/components/Toast.tsx"), "utf8");
+
+  assert.match(
+    adminSrc,
+    /onClick=\{\(\) => void loadTab\("quotas", true\)\}\s+className="[^"]*\bhit-44\b[^"]*transition-\[transform,background-color\][^"]*active:scale-\[0\.98\]"/,
+    "Admin Quotas Retry button must include hit-44, transform transition, and active:scale-[0.98]",
+  );
+  assert.match(
+    adminSrc,
+    /onClick=\{\(\) => selectTab\("integrations"\)\}\s+className="[^"]*\bhit-44\b[^"]*transition-\[transform,background-color\][^"]*active:scale-\[0\.98\]"\s*>\s*\{t\("admin\.degradedBannerAction"\)\}/,
+    "Admin Quotas Inspect integrations button must include hit-44, transform transition, and active:scale-[0.98]",
+  );
+
+  assert.match(
+    toastSrc,
+    /item\.onUndo\?\.\(\);\s*\}\}\s*className="[^"]*min-h-\[44px\][^"]*active:scale-95"/,
+    "Toast Undo button must have at least a 44px touch target height and press feedback",
+  );
 });
