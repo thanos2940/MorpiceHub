@@ -30,7 +30,11 @@ from app.agent.log_analysis import extract_relevant_lines
 from app.config import settings
 from app.guides import search_guides as search_guide_docs
 from app.integrations.arr import radarr, sonarr
-from app.integrations.base import IntegrationError, sanitize_error_message
+from app.integrations.base import (
+    IntegrationError,
+    ServiceMaintenanceError,
+    sanitize_error_message,
+)
 from app.integrations.maintainerr import maintainerr
 from app.integrations.omnisub import OmnisubError, omnisub
 from app.integrations.plex import plex
@@ -502,6 +506,68 @@ def _format_unix_iso(raw: Any) -> str | None:
     return text or None
 
 
+MAINTENANCE_MODEL_NOTE = (
+    "This service is temporarily paused for planned maintenance. "
+    "Explain this plainly in the user's language and ask them to try again shortly. "
+    "Do NOT offer to notify the server owner."
+)
+
+# Plain viewer-facing service names (never expose internal service names).
+# Tuple: (en_label, el_label, is_plural)
+_MAINTENANCE_SERVICE_LABELS: dict[str, tuple[str, str, bool]] = {
+    "tautulli": ("The stream monitor", "Η παρακολούθηση αναπαραγωγής", False),
+    "plex": ("Plex", "Το Plex", False),
+    "plex-discover": ("Plex search", "Η αναζήτηση του Plex", False),
+    "radarr": ("The movie manager", "Η διαχείριση ταινιών", False),
+    "sonarr": ("The series manager", "Η διαχείριση σειρών", False),
+    "pulsarr": ("The request system", "Το σύστημα αιτημάτων", False),
+    "qbittorrent": ("The download service", "Η υπηρεσία λήψεων", False),
+    "downloads": ("The download services", "Οι υπηρεσίες λήψεων", True),
+    "media": ("The media services", "Οι υπηρεσίες πολυμέσων", True),
+    "omnisub": ("The subtitle service", "Η υπηρεσία υποτίτλων", False),
+    "maintainerr": ("The Leaving Soon service", "Η υπηρεσία «Φεύγουν σύντομα»", False),
+    "discord": ("Notifications", "Οι ειδοποιήσεις", True),
+}
+
+
+def format_maintenance_message(service: str, locale: str = "en") -> str:
+    """Return a localized, plain-language planned-maintenance message for viewers."""
+    key = (service or "").strip().lower()
+    if key == "omnisub":
+        return subtitles.error_message("maintenance", locale)
+    en_label, el_label, is_plural = _MAINTENANCE_SERVICE_LABELS.get(
+        key,
+        ("This service", "Αυτή η υπηρεσία", False),
+    )
+    if locale == "el":
+        verb = "βρίσκονται" if is_plural else "βρίσκεται"
+        return f"{el_label} {verb} προσωρινά σε συντήρηση. Δοκίμασε ξανά σε λίγο."
+    verb = "are" if is_plural else "is"
+    return f"{en_label} {verb} temporarily in maintenance mode. Please try again shortly."
+
+
+def build_maintenance_tool_result(service: str, locale: str = "en") -> dict[str, Any]:
+    """Structured tool payload for planned maintenance (never attaches escalation chips)."""
+    return {
+        "maintenance": True,
+        "error": format_maintenance_message(service, locale),
+        "note": MAINTENANCE_MODEL_NOTE,
+    }
+
+
+def _partial_maintenance_note(labels: list[str], locale: str = "en") -> str:
+    joined = ", ".join(labels)
+    if locale == "el":
+        return (
+            f"Προσωρινά σε προγραμματισμένη συντήρηση: {joined}. "
+            "Εξήγησε απλά ότι πρόκειται για συντήρηση (όχι βλάβη) και μην προτείνεις ειδοποίηση στον διαχειριστή."
+        )
+    return (
+        f"Temporarily paused for planned maintenance: {joined}. "
+        "Note this plainly as planned maintenance (not an outage) and do NOT offer to notify the server owner."
+    )
+
+
 # --------------------------------------------------------------------------
 # Read tools
 # --------------------------------------------------------------------------
@@ -522,6 +588,8 @@ async def get_my_playback(ctx: ToolContext) -> dict:
 
     try:
         sessions = await tautulli.get_user_sessions(ctx.user.tautulli_user_id)
+    except ServiceMaintenanceError:
+        raise
     except IntegrationError as exc:
         log.warning("get_my_playback failed: %s", exc)
         return {
@@ -807,6 +875,8 @@ async def get_server_load(ctx: ToolContext) -> dict:
         return {"error": "Stream monitoring is not configured on this server."}
     try:
         load = await tautulli.get_server_load()
+    except ServiceMaintenanceError:
+        raise
     except IntegrationError as exc:
         log.warning("get_server_load failed: %s", exc)
         return {"error": "The stream monitor is not responding right now."}
@@ -833,6 +903,8 @@ async def check_media(
 
     results: list[dict] = []
     errors: list[str] = []
+    maintenance_labels: list[str] = []
+    maintenance_errors: list[ServiceMaintenanceError] = []
 
     want_radarr = media_type in (None, "movie") and radarr.configured
     want_sonarr = media_type in (None, "show") and sonarr.configured
@@ -855,7 +927,11 @@ async def check_media(
 
     if want_radarr:
         radarr_res = outcomes["radarr"]
-        if isinstance(radarr_res, IntegrationError):
+        if isinstance(radarr_res, ServiceMaintenanceError):
+            log.info("Radarr lookup skipped for %r: service in maintenance mode", title)
+            maintenance_errors.append(radarr_res)
+            maintenance_labels.append("η διαχείριση ταινιών" if el else "the movie manager")
+        elif isinstance(radarr_res, IntegrationError):
             log.warning("Radarr lookup failed for %r: %s", title, radarr_res)
             errors.append("the movie manager")
         elif isinstance(radarr_res, BaseException):
@@ -865,7 +941,11 @@ async def check_media(
 
     if want_sonarr:
         sonarr_res = outcomes["sonarr"]
-        if isinstance(sonarr_res, IntegrationError):
+        if isinstance(sonarr_res, ServiceMaintenanceError):
+            log.info("Sonarr lookup skipped for %r: service in maintenance mode", title)
+            maintenance_errors.append(sonarr_res)
+            maintenance_labels.append("η διαχείριση σειρών" if el else "the series manager")
+        elif isinstance(sonarr_res, IntegrationError):
             log.warning("Sonarr lookup failed for %r: %s", title, sonarr_res)
             errors.append("the series manager")
         elif isinstance(sonarr_res, BaseException):
@@ -877,12 +957,21 @@ async def check_media(
     plex_hits: list[dict] = []
     if want_plex:
         plex_res = outcomes["plex"]
-        if isinstance(plex_res, IntegrationError):
+        if isinstance(plex_res, ServiceMaintenanceError):
+            log.info("Plex search skipped for %r: service in maintenance mode", title)
+            maintenance_errors.append(plex_res)
+            maintenance_labels.append("το Plex" if el else "Plex")
+        elif isinstance(plex_res, IntegrationError):
             log.warning("Plex search failed for %r: %s", title, plex_res)
         elif isinstance(plex_res, BaseException):
             raise plex_res
         else:
             plex_hits = plex_res
+
+    if tasks and len(maintenance_errors) == len(tasks):
+        if len(maintenance_errors) == 1:
+            raise maintenance_errors[0]
+        return build_maintenance_tool_result("media", ctx.locale)
 
     if not results:
         if plex_hits:
@@ -894,7 +983,7 @@ async def check_media(
                 else None
             )
             mtype = best.get("media_type") or "movie"
-            return {
+            plex_payload: dict[str, Any] = {
                 "found": True,
                 "title": best["title"],
                 "year": best.get("year"),
@@ -918,6 +1007,12 @@ async def check_media(
                     }
                 ],
             }
+            if maintenance_labels:
+                plex_payload["maintenance"] = True
+                plex_payload["maintenance_note"] = _partial_maintenance_note(
+                    maintenance_labels, ctx.locale
+                )
+            return plex_payload
         # Fallback to direct qBittorrent lookup ONLY if neither Radarr nor Sonarr is configured (isolated test mode)
         if not radarr.configured and not sonarr.configured and qbittorrent.configured:
             try:
@@ -1002,16 +1097,24 @@ async def check_media(
         ]
         if errors:
             not_found_options.append(_escalate_option(ctx.locale))
-        return {
+        not_found_note = "No match. Check the spelling with the user, or offer to request it."
+        if errors:
+            not_found_note += f" Note: {' and '.join(errors)} did not respond."
+        if maintenance_labels:
+            not_found_note += f" {_partial_maintenance_note(maintenance_labels, ctx.locale)}"
+        not_found_payload: dict[str, Any] = {
             "found": False,
             "title": title,
             "on_server": False,
-            "note": (
-                "No match. Check the spelling with the user, or offer to request it."
-                + (f" Note: {' and '.join(errors)} did not respond." if errors else "")
-            ),
+            "note": not_found_note,
             "_options": not_found_options,
         }
+        if maintenance_labels:
+            not_found_payload["maintenance"] = True
+            not_found_payload["maintenance_note"] = _partial_maintenance_note(
+                maintenance_labels, ctx.locale
+            )
+        return not_found_payload
 
     # Prefer a result that is actually playable, then one that is at least known.
     results.sort(key=lambda r: (r.get("available", False), r.get("in_library", False)),
@@ -1186,6 +1289,9 @@ async def check_media(
             )
     if errors:
         payload["partial"] = f"{' and '.join(errors)} did not respond."
+    if maintenance_labels:
+        payload["maintenance"] = True
+        payload["maintenance_note"] = _partial_maintenance_note(maintenance_labels, ctx.locale)
 
     dl_widget: dict[str, Any] | None = None
     raw_dl = payload.get("downloading")
@@ -1329,6 +1435,8 @@ async def get_media_tracks(
         hits = await plex.search(title.strip(), limit=8)
         if not hits and clean_query != title.strip():
             hits = await plex.search(clean_query, limit=8)
+    except ServiceMaintenanceError:
+        raise
     except IntegrationError as exc:
         log.warning("get_media_tracks search failed for %r: %s", title, exc)
         return {"error": "Plex is not responding right now."}
@@ -1382,6 +1490,8 @@ async def get_media_tracks(
         if resolved_season is not None and resolved_episode is not None:
             try:
                 ep_keys = await plex.episode_keys(rk, resolved_season, [resolved_episode])
+            except ServiceMaintenanceError:
+                raise
             except IntegrationError as exc:
                 log.warning("get_media_tracks episode lookup failed: %s", exc)
                 return {"error": "Plex could not load episode details right now."}
@@ -1403,6 +1513,8 @@ async def get_media_tracks(
             ep_keys = []
             try:
                 ep_keys = await plex.episode_keys(rk, sample_season, [1])
+            except ServiceMaintenanceError:
+                raise
             except IntegrationError:
                 ep_keys = []
             if ep_keys:
@@ -1624,9 +1736,17 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
         ]
         if len(upcoming) > _max_whats_new_llm:
             out["upcoming_truncated"] = True
+    if requested_configured_count > 0 and len(maintenance_errors) == requested_configured_count and not errors:
+        if len(maintenance_errors) == 1:
+            raise maintenance_errors[0]
+        return build_maintenance_tool_result("media", ctx.locale)
+
     if errors:
         out["partial"] = f"Could not load {', '.join(errors)}."
         out["_options"] = [_escalate_option(ctx.locale)]
+    if maintenance_labels:
+        out["maintenance"] = True
+        out["maintenance_note"] = _partial_maintenance_note(maintenance_labels, ctx.locale)
     out["_widgets"] = [
         {
             "kind": "whats_new",
@@ -1792,6 +1912,8 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
 
     try:
         telemetry = await get_filtered_download_telemetry(ctx.user)
+    except ServiceMaintenanceError:
+        raise
     except IntegrationError as exc:
         log.warning("get_download_status failed: %s", exc)
         return {
@@ -1810,6 +1932,12 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
     )
 
     if telemetry.get("available") is False:
+        if telemetry.get("maintenance"):
+            log.info("get_download_status skipped: download services in maintenance mode")
+            return {
+                "available": False,
+                **build_maintenance_tool_result("downloads", ctx.locale),
+            }
         reason = telemetry.get("reason")
         sanitized_reason = sanitize_error_message(reason) if reason else ""
         error_msg = (
@@ -2206,6 +2334,8 @@ async def get_my_requests(ctx: ToolContext) -> dict:
         pulsarr.get_user_limit_summary(pid),
         return_exceptions=True,
     )
+    if isinstance(req_res, ServiceMaintenanceError):
+        raise req_res
     if isinstance(req_res, IntegrationError):
         log.warning("Pulsarr requests failed: %s", req_res)
         return {"error": "The request system is not responding right now."}
@@ -2216,7 +2346,9 @@ async def get_my_requests(ctx: ToolContext) -> dict:
     limit_summary: dict[str, Any] | None = (
         limit_res if isinstance(limit_res, dict) else None
     )
-    if isinstance(limit_res, Exception):
+    if isinstance(limit_res, ServiceMaintenanceError):
+        log.info("Pulsarr limit summary skipped for %s: service in maintenance mode", pid)
+    elif isinstance(limit_res, Exception):
         log.warning("Pulsarr limit summary failed for %s: %s", pid, limit_res)
 
     raw_watchlist = list((limit_summary or {}).get("watchlist_items") or [])
@@ -2479,7 +2611,14 @@ _SUBTITLES_OFF = {
 }
 
 
-def _subtitle_error(exc: OmnisubError) -> dict:
+def _subtitle_error(exc: OmnisubError, locale: str = "en") -> dict:
+    if exc.code == "maintenance" or isinstance(exc, ServiceMaintenanceError):
+        log.info("Subtitle service in maintenance mode: %s", exc)
+        return {
+            "maintenance": True,
+            "error": subtitles.error_message("maintenance", locale),
+            "note": MAINTENANCE_MODEL_NOTE,
+        }
     if exc.code == "unreachable":
         return {"error": "The subtitle service is not responding right now."}
     if exc.code == "unauthorized":
@@ -2703,7 +2842,7 @@ async def check_subtitles(
             [episode] if episode is not None and season is not None else None,
         )
     except OmnisubError as exc:
-        return _subtitle_error(exc)
+        return _subtitle_error(exc, ctx.locale)
 
     payload: dict[str, Any] = {
         "found": True,
@@ -2994,6 +3133,8 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
             out["episode"] = episode
         return out
 
+    except ServiceMaintenanceError:
+        raise
     except Exception as exc:
         log.warning("download_media failed for %s: %s", title, exc)
         err_msg = str(exc)
@@ -3093,11 +3234,18 @@ async def prepare_download_media(
 
             rad_res = lookup_outcomes.get("radarr", [])
             son_res = lookup_outcomes.get("sonarr", [])
+            maint_lookups: list[ServiceMaintenanceError] = []
             for svc_name, res in (("radarr", rad_res), ("sonarr", son_res)):
-                if isinstance(res, BaseException) and not isinstance(res, IntegrationError):
+                if isinstance(res, ServiceMaintenanceError):
+                    log.info("prepare_download_media %s lookup skipped: service in maintenance mode", svc_name)
+                    maint_lookups.append(res)
+                elif isinstance(res, BaseException) and not isinstance(res, IntegrationError):
                     raise res
                 if svc_name in lookup_outcomes:
                     inferred_candidates[svc_name] = res
+
+            if lookup_tasks and len(maint_lookups) == len(lookup_tasks):
+                raise maint_lookups[0]
 
             rad_cand = [] if isinstance(rad_res, IntegrationError) else rad_res
             son_cand = [] if isinstance(son_res, IntegrationError) else son_res
@@ -3113,12 +3261,16 @@ async def prepare_download_media(
 
     if service in inferred_candidates:
         cached_lookup = inferred_candidates[service]
+        if isinstance(cached_lookup, ServiceMaintenanceError):
+            raise cached_lookup
         if isinstance(cached_lookup, IntegrationError):
             return _download_failure(service, title, str(cached_lookup))
         candidates = cached_lookup
     else:
         try:
             candidates = await client.lookup(title)
+        except ServiceMaintenanceError:
+            raise
         except IntegrationError as exc:
             return _download_failure(service, title, str(exc))
 
@@ -3336,6 +3488,8 @@ async def prepare_request_media(
     query = f"{title} {year}" if year else title
     try:
         candidates = await plex_discover.search(query, token, media_type=media_type)
+    except ServiceMaintenanceError:
+        raise
     except IntegrationError as exc:
         log.warning("Discover search failed for %r: %s", title, exc)
         return {"error": "Plex search is not responding right now."}
@@ -3437,6 +3591,8 @@ async def prepare_remove_from_watchlist(
 
     try:
         watchlist = await plex_discover.get_watchlist(token)
+    except ServiceMaintenanceError:
+        raise
     except IntegrationError as exc:
         log.warning("Watchlist fetch failed for %s: %s", ctx.user.username, exc)
         return {"error": "Plex watchlist is not responding right now."}
@@ -3497,6 +3653,8 @@ async def prepare_rescue_leaving_soon(
 
     try:
         leaving = await maintainerr.get_leaving_soon()
+    except ServiceMaintenanceError:
+        raise
     except IntegrationError as exc:
         log.warning("Maintainerr leaving-soon fetch failed: %s", exc)
         return {"error": "Could not check the Leaving Soon list right now."}
@@ -3665,13 +3823,13 @@ async def prepare_request_subtitles(
             season = downloaded[0]["season"]
         else:
             return await _prepare_whole_show(
-                item, card_item, retranslate, sent_note, confirm_label
+                item, card_item, retranslate, sent_note, confirm_label, locale=ctx.locale
             )
 
     try:
         result = await subtitles.lookup(item, season, episodes or None)
     except OmnisubError as exc:
-        return _subtitle_error(exc)
+        return _subtitle_error(exc, ctx.locale)
     rows = result.get("episodes") or []
     base = {
         "kind": "request_subtitles",
@@ -3756,12 +3914,14 @@ async def _prepare_whole_show(
     retranslate: bool,
     sent_note: str,
     confirm_label: str = "Make subtitles",
+    *,
+    locale: str = "en",
 ) -> dict:
     """The card for every season of a show at once."""
     try:
         plan = await subtitles.show_plan(item, retranslate)
     except OmnisubError as exc:
-        return _subtitle_error(exc)
+        return _subtitle_error(exc, locale)
     if not plan:
         return {
             "nothing_to_request": True,
@@ -3830,7 +3990,7 @@ async def prepare_fix_subtitle_timing(
     try:
         result = await subtitles.lookup(item, season, [episode] if item["media_type"] == "show" else None)
     except OmnisubError as exc:
-        return _subtitle_error(exc)
+        return _subtitle_error(exc, ctx.locale)
     entry = next(iter(result.get("episodes") or []), None)
     if not entry or entry.get("state") != "available" or str(entry.get("detail") or "").startswith("embedded_"):
         return {
@@ -4016,6 +4176,8 @@ async def execute_remove_from_watchlist(ctx: ToolContext, payload: dict) -> dict
             cache_targets=("get_user_watchlist", "get_quota_status"),
             refresh_quota=False,
         )
+    except ServiceMaintenanceError:
+        raise
     except IntegrationError as exc:
         log.warning("Watchlist remove failed for %s: %s", title, exc)
         return {
@@ -4058,6 +4220,8 @@ async def execute_rescue_leaving_soon(ctx: ToolContext, payload: dict) -> dict:
 
     try:
         await maintainerr.rescue_item(ms_id, int(coll_id))
+    except ServiceMaintenanceError:
+        raise
     except IntegrationError as exc:
         log.warning("Maintainerr rescue failed for %s: %s", title, exc)
         return {
@@ -4111,6 +4275,8 @@ async def execute_request_subtitles(ctx: ToolContext, payload: dict) -> dict:
             message = subtitles.outcome_message(row, response, ctx.locale)
     except subtitles.SubtitleError as exc:
         return {"ok": False, "message": subtitles.error_message(exc.code, ctx.locale, exc.extra)}
+    except ServiceMaintenanceError:
+        raise
     except OmnisubError as exc:
         log.warning("Subtitle request failed for %s: %s", ctx.user.username, exc)
         return {"ok": False, "message": subtitles.error_message(exc.code, ctx.locale, exc.extra)}
@@ -4129,6 +4295,8 @@ async def execute_fix_subtitle_timing(ctx: ToolContext, payload: dict) -> dict:
     offset = amount if payload.get("direction") == "early" else -amount
     try:
         await subtitles.shift_timing(item, payload.get("season"), payload.get("episode"), offset)
+    except ServiceMaintenanceError:
+        raise
     except OmnisubError as exc:
         log.warning("Timing fix failed for %s: %s", ctx.user.username, exc)
         return {"ok": False, "message": subtitles.error_message(exc.code, ctx.locale, exc.extra)}
