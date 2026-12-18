@@ -735,6 +735,8 @@ export const en = {
   admin: {
     title: "Admin",
     tabsAria: "Admin sections",
+    attentionElsewhere: "{{count}} item needs attention in other sections",
+    attentionElsewhere_other: "{{count}} items need attention in other sections",
     groups: {
       inbox: "Inbox",
       liveServer: "Live server",
@@ -1994,6 +1996,8 @@ export const el: typeof en = {
   admin: {
     title: "Διαχείριση",
     tabsAria: "Ενότητες διαχείρισης",
+    attentionElsewhere: "{{count}} εκκρεμότητα σε άλλες ενότητες",
+    attentionElsewhere_other: "{{count}} εκκρεμότητες σε άλλες ενότητες",
     groups: {
       inbox: "Εισερχόμενα",
       liveServer: "Ζωντανός server",

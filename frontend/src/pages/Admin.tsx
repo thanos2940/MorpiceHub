@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
@@ -141,6 +141,38 @@ function useIsDesktop(): boolean {
   }, []);
 
   return isDesktop;
+}
+
+function AdminPanelContainer({
+  isDesktop,
+  tab,
+  children,
+}: {
+  isDesktop: boolean;
+  tab: Tab;
+  children: ReactNode;
+}) {
+  if (isDesktop) {
+    return (
+      <div
+        role="tabpanel"
+        id={`admin-panel-${tab}`}
+        aria-labelledby={`admin-tab-${tab}`}
+        className="mx-auto w-full max-w-3xl px-5 sm:px-6 lg:px-8"
+      >
+        {children}
+      </div>
+    );
+  }
+  return (
+    <section
+      id={`admin-panel-${tab}`}
+      aria-labelledby={`admin-tab-${tab}`}
+      className="mx-auto w-full max-w-3xl px-5 sm:px-6 lg:px-8"
+    >
+      {children}
+    </section>
+  );
 }
 
 const dateTimeFormatters = new Map<string, Intl.DateTimeFormat>();
@@ -1218,7 +1250,7 @@ export default function AdminPage() {
         {isDesktop ? (
           <h2 className="mt-1.5 text-title3 font-semibold text-label">{activeSectionLabel}</h2>
         ) : (
-          <div className="relative mt-1 -mx-2 rounded-[14px] px-2 py-1 transition-colors active:bg-fill has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-accent lg:hidden">
+          <div className="relative mt-1 -mx-2 rounded-[14px] px-2 py-1 transition-colors active:bg-fill has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-focus-ring lg:hidden">
             <p className="text-[11px] font-semibold uppercase tracking-wider text-label-3">
               {activeGroupLabel}
             </p>
@@ -1237,8 +1269,14 @@ export default function AdminPage() {
                 )}
               </span>
             </h2>
+            {attentionElsewhere > 0 && (
+              <span id="admin-mobile-attention" className="sr-only">
+                {t("admin.attentionElsewhere", { count: attentionElsewhere })}
+              </span>
+            )}
             <select
               aria-label={t("admin.tabsAria")}
+              aria-describedby={attentionElsewhere > 0 ? "admin-mobile-attention" : undefined}
               value={tab}
               onChange={(event) => selectTab(event.target.value as Tab)}
               className="absolute inset-0 h-full w-full cursor-pointer appearance-none opacity-0"
@@ -1283,12 +1321,7 @@ export default function AdminPage() {
 
       </NavBar>
 
-      <div
-        role="tabpanel"
-        id={`admin-panel-${tab}`}
-        aria-labelledby={`admin-tab-${tab}`}
-        className="mx-auto w-full max-w-3xl px-5 sm:px-6 lg:px-8"
-      >
+      <AdminPanelContainer isDesktop={isDesktop} tab={tab}>
         {tabLoading && !loadedTabs.has(tab) ? (
           tab === "streams" ? (
             <StatusGridSkeleton />
@@ -2758,7 +2791,7 @@ export default function AdminPage() {
             })()}
           </div>
         )}
-      </div>
+      </AdminPanelContainer>
 
       <ConfirmSheet
         open={pendingConfirm !== null}
