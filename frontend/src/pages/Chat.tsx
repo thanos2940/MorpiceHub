@@ -2583,16 +2583,17 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           stops drags on the bar from chaining into viewport or shell scroll. */}
       <div
         className={`relative z-10 shrink-0 touch-none select-none overscroll-none px-5 pt-2 transition-colors duration-[1600ms] sm:px-6 lg:px-8 ${
-          stageActive ? "bg-transparent" : "bg-canvas/95"
+          stageActive ? "bg-canvas/75" : "bg-canvas/95"
         } ${!loadingConversation && messages.length === 0 ? "hidden" : ""}`}
         style={{ paddingBottom: "max(var(--tabbar-space), 16px)" }}
       >
-        {/* While the stage glows, the bar goes clear so the light runs
-            unbroken behind the composer instead of stopping at a seam. */}
+        {/* Keep a translucent dark readability scrim over the active stage so
+            bottom messages and the muted stream caption stay legible while
+            warm horizon light still breathes behind the composer. */}
         <div
           aria-hidden="true"
           className={`pointer-events-none absolute inset-x-0 -top-7 h-7 bg-gradient-to-t from-canvas/95 to-transparent transition-opacity duration-[1600ms] ${
-            stageActive ? "opacity-0" : "opacity-100"
+            stageActive ? "opacity-80" : "opacity-100"
           }`}
         />
 

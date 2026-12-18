@@ -660,7 +660,7 @@
     left: 0;
     right: 0;
     bottom: 0;
-    height: min(68svh, 640px);
+    height: min(56%, 520px);
     transform-origin: 50% 100%;
     transform: scale3d(1, 1, 1);
     opacity: 1;
@@ -704,7 +704,7 @@
   }
   .chat-stage-lobe {
     position: absolute;
-    bottom: -58%;
+    bottom: -70%;
     border-radius: 50%;
     mix-blend-mode: screen;
   }
@@ -714,13 +714,13 @@
     height: 120%;
     background: radial-gradient(
       closest-side,
-      color-mix(in oklab, var(--color-tangerine) 95.0%, transparent) 0%,
-      color-mix(in oklab, var(--color-tangerine) 81.7%, transparent) 14%,
-      color-mix(in oklab, var(--color-tangerine) 58.9%, transparent) 30%,
-      color-mix(in oklab, var(--color-tangerine) 36.1%, transparent) 46%,
-      color-mix(in oklab, var(--color-tangerine) 18.1%, transparent) 62%,
-      color-mix(in oklab, var(--color-tangerine) 6.7%, transparent) 78%,
-      color-mix(in oklab, var(--color-tangerine) 1.9%, transparent) 90%,
+      color-mix(in oklab, var(--color-tangerine) 46.0%, transparent) 0%,
+      color-mix(in oklab, var(--color-tangerine) 39.6%, transparent) 14%,
+      color-mix(in oklab, var(--color-tangerine) 28.5%, transparent) 30%,
+      color-mix(in oklab, var(--color-tangerine) 17.5%, transparent) 46%,
+      color-mix(in oklab, var(--color-tangerine) 8.7%, transparent) 62%,
+      color-mix(in oklab, var(--color-tangerine) 3.2%, transparent) 78%,
+      color-mix(in oklab, var(--color-tangerine) 0.9%, transparent) 90%,
       transparent 100%
     );
   }
@@ -730,13 +730,13 @@
     height: 105%;
     background: radial-gradient(
       closest-side,
-      color-mix(in oklab, var(--color-headline-to) 80.0%, transparent) 0%,
-      color-mix(in oklab, var(--color-headline-to) 68.8%, transparent) 14%,
-      color-mix(in oklab, var(--color-headline-to) 49.6%, transparent) 30%,
-      color-mix(in oklab, var(--color-headline-to) 30.4%, transparent) 46%,
-      color-mix(in oklab, var(--color-headline-to) 15.2%, transparent) 62%,
-      color-mix(in oklab, var(--color-headline-to) 5.6%, transparent) 78%,
-      color-mix(in oklab, var(--color-headline-to) 1.6%, transparent) 90%,
+      color-mix(in oklab, var(--color-headline-to) 36.0%, transparent) 0%,
+      color-mix(in oklab, var(--color-headline-to) 31.0%, transparent) 14%,
+      color-mix(in oklab, var(--color-headline-to) 22.3%, transparent) 30%,
+      color-mix(in oklab, var(--color-headline-to) 13.7%, transparent) 46%,
+      color-mix(in oklab, var(--color-headline-to) 6.8%, transparent) 62%,
+      color-mix(in oklab, var(--color-headline-to) 2.5%, transparent) 78%,
+      color-mix(in oklab, var(--color-headline-to) 0.7%, transparent) 90%,
       transparent 100%
     );
   }
@@ -746,45 +746,45 @@
     height: 118%;
     background: radial-gradient(
       closest-side,
-      color-mix(in oklab, var(--color-violet) 85.0%, transparent) 0%,
-      color-mix(in oklab, var(--color-violet) 73.1%, transparent) 14%,
-      color-mix(in oklab, var(--color-violet) 52.7%, transparent) 30%,
-      color-mix(in oklab, var(--color-violet) 32.3%, transparent) 46%,
-      color-mix(in oklab, var(--color-violet) 16.1%, transparent) 62%,
-      color-mix(in oklab, var(--color-violet) 6.0%, transparent) 78%,
-      color-mix(in oklab, var(--color-violet) 1.7%, transparent) 90%,
+      color-mix(in oklab, var(--color-violet) 40.0%, transparent) 0%,
+      color-mix(in oklab, var(--color-violet) 34.4%, transparent) 14%,
+      color-mix(in oklab, var(--color-violet) 24.8%, transparent) 30%,
+      color-mix(in oklab, var(--color-violet) 15.2%, transparent) 46%,
+      color-mix(in oklab, var(--color-violet) 7.6%, transparent) 62%,
+      color-mix(in oklab, var(--color-violet) 2.8%, transparent) 78%,
+      color-mix(in oklab, var(--color-violet) 0.8%, transparent) 90%,
       transparent 100%
     );
   }
   .chat-stage-lobe-4 {
     left: -5%;
     width: 70%;
-    height: 80%;
+    height: 82%;
     background: radial-gradient(
       closest-side,
-      color-mix(in oklab, var(--color-accent-glow) 72.0%, transparent) 0%,
-      color-mix(in oklab, var(--color-accent-glow) 62.0%, transparent) 14%,
-      color-mix(in oklab, var(--color-accent-glow) 44.6%, transparent) 30%,
-      color-mix(in oklab, var(--color-accent-glow) 27.4%, transparent) 46%,
-      color-mix(in oklab, var(--color-accent-glow) 13.6%, transparent) 62%,
-      color-mix(in oklab, var(--color-accent-glow) 5.0%, transparent) 78%,
-      color-mix(in oklab, var(--color-accent-glow) 1.4%, transparent) 90%,
+      color-mix(in oklab, var(--color-accent-glow) 34.0%, transparent) 0%,
+      color-mix(in oklab, var(--color-accent-glow) 29.2%, transparent) 14%,
+      color-mix(in oklab, var(--color-accent-glow) 21.1%, transparent) 30%,
+      color-mix(in oklab, var(--color-accent-glow) 12.9%, transparent) 46%,
+      color-mix(in oklab, var(--color-accent-glow) 6.5%, transparent) 62%,
+      color-mix(in oklab, var(--color-accent-glow) 2.4%, transparent) 78%,
+      color-mix(in oklab, var(--color-accent-glow) 0.7%, transparent) 90%,
       transparent 100%
     );
   }
   .chat-stage-lobe-5 {
     left: 55%;
     width: 80%;
-    height: 95%;
+    height: 96%;
     background: radial-gradient(
       closest-side,
-      color-mix(in oklab, var(--color-info) 75.0%, transparent) 0%,
-      color-mix(in oklab, var(--color-info) 64.5%, transparent) 14%,
-      color-mix(in oklab, var(--color-info) 46.5%, transparent) 30%,
-      color-mix(in oklab, var(--color-info) 28.5%, transparent) 46%,
-      color-mix(in oklab, var(--color-info) 14.2%, transparent) 62%,
-      color-mix(in oklab, var(--color-info) 5.3%, transparent) 78%,
-      color-mix(in oklab, var(--color-info) 1.5%, transparent) 90%,
+      color-mix(in oklab, var(--color-info) 36.0%, transparent) 0%,
+      color-mix(in oklab, var(--color-info) 31.0%, transparent) 14%,
+      color-mix(in oklab, var(--color-info) 22.3%, transparent) 30%,
+      color-mix(in oklab, var(--color-info) 13.7%, transparent) 46%,
+      color-mix(in oklab, var(--color-info) 6.8%, transparent) 62%,
+      color-mix(in oklab, var(--color-info) 2.5%, transparent) 78%,
+      color-mix(in oklab, var(--color-info) 0.7%, transparent) 90%,
       transparent 100%
     );
   }
@@ -801,7 +801,7 @@
     left: 0;
     bottom: 0;
     width: 100%;
-    height: min(50svh, 420px);
+    height: min(42%, 340px);
   }
 
   @media (prefers-reduced-motion: no-preference) {

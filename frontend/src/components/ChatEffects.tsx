@@ -122,6 +122,9 @@ function prefersReducedMotion(): boolean {
   );
 }
 
+/** Minimum interval between drawn dot frames (~30fps cap across all viewports). */
+export const DOT_FRAME_INTERVAL_MS = 1000 / 30;
+
 /**
  * Gemini-style halftone dots over the horizon glow, drawn on one canvas. The
  * field grows with the glow while thinking, dims while answering and fades
@@ -142,7 +145,8 @@ export function ChatStageDots({ phase }: { phase: ChatStagePhase }) {
     const start = performance.now();
     let level = 0;
     let raf = 0;
-    let frame = 0;
+    let lastDraw = -Infinity;
+    let disposed = false;
 
     const draw = (now: number) => {
       const width = canvas.clientWidth;
@@ -157,7 +161,7 @@ export function ChatStageDots({ phase }: { phase: ChatStagePhase }) {
         canvas.height = ph;
       }
       const target = DOT_LEVELS[phaseRef.current];
-      level = reduced ? target : level + (target - level) * 0.035;
+      level = reduced ? target : level + (target - level) * 0.07;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, width, height);
       const wide = width >= 640;
@@ -176,14 +180,43 @@ export function ChatStageDots({ phase }: { phase: ChatStagePhase }) {
       };
     }
 
+    const stop = () => {
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+    };
+
     const loop = (now: number) => {
-      frame += 1;
-      // Very wide screens draw at half rate: the motion is slow enough.
-      if (canvas.clientWidth * canvas.clientHeight < 420_000 || frame % 2 === 0) draw(now);
+      raf = 0;
+      if (disposed || document.visibilityState === "hidden") return;
+      if (now - lastDraw >= DOT_FRAME_INTERVAL_MS) {
+        lastDraw = now;
+        draw(now);
+      }
       raf = requestAnimationFrame(loop);
     };
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
+
+    const startLoop = () => {
+      if (disposed || raf || document.visibilityState === "hidden") return;
+      raf = requestAnimationFrame(loop);
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        stop();
+      } else {
+        startLoop();
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    startLoop();
+    return () => {
+      disposed = true;
+      stop();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, []);
 
   useEffect(() => {
