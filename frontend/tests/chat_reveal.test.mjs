@@ -14,7 +14,14 @@ const server = await createServer({
 test.after(() => server.close());
 
 const { default: Markdown } = await server.ssrLoadModule("./src/components/Markdown.tsx");
-const { advanceWords, countWords } = await server.ssrLoadModule("./src/hooks/useSmoothReveal.ts");
+const {
+  advanceWords,
+  countWords,
+  createWordCounter,
+  syncWordCounter,
+  remainingWordCount,
+  advanceWordCounter,
+} = await server.ssrLoadModule("./src/hooks/useSmoothReveal.ts");
 const indexCss = fs.readFileSync("./src/index.css", "utf8");
 const chatSrc = fs.readFileSync("./src/pages/Chat.tsx", "utf8");
 
@@ -90,5 +97,99 @@ test("word and pill motion is compositor-friendly and opt-in under reduced motio
     for (const prop of props) {
       assert.ok(["opacity", "transform", "color"].includes(prop), `${name} animates ${prop}`);
     }
+  }
+});
+
+test("chat-word-in animates only compositor-friendly opacity and transform (no color)", () => {
+  const start = indexCss.indexOf("@keyframes chat-word-in {");
+  assert.ok(start !== -1, "missing @keyframes chat-word-in");
+  let depth = 0;
+  let end = start;
+  for (let i = indexCss.indexOf("{", start); i < indexCss.length; i += 1) {
+    if (indexCss[i] === "{") depth += 1;
+    if (indexCss[i] === "}") depth -= 1;
+    if (depth === 0) {
+      end = i;
+      break;
+    }
+  }
+  const block = indexCss.slice(start, end);
+  const props = [...block.matchAll(/([a-z-]+)\s*:/g)].map((m) => m[1]);
+  assert.ok(props.length > 0, "expected animated properties in chat-word-in");
+  for (const prop of props) {
+    assert.ok(
+      prop === "opacity" || prop === "transform",
+      `chat-word-in must not animate non-composited property "${prop}"`,
+    );
+  }
+  assert.doesNotMatch(block, /\bcolor\s*:/);
+});
+
+test("incremental word counter matches countWords/advanceWords with zero split() allocations and handles replacement", () => {
+  const chunks = [
+    "Your ",
+    "Apple TV 4K is ",
+    "transcod",
+    "ing Dune\n\nPart ",
+    "Two because   ",
+    "PGS subtitles are active.",
+  ];
+  const counter = createWordCounter("", 0);
+  let accumulated = "";
+
+  // Spy on String.prototype.split to ensure incremental word counting never falls back to split().
+  const origSplit = String.prototype.split;
+  let splitCalls = 0;
+  String.prototype.split = function (...args) {
+    splitCalls += 1;
+    return origSplit.apply(this, args);
+  };
+
+  try {
+    for (const chunk of chunks) {
+      accumulated += chunk;
+      syncWordCounter(counter, accumulated);
+      assert.equal(
+        remainingWordCount(counter),
+        countWords(accumulated, counter.shownLen),
+        `remaining mismatch after appending ${JSON.stringify(chunk)}`,
+      );
+      // Advance 1 or 2 words per simulated frame
+      const expectedNext = advanceWords(accumulated, counter.shownLen, 2);
+      const actualNext = advanceWordCounter(counter, 2);
+      assert.equal(actualNext, expectedNext);
+      assert.equal(
+        remainingWordCount(counter),
+        countWords(accumulated, counter.shownLen),
+        `remaining mismatch after advancing in ${JSON.stringify(accumulated)}`,
+      );
+    }
+
+    // Drain remaining words one at a time
+    while (counter.shownLen < accumulated.length) {
+      const expectedNext = advanceWords(accumulated, counter.shownLen, 1);
+      const actualNext = advanceWordCounter(counter, 1);
+      assert.equal(actualNext, expectedNext);
+      assert.equal(remainingWordCount(counter), countWords(accumulated, counter.shownLen));
+    }
+    assert.equal(remainingWordCount(counter), 0);
+
+    // Mid-stream replacement (retry/edit) resets watermarks safely
+    const replacement = "Retry succeeded with Direct Play enabled.";
+    syncWordCounter(counter, replacement, 0);
+    assert.equal(counter.shownLen, 0);
+    assert.equal(remainingWordCount(counter), countWords(replacement, 0));
+    advanceWordCounter(counter, 3);
+    assert.equal(remainingWordCount(counter), countWords(replacement, counter.shownLen));
+
+    // Shorter replacement clamps shownLen cleanly
+    const shorter = "Done.";
+    syncWordCounter(counter, shorter);
+    assert.equal(counter.shownLen, shorter.length);
+    assert.equal(remainingWordCount(counter), 0);
+
+    assert.equal(splitCalls, 0, `Expected zero String.prototype.split calls, got ${splitCalls}`);
+  } finally {
+    String.prototype.split = origSplit;
   }
 });

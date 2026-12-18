@@ -7,6 +7,27 @@ export const SMOOTH_REVEAL_CATCHUP_S = 0.9;
 /** How long word animations keep running after the last word is shown. */
 export const SMOOTH_REVEAL_LINGER_MS = 650;
 
+function isWhitespace(text: string, index: number): boolean {
+  const code = text.charCodeAt(index);
+  if (code === 32 || (code >= 9 && code <= 13)) return true;
+  if (code < 128) return false;
+  return /\s/.test(text[index]);
+}
+
+function countWordsRange(text: string, start: number, end: number): number {
+  let words = 0;
+  let inWord = false;
+  for (let i = start; i < end; i += 1) {
+    if (isWhitespace(text, i)) {
+      inWord = false;
+    } else if (!inWord) {
+      words += 1;
+      inWord = true;
+    }
+  }
+  return words;
+}
+
 /**
  * Returns the index just past the next `count` words of `text` after `from`,
  * including the whitespace that follows each word, so a reveal always stops
@@ -17,9 +38,9 @@ export function advanceWords(text: string, from: number, count: number): number 
   let remaining = count;
   const n = text.length;
   while (remaining > 0 && i < n) {
-    while (i < n && /\s/.test(text[i])) i += 1;
-    while (i < n && !/\s/.test(text[i])) i += 1;
-    while (i < n && /\s/.test(text[i])) i += 1;
+    while (i < n && isWhitespace(text, i)) i += 1;
+    while (i < n && !isWhitespace(text, i)) i += 1;
+    while (i < n && isWhitespace(text, i)) i += 1;
     remaining -= 1;
   }
   return i;
@@ -27,8 +48,132 @@ export function advanceWords(text: string, from: number, count: number): number 
 
 /** Number of whitespace-separated words in `text` from `from` to the end. */
 export function countWords(text: string, from: number): number {
-  const rest = text.slice(from).trim();
-  return rest ? rest.split(/\s+/).length : 0;
+  const start = from < 0 ? Math.max(0, text.length + from) : Math.min(from, text.length);
+  return countWordsRange(text, start, text.length);
+}
+
+export interface IncrementalWordCounterState {
+  text: string;
+  totalWords: number;
+  shownLen: number;
+  shownWords: number;
+}
+
+export function createWordCounter(text: string, shownLen = 0): IncrementalWordCounterState {
+  const clamped = Math.max(0, Math.min(shownLen, text.length));
+  const totalWords = countWordsRange(text, 0, text.length);
+  const shownWords =
+    clamped === 0 ? 0 : clamped === text.length ? totalWords : countWordsRange(text, 0, clamped);
+  return {
+    text,
+    totalWords,
+    shownLen: clamped,
+    shownWords,
+  };
+}
+
+/**
+ * Updates cached word totals when `nextText` arrives.
+ * - Identical string: O(1) no-op.
+ * - Append-only growth: scans only the newly appended suffix.
+ * - Replacement (retry/edit): resets watermarks and recounts safely.
+ */
+export function syncWordCounter(
+  state: IncrementalWordCounterState,
+  nextText: string,
+  shownLen?: number,
+): IncrementalWordCounterState {
+  if (nextText !== state.text) {
+    if (nextText.length >= state.text.length && nextText.startsWith(state.text)) {
+      let inWord = state.text.length > 0 && !isWhitespace(state.text, state.text.length - 1);
+      let added = 0;
+      for (let i = state.text.length; i < nextText.length; i += 1) {
+        if (isWhitespace(nextText, i)) {
+          inWord = false;
+        } else if (!inWord) {
+          added += 1;
+          inWord = true;
+        }
+      }
+      state.text = nextText;
+      state.totalWords += added;
+    } else {
+      const clamped = Math.max(0, Math.min(shownLen ?? state.shownLen, nextText.length));
+      state.text = nextText;
+      state.totalWords = countWordsRange(nextText, 0, nextText.length);
+      state.shownLen = clamped;
+      state.shownWords =
+        clamped === 0
+          ? 0
+          : clamped === nextText.length
+            ? state.totalWords
+            : countWordsRange(nextText, 0, clamped);
+      return state;
+    }
+  }
+
+  if (shownLen !== undefined) {
+    const clamped = Math.max(0, Math.min(shownLen, state.text.length));
+    if (clamped !== state.shownLen) {
+      state.shownLen = clamped;
+      state.shownWords =
+        clamped === 0
+          ? 0
+          : clamped === state.text.length
+            ? state.totalWords
+            : countWordsRange(state.text, 0, clamped);
+    }
+  }
+
+  return state;
+}
+
+/** O(1) exact remaining word count from `state.shownLen` to `state.text.length`. */
+export function remainingWordCount(state: IncrementalWordCounterState): number {
+  const { text, totalWords, shownLen, shownWords } = state;
+  if (shownLen >= text.length) return 0;
+  if (shownLen === 0) return totalWords;
+  const straddling = !isWhitespace(text, shownLen - 1) && !isWhitespace(text, shownLen);
+  return totalWords - shownWords + (straddling ? 1 : 0);
+}
+
+/**
+ * Advances `state.shownLen` by `count` words (matching `advanceWords`) while
+ * updating `state.shownWords` incrementally in O(count).
+ */
+export function advanceWordCounter(
+  state: IncrementalWordCounterState,
+  count: number,
+): number {
+  const text = state.text;
+  const n = text.length;
+  let i = Math.min(state.shownLen, n);
+  let remaining = count;
+  let inWord = i > 0 && !isWhitespace(text, i - 1);
+  let addedShownWords = 0;
+
+  while (remaining > 0 && i < n) {
+    while (i < n && isWhitespace(text, i)) {
+      inWord = false;
+      i += 1;
+    }
+    if (i < n && !isWhitespace(text, i)) {
+      if (!inWord) {
+        addedShownWords += 1;
+        inWord = true;
+      }
+      while (i < n && !isWhitespace(text, i)) i += 1;
+    }
+    while (i < n && isWhitespace(text, i)) {
+      inWord = false;
+      i += 1;
+    }
+    remaining -= 1;
+  }
+
+  state.shownLen = i;
+  state.shownWords += addedShownWords;
+  return i;
 }
 
 function prefersReducedMotion(): boolean {
@@ -64,6 +209,7 @@ export function useSmoothReveal(
   textRef.current = text;
   const shownRef = useRef(shownLen);
   shownRef.current = shownLen;
+  const counterRef = useRef<IncrementalWordCounterState | null>(null);
 
   // If the text was replaced rather than extended (retry, edit), never show a
   // stale prefix longer than the new text.
@@ -81,13 +227,18 @@ export function useSmoothReveal(
       if (from >= target.length) return;
       const dt = last ? Math.min(0.1, (now - last) / 1000) : 1 / 60;
       last = now;
-      const backlog = countWords(target, from);
+      if (!counterRef.current) {
+        counterRef.current = createWordCounter(target, from);
+      } else {
+        syncWordCounter(counterRef.current, target, from);
+      }
+      const backlog = remainingWordCount(counterRef.current);
       const wps = Math.max(SMOOTH_REVEAL_BASE_WPS, backlog / SMOOTH_REVEAL_CATCHUP_S);
       budget += wps * dt;
       const whole = Math.floor(budget);
       if (whole > 0) {
         budget -= whole;
-        const next = advanceWords(target, from, whole);
+        const next = advanceWordCounter(counterRef.current, whole);
         shownRef.current = next;
         setShownLen(next);
         if (next >= target.length) return;

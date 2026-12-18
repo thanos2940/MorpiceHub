@@ -3,6 +3,42 @@ export interface StreamingMarkdownBlocks {
   tail: string;
 }
 
+export interface IncrementalMarkdownBlocksState extends StreamingMarkdownBlocks {
+  source: string;
+  hasCR: boolean;
+  cursor: number;
+  tailStart: number;
+  blockKind: BlockKind;
+  fence: FenceState | null;
+  blankRunEndOffset: number;
+  lastScannedLines: number;
+}
+
+const REF_LINK_DEF_RE = /^ {0,3}\[[^\]]+\]:/m;
+
+/**
+ * Returns true if `source` contains a Markdown link reference definition
+ * (e.g. `[label]: https://...`), which may be referenced by earlier blocks.
+ */
+export function hasReferenceLinkDefinition(source: string): boolean {
+  return source.includes("]:") && REF_LINK_DEF_RE.test(source);
+}
+
+export function createStreamingMarkdownBlocksState(): IncrementalMarkdownBlocksState {
+  return {
+    source: "",
+    hasCR: false,
+    completed: [],
+    tail: "",
+    cursor: 0,
+    tailStart: 0,
+    blockKind: "none",
+    fence: null,
+    blankRunEndOffset: -1,
+    lastScannedLines: 0,
+  };
+}
+
 type BlockKind = "none" | "ul" | "ol" | "indented" | "other";
 
 interface FenceState {
@@ -88,6 +124,162 @@ function couldContinueBlock(kind: BlockKind, nextLine: string, isLastLine: boole
 }
 
 /**
+ * Incrementally advances block splitting for a streaming Markdown string.
+ *
+ * On append-only updates (without `\r`), resumes scanning at `state.cursor`
+ * (right after the last complete `\n`-terminated line) without rescanning
+ * earlier lines or copying `state.completed` unless a new block completes.
+ * If `source` is replaced instead of extended, resets cleanly from offset 0.
+ */
+export function advanceStreamingMarkdownBlocks(
+  state: IncrementalMarkdownBlocksState,
+  source: string,
+): IncrementalMarkdownBlocksState {
+  if (!source) {
+    return state.source === "" ? state : createStreamingMarkdownBlocksState();
+  }
+  if (source === state.source) {
+    return state;
+  }
+
+  const isAppend = source.length >= state.source.length && source.startsWith(state.source);
+  const suffixHasCR = isAppend
+    ? source.indexOf("\r", state.source.length) !== -1
+    : source.includes("\r");
+  const hasCR = (isAppend && state.hasCR) || suffixHasCR;
+
+  let scanText = source;
+  let completed = state.completed;
+  let copiedCompleted = false;
+  let cursor = state.cursor;
+  let tailStart = state.tailStart;
+  let blockKind = state.blockKind;
+  let fence = state.fence;
+  let blankRunEndOffset = state.blankRunEndOffset;
+
+  if (!isAppend || hasCR) {
+    scanText = hasCR ? source.replace(/\r\n?/g, "\n") : source;
+    completed = [];
+    copiedCompleted = true;
+    cursor = 0;
+    tailStart = 0;
+    blockKind = "none";
+    fence = null;
+    blankRunEndOffset = -1;
+  }
+
+  let effectiveTailStart = tailStart;
+  let pos = cursor;
+  let scannedLines = 0;
+  const n = scanText.length;
+
+  while (pos <= n) {
+    const nl = scanText.indexOf("\n", pos);
+    const hasNewline = nl !== -1;
+    const lineStart = pos;
+    const lineEnd = hasNewline ? nl : n;
+    const line = scanText.slice(lineStart, lineEnd);
+    scannedLines += 1;
+
+    const isBlank = BLANK_LINE_RE.test(line);
+
+    if (hasNewline) {
+      let handledByFence = false;
+      if (fence) {
+        // A blank line or line with shallower quote depth closes a blockquote-nested fence.
+        if (fence.quoteDepth > 0 && stripQuotePrefix(line).depth < fence.quoteDepth) {
+          fence = null;
+        } else if (matchesClosingFence(line, fence, blockKind === "ul" || blockKind === "ol")) {
+          fence = null;
+          handledByFence = true;
+        } else {
+          handledByFence = true;
+        }
+      }
+
+      if (!handledByFence) {
+        if (isBlank) {
+          if (blockKind !== "none" && blankRunEndOffset === -1) {
+            blankRunEndOffset = lineStart - 1;
+          }
+        } else {
+          if (blankRunEndOffset !== -1) {
+            if (!couldContinueBlock(blockKind, line, false)) {
+              const blockText = scanText.slice(tailStart, blankRunEndOffset);
+              if (blockText.trim().length > 0) {
+                if (!copiedCompleted) {
+                  completed = completed.slice();
+                  copiedCompleted = true;
+                }
+                completed.push(blockText);
+              }
+              tailStart = lineStart;
+              blockKind = classifyBlockStart(line);
+            }
+            blankRunEndOffset = -1;
+          } else if (blockKind === "none") {
+            tailStart = lineStart;
+            blockKind = classifyBlockStart(line);
+          }
+
+          const opened = matchOpeningFence(line, blockKind === "ul" || blockKind === "ol");
+          if (opened) {
+            fence = opened;
+          }
+        }
+      }
+
+      cursor = lineEnd + 1;
+      effectiveTailStart = tailStart;
+      pos = cursor;
+      continue;
+    }
+
+    // Final incomplete line (no trailing newline yet): do not advance `cursor`
+    // past `lineStart` unless this line permanently finalizes the previous block.
+    if (!fence && !isBlank) {
+      if (blankRunEndOffset !== -1) {
+        if (!couldContinueBlock(blockKind, line, true)) {
+          const blockText = scanText.slice(tailStart, blankRunEndOffset);
+          if (blockText.trim().length > 0) {
+            if (!copiedCompleted) {
+              completed = completed.slice();
+              copiedCompleted = true;
+            }
+            completed.push(blockText);
+          }
+          // Previous block is permanently finalized; reset checkpoint at `lineStart`
+          // so the incomplete line is re-classified cleanly as more chars arrive.
+          cursor = lineStart;
+          tailStart = lineStart;
+          effectiveTailStart = lineStart;
+          blockKind = "none";
+          fence = null;
+          blankRunEndOffset = -1;
+        }
+      } else if (blockKind === "none") {
+        effectiveTailStart = lineStart;
+      }
+    }
+    break;
+  }
+
+  const tail = scanText.slice(effectiveTailStart);
+  return {
+    source,
+    hasCR,
+    completed,
+    tail,
+    cursor,
+    tailStart,
+    blockKind,
+    fence,
+    blankRunEndOffset,
+    lastScannedLines: scannedLines,
+  };
+}
+
+/**
  * Splits a streaming Markdown string into immutable completed top-level blocks
  * and one mutable tail block.
  *
@@ -101,62 +293,6 @@ export function splitStreamingMarkdownBlocks(source: string): StreamingMarkdownB
   if (!source) {
     return { completed: [], tail: "" };
   }
-
-  const normalized = source.includes("\r") ? source.replace(/\r\n?/g, "\n") : source;
-  const lines = normalized.split("\n");
-  const completed: string[] = [];
-
-  let blockStart = 0;
-  let blockKind: BlockKind = "none";
-  let fence: FenceState | null = null;
-  let blankRunStart = -1;
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
-    const isBlank = BLANK_LINE_RE.test(line);
-
-    if (fence) {
-      // A blank line or line with shallower quote depth closes a blockquote-nested fence.
-      if (fence.quoteDepth > 0 && stripQuotePrefix(line).depth < fence.quoteDepth) {
-        fence = null;
-      } else if (matchesClosingFence(line, fence, blockKind === "ul" || blockKind === "ol")) {
-        fence = null;
-        continue;
-      } else {
-        continue;
-      }
-    }
-
-    if (isBlank) {
-      if (blockKind !== "none" && blankRunStart === -1) {
-        blankRunStart = i;
-      }
-      continue;
-    }
-
-    // Non-blank line after one or more blank lines: decide whether to split.
-    if (blankRunStart !== -1) {
-      const isLastLine = i === lines.length - 1;
-      if (!couldContinueBlock(blockKind, line, isLastLine)) {
-        const blockText = lines.slice(blockStart, blankRunStart).join("\n");
-        if (blockText.trim().length > 0) {
-          completed.push(blockText);
-        }
-        blockStart = i;
-        blockKind = classifyBlockStart(line);
-      }
-      blankRunStart = -1;
-    } else if (blockKind === "none") {
-      blockStart = i;
-      blockKind = classifyBlockStart(line);
-    }
-
-    const opened = matchOpeningFence(line, blockKind === "ul" || blockKind === "ol");
-    if (opened) {
-      fence = opened;
-    }
-  }
-
-  const tail = lines.slice(blockStart).join("\n");
-  return { completed, tail };
+  const state = advanceStreamingMarkdownBlocks(createStreamingMarkdownBlocksState(), source);
+  return { completed: state.completed, tail: state.tail };
 }

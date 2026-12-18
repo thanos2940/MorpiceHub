@@ -1,7 +1,12 @@
-import { Fragment, memo, useMemo, type ReactNode } from "react";
+import { Fragment, memo, useMemo, useRef, type ReactNode } from "react";
 import { useNavigate, type NavigateFunction } from "react-router-dom";
 import { Lexer, type Token, type Tokens } from "marked";
-import { splitStreamingMarkdownBlocks } from "../utils/markdownBlocks";
+import {
+  advanceStreamingMarkdownBlocks,
+  createStreamingMarkdownBlocksState,
+  hasReferenceLinkDefinition,
+  type IncrementalMarkdownBlocksState,
+} from "../utils/markdownBlocks";
 
 const MARKED_OPTIONS = { gfm: true, breaks: false } as const;
 
@@ -445,27 +450,43 @@ function Markdown({
   animate?: boolean;
 }) {
   const navigate = useNavigate();
+  const hasStreamedRef = useRef(streaming);
+  if (streaming) {
+    hasStreamedRef.current = true;
+  }
+  const splitterRef = useRef<IncrementalMarkdownBlocksState | null>(null);
 
-  const blocks = useMemo(
-    () => (streaming ? splitStreamingMarkdownBlocks(children) : null),
+  const needsFullDocParse = useMemo(
+    () => !streaming && (!hasStreamedRef.current || hasReferenceLinkDefinition(children)),
     [streaming, children],
   );
 
+  const blocks = useMemo(() => {
+    if (needsFullDocParse) return null;
+    const prev = splitterRef.current ?? createStreamingMarkdownBlocksState();
+    const next = advanceStreamingMarkdownBlocks(prev, children);
+    splitterRef.current = next;
+    return next;
+  }, [needsFullDocParse, children]);
+
   if (blocks) {
     const reveal = animate ? " prose-reveal" : "";
+    const blockElements: ReactNode[] = blocks.completed.map((block, index) => (
+      <MarkdownBlock key={index} content={block} navigate={navigate} animate={animate} />
+    ));
+    if (blocks.tail) {
+      blockElements.push(
+        <MarkdownBlock
+          key={blocks.completed.length}
+          content={blocks.tail}
+          navigate={navigate}
+          animate={animate}
+        />,
+      );
+    }
     return (
       <div className={`prose-hub${compact ? " prose-chat" : ""}${reveal}`}>
-        {blocks.completed.map((block, index) => (
-          <MarkdownBlock key={index} content={block} navigate={navigate} animate={animate} />
-        ))}
-        {blocks.tail && (
-          <MarkdownBlock
-            key={blocks.completed.length}
-            content={blocks.tail}
-            navigate={navigate}
-            animate={animate}
-          />
-        )}
+        {blockElements}
       </div>
     );
   }

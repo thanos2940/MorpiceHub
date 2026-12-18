@@ -6,14 +6,19 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { StaticRouter } from "react-router-dom/server.js";
 import { createServer } from "vite";
 
+import { Lexer } from "marked";
+
 const server = await createServer({
   server: { middlewareMode: true },
   appType: "custom",
   logLevel: "silent",
 });
-const { splitStreamingMarkdownBlocks } = await server.ssrLoadModule(
-  "./src/utils/markdownBlocks.ts",
-);
+const {
+  splitStreamingMarkdownBlocks,
+  createStreamingMarkdownBlocksState,
+  advanceStreamingMarkdownBlocks,
+  hasReferenceLinkDefinition,
+} = await server.ssrLoadModule("./src/utils/markdownBlocks.ts");
 const { default: Markdown } = await server.ssrLoadModule("./src/components/Markdown.tsx");
 test.after(() => server.close());
 
@@ -509,4 +514,265 @@ test("streaming benchmark: block-memoized parsing achieves O(N) scaling and <250
     results[4000].last10MemoMs < 10,
     `Expected flat per-frame parse time (<10 ms) during final 10 chunks at 4,000 chars, got ${results[4000].last10MemoMs.toFixed(2)} ms`,
   );
+});
+
+test("advanceStreamingMarkdownBlocks matches one-shot splitting, scans completed lines once, reuses completed[], and resets on replacement", () => {
+  const doc = buildRealisticMarkdown(3200);
+  const totalDocLines = doc.split("\n").length;
+  let state = createStreamingMarkdownBlocksState();
+  let totalScannedLines = 0;
+  let reusedCompletedCount = 0;
+
+  // Simulate word-by-word reveal updates (every ~12 chars)
+  const step = 12;
+  for (let end = step; end <= doc.length; end += step) {
+    const slice = doc.slice(0, end);
+    const prevCompleted = state.completed;
+    state = advanceStreamingMarkdownBlocks(state, slice);
+    totalScannedLines += state.lastScannedLines;
+
+    if (state.completed.length === prevCompleted.length && prevCompleted.length > 0) {
+      assert.equal(
+        state.completed,
+        prevCompleted,
+        `Expected completed[] reference reuse when no new block finalized at offset ${end}`,
+      );
+      reusedCompletedCount += 1;
+    }
+
+    const oneShot = splitStreamingMarkdownBlocks(slice);
+    assert.deepEqual(
+      { completed: state.completed, tail: state.tail },
+      oneShot,
+      `Incremental split diverged from one-shot split at offset ${end}`,
+    );
+  }
+
+  // Exact full doc at end
+  state = advanceStreamingMarkdownBlocks(state, doc);
+  assert.deepEqual(
+    { completed: state.completed, tail: state.tail },
+    splitStreamingMarkdownBlocks(doc),
+  );
+
+  // Linear scan check: each complete line is scanned once; only the active final line is revisited
+  // per update (totalScannedLines <= totalDocLines + numUpdates).
+  const numUpdates = Math.ceil(doc.length / step) + 1;
+  assert.ok(
+    totalScannedLines <= totalDocLines + numUpdates,
+    `Expected linear line scans (<= ${totalDocLines + numUpdates}), got ${totalScannedLines}`,
+  );
+  assert.ok(reusedCompletedCount > 50, `Expected frequent completed[] reuse, got ${reusedCompletedCount}`);
+
+  // Mid-stream replacement (retry/edit) resets state cleanly
+  const replacement = "## Retried Answer\n\n```ts\nconst ok = true;\n```\n\nAll good.";
+  const replaced = advanceStreamingMarkdownBlocks(state, replacement);
+  assert.deepEqual(
+    { completed: replaced.completed, tail: replaced.tail },
+    splitStreamingMarkdownBlocks(replacement),
+  );
+});
+
+test("Markdown keeps completed blocks mounted with zero Lexer.lex calls on settle unless reference links exist", () => {
+  const ReactInternals = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED;
+  const MarkdownInner = Markdown.type;
+  const noopNavigate = () => {};
+
+  function createHookRunner() {
+    const slots = [];
+    let cursor = 0;
+    const dispatcher = {
+      useContext() {
+        return {
+          basename: "",
+          navigator: { push: noopNavigate, replace: noopNavigate, go: noopNavigate },
+          location: { pathname: "/", search: "", hash: "", state: null, key: "default" },
+          matches: [],
+          future: { v7_relativeSplatPath: false },
+          static: false,
+        };
+      },
+      useRef(initial) {
+        const idx = cursor++;
+        if (!(idx in slots)) slots[idx] = { current: initial };
+        return slots[idx];
+      },
+      useMemo(factory, deps) {
+        const idx = cursor++;
+        const prev = slots[idx];
+        const changed =
+          !prev ||
+          !deps ||
+          prev.deps.length !== deps.length ||
+          deps.some((d, i) => !Object.is(d, prev.deps[i]));
+        if (changed) {
+          slots[idx] = { value: factory(), deps };
+        }
+        return slots[idx].value;
+      },
+      useCallback(fn, deps) {
+        return dispatcher.useMemo(() => fn, deps);
+      },
+      useState(initial) {
+        const idx = cursor++;
+        if (!(idx in slots)) slots[idx] = typeof initial === "function" ? initial() : initial;
+        return [slots[idx], () => {}];
+      },
+      useEffect() {
+        cursor++;
+      },
+      useLayoutEffect() {
+        cursor++;
+      },
+    };
+    return function run(fn) {
+      cursor = 0;
+      const prev = ReactInternals.ReactCurrentDispatcher.current;
+      ReactInternals.ReactCurrentDispatcher.current = dispatcher;
+      try {
+        return fn();
+      } finally {
+        ReactInternals.ReactCurrentDispatcher.current = prev;
+      }
+    };
+  }
+
+  function createMarkdownHarness() {
+    const runRoot = createHookRunner();
+    const blockRunners = new Map();
+    let mountedKeys = new Set();
+    let unmountedKeys = [];
+
+    function render(props) {
+      const rootEl = runRoot(() => MarkdownInner(props));
+      const rawChildren = React.Children.toArray(rootEl.props.children).filter(Boolean);
+      const nextKeys = new Set();
+      const renderedBlocks = [];
+
+      for (let i = 0; i < rawChildren.length; i += 1) {
+        const child = rawChildren[i];
+        // Use React's reconciler key identity (explicit key or positional index)
+        const key = child.key ?? `pos:${i}`;
+        nextKeys.add(key);
+        let runner = blockRunners.get(key);
+        if (!runner) {
+          runner = createHookRunner();
+          blockRunners.set(key, runner);
+        }
+        const blockType = child.type.type ?? child.type;
+        const blockTree = runner(() => blockType(child.props));
+        renderedBlocks.push({ key, props: child.props, tree: blockTree });
+      }
+
+      unmountedKeys = [];
+      for (const prevKey of mountedKeys) {
+        if (!nextKeys.has(prevKey)) {
+          unmountedKeys.push(prevKey);
+          blockRunners.delete(prevKey);
+        }
+      }
+      mountedKeys = nextKeys;
+      return { rootEl, renderedBlocks, unmountedKeys };
+    }
+
+    return { render };
+  }
+
+  const origLex = Lexer.lex;
+  let lexCalls = 0;
+  Lexer.lex = function (...args) {
+    lexCalls += 1;
+    return origLex.apply(this, args);
+  };
+
+  try {
+    // 1. Streamed reply WITHOUT reference-link definitions
+    const doc = [
+      "## Summary",
+      "",
+      "First completed paragraph with **bold** text.",
+      "",
+      "- Item one",
+      "- Item two",
+      "",
+      "Final tail paragraph.",
+    ].join("\n");
+
+    const harness = createMarkdownHarness();
+    const step1 = harness.render({
+      children: doc.slice(0, 40),
+      compact: true,
+      streaming: true,
+      animate: true,
+    });
+    assert.ok(step1.rootEl.props.className.includes("prose-reveal"));
+
+    const step2 = harness.render({
+      children: doc,
+      compact: true,
+      streaming: true,
+      animate: true,
+    });
+    assert.equal(step2.renderedBlocks.length, 4);
+    assert.ok(step2.rootEl.props.className.includes("prose-reveal"));
+
+    // Settle: streaming & animate flip to false
+    lexCalls = 0;
+    const settled = harness.render({
+      children: doc,
+      compact: true,
+      streaming: false,
+      animate: false,
+    });
+
+    assert.equal(lexCalls, 0, `Expected 0 Lexer.lex calls on settle, got ${lexCalls}`);
+    assert.deepEqual(settled.unmountedKeys, [], "Completed blocks must not unmount on settle");
+    assert.equal(settled.renderedBlocks.length, 4);
+    assert.equal(settled.rootEl.props.className, "prose-hub prose-chat");
+
+    const settledHtml = renderToStaticMarkup(
+      React.createElement(
+        "div",
+        { className: settled.rootEl.props.className },
+        settled.renderedBlocks.map((b) => React.createElement(React.Fragment, { key: b.key }, b.tree)),
+      ),
+    );
+    assert.doesNotMatch(settledHtml, /chat-word|prose-reveal/);
+    assert.equal(
+      settledHtml.replace(/>\n+</g, "><"),
+      renderMarkdownHtml(doc, { compact: true, streaming: false }).replace(/>\n+</g, "><"),
+    );
+
+    // 2. Streamed reply WITH reference-link definitions falls back to full-document parse on settle
+    const refDoc = "Read the [reference link][plex-ref] for details.\n\n[plex-ref]: https://support.plex.tv";
+    assert.equal(hasReferenceLinkDefinition(doc), false);
+    assert.equal(hasReferenceLinkDefinition(refDoc), true);
+
+    const refHarness = createMarkdownHarness();
+    refHarness.render({ children: refDoc, compact: true, streaming: true, animate: true });
+    lexCalls = 0;
+    const refSettled = refHarness.render({
+      children: refDoc,
+      compact: true,
+      streaming: false,
+      animate: false,
+    });
+    assert.equal(lexCalls, 1, "Expected 1 full-document Lexer.lex call on settle for reference links");
+    const refSettledHtml = renderToStaticMarkup(
+      React.createElement(
+        "div",
+        { className: refSettled.rootEl.props.className },
+        refSettled.renderedBlocks.map((b) =>
+          React.createElement(React.Fragment, { key: b.key }, b.tree),
+        ),
+      ),
+    );
+    assert.ok(
+      refSettledHtml.includes(
+        '<a href="https://support.plex.tv" target="_blank" rel="noopener noreferrer">reference link</a>',
+      ),
+    );
+  } finally {
+    Lexer.lex = origLex;
+  }
 });
