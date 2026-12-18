@@ -116,7 +116,7 @@ export function useSmoothReveal(
     return () => window.clearTimeout(id);
   }, [settled, reduced]);
 
-  if (reduced) return { shown: text, revealing: streaming };
+  if (reduced) return { shown: text, revealing: false };
   return {
     shown: caughtUp ? text : text.slice(0, effectiveLen),
     revealing: streaming || !caughtUp || lingering,

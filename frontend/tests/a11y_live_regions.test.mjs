@@ -42,12 +42,7 @@ test("Chat.tsx and ChatHistorySheet.tsx expose mobile delete button (>=44px), up
   );
   assert.match(
     chat,
-    /\{thinking && running\.length === 0 && \(\s*<ThinkingPill\b/,
-  );
-  // The pill that crossfades out is hidden from assistive tech.
-  assert.match(
-    chat,
-    /\{thinkingPill\.leaving && \([\s\S]*?<ThinkingPill\b[^>]*\bleaving\b/,
+    /\{thinkingPill\.mounted && \([\s\S]*?<ThinkingPill[\s\S]*?leaving=\{thinkingPill\.leaving\}/,
   );
   const chatEffects = readSrc("components/ChatEffects.tsx");
   assert.match(

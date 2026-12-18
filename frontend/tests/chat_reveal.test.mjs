@@ -14,7 +14,7 @@ const server = await createServer({
 test.after(() => server.close());
 
 const { default: Markdown } = await server.ssrLoadModule("./src/components/Markdown.tsx");
-const { advanceWords, countWords } = await server.ssrLoadModule("./src/hooks/useSmoothReveal.ts");
+const { advanceWords, countWords, useSmoothReveal } = await server.ssrLoadModule("./src/hooks/useSmoothReveal.ts");
 const indexCss = fs.readFileSync("./src/index.css", "utf8");
 const chatSrc = fs.readFileSync("./src/pages/Chat.tsx", "utf8");
 
@@ -56,12 +56,54 @@ test("finished Markdown renders plain text with no word spans", () => {
   assert.match(html, /<strong>Direct Play<\/strong>/);
 });
 
-test("MessageBubble reveals streamed text smoothly and crossfades the thinking pill", () => {
+test("reduced-motion streaming Markdown keeps incremental blocks without word spans", () => {
+  const html = render("Try **Direct Play** now.\n\nNext paragraph", {
+    streaming: true,
+    animate: false,
+  });
+  assert.doesNotMatch(html, /chat-word|prose-reveal/);
+  assert.match(html, /<strong>Direct Play<\/strong>/);
+  assert.match(html, /<p>Next paragraph<\/p>/);
+});
+
+test("useSmoothReveal returns full text with revealing=false under prefers-reduced-motion", () => {
+  const prevWindow = globalThis.window;
+  globalThis.window = {
+    matchMedia: (query) => ({ matches: query === "(prefers-reduced-motion: reduce)" }),
+  };
+  try {
+    let result = null;
+    function Probe() {
+      result = useSmoothReveal("Hello world from concierge", true);
+      return null;
+    }
+    renderToStaticMarkup(React.createElement(Probe));
+    assert.deepEqual(result, { shown: "Hello world from concierge", revealing: false });
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});
+
+test("MessageBubble reveals streamed text smoothly and crossfades a single ThinkingPill node", () => {
   assert.match(chatSrc, /useSmoothReveal\(cleanContent, isStreaming\)/);
-  assert.match(chatSrc, /<Markdown compact streaming=\{revealing\} animate=\{revealing\}>\s*\{shownContent\}/);
+  assert.match(
+    chatSrc,
+    /<Markdown compact streaming=\{isStreaming \|\| revealing\} animate=\{revealing\}>\s*\{shownContent\}/,
+  );
   assert.match(chatSrc, /usePresence\(thinking && running\.length === 0, 420\)/);
-  // Copy waits until the reveal has finished.
-  assert.match(chatSrc, /showCopy = Boolean\(cleanContent\) && !revealing/);
+  // ThinkingPill stays mounted as one node inside [grid-area:1/1] and toggles leaving.
+  assert.match(
+    chatSrc,
+    /\{thinkingPill\.mounted && \(\s*<div className=\{`\[grid-area:1\/1\]\$\{thinkingPill\.leaving \? " pointer-events-none" : ""\}`\}>\s*<ThinkingPill[\s\S]*?leaving=\{thinkingPill\.leaving\}/,
+  );
+  assert.equal(
+    (chatSrc.match(/<ThinkingPill\b/g) ?? []).length,
+    1,
+    "ThinkingPill must be rendered in a single branch so CSS exit transition runs on the same node",
+  );
+  // Copy waits until both streaming and smooth reveal have finished.
+  assert.match(chatSrc, /showCopy = Boolean\(cleanContent\) && !isStreaming && !revealing/);
 });
 
 test("word and pill motion is compositor-friendly and opt-in under reduced motion", () => {
@@ -72,8 +114,12 @@ test("word and pill motion is compositor-friendly and opt-in under reduced motio
   // No animation is attached to words or the pill sheen outside that block.
   const outside = indexCss.slice(0, mqStart);
   assert.doesNotMatch(outside, /\.chat-word\s*\{[^}]*animation/);
+  // Entrance animation is scoped away from leaving pills so exit transitions are not overridden.
+  assert.match(indexCss, /\.chat-thinking-pill:not\(\[data-leaving\]\)\s*\{\s*animation:\s*chat-thinking-in/);
+  // No background-position animations or keyframes remain in index.css.
+  assert.doesNotMatch(indexCss, /background-position/);
 
-  for (const name of ["chat-word-in", "chat-block-in", "chat-thinking-in", "chat-sparkle-turn"]) {
+  for (const name of ["chat-word-in", "chat-block-in", "chat-thinking-in", "chat-sparkle-turn", "chat-label-shimmer"]) {
     const start = indexCss.indexOf(`@keyframes ${name} {`);
     assert.ok(start !== -1, `missing @keyframes ${name}`);
     let depth = 0;
@@ -87,8 +133,9 @@ test("word and pill motion is compositor-friendly and opt-in under reduced motio
       }
     }
     const props = [...indexCss.slice(start, end).matchAll(/([a-z-]+)\s*:/g)].map((m) => m[1]);
+    const allowed = name === "chat-word-in" ? ["opacity", "transform", "color"] : ["opacity", "transform"];
     for (const prop of props) {
-      assert.ok(["opacity", "transform", "color"].includes(prop), `${name} animates ${prop}`);
+      assert.ok(allowed.includes(prop), `${name} animates ${prop}`);
     }
   }
 });

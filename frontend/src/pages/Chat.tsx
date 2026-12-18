@@ -3371,7 +3371,7 @@ export const MessageBubble = memo(function MessageBubble({
         message.retryOpenConversationId != null ||
         message.retryEscalation != null),
   );
-  const showCopy = Boolean(cleanContent) && !revealing;
+  const showCopy = Boolean(cleanContent) && !isStreaming && !revealing;
   const thinkingLabel = message.isThinking
     ? t("chat.thinking", { defaultValue: "Thinking…" })
     : t("common.loading");
@@ -3413,12 +3413,13 @@ export const MessageBubble = memo(function MessageBubble({
           when it unmounts. */}
       {(thinkingPill.mounted || cleanContent) && (
         <div className="grid">
-          {thinking && running.length === 0 && (
-            <ThinkingPill label={thinkingLabel} showLabel={Boolean(message.isThinking)} />
-          )}
-          {thinkingPill.leaving && (
-            <div className="pointer-events-none [grid-area:1/1]">
-              <ThinkingPill label={thinkingLabel} showLabel={Boolean(message.isThinking)} leaving />
+          {thinkingPill.mounted && (
+            <div className={`[grid-area:1/1]${thinkingPill.leaving ? " pointer-events-none" : ""}`}>
+              <ThinkingPill
+                label={thinkingLabel}
+                showLabel={Boolean(message.isThinking)}
+                leaving={thinkingPill.leaving}
+              />
             </div>
           )}
 
@@ -3431,7 +3432,7 @@ export const MessageBubble = memo(function MessageBubble({
                   <div className="prose-hub prose-chat whitespace-pre-wrap">{shownContent}</div>
                 }
               >
-                <Markdown compact streaming={revealing} animate={revealing}>
+                <Markdown compact streaming={isStreaming || revealing} animate={revealing}>
                   {shownContent}
                 </Markdown>
               </Suspense>

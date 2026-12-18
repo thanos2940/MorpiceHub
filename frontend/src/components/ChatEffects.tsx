@@ -1,6 +1,15 @@
 import { useEffect, useId, useRef, type ReactNode } from "react";
 import type { ChatStagePhase } from "../hooks/useChatStagePhase";
-import { DOT_LEVELS, drawChatDots, parseColor, tintTowardWhite, type Rgb } from "../utils/chatDots";
+import {
+  DOT_LEVELS,
+  MAX_DOT_DT_SEC,
+  drawChatDots,
+  easeDotLevel,
+  getDotFieldOptions,
+  parseColor,
+  tintTowardWhite,
+  type Rgb,
+} from "../utils/chatDots";
 
 export type ChatComposerState = "idle" | "focused" | "typing" | "replying";
 
@@ -139,12 +148,12 @@ export function ChatStageDots({ phase }: { phase: ChatStagePhase }) {
     if (!canvas || !ctx) return;
     const reduced = prefersReducedMotion();
     const palette = readDotPalette(canvas);
-    const start = performance.now();
     let level = 0;
     let raf = 0;
-    let frame = 0;
+    let elapsedSec = 0;
+    let lastDraw = 0;
 
-    const draw = (now: number) => {
+    const draw = (dtSec: number) => {
       const width = canvas.clientWidth;
       const height = canvas.clientHeight;
       // The chat pane stays mounted (hidden) under other tabs.
@@ -157,33 +166,115 @@ export function ChatStageDots({ phase }: { phase: ChatStagePhase }) {
         canvas.height = ph;
       }
       const target = DOT_LEVELS[phaseRef.current];
-      level = reduced ? target : level + (target - level) * 0.035;
+      level = reduced ? target : easeDotLevel(level, target, dtSec);
+      if (!reduced) elapsedSec += dtSec;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, width, height);
-      const wide = width >= 640;
-      drawChatDots(ctx, width, height, reduced ? 4 : (now - start) / 1000, level, {
-        pitch: wide ? 8 : 7,
-        maxRadius: wide ? 1.9 : 1.7,
-        palette,
-      });
+      drawChatDots(ctx, width, height, reduced ? 4 : elapsedSec, level, getDotFieldOptions(width, palette));
     };
 
     if (reduced) {
-      redrawRef.current = () => draw(performance.now());
-      draw(start);
+      const redraw = () => draw(0);
+      redrawRef.current = redraw;
+      redraw();
+      let ro: ResizeObserver | null = null;
+      if (typeof ResizeObserver !== "undefined") {
+        ro = new ResizeObserver(() => redraw());
+        ro.observe(canvas);
+      }
       return () => {
+        ro?.disconnect();
         redrawRef.current = null;
       };
     }
 
+    let docVisible = typeof document === "undefined" ? true : !document.hidden;
+    let hasSize = canvas.clientWidth > 0 && canvas.clientHeight > 0;
+    let inViewport = true;
+
+    const pause = () => {
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+      lastDraw = 0;
+    };
+
+    const shouldRun = () => docVisible && hasSize && inViewport;
+
     const loop = (now: number) => {
-      frame += 1;
-      // Very wide screens draw at half rate: the motion is slow enough.
-      if (canvas.clientWidth * canvas.clientHeight < 420_000 || frame % 2 === 0) draw(now);
+      raf = 0;
+      const width = canvas.clientWidth;
+      const height = canvas.clientHeight;
+      if (!width || !height) {
+        hasSize = false;
+        pause();
+        return;
+      }
+      if (!shouldRun()) {
+        pause();
+        return;
+      }
+      // Cap mobile (<640px) and very wide screens to ~30fps: the swirl is slow
+      // enough that 30fps reads smoothly while halving CPU/GPU work.
+      const minFrameMs = width < 640 || width * height >= 420_000 ? 32 : 0;
+      if (!lastDraw || now - lastDraw >= minFrameMs) {
+        const dtSec = lastDraw
+          ? Math.min(MAX_DOT_DT_SEC, Math.max(0, (now - lastDraw) / 1000))
+          : 1 / 60;
+        lastDraw = now;
+        draw(dtSec);
+      }
       raf = requestAnimationFrame(loop);
     };
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
+
+    const sync = () => {
+      if (shouldRun()) {
+        if (!raf) raf = requestAnimationFrame(loop);
+      } else {
+        pause();
+      }
+    };
+
+    const onVisibilityChange = () => {
+      docVisible = !document.hidden;
+      sync();
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => {
+        hasSize = canvas.clientWidth > 0 && canvas.clientHeight > 0;
+        sync();
+      });
+      ro.observe(canvas);
+    }
+
+    let io: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== "undefined") {
+      io = new IntersectionObserver((entries) => {
+        const entry = entries[entries.length - 1];
+        if (entry) {
+          inViewport = entry.isIntersecting;
+          sync();
+        }
+      });
+      io.observe(canvas);
+    }
+
+    sync();
+
+    return () => {
+      pause();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+      ro?.disconnect();
+      io?.disconnect();
+    };
   }, []);
 
   useEffect(() => {

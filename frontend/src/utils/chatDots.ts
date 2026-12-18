@@ -23,7 +23,47 @@ export interface DotFieldOptions {
 /** Target intensity of the dot field for each stage phase. */
 export const DOT_LEVELS = { idle: 0, thinking: 1, answering: 0.42, settling: 0 } as const;
 
+/** Exponential easing rate (1/s) matching the previous 60Hz * 0.035 feel. */
+export const DOT_LEVEL_EASE_RATE = 2.14;
+/** Maximum delta-time step (s) so backgrounded tabs never cause a jump. */
+export const MAX_DOT_DT_SEC = 0.1;
+
+/** Frame-rate-independent exponential easing for dot field intensity. */
+export function easeDotLevel(current: number, target: number, dtSec: number): number {
+  const dt = Math.min(MAX_DOT_DT_SEC, Math.max(0, dtSec));
+  if (dt === 0) return current;
+  return current + (target - current) * (1 - Math.exp(-DOT_LEVEL_EASE_RATE * dt));
+}
+
+/**
+ * Picks grid pitch and max dot radius for the viewport width. Narrow mobile
+ * viewports use a wider pitch to halve per-frame dot work while keeping a
+ * rich halftone feel.
+ */
+export function getDotFieldOptions(width: number, palette: readonly Rgb[]): DotFieldOptions {
+  const wide = width >= 640;
+  return {
+    pitch: wide ? 8 : 10,
+    maxRadius: wide ? 1.9 : 2.0,
+    palette,
+  };
+}
+
 const TAU = Math.PI * 2;
+const fillStyleCache = new Map<number, string>();
+
+function fillStyleForKey(key: number): string {
+  let style = fillStyleCache.get(key);
+  if (!style) {
+    const r = ((key >> 15) & 31) << 3;
+    const g = ((key >> 10) & 31) << 3;
+    const b = ((key >> 5) & 31) << 3;
+    const alpha = (key & 31) / 20;
+    style = `rgba(${r},${g},${b},${alpha})`;
+    fillStyleCache.set(key, style);
+  }
+  return style;
+}
 
 /** Parses `#rgb` / `#rrggbb` / `rgb(r g b)` / `rgb(r, g, b)` into a triplet. */
 export function parseColor(value: string): Rgb | null {
@@ -76,10 +116,11 @@ export function drawChatDots(
   const vy1 = height * (0.66 + 0.1 * Math.cos(t * 0.26));
   const spin0 = 0.9 + 0.35 * Math.sin(t * 0.5);
   const spin1 = -(0.9 + 0.35 * Math.sin(t * 0.5 + 1));
-  const r2 = (Math.min(width, 520) * 0.42) ** 2;
+  const invR2 = -1 / ((Math.min(width, 520) * 0.42) ** 2);
+  const invWidth = 1 / width;
   const rowStep = pitch * 0.866;
   const span = palette.length - 1;
-  const buckets = new Map<string, number[]>();
+  const buckets = new Map<number, number[]>();
   let count = 0;
 
   for (let gy = 0, row = 0; gy < height + pitch; gy += rowStep, row += 1) {
@@ -93,38 +134,40 @@ export function drawChatDots(
       // Swirl around the two wandering vortices.
       let dx = x - vx0;
       let dy = y - vy0;
-      let a = spin0 * Math.exp(-(dx * dx + dy * dy) / r2);
+      let a = spin0 * Math.exp((dx * dx + dy * dy) * invR2);
       let c = Math.cos(a);
       let s = Math.sin(a);
       x = vx0 + dx * c - dy * s;
       y = vy0 + dx * s + dy * c;
       dx = x - vx1;
       dy = y - vy1;
-      a = spin1 * Math.exp(-(dx * dx + dy * dy) / r2);
+      a = spin1 * Math.exp((dx * dx + dy * dy) * invR2);
       c = Math.cos(a);
       s = Math.sin(a);
       x = vx1 + dx * c - dy * s + rippleX;
       y = vy1 + dx * s + dy * c + 2.5 * Math.cos(gx * 0.04 - t * 0.7);
 
+      const nx = gx * invWidth;
       const n =
         0.5 + 0.25 * Math.sin(gx * 0.021 + t * 0.8) + 0.25 * Math.sin(gy * 0.033 - t * 0.6 + gx * 0.008);
-      const edge = Math.max(Math.abs(gx / width - 0.5) * 2 - 0.55, 0) / 0.45;
+      const edge = Math.max(Math.abs(nx - 0.5) * 2 - 0.55, 0) / 0.45;
       const side = edge * edge * Math.min(1, ey * 1.6) * 0.4;
       const intensity = Math.min(1, (env * (0.45 + 0.75 * n) + side) * level);
       const r = maxRadius * intensity;
       if (r < 0.28) continue;
 
-      const pos = (((gx / width) * span * 0.75 + t * 0.06) % span + span) % span;
+      const pos = ((nx * span * 0.75 + t * 0.06) % span + span) % span;
       const i0 = Math.floor(pos);
       const f = pos - i0;
       const c0 = palette[i0];
       const c1 = palette[Math.min(span, i0 + 1)];
-      // Quantise colour and alpha so dots batch into a handful of fills.
-      const q = (v: number) => (Math.round(v) >> 3) << 3;
-      const alpha = Math.round((0.18 + 0.62 * intensity) * 20) / 20;
-      const key = `rgba(${q(c0[0] + (c1[0] - c0[0]) * f)},${q(c0[1] + (c1[1] - c0[1]) * f)},${q(
-        c0[2] + (c1[2] - c0[2]) * f,
-      )},${alpha})`;
+      // Quantise colour and alpha into a packed integer key to avoid per-dot
+      // string allocations while batching dots into a handful of fills.
+      const qr = Math.min(31, Math.max(0, Math.round(c0[0] + (c1[0] - c0[0]) * f) >> 3));
+      const qg = Math.min(31, Math.max(0, Math.round(c0[1] + (c1[1] - c0[1]) * f) >> 3));
+      const qb = Math.min(31, Math.max(0, Math.round(c0[2] + (c1[2] - c0[2]) * f) >> 3));
+      const qa = Math.round((0.18 + 0.62 * intensity) * 20);
+      const key = (qr << 15) | (qg << 10) | (qb << 5) | qa;
       let bucket = buckets.get(key);
       if (!bucket) {
         bucket = [];
@@ -135,8 +178,8 @@ export function drawChatDots(
     }
   }
 
-  for (const [fill, bucket] of buckets) {
-    ctx.fillStyle = fill;
+  for (const [key, bucket] of buckets) {
+    ctx.fillStyle = fillStyleForKey(key);
     ctx.beginPath();
     for (let i = 0; i < bucket.length; i += 3) {
       ctx.moveTo(bucket[i] + bucket[i + 2], bucket[i + 1]);

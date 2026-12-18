@@ -129,3 +129,62 @@ test("stage motion is compositor-only and opt-in under prefers-reduced-motion", 
   // The old swirling blobs, sparks and dot rows are gone for good.
   assert.doesNotMatch(indexCss, /chat-stage-orb|chat-spark-rise|swirl-dot|chat-aura-orb|chat-top-ribbon/);
 });
+
+test("easeDotLevel is frame-rate-independent and clamps large delta-time spikes", async () => {
+  const { easeDotLevel, MAX_DOT_DT_SEC } = await server.ssrLoadModule("./src/utils/chatDots.ts");
+
+  // One 60Hz frame should match two 120Hz frames.
+  const one60 = easeDotLevel(0, 1, 1 / 60);
+  const two120 = easeDotLevel(easeDotLevel(0, 1, 1 / 120), 1, 1 / 120);
+  assert.ok(Math.abs(one60 - two120) < 1e-9, `expected 60Hz (${one60}) === 2x120Hz (${two120})`);
+  // Matches the previous 60Hz * 0.035 feel closely.
+  assert.ok(Math.abs(one60 - 0.035) < 0.002, `expected ~0.035 at 60Hz, got ${one60}`);
+
+  // Huge dt after resuming from background is clamped to MAX_DOT_DT_SEC.
+  assert.equal(easeDotLevel(0.2, 1, 10), easeDotLevel(0.2, 1, MAX_DOT_DT_SEC));
+  assert.equal(easeDotLevel(0.5, 1, 0), 0.5);
+  assert.equal(easeDotLevel(0.5, 1, -1), 0.5);
+});
+
+test("getDotFieldOptions lowers mobile grid density while keeping a rich halftone field", async () => {
+  const { drawChatDots, getDotFieldOptions } = await server.ssrLoadModule("./src/utils/chatDots.ts");
+  const palette = [[255, 214, 176], [246, 190, 214], [204, 196, 255]];
+  const mobileOpts = getDotFieldOptions(390, palette);
+  const desktopOpts = getDotFieldOptions(1024, palette);
+  assert.ok(mobileOpts.pitch > desktopOpts.pitch, "narrow viewports should use wider pitch to reduce dot work");
+
+  let count = 0;
+  const sink = {
+    fillStyle: "",
+    beginPath() {},
+    moveTo() {},
+    arc() {
+      count += 1;
+    },
+    fill() {},
+  };
+  const drawn = drawChatDots(sink, 390, 420, 3, 1, mobileOpts);
+  assert.equal(drawn, count);
+  assert.ok(drawn > 400 && drawn < 1800, `expected balanced mobile dot count, got ${drawn}`);
+});
+
+test("ChatStageDots pauses when hidden/zero-sized/off-screen and redraws on resize under reduced motion", () => {
+  const effectsSrc = fs.readFileSync("./src/components/ChatEffects.tsx", "utf8");
+  const dotsStart = effectsSrc.indexOf("export function ChatStageDots");
+  const dotsEnd = effectsSrc.indexOf("export function ChatStage(", dotsStart);
+  const dotsSrc = effectsSrc.slice(dotsStart, dotsEnd);
+  assert.ok(dotsStart !== -1 && dotsEnd > dotsStart);
+
+  // Lifecycle pause/resume guards.
+  assert.match(dotsSrc, /visibilitychange/);
+  assert.match(dotsSrc, /document\.hidden/);
+  assert.match(dotsSrc, /new ResizeObserver\(/);
+  assert.match(dotsSrc, /new IntersectionObserver\(/);
+  assert.match(dotsSrc, /cancelAnimationFrame\(/);
+  // Delta-time easing replaces frame-rate-dependent * 0.035.
+  assert.match(dotsSrc, /easeDotLevel\(/);
+  assert.doesNotMatch(dotsSrc, /\*\s*0\.035/);
+  // Reduced-motion branch attaches a ResizeObserver to redraw on orientation/viewport resize.
+  const reducedBranch = dotsSrc.slice(dotsSrc.indexOf("if (reduced)"), dotsSrc.indexOf("let docVisible"));
+  assert.match(reducedBranch, /new ResizeObserver\(/);
+});
