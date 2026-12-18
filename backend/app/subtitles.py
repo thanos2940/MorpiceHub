@@ -30,6 +30,8 @@ import re
 import unicodedata
 import uuid
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -352,8 +354,18 @@ def _build_request_row(
     )
 
 
+@contextmanager
+def _db_session(session: Session | None) -> Iterator[Session]:
+    """Yield an explicit session or open a short-lived one for a single DB boundary."""
+    if session is not None:
+        yield session
+        return
+    with Session(engine, expire_on_commit=False) as own_session:
+        yield own_session
+
+
 async def submit(
-    session: Session,
+    session: Session | None,
     user: User,
     item: dict,
     season: int | None,
@@ -374,7 +386,9 @@ async def submit(
     if item.get("media_type") == "show" and season is None:
         raise SubtitleError("season_required")
 
-    if duplicate := _find_duplicate(session, user, item, season, episodes, retranslate):
+    with _db_session(session) as db:
+        duplicate = _find_duplicate(db, user, item, season, episodes, retranslate)
+    if duplicate:
         return duplicate, None
 
     response = await omnisub.request_subtitles({
@@ -396,9 +410,10 @@ async def submit(
         batch_id=batch_id,
         plex_rating_key=resolved_plex_key,
     )
-    session.add(row)
-    session.commit()
-    session.refresh(row)
+    with _db_session(session) as db:
+        db.add(row)
+        db.commit()
+        db.refresh(row)
     log.info(
         "Subtitle request %s (%s) filed for %s%s: %s",
         row.id, row.omnisub_id, user.username, " (retranslate)" if retranslate else "",
@@ -433,7 +448,7 @@ async def show_plan(item: dict, retranslate: bool) -> list[dict]:
 
 
 async def submit_show(
-    session: Session,
+    session: Session | None,
     user: User,
     item: dict,
     retranslate: bool = False,
@@ -491,11 +506,12 @@ async def submit_show(
 
     resolved: dict[int, tuple[SubtitleRequest, dict | None]] = {}
     to_submit: list[tuple[int, int, list[int] | None]] = []
-    for idx, (season_num, chunk) in enumerate(work_items):
-        if duplicate := _find_duplicate(session, user, item, season_num, chunk, retranslate):
-            resolved[idx] = (duplicate, None)
-        else:
-            to_submit.append((idx, season_num, chunk))
+    with _db_session(session) as db:
+        for idx, (season_num, chunk) in enumerate(work_items):
+            if duplicate := _find_duplicate(db, user, item, season_num, chunk, retranslate):
+                resolved[idx] = (duplicate, None)
+            else:
+                to_submit.append((idx, season_num, chunk))
 
     if to_submit:
         batch_id = uuid.uuid4().hex
@@ -536,19 +552,21 @@ async def submit_show(
                 batch_id=batch_id,
                 plex_rating_key=plex_key,
             )
-            session.add(row)
             created_rows.append((row, result))
             resolved[idx] = (row, result)
 
         if created_rows:
-            session.commit()
-            for row, response in created_rows:
-                session.refresh(row)
-                log.info(
-                    "Subtitle request %s (%s) filed for %s%s: %s",
-                    row.id, row.omnisub_id, user.username, " (retranslate)" if retranslate else "",
-                    response.get("summary"),
-                )
+            with _db_session(session) as db:
+                for row, _ in created_rows:
+                    db.add(row)
+                db.commit()
+                for row, response in created_rows:
+                    db.refresh(row)
+                    log.info(
+                        "Subtitle request %s (%s) filed for %s%s: %s",
+                        row.id, row.omnisub_id, user.username, " (retranslate)" if retranslate else "",
+                        response.get("summary"),
+                    )
 
         if first_error is not None:
             raise first_error

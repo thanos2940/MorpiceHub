@@ -10,8 +10,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from typing import Any, Literal
-from collections.abc import Awaitable, Callable
 
 from sqlmodel import Session, col, func, select
 
@@ -761,69 +762,83 @@ async def invite_plex_user_and_welcome(
 # ---------------------------------------------------------------------------
 
 
+@contextmanager
+def _db_session(session: Session | None) -> Iterator[Session]:
+    """Yield an explicit session or open a short-lived one for a single DB boundary."""
+    if session is not None:
+        yield session
+        return
+    with Session(engine, expire_on_commit=False) as own_session:
+        yield own_session
+
+
 async def reply_to_escalation(
-    session: Session,
+    session: Session | None,
     escalation_id: int,
     *,
     status: EscalationStatus | str,
     reply: str | None = None,
 ) -> dict[str, Any]:
     """Update an escalation's status/reply, commit, and dispatch conditional push notification."""
-    escalation = session.get(Escalation, int(escalation_id))
-    if escalation is None:
-        raise AdminOpsError(
-            "not_found",
-            f"Escalation #{escalation_id} was not found.",
-            public_message="Escalation not found",
-            error_code="escalation_not_found",
-            error_params={"id": str(escalation_id)},
-        )
-
-    if isinstance(status, EscalationStatus):
-        new_status = status
-    else:
-        try:
-            new_status = EscalationStatus(str(status or "").strip().lower())
-        except ValueError as exc:
+    with _db_session(session) as db:
+        escalation = db.get(Escalation, int(escalation_id))
+        if escalation is None:
             raise AdminOpsError(
-                "bad_request", "Invalid escalation status.",
-                error_code="invalid_escalation_status",
-            ) from exc
+                "not_found",
+                f"Escalation #{escalation_id} was not found.",
+                public_message="Escalation not found",
+                error_code="escalation_not_found",
+                error_params={"id": str(escalation_id)},
+            )
 
-    previous = escalation.status
-    clean_reply = (reply or "").strip()
-    new_reply = bool(clean_reply and clean_reply != (escalation.admin_reply or ""))
+        if isinstance(status, EscalationStatus):
+            new_status = status
+        else:
+            try:
+                new_status = EscalationStatus(str(status or "").strip().lower())
+            except ValueError as exc:
+                raise AdminOpsError(
+                    "bad_request", "Invalid escalation status.",
+                    error_code="invalid_escalation_status",
+                ) from exc
 
-    escalation.status = new_status
-    if clean_reply:
-        escalation.admin_reply = clean_reply
-        escalation.replied_at = utcnow()
-    session.add(escalation)
-    session.commit()
+        previous = escalation.status
+        clean_reply = (reply or "").strip()
+        new_reply = bool(clean_reply and clean_reply != (escalation.admin_reply or ""))
+
+        escalation.status = new_status
+        if clean_reply:
+            escalation.admin_reply = clean_reply
+            escalation.replied_at = utcnow()
+        db.add(escalation)
+        db.commit()
+
+        esc_id = escalation.id
+        esc_user_id = escalation.user_id
+        admin_reply = escalation.admin_reply
+        replied_at = escalation.replied_at
 
     status_value = str(getattr(new_status, "value", new_status))
     if new_reply:
         await push.notify_escalation(
-            escalation.user_id,
+            esc_user_id,
             status_value,
-            escalation.id,
+            esc_id,
             reply=clean_reply,
         )
     elif previous != new_status:
         # Let the person who reported it know it is being looked at.
         await push.notify_escalation(
-            escalation.user_id,
+            esc_user_id,
             status_value,
-            escalation.id,
+            esc_id,
         )
 
     return {
-        "escalation_id": escalation.id,
+        "escalation_id": esc_id,
         "status": status_value,
-        "admin_reply": escalation.admin_reply,
-        "replied_at": ensure_utc(escalation.replied_at).isoformat()
-        if escalation.replied_at
-        else None,
+        "admin_reply": admin_reply,
+        "replied_at": ensure_utc(replied_at).isoformat() if replied_at else None,
     }
 
 
@@ -925,7 +940,7 @@ def validate_subtitle_timing_revert(
 
 
 async def revert_subtitle_timing(
-    session: Session,
+    session: Session | None,
     admin: User,
     audit_id: int,
     *,
@@ -935,27 +950,31 @@ async def revert_subtitle_timing(
     override_episode: int | None = None,
 ) -> dict[str, Any]:
     """Validate, negate subtitle timing shift via Omnisub, and stamp the audit record."""
-    validated = validate_subtitle_timing_revert(
-        session,
-        audit_id,
-        require_offset=override_orig_offset is None,
-    )
-    audit: SharedMutationAudit = validated["audit"]
-    orig_offset = (
-        int(override_orig_offset)
-        if override_orig_offset is not None
-        else int(validated["orig_offset"])
-    )
+    with _db_session(session) as db:
+        validated = validate_subtitle_timing_revert(
+            db,
+            audit_id,
+            require_offset=override_orig_offset is None,
+        )
+        audit_pk = validated["audit"].id
+        orig_offset = (
+            int(override_orig_offset)
+            if override_orig_offset is not None
+            else int(validated["orig_offset"])
+        )
+        item = dict(validated["item"])
+        validated_season = validated["season"]
+        validated_episode = validated["episode"]
+
     revert_offset = -orig_offset
 
-    item = dict(validated["item"])
     if isinstance(override_item, dict):
         for key in ("media_type", "title", "year", "tmdb_id", "tvdb_id"):
             if override_item.get(key) is not None:
                 item[key] = override_item[key]
 
-    season = override_season if override_season is not None else validated["season"]
-    episode = override_episode if override_episode is not None else validated["episode"]
+    season = override_season if override_season is not None else validated_season
+    episode = override_episode if override_episode is not None else validated_episode
 
     try:
         result = await subtitles.shift_timing(item, season, episode, revert_offset)
@@ -970,18 +989,30 @@ async def revert_subtitle_timing(
             error_code="subtitle_revert_failed",
         ) from exc
 
-    audit.reverted_at = utcnow()
-    audit.reverted_by_user_id = admin.id
-    session.add(audit)
-    session.commit()
-    session.refresh(audit)
+    with _db_session(session) as db:
+        audit = db.get(SharedMutationAudit, audit_pk)
+        if audit is None:
+            raise AdminOpsError(
+                "not_found",
+                f"Mutation #{audit_id} was not found.",
+                public_message="Mutation not found",
+                error_code="mutation_not_found",
+                error_params={"id": str(audit_id)},
+            )
+        audit.reverted_at = utcnow()
+        audit.reverted_by_user_id = admin.id
+        db.add(audit)
+        db.commit()
+        db.refresh(audit)
+        reverted_at = audit.reverted_at
+        reverted_by_user_id = audit.reverted_by_user_id
 
     return {
         "ok": True,
-        "audit_id": audit.id,
+        "audit_id": audit_pk,
         "offset_ms": revert_offset,
-        "reverted_at": ensure_utc(audit.reverted_at).isoformat(),
-        "reverted_by_user_id": audit.reverted_by_user_id,
+        "reverted_at": ensure_utc(reverted_at).isoformat(),
+        "reverted_by_user_id": reverted_by_user_id,
         "item": item,
         "result": result,
     }

@@ -395,7 +395,19 @@ async def confirm(
     This is the only path to a side effect. The token is single-use and bound
     to the user it was issued to.
     """
-    ctx = ToolContext(user=user, session=session)
+    user_id = user.id
+    # Release the dependency-scoped SQLite session back to QueuePool before
+    # executing confirmation handlers that perform external HTTP I/O.
+    session.close()
+
+    with Session(engine, expire_on_commit=False) as init_session:
+        own_user = init_session.get(User, user_id)
+    if own_user is None:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED, "Session no longer valid"
+        )
+
+    ctx = ToolContext(user=own_user, session=None)
     choice = {"rating_key": payload.rating_key} if payload.rating_key else None
     result = await execute_confirmation(ctx, payload.token, choice)
 
@@ -404,41 +416,42 @@ async def confirm(
     conversation_id = result.pop("conversation_id", None)
     confirmation_kind = result.pop("_confirmation_kind", None)
     if conversation_id is not None:
-        conversation = session.get(Conversation, conversation_id)
-        if conversation is not None and conversation.user_id == user.id:
-            if result.get("ok"):
-                _sync_confirmation_state(
-                    session,
-                    conversation.id or 0,
-                    payload.token,
-                    state="resolved",
-                    outcome=result.get("message"),
-                )
-                append_confirmation_delta(
-                    conversation,
-                    status="confirmed",
-                    kind=confirmation_kind,
-                    outcome=result.get("message"),
-                )
-            elif result.get("retryable") is False:
-                _sync_confirmation_state(
-                    session,
-                    conversation.id or 0,
-                    payload.token,
-                    state="cancelled",
-                    outcome=result.get("message"),
-                )
-            if result.get("message"):
-                session.add(
-                    Message(
-                        conversation_id=conversation.id or 0,
-                        role=MessageRole.ASSISTANT,
-                        content=result["message"],
+        with Session(engine, expire_on_commit=False) as write_session:
+            conversation = write_session.get(Conversation, conversation_id)
+            if conversation is not None and conversation.user_id == own_user.id:
+                if result.get("ok"):
+                    _sync_confirmation_state(
+                        write_session,
+                        conversation.id or 0,
+                        payload.token,
+                        state="resolved",
+                        outcome=result.get("message"),
                     )
-                )
-            conversation.updated_at = utcnow()
-            session.add(conversation)
-            session.commit()
+                    append_confirmation_delta(
+                        conversation,
+                        status="confirmed",
+                        kind=confirmation_kind,
+                        outcome=result.get("message"),
+                    )
+                elif result.get("retryable") is False:
+                    _sync_confirmation_state(
+                        write_session,
+                        conversation.id or 0,
+                        payload.token,
+                        state="cancelled",
+                        outcome=result.get("message"),
+                    )
+                if result.get("message"):
+                    write_session.add(
+                        Message(
+                            conversation_id=conversation.id or 0,
+                            role=MessageRole.ASSISTANT,
+                            content=result["message"],
+                        )
+                    )
+                conversation.updated_at = utcnow()
+                write_session.add(conversation)
+                write_session.commit()
 
     return result
 
@@ -588,14 +601,27 @@ async def prepare_escalation(
 ) -> dict:
     """Prepares an immediate 1-tap Discord escalation card for the user."""
     conversation = _resolve_conversation(session, user, payload.conversation_id)
-    ctx = ToolContext(user=user, session=session, conversation_id=conversation.id)
     summary = _resolve_escalation_summary(
         session, conversation.id, payload.summary, user.locale
     )
+    user_id = user.id
+    conversation_id = conversation.id
 
+    # Release the dependency-scoped SQLite session back to QueuePool before
+    # gathering live diagnostics from Tautulli over HTTP.
+    session.close()
+
+    with Session(engine, expire_on_commit=False) as init_session:
+        own_user = init_session.get(User, user_id)
+    if own_user is None:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED, "Session no longer valid"
+        )
+
+    ctx = ToolContext(user=own_user, session=None, conversation_id=conversation_id)
     result = await prepare_contact_owner(ctx, summary)
     confirmation = result["confirmation"]
-    token = pending.add(user.id or 0, conversation.id or 0, confirmation)
+    token = pending.add(own_user.id or 0, conversation_id or 0, confirmation)
     public_payload = _public_confirmation(confirmation)
     confirmations_summary = [
         {
@@ -605,25 +631,34 @@ async def prepare_escalation(
             "state": "pending",
         }
     ]
-    session.add(
-        Message(
-            conversation_id=conversation.id or 0,
-            role=MessageRole.ASSISTANT,
-            content="",
-            confirmations_json=json.dumps(confirmations_summary, ensure_ascii=False),
+    with Session(engine, expire_on_commit=False) as write_session:
+        conv = (
+            write_session.get(Conversation, conversation_id)
+            if conversation_id is not None
+            else None
         )
-    )
-    if conversation.title == "New conversation":
-        conversation.title = summary[:60]
-    conversation.updated_at = utcnow()
-    session.add(conversation)
-    session.commit()
+        if conv is not None:
+            write_session.add(
+                Message(
+                    conversation_id=conv.id or 0,
+                    role=MessageRole.ASSISTANT,
+                    content="",
+                    confirmations_json=json.dumps(
+                        confirmations_summary, ensure_ascii=False
+                    ),
+                )
+            )
+            if conv.title == "New conversation":
+                conv.title = summary[:60]
+            conv.updated_at = utcnow()
+            write_session.add(conv)
+            write_session.commit()
 
     return {
         "token": token,
         "kind": confirmation["kind"],
         "payload": public_payload,
-        "conversation_id": conversation.id,
+        "conversation_id": conversation_id,
     }
 
 

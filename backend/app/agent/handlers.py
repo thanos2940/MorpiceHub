@@ -4022,12 +4022,12 @@ async def execute_rescue_leaving_soon(ctx: ToolContext, payload: dict) -> dict:
             ),
         }
 
-    if ctx.session is not None:
-        meta_json = json.dumps(
-            {"media_server_id": ms_id, "collection_id": int(coll_id)},
-            ensure_ascii=False,
-        )
-        ctx.session.add(
+    meta_json = json.dumps(
+        {"media_server_id": ms_id, "collection_id": int(coll_id)},
+        ensure_ascii=False,
+    )
+    with ctx.db_session() as s:
+        s.add(
             SharedMutationAudit(
                 user_id=ctx.user.id or 0,
                 kind="maintainerr_rescue",
@@ -4037,7 +4037,7 @@ async def execute_rescue_leaving_soon(ctx: ToolContext, payload: dict) -> dict:
                 revert_data_json=meta_json,
             )
         )
-        ctx.session.commit()
+        s.commit()
 
     return {
         "ok": True,
@@ -4096,29 +4096,29 @@ async def execute_fix_subtitle_timing(ctx: ToolContext, payload: dict) -> dict:
     label = subtitles.episode_label({"season": season, "episode": episode})
     scope = f" ({label})" if label else ""
 
-    if ctx.session is not None:
-        detail = {
-            "direction": payload.get("direction"),
-            "amount_ms": amount,
-            "offset_ms": offset,
-            "season": season,
-            "episode": episode,
-            "scope": label or None,
-            "username": ctx.user.username,
-        }
-        revert_data = {
-            "offset_ms": offset,
-            "item": {
-                "media_type": media_type,
-                "title": title,
-                "year": item.get("year"),
-                "tmdb_id": item.get("tmdb_id"),
-                "tvdb_id": item.get("tvdb_id"),
-            },
-            "season": season,
-            "episode": episode,
-        }
-        ctx.session.add(
+    detail = {
+        "direction": payload.get("direction"),
+        "amount_ms": amount,
+        "offset_ms": offset,
+        "season": season,
+        "episode": episode,
+        "scope": label or None,
+        "username": ctx.user.username,
+    }
+    revert_data = {
+        "offset_ms": offset,
+        "item": {
+            "media_type": media_type,
+            "title": title,
+            "year": item.get("year"),
+            "tmdb_id": item.get("tmdb_id"),
+            "tvdb_id": item.get("tvdb_id"),
+        },
+        "season": season,
+        "episode": episode,
+    }
+    with ctx.db_session() as s:
+        s.add(
             SharedMutationAudit(
                 user_id=ctx.user.id or 0,
                 kind="subtitle_timing",
@@ -4128,7 +4128,7 @@ async def execute_fix_subtitle_timing(ctx: ToolContext, payload: dict) -> dict:
                 revert_data_json=json.dumps(revert_data, ensure_ascii=False, default=str),
             )
         )
-        ctx.session.commit()
+        s.commit()
 
     log.info("Timing fix %+d ms on %s%s by %s", offset, title, scope, ctx.user.username)
     return {
@@ -4176,16 +4176,18 @@ async def execute_contact_owner(ctx: ToolContext, payload: dict) -> dict:
         summary=summary,
         context_json=json.dumps(diagnostics, ensure_ascii=False, default=str),
     )
-    ctx.session.add(escalation)
-    ctx.session.commit()
-    ctx.session.refresh(escalation)
+    with ctx.db_session() as s:
+        s.add(escalation)
+        s.commit()
+        s.refresh(escalation)
+        escalation_id = escalation.id
 
     try:
         await push.notify_admins(
             template_key="admin_escalation",
             body=summary[:180],
             url="/admin",
-            tag=f"escalation-{escalation.id or 'new'}",
+            tag=f"escalation-{escalation_id or 'new'}",
             username=ctx.user.username,
         )
     except Exception as exc:  # noqa: BLE001 - best-effort admin push

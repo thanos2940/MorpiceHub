@@ -513,3 +513,604 @@ async def test_ensure_pulsarr_user_id_short_lived_session_closes_immediately(
         refreshed = s.get(User, viewer_id)
         assert refreshed is not None
         assert refreshed.pulsarr_user_id == "p-777"
+
+
+@pytest.mark.asyncio
+async def test_prepare_escalation_holds_zero_checkedout_pool_connections_during_tautulli_awaits(
+    viewer, db, monkeypatch
+):
+    """POST /api/chat/prepare-escalation must hold 0 QueuePool connections during Tautulli awaits."""
+    viewer.tautulli_user_id = "42"
+    viewer.locale = "en"
+    db.add(viewer)
+    db.commit()
+    viewer_id = viewer.id
+    db.close()
+    assert app_engine.pool.checkedout() == 0
+
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli.local")
+    monkeypatch.setattr(tautulli, "api_key", "test-key")
+
+    checkedout_samples: dict[str, int] = {}
+
+    async def slow_get_user_sessions(user_id: str):
+        await asyncio.sleep(0.02)
+        checkedout_samples["get_user_sessions"] = app_engine.pool.checkedout()
+        return [{"title": "Dune", "diagnosis": {"severity": "degraded"}}]
+
+    async def slow_get_server_load():
+        await asyncio.sleep(0.02)
+        checkedout_samples["get_server_load"] = app_engine.pool.checkedout()
+        return {"stream_count": 3}
+
+    monkeypatch.setattr(tautulli, "get_user_sessions", slow_get_user_sessions)
+    monkeypatch.setattr(tautulli, "get_server_load", slow_get_server_load)
+
+    cookie = issue_session(viewer_id)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://testserver",
+        cookies={COOKIE_NAME: cookie},
+    ) as client:
+        resp = await client.post(
+            "/api/chat/prepare-escalation",
+            json={"summary": "Playback keeps buffering on Apple TV"},
+        )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["kind"] == "contact_owner"
+    assert body["token"]
+    assert body["conversation_id"] is not None
+    assert checkedout_samples == {
+        "get_user_sessions": 0,
+        "get_server_load": 0,
+    }
+    assert app_engine.pool.checkedout() == 0
+
+    with Session(app_engine, expire_on_commit=False) as s:
+        conv = s.get(Conversation, body["conversation_id"])
+        assert conv is not None
+        assert conv.title == "Playback keeps buffering on Apple TV"
+        msgs = s.exec(
+            select(Message).where(Message.conversation_id == conv.id)
+        ).all()
+        assert len(msgs) == 1
+        assert msgs[0].confirmations_json is not None
+        entries = json.loads(msgs[0].confirmations_json)
+        assert entries[0]["token"] == body["token"]
+
+
+@pytest.mark.asyncio
+async def test_confirm_contact_owner_holds_zero_checkedout_pool_connections_during_discord_and_push_awaits(
+    viewer, db, monkeypatch
+):
+    """POST /api/chat/confirm for contact_owner holds 0 pool connections during Discord and push awaits."""
+    from app import push
+    from app.integrations.discord import discord
+    from app.models import Escalation
+
+    viewer.locale = "en"
+    db.add(viewer)
+    conv = Conversation(user_id=viewer.id or 0, title="Escalation test")
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+    viewer_id = viewer.id
+    conv_id = conv.id
+
+    token = loop_module.pending.add(
+        viewer_id or 0,
+        conv_id or 0,
+        {
+            "kind": "contact_owner",
+            "summary": "4K stream stutters",
+            "severity": "problem",
+            "diagnostics": {"stream_count": 2},
+            "transcript": "user: 4K stream stutters",
+        },
+    )
+    db.add(
+        Message(
+            conversation_id=conv_id or 0,
+            role=MessageRole.ASSISTANT,
+            content="",
+            confirmations_json=json.dumps(
+                [{"token": token, "kind": "contact_owner", "state": "pending"}]
+            ),
+        )
+    )
+    db.commit()
+    db.close()
+    assert app_engine.pool.checkedout() == 0
+
+    monkeypatch.setattr(discord, "webhook_url", "https://discord.local/webhook")
+    checkedout_samples: dict[str, int] = {}
+
+    async def slow_send_escalation(**kwargs):
+        await asyncio.sleep(0.02)
+        checkedout_samples["discord_send_escalation"] = app_engine.pool.checkedout()
+
+    async def slow_notify_admins(**kwargs):
+        await asyncio.sleep(0.02)
+        checkedout_samples["push_notify_admins"] = app_engine.pool.checkedout()
+
+    monkeypatch.setattr(discord, "send_escalation", slow_send_escalation)
+    monkeypatch.setattr(push, "notify_admins", slow_notify_admins)
+
+    cookie = issue_session(viewer_id)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://testserver",
+        cookies={COOKIE_NAME: cookie},
+    ) as client:
+        resp = await client.post("/api/chat/confirm", json={"token": token})
+
+    assert resp.status_code == 200
+    assert resp.json()["ok"] is True
+    assert checkedout_samples == {
+        "discord_send_escalation": 0,
+        "push_notify_admins": 0,
+    }
+    assert app_engine.pool.checkedout() == 0
+
+    with Session(app_engine, expire_on_commit=False) as s:
+        escs = s.exec(select(Escalation).where(Escalation.user_id == viewer_id)).all()
+        assert len(escs) == 1
+        assert escs[0].summary == "4K stream stutters"
+        msgs = s.exec(
+            select(Message)
+            .where(Message.conversation_id == conv_id)
+            .order_by(col(Message.id).asc())
+        ).all()
+        assert len(msgs) == 2
+        assert json.loads(msgs[0].confirmations_json or "[]")[0]["state"] == "resolved"
+
+
+@pytest.mark.asyncio
+async def test_confirm_watchlist_actions_hold_zero_checkedout_pool_connections_during_plex_and_pulsarr_awaits(
+    viewer, db, monkeypatch
+):
+    """POST /api/chat/confirm for request_media and remove_from_watchlist holds 0 pool connections."""
+    from app.integrations.plex_discover import plex_discover
+    from app.models import RequestAudit
+    from app.security import encrypt_token
+
+    viewer.locale = "en"
+    viewer.plex_token_encrypted = encrypt_token("plex-user-token")
+    viewer.pulsarr_user_id = "p-42"
+    db.add(viewer)
+    conv = Conversation(user_id=viewer.id or 0, title="Watchlist test")
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+    viewer_id = viewer.id
+    conv_id = conv.id
+    db.close()
+    assert app_engine.pool.checkedout() == 0
+
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.local")
+    monkeypatch.setattr(pulsarr, "api_key", "test-key")
+
+    checkedout_samples: dict[str, int] = {}
+
+    async def slow_add_to_watchlist(rating_key: str, plex_token: str):
+        await asyncio.sleep(0.02)
+        checkedout_samples["plex_add_to_watchlist"] = app_engine.pool.checkedout()
+
+    async def slow_get_limit_summary(pid: str):
+        await asyncio.sleep(0.02)
+        checkedout_samples["pulsarr_limit_summary"] = app_engine.pool.checkedout()
+        return {"movies": {"used": 1, "limit": 5, "limited": False}}
+
+    async def slow_remove_from_watchlist(rating_key: str, plex_token: str):
+        await asyncio.sleep(0.02)
+        checkedout_samples["plex_remove_from_watchlist"] = app_engine.pool.checkedout()
+
+    monkeypatch.setattr(plex_discover, "add_to_watchlist", slow_add_to_watchlist)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", slow_get_limit_summary)
+    monkeypatch.setattr(plex_discover, "remove_from_watchlist", slow_remove_from_watchlist)
+
+    add_token = loop_module.pending.add(
+        viewer_id or 0,
+        conv_id or 0,
+        {
+            "kind": "request_media",
+            "candidates": [
+                {
+                    "rating_key": "rk-dune-2",
+                    "title": "Dune: Part Two",
+                    "media_type": "movie",
+                    "year": 2024,
+                }
+            ],
+        },
+    )
+    remove_token = loop_module.pending.add(
+        viewer_id or 0,
+        conv_id or 0,
+        {
+            "kind": "remove_from_watchlist",
+            "rating_key": "rk-dune-2",
+            "title": "Dune: Part Two",
+        },
+    )
+
+    cookie = issue_session(viewer_id)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://testserver",
+        cookies={COOKIE_NAME: cookie},
+    ) as client:
+        add_resp = await client.post("/api/chat/confirm", json={"token": add_token})
+        remove_resp = await client.post("/api/chat/confirm", json={"token": remove_token})
+
+    assert add_resp.status_code == 200
+    assert add_resp.json()["ok"] is True
+    assert remove_resp.status_code == 200
+    assert remove_resp.json()["ok"] is True
+    assert checkedout_samples == {
+        "plex_add_to_watchlist": 0,
+        "pulsarr_limit_summary": 0,
+        "plex_remove_from_watchlist": 0,
+    }
+    assert app_engine.pool.checkedout() == 0
+
+    with Session(app_engine, expire_on_commit=False) as s:
+        audits = s.exec(
+            select(RequestAudit).where(RequestAudit.external_id == "rk-dune-2")
+        ).all()
+        assert len(audits) == 1
+        assert audits[0].result == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_confirm_subtitle_actions_hold_zero_checkedout_pool_connections_during_omnisub_awaits(
+    viewer, db, monkeypatch
+):
+    """POST /api/chat/confirm for request_subtitles (single & show) and fix_subtitle_timing holds 0 pool connections."""
+    from app import subtitles
+    from app.integrations.omnisub import omnisub
+    from app.models import SharedMutationAudit, SubtitleRequest
+
+    viewer.locale = "en"
+    db.add(viewer)
+    conv = Conversation(user_id=viewer.id or 0, title="Subtitles test")
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+    viewer_id = viewer.id
+    conv_id = conv.id
+    db.close()
+    assert app_engine.pool.checkedout() == 0
+
+    monkeypatch.setattr(omnisub, "base_url", "http://omnisub.local")
+    monkeypatch.setattr(omnisub, "api_key", "omni-key")
+
+    checkedout_samples: dict[str, int] = {}
+
+    async def slow_request_subtitles(body: dict):
+        await asyncio.sleep(0.02)
+        is_show = body.get("media_type") in ("show", "series")
+        key = "omnisub_request_show" if is_show else "omnisub_request_movie"
+        checkedout_samples[key] = app_engine.pool.checkedout()
+        return {
+            "id": f"omni-{body.get('media_type')}-{body.get('season') or 0}",
+            "status": "queued",
+            "title": body.get("title") or "Title",
+            "language": "el",
+            "episodes": [],
+            "summary": {"queued": 1},
+        }
+
+    async def slow_show_plan(item: dict, retranslate: bool):
+        await asyncio.sleep(0.02)
+        checkedout_samples["omnisub_show_plan"] = app_engine.pool.checkedout()
+        return [{"season": 1, "downloaded": 6, "missing": 6, "episodes": 6}]
+
+    async def slow_shift_timing(item, season, episode, offset_ms):
+        await asyncio.sleep(0.02)
+        checkedout_samples["omnisub_shift_timing"] = app_engine.pool.checkedout()
+        return {"ok": True}
+
+    monkeypatch.setattr(omnisub, "request_subtitles", slow_request_subtitles)
+    monkeypatch.setattr(subtitles, "show_plan", slow_show_plan)
+    monkeypatch.setattr(subtitles, "shift_timing", slow_shift_timing)
+
+    movie_token = loop_module.pending.add(
+        viewer_id or 0,
+        conv_id or 0,
+        {
+            "kind": "request_subtitles",
+            "item": {"media_type": "movie", "title": "Arrival", "year": 2016, "tmdb_id": 329865},
+            "retranslate": False,
+        },
+    )
+    show_token = loop_module.pending.add(
+        viewer_id or 0,
+        conv_id or 0,
+        {
+            "kind": "request_subtitles",
+            "item": {"media_type": "show", "title": "Severance", "year": 2022, "tvdb_id": 371980},
+            "whole_show": True,
+            "retranslate": False,
+        },
+    )
+    timing_token = loop_module.pending.add(
+        viewer_id or 0,
+        conv_id or 0,
+        {
+            "kind": "fix_subtitle_timing",
+            "item": {"media_type": "show", "title": "Severance", "year": 2022, "tvdb_id": 371980},
+            "season": 1,
+            "episode": 2,
+            "direction": "early",
+            "amount_ms": 500,
+        },
+    )
+
+    cookie = issue_session(viewer_id)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://testserver",
+        cookies={COOKIE_NAME: cookie},
+    ) as client:
+        r_movie = await client.post("/api/chat/confirm", json={"token": movie_token})
+        r_show = await client.post("/api/chat/confirm", json={"token": show_token})
+        r_timing = await client.post("/api/chat/confirm", json={"token": timing_token})
+
+    assert r_movie.status_code == 200 and r_movie.json()["ok"] is True
+    assert r_show.status_code == 200 and r_show.json()["ok"] is True
+    assert r_timing.status_code == 200 and r_timing.json()["ok"] is True
+    assert checkedout_samples == {
+        "omnisub_request_movie": 0,
+        "omnisub_show_plan": 0,
+        "omnisub_request_show": 0,
+        "omnisub_shift_timing": 0,
+    }
+    assert app_engine.pool.checkedout() == 0
+
+    with Session(app_engine, expire_on_commit=False) as s:
+        sub_rows = s.exec(select(SubtitleRequest)).all()
+        assert len(sub_rows) == 2
+        audits = s.exec(
+            select(SharedMutationAudit).where(SharedMutationAudit.kind == "subtitle_timing")
+        ).all()
+        assert len(audits) == 1
+        assert audits[0].title == "Severance"
+
+
+@pytest.mark.asyncio
+async def test_confirm_rescue_and_admin_actions_hold_zero_checkedout_pool_connections(
+    viewer, db, monkeypatch
+):
+    """POST /api/chat/confirm for rescue, admin_reply_escalation, and admin_revert_subtitle_timing holds 0 connections."""
+    from app import push, subtitles
+    from app.integrations.maintainerr import maintainerr
+    from app.integrations.omnisub import omnisub
+    from app.models import Escalation, EscalationStatus, SharedMutationAudit
+
+    admin_user = User(
+        plex_uuid="admin-pool-uuid",
+        plex_user_id="100",
+        username="pool_admin",
+        role=Role.ADMIN,
+        locale="en",
+    )
+    db.add(admin_user)
+    db.commit()
+    db.refresh(admin_user)
+    admin_id = admin_user.id
+
+    conv = Conversation(user_id=admin_id or 0, title="Admin actions")
+    db.add(conv)
+    esc = Escalation(user_id=viewer.id or 0, summary="Need help")
+    db.add(esc)
+    timing_audit = SharedMutationAudit(
+        user_id=viewer.id or 0,
+        kind="subtitle_timing",
+        title="Dune",
+        media_type="movie",
+        detail_json=json.dumps({"offset_ms": 400}),
+        revert_data_json=json.dumps(
+            {
+                "offset_ms": 400,
+                "item": {"media_type": "movie", "title": "Dune", "tmdb_id": 438631},
+                "season": None,
+                "episode": None,
+            }
+        ),
+    )
+    db.add(timing_audit)
+    db.commit()
+    db.refresh(conv)
+    db.refresh(esc)
+    db.refresh(timing_audit)
+    conv_id = conv.id
+    esc_id = esc.id
+    audit_id = timing_audit.id
+    db.close()
+    assert app_engine.pool.checkedout() == 0
+
+    monkeypatch.setattr(omnisub, "base_url", "http://omnisub.local")
+    monkeypatch.setattr(omnisub, "api_key", "omni-key")
+
+    checkedout_samples: dict[str, int] = {}
+
+    async def slow_rescue_item(ms_id: str, coll_id: int):
+        await asyncio.sleep(0.02)
+        checkedout_samples["maintainerr_rescue"] = app_engine.pool.checkedout()
+
+    async def slow_notify_escalation(user_id, status_val, escalation_id, reply=None):
+        await asyncio.sleep(0.02)
+        checkedout_samples["push_notify_escalation"] = app_engine.pool.checkedout()
+
+    async def slow_shift_timing(item, season, episode, offset_ms):
+        await asyncio.sleep(0.02)
+        checkedout_samples["omnisub_revert_timing"] = app_engine.pool.checkedout()
+        return {"ok": True}
+
+    monkeypatch.setattr(maintainerr, "rescue_item", slow_rescue_item)
+    monkeypatch.setattr(push, "notify_escalation", slow_notify_escalation)
+    monkeypatch.setattr(subtitles, "shift_timing", slow_shift_timing)
+
+    rescue_token = loop_module.pending.add(
+        admin_id or 0,
+        conv_id or 0,
+        {
+            "kind": "rescue_leaving_soon",
+            "media_server_id": "ms-99",
+            "collection_id": 7,
+            "title": "Blade Runner 2049",
+            "media_type": "movie",
+        },
+    )
+    reply_token = loop_module.pending.add(
+        admin_id or 0,
+        conv_id or 0,
+        {
+            "kind": "admin_reply_escalation",
+            "escalation_id": esc_id,
+            "status": "resolved",
+            "reply": "Fixed the transcode issue.",
+        },
+    )
+    revert_token = loop_module.pending.add(
+        admin_id or 0,
+        conv_id or 0,
+        {
+            "kind": "admin_revert_subtitle_timing",
+            "audit_id": audit_id,
+            "title": "Dune",
+            "media_type": "movie",
+            "offset_ms": 400,
+            "item": {"media_type": "movie", "title": "Dune", "tmdb_id": 438631},
+        },
+    )
+
+    cookie = issue_session(admin_id)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://testserver",
+        cookies={COOKIE_NAME: cookie},
+    ) as client:
+        r_rescue = await client.post("/api/chat/confirm", json={"token": rescue_token})
+        r_reply = await client.post("/api/chat/confirm", json={"token": reply_token})
+        r_revert = await client.post("/api/chat/confirm", json={"token": revert_token})
+
+    assert r_rescue.status_code == 200 and r_rescue.json()["ok"] is True
+    assert r_reply.status_code == 200 and r_reply.json()["ok"] is True
+    assert r_revert.status_code == 200 and r_revert.json()["ok"] is True
+    assert checkedout_samples == {
+        "maintainerr_rescue": 0,
+        "push_notify_escalation": 0,
+        "omnisub_revert_timing": 0,
+    }
+    assert app_engine.pool.checkedout() == 0
+
+    with Session(app_engine, expire_on_commit=False) as s:
+        rescue_audit = s.exec(
+            select(SharedMutationAudit).where(SharedMutationAudit.kind == "maintainerr_rescue")
+        ).first()
+        assert rescue_audit is not None and rescue_audit.title == "Blade Runner 2049"
+
+        updated_esc = s.get(Escalation, esc_id)
+        assert updated_esc is not None
+        assert updated_esc.status == EscalationStatus.RESOLVED
+        assert updated_esc.admin_reply == "Fixed the transcode issue."
+
+        reverted_audit = s.get(SharedMutationAudit, audit_id)
+        assert reverted_audit is not None
+        assert reverted_audit.reverted_at is not None
+        assert reverted_audit.reverted_by_user_id == admin_id
+
+
+@pytest.mark.asyncio
+async def test_concurrent_chat_stream_proceeds_while_slow_confirm_awaits_http(
+    viewer, db, monkeypatch
+):
+    """Concurrent POST /api/chat/stream completes with 0 pinned connections while confirm awaits HTTP."""
+    from app import push
+    from app.integrations.discord import discord
+
+    viewer.locale = "en"
+    db.add(viewer)
+    conv = Conversation(user_id=viewer.id or 0, title="Concurrent test")
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+    viewer_id = viewer.id
+    conv_id = conv.id
+    db.close()
+    assert app_engine.pool.checkedout() == 0
+
+    monkeypatch.setattr(discord, "webhook_url", "https://discord.local/webhook")
+    confirm_in_http = asyncio.Event()
+    release_confirm = asyncio.Event()
+
+    async def slow_send_escalation(**kwargs):
+        confirm_in_http.set()
+        await asyncio.wait_for(release_confirm.wait(), timeout=5.0)
+
+    async def noop_notify_admins(**kwargs):
+        return None
+
+    async def fake_stream(**kwargs):
+        yield Event(kind="text", text="Stream stayed responsive.")
+        yield Event(
+            kind="complete",
+            result=InteractionResult(
+                interaction_id="int_concurrent_1",
+                status="completed",
+            ),
+        )
+
+    monkeypatch.setattr(discord, "send_escalation", slow_send_escalation)
+    monkeypatch.setattr(push, "notify_admins", noop_notify_admins)
+    monkeypatch.setattr(gemini, "stream", fake_stream)
+
+    token = loop_module.pending.add(
+        viewer_id or 0,
+        conv_id or 0,
+        {
+            "kind": "contact_owner",
+            "summary": "Slow upstream test",
+            "severity": "ok",
+            "diagnostics": {},
+            "transcript": None,
+        },
+    )
+
+    cookie = issue_session(viewer_id)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://testserver",
+        cookies={COOKIE_NAME: cookie},
+    ) as client:
+        confirm_task = asyncio.create_task(
+            client.post("/api/chat/confirm", json={"token": token})
+        )
+        await asyncio.wait_for(confirm_in_http.wait(), timeout=3.0)
+        assert app_engine.pool.checkedout() == 0
+
+        stream_resp = await client.post(
+            "/api/chat/stream",
+            json={"message": "Hello while confirm is running"},
+        )
+        assert stream_resp.status_code == 200
+        assert "Stream stayed responsive." in stream_resp.text
+        assert app_engine.pool.checkedout() == 0
+
+        release_confirm.set()
+        confirm_resp = await asyncio.wait_for(confirm_task, timeout=5.0)
+        assert confirm_resp.status_code == 200
+        assert confirm_resp.json()["ok"] is True
+
+    assert app_engine.pool.checkedout() == 0
+
