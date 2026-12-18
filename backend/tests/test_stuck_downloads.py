@@ -1010,3 +1010,616 @@ def test_requests_me_queue_fallback_multi_episode_and_admin_stuck_detail(
     assert o_sev["stuck_reason"] == health.NO_SPACE
     assert o_sev["stuck_detail"] == raw_show_err
 
+
+# ---------------------------------------------------------------------------
+# Non-seeding filters in admin summaries & Arr hash-miss fallback telemetry
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_admin_stuck_summary_qbittorrent_only_counts_paused_error_and_missing_files(
+    monkeypatch,
+):
+    """qBittorrent-only admin stuck summary counts paused, error, and missingFiles torrents."""
+    import time
+
+    import httpx
+
+    from app.integrations.downloads import get_admin_stuck_downloads_summary
+
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(radarr, "api_key", None)
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(sonarr, "api_key", None)
+
+    old_activity = int(time.time()) - (health.GRACE_SECONDS[health.PAUSED] + 120)
+    by_filter: dict[str, list[dict]] = {
+        "downloading": [TORRENT_HEALTHY],
+        "paused": [
+            {
+                **TORRENT_HEALTHY,
+                "hash": "hash-paused",
+                "name": "Paused.Movie.2024.1080p",
+                "state": "pausedDL",
+                "dlspeed": 0,
+                "last_activity": old_activity,
+            }
+        ],
+        "errored": [
+            {
+                **TORRENT_HEALTHY,
+                "hash": "hash-error",
+                "name": "Errored.Movie.2024.1080p",
+                "state": "error",
+                "dlspeed": 0,
+            },
+            {
+                **TORRENT_HEALTHY,
+                "hash": "hash-missing",
+                "name": "Missing.Files.Movie.2024.1080p",
+                "state": "missingFiles",
+                "dlspeed": 0,
+            },
+        ],
+    }
+    queried_filters: list[str] = []
+
+    def _responder(request: httpx.Request) -> httpx.Response:
+        filt = request.url.params.get("filter")
+        assert filt in by_filter, f"Unexpected torrents query params: {dict(request.url.params)}"
+        queried_filters.append(filt)
+        return httpx.Response(200, json=by_filter[filt])
+
+    respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").mock(side_effect=_responder)
+
+    summary = await get_admin_stuck_downloads_summary()
+
+    assert summary == {"stuck_count": 3, "needs_owner_count": 3, "degraded": {}}
+    assert set(queried_filters) == {"downloading", "paused", "errored"}
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_admin_stuck_summary_hashless_arr_mode_diagnoses_paused_and_errored():
+    """Hashless Arr queue records fetch non-seeding torrents and diagnose paused and errored items."""
+    import time
+
+    import httpx
+
+    from app.integrations.downloads import get_admin_stuck_downloads_summary
+
+    old_activity = int(time.time()) - (health.GRACE_SECONDS[health.PAUSED] + 120)
+    paused_movie_rec = {
+        "id": 401,
+        "title": "Paused.Movie.2024.1080p.WEB-DL",
+        "downloadId": "",
+        "status": "downloading",
+        "trackedDownloadStatus": "ok",
+        "trackedDownloadState": "downloading",
+        "movie": {"id": 41, "title": "Paused Movie", "year": 2024, "tags": [VIEWER_TAG_ID]},
+    }
+    errored_show_rec = {
+        "id": 402,
+        "title": "Broken.Show.S01E01.1080p.WEB-DL",
+        "downloadId": "",
+        "status": "downloading",
+        "trackedDownloadStatus": "ok",
+        "trackedDownloadState": "downloading",
+        "series": {"id": 42, "title": "Broken Show", "year": 2024, "tags": [VIEWER_TAG_ID]},
+        "episode": {"seasonNumber": 1, "episodeNumber": 1},
+    }
+    healthy_hashed_rec = sonarr_record(download_id="HASH-SEVERANCE")
+
+    by_filter: dict[str, list[dict]] = {
+        "downloading": [TORRENT_HEALTHY],
+        "paused": [
+            {
+                **TORRENT_HEALTHY,
+                "hash": "hash-paused-arr",
+                "name": "Paused.Movie.2024.1080p.WEB-DL",
+                "state": "pausedDL",
+                "dlspeed": 0,
+                "last_activity": old_activity,
+            }
+        ],
+        "errored": [
+            {
+                **TORRENT_HEALTHY,
+                "hash": "hash-errored-arr",
+                "name": "Broken.Show.S01E01.1080p.WEB-DL",
+                "state": "error",
+                "dlspeed": 0,
+            }
+        ],
+    }
+    queried_filters: list[str] = []
+
+    def _responder(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        if "hashes" in params:
+            return httpx.Response(200, json=[TORRENT_HEALTHY])
+        filt = params.get("filter")
+        assert filt in by_filter, f"Unfiltered/seeding query forbidden: {params}"
+        queried_filters.append(filt)
+        return httpx.Response(200, json=by_filter[filt])
+
+    respx.get(f"{MOCK_QB_URL}/api/v2/transfer/info").respond(200, json=TRANSFER_DATA)
+    respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").mock(side_effect=_responder)
+    respx.get(f"{MOCK_RADARR_URL}/api/v3/queue").respond(
+        200, json={"records": [paused_movie_rec]}
+    )
+    respx.get(f"{MOCK_SONARR_URL}/api/v3/queue").respond(
+        200, json={"records": [errored_show_rec, healthy_hashed_rec]}
+    )
+
+    summary = await get_admin_stuck_downloads_summary()
+
+    assert summary == {"stuck_count": 2, "needs_owner_count": 2, "degraded": {}}
+    assert set(queried_filters) == {"downloading", "paused", "errored"}
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_filtered_telemetry_hash_miss_resolves_torrent_by_title_from_non_seeding(
+    viewer: User, monkeypatch
+):
+    """When all_have_hash is True and a hash misses, fallback fetches non-seeding torrents for title match."""
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    unfiltered_spy = AsyncMock(
+        side_effect=AssertionError("get_all_torrents_summary must not be called")
+    )
+    monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", unfiltered_spy)
+
+    matched_rec = sonarr_record(download_id="HASH-SEVERANCE")
+    mismatched_rec = {
+        "id": 501,
+        "title": "Dune.Part.Two.2024.1080p.WEB-DL-FLUX",
+        "downloadId": "STALE-HASH-999",
+        "size": 5000000000,
+        "sizeleft": 2500000000,
+        "status": "downloading",
+        "trackedDownloadStatus": "ok",
+        "trackedDownloadState": "downloading",
+        "statusMessages": [],
+        "movie": {"id": 55, "title": "Dune: Part Two", "year": 2024, "tags": [VIEWER_TAG_ID]},
+    }
+    dune_downloading = {
+        "hash": "real-dune-hash",
+        "name": "Dune.Part.Two.2024.1080p.WEB-DL-FLUX",
+        "progress": 0.62,
+        "dlspeed": 10_485_760,
+        "upspeed": 0,
+        "eta": 300,
+        "state": "downloading",
+        "size": 5000000000,
+        "total_size": 5000000000,
+        "downloaded": 3100000000,
+        "num_seeds": 20,
+        "num_leechs": 3,
+    }
+    queried_filters: list[str] = []
+
+    def _responder(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        if "hashes" in params:
+            # Only hash-severance exists under its Arr downloadId; stale-hash-999 misses.
+            return httpx.Response(200, json=[TORRENT_HEALTHY])
+        filt = params.get("filter")
+        assert filt in {"downloading", "paused", "errored"}, f"Unexpected params: {params}"
+        queried_filters.append(filt)
+        if filt == "downloading":
+            return httpx.Response(200, json=[TORRENT_HEALTHY, dune_downloading])
+        return httpx.Response(200, json=[])
+
+    respx.get(f"{MOCK_QB_URL}/api/v2/transfer/info").respond(200, json=TRANSFER_DATA)
+    respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").mock(side_effect=_responder)
+    respx.get(f"{MOCK_RADARR_URL}/api/v3/queue").respond(
+        200, json={"records": [mismatched_rec]}
+    )
+    respx.get(f"{MOCK_SONARR_URL}/api/v3/queue").respond(
+        200, json={"records": [matched_rec]}
+    )
+    for base in (MOCK_RADARR_URL, MOCK_SONARR_URL):
+        respx.get(f"{base}/api/v3/tag").respond(
+            200,
+            json=[{"id": VIEWER_TAG_ID, "label": "pulsarr-nikos"}],
+        )
+
+    telemetry = await get_filtered_download_telemetry(viewer)
+
+    assert unfiltered_spy.await_count == 0
+    assert set(queried_filters) == {"downloading", "paused", "errored"}
+    assert telemetry["available"] is True
+    assert telemetry["active_count"] == 2
+    by_title = {d["title"]: d for d in telemetry["downloads"]}
+    assert "Dune: Part Two (2024)" in by_title
+    assert by_title["Dune: Part Two (2024)"]["hash"] == "real-dune-hash"
+    assert by_title["Dune: Part Two (2024)"]["progress"] == 62.0
+    assert by_title["Dune: Part Two (2024)"]["download_speed"] == 10_485_760
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_filtered_telemetry_keeps_healthy_arr_record_when_no_torrent_matches(viewer: User):
+    """Healthy downloading Arr records stay visible via _item_from_record if no torrent matches."""
+    mock_upstreams(
+        torrents=[],
+        sonarr_queue=[sonarr_record(download_id="MISSING-HASH")],
+    )
+
+    telemetry = await get_filtered_download_telemetry(viewer)
+
+    assert telemetry["available"] is True
+    assert telemetry["stuck_count"] == 0
+    assert telemetry["active_count"] == 1
+    item = telemetry["downloads"][0]
+    assert item["title"] == "Severance - S02E01"
+    assert item["state"] == "downloading"
+    assert item["progress"] == 40.0
+    assert item["download_speed"] == 0
+    assert item["stuck"] is False
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_filtered_telemetry_skips_non_seeding_and_seeding_fetches_when_all_hashes_match(
+    viewer: User, monkeypatch
+):
+    """When every requested hash matches, no non-seeding or unfiltered torrent fetch is performed."""
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    unfiltered_spy = AsyncMock(
+        side_effect=AssertionError("get_all_torrents_summary must not be called")
+    )
+    non_seeding_spy = AsyncMock(
+        side_effect=AssertionError("get_non_seeding_torrents_summary must not be called")
+    )
+    monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", unfiltered_spy)
+    monkeypatch.setattr(qbittorrent, "get_non_seeding_torrents_summary", non_seeding_spy)
+
+    seen_params: list[dict[str, str]] = []
+
+    def _responder(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        seen_params.append(params)
+        return httpx.Response(200, json=[TORRENT_HEALTHY])
+
+    respx.get(f"{MOCK_QB_URL}/api/v2/transfer/info").respond(200, json=TRANSFER_DATA)
+    respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").mock(side_effect=_responder)
+    respx.get(f"{MOCK_RADARR_URL}/api/v3/queue").respond(200, json={"records": []})
+    respx.get(f"{MOCK_SONARR_URL}/api/v3/queue").respond(
+        200, json={"records": [sonarr_record(download_id="HASH-SEVERANCE")]}
+    )
+    for base in (MOCK_RADARR_URL, MOCK_SONARR_URL):
+        respx.get(f"{base}/api/v3/tag").respond(
+            200,
+            json=[{"id": VIEWER_TAG_ID, "label": "pulsarr-nikos"}],
+        )
+
+    telemetry = await get_filtered_download_telemetry(viewer)
+
+    assert telemetry["available"] is True
+    assert telemetry["active_count"] == 1
+    assert unfiltered_spy.await_count == 0
+    assert non_seeding_spy.await_count == 0
+    assert seen_params == [{"hashes": "hash-severance"}]
+
+
+# ---------------------------------------------------------------------------
+# Canonical queue identity, queue_status, and Arr describe summaries
+# ---------------------------------------------------------------------------
+
+
+def test_queue_record_identity_fallback_precedence():
+    """queue_record_identity follows: torrent.hash > record.downloadId > queue:{id} > norm_title."""
+    rec_with_all = {
+        "id": 42,
+        "downloadId": "AbCdEf1234",
+        "title": "Dune.Part.Two.2024.2160p",
+    }
+    # 1. Torrent hash wins when present
+    assert (
+        health.queue_record_identity(rec_with_all, "movie", torrent={"hash": "FfEe0011"})
+        == "ffee0011"
+    )
+    # 2. Matching downloadId yields the exact same key with or without torrent
+    assert (
+        health.queue_record_identity(rec_with_all, "movie", torrent={"hash": "ABCDEF1234"})
+        == health.queue_record_identity(rec_with_all, "movie")
+        == "abcdef1234"
+    )
+    # 3. Without torrent or downloadId, falls back to {media_type}:queue:{id}
+    rec_with_id = {"id": 42, "downloadId": "   ", "title": "Dune.Part.Two.2024"}
+    assert health.queue_record_identity(rec_with_id, "movie") == "movie:queue:42"
+    # 4. Without torrent, downloadId, or id, falls back to {media_type}:{norm_title}
+    rec_title_only = {"title": "Severance.S02E02.1080p.WEB-DL-FLUX"}
+    assert (
+        health.queue_record_identity(rec_title_only, "show")
+        == "show:severance s02e02 1080p web dl flux"
+    )
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_all_callers_share_single_stuck_tracker_entry_per_queue_item(viewer: User):
+    """arr.py, requests.py, and both downloads.py functions share one _StuckTracker key."""
+    from app.integrations.arr import _queue_health_fields
+    from app.integrations.downloads import get_admin_stuck_downloads_summary
+    from app.routers.requests import _queue_stuck_info
+
+    # Soft failure (import_stuck) so _tracker records and reuses the grace timer
+    record = radarr_record(
+        download_id="HASH-DUNE-2",
+        messages=[],
+        tracked_state="importPending",
+        status="completed",
+    )
+    record["trackedDownloadStatus"] = "ok"
+    record["statusMessages"] = []
+
+    mock_upstreams(torrents=[TORRENT_DUNE_SEEDING], radarr_queue=[record])
+
+    # 1. arr.py inspects the queue record (no torrent)
+    assert _queue_health_fields(record, "movie")["stuck"] is False
+    assert list(health._tracker._seen.keys()) == ["hash-dune-2"]
+
+    # 2. requests.py inspects the same record
+    assert _queue_stuck_info(record, media_type="movie") is None
+    assert list(health._tracker._seen.keys()) == ["hash-dune-2"]
+
+    # 3. downloads.py telemetry (with torrent) inspects the same record
+    await get_filtered_download_telemetry(viewer)
+    assert list(health._tracker._seen.keys()) == ["hash-dune-2"]
+
+    # 4. downloads.py admin stuck summary inspects the same record
+    summary = await get_admin_stuck_downloads_summary()
+    assert summary["stuck_count"] == 0
+    assert list(health._tracker._seen.keys()) == ["hash-dune-2"]
+
+    # Rewind the single shared timer past the grace window -> all callers see stuck
+    reason, first, last = health._tracker._seen["hash-dune-2"]
+    health._tracker._seen["hash-dune-2"] = (
+        reason,
+        first - health.GRACE_SECONDS[health.IMPORT_STUCK] - 1,
+        last,
+    )
+    assert _queue_health_fields(record, "movie")["stuck"] is True
+    assert _queue_stuck_info(record, media_type="movie") is not None
+    summary_after = await get_admin_stuck_downloads_summary()
+    assert summary_after["stuck_count"] == 1
+
+
+@pytest.mark.parametrize(
+    ("record", "expected"),
+    [
+        (
+            {
+                "status": "completed",
+                "trackedDownloadStatus": "error",
+                "trackedDownloadState": "importPending",
+                "errorMessage": "",
+            },
+            "stalled",
+        ),
+        (
+            {
+                "status": "failed",
+                "trackedDownloadStatus": "ok",
+                "trackedDownloadState": "downloading",
+                "errorMessage": "",
+            },
+            "stalled",
+        ),
+        (
+            {
+                "status": "error",
+                "trackedDownloadStatus": "ok",
+                "trackedDownloadState": "importPending",
+                "errorMessage": None,
+            },
+            "stalled",
+        ),
+        (
+            {
+                "status": "completed",
+                "trackedDownloadStatus": "warning",
+                "trackedDownloadState": "importing",
+                "errorMessage": "",
+            },
+            "stalled",
+        ),
+        (
+            {
+                "status": "downloading",
+                "trackedDownloadStatus": "ok",
+                "trackedDownloadState": "downloading",
+                "errorMessage": "Disk full",
+            },
+            "stalled",
+        ),
+        (
+            {
+                "status": "completed",
+                "trackedDownloadStatus": "ok",
+                "trackedDownloadState": "importPending",
+                "errorMessage": "",
+            },
+            "importing",
+        ),
+        (
+            {
+                "status": "downloading",
+                "trackedDownloadStatus": "ok",
+                "trackedDownloadState": "downloading",
+                "errorMessage": "",
+            },
+            "downloading",
+        ),
+    ],
+)
+def test_queue_status_surfaces_errors_even_without_error_message(record: dict, expected: str):
+    from app.integrations.arr import queue_status
+
+    assert queue_status(record) == expected
+
+
+@pytest.mark.asyncio
+async def test_radarr_describe_surfaces_upgrade_queue_and_selects_worst_record(monkeypatch):
+    from app.integrations.arr import RadarrClient
+
+    client = RadarrClient()
+
+    async def fake_lookup(term: str):
+        return [{"title": "Dune: Part Two", "year": 2024, "tmdbId": 693134}]
+
+    async def fake_get_by_id(ext_id: int):
+        return {
+            "id": 55,
+            "tmdbId": ext_id,
+            "monitored": True,
+            "hasFile": True,
+            "sizeOnDisk": 20 * 1_073_741_824,
+            "movieFile": {"quality": {"quality": {"name": "WEBDL-1080p"}}},
+            "tags": [VIEWER_TAG_ID],
+        }
+
+    async def fake_get_queue():
+        return [
+            {
+                "id": 100,
+                "movieId": 55,
+                "downloadId": "HASH-UPGRADE-OK",
+                "title": "Dune.Part.Two.2024.2160p.WEB-DL",
+                "status": "downloading",
+                "trackedDownloadStatus": "ok",
+                "trackedDownloadState": "downloading",
+                "size": 1000,
+                "sizeleft": 400,
+                "timeleft": "00:10:00",
+            },
+            {
+                "id": 101,
+                "movieId": 55,
+                "downloadId": "HASH-UPGRADE-FAIL",
+                "title": "Dune.Part.Two.2024.2160p.REMUX",
+                "status": "completed",
+                "trackedDownloadStatus": "error",
+                "trackedDownloadState": "importPending",
+                "errorMessage": "",
+                "statusMessages": [
+                    {"title": "Dune", "messages": ["Not enough free space to import"]}
+                ],
+                "size": 2000,
+                "sizeleft": 0,
+                "timeleft": None,
+            },
+        ]
+
+    monkeypatch.setattr(client, "lookup", fake_lookup)
+    monkeypatch.setattr(client, "get_by_external_id", fake_get_by_id)
+    monkeypatch.setattr(client, "get_queue", fake_get_queue)
+
+    res = await client.describe("Dune: Part Two")
+    assert res is not None
+    assert res["in_library"] is True
+    assert res["available"] is True
+    assert "download" in res
+    assert res["download"]["status"] == "stalled"
+    assert res["download"]["stuck"] is True
+    assert res["download"]["stuck_reason"] == health.NO_SPACE
+
+
+@pytest.mark.asyncio
+async def test_sonarr_describe_prioritizes_stuck_episodes_before_ten_item_cap(monkeypatch):
+    from app.integrations.arr import SonarrClient
+
+    client = SonarrClient()
+
+    async def fake_lookup(term: str):
+        return [{"title": "Severance", "year": 2022, "tvdbId": 371980}]
+
+    async def fake_get_by_id(ext_id: int):
+        return {
+            "id": 88,
+            "tvdbId": ext_id,
+            "monitored": True,
+            "statistics": {"episodeCount": 12, "episodeFileCount": 0, "percentOfEpisodes": 0.0},
+            "seasons": [],
+            "tags": [VIEWER_TAG_ID],
+        }
+
+    # 10 healthy episodes followed by 2 stuck episodes (import_failed at ep 11, no_space at ep 12)
+    queue = [
+        {
+            "id": 200 + ep,
+            "seriesId": 88,
+            "downloadId": f"HASH-EP-{ep}",
+            "title": f"Severance.S02E{ep:02d}",
+            "status": "downloading",
+            "trackedDownloadStatus": "ok",
+            "trackedDownloadState": "downloading",
+            "size": 1000,
+            "sizeleft": 500,
+            "timeleft": "00:05:00",
+            "episode": {"seasonNumber": 2, "episodeNumber": ep},
+        }
+        for ep in range(1, 11)
+    ]
+    queue.append(
+        {
+            "id": 211,
+            "seriesId": 88,
+            "downloadId": "HASH-EP-11",
+            "title": "Severance.S02E11",
+            "status": "completed",
+            "trackedDownloadStatus": "warning",
+            "trackedDownloadState": "importBlocked",
+            "statusMessages": [{"messages": ["No files found are eligible for import"]}],
+            "size": 1000,
+            "sizeleft": 0,
+            "episode": {"seasonNumber": 2, "episodeNumber": 11},
+        }
+    )
+    queue.append(
+        {
+            "id": 212,
+            "seriesId": 88,
+            "downloadId": "HASH-EP-12",
+            "title": "Severance.S02E12",
+            "status": "completed",
+            "trackedDownloadStatus": "error",
+            "trackedDownloadState": "importPending",
+            "errorMessage": "",
+            "statusMessages": [{"messages": ["Not enough free space to import"]}],
+            "size": 1000,
+            "sizeleft": 0,
+            "episode": {"seasonNumber": 2, "episodeNumber": 12},
+        }
+    )
+
+    async def fake_get_queue():
+        return queue
+
+    monkeypatch.setattr(client, "lookup", fake_lookup)
+    monkeypatch.setattr(client, "get_by_external_id", fake_get_by_id)
+    monkeypatch.setattr(client, "get_queue", fake_get_queue)
+
+    res = await client.describe("Severance")
+    assert res is not None
+    downloads = res["downloads"]
+    assert len(downloads) == 10
+    # Worst severity first: ep 12 (no_space, rank 0), then ep 11 (import_failed, rank 3),
+    # then healthy episodes 1..8 in original API order.
+    assert [d["episode"] for d in downloads] == [12, 11, 1, 2, 3, 4, 5, 6, 7, 8]
+    assert downloads[0]["stuck_reason"] == health.NO_SPACE
+    assert downloads[0]["status"] == "stalled"
+    assert downloads[1]["stuck_reason"] == health.IMPORT_FAILED
+    assert all(d["stuck"] is False for d in downloads[2:])
+
+

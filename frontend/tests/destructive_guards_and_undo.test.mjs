@@ -81,12 +81,44 @@ test("SwipeRow removes full-swipe auto-trigger and preserves a11y attributes", (
   assert.match(swipeRowSrc, /tabIndex=\{-1\}\s+aria-hidden="true"/);
 });
 
+test("SwipeRow hides idle reveal button and .group-list divider paints above opaque rows", async () => {
+  const indexCss = readSrc("index.css");
+  const dividerRule = indexCss.match(/\.group-list\s*>\s*\*\s*\+\s*\*::before\s*\{([^}]*)\}/);
+  assert.ok(dividerRule, ".group-list > * + *::before rule must exist in index.css");
+  const zIndexMatch = dividerRule[1].match(/z-index:\s*(\d+)\s*;/);
+  assert.ok(zIndexMatch && Number(zIndexMatch[1]) > 0, "grouped list divider must set a positive z-index");
+  assert.match(dividerRule[1], /pointer-events:\s*none\s*;/);
+
+  const swipeRowSrc = readSrc("components/SwipeRow.tsx");
+  assert.match(swipeRowSrc, /invisible pointer-events-none/);
+  assert.match(swipeRowSrc, /onTransitionEnd=/);
+  assert.match(swipeRowSrc, /HIDE_FALLBACK_MS\s*=\s*400/);
+
+  const { SwipeRow } = await server.ssrLoadModule("./src/components/SwipeRow.tsx");
+  const idleHtml = renderToStaticMarkup(
+    React.createElement(
+      SwipeRow,
+      {
+        actionLabel: "Delete",
+        onAction: () => {},
+        contentClassName: "flex items-center bg-surface-solid-2",
+      },
+      React.createElement("span", null, "Conversation row"),
+    ),
+  );
+  assert.match(
+    idleHtml,
+    /<button[^>]*tabindex="-1"[^>]*aria-hidden="true"[^>]*class="[^"]*bg-danger[^"]*invisible pointer-events-none[^"]*"/i,
+    "Idle SwipeRow must hide the behind-row delete button with invisible pointer-events-none while keeping a11y attributes",
+  );
+});
+
 test("Admin.tsx guards reject, blocklist_and_research, and revert_mutation with ConfirmSheet and styles Blocklist as destructive", () => {
   const adminSrc = readSrc("pages/Admin.tsx");
 
   assert.match(adminSrc, /import \{ ConfirmSheet \} from "\.\.\/components\/Sheet"/);
   assert.match(adminSrc, /<ConfirmSheet\b/);
-  assert.match(adminSrc, /setPendingConfirm\(\{ kind: "reject_approval", item \}\)/);
+  assert.match(adminSrc, /setPendingConfirm\(\{ kind: "reject_approval", item, note \}\)/);
   assert.match(adminSrc, /setPendingConfirm\(\{ kind: "blocklist_download", item, cleanTitle \}\)/);
   assert.match(adminSrc, /setPendingConfirm\(\{ kind: "revert_mutation", item \}\)/);
 
@@ -101,17 +133,17 @@ test("Admin.tsx guards reject, blocklist_and_research, and revert_mutation with 
 
 test("Chat.tsx and Requests.tsx implement delayed commit with 5s undo, flush on dismiss/leave/unmount, and error restoration", () => {
   const chatSrc = readSrc("pages/Chat.tsx");
-  assert.match(chatSrc, /pendingDeleteRef/);
+  assert.match(chatSrc, /useUndoableDelete/);
   assert.match(chatSrc, /undoConversationDelete/);
-  assert.match(chatSrc, /flushPendingDelete/);
+  assert.match(chatSrc, /flushConversationDeleteIfToast/);
   assert.match(chatSrc, /durationMs:\s*5000/);
   assert.match(chatSrc, /undoLabel:\s*t\("common\.undo"\)/);
   assert.match(chatSrc, /onClose=\{handleToastClose\}/);
 
   const reqSrc = readSrc("pages/Requests.tsx");
-  assert.match(reqSrc, /pendingWatchlistDeleteRef/);
+  assert.match(reqSrc, /useUndoableDelete/);
   assert.match(reqSrc, /undoWatchlistRemove/);
-  assert.match(reqSrc, /flushPendingWatchlistDelete/);
+  assert.match(reqSrc, /flushWatchlistDeleteIfToast/);
   assert.match(reqSrc, /durationMs:\s*5000/);
   assert.match(reqSrc, /undoLabel:\s*t\("common\.undo"\)/);
   assert.match(reqSrc, /onClose=\{handleToastClose\}/);
@@ -150,14 +182,11 @@ test("Requests.tsx maps NetworkError and ApiError.errorCode in handleConfirmCanc
   );
   assert.ok(cancelMatch, "handleConfirmCancel handler must exist");
   const block = cancelMatch[0];
-  assert.match(block, /err instanceof ApiError \? err\.errorCode : undefined/);
-  assert.match(block, /err instanceof NetworkError/);
-  assert.match(block, /t\("common\.offline"\)/);
   assert.match(
     block,
-    /t\(`requests\.errors\.\$\{errorCode\}`, \{ defaultValue: t\("requests\.failedToCancel"\) \}\)/,
+    /resolveRequestMutationError\(err,\s*t,\s*t\("requests\.failedToCancel"\)\)/,
   );
-  assert.match(block, /setCancelError\(errMsg\)/);
+  assert.match(block, /setCancelError\(message\)/);
 
   const { en, el } = await server.ssrLoadModule("./src/i18n.ts");
   for (const code of ["plex_token_missing", "watchlist_remove_failed"]) {
@@ -166,38 +195,11 @@ test("Requests.tsx maps NetworkError and ApiError.errorCode in handleConfirmCanc
   }
 });
 
-test("Requests.tsx flushes pending watchlist deletes via showToast before overwriting toasts", () => {
+test("Requests.tsx excludes hiddenWatchlistKeys from tab counts and filteredRequests via visibleRequests", () => {
   const reqSrc = readSrc("pages/Requests.tsx");
   assert.match(
     reqSrc,
-    /const showToast = useCallback\(\(next: ToastData \| null\) => \{\s*flushPendingWatchlistDeleteRef\.current\(\);\s*setToast\(next\);\s*\}, \[\]\);/,
-  );
-
-  // Non-undo handlers must route through showToast rather than raw setToast
-  const nonUndoSection = reqSrc.slice(
-    reqSrc.indexOf("const handleRescue ="),
-    reqSrc.indexOf("const flushPendingWatchlistDelete ="),
-  );
-  assert.equal(
-    /\bsetToast\(/.test(nonUndoSection),
-    false,
-    "Non-undo handlers must call showToast instead of setToast directly",
-  );
-  assert.match(nonUndoSection, /\bshowToast\(/);
-
-  // undoWatchlistRemove clears pendingWatchlistDeleteRef before calling setToast(null)
-  const undoMatch = reqSrc.match(
-    /const undoWatchlistRemove = useCallback\([\s\S]*?\}, \[\]\);/,
-  );
-  assert.ok(undoMatch, "undoWatchlistRemove must exist");
-  assert.match(undoMatch[0], /pendingWatchlistDeleteRef\.current = null;[\s\S]*?setToast\(null\);/);
-});
-
-test("Requests.tsx excludes removedWatchlistKeys from tab counts and filteredRequests via visibleRequests", () => {
-  const reqSrc = readSrc("pages/Requests.tsx");
-  assert.match(
-    reqSrc,
-    /const visibleRequests = useMemo\(\(\) => \{\s*return requests\.filter\(\s*\(r\) =>\s*!\(r\.id\.startsWith\("wl-"\) && Boolean\(removedWatchlistKeys\[r\.id\.replace\(\/\^wl-\/, ""\)\.trim\(\)\]\)\),\s*\);\s*\}, \[requests, removedWatchlistKeys\]\);/,
+    /const visibleRequests = useMemo\(\s*\(\) =>\s*requests\.filter\([\s\S]*?hiddenWatchlistKeys\.has\(/,
   );
   assert.match(reqSrc, /for \(const r of visibleRequests\)/);
   assert.match(reqSrc, /if \(activeTab === "all"\) return visibleRequests;/);

@@ -43,7 +43,12 @@ from sqlmodel import Session, col, select
 
 from app.config import settings
 from app.db import engine
-from app.integrations.base import build_timeout, get_http_client
+from app.integrations.base import (
+    ServiceMaintenanceError,
+    build_timeout,
+    get_http_client,
+    is_service_in_maintenance,
+)
 from app.models import PushSubscription, ReadyWatch, RequestAudit, Role, User, ensure_utc, utcnow
 
 log = logging.getLogger(__name__)
@@ -483,14 +488,18 @@ def _fmt(text: str, **values: Any) -> str:
     return text.format(**values)
 
 
+def _has_subscriptions(session: Session, user_id: int) -> bool:
+    return (
+        session.exec(
+            select(PushSubscription.id).where(PushSubscription.user_id == user_id)
+        ).first()
+        is not None
+    )
+
+
 def has_subscriptions(user_id: int) -> bool:
     with Session(engine) as session:
-        return (
-            session.exec(
-                select(PushSubscription.id).where(PushSubscription.user_id == user_id)
-            ).first()
-            is not None
-        )
+        return _has_subscriptions(session, user_id)
 
 
 async def notify_test(user_id: int) -> int:
@@ -521,14 +530,14 @@ async def notify_subtitles(
     subtitles.push_scope. The tag is per request (or batch), so a later message
     about the same request replaces the earlier one on the device.
     """
-    if not has_subscriptions(user_id):
-        return
-    with Session(engine) as session:
-        copy = _copy(session, user_id)
     key = {"completed": "subs", "redo": "subs_redo", "partial": "subs_partial",
            "failed": "subs_failed", "progress": "subs_progress"}.get(kind)
     if key is None:
         return
+    with Session(engine) as session:
+        if not _has_subscriptions(session, user_id):
+            return
+        copy = _copy(session, user_id)
     title_key = f"{key}_title" if f"{key}_title" in copy else "subs_title"
     body = _fmt(copy[f"{key}_body"], title=title, scope=scope, done=str(done), total=str(total))
     await notify_user(user_id, copy[title_key], body, "/subtitles", f"subs-{request_id}")
@@ -972,7 +981,7 @@ async def check_ready_once() -> int:
 
     to_notify: list[tuple[RequestAudit, Any, bool]] = []
     if available_waiting:
-        if omnisub.configured:
+        if omnisub.configured and not is_service_in_maintenance("omnisub"):
             sub_sem = asyncio.Semaphore(_CHECK_CONCURRENCY)
 
             async def _check_subs(
@@ -982,6 +991,8 @@ async def check_ready_once() -> int:
                     try:
                         has_subs = await _has_greek_subtitles(audit, index)
                         return audit, available_since, bool(has_subs)
+                    except ServiceMaintenanceError:
+                        return audit, available_since, None
                     except Exception as exc:  # noqa: BLE001 - isolate per item
                         log.info(
                             "Ready watcher: subtitle check failed for %r: %s",

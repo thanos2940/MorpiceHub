@@ -59,9 +59,26 @@ export function useModalDialog({
       const panel = panelRef.current;
       if (!panel) return;
 
-      const focusable = Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-        (el) => el.getClientRects().length > 0,
+      const isVisibleFocusable = (el: HTMLElement) => el.getClientRects().length > 0;
+      const panelFocusable = Array.from(
+        panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+      ).filter(isVisibleFocusable);
+      const toastRegions = Array.from(
+        document.querySelectorAll<HTMLElement>('[data-toast-region="true"]'),
       );
+      const seen = new Set<HTMLElement>(panelFocusable);
+      const toastFocusable: HTMLElement[] = [];
+      for (const region of toastRegions) {
+        for (const el of Array.from(region.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR))) {
+          if (!seen.has(el) && isVisibleFocusable(el)) {
+            seen.add(el);
+            toastFocusable.push(el);
+          }
+        }
+      }
+
+      const focusable =
+        toastFocusable.length > 0 ? [...panelFocusable, ...toastFocusable] : panelFocusable;
       if (focusable.length === 0) {
         event.preventDefault();
         return;
@@ -69,11 +86,33 @@ export function useModalDialog({
 
       const first = focusable[0];
       const last = focusable[focusable.length - 1];
-      const active = document.activeElement;
-      if (event.shiftKey && (active === first || active === panel || !panel.contains(active))) {
+      const active = document.activeElement as HTMLElement | null;
+      const inPanel = Boolean(active && panel.contains(active));
+      const inToast = Boolean(
+        active && toastRegions.some((region) => region.contains(active)),
+      );
+      const currentIndex = active ? focusable.indexOf(active) : -1;
+
+      if (toastFocusable.length > 0) {
+        event.preventDefault();
+        if (event.shiftKey) {
+          const prevIndex =
+            currentIndex <= 0 ? focusable.length - 1 : currentIndex - 1;
+          focusable[prevIndex].focus();
+        } else {
+          const nextIndex =
+            currentIndex === -1 || currentIndex >= focusable.length - 1
+              ? 0
+              : currentIndex + 1;
+          focusable[nextIndex].focus();
+        }
+        return;
+      }
+
+      if (event.shiftKey && (active === first || active === panel || (!inPanel && !inToast))) {
         event.preventDefault();
         last.focus();
-      } else if (!event.shiftKey && (active === last || !panel.contains(active))) {
+      } else if (!event.shiftKey && (active === last || (!inPanel && !inToast))) {
         event.preventDefault();
         first.focus();
       }

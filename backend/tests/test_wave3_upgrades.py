@@ -11,6 +11,7 @@ Covers:
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -28,6 +29,7 @@ from app.agent.loop import _public_confirmation
 from app.agent.prompt import build_system_instruction
 from app.agent.tools import VIEWER_WRITE_TOOLS, tool_names
 from app.db import prune_old_rate_limit_events
+from app.integrations.base import CircuitBreakerOpenError
 from app.integrations.discord import discord
 from app.integrations.maintainerr import maintainerr
 from app.integrations.onboarding import DEFAULT_WELCOME_SUBJECT
@@ -340,3 +342,148 @@ async def test_qbit_vpn_interface_auto_healer(monkeypatch):
     assert res3["rebound"] is False
     assert res3["vpn_present"] is False
     assert len(set_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_plex_aware_qbit_throttler_deduplicates_outage_warnings_and_logs_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    monkeypatch.setattr(plex, "base_url", "http://plex.test:32400")
+    monkeypatch.setattr(plex, "token", "test-token")
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qbit.test:8080")
+
+    remote_count = {"n": 1}
+    outcome: dict[str, object] = {"action": "error"}
+
+    async def fake_remote():
+        return remote_count["n"]
+
+    async def fake_set_mode(_mode: int) -> bool:
+        action = outcome["action"]
+        if action == "error":
+            raise RuntimeError("connection refused")
+        if action == "breaker":
+            raise CircuitBreakerOpenError("qbittorrent", retry_after=45)
+        return True
+
+    monkeypatch.setattr(plex, "get_remote_session_count", fake_remote)
+    monkeypatch.setattr(qbittorrent, "set_speed_limits_mode", fake_set_mode)
+
+    state = watchdog.WatchdogState()
+
+    with caplog.at_level(logging.DEBUG, logger="app.watchdog"):
+        # Breaker error before any outage -> DEBUG only, does not set outage flag
+        outcome["action"] = "breaker"
+        await watchdog.sync_plex_qbit_throttle(state)
+        assert state.qbit_throttle_outage_logged is False
+        assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
+        assert any(r.levelno == logging.DEBUG and "circuit breaker open" in r.message for r in caplog.records)
+
+        # First real outage -> single WARNING, flag set
+        caplog.clear()
+        outcome["action"] = "error"
+        await watchdog.sync_plex_qbit_throttle(state)
+        assert state.qbit_throttle_outage_logged is True
+        assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+
+        # Repeated outage + open breaker -> DEBUG only, no extra WARNINGs
+        caplog.clear()
+        await watchdog.sync_plex_qbit_throttle(state)
+        outcome["action"] = "breaker"
+        await watchdog.sync_plex_qbit_throttle(state)
+        assert state.qbit_throttle_outage_logged is True
+        assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
+        assert len([r for r in caplog.records if r.levelno == logging.DEBUG]) >= 2
+
+        # Recovery -> single INFO recovery log, flag reset
+        caplog.clear()
+        outcome["action"] = "ok"
+        res = await watchdog.sync_plex_qbit_throttle(state)
+        assert res["changed"] is True
+        assert state.qbit_throttle_outage_logged is False
+        assert any(r.levelno == logging.INFO and "recovered" in r.message for r in caplog.records)
+
+        # Subsequent new outage after recovery -> re-armed, logs WARNING again
+        caplog.clear()
+        remote_count["n"] = 0
+        outcome["action"] = "error"
+        await watchdog.sync_plex_qbit_throttle(state)
+        assert state.qbit_throttle_outage_logged is True
+        assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+
+
+@pytest.mark.asyncio
+async def test_qbit_vpn_interface_deduplicates_outage_warnings_and_logs_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qbit.test:8080")
+
+    outcome: dict[str, object] = {"action": "error"}
+
+    async def fake_get_prefs():
+        action = outcome["action"]
+        if action == "error":
+            raise RuntimeError("connection refused")
+        if action == "breaker":
+            raise CircuitBreakerOpenError("qbittorrent", retry_after=30)
+        return {"current_network_interface": "iftype53_32768", "current_interface_name": "ProtonVPN"}
+
+    async def fake_get_ifaces():
+        if outcome["action"] == "vpn_missing":
+            return [{"name": "Ethernet", "value": "ethernet_32769"}]
+        return [{"name": "ProtonVPN", "value": "iftype53_32768"}]
+
+    monkeypatch.setattr(qbittorrent, "get_preferences", fake_get_prefs)
+    monkeypatch.setattr(qbittorrent, "get_network_interfaces", fake_get_ifaces)
+
+    state = watchdog.WatchdogState()
+
+    with caplog.at_level(logging.DEBUG, logger="app.watchdog"):
+        # Breaker error before any outage -> DEBUG only, does not set outage flag
+        outcome["action"] = "breaker"
+        res_breaker = await watchdog.sync_qbit_vpn_interface(state)
+        assert res_breaker["skipped"] is True
+        assert state.qbit_vpn_outage_logged is False
+        assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
+        assert any(r.levelno == logging.DEBUG and "circuit breaker open" in r.message for r in caplog.records)
+
+        # First real failure -> single WARNING, flag set
+        caplog.clear()
+        outcome["action"] = "error"
+        await watchdog.sync_qbit_vpn_interface(state)
+        assert state.qbit_vpn_outage_logged is True
+        assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+
+        # Repeated failures + open breaker -> DEBUG only, no extra WARNINGs
+        caplog.clear()
+        await watchdog.sync_qbit_vpn_interface(state)
+        outcome["action"] = "breaker"
+        await watchdog.sync_qbit_vpn_interface(state)
+        assert state.qbit_vpn_outage_logged is True
+        assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
+        assert len([r for r in caplog.records if r.levelno == logging.DEBUG]) >= 2
+
+        # Recovery on a no-op LUID match -> INFO recovery log, flag reset
+        caplog.clear()
+        outcome["action"] = "ok"
+        res_ok = await watchdog.sync_qbit_vpn_interface(state)
+        assert res_ok["rebound"] is False
+        assert res_ok["vpn_present"] is True
+        assert state.qbit_vpn_outage_logged is False
+        assert any(r.levelno == logging.INFO and "recovered" in r.message for r in caplog.records)
+
+        # Re-armed: second outage logs WARNING again, and recovery works even if ProtonVPN is missing
+        caplog.clear()
+        outcome["action"] = "error"
+        await watchdog.sync_qbit_vpn_interface(state)
+        assert state.qbit_vpn_outage_logged is True
+        assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+
+        caplog.clear()
+        outcome["action"] = "vpn_missing"
+        res_missing = await watchdog.sync_qbit_vpn_interface(state)
+        assert res_missing["vpn_present"] is False
+        assert state.qbit_vpn_outage_logged is False
+        assert any(r.levelno == logging.INFO and "recovered" in r.message for r in caplog.records)
