@@ -38,7 +38,11 @@ from sqlmodel import Session, col, select
 from app.config import settings
 from app.db import engine
 from app.integrations.arr import radarr, sonarr
-from app.integrations.base import IntegrationError
+from app.integrations.base import (
+    IntegrationError,
+    ServiceMaintenanceError,
+    is_service_in_maintenance,
+)
 from app.integrations.omnisub import OmnisubError, omnisub
 from app.integrations.plex import plex
 from app.models import Role, SubtitleRequest, User, ensure_utc, utcnow
@@ -605,6 +609,8 @@ async def refresh_many(session: Session, rows: list[SubtitleRequest]) -> list[Su
     """
     if not rows:
         return []
+    if is_service_in_maintenance("omnisub"):
+        return rows
 
     read_sem = asyncio.Semaphore(_OMNISUB_READ_CONCURRENCY)
 
@@ -624,6 +630,8 @@ async def refresh_many(session: Session, rows: list[SubtitleRequest]) -> list[Su
     progress_pending: list[SubtitleRequest] = []
 
     for row, result in zip(rows, results, strict=True):
+        if isinstance(result, ServiceMaintenanceError):
+            continue
         if isinstance(result, OmnisubError):
             if result.status_code == 404:
                 # Omnisub no longer knows it (its database was reset). Nothing will
@@ -922,7 +930,7 @@ async def cancel_request(session: Session, row: SubtitleRequest) -> list[Subtitl
 
 async def poll_once() -> int:
     """Refresh every request still in progress. Returns how many were checked."""
-    if not omnisub.configured:
+    if not omnisub.configured or is_service_in_maintenance("omnisub"):
         return 0
     with Session(engine, expire_on_commit=False) as session:
         rows = list(session.exec(

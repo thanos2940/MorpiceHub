@@ -1624,8 +1624,8 @@ export default function AdminPage() {
             {tab === "streams" && (() => {
               const serverLoad = sessionsData?.server_load ?? null;
               const streamsUnreachable = Boolean(tabErrors.streams) && !sessionsData;
-              const isMaintenance = !streamsUnreachable && Boolean(serverLoad?.maintenance);
               const telemetryState = resolveTelemetryState(serverLoad, streamsUnreachable);
+              const isMaintenance = telemetryState === "maintenance";
               const heroIsAlert =
                 !isMaintenance &&
                 (telemetryState === "unreachable" ||
@@ -1896,7 +1896,7 @@ export default function AdminPage() {
                             const tagTone =
                               state === "healthy"
                                 ? "tag-green"
-                                : state === "warnings"
+                                : state === "warnings" || state === "maintenance"
                                   ? "tag-amber"
                                   : state === "error"
                                     ? "tag-red"
@@ -1905,7 +1905,7 @@ export default function AdminPage() {
                               <span key={key} className={`tag tag-wrap ${tagTone}`}>
                                 {state === "healthy" ? (
                                   <CheckIcon className="h-3.5 w-3.5 shrink-0 [stroke-width:2.5]" />
-                                ) : state === "warnings" || state === "error" ? (
+                                ) : state === "warnings" || state === "maintenance" || state === "error" ? (
                                   <AlertIcon className="h-3.5 w-3.5 shrink-0 [stroke-width:2.2]" />
                                 ) : null}
                                 <span>{t("status.arrServiceBadge", { service: name, state: stateLabel })}</span>
