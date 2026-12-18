@@ -4104,11 +4104,11 @@ async def execute_request_subtitles(ctx: ToolContext, payload: dict) -> dict:
     retranslate = bool(payload.get("retranslate"))
     try:
         if payload.get("whole_show"):
-            rows, responses = await subtitles.submit_show(ctx.session, ctx.user, item, retranslate)
+            rows, responses = await subtitles.submit_show(None, ctx.user, item, retranslate)
             message = subtitles.show_outcome_message(rows, responses, ctx.locale)
         else:
             row, response = await subtitles.submit(
-                ctx.session, ctx.user, item, payload.get("season"), payload.get("episodes"), retranslate,
+                None, ctx.user, item, payload.get("season"), payload.get("episodes"), retranslate,
             )
             message = subtitles.outcome_message(row, response, ctx.locale)
     except subtitles.SubtitleError as exc:
