@@ -162,7 +162,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
         if is_admin:
             payload["sessions"] = []
             payload["arr_health"] = await get_arr_health_summary()
-            payload["disks"] = get_disk_metrics()
+            payload["disks"] = await asyncio.to_thread(get_disk_metrics)
         return payload
 
     if is_service_in_maintenance("tautulli"):
@@ -176,7 +176,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
         if is_admin:
             payload["sessions"] = []
             payload["arr_health"] = await get_arr_health_summary()
-            payload["disks"] = get_disk_metrics()
+            payload["disks"] = await asyncio.to_thread(get_disk_metrics)
         return payload
 
     try:
@@ -192,7 +192,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
         if is_admin:
             payload["sessions"] = []
             payload["arr_health"] = await get_arr_health_summary()
-            payload["disks"] = get_disk_metrics()
+            payload["disks"] = await asyncio.to_thread(get_disk_metrics)
         return payload
     except IntegrationError as exc:
         log.warning("Status unavailable: %s", exc)
@@ -206,7 +206,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
         if is_admin:
             payload["sessions"] = []
             payload["arr_health"] = await get_arr_health_summary()
-            payload["disks"] = get_disk_metrics()
+            payload["disks"] = await asyncio.to_thread(get_disk_metrics)
         return payload
 
     telemetry_state = "degraded" if load.get("load") == "heavy" else "online"
@@ -232,7 +232,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
         arr_health = await get_arr_health_summary()
         result["sessions"] = sessions
         result["arr_health"] = arr_health
-        result["disks"] = get_disk_metrics()
+        result["disks"] = await asyncio.to_thread(get_disk_metrics)
     return result
 
 
@@ -360,15 +360,13 @@ _TV_UNSUPPORTED_AUDIO = {"dca", "dts", "truehd"}
 _TV_HINTS = ("tizen", "samsung", "webos", "lg", "vidaa", "roku", "android tv", "fire tv", "tv")
 
 
-@async_ttl_cache(ttl=TTL_METADATA)
-async def _compute_playback_checkup(tautulli_user_id: str) -> dict | None:
-    rows = await tautulli.get_user_history(tautulli_user_id, length=10, grouping=0)
+async def _analyze_playback_checkup_rows(rows: list[dict[str, Any]] | None) -> dict | None:
     if not rows:
         return None
 
     transcode_rows = [
         r for r in rows
-        if (r.get("transcode_decision") or "").lower() == "transcode"
+        if isinstance(r, dict) and (r.get("transcode_decision") or "").lower() == "transcode"
     ]
     if not transcode_rows:
         return None
@@ -440,6 +438,12 @@ async def _compute_playback_checkup(tautulli_user_id: str) -> dict | None:
             "guide_id": "playback-quality",
         }
     return None
+
+
+@async_ttl_cache(ttl=TTL_METADATA)
+async def _compute_playback_checkup(tautulli_user_id: str) -> dict | None:
+    rows = await tautulli.get_user_history(tautulli_user_id, length=10, grouping=0)
+    return await _analyze_playback_checkup_rows(rows)
 
 
 @router.get("/playback-checkup")

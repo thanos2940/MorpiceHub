@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
@@ -51,7 +52,7 @@ import { PullToRefresh } from "../components/PullToRefresh";
 import { RequestCardSkeleton, SearchRowsSkeleton } from "../components/Skeleton";
 import { ConfirmSheet, Sheet } from "../components/Sheet";
 import { StuckBanner, StuckReasonBlock } from "../components/StuckNotice";
-import { Toast, type ToastData } from "../components/Toast";
+import { Toast, type ToastData, type ToastDiagnostic } from "../components/Toast";
 
 const POLL_INTERVAL = 10_000;
 const IDLE_POLL_INTERVAL = 45_000;
@@ -77,6 +78,42 @@ export function mergeRequestPages(
     merged.push(item);
   }
   return merged;
+}
+
+export interface ResolvedRequestMutationError {
+  message: string;
+  diagnostic?: ToastDiagnostic;
+}
+
+export function resolveRequestMutationError(
+  err: unknown,
+  t: TFunction,
+  fallback: string,
+): ResolvedRequestMutationError {
+  if (err instanceof ApiError) {
+    const errorCode = err.errorCode?.trim() || undefined;
+    if (errorCode) {
+      return {
+        message: t(`requests.errors.${errorCode}`, { defaultValue: fallback }),
+        diagnostic: { code: errorCode },
+      };
+    }
+    return {
+      message: fallback,
+      diagnostic: { code: err.status },
+    };
+  }
+  if (err instanceof NetworkError) {
+    const offline = t("common.offline");
+    return {
+      message: offline,
+      diagnostic: { detail: offline },
+    };
+  }
+  return {
+    message: fallback,
+    diagnostic: undefined,
+  };
 }
 
 type TabKey = "all" | "downloading" | "queued" | "watchlist" | "completed" | "stuck" | "leaving";
@@ -510,23 +547,17 @@ export default function RequestsPage() {
         message: t("requests.rescuedToast", { title: item.title }),
       });
     } catch (err: unknown) {
-      const errorCode = err instanceof ApiError ? err.errorCode : undefined;
-      const errMsg =
-        err instanceof NetworkError
-          ? t("common.offline")
-          : errorCode
-            ? t(`requests.errors.${errorCode}`, { defaultValue: t("requests.rescueFailedToast") })
-            : t("requests.rescueFailedToast");
+      const { message, diagnostic } = resolveRequestMutationError(
+        err,
+        t,
+        t("requests.rescueFailedToast"),
+      );
       setToast({
         id: `rescue-err-${Date.now()}-${item.media_server_id}`,
         type: "error",
         title: t("common.error"),
-        message: errMsg,
-        diagnostic: errorCode
-          ? { code: errorCode }
-          : err instanceof ApiError
-            ? { code: err.status }
-            : undefined,
+        message,
+        diagnostic,
       });
     } finally {
       setRescuingIds((prev) => ({ ...prev, [key]: false }));
@@ -748,28 +779,17 @@ export default function RequestsPage() {
         }
       } catch (err: unknown) {
         console.error("Auto-search error:", err);
-        let localizedErr = t("requests.errors.auto_search_failed");
-        let diagnostic: { code?: string | number; detail?: string } | undefined;
-
-        if (err instanceof ApiError) {
-          if (err.errorCode) {
-            localizedErr = t(`requests.errors.${err.errorCode}`, {
-              defaultValue: t("requests.errors.auto_search_failed"),
-            });
-            diagnostic = { code: err.errorCode };
-          } else {
-            diagnostic = { code: err.status };
-          }
-        } else if (err instanceof NetworkError) {
-          localizedErr = t("common.offline");
-          diagnostic = { detail: t("common.offline") };
-        }
+        const { message: error, diagnostic } = resolveRequestMutationError(
+          err,
+          t,
+          t("requests.errors.auto_search_failed"),
+        );
 
         setToast({
           id: `${Date.now()}-${id}`,
           type: "error",
           title: t("requests.kickstartFailedTitle"),
-          message: t("requests.autoSearchFailed", { title, error: localizedErr }),
+          message: t("requests.autoSearchFailed", { title, error }),
           diagnostic,
         });
       } finally {
@@ -828,26 +848,16 @@ export default function RequestsPage() {
       void fetchMyRequests();
     } catch (err: unknown) {
       console.error("Create request failed:", err);
-      let localizedErr = t("requests.failedToRequest");
-      let diagnostic: { code?: string | number; detail?: string } | undefined;
-      if (err instanceof ApiError) {
-        if (err.errorCode) {
-          localizedErr = t(`requests.errors.${err.errorCode}`, {
-            defaultValue: t("requests.failedToRequest"),
-          });
-          diagnostic = { code: err.errorCode };
-        } else {
-          diagnostic = { code: err.status };
-        }
-      } else if (err instanceof NetworkError) {
-        localizedErr = t("common.offline");
-        diagnostic = { detail: t("common.offline") };
-      }
+      const { message, diagnostic } = resolveRequestMutationError(
+        err,
+        t,
+        t("requests.failedToRequest"),
+      );
       setToast({
         id: `${Date.now()}-${candidate.rating_key}`,
         type: "error",
         title: t("requests.requestFailedTitle"),
-        message: localizedErr,
+        message,
         diagnostic,
       });
     } finally {
@@ -903,25 +913,17 @@ export default function RequestsPage() {
           delete next[ratingKey];
           return next;
         });
-        const errorCode = err instanceof ApiError ? err.errorCode : undefined;
-        const errMsg =
-          err instanceof NetworkError
-            ? t("common.offline")
-            : errorCode
-              ? t(`requests.errors.${errorCode}`, {
-                  defaultValue: t("requests.watchlistRemoveFailed"),
-                })
-              : t("requests.watchlistRemoveFailed");
+        const { message, diagnostic } = resolveRequestMutationError(
+          err,
+          t,
+          t("requests.watchlistRemoveFailed"),
+        );
         setToast({
           id: `wl-rm-err-${Date.now()}-${ratingKey}`,
           type: "error",
           title: t("common.error"),
-          message: errMsg,
-          diagnostic: errorCode
-            ? { code: errorCode }
-            : err instanceof ApiError
-              ? { code: err.status }
-              : undefined,
+          message,
+          diagnostic,
         });
       } finally {
         if (mountedRef.current) {
@@ -1474,9 +1476,29 @@ export default function RequestsPage() {
                     </div>
                   </div>
                 ) : hasLeavingDegraded ? (
-                  <InlineErrorBanner
-                    message={t("requests.leavingDegradedWarning")}
-                    onRetry={() => void fetchLeavingSoon(true)}
+                  <EmptyState
+                    tone="amber"
+                    icon={<AlertIcon className="h-7 w-7" />}
+                    title={t("requests.tabs.leaving")}
+                    blurb={t("requests.leavingDegradedWarning")}
+                    action={
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void fetchLeavingSoon(true)}
+                          className="btn btn-gray"
+                        >
+                          {t("common.retry")}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => selectTab("all")}
+                          className="btn btn-plain"
+                        >
+                          {t("requests.tabs.all")}
+                        </button>
+                      </div>
+                    }
                   />
                 ) : (
                   <EmptyState
@@ -1591,7 +1613,7 @@ export default function RequestsPage() {
                         </button>
                       }
                     />
-                  ) : hasRequestsDegraded && requests.length === 0 ? null : (
+                  ) : (
                     <EmptyState
                       icon={<BookmarkIcon className="h-7 w-7" />}
                       title={

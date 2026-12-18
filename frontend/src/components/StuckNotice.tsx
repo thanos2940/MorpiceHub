@@ -60,16 +60,6 @@ export function humanStuckDuration(seconds: number | null | undefined, lang: "el
   return days === 1 ? "1 day" : `${days} days`;
 }
 
-export function StuckBadge({ className = "" }: { className?: string }) {
-  const { t } = useTranslation();
-  return (
-    <span className={`tag tag-amber ${className}`}>
-      <AlertIcon className="h-3.5 w-3.5" />
-      <span>{t("status.stuck.badge")}</span>
-    </span>
-  );
-}
-
 /**
  * The two ways out of a stuck download, in the order they should be tried.
  *

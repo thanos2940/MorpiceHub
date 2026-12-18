@@ -70,16 +70,12 @@ export function PWAInstallModal({
       ) : (
         !canInstall && (
           <ol className="group-list mt-4">
-            {step(
-              1,
-              <>
-                {t("pwa.chromeStep1Before")} <strong>⋮</strong> {t("pwa.chromeStep1After")}
-              </>,
-            )}
+            {step(1, t("pwa.browserStep1"))}
             {step(
               2,
               <>
-                {t("pwa.chromeStep2Before")} <strong>{t("pwa.chromeStep2Action")}</strong>.
+                {t("pwa.browserStep2Before")} <strong>{t("pwa.browserStep2Action")}</strong>{" "}
+                {t("pwa.browserStep2Or")} <strong>{t("pwa.browserStep2AltAction")}</strong>.
               </>,
             )}
           </ol>

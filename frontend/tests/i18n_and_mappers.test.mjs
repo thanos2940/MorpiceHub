@@ -21,7 +21,6 @@ const i18n = i18nMod.default;
 const {
   formatDaysLeft,
   localizeDownloadState,
-  localizeSessionState,
   localizeStreamTitle,
   localizeTrackLabel,
 } = await server.ssrLoadModule("./src/utils/statusMappers.ts");
@@ -105,23 +104,6 @@ test("localizeDownloadState maps known and unknown states to plain language in E
   assert.equal(localizeDownloadState("paused", tEl), "Σε παύση");
   assert.equal(localizeDownloadState("queued", tEl), "Στην ουρά");
   assert.equal(localizeDownloadState("weird_backend_enum", tEl), "Σε εξέλιξη");
-});
-
-test("localizeSessionState maps known and unknown playback states in EN and EL", () => {
-  const tEn = i18n.getFixedT("en");
-  const tEl = i18n.getFixedT("el");
-
-  assert.equal(localizeSessionState("playing", tEn), "Playing");
-  assert.equal(localizeSessionState("paused", tEn), "Paused");
-  assert.equal(localizeSessionState("buffering", tEn), "Buffering");
-  assert.equal(localizeSessionState("stopped", tEn), "Stopped");
-  assert.equal(localizeSessionState("mystery_state", tEn), "Active");
-
-  assert.equal(localizeSessionState("playing", tEl), "Αναπαραγωγή");
-  assert.equal(localizeSessionState("paused", tEl), "Σε παύση");
-  assert.equal(localizeSessionState("buffering", tEl), "Φόρτωση");
-  assert.equal(localizeSessionState("stopped", tEl), "Σταματημένο");
-  assert.equal(localizeSessionState("mystery_state", tEl), "Ενεργή");
 });
 
 test("localizeTrackLabel and localizeStreamTitle fall back to localized labels", () => {

@@ -21,6 +21,7 @@ from app.config import settings
 from app.db import engine, prune_old_rate_limit_events
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
+    CircuitBreakerOpenError,
     ServiceMaintenanceError,
     get_http_client,
     is_service_in_maintenance,
@@ -113,6 +114,8 @@ class WatchdogState:
     disk_alerted_at: dict[str, float] = field(default_factory=dict)
     backup_alerted_at: float | None = None
     qbit_alt_speed_active: bool | None = None
+    qbit_throttle_outage_logged: bool = False
+    qbit_vpn_outage_logged: bool = False
     notified_admin_stuck: set[str] = field(default_factory=set)
     notified_admin_approvals: set[str] = field(default_factory=set)
     notified_user_stuck: set[str] = field(default_factory=set)
@@ -572,7 +575,7 @@ async def watchdog_check_once(
     recovered_disks: list[tuple[str, float]] = []
 
     for drive, warn_gb, recover_gb in get_disk_thresholds():
-        usage = disk_reader(drive)
+        usage = await asyncio.to_thread(disk_reader, drive)
         if usage is None:
             continue
         _total, _used, free_bytes = usage
@@ -702,6 +705,9 @@ async def sync_plex_qbit_throttle(state: WatchdogState) -> dict[str, Any]:
     try:
         ok = await qbittorrent.set_speed_limits_mode(1 if want_alt else 0)
         if ok:
+            if state.qbit_throttle_outage_logged:
+                state.qbit_throttle_outage_logged = False
+                log.info("Plex-aware qBittorrent throttle recovered: qBittorrent is reachable again")
             state.qbit_alt_speed_active = want_alt
             log.info(
                 "Plex-aware qBittorrent throttle: remote_streams=%d -> alt_speed=%s",
@@ -711,12 +717,18 @@ async def sync_plex_qbit_throttle(state: WatchdogState) -> dict[str, Any]:
             return {"skipped": False, "remote_streams": remote_streams, "alt_speed": want_alt, "changed": True}
     except ServiceMaintenanceError:
         log.debug("Plex-aware qBittorrent throttle skipped (maintenance mode)")
+    except CircuitBreakerOpenError as exc:
+        log.debug("Plex-aware qBittorrent throttle skipped (circuit breaker open): %s", exc)
     except Exception as exc:  # noqa: BLE001 - safe if qBit is temporarily unreachable
-        log.warning("Plex-aware qBittorrent throttle update failed: %s", exc)
+        if not state.qbit_throttle_outage_logged:
+            state.qbit_throttle_outage_logged = True
+            log.warning("Plex-aware qBittorrent throttle update failed: %s", exc)
+        else:
+            log.debug("Plex-aware qBittorrent throttle update still failing: %s", exc)
     return {"skipped": False, "remote_streams": remote_streams, "alt_speed": state.qbit_alt_speed_active, "changed": False}
 
 
-async def sync_qbit_vpn_interface() -> dict[str, Any]:
+async def sync_qbit_vpn_interface(state: WatchdogState | None = None) -> dict[str, Any]:
     """Auto-rebind qBittorrent to the live ProtonVPN adapter LUID if Windows rotated it.
 
     Zero IP-leak guarantee: only rebinds when ProtonVPN is configured and actively
@@ -725,12 +737,18 @@ async def sync_qbit_vpn_interface() -> dict[str, Any]:
     if not qbittorrent.configured or is_service_in_maintenance("qbittorrent"):
         return {"skipped": True, "rebound": False}
 
+    def _mark_recovered() -> None:
+        if state is not None and state.qbit_vpn_outage_logged:
+            state.qbit_vpn_outage_logged = False
+            log.info("qBittorrent VPN interface check recovered: qBittorrent is reachable again")
+
     try:
         prefs = await qbittorrent.get_preferences()
         cur_id = str(prefs.get("current_network_interface") or "").strip()
         cur_name = str(prefs.get("current_interface_name") or "").strip()
 
         if "protonvpn" not in cur_name.lower() and not cur_id.lower().startswith("iftype53_"):
+            _mark_recovered()
             return {"skipped": True, "rebound": False}
 
         ifaces = await qbittorrent.get_network_interfaces()
@@ -746,11 +764,13 @@ async def sync_qbit_vpn_interface() -> dict[str, Any]:
         )
         if not target:
             # ProtonVPN is currently down/disconnected — never fall back to Any/Ethernet.
+            _mark_recovered()
             return {"skipped": False, "rebound": False, "vpn_present": False}
 
         live_id = str(target["value"]).strip()
         live_name = str(target["name"]).strip()
         if live_id == cur_id:
+            _mark_recovered()
             return {"skipped": False, "rebound": False, "vpn_present": True, "interface": live_id}
 
         await qbittorrent.set_preferences(
@@ -759,6 +779,7 @@ async def sync_qbit_vpn_interface() -> dict[str, Any]:
                 "current_interface_name": live_name,
             }
         )
+        _mark_recovered()
         log.info(
             "Auto-rebound qBittorrent VPN interface: %s -> %s (%s)",
             cur_id or "<unset>",
@@ -775,9 +796,24 @@ async def sync_qbit_vpn_interface() -> dict[str, Any]:
     except ServiceMaintenanceError:
         log.debug("qBittorrent VPN interface check skipped (maintenance mode)")
         return {"skipped": True, "rebound": False}
-    except Exception as exc:  # noqa: BLE001 - safe if qBit is temporarily unreachable
-        log.warning("qBittorrent VPN interface check failed: %s", exc)
+    except CircuitBreakerOpenError as exc:
+        log.debug("qBittorrent VPN interface check skipped (circuit breaker open): %s", exc)
         return {"skipped": True, "rebound": False}
+    except Exception as exc:  # noqa: BLE001 - safe if qBit is temporarily unreachable
+        if state is None or not state.qbit_vpn_outage_logged:
+            if state is not None:
+                state.qbit_vpn_outage_logged = True
+            log.warning("qBittorrent VPN interface check failed: %s", exc)
+        else:
+            log.debug("qBittorrent VPN interface check still failing: %s", exc)
+        return {"skipped": True, "rebound": False}
+
+
+def _read_backup_status_file(path: Path) -> str | None:
+    """Read backup status JSON text synchronously; return None if file is missing."""
+    if not path.is_file():
+        return None
+    return path.read_text(encoding="utf-8")
 
 
 async def check_backup_freshness(
@@ -792,11 +828,12 @@ async def check_backup_freshness(
     problem: str | None = None
     age_hours: float | None = None
 
-    if not path.is_file():
-        problem = f"Backup status file missing: {path}"
-    else:
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        raw_text = await asyncio.to_thread(_read_backup_status_file, path)
+        if raw_text is None:
+            problem = f"Backup status file missing: {path}"
+        else:
+            data = json.loads(raw_text)
             if not isinstance(data, dict):
                 problem = "Backup status JSON is malformed"
             elif data.get("ok") is not True:
@@ -814,8 +851,8 @@ async def check_backup_freshness(
                     age_hours = max(0.0, (now_ts - dt.timestamp()) / 3600.0)
                     if age_hours > BACKUP_MAX_AGE_HOURS:
                         problem = f"Last successful backup is {age_hours:.1f}h old (limit {BACKUP_MAX_AGE_HOURS:.0f}h)"
-        except Exception as exc:  # noqa: BLE001
-            problem = f"Could not read backup status: {exc}"
+    except Exception as exc:  # noqa: BLE001
+        problem = f"Could not read backup status: {exc}"
 
     alerted = False
     recovered = False
@@ -1027,7 +1064,7 @@ async def throttle_loop() -> None:
     while True:
         try:
             await sync_plex_qbit_throttle(state)
-            await sync_qbit_vpn_interface()
+            await sync_qbit_vpn_interface(state)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -1086,8 +1123,3 @@ async def housekeeping_loop() -> None:
             except Exception as exc:  # noqa: BLE001
                 log.warning("Quality coach pass failed: %s", exc)
             next_coach_at = time.monotonic() + QUALITY_COACH_INTERVAL_SECONDS
-
-
-async def watchdog_loop() -> None:
-    """Backward-compatible alias for the decoupled housekeeping loop."""
-    await housekeeping_loop()
