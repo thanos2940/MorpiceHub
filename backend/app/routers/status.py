@@ -83,13 +83,15 @@ async def get_arr_health_summary() -> dict[str, Any]:
     """Fetch Radarr & Sonarr /health warnings safely and surface explicit service states."""
     rad_configured = radarr.configured
     son_configured = sonarr.configured
+    rad_paused = rad_configured and is_service_in_maintenance("radarr")
+    son_paused = son_configured and is_service_in_maintenance("sonarr")
 
     rad_res, son_res = await asyncio.gather(
         radarr.get_health()
-        if (rad_configured and not is_service_in_maintenance("radarr"))
+        if (rad_configured and not rad_paused)
         else empty_list(),
         sonarr.get_health()
-        if (son_configured and not is_service_in_maintenance("sonarr"))
+        if (son_configured and not son_paused)
         else empty_list(),
         return_exceptions=True,
     )
@@ -121,9 +123,16 @@ async def get_arr_health_summary() -> dict[str, Any]:
     rad_items = _norm(rad_res)
     son_items = _norm(son_res)
 
-    def _service_status(configured: bool, res: Any, items: list[dict[str, Any]]) -> str:
+    def _service_status(
+        configured: bool,
+        paused: bool,
+        res: Any,
+        items: list[dict[str, Any]],
+    ) -> str:
         if not configured:
             return "unconfigured"
+        if paused or isinstance(res, ServiceMaintenanceError):
+            return "maintenance"
         if isinstance(res, Exception):
             return "error"
         if items:
@@ -135,8 +144,8 @@ async def get_arr_health_summary() -> dict[str, Any]:
         "sonarr": son_items,
         "degraded": degraded,
         "status": {
-            "radarr": _service_status(rad_configured, rad_res, rad_items),
-            "sonarr": _service_status(son_configured, son_res, son_items),
+            "radarr": _service_status(rad_configured, rad_paused, rad_res, rad_items),
+            "sonarr": _service_status(son_configured, son_paused, son_res, son_items),
         },
     }
 
@@ -162,7 +171,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
         if is_admin:
             payload["sessions"] = []
             payload["arr_health"] = await get_arr_health_summary()
-            payload["disks"] = get_disk_metrics()
+            payload["disks"] = await asyncio.to_thread(get_disk_metrics)
         return payload
 
     if is_service_in_maintenance("tautulli"):
@@ -170,13 +179,14 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
             "available": False,
             "is_online": False,
             "maintenance": True,
+            "telemetry_state": "maintenance",
             "app_name": settings.app_name,
             "reason": "Tautulli is in maintenance mode",
         }
         if is_admin:
             payload["sessions"] = []
             payload["arr_health"] = await get_arr_health_summary()
-            payload["disks"] = get_disk_metrics()
+            payload["disks"] = await asyncio.to_thread(get_disk_metrics)
         return payload
 
     try:
@@ -186,13 +196,14 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
             "available": False,
             "is_online": False,
             "maintenance": True,
+            "telemetry_state": "maintenance",
             "app_name": settings.app_name,
             "reason": "Tautulli is in maintenance mode",
         }
         if is_admin:
             payload["sessions"] = []
             payload["arr_health"] = await get_arr_health_summary()
-            payload["disks"] = get_disk_metrics()
+            payload["disks"] = await asyncio.to_thread(get_disk_metrics)
         return payload
     except IntegrationError as exc:
         log.warning("Status unavailable: %s", exc)
@@ -206,7 +217,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
         if is_admin:
             payload["sessions"] = []
             payload["arr_health"] = await get_arr_health_summary()
-            payload["disks"] = get_disk_metrics()
+            payload["disks"] = await asyncio.to_thread(get_disk_metrics)
         return payload
 
     telemetry_state = "degraded" if load.get("load") == "heavy" else "online"
@@ -232,7 +243,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
         arr_health = await get_arr_health_summary()
         result["sessions"] = sessions
         result["arr_health"] = arr_health
-        result["disks"] = get_disk_metrics()
+        result["disks"] = await asyncio.to_thread(get_disk_metrics)
     return result
 
 
@@ -360,15 +371,13 @@ _TV_UNSUPPORTED_AUDIO = {"dca", "dts", "truehd"}
 _TV_HINTS = ("tizen", "samsung", "webos", "lg", "vidaa", "roku", "android tv", "fire tv", "tv")
 
 
-@async_ttl_cache(ttl=TTL_METADATA)
-async def _compute_playback_checkup(tautulli_user_id: str) -> dict | None:
-    rows = await tautulli.get_user_history(tautulli_user_id, length=10, grouping=0)
+async def _analyze_playback_checkup_rows(rows: list[dict[str, Any]] | None) -> dict | None:
     if not rows:
         return None
 
     transcode_rows = [
         r for r in rows
-        if (r.get("transcode_decision") or "").lower() == "transcode"
+        if isinstance(r, dict) and (r.get("transcode_decision") or "").lower() == "transcode"
     ]
     if not transcode_rows:
         return None
@@ -440,6 +449,12 @@ async def _compute_playback_checkup(tautulli_user_id: str) -> dict | None:
             "guide_id": "playback-quality",
         }
     return None
+
+
+@async_ttl_cache(ttl=TTL_METADATA)
+async def _compute_playback_checkup(tautulli_user_id: str) -> dict | None:
+    rows = await tautulli.get_user_history(tautulli_user_id, length=10, grouping=0)
+    return await _analyze_playback_checkup_rows(rows)
 
 
 @router.get("/playback-checkup")

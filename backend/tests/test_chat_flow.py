@@ -583,6 +583,182 @@ def test_prepare_escalation_generic_phrases_use_owner_display_name(
     assert detail["messages"][1]["confirmations"][0]["state"] == "pending"
 
 
+def test_escalation_preview_is_read_only_and_returns_live_diagnostics(
+    as_viewer, viewer, db, monkeypatch
+):
+    from sqlmodel import select
+
+    from app.integrations.tautulli import tautulli
+    from app.models import Conversation, Escalation, Message
+
+    viewer.tautulli_user_id = 42
+    db.add(viewer)
+    db.commit()
+
+    monkeypatch.setattr(type(tautulli), "configured", property(lambda self: True))
+
+    async def fake_sessions(_uid):
+        return [
+            {
+                "title": "Dune: Part Two",
+                "player": "Apple TV 4K",
+                "diagnosis": {"severity": "degraded", "is_transcoding": True},
+            }
+        ]
+
+    async def fake_load():
+        return {"stream_count": 1}
+
+    monkeypatch.setattr(tautulli, "get_user_sessions", fake_sessions)
+    monkeypatch.setattr(tautulli, "get_server_load", fake_load)
+
+    resp = as_viewer.get("/api/chat/escalation-preview")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["severity"] == "degraded"
+    assert data["session_count"] == 1
+    assert data["active_stream"] == {
+        "title": "Dune: Part Two",
+        "player": "Apple TV 4K",
+        "is_transcoding": True,
+    }
+
+    # Read-only: zero conversations, messages, or escalations created.
+    assert db.exec(select(Conversation)).all() == []
+    assert db.exec(select(Message)).all() == []
+    assert db.exec(select(Escalation)).all() == []
+
+
+@pytest.mark.parametrize("bad_summary", ["", "   ", "\n\t  "])
+def test_submit_escalation_rejects_blank_summary(as_viewer, db, bad_summary):
+    from sqlmodel import select
+
+    from app.models import Conversation, Escalation, Message
+
+    resp = as_viewer.post("/api/chat/escalate", json={"summary": bad_summary})
+    assert resp.status_code == 422
+    assert db.exec(select(Conversation)).all() == []
+    assert db.exec(select(Message)).all() == []
+    assert db.exec(select(Escalation)).all() == []
+
+
+def test_submit_escalation_standalone_saves_report_without_creating_thread(
+    as_viewer, viewer, db, monkeypatch
+):
+    from sqlmodel import select
+
+    from app.integrations.tautulli import tautulli
+    from app.models import Conversation, Escalation, Message
+
+    viewer.tautulli_user_id = 42
+    db.add(viewer)
+    db.commit()
+
+    monkeypatch.setattr(type(tautulli), "configured", property(lambda self: True))
+
+    async def fake_sessions(_uid):
+        return [
+            {
+                "title": "Interstellar",
+                "player": "Apple TV",
+                "diagnosis": {"severity": "problem", "is_transcoding": True},
+            }
+        ]
+
+    async def fake_load():
+        return {"stream_count": 2}
+
+    monkeypatch.setattr(tautulli, "get_user_sessions", fake_sessions)
+    monkeypatch.setattr(tautulli, "get_server_load", fake_load)
+
+    resp = as_viewer.post(
+        "/api/chat/escalate",
+        json={"summary": "  Audio goes out of sync after 10 minutes on Apple TV  "},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["ok"] is True
+    assert data["conversation_id"] is None
+    assert data["message"]
+
+    # Standalone report must NOT create a Conversation or Message row.
+    assert db.exec(select(Conversation)).all() == []
+    assert db.exec(select(Message)).all() == []
+
+    escalations = db.exec(select(Escalation)).all()
+    assert len(escalations) == 1
+    assert escalations[0].user_id == viewer.id
+    assert escalations[0].conversation_id is None
+    assert escalations[0].summary == "Audio goes out of sync after 10 minutes on Apple TV"
+    diagnostics = json.loads(escalations[0].context_json)
+    assert diagnostics["sessions"][0]["title"] == "Interstellar"
+
+
+def test_submit_escalation_with_active_conversation_links_and_appends_outcome(
+    as_viewer, viewer, db
+):
+    from sqlmodel import select
+
+    from app.models import Conversation, Escalation, Message, MessageRole
+
+    conv = Conversation(user_id=viewer.id or 0, title="Apple TV audio issue")
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+    db.add(
+        Message(
+            conversation_id=conv.id or 0,
+            role=MessageRole.USER,
+            content="Audio lags on Apple TV",
+        )
+    )
+    db.commit()
+
+    resp = as_viewer.post(
+        "/api/chat/escalate",
+        json={
+            "summary": "Audio lags after 10 minutes on Apple TV 4K",
+            "conversation_id": conv.id,
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["ok"] is True
+    assert data["conversation_id"] == conv.id
+    assert data["message"]
+
+    escalations = db.exec(select(Escalation)).all()
+    assert len(escalations) == 1
+    assert escalations[0].conversation_id == conv.id
+    assert escalations[0].summary == "Audio lags after 10 minutes on Apple TV 4K"
+
+    msgs = db.exec(
+        select(Message)
+        .where(Message.conversation_id == conv.id)
+        .order_by(Message.id)
+    ).all()
+    assert len(msgs) == 2
+    assert msgs[1].role == MessageRole.ASSISTANT
+    assert msgs[1].content == data["message"]
+
+    # Attempting to link another user's conversation returns 404.
+    from app.models import User
+
+    other_user = User(plex_uuid="uuid-other-user", plex_user_id=999, username="other-viewer")
+    db.add(other_user)
+    db.commit()
+    db.refresh(other_user)
+    other_conv = Conversation(user_id=other_user.id or 0, title="Other private chat")
+    db.add(other_conv)
+    db.commit()
+    db.refresh(other_conv)
+    forbidden = as_viewer.post(
+        "/api/chat/escalate",
+        json={"summary": "Test report", "conversation_id": other_conv.id},
+    )
+    assert forbidden.status_code == 404
+
+
 def _stub_arr_for_download(monkeypatch, *, in_library: bool = True):
     """Radarr and Sonarr configured, returning one title (in library by default)."""
     from app.integrations.arr import radarr, sonarr
@@ -1731,17 +1907,17 @@ async def test_check_media_arr_only_multi_episode_show_attaches_per_episode_stuc
     assert isinstance(downloads, list)
     assert len(downloads) == 2
 
-    ep1, ep2 = downloads
-    assert ep1["episode"] == 1
-    assert ep1["stuck"] is False
-    assert ep1["needs_owner"] is False
-
+    ep2, ep1 = downloads
     assert ep2["episode"] == 2
     assert ep2["stuck"] is True
     assert ep2["stuck_reason"] == "import_failed"
     assert ep2["stuck_explanation"]
     assert "/srv/downloads/sev" not in ep2["stuck_explanation"]
     assert ep2["needs_owner"] is True
+
+    assert ep1["episode"] == 1
+    assert ep1["stuck"] is False
+    assert ep1["needs_owner"] is False
 
     widget = payload["_widgets"][0]
     assert widget["kind"] == "media_status"
