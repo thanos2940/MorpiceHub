@@ -293,7 +293,7 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
             sent += await push.notify_admins(
                 template_key="admin_stuck_downloads",
                 body=f"{titles}{suffix}",
-                url="/admin",
+                url="/admin?tab=downloads",
                 tag="admin-stuck-downloads",
                 count=len(newly_admin_stuck),
             )
@@ -384,7 +384,7 @@ async def _check_pending_approvals_notifications(state: WatchdogState) -> int:
             sent += await push.notify_admins(
                 template_key="admin_pending_approvals",
                 body=f"{titles}{suffix}",
-                url="/admin",
+                url="/admin?tab=approvals",
                 tag="admin-pulsarr-approvals",
                 count=len(newly_pending),
             )

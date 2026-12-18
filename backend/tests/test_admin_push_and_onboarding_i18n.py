@@ -111,10 +111,10 @@ async def test_watchdog_stuck_downloads_and_approvals_localize_per_admin(
     db.commit()
     en_admin = _create_admin(db, plex_uuid="plex-wd-en", username="wd_en", locale="en")
 
-    delivered: list[tuple[int, str, str]] = []
+    delivered: list[tuple[int, str, str, str]] = []
 
     async def fake_notify_user(user_id: int, title: str, body: str, url: str = "/", tag: str = ""):
-        delivered.append((user_id, title, body))
+        delivered.append((user_id, title, body, url))
         return 1
 
     monkeypatch.setattr(push, "notify_user", fake_notify_user)
@@ -140,10 +140,12 @@ async def test_watchdog_stuck_downloads_and_approvals_localize_per_admin(
     state = watchdog.WatchdogState()
     sent = await watchdog._check_stuck_downloads_notifications(state)
     assert sent == 2
-    by_user = {uid: (title, body) for uid, title, body in delivered}
+    by_user = {uid: (title, body, url) for uid, title, body, url in delivered}
     assert by_user[en_admin.id][0] == "Stuck download(s) need attention (1)"
     assert by_user[owner.id][0] == "Κολλημένες λήψεις χρειάζονται έλεγχο (1)"
     assert "Dune: Part Two" in by_user[en_admin.id][1]
+    assert by_user[en_admin.id][2] == "/admin?tab=downloads"
+    assert by_user[owner.id][2] == "/admin?tab=downloads"
 
     # Pending approval alert via watchdog
     delivered.clear()
@@ -157,10 +159,12 @@ async def test_watchdog_stuck_downloads_and_approvals_localize_per_admin(
 
     sent_app = await watchdog._check_pending_approvals_notifications(state)
     assert sent_app == 2
-    by_user = {uid: (title, body) for uid, title, body in delivered}
+    by_user = {uid: (title, body, url) for uid, title, body, url in delivered}
     assert by_user[en_admin.id][0] == "Pending approval(s) (1)"
     assert by_user[owner.id][0] == "Αιτήματα σε αναμονή έγκρισης (1)"
     assert "Arrival" in by_user[en_admin.id][1]
+    assert by_user[en_admin.id][2] == "/admin?tab=approvals"
+    assert by_user[owner.id][2] == "/admin?tab=approvals"
 
 
 @pytest.mark.asyncio
