@@ -494,3 +494,103 @@ async def test_is_media_complete_skips_plex_fallback_for_incomplete_sonarr_show(
     assert await is_media_complete_on_server("Unmanaged Show", 2020, "show", index=index) is True
     assert plex_calls == ["Unmanaged Show"]
 
+
+def test_multi_position_id_hits_preserve_is_complete_vs_first_position_semantics():
+    """Multi-position ID hits use any(...) in is_complete/_match and id_positions[0] in get_monitored/get_metadata."""
+    index = _AvailabilityIndex()
+    index.add(
+        "Severance",
+        2022,
+        "show",
+        has_file=False,
+        monitored=False,
+        tvdb_id=555001,
+        poster="https://img/first-show.jpg",
+        is_complete=False,
+    )
+    index.add(
+        "Severance Duplicate",
+        2022,
+        "show",
+        has_file=True,
+        monitored=True,
+        tvdb_id=555001,
+        poster="https://img/second-show.jpg",
+        is_complete=True,
+    )
+
+    assert index.is_complete("", media_type="show", tvdb_id=555001) is True
+    assert index.has("", media_type="show", tvdb_id=555001) is True
+    assert index.in_library("", media_type="show", tvdb_id=555001) is True
+    assert index.get_monitored("", media_type="show", tvdb_id=555001) is False
+    assert index.get_metadata("", media_type="show", tvdb_id=555001)["poster"] == "https://img/first-show.jpg"
+
+    index.add(
+        "Dune",
+        2021,
+        "movie",
+        has_file=False,
+        monitored=True,
+        tmdb_id=438631,
+        poster="https://img/first-movie.jpg",
+        is_complete=False,
+    )
+    index.add(
+        "Dune Remux",
+        2021,
+        "movie",
+        has_file=True,
+        monitored=False,
+        tmdb_id=438631,
+        poster="https://img/second-movie.jpg",
+        is_complete=True,
+    )
+
+    assert index.is_complete("", media_type="movie", tmdb_id=438631) is True
+    assert index.has("", media_type="movie", tmdb_id=438631) is True
+    assert index.get_monitored("", media_type="movie", tmdb_id=438631) is True
+    assert index.get_metadata("", media_type="movie", tmdb_id=438631)["poster"] == "https://img/first-movie.jpg"
+
+
+def test_exact_over_fuzzy_title_tie_breaking_when_monitored_is_none():
+    """Exact title matches beat earlier fuzzy matches and preserve monitored=None on matched rows."""
+    # Exact match with monitored=True beats earlier fuzzy match with monitored=None.
+    idx_exact_true = _AvailabilityIndex()
+    idx_exact_true.add(
+        "Dark Knight Extended",
+        2008,
+        "movie",
+        has_file=True,
+        monitored=None,
+        tmdb_id=101,
+        poster="https://img/fuzzy.jpg",
+        is_complete=False,
+    )
+    idx_exact_true.add(
+        "Dark Knight",
+        2008,
+        "movie",
+        has_file=True,
+        monitored=True,
+        tmdb_id=102,
+        poster="https://img/exact.jpg",
+        is_complete=True,
+    )
+    assert idx_exact_true.get_monitored("Dark Knight", year=2008, media_type="movie") is True
+    assert idx_exact_true.get_metadata("Dark Knight", year=2008, media_type="movie")["tmdb_id"] == 102
+    assert idx_exact_true.is_complete("Dark Knight", year=2008, media_type="movie") is True
+
+    # Exact match with monitored=None still beats earlier fuzzy match with monitored=True.
+    idx_exact_none = _AvailabilityIndex()
+    idx_exact_none.add("Dark Knight Extended", 2008, "movie", has_file=True, monitored=True)
+    idx_exact_none.add("Dark Knight", 2008, "movie", has_file=True, monitored=None)
+    assert idx_exact_none.get_monitored("Dark Knight", year=2008, media_type="movie") is None
+
+    # When only fuzzy matches exist and the first fuzzy match has monitored=None,
+    # get_monitored preserves that first match's None rather than falling through to later rows.
+    idx_fuzzy_none = _AvailabilityIndex()
+    idx_fuzzy_none.add("Dark Knight Extended", 2008, "movie", has_file=True, monitored=None)
+    idx_fuzzy_none.add("Dark Knight Remastered", 2008, "movie", has_file=True, monitored=True)
+    assert idx_fuzzy_none.get_monitored("Dark Knight", year=2008, media_type="movie") is None
+
+
