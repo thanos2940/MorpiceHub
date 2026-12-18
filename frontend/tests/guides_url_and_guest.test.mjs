@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -7,6 +10,9 @@ import { I18nextProvider } from "react-i18next";
 import { Route, Routes } from "react-router-dom";
 import { StaticRouter } from "react-router-dom/server.js";
 import { createServer } from "vite";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const srcDir = path.resolve(__dirname, "../src");
 
 const server = await createServer({
   server: { middlewareMode: true },
@@ -127,4 +133,71 @@ test("New copy-link and guest recovery strings exist in both EN and EL catalogs"
     assert.ok(en.guides[key]?.trim().length > 0, `Missing en.guides.${key}`);
     assert.ok(el.guides[key]?.trim().length > 0, `Missing el.guides.${key}`);
   }
+});
+
+test("Signed-out Guides routes link guest brand and sign-in actions to /login instead of /", async () => {
+  const step1Html = await renderGuidesRoute("/guides", "en");
+  assert.ok(step1Html.includes('aria-label="MorpiceHub"'));
+  assert.match(step1Html, /<a[^>]*aria-label="MorpiceHub"[^>]*href="\/login"/);
+  assert.match(step1Html, /<a[^>]*href="\/login"[^>]*>Sign in<\/a>/);
+  assert.match(step1Html, /<a[^>]*href="\/login"[^>]*>[\s\S]*?Sign in with Plex to ask Assistant/);
+  assert.equal(step1Html.includes('href="/"'), false);
+
+  const viewerHtml = await renderGuidesRoute("/guides/playback-quality?device=web&step=2", "en");
+  assert.equal(viewerHtml.includes('href="/"'), false);
+  assert.match(viewerHtml, /<a[^>]*href="\/login"[^>]*>Sign in<\/a>/);
+
+  // Verify celebration CTA in source also targets /login.
+  const guidesSrc = fs.readFileSync(path.join(srcDir, "pages/Guides.tsx"), "utf8");
+  assert.match(
+    guidesSrc,
+    /!signedIn\s*&&\s*\(\s*<Link\s+to="\/login"[\s\S]*?guides\.signInWithPlex/,
+    "Celebration guest Sign in CTA must target /login",
+  );
+});
+
+test("Signed-out InteractiveGuideViewer keeps NavBar to 2 trailing controls and places Share inline in step card", async () => {
+  const html = await renderGuidesRoute("/guides/playback-quality?device=web&step=2", "en");
+  const headerMatch = html.match(/<header[\s\S]*?<\/header>/);
+  assert.ok(headerMatch, "Expected <header> in InteractiveGuideViewer");
+  const headerHtml = headerMatch[0];
+
+  // Header must NOT contain the Copy link / Share button for signed-out guests.
+  assert.equal(headerHtml.includes('aria-label="Copy link"'), false);
+  assert.ok(headerHtml.includes(`aria-label="${en.guides.switchLanguageAria}"`));
+  assert.ok(headerHtml.includes('href="/login"'));
+
+  // Inline share button must appear outside <header> inside the walkthrough card with hit-44.
+  const bodyHtml = html.slice(html.indexOf("</header>") + "</header>".length);
+  assert.match(
+    bodyHtml,
+    /<button[^>]*aria-label="Copy link"[^>]*class="[^"]*\bhit-44\b[^"]*"/,
+    "Inline guest share button must live in walkthrough card header and include hit-44",
+  );
+});
+
+test("Guides resets scroll on step/device changes, auto-scrolls active device pill, and NavBar protects trailing controls", () => {
+  const guidesSrc = fs.readFileSync(path.join(srcDir, "pages/Guides.tsx"), "utf8");
+  assert.match(
+    guidesSrc,
+    /const goToStep = \(nextIndex: number\) => \{[\s\S]*?scrollPaneToTop\(viewerRef\.current\);/,
+    "goToStep must call scrollPaneToTop(viewerRef.current)",
+  );
+  assert.match(
+    guidesSrc,
+    /setSearchParams\(\{ device: p\.id, step: "1" \}, \{ replace: true \}\);\s*scrollPaneToTop\(viewerRef\.current\);/,
+    "Device pill click handler must call scrollPaneToTop(viewerRef.current)",
+  );
+  assert.match(
+    guidesSrc,
+    /prefers-reduced-motion: reduce[\s\S]*?scrollIntoView\(\{\s*behavior:\s*prefersReducedMotion \? "auto" : "smooth",\s*inline:\s*"center",\s*block:\s*"nearest"/,
+    "Active device pill must scrollIntoView respecting prefers-reduced-motion",
+  );
+
+  const navBarSrc = fs.readFileSync(path.join(srcDir, "components/NavBar.tsx"), "utf8");
+  assert.match(
+    navBarSrc,
+    /min-w-max flex-1 basis-0 items-center justify-end/,
+    "NavBar trailing slot must use min-w-max so controls do not shrink or collide on narrow viewports",
+  );
 });
