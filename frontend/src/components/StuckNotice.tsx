@@ -80,9 +80,11 @@ export function StuckBadge({ className = "" }: { className?: string }) {
 export function ContactOwnerActions({
   summary,
   compact = false,
+  mode = "all",
 }: {
   summary: string;
   compact?: boolean;
+  mode?: "all" | "primary" | "secondary";
 }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -92,6 +94,11 @@ export function ContactOwnerActions({
     discord_configured: discordConfigured,
   } = useAppConfig();
 
+  const showPrimary = mode === "all" || mode === "primary";
+  const showSecondary = (mode === "all" || mode === "secondary") && Boolean(invite);
+
+  if (!showPrimary && !showSecondary) return null;
+
   return (
     // Stacked full-width when compact: these sit inside narrow cards, and two
     // long Greek labels side by side ran out past the card edge.
@@ -100,20 +107,22 @@ export function ContactOwnerActions({
         compact ? "flex flex-col gap-2" : "flex w-full flex-col gap-2 sm:w-auto sm:flex-row"
       }
     >
-      <button
-        type="button"
-        onClick={() => navigate("/", { state: { escalate: summary } })}
-        className="btn btn-filled h-auto min-h-[44px] whitespace-normal py-2.5 text-center"
-      >
-        {discordConfigured ? (
-          <DiscordIcon className="h-4 w-4" />
-        ) : (
-          <SendIcon className="h-4 w-4" />
-        )}
-        <span>{t("status.stuck.reportInApp", { owner })}</span>
-      </button>
+      {showPrimary && (
+        <button
+          type="button"
+          onClick={() => navigate("/", { state: { escalate: summary } })}
+          className="btn btn-filled h-auto min-h-[44px] whitespace-normal py-2.5 text-center"
+        >
+          {discordConfigured ? (
+            <DiscordIcon className="h-4 w-4" />
+          ) : (
+            <SendIcon className="h-4 w-4" />
+          )}
+          <span>{t("status.stuck.reportInApp", { owner })}</span>
+        </button>
+      )}
 
-      {invite && (
+      {showSecondary && invite && (
         <a
           href={invite}
           target="_blank"
