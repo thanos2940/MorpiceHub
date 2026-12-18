@@ -216,7 +216,7 @@ async def test_admin_get_all_quotas_emits_admin_quotas_widget(db, monkeypatch):
 
     from app.services import admin_ops
 
-    async def fake_admin_quotas(_session):
+    async def fake_admin_quotas():
         return {
             "configured": True,
             "users": [
@@ -459,4 +459,164 @@ async def test_get_my_playback_history_compacts_llm_payload_prioritizing_transco
     assert small_res["transcode_count"] == 0
     assert "history_truncated" not in small_res
     assert small_res["history"][0]["title"] == "Direct Movie 0"
+
+
+@pytest.mark.asyncio
+async def test_get_my_playback_history_cold_cache_reuses_single_history_fetch_and_populates_checkup(
+    db, viewer, as_viewer, monkeypatch
+):
+    from app.routers import status as status_router
+
+    monkeypatch.setattr(type(handlers.tautulli), "configured", property(lambda self: True))
+
+    history_calls: list[tuple[str, int, int | None]] = []
+    stream_data_calls: list[int | str] = []
+
+    async def fake_user_history(tautulli_user_id, length=10, *, grouping=None):
+        history_calls.append((tautulli_user_id, length, grouping))
+        rows = [
+            {
+                "row_id": 100 + i,
+                "title": f"Movie {i}",
+                "media_type": "movie",
+                "player": "TV 2019",
+                "platform": "Tizen",
+                "transcode_decision": "transcode" if i < 2 else "direct play",
+                "percent_complete": 90,
+                "stopped": 1730000000 - i * 100,
+            }
+            for i in range(length)
+        ]
+        return rows
+
+    async def fake_stream_data(row_id):
+        stream_data_calls.append(row_id)
+        return {
+            "video_full_resolution": "1080p",
+            "stream_video_full_resolution": "720p",
+            "stream_subtitle_decision": "copy",
+        }
+
+    monkeypatch.setattr(handlers.tautulli, "get_user_history", fake_user_history)
+    monkeypatch.setattr(handlers.tautulli, "get_stream_data", fake_stream_data)
+
+    ctx = ToolContext(user=viewer, session=db)
+
+    # Cold call with limit=5 fetches max(5, 10) = 10 rows once with grouping=0,
+    # slices output to 5 items, analyzes transcodes on shared rows, and caches checkup.
+    res = await handlers.get_my_playback_history(ctx, limit=5)
+
+    assert history_calls == [("1001", 10, 0)]
+    assert stream_data_calls == [100, 101]
+    assert res["count"] == 5
+    assert len(res["_widgets"][0]["items"]) == 5
+    assert res["checkup"]["kind"] == "quality_downscale"
+    assert res["checkup"]["device"] == "TV 2019"
+    assert status_router._compute_playback_checkup.cache_has("1001") is True
+
+    # Subsequent GET /api/status/playback-checkup hits the populated cache (0 new history calls).
+    resp = as_viewer.get("/api/status/playback-checkup")
+    assert resp.status_code == 200
+    assert resp.json()["issue"]["kind"] == "quality_downscale"
+    assert len(history_calls) == 1
+
+    # Warm get_my_playback_history fetches safe_limit with grouping=0 and skips checkup upstream calls.
+    warm_res = await handlers.get_my_playback_history(ctx, limit=4)
+    assert history_calls == [("1001", 10, 0), ("1001", 4, 0)]
+    assert stream_data_calls == [100, 101]
+    assert warm_res["count"] == 4
+    assert warm_res["checkup"]["kind"] == "quality_downscale"
+
+
+@pytest.mark.asyncio
+async def test_get_my_playback_history_cold_no_transcodes_single_hop_and_caches_none(
+    db, viewer, as_viewer, monkeypatch
+):
+    from app.routers import status as status_router
+
+    monkeypatch.setattr(type(handlers.tautulli), "configured", property(lambda self: True))
+
+    history_calls: list[tuple[str, int, int | None]] = []
+    stream_data_calls: list[int | str] = []
+
+    async def fake_user_history(tautulli_user_id, length=10, *, grouping=None):
+        history_calls.append((tautulli_user_id, length, grouping))
+        return [
+            {
+                "row_id": 200 + i,
+                "title": f"Direct Film {i}",
+                "media_type": "movie",
+                "player": "Apple TV",
+                "platform": "tvOS",
+                "transcode_decision": "direct play",
+                "percent_complete": 100,
+                "stopped": 1730000000 - i * 100,
+            }
+            for i in range(length)
+        ]
+
+    async def fake_stream_data(row_id):
+        stream_data_calls.append(row_id)
+        return {}
+
+    monkeypatch.setattr(handlers.tautulli, "get_user_history", fake_user_history)
+    monkeypatch.setattr(handlers.tautulli, "get_stream_data", fake_stream_data)
+
+    ctx = ToolContext(user=viewer, session=db)
+    res = await handlers.get_my_playback_history(ctx, limit=12)
+
+    assert history_calls == [("1001", 12, 0)]
+    assert stream_data_calls == []
+    assert res["count"] == 12
+    assert res["checkup"] is None
+    assert status_router._compute_playback_checkup.cache_has("1001") is True
+
+    # Subsequent GET /api/status/playback-checkup returns cached None without hitting Tautulli.
+    resp = as_viewer.get("/api/status/playback-checkup")
+    assert resp.status_code == 200
+    assert resp.json()["issue"] is None
+    assert len(history_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_get_my_playback_history_preserves_error_isolation(db, viewer, monkeypatch):
+    from app.integrations.base import IntegrationError
+    from app.routers import status as status_router
+
+    monkeypatch.setattr(type(handlers.tautulli), "configured", property(lambda self: True))
+
+    # 1. History IntegrationError returns the stream-monitor error payload.
+    async def failing_history(tautulli_user_id, length=10, *, grouping=None):
+        raise IntegrationError("tautulli", "tautulli down")
+
+    monkeypatch.setattr(handlers.tautulli, "get_user_history", failing_history)
+    ctx = ToolContext(user=viewer, session=db)
+    err_res = await handlers.get_my_playback_history(ctx, limit=5)
+    assert err_res["error"] == "The stream monitor is not responding right now."
+    assert "_options" in err_res
+
+    # 2. Checkup failure still returns history with checkup=None and does not poison cache.
+    async def ok_history(tautulli_user_id, length=10, *, grouping=None):
+        return [
+            {
+                "row_id": 301,
+                "title": "Arrival",
+                "media_type": "movie",
+                "player": "Apple TV",
+                "transcode_decision": "transcode",
+            }
+        ]
+
+    async def failing_analyzer(_rows):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(handlers.tautulli, "get_user_history", ok_history)
+    monkeypatch.setattr(status_router, "_analyze_playback_checkup_rows", failing_analyzer)
+
+    res = await handlers.get_my_playback_history(ctx, limit=5)
+    assert res["count"] == 1
+    assert res["history"][0]["title"] == "Arrival"
+    assert res["checkup"] is None
+    assert status_router._compute_playback_checkup.cache_has("1001") is False
+
 

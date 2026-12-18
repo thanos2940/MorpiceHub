@@ -14,9 +14,186 @@ const server = await createServer({
 test.after(() => server.close());
 
 const { default: Markdown } = await server.ssrLoadModule("./src/components/Markdown.tsx");
-const { advanceWords, countWords } = await server.ssrLoadModule("./src/hooks/useSmoothReveal.ts");
+const {
+  advanceWords,
+  countWords,
+  useSmoothReveal,
+  SMOOTH_REVEAL_LINGER_MS,
+} = await server.ssrLoadModule("./src/hooks/useSmoothReveal.ts");
+const { balanceStreamingInlineMarkdown } = await server.ssrLoadModule(
+  "./src/utils/balanceInlineMarkdown.ts",
+);
 const indexCss = fs.readFileSync("./src/index.css", "utf8");
 const chatSrc = fs.readFileSync("./src/pages/Chat.tsx", "utf8");
+
+// Minimal React 18 hook test harness (zero external dependencies)
+const ReactInternals = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED;
+
+function depsChanged(prev, next) {
+  if (!prev || !next) return true;
+  if (prev.length !== next.length) return true;
+  for (let i = 0; i < prev.length; i += 1) {
+    if (!Object.is(prev[i], next[i])) return true;
+  }
+  return false;
+}
+
+function renderHook(hookFn, initialProps) {
+  const states = [];
+  const effects = [];
+  const effectSlots = new Map();
+  let props = initialProps;
+  let cursor = 0;
+  let result;
+  let unmounted = false;
+
+  const dispatcher = {
+    useState(initial) {
+      const idx = cursor++;
+      if (!(idx in states)) {
+        states[idx] = typeof initial === "function" ? initial() : initial;
+      }
+      const setState = (next) => {
+        const value = typeof next === "function" ? next(states[idx]) : next;
+        if (!Object.is(value, states[idx])) {
+          states[idx] = value;
+        }
+      };
+      return [states[idx], setState];
+    },
+    useRef(initial) {
+      const idx = cursor++;
+      if (!(idx in states)) {
+        states[idx] = { current: initial };
+      }
+      return states[idx];
+    },
+    useCallback(fn, deps) {
+      const idx = cursor++;
+      const prev = states[idx];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        states[idx] = { fn, deps };
+      }
+      return states[idx].fn;
+    },
+    useMemo(factory, deps) {
+      const idx = cursor++;
+      const prev = states[idx];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        states[idx] = { value: factory(), deps };
+      }
+      return states[idx].value;
+    },
+    useEffect(create, deps) {
+      const idx = cursor++;
+      effects.push({ idx, create, deps });
+    },
+  };
+
+  function render(nextProps = props) {
+    props = nextProps;
+    cursor = 0;
+    effects.length = 0;
+    const prevDispatcher = ReactInternals.ReactCurrentDispatcher.current;
+    ReactInternals.ReactCurrentDispatcher.current = dispatcher;
+    try {
+      result = hookFn(props);
+    } finally {
+      ReactInternals.ReactCurrentDispatcher.current = prevDispatcher;
+    }
+    for (const eff of effects) {
+      const prev = effectSlots.get(eff.idx);
+      if (!prev || depsChanged(prev.deps, eff.deps)) {
+        if (typeof prev?.cleanup === "function") prev.cleanup();
+        const cleanup = eff.create();
+        effectSlots.set(eff.idx, { deps: eff.deps, cleanup });
+      }
+    }
+    return result;
+  }
+
+  function unmount() {
+    if (unmounted) return;
+    unmounted = true;
+    for (const slot of effectSlots.values()) {
+      if (typeof slot.cleanup === "function") slot.cleanup();
+    }
+    effectSlots.clear();
+  }
+
+  render(initialProps);
+  return {
+    get current() {
+      return result;
+    },
+    rerender(nextProps) {
+      return render(nextProps);
+    },
+    unmount,
+  };
+}
+
+function installFakeBrowserTimers({ reducedMotion = false } = {}) {
+  const origWindow = globalThis.window;
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCancelRaf = globalThis.cancelAnimationFrame;
+
+  let nextRafId = 1;
+  let nextTimerId = 1;
+  const rafs = new Map();
+  const timers = new Map();
+  const canceledRafs = [];
+  const clearedTimers = [];
+
+  const requestAnimationFrame = (cb) => {
+    const id = nextRafId++;
+    rafs.set(id, cb);
+    return id;
+  };
+  const cancelAnimationFrame = (id) => {
+    canceledRafs.push(id);
+    rafs.delete(id);
+  };
+  const setTimeoutFn = (cb, ms) => {
+    const id = nextTimerId++;
+    timers.set(id, { cb, ms });
+    return id;
+  };
+  const clearTimeoutFn = (id) => {
+    clearedTimers.push(id);
+    timers.delete(id);
+  };
+
+  globalThis.requestAnimationFrame = requestAnimationFrame;
+  globalThis.cancelAnimationFrame = cancelAnimationFrame;
+  globalThis.window = {
+    matchMedia: () => ({ matches: reducedMotion }),
+    setTimeout: setTimeoutFn,
+    clearTimeout: clearTimeoutFn,
+  };
+
+  return {
+    rafs,
+    timers,
+    canceledRafs,
+    clearedTimers,
+    stepFrame(now) {
+      const entries = [...rafs.entries()];
+      rafs.clear();
+      for (const [, cb] of entries) cb(now);
+    },
+    flushTimers() {
+      const entries = [...timers.entries()];
+      timers.clear();
+      for (const [, entry] of entries) entry.cb();
+    },
+    restore() {
+      globalThis.window = origWindow;
+      globalThis.requestAnimationFrame = origRaf;
+      globalThis.cancelAnimationFrame = origCancelRaf;
+    },
+  };
+}
 
 function render(content, props) {
   return renderToStaticMarkup(
@@ -57,11 +234,248 @@ test("finished Markdown renders plain text with no word spans", () => {
 });
 
 test("MessageBubble reveals streamed text smoothly and crossfades the thinking pill", () => {
-  assert.match(chatSrc, /useSmoothReveal\(cleanContent, isStreaming\)/);
+  assert.match(
+    chatSrc,
+    /useSmoothReveal\(cleanContent, isStreaming, \{\s*stopped: Boolean\(message\.stopped\),\s*resetKey: message\.revealGeneration,\s*\}\)/,
+  );
   assert.match(chatSrc, /<Markdown compact streaming=\{revealing\} animate=\{revealing\}>\s*\{shownContent\}/);
   assert.match(chatSrc, /usePresence\(thinking && running\.length === 0, 420\)/);
   // Copy waits until the reveal has finished.
   assert.match(chatSrc, /showCopy = Boolean\(cleanContent\) && !revealing/);
+  // Stop marks the assistant message stopped; retry clears stopped and bumps revealGeneration.
+  assert.match(chatSrc, /stopped: m\.role === "assistant" \? true : m\.stopped/);
+  assert.match(chatSrc, /stopped: false,\s*revealGeneration: \(m\.revealGeneration \?\? 0\) \+ 1/);
+});
+
+test("useSmoothReveal resets reveal state on in-place retry via resetKey or text shrink", () => {
+  const env = installFakeBrowserTimers();
+  try {
+    const hook = renderHook(
+      ({ text, streaming, options }) => useSmoothReveal(text, streaming, options),
+      { text: "", streaming: true, options: { stopped: false, resetKey: 0 } },
+    );
+
+    // First response streams and finishes completely.
+    const firstReply = "One two three four five six.";
+    hook.rerender({ text: firstReply, streaming: true, options: { stopped: false, resetKey: 0 } });
+    assert.equal(hook.current.shown, "");
+    assert.equal(hook.current.revealing, true);
+
+    // Advance enough frames to reveal the full first reply.
+    for (let t = 50; t <= 500; t += 50) {
+      env.stepFrame(t);
+      hook.rerender({ text: firstReply, streaming: true, options: { stopped: false, resetKey: 0 } });
+    }
+    assert.equal(hook.current.shown, firstReply);
+
+    // Stream finishes and lingers.
+    hook.rerender({ text: firstReply, streaming: false, options: { stopped: false, resetKey: 0 } });
+    hook.rerender({ text: firstReply, streaming: false, options: { stopped: false, resetKey: 0 } });
+    assert.equal(hook.current.revealing, true);
+    env.flushTimers();
+    hook.rerender({ text: firstReply, streaming: false, options: { stopped: false, resetKey: 0 } });
+    assert.equal(hook.current.revealing, false);
+
+    // In-place retry: content is cleared and revealGeneration increments.
+    hook.rerender({ text: "", streaming: true, options: { stopped: false, resetKey: 1 } });
+    assert.equal(hook.current.shown, "");
+    assert.equal(hook.current.revealing, true);
+
+    // New reply arrives — must animate from character 0 rather than snapping in.
+    const secondReply = "Alpha beta gamma delta epsilon.";
+    hook.rerender({ text: secondReply, streaming: true, options: { stopped: false, resetKey: 1 } });
+    assert.equal(hook.current.shown, "");
+    assert.equal(hook.current.revealing, true);
+    assert.ok(env.rafs.size > 0, "expected rAF reveal loop to start for retried reply");
+
+    // Step one frame (~50ms) and confirm only a prefix of words is revealed.
+    env.stepFrame(16);
+    env.stepFrame(66);
+    hook.rerender({ text: secondReply, streaming: true, options: { stopped: false, resetKey: 1 } });
+    assert.ok(hook.current.shown.length > 0 && hook.current.shown.length < secondReply.length);
+    assert.ok(hook.current.shown.startsWith("Alpha "));
+
+    // Also test retry when resetKey increments while new text is already >= old length.
+    const thirdReply = "Fresh long reply that exceeds the previous shown length immediately.";
+    hook.rerender({ text: thirdReply, streaming: true, options: { stopped: false, resetKey: 2 } });
+    assert.equal(hook.current.shown, "");
+    assert.equal(hook.current.revealing, true);
+
+    // Also test text shrinking below shownLen without resetKey change.
+    for (let t = 50; t <= 500; t += 50) {
+      env.stepFrame(t);
+      hook.rerender({ text: thirdReply, streaming: true, options: { stopped: false, resetKey: 2 } });
+    }
+    assert.equal(hook.current.shown, thirdReply);
+    hook.rerender({ text: "Short new", streaming: true, options: { stopped: false, resetKey: 2 } });
+    assert.equal(hook.current.shown, "");
+    assert.equal(hook.current.revealing, true);
+
+    hook.unmount();
+  } finally {
+    env.restore();
+  }
+});
+
+test("useSmoothReveal halts immediately on stop and preserves drain + linger on normal completion", () => {
+  const env = installFakeBrowserTimers();
+  try {
+    // 1. Explicit Stop during active reveal cancels rAF, snaps shown, and sets revealing=false immediately.
+    const stoppedHook = renderHook(
+      ({ text, streaming, options }) => useSmoothReveal(text, streaming, options),
+      { text: "", streaming: true, options: { stopped: false, resetKey: 0 } },
+    );
+    const partial = "First second third fourth fifth sixth seventh eighth.";
+    stoppedHook.rerender({ text: partial, streaming: true, options: { stopped: false, resetKey: 0 } });
+    assert.equal(stoppedHook.current.shown, "");
+    assert.equal(stoppedHook.current.revealing, true);
+    assert.equal(env.rafs.size, 1);
+
+    // User clicks Stop: streaming becomes false, stopped becomes true, flushed text arrives.
+    const flushed = `${partial} Flushed tail.`;
+    stoppedHook.rerender({ text: flushed, streaming: false, options: { stopped: true, resetKey: 0 } });
+    assert.equal(stoppedHook.current.shown, flushed);
+    assert.equal(stoppedHook.current.revealing, false);
+    assert.equal(env.rafs.size, 0, "Stop must cancel pending requestAnimationFrame");
+    assert.ok(env.canceledRafs.length > 0, "cancelAnimationFrame must be invoked");
+    assert.equal(env.timers.size, 0, "Stop must not schedule linger timeout");
+
+    // Retrying after Stop clears stopped and resumes word-by-word reveal.
+    stoppedHook.rerender({ text: "Retried reply words.", streaming: true, options: { stopped: false, resetKey: 1 } });
+    assert.equal(stoppedHook.current.shown, "");
+    assert.equal(stoppedHook.current.revealing, true);
+    assert.equal(env.rafs.size, 1);
+    stoppedHook.unmount();
+
+    // 2. Normal completion (stopped=false) drains remaining words and lingers for SMOOTH_REVEAL_LINGER_MS.
+    const normalHook = renderHook(
+      ({ text, streaming, options }) => useSmoothReveal(text, streaming, options),
+      { text: "", streaming: true, options: { stopped: false, resetKey: 0 } },
+    );
+    const full = "Alpha beta gamma delta.";
+    normalHook.rerender({ text: full, streaming: true, options: { stopped: false, resetKey: 0 } });
+    normalHook.rerender({ text: full, streaming: false, options: { stopped: false, resetKey: 0 } });
+    assert.equal(normalHook.current.revealing, true, "normal completion must drain backlog");
+    assert.ok(env.rafs.size > 0);
+
+    for (let t = 50; t <= 500; t += 50) {
+      env.stepFrame(t);
+      normalHook.rerender({ text: full, streaming: false, options: { stopped: false, resetKey: 0 } });
+    }
+    assert.equal(normalHook.current.shown, full);
+    assert.equal(env.timers.size, 1, "normal completion must schedule linger timeout");
+    const lingerEntry = [...env.timers.values()][0];
+    assert.equal(lingerEntry.ms, SMOOTH_REVEAL_LINGER_MS);
+    // Rerender to pick up lingering=true state set inside effect.
+    normalHook.rerender({ text: full, streaming: false, options: { stopped: false, resetKey: 0 } });
+    assert.equal(normalHook.current.revealing, true, "revealing stays true during linger");
+
+    // If stopped becomes true during linger, clearTimeout fires and revealing becomes false immediately.
+    normalHook.rerender({ text: full, streaming: false, options: { stopped: true, resetKey: 0 } });
+    assert.equal(normalHook.current.revealing, false);
+    assert.equal(env.timers.size, 0);
+    assert.ok(env.clearedTimers.length > 0);
+    normalHook.unmount();
+  } finally {
+    env.restore();
+  }
+});
+
+test("useSmoothReveal respects prefers-reduced-motion: reduce", () => {
+  const env = installFakeBrowserTimers({ reducedMotion: true });
+  try {
+    const hook = renderHook(
+      ({ text, streaming, options }) => useSmoothReveal(text, streaming, options),
+      { text: "Instant text.", streaming: true, options: { stopped: false, resetKey: 0 } },
+    );
+    assert.equal(hook.current.shown, "Instant text.");
+    assert.equal(hook.current.revealing, true);
+    assert.equal(env.rafs.size, 0);
+
+    hook.rerender({ text: "Instant text.", streaming: false, options: { stopped: true, resetKey: 0 } });
+    assert.equal(hook.current.shown, "Instant text.");
+    assert.equal(hook.current.revealing, false);
+    hook.unmount();
+  } finally {
+    env.restore();
+  }
+});
+
+test("balanceStreamingInlineMarkdown auto-closes inline delimiters and holds back incomplete links", () => {
+  // Unclosed emphasis, strikethrough, and inline code (including trailing whitespace)
+  assert.equal(balanceStreamingInlineMarkdown(" **Direct  "), " **Direct**  ");
+  assert.equal(balanceStreamingInlineMarkdown(" *fast  "), " *fast*  ");
+  assert.equal(balanceStreamingInlineMarkdown("Try __bold "), "Try __bold__ ");
+  assert.equal(balanceStreamingInlineMarkdown("Try _italic "), "Try _italic_ ");
+  assert.equal(balanceStreamingInlineMarkdown("Try ~~old "), "Try ~~old~~ ");
+  assert.equal(balanceStreamingInlineMarkdown("Run `cmd "), "Run `cmd` ");
+  assert.equal(balanceStreamingInlineMarkdown("Use **very *fast "), "Use **very *fast*** ");
+  assert.equal(balanceStreamingInlineMarkdown("Use ``foo` "), "Use ``foo` `` ");
+
+  // Incomplete inline links and images held back at the tail
+  assert.equal(balanceStreamingInlineMarkdown("[settings](/set"), "");
+  assert.equal(balanceStreamingInlineMarkdown("Open [settings](/set"), "Open ");
+  assert.equal(balanceStreamingInlineMarkdown("Open [settings]("), "Open ");
+  assert.equal(balanceStreamingInlineMarkdown("Open [settings]"), "Open ");
+  assert.equal(balanceStreamingInlineMarkdown("Open [Direct "), "Open ");
+  assert.equal(balanceStreamingInlineMarkdown("See ![shot](/img.pn"), "See ");
+  assert.equal(balanceStreamingInlineMarkdown("Check **bold [settings](/set"), "Check **bold** ");
+
+  // Complete links, non-link brackets, checkboxes, intraword underscores, math, escapes, and fences stay intact
+  assert.equal(
+    balanceStreamingInlineMarkdown("Open [settings](/my_settings_page) now."),
+    "Open [settings](/my_settings_page) now.",
+  );
+  assert.equal(balanceStreamingInlineMarkdown("Array [0] is ok"), "Array [0] is ok");
+  assert.equal(balanceStreamingInlineMarkdown("- [ ] task item"), "- [ ] task item");
+  assert.equal(balanceStreamingInlineMarkdown("- [x] done item"), "- [x] done item");
+  assert.equal(balanceStreamingInlineMarkdown("Use snake_case_name here"), "Use snake_case_name here");
+  assert.equal(balanceStreamingInlineMarkdown("2 * 3 = 6"), "2 * 3 = 6");
+  assert.equal(balanceStreamingInlineMarkdown("* list item"), "* list item");
+  assert.equal(balanceStreamingInlineMarkdown("Escaped \\*literal"), "Escaped \\*literal");
+  assert.equal(
+    balanceStreamingInlineMarkdown("```ts\nconst x = **raw"),
+    "```ts\nconst x = **raw",
+  );
+});
+
+test("streaming Markdown renders partial inline slices cleanly without flashing delimiters or changing element types", () => {
+  // Bold partial slice -> closed bold
+  const partialBold = render("Try **Direct  ", { streaming: true, animate: true });
+  const closedBold = render("Try **Direct Play** ", { streaming: true, animate: true });
+  assert.doesNotMatch(partialBold, /\*\*/);
+  assert.match(partialBold, /<strong><span class="chat-word">Direct<\/span><\/strong>/);
+  assert.match(
+    closedBold,
+    /<strong><span class="chat-word">Direct<\/span> <span class="chat-word">Play<\/span><\/strong>/,
+  );
+
+  // Italic partial slice
+  const partialItalic = render("It is *fast  ", { streaming: true, animate: true });
+  assert.doesNotMatch(partialItalic, /\*/);
+  assert.match(partialItalic, /<em><span class="chat-word">fast<\/span><\/em>/);
+
+  // Strikethrough partial slice
+  const partialDel = render("Remove ~~old  ", { streaming: true, animate: true });
+  assert.doesNotMatch(partialDel, /~~/);
+  assert.match(partialDel, /<del><span class="chat-word">old<\/span><\/del>/);
+
+  // Inline code partial slice
+  const partialCode = render("Run `cmd ", { streaming: true, animate: true });
+  assert.doesNotMatch(partialCode, /`/);
+  assert.match(partialCode, /<code>cmd<\/code>/);
+
+  // Incomplete link slice held back until closed
+  const partialLink = render("Open [settings](/set", { streaming: true, animate: true });
+  assert.doesNotMatch(partialLink, /\[settings\]|\/set/);
+  assert.match(partialLink, /<p><span class="chat-word">Open<\/span> <\/p>/);
+
+  const completeLink = render("Open [settings](/settings)", { streaming: true, animate: true });
+  assert.match(completeLink, /<a href="\/settings"><span class="chat-word">settings<\/span><\/a>/);
+
+  // Completed (non-streaming) Markdown always passes raw text to marked unchanged
+  const rawFinished = render("Unclosed **raw", { streaming: false, animate: false });
+  assert.match(rawFinished, /<p>Unclosed \*\*raw<\/p>/);
 });
 
 test("word and pill motion is compositor-friendly and opt-in under reduced motion", () => {

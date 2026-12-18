@@ -15,16 +15,17 @@ from typing import Any
 
 import httpx
 
+from app.auth.plex_oauth import plex_tv
 from app.config import settings
 from app.integrations.base import (
     IntegrationError,
     ServiceMaintenanceError,
     build_timeout,
     format_transport_error,
-    get_http_client,
     is_service_in_maintenance,
 )
-from app.integrations.plex import PLEX_TV, plex, plex_client_headers
+from app.integrations.plex import PLEX_TV, plex_client_headers
+from app.redaction import redact_secrets
 
 log = logging.getLogger(__name__)
 
@@ -76,7 +77,7 @@ async def get_plex_libraries() -> list[dict[str, Any]]:
 
     url = f"{PLEX_TV}/api/v2/servers/{settings.plex_machine_id}"
     try:
-        resp = await plex._send(
+        resp = await plex_tv._send(
             "GET",
             url,
             headers=plex_client_headers(settings.plex_token),
@@ -145,8 +146,8 @@ def _extract_shared_user_from_xml(xml_text: str, identifier: str) -> dict[str, s
 async def _lookup_shared_user(identifier: str) -> dict[str, str | None]:
     url = f"{PLEX_TV}/api/servers/{settings.plex_machine_id}/shared_servers"
     try:
-        client = await get_http_client()
-        resp = await client.get(
+        resp = await plex_tv._send(
+            "GET",
             url,
             headers=plex_client_headers(settings.plex_token),
             timeout=build_timeout(15.0),
@@ -154,7 +155,7 @@ async def _lookup_shared_user(identifier: str) -> dict[str, str | None]:
         if resp.status_code == 200 and resp.text:
             return _extract_shared_user_from_xml(resp.text, identifier)
     except Exception as exc:  # noqa: BLE001
-        log.debug("Shared server user lookup skipped: %s", exc)
+        log.debug("Shared server user lookup skipped: %s", redact_secrets(str(exc)))
     return {"username": None, "email": None}
 
 
@@ -202,7 +203,7 @@ async def invite_plex_user(
     }
 
     try:
-        resp = await plex._send(
+        resp = await plex_tv._send(
             "POST",
             url,
             headers=headers,
@@ -433,7 +434,7 @@ def _send_welcome_email_sync(
                 if user and (password or not cfg.get("from_env")):
                     smtp.login(user, password)
                 smtp.sendmail(sender, [recipient], msg.as_string())
-    except smtplib.SMTPException as exc:
+    except (smtplib.SMTPException, OSError) as exc:
         raise IntegrationError("email", f"SMTP send failed: {exc}") from exc
 
 

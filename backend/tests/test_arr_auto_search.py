@@ -1018,4 +1018,139 @@ async def test_execute_download_media_clears_availability_and_queue_caches(
     assert set(cleared) == {"availability", "radarr_queue", "sonarr_queue"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("resolved_type", "expected_service"),
+    [("movie", "radarr"), ("show", "sonarr")],
+)
+async def test_dispatch_arr_auto_search_unified_pre_dispatch_guardrails(
+    viewer: User,
+    db: Session,
+    monkeypatch,
+    resolved_type: str,
+    expected_service: str,
+):
+    """dispatch_arr_auto_search enforces configured, ownership, and watchlist sync uniformly."""
+    import app.media_requests as media_requests
+    from app.integrations.plex_discover import plex_discover
+
+    client = radarr if resolved_type == "movie" else sonarr
+    ownership_calls: list[dict] = []
+    watchlist_calls: list[tuple[str, str]] = []
+    dispatch_calls: list[dict] = []
+
+    async def fake_ownership(user, session, **kwargs):
+        ownership_calls.append(kwargs)
+        return False
+
+    async def fake_add_watchlist(rating_key: str, token: str):
+        watchlist_calls.append((rating_key, token))
+
+    async def fake_dispatch(term, **kwargs):
+        dispatch_calls.append({"term": term, **kwargs})
+        id_key = "movie_id" if resolved_type == "movie" else "series_id"
+        return {
+            "ok": True,
+            "action": "searched_existing",
+            id_key: 777 if resolved_type == "movie" else 888,
+            "title": term,
+            "year": kwargs.get("year"),
+            "has_file": False,
+            "is_complete": False,
+        }
+
+    monkeypatch.setattr(media_requests, "check_auto_search_ownership", fake_ownership)
+    monkeypatch.setattr(plex_discover, "add_to_watchlist", fake_add_watchlist)
+    if resolved_type == "movie":
+        monkeypatch.setattr(radarr, "add_or_search_movie", fake_dispatch)
+    else:
+        monkeypatch.setattr(sonarr, "add_or_search_series", fake_dispatch)
+
+    # 1. Unconfigured client short-circuits before ownership, watchlist sync, or dispatch.
+    monkeypatch.setattr(client, "base_url", None)
+    monkeypatch.setattr(client, "api_key", None)
+    res_unconf = await media_requests.dispatch_arr_auto_search(
+        viewer,
+        db,
+        title="Dune" if resolved_type == "movie" else "Severance",
+        resolved_type=resolved_type,
+        year=2022,
+        tmdb_id=111,
+        tvdb_id=222,
+        season=2,
+        plex_token="tok-1",
+        rating_key="rk-1",
+        enforce_ownership=True,
+        sync_watchlist=True,
+    )
+    assert res_unconf == {"blocked_reason": "not_configured", "service": expected_service}
+    assert ownership_calls == []
+    assert watchlist_calls == []
+    assert dispatch_calls == []
+
+    # 2. Configured client enforces ownership with media-specific IDs/season before watchlist sync or dispatch.
+    monkeypatch.setattr(client, "base_url", f"http://{expected_service}.test:8080")
+    monkeypatch.setattr(client, "api_key", "fake-key")
+    res_blocked = await media_requests.dispatch_arr_auto_search(
+        viewer,
+        db,
+        title="Dune" if resolved_type == "movie" else "Severance",
+        resolved_type=resolved_type,
+        year=2022,
+        tmdb_id=111,
+        tvdb_id=222,
+        season=2,
+        plex_token="tok-1",
+        rating_key="rk-1",
+        request_id=42,
+        enforce_ownership=True,
+        sync_watchlist=True,
+    )
+    assert res_blocked == {"blocked_reason": "not_owner_request"}
+    assert len(ownership_calls) == 1
+    assert ownership_calls[0]["client"] is client
+    assert ownership_calls[0]["resolved_type"] == resolved_type
+    assert ownership_calls[0]["tmdb_id"] == (111 if resolved_type == "movie" else None)
+    assert ownership_calls[0]["tvdb_id"] == (None if resolved_type == "movie" else 222)
+    assert ownership_calls[0]["season"] == (None if resolved_type == "movie" else 2)
+    assert ownership_calls[0]["request_id"] == 42
+    assert watchlist_calls == []
+    assert dispatch_calls == []
+
+    # 3. Allowed ownership runs best-effort watchlist sync (swallowing errors) and dispatches to the right client.
+    async def allow_ownership(user, session, **kwargs):
+        ownership_calls.append(kwargs)
+        return True
+
+    async def failing_watchlist(rating_key: str, token: str):
+        watchlist_calls.append((rating_key, token))
+        raise RuntimeError("plex discover unreachable")
+
+    monkeypatch.setattr(media_requests, "check_auto_search_ownership", allow_ownership)
+    monkeypatch.setattr(plex_discover, "add_to_watchlist", failing_watchlist)
+
+    res_ok = await media_requests.dispatch_arr_auto_search(
+        viewer,
+        db,
+        title="Dune" if resolved_type == "movie" else "Severance",
+        resolved_type=resolved_type,
+        year=2022,
+        tmdb_id=111,
+        tvdb_id=222,
+        season=2,
+        plex_token="tok-1",
+        rating_key="rk-1",
+        enforce_ownership=True,
+        sync_watchlist=True,
+    )
+    assert res_ok["is_ok"] is True
+    assert res_ok["service"] == expected_service
+    assert watchlist_calls == [("rk-1", "tok-1")]
+    assert len(dispatch_calls) == 1
+    audit = db.exec(select(RequestAudit).where(RequestAudit.user_id == viewer.id)).first()
+    assert audit is not None
+    assert audit.external_id == ("777" if resolved_type == "movie" else "888")
+
+
+
 
