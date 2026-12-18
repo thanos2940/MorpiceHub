@@ -428,6 +428,12 @@ async def confirm(
                     state="cancelled",
                     outcome=result.get("message"),
                 )
+                append_confirmation_delta(
+                    conversation,
+                    status="failed",
+                    kind=confirmation_kind,
+                    outcome=result.get("message"),
+                )
             if result.get("message"):
                 session.add(
                     Message(
