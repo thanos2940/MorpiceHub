@@ -60,7 +60,15 @@ test("resolveTelemetryState distinguishes unconfigured, error, offline, degraded
     resolveTelemetryState({ available: true, is_online: true, telemetry_state: "online", load: "light" }, false),
     "online",
   );
+  assert.equal(
+    resolveTelemetryState({ available: false, is_online: false, telemetry_state: "maintenance", load: "light" }, false),
+    "maintenance",
+  );
   // Backward compatibility when telemetry_state is omitted
+  assert.equal(
+    resolveTelemetryState({ available: false, is_online: false, maintenance: true, load: "light" }, false),
+    "maintenance",
+  );
   assert.equal(
     resolveTelemetryState({ available: false, is_online: false, load: "light" }, false),
     "offline",
@@ -109,6 +117,21 @@ test("resolveArrServiceState handles explicit and fallback states without false-
   );
   assert.equal(
     resolveArrServiceState(
+      { radarr: [], sonarr: [], status: { radarr: "maintenance", sonarr: "healthy" } },
+      "radarr",
+    ),
+    "maintenance",
+  );
+  assert.equal(
+    resolveArrServiceState(
+      { radarr: [], sonarr: [] },
+      "radarr",
+      { radarr: { configured: true, reachable: false, maintenance: true } },
+    ),
+    "maintenance",
+  );
+  assert.equal(
+    resolveArrServiceState(
       { radarr: [], sonarr: [] },
       "radarr",
       { radarr: { configured: true, reachable: true } },
@@ -124,6 +147,7 @@ test("new telemetry and Arr health i18n keys exist in both EN and EL", () => {
   assert.equal(tEn("status.telemetryUnconfiguredPill"), "Telemetry not configured");
   assert.equal(tEn("status.telemetryErrorPill"), "Telemetry unavailable");
   assert.equal(tEn("status.arrServiceState.healthy"), "Healthy");
+  assert.equal(tEn("status.arrServiceState.maintenance"), "Maintenance mode");
   assert.equal(tEn("status.arrServiceState.unconfigured"), "Not configured");
   assert.equal(tEn("status.arrServiceState.error"), "Health check failed");
   assert.equal(tEn("status.arrServiceState.warnings", { count: 1 }), "1 warning");
@@ -132,6 +156,7 @@ test("new telemetry and Arr health i18n keys exist in both EN and EL", () => {
   assert.equal(tEl("status.telemetryUnconfiguredPill"), "Τηλεμετρία μη ρυθμισμένη");
   assert.equal(tEl("status.telemetryErrorPill"), "Τηλεμετρία μη διαθέσιμη");
   assert.equal(tEl("status.arrServiceState.healthy"), "Υγιές");
+  assert.equal(tEl("status.arrServiceState.maintenance"), "Σε συντήρηση");
   assert.equal(tEl("status.arrServiceState.unconfigured"), "Μη ρυθμισμένο");
   assert.equal(tEl("status.arrServiceState.error"), "Αποτυχία ελέγχου");
 });

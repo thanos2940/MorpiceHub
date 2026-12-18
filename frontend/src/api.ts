@@ -67,7 +67,7 @@ export interface ArrHealthItem {
   wiki_url?: string | null;
 }
 
-export type ArrServiceState = "healthy" | "warnings" | "unconfigured" | "error";
+export type ArrServiceState = "healthy" | "warnings" | "maintenance" | "unconfigured" | "error";
 
 export interface ArrHealthSummary {
   radarr: ArrHealthItem[];
@@ -86,7 +86,7 @@ export interface CircuitBreakerStatus {
   retry_after_seconds: number;
 }
 
-export type TelemetryState = "online" | "degraded" | "offline" | "unconfigured" | "error";
+export type TelemetryState = "online" | "degraded" | "maintenance" | "offline" | "unconfigured" | "error";
 
 export interface IntegrationDiagnostic {
   configured: boolean;
@@ -749,17 +749,23 @@ export function invalidateApiCache(targets: string[]): void {
 export type ApiTransportEvent =
   | { type: "offline" }
   | { type: "online" }
+  | { type: "reconnect" }
   | { type: "unauthorized"; status: 401; path: string };
 
 type ApiTransportListener = (event: ApiTransportEvent) => void;
 const transportListeners = new Set<ApiTransportListener>();
 
-/** Subscribe to transport-level API events (offline, online, HTTP 401). */
+/** Subscribe to transport-level API events (offline, online, reconnect, HTTP 401). */
 export function subscribeApiTransport(listener: ApiTransportListener): () => void {
   transportListeners.add(listener);
   return () => {
     transportListeners.delete(listener);
   };
+}
+
+/** Broadcast that connectivity has recovered so active views can reload failed data. */
+export function emitConnectivityRecovery(): void {
+  emitApiTransport({ type: "reconnect" });
 }
 
 function emitApiTransport(event: ApiTransportEvent): void {
@@ -883,29 +889,37 @@ async function rawRequest<T>(
     throw new RequestAbortedError();
   }
 
-  const controller = new AbortController();
+  const keepalive = Boolean(init?.keepalive);
+  const controller = keepalive ? null : new AbortController();
   let abortedByCaller = false;
 
   const onCallerAbort = () => {
     abortedByCaller = true;
-    controller.abort();
+    controller?.abort();
   };
 
-  if (callerSignal) {
+  if (callerSignal && controller) {
     callerSignal.addEventListener("abort", onCallerAbort, { once: true });
   }
 
-  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  const timer = controller
+    ? globalThis.setTimeout(() => controller.abort(), timeoutMs)
+    : null;
 
   let response: Response;
   try {
-    response = await fetch(`${API_PREFIX}${path}`, {
+    const fetchInit: RequestInit = {
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
       ...init,
+    };
+    if (controller) {
       // Composed signal carries both the internal timeout and any caller AbortSignal.
-      signal: controller.signal,
-    });
+      fetchInit.signal = controller.signal;
+    } else if (!callerSignal) {
+      delete fetchInit.signal;
+    }
+    response = await fetch(`${API_PREFIX}${path}`, fetchInit);
   } catch {
     if (abortedByCaller || callerSignal?.aborted) {
       throw new RequestAbortedError();
@@ -913,8 +927,10 @@ async function rawRequest<T>(
     emitApiTransport({ type: "offline" });
     throw new NetworkError();
   } finally {
-    globalThis.clearTimeout(timer);
-    if (callerSignal) {
+    if (timer !== null) {
+      globalThis.clearTimeout(timer);
+    }
+    if (callerSignal && controller) {
       callerSignal.removeEventListener("abort", onCallerAbort);
     }
   }
@@ -1120,12 +1136,16 @@ async function claimLogin(): Promise<User | typeof PIN_PENDING> {
       signal: controller.signal,
     });
   } catch {
+    emitApiTransport({ type: "offline" });
     throw new NetworkError();
   } finally {
     globalThis.clearTimeout(timer);
   }
 
-  if (response.status === 202) return PIN_PENDING;
+  if (response.status === 202) {
+    emitApiTransport({ type: "online" });
+    return PIN_PENDING;
+  }
 
   if (!response.ok) {
     let detail: unknown = response.statusText;
@@ -1133,6 +1153,7 @@ async function claimLogin(): Promise<User | typeof PIN_PENDING> {
     try {
       const body = await response.json();
       if (response.status === 503 && body?.error === "offline") {
+        emitApiTransport({ type: "offline" });
         throw new NetworkError();
       }
       errorCode = extractErrorCode(body);
@@ -1144,6 +1165,7 @@ async function claimLogin(): Promise<User | typeof PIN_PENDING> {
     throw new ApiError(response.status, detail, errorCode);
   }
 
+  emitApiTransport({ type: "online" });
   return (await response.json()) as User;
 }
 
@@ -1221,8 +1243,11 @@ export const api = {
         created_at: string;
       }[];
     }>(`/chat/conversations/${id}`, undefined, DEFAULT_TIMEOUT_MS, options),
-  deleteConversation: (id: number) =>
-    request<{ status: string }>(`/chat/conversations/${id}`, { method: "DELETE" }),
+  deleteConversation: (id: number, options?: { keepalive?: boolean }) =>
+    request<{ status: string }>(`/chat/conversations/${id}`, {
+      method: "DELETE",
+      ...(options?.keepalive ? { keepalive: true } : {}),
+    }),
   confirm: (token: string, ratingKey?: string) =>
     // offer_push: a subtitle request went through and this account has no device
     // set up for notifications yet.
@@ -1269,6 +1294,28 @@ export const api = {
       body: JSON.stringify({ summary: summary ?? null, conversation_id: conversationId ?? null }),
       signal,
     }),
+  escalationPreview: (signal?: AbortSignal) =>
+    request<{
+      severity?: string;
+      session_count?: number;
+      active_stream?: {
+        title?: string;
+        player?: string;
+        is_transcoding?: boolean;
+      } | null;
+    }>("/chat/escalation-preview", { signal }),
+  submitEscalation: (summary: string, conversationId?: number | null) =>
+    request<{
+      ok: boolean;
+      message: string;
+      conversation_id: number | null;
+    }>("/chat/escalate", {
+      method: "POST",
+      body: JSON.stringify({
+        summary,
+        conversation_id: conversationId ?? null,
+      }),
+    }),
 
   // --- requests -----------------------------------------------------------
   myRequests: (options?: GetRequestOptions & { limit?: number; offset?: number }) => {
@@ -1290,12 +1337,17 @@ export const api = {
       Object.keys(reqOptions).length > 0 ? reqOptions : undefined,
     );
   },
-  removeWatchlistItem: (ratingKey: string, title?: string) =>
+  removeWatchlistItem: (
+    ratingKey: string,
+    title?: string,
+    options?: { keepalive?: boolean },
+  ) =>
     request<{ ok: boolean; rating_key: string; quota?: UserQuotaSummary | null }>(
       "/requests/watchlist/remove",
       {
         method: "POST",
         body: JSON.stringify({ rating_key: ratingKey, title: title ?? null }),
+        ...(options?.keepalive ? { keepalive: true } : {}),
       },
     ),
   leavingSoon: (options?: GetRequestOptions) =>

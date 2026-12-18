@@ -1,5 +1,7 @@
 import { useEffect, useRef } from "react";
 
+import { subscribeApiTransport } from "../api";
+
 interface PollingOptions {
   /** Interval to use while something is actually moving. */
   activeMs: number;
@@ -106,12 +108,19 @@ export function usePolling(
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
 
+    const unsubscribeTransport = subscribeApiTransport((event) => {
+      if (event.type !== "reconnect" || cancelled || document.hidden) return;
+      window.clearTimeout(timerRef.current);
+      void run();
+    });
+
     return () => {
       cancelled = true;
       activeController?.abort();
       activeController = null;
       window.clearTimeout(timerRef.current);
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      unsubscribeTransport();
     };
   }, [enabled]);
 

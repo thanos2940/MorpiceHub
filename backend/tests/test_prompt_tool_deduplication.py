@@ -40,6 +40,8 @@ def _configure_all_integrations(monkeypatch) -> None:
     monkeypatch.setattr(omnisub, "base_url", "http://omnisub.test")
     monkeypatch.setattr(omnisub, "api_key", "key")
     monkeypatch.setattr(maintainerr, "base_url", "http://maintainerr.test")
+    monkeypatch.setattr(plex, "base_url", "http://plex.test")
+    monkeypatch.setattr(plex, "token", "token")
     monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test")
     monkeypatch.setattr(pulsarr, "api_key", "key")
     monkeypatch.setattr(qbittorrent, "base_url", "http://qbit.test")
@@ -47,6 +49,8 @@ def _configure_all_integrations(monkeypatch) -> None:
     monkeypatch.setattr(radarr, "api_key", "key")
     monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test")
     monkeypatch.setattr(sonarr, "api_key", "key")
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli.test")
+    monkeypatch.setattr(tautulli, "api_key", "key")
 
 
 def _fixed_payload_chars(user: User) -> int:
@@ -261,7 +265,7 @@ def test_get_tools_for_user_filters_unconfigured_integrations_and_can_request(mo
         assert set(full_viewer) - v_names == {"rescue_leaving_soon"}
         assert set(full_admin) - a_names == {"rescue_leaving_soon"}
 
-    # 3. Disable Pulsarr (admin_get_all_quotas must remain enabled)
+    # 3. Disable Pulsarr (including admin_get_all_quotas)
     with monkeypatch.context() as m:
         m.setattr(pulsarr, "base_url", "")
         v_names = {t["name"] for t in get_tools_for_user(viewer)}
@@ -271,18 +275,20 @@ def test_get_tools_for_user_filters_unconfigured_integrations_and_can_request(mo
             "get_my_requests",
             "admin_get_pulsarr_approvals",
             "admin_review_pulsarr_approval",
+            "admin_get_all_quotas",
         }
-        assert "admin_get_all_quotas" in a_names
 
-    # 4. Disable qBittorrent
+    # 4. Arr-only downloads (qBittorrent disabled, Radarr/Sonarr enabled)
     with monkeypatch.context() as m:
         m.setattr(qbittorrent, "base_url", "")
         v_names = {t["name"] for t in get_tools_for_user(viewer)}
         a_names = {t["name"] for t in get_tools_for_user(admin)}
-        assert set(full_viewer) - v_names == {"get_download_status"}
-        assert set(full_admin) - a_names == {"get_download_status"}
+        assert set(full_viewer) - v_names == set()
+        assert set(full_admin) - a_names == set()
+        assert "get_download_status" in v_names
+        assert "admin_fix_stuck_download" in a_names
 
-    # 5. Disable Radarr and Sonarr (download_media requires either)
+    # 5. qBittorrent-only downloads (Radarr and Sonarr disabled, qBittorrent enabled)
     with monkeypatch.context() as m:
         m.setattr(radarr, "base_url", "")
         assert "download_media" in {t["name"] for t in get_tools_for_user(viewer)}
@@ -291,8 +297,57 @@ def test_get_tools_for_user_filters_unconfigured_integrations_and_can_request(mo
         a_names = {t["name"] for t in get_tools_for_user(admin)}
         assert set(full_viewer) - v_names == {"download_media"}
         assert set(full_admin) - a_names == {"download_media"}
+        assert "get_download_status" in v_names
+        assert "admin_fix_stuck_download" in a_names
 
-    # 6. Viewer with can_request == False
+    # 6. All download backends disabled (qBittorrent, Radarr, Sonarr)
+    with monkeypatch.context() as m:
+        m.setattr(qbittorrent, "base_url", "")
+        m.setattr(radarr, "base_url", "")
+        m.setattr(sonarr, "base_url", "")
+        v_names = {t["name"] for t in get_tools_for_user(viewer)}
+        a_names = {t["name"] for t in get_tools_for_user(admin)}
+        assert set(full_viewer) - v_names == {"get_download_status", "download_media"}
+        assert set(full_admin) - a_names == {
+            "get_download_status",
+            "download_media",
+            "admin_fix_stuck_download",
+        }
+
+    # 7. Disable Tautulli
+    with monkeypatch.context() as m:
+        m.setattr(tautulli, "base_url", "")
+        v_names = {t["name"] for t in get_tools_for_user(viewer)}
+        a_names = {t["name"] for t in get_tools_for_user(admin)}
+        assert set(full_viewer) - v_names == {
+            "get_my_playback",
+            "get_my_playback_history",
+            "get_server_load",
+        }
+        assert set(full_admin) - a_names == {
+            "get_my_playback",
+            "get_my_playback_history",
+            "get_server_load",
+            "admin_get_live_sessions",
+        }
+
+    # 8. Disable Plex (multi-source / cloud-backed tools must stay available)
+    with monkeypatch.context() as m:
+        m.setattr(plex, "base_url", "")
+        v_names = {t["name"] for t in get_tools_for_user(viewer)}
+        a_names = {t["name"] for t in get_tools_for_user(admin)}
+        assert set(full_viewer) - v_names == {"get_media_tracks", "get_playback_logs"}
+        assert set(full_admin) - a_names == {"get_media_tracks", "get_playback_logs"}
+        for keep in (
+            "check_media",
+            "get_whats_new_and_upcoming",
+            "request_media",
+            "remove_from_watchlist",
+        ):
+            assert keep in v_names
+        assert "admin_invite_plex_user" in a_names
+
+    # 9. Viewer with can_request == False
     v_no_req_names = {t["name"] for t in get_tools_for_user(viewer_no_req)}
     assert set(full_viewer) - v_no_req_names == {"request_media", "download_media"}
     assert "remove_from_watchlist" in v_no_req_names

@@ -4,13 +4,17 @@ import { useTranslation } from "react-i18next";
 import { api } from "../api";
 import { useAppConfig } from "../appConfig";
 import { disablePush, enablePush, getPushState, syncPush, type PushState } from "../utils/push";
-import { BellIcon, SendIcon, Spinner } from "./Icons";
+import { BellIcon, ChevronRight, PhoneIcon, SendIcon, Spinner } from "./Icons";
 import { Switch } from "./Switch";
 
 const PROMPT_DISMISSED_KEY = "morpice_push_prompt_dismissed";
 
 /** Profile → Notifications: the switch, what it gets you, and a test. */
-export function NotificationSettings() {
+export function NotificationSettings({
+  onRequestInstall,
+}: {
+  onRequestInstall?: () => void;
+} = {}) {
   const { t } = useTranslation();
   const { owner_name: owner } = useAppConfig();
   const [state, setState] = useState<PushState | null>(null);
@@ -33,7 +37,7 @@ export function NotificationSettings() {
     try {
       setState(next ? await enablePush() : await disablePush());
     } catch {
-      setNote(t("push.failed"));
+      setNote(t(next ? "push.failed" : "push.disableFailed"));
       setState(await getPushState());
     } finally {
       setBusy(false);
@@ -49,9 +53,9 @@ export function NotificationSettings() {
         await syncPush();
         res = await api.pushTest();
       }
-      setNote(res.delivered > 0 ? t("push.testSent") : t("push.failed"));
+      setNote(res.delivered > 0 ? t("push.testSent") : t("push.testFailed"));
     } catch {
-      setNote(t("push.failed"));
+      setNote(t("push.testFailed"));
     } finally {
       setBusy(false);
     }
@@ -98,6 +102,19 @@ export function NotificationSettings() {
               <SendIcon className="h-[17px] w-[17px] [stroke-width:2]" />
             </span>
             <span className="min-w-0 flex-1 text-body text-accent-text">{t("push.test")}</span>
+          </button>
+        )}
+        {state === "needs-install" && onRequestInstall && (
+          <button
+            type="button"
+            onClick={onRequestInstall}
+            className="row row-press"
+          >
+            <span className="icon-tile tile-orange">
+              <PhoneIcon className="h-[18px] w-[18px] [stroke-width:2]" />
+            </span>
+            <span className="min-w-0 flex-1 text-body text-accent-text">{t("account.installApp")}</span>
+            <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
           </button>
         )}
       </div>

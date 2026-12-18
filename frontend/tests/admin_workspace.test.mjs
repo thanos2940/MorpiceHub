@@ -105,6 +105,11 @@ test("Admin.tsx renders grouped SidebarSlot navigation, compact mobile picker, a
   );
   assert.match(
     admin,
+    /<h2\s+id=\{`admin-tab-\$\{tab\}`\}/,
+    "Mobile picker heading must label the section landmark",
+  );
+  assert.match(
+    admin,
     /admin\.attentionElsewhere/,
     "Mobile picker trigger must include localized sr-only text for attentionElsewhere",
   );
@@ -115,13 +120,18 @@ test("Admin.tsx renders grouped SidebarSlot navigation, compact mobile picker, a
   );
   assert.match(
     admin,
-    /isDesktop \? \(\s*<div\s+role="tabpanel"/,
-    "Admin.tsx must gate role=tabpanel on isDesktop",
+    /<AdminPanelContainer isDesktop=\{isDesktop\} tab=\{tab\}>/,
+    "Admin content container must switch between desktop tabpanel and mobile section",
   );
   assert.match(
     admin,
-    /<section\s+id=\{`admin-panel-\$\{tab\}`\}\s+aria-labelledby=\{mobileHeadingId\}/,
-    "Admin.tsx mobile content must render a semantic <section> labeled by the active section heading",
+    /if \(isDesktop\)\s*\{[\s\S]*?<div[\s\S]*?role="tabpanel"[\s\S]*?id=\{`admin-panel-\$\{tab\}`\}[\s\S]*?aria-labelledby=\{`admin-tab-\$\{tab\}`\}/,
+    "Desktop Admin content must render a role=tabpanel div",
+  );
+  assert.match(
+    admin,
+    /<section\s+id=\{`admin-panel-\$\{tab\}`\}\s+aria-labelledby=\{`admin-tab-\$\{tab\}`\}/,
+    "Mobile Admin content must render a named <section> without role=tabpanel",
   );
   assert.doesNotMatch(
     admin,
@@ -163,6 +173,49 @@ test("Admin.tsx merges server health & load metrics and gates usePolling to live
     /usePolling\(pollLiveTab,[\s\S]*?enabled:\s*isLiveTab/,
     "Admin.tsx must gate usePolling with enabled: isLiveTab so non-live tabs stop polling",
   );
+  assert.match(
+    admin,
+    /const OVERVIEW_POLL_MS = 60_000;/,
+    "Admin.tsx must define a 60-second overview polling interval",
+  );
+  assert.match(
+    admin,
+    /usePolling\(pollOverview,\s*\{\s*activeMs:\s*OVERVIEW_POLL_MS,\s*\}\)/,
+    "Admin.tsx must poll overview via usePolling on a 60-second cadence",
+  );
+
+  // Extract downloads and streams branches inside loadTab and verify neither calls api.adminOverview.
+  const downloadsBranch = admin.match(
+    /else if \(targetTab === "downloads"\) \{([\s\S]*?)\} else if \(targetTab === "streams"\)/,
+  );
+  assert.ok(downloadsBranch, "Admin.tsx must have a downloads branch in loadTab");
+  assert.doesNotMatch(
+    downloadsBranch[1],
+    /api\.adminOverview/,
+    "loadTab downloads branch must not call api.adminOverview",
+  );
+
+  const streamsBranch = admin.match(
+    /else if \(targetTab === "streams"\) \{([\s\S]*?)\} else if \(targetTab === "quotas"\)/,
+  );
+  assert.ok(streamsBranch, "Admin.tsx must have a streams branch in loadTab");
+  assert.doesNotMatch(
+    streamsBranch[1],
+    /api\.adminOverview/,
+    "loadTab streams branch must not call api.adminOverview",
+  );
+
+  const layout = readSrc("components/Layout.tsx");
+  assert.match(
+    layout,
+    /useAdminAttentionCount\(Boolean\(user\?\.id\) && isAdmin,\s*section\)/,
+    "Layout.tsx must pass section to useAdminAttentionCount",
+  );
+  assert.match(
+    layout,
+    /enabled:\s*enabled && section !== "admin"/,
+    "Layout.tsx must pause useAdminAttentionCount polling on /admin",
+  );
   for (const key of [
     "status.serverOperational",
     "status.serverDegraded",
@@ -185,7 +238,76 @@ test("i18n.ts includes EN and EL labels for all admin groups and Server & Stream
     'liveServer: "Ζωντανός server"',
     'governance: "Διακυβέρνηση"',
     'serverStreamsTab: "Server & Προβολές"',
+    'attentionElsewhere: "{{count}} item needs attention in other sections"',
+    'attentionElsewhere_other: "{{count}} items need attention in other sections"',
+    'attentionElsewhere: "{{count}} εκκρεμότητα σε άλλες ενότητες"',
+    'attentionElsewhere_other: "{{count}} εκκρεμότητες σε άλλες ενότητες"',
   ]) {
     assert.ok(i18n.includes(token), `i18n.ts must contain ${token}`);
   }
+});
+
+test("Admin.tsx stacks Users and Requests rows on mobile and wraps metadata lines without truncating", () => {
+  const admin = readSrc("pages/Admin.tsx");
+  const indexCss = readSrc("index.css");
+
+  // Users rows stack vertically below sm and wrap username/badge + last-seen metadata.
+  assert.match(
+    admin,
+    /className="row flex-col items-stretch justify-between gap-3 py-3 sm:flex-row sm:items-center"/,
+    "Users rows must stack vertically below sm and return to horizontal alignment at sm:",
+  );
+  assert.match(
+    admin,
+    /className="flex min-w-0 flex-wrap items-center gap-2 text-body text-label"[\s\S]*?whitespace-normal break-words font-medium">\s*\{item\.username\}/,
+    "Users username/badge header must wrap and allow unbroken usernames to break cleanly",
+  );
+  assert.match(
+    admin,
+    /className="min-w-0 whitespace-normal break-words text-footnote text-label-2">\s*\{t\("admin\.lastSeen"\)\}/,
+    "Users last-seen date must wrap instead of truncating",
+  );
+
+  // Requests rows stack vertically below sm and wrap title + user/timestamp metadata.
+  assert.match(
+    admin,
+    /className="row flex-col items-start gap-2 py-3 sm:flex-row sm:items-center sm:gap-3 sm:py-2\.5"/,
+    "Requests rows must stack vertically below sm and align horizontally at sm:",
+  );
+  assert.match(
+    admin,
+    /whitespace-normal break-words text-body text-label">\s*\{item\.title\}[\s\S]*?whitespace-normal break-words text-footnote text-label-2">\s*\{item\.user\}/,
+    "Requests title and user/timestamp metadata must wrap instead of truncating",
+  );
+
+  // Streams active session title and telemetry wrap cleanly.
+  assert.match(
+    admin,
+    /whitespace-normal break-words text-body font-semibold text-label">\s*\{session\.title \|\| "Plex"\}[\s\S]*?whitespace-normal break-words text-subhead text-label-2">\s*\{\[session\.player, session\.product/,
+    "Streams session title and joined telemetry line must wrap instead of truncating",
+  );
+
+  // Downloads, Quotas, and Escalations headers wrap instead of truncating.
+  assert.match(
+    admin,
+    /whitespace-normal break-words text-body font-semibold text-label">\s*\{cleanTitle\}/,
+    "Downloads title must wrap instead of truncating",
+  );
+  assert.match(
+    admin,
+    /whitespace-normal break-words text-body font-semibold text-label">\s*\{qUser\.username\}/,
+    "Quotas username must wrap instead of truncating",
+  );
+  assert.match(
+    admin,
+    /whitespace-normal break-words text-body font-semibold text-label">\s*\{item\.user\}/,
+    "Escalations username must wrap instead of truncating",
+  );
+
+  // Shared .row utility in index.css remains intact for non-Admin screens.
+  assert.match(
+    indexCss,
+    /\.row\s*\{\s*@apply flex min-h-\[52px\] w-full items-center gap-3 px-4 py-2\.5 text-left;\s*\}/,
+    "Shared .row utility in index.css must remain intact",
+  );
 });

@@ -75,6 +75,8 @@ test("Admin Server & Streams renders tag-amber maintenance pills and localized m
   assert.match(apiSrc, /maintenance\?: boolean/);
   assert.match(statusSrc, /state\.maintenance\s*\?\s*"maintenance"/);
   assert.match(statusSrc, /state\.maintenance\s*\?\s*"tag-amber"/);
+  assert.match(statusSrc, /const isMaintenance = telemetryState === "maintenance"/);
+  assert.match(statusSrc, /state === "warnings" \|\| state === "maintenance"\s*\n\s*\?\s*"tag-amber"/);
   assert.match(statusSrc, /status\.pillMaintenance/);
   assert.match(statusSrc, /status\.serverMaintenance/);
   assert.match(statusSrc, /status\.maintenanceSub/);
