@@ -1030,6 +1030,7 @@
     left: var(--sep-inset);
     height: 0.5px;
     background-color: rgb(255 248 240 / 0.08);
+    z-index: 1;
     pointer-events: none;
   }
 

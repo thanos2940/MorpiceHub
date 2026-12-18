@@ -92,7 +92,7 @@ test("the dot field swirls, grows from the bottom and fades with the stage level
 });
 
 test("Chat page hosts the stage behind its content and keeps a readability scrim while active", () => {
-  assert.match(chatSrc, /className="relative isolate flex h-full[^"]*">\s*<ChatStage phase=\{stagePhase\}/);
+  assert.match(chatSrc, /className="relative isolate flex h-full[^"]*">\s*<ChatStage phase=\{stagePhase\} invokeKey=\{stageInvokeKey\} active=\{active\}/);
   assert.match(chatSrc, /stageActive \? "bg-canvas\/75" : "bg-canvas\/95"/);
   assert.doesNotMatch(chatSrc, /stageActive \? "bg-transparent"/);
   assert.match(chatSrc, /stageActive \? "opacity-80" : "opacity-100"/);
@@ -136,168 +136,218 @@ test("all five lobe radial centers sit strictly below the bottom edge with restr
   }
 });
 
-test("ChatStageDots throttles to <=30fps on mobile viewports and pauses on visibilitychange", async () => {
-  const effectsSrc = fs.readFileSync("./src/components/ChatEffects.tsx", "utf8");
-  assert.doesNotMatch(effectsSrc, /420_000/, "throttling must not depend on viewport area threshold");
-  assert.match(effectsSrc, /visibilitychange/);
-  assert.match(effectsSrc, /document\.visibilityState\s*===\s*"hidden"/);
+test("drawChatDots bounds ctx.fill() calls to the quantized bucket cap across viewports", async () => {
+  const { drawChatDots, MAX_DOT_BUCKETS } = await server.ssrLoadModule("./src/utils/chatDots.ts");
+  assert.equal(MAX_DOT_BUCKETS, 50);
 
-  const { DOT_FRAME_INTERVAL_MS } = await server.ssrLoadModule("./src/components/ChatEffects.tsx");
-  assert.ok(
-    DOT_FRAME_INTERVAL_MS >= 1000 / 30 - 1e-6,
-    `expected frame interval >= 33.33ms, got ${DOT_FRAME_INTERVAL_MS}`,
-  );
+  const palette = [
+    [255, 214, 176],
+    [246, 190, 214],
+    [204, 196, 255],
+    [186, 210, 240],
+    [250, 198, 170],
+  ];
 
-  // Verify the actual component effect lifecycle by mounting ChatStageDots with minimal DOM stubs.
-  const React = await import("react");
-  const { createRoot } = await import("react-dom/client");
-  const { act } = await import("react");
-
-  const prevWindow = globalThis.window;
-  const prevDocument = globalThis.document;
-  const prevRaf = globalThis.requestAnimationFrame;
-  const prevCaf = globalThis.cancelAnimationFrame;
-  const prevGetComputedStyle = globalThis.getComputedStyle;
-  const prevHtmlElement = globalThis.HTMLElement;
-  const prevHtmlIframe = globalThis.HTMLIFrameElement;
-
-  let drawCount = 0;
-  let nextRafId = 1;
-  const rafQueue = new Map();
-  let visibilityState = "visible";
-  const docListeners = new Map();
-
-  class StubElement {
-    constructor(tag) {
-      this.tagName = tag.toUpperCase();
-      this.nodeType = 1;
-      this.children = [];
-      this.childNodes = this.children;
-      this.parentNode = null;
-      this.ownerDocument = fakeDoc;
-      this.style = {};
-      this.attributes = {};
-      this.clientWidth = 390;
-      this.clientHeight = 340;
-      this.width = 0;
-      this.height = 0;
-    }
-    setAttribute(k, v) { this.attributes[k] = v; }
-    removeAttribute(k) { delete this.attributes[k]; }
-    addEventListener() {}
-    removeEventListener() {}
-    appendChild(child) {
-      child.parentNode = this;
-      this.children.push(child);
-      return child;
-    }
-    removeChild(child) {
-      const idx = this.children.indexOf(child);
-      if (idx !== -1) this.children.splice(idx, 1);
-      child.parentNode = null;
-      return child;
-    }
-    getContext() {
-      return {
-        fillStyle: "",
-        setTransform() {},
-        clearRect() { drawCount += 1; },
-        beginPath() {},
-        moveTo() {},
-        arc() {},
-        fill() {},
-      };
+  for (const [width, height, pitch, maxRadius] of [
+    [390, 420, 10, 1.9],
+    [768, 420, 11, 2.1],
+    [990, 420, 11, 2.1],
+  ]) {
+    let fills = 0;
+    const fillStyles = new Set();
+    const ctx = {
+      fillStyle: "",
+      beginPath() {},
+      moveTo() {},
+      arc() {},
+      fill() {
+        fills += 1;
+        fillStyles.add(this.fillStyle);
+      },
+    };
+    const drawn = drawChatDots(ctx, width, height, 2.5, 1, { pitch, maxRadius, palette });
+    assert.ok(drawn > 0, `expected dots at ${width}x${height}`);
+    assert.ok(fills > 0 && fills <= MAX_DOT_BUCKETS, `expected <= ${MAX_DOT_BUCKETS} fills at ${width}x${height}, got ${fills}`);
+    for (const style of fillStyles) {
+      assert.match(String(style), /^rgba\(\d+,\d+,\d+,(0(\.\d+)?|1)\)$/);
     }
   }
+});
 
-  const fakeDoc = {
-    nodeType: 9,
-    activeElement: null,
-    get visibilityState() { return visibilityState; },
-    createElement(tag) { return new StubElement(tag); },
-    createTextNode(text) { return { nodeType: 3, nodeValue: text, ownerDocument: fakeDoc }; },
-    addEventListener(type, fn) {
-      if (!docListeners.has(type)) docListeners.set(type, new Set());
-      docListeners.get(type).add(fn);
+test("ChatStageDots caches size via ResizeObserver, throttles to 30fps, and pauses when settling or inactive", async () => {
+  const effectsSrc = fs.readFileSync("./src/components/ChatEffects.tsx", "utf8");
+  assert.doesNotMatch(effectsSrc, /420_000/, "throttling must not depend on viewport area threshold");
+
+  const { createChatStageDotsController, CHAT_DOTS_FRAME_INTERVAL_MS } = await server.ssrLoadModule(
+    "./src/components/ChatEffects.tsx",
+  );
+  assert.equal(CHAT_DOTS_FRAME_INTERVAL_MS, 33);
+
+  const palette = [
+    [255, 214, 176],
+    [246, 190, 214],
+    [204, 196, 255],
+  ];
+
+  let clientWidthReads = 0;
+  let clientHeightReads = 0;
+  let domW = 390;
+  let domH = 420;
+  let clearCount = 0;
+  let fillCount = 0;
+  const ctx = {
+    fillStyle: "",
+    setTransform() {},
+    clearRect() {
+      clearCount += 1;
     },
-    removeEventListener(type, fn) {
-      docListeners.get(type)?.delete(fn);
+    beginPath() {},
+    moveTo() {},
+    arc() {},
+    fill() {
+      fillCount += 1;
     },
-    dispatchVisibility(next) {
-      visibilityState = next;
-      for (const fn of docListeners.get("visibilitychange") ?? []) fn();
+  };
+  const canvas = {
+    width: 0,
+    height: 0,
+    get clientWidth() {
+      clientWidthReads += 1;
+      return domW;
+    },
+    get clientHeight() {
+      clientHeightReads += 1;
+      return domH;
+    },
+    getContext() {
+      return ctx;
     },
   };
 
-  try {
-    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-    globalThis.HTMLElement = StubElement;
-    globalThis.HTMLIFrameElement = class extends StubElement {};
-    globalThis.document = fakeDoc;
-    globalThis.window = {
-      devicePixelRatio: 2,
-      matchMedia: () => ({ matches: false }),
-      HTMLElement: StubElement,
-      HTMLIFrameElement: globalThis.HTMLIFrameElement,
-    };
-    globalThis.getComputedStyle = () => ({
-      getPropertyValue: () => "#f0c090",
-    });
-    globalThis.requestAnimationFrame = (cb) => {
-      const id = nextRafId++;
-      rafQueue.set(id, cb);
-      return id;
-    };
-    globalThis.cancelAnimationFrame = (id) => {
-      rafQueue.delete(id);
-    };
-
-    const { ChatStageDots } = await server.ssrLoadModule("./src/components/ChatEffects.tsx");
-    const container = new StubElement("div");
-    const root = createRoot(container);
-
-    await act(async () => {
-      root.render(React.createElement(ChatStageDots, { phase: "thinking" }));
-    });
-
-    // Simulate 1 full second of 60Hz animation frames on a 390x844 mobile viewport.
-    for (let i = 0; i < 60; i += 1) {
-      const entries = [...rafQueue.entries()];
-      rafQueue.clear();
-      const now = i * (1000 / 60);
-      for (const [, cb] of entries) cb(now);
+  let now = 1000;
+  let nextRafId = 1;
+  const rafQueue = new Map();
+  let roCallback = null;
+  let roDisconnected = false;
+  class FakeResizeObserver {
+    constructor(cb) {
+      roCallback = cb;
     }
-    assert.ok(drawCount > 0 && drawCount <= 30, `expected 1..30 draws/sec at 60Hz, got ${drawCount}`);
-
-    // Hide the document: pending rAF must be cancelled immediately.
-    fakeDoc.dispatchVisibility("hidden");
-    assert.equal(rafQueue.size, 0, "rAF loop must cancel when document becomes hidden");
-
-    // Return to visible: loop resumes and draws again.
-    const drawsBeforeResume = drawCount;
-    fakeDoc.dispatchVisibility("visible");
-    assert.equal(rafQueue.size, 1, "rAF loop must resume when document becomes visible");
-    const [resumeCb] = [...rafQueue.values()];
-    rafQueue.clear();
-    resumeCb(2000);
-    assert.equal(drawCount, drawsBeforeResume + 1, "should draw after returning to visible");
-
-    // Unmount: loop cancels and visibilitychange listener is removed.
-    await act(async () => {
-      root.unmount();
-    });
-    assert.equal(rafQueue.size, 0, "rAF loop must cancel on unmount");
-    fakeDoc.dispatchVisibility("visible");
-    assert.equal(rafQueue.size, 0, "rAF loop must not restart after unmount");
-  } finally {
-    globalThis.window = prevWindow;
-    globalThis.document = prevDocument;
-    globalThis.requestAnimationFrame = prevRaf;
-    globalThis.cancelAnimationFrame = prevCaf;
-    globalThis.getComputedStyle = prevGetComputedStyle;
-    globalThis.HTMLElement = prevHtmlElement;
-    globalThis.HTMLIFrameElement = prevHtmlIframe;
+    observe() {}
+    disconnect() {
+      roDisconnected = true;
+    }
   }
+  let hidden = false;
+  let onVisibility = null;
+
+  const controller = createChatStageDotsController(
+    canvas,
+    { phase: "thinking", active: true },
+    {
+      reducedMotion: false,
+      palette,
+      getDevicePixelRatio: () => 2,
+      now: () => now,
+      requestAnimationFrame: (cb) => {
+        const id = nextRafId++;
+        rafQueue.set(id, cb);
+        return id;
+      },
+      cancelAnimationFrame: (id) => {
+        rafQueue.delete(id);
+      },
+      ResizeObserverCtor: FakeResizeObserver,
+      isDocumentHidden: () => hidden,
+      addVisibilityListener: (cb) => {
+        onVisibility = cb;
+        return () => {
+          onVisibility = null;
+        };
+      },
+    },
+  );
+  assert.ok(controller);
+  assert.equal(canvas.width, 780);
+  assert.equal(canvas.height, 840);
+  assert.equal(clientWidthReads, 1);
+  assert.equal(clientHeightReads, 1);
+  assert.equal(rafQueue.size, 1);
+
+  const stepRaf = (ts) => {
+    now = ts;
+    const entries = [...rafQueue.entries()];
+    rafQueue.clear();
+    for (const [, cb] of entries) cb(ts);
+  };
+
+  // First rAF tick draws immediately without reading layout.
+  stepRaf(1016);
+  assert.equal(clearCount, 1);
+  assert.equal(clientWidthReads, 1);
+  assert.equal(clientHeightReads, 1);
+  assert.equal(rafQueue.size, 1);
+
+  // Tick 16ms later is skipped by the 33ms timestamp gate.
+  stepRaf(1032);
+  assert.equal(clearCount, 1);
+  assert.equal(clientWidthReads, 1);
+  assert.equal(clientHeightReads, 1);
+
+  // Tick 34ms after last draw renders the next frame with zero layout reads.
+  stepRaf(1050);
+  assert.equal(clearCount, 2);
+  assert.equal(clientWidthReads, 1);
+  assert.equal(clientHeightReads, 1);
+
+  // ResizeObserver updates backing buffer and redraws without reading clientWidth/Height.
+  roCallback([{ contentRect: { width: 768, height: 420 } }]);
+  assert.equal(canvas.width, 1536);
+  assert.equal(canvas.height, 840);
+  assert.equal(clearCount, 3);
+  assert.equal(clientWidthReads, 1);
+  assert.equal(clientHeightReads, 1);
+
+  // Entering settling cancels rAF and stops redrawing (CSS fades the last frame).
+  controller.update({ phase: "settling", active: true });
+  assert.equal(rafQueue.size, 0);
+  const clearsAtSettling = clearCount;
+
+  // Sending a follow-up while settling restarts the loop immediately.
+  controller.update({ phase: "thinking", active: true });
+  assert.equal(rafQueue.size, 1);
+  stepRaf(1090);
+  assert.equal(clearCount, clearsAtSettling + 1);
+
+  // Switching to another tab (active=false) pauses rAF.
+  controller.update({ phase: "answering", active: false });
+  assert.equal(rafQueue.size, 0);
+  const clearsWhileInactive = clearCount;
+
+  // Returning to the chat tab refreshes dimensions and draws immediately (no blank frame).
+  domW = 990;
+  domH = 420;
+  now = 1200;
+  controller.update({ phase: "answering", active: true });
+  assert.equal(canvas.width, 1980);
+  assert.equal(canvas.height, 840);
+  assert.equal(clearCount, clearsWhileInactive + 1);
+  assert.equal(rafQueue.size, 1);
+
+  // Browser tab hidden pauses rAF; returning visible resumes.
+  hidden = true;
+  onVisibility();
+  assert.equal(rafQueue.size, 0);
+  hidden = false;
+  now = 1300;
+  onVisibility();
+  assert.equal(rafQueue.size, 1);
+  assert.ok(fillCount > 0);
+
+  controller.destroy();
+  assert.equal(rafQueue.size, 0);
+  assert.equal(roDisconnected, true);
+  assert.equal(onVisibility, null);
 });
 
 test("stage motion is compositor-only and opt-in under prefers-reduced-motion", () => {

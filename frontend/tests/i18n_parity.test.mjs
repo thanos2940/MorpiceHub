@@ -20,13 +20,13 @@ test("verify-i18n.mjs passes on the current codebase", () => {
 });
 
 test("verify-i18n.mjs exits nonzero when a key is removed from en or el", () => {
-  const original = fs.readFileSync(i18nPath, "utf8");
+  const original = fs.readFileSync(i18nPath, "utf8").replace(/\r\n/g, "\n");
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "morpice-i18n-test-"));
 
   try {
     // 1. Remove a key from `en`
-    const missingEn = original.replace(/^\s*rescueTitle:\s*"[^"]*",\n/m, "");
-    assert.notEqual(missingEn, original, "Test fixture failed to remove en rescueTitle");
+    const missingEn = original.replace(/^\s*requestTitle:\s*"[^"]*",\n/m, "");
+    assert.notEqual(missingEn, original, "Test fixture failed to remove en requestTitle");
     const missingEnFile = path.join(tmpDir, "i18n-missing-en.ts");
     fs.writeFileSync(missingEnFile, missingEn, "utf8");
 
@@ -35,11 +35,11 @@ test("verify-i18n.mjs exits nonzero when a key is removed from en or el", () => 
       encoding: "utf8",
     });
     assert.notEqual(enRes.status, 0, "Expected nonzero exit when a key is removed from en");
-    assert.match(enRes.stderr, /chat\.confirm\.rescueTitle/);
+    assert.match(enRes.stderr, /chat\.confirm\.requestTitle/);
 
     // 2. Remove a key from `el`
-    const missingEl = original.replace(/^\s*rescueTitle:\s*"Να σωθεί από διαγραφή;",\n/m, "");
-    assert.notEqual(missingEl, original, "Test fixture failed to remove el rescueTitle");
+    const missingEl = original.replace(/^\s*requestTitle:\s*"Να προστεθεί στον server;",\n/m, "");
+    assert.notEqual(missingEl, original, "Test fixture failed to remove el requestTitle");
     const missingElFile = path.join(tmpDir, "i18n-missing-el.ts");
     fs.writeFileSync(missingElFile, missingEl, "utf8");
 
@@ -48,20 +48,20 @@ test("verify-i18n.mjs exits nonzero when a key is removed from en or el", () => 
       encoding: "utf8",
     });
     assert.notEqual(elRes.status, 0, "Expected nonzero exit when a key is removed from el");
-    assert.match(elRes.stderr, /chat\.confirm\.rescueTitle/);
+    assert.match(elRes.stderr, /chat\.confirm\.requestTitle/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
 test("verify-i18n.mjs exits nonzero on duplicate keys, structure mismatches, empty strings, non-string leaves, and missing catalogs", () => {
-  const original = fs.readFileSync(i18nPath, "utf8");
+  const original = fs.readFileSync(i18nPath, "utf8").replace(/\r\n/g, "\n");
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "morpice-i18n-ast-test-"));
 
   try {
     // 1. Duplicate key at the same nesting level
-    const dupMatch = original.match(/^(\s*rescueTitle:\s*"[^"]*",\n)/m);
-    assert.ok(dupMatch, "Test fixture failed to locate en rescueTitle");
+    const dupMatch = original.match(/^(\s*requestTitle:\s*"[^"]*",\n)/m);
+    assert.ok(dupMatch, "Test fixture failed to locate en requestTitle");
     const duplicateKey = original.replace(dupMatch[1], `${dupMatch[1]}${dupMatch[1]}`);
     const duplicateFile = path.join(tmpDir, "i18n-duplicate-key.ts");
     fs.writeFileSync(duplicateFile, duplicateKey, "utf8");
@@ -71,12 +71,12 @@ test("verify-i18n.mjs exits nonzero on duplicate keys, structure mismatches, emp
       encoding: "utf8",
     });
     assert.notEqual(dupRes.status, 0, "Expected nonzero exit on duplicate key");
-    assert.match(dupRes.stderr, /Duplicate key "chat\.confirm\.rescueTitle"/);
+    assert.match(dupRes.stderr, /Duplicate key "chat\.confirm\.requestTitle"/);
 
     // 2. Structure mismatch (leaf string in en vs nested object in el)
     const structureMismatch = original.replace(
-      /^(\s*)rescueTitle:\s*"Να σωθεί από διαγραφή;",\n/m,
-      '$1rescueTitle: { nested: "Να σωθεί από διαγραφή;" },\n',
+      /^(\s*)requestTitle:\s*"Να προστεθεί στον server;",\n/m,
+      '$1requestTitle: { nested: "Να προστεθεί στον server;" },\n',
     );
     assert.notEqual(structureMismatch, original, "Test fixture failed to create structure mismatch");
     const structureFile = path.join(tmpDir, "i18n-structure-mismatch.ts");
@@ -87,12 +87,12 @@ test("verify-i18n.mjs exits nonzero on duplicate keys, structure mismatches, emp
       encoding: "utf8",
     });
     assert.notEqual(structRes.status, 0, "Expected nonzero exit on structure mismatch");
-    assert.match(structRes.stderr, /Structure mismatch for 'chat\.confirm\.rescueTitle'/);
+    assert.match(structRes.stderr, /Structure mismatch for 'chat\.confirm\.requestTitle'/);
 
     // 3. Empty translation string
     const emptyString = original.replace(
-      /^(\s*)rescueTitle:\s*"Να σωθεί από διαγραφή;",\n/m,
-      '$1rescueTitle: "   ",\n',
+      /^(\s*)requestTitle:\s*"Να προστεθεί στον server;",\n/m,
+      '$1requestTitle: "   ",\n',
     );
     assert.notEqual(emptyString, original, "Test fixture failed to create empty translation string");
     const emptyFile = path.join(tmpDir, "i18n-empty-string.ts");
@@ -103,12 +103,12 @@ test("verify-i18n.mjs exits nonzero on duplicate keys, structure mismatches, emp
       encoding: "utf8",
     });
     assert.notEqual(emptyRes.status, 0, "Expected nonzero exit on empty translation string");
-    assert.match(emptyRes.stderr, /Empty translation string for "chat\.confirm\.rescueTitle"/);
+    assert.match(emptyRes.stderr, /Empty translation string for "chat\.confirm\.requestTitle"/);
 
     // 4. Non-string leaf value
     const nonString = original.replace(
-      /^(\s*)rescueTitle:\s*"Να σωθεί από διαγραφή;",\n/m,
-      "$1rescueTitle: 42,\n",
+      /^(\s*)requestTitle:\s*"Να προστεθεί στον server;",\n/m,
+      "$1requestTitle: 42,\n",
     );
     assert.notEqual(nonString, original, "Test fixture failed to create non-string leaf");
     const nonStringFile = path.join(tmpDir, "i18n-non-string.ts");
@@ -119,7 +119,7 @@ test("verify-i18n.mjs exits nonzero on duplicate keys, structure mismatches, emp
       encoding: "utf8",
     });
     assert.notEqual(nonStringRes.status, 0, "Expected nonzero exit on non-string leaf");
-    assert.match(nonStringRes.stderr, /Non-string leaf value for "chat\.confirm\.rescueTitle"/);
+    assert.match(nonStringRes.stderr, /Non-string leaf value for "chat\.confirm\.requestTitle"/);
 
     // 5. Missing locale declaration reports cleanly instead of crashing
     const missingCatalogFile = path.join(tmpDir, "i18n-missing-el.ts");

@@ -1589,7 +1589,7 @@ class TestPulsarrUsernameTagUniquenessAndResilience:
         assert tag_post.called is False
         assert movie_post.called is False
 
-        preferred = asyncio.run(radarr.get_or_create_user_tag("nikos"))
+        preferred = asyncio.run(radarr.get_tag_id_for_user("nikos"))
         both = asyncio.run(radarr.get_user_tag_ids("nikos"))
         assert preferred == 99
         assert both == {91, 99}
@@ -1703,7 +1703,7 @@ class TestPulsarrUsernameTagUniquenessAndResilience:
         assert not tag_post.called
 
         assert asyncio.run(radarr.get_user_tag_ids("  Nikos_Papadopoulos  ")) == {88, 89}
-        assert asyncio.run(radarr.get_or_create_user_tag("NIKOS_PAPADOPOULOS")) == 89
+        assert asyncio.run(radarr.get_tag_id_for_user("NIKOS_PAPADOPOULOS")) == 89
         assert not tag_post.called
 
     @respx.mock

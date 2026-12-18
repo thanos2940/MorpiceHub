@@ -847,3 +847,226 @@ async def test_non_retryable_4xx_records_breaker_failure_without_fallback(
     assert events[-1].kind == "error"
     assert events[-1].text == "assistant_error"
     assert breaker.failures == 1
+
+
+@respx.mock
+@pytest.mark.parametrize("status_code", [502, 504, 529])
+async def test_gateway_and_overload_status_codes_fallback_without_tripping_breaker(
+    gemini_client, monkeypatch, status_code
+):
+    """HTTP 502, 504, and 529 on the primary model fall back to gemini_fallback_model without tripping breaker."""
+    import json
+
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    breaker.reset()
+
+    route = respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(status_code, json={"error": {"message": "upstream transient"}}),
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_fb_http"}',
+                    '{"event_type":"step.delta","index":0,"delta":{"text":"Recovered after transient HTTP"}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_fb_http","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    events = await collect(
+        gemini_client,
+        user_input="hello",
+        previous_interaction_id="int_prev",
+        fallback_input_builder=lambda: "rebuilt context",
+    )
+
+    assert route.call_count == 2
+    first_body = json.loads(route.calls[0].request.content)
+    second_body = json.loads(route.calls[1].request.content)
+    assert first_body["model"] == "gemini-primary"
+    assert second_body["model"] == "gemini-fallback"
+    assert second_body["input"] == "rebuilt context"
+    assert "previous_interaction_id" not in second_body
+    assert events[-1].kind == "complete"
+    assert events[-1].result.text == "Recovered after transient HTTP"
+    assert breaker.failures == 0
+    assert breaker.state == "closed"
+
+
+@respx.mock
+@pytest.mark.parametrize("timeout_kind", ["httpx_timeout", "api_timeout"])
+async def test_timeout_errors_fallback_before_text_without_tripping_breaker(
+    gemini_client, monkeypatch, timeout_kind
+):
+    """APITimeoutError and httpx.TimeoutException before text streams fall back without tripping breaker."""
+    from google.genai import _interactions_errors as interactions_errors
+
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    breaker.reset()
+
+    if timeout_kind == "httpx_timeout":
+        route = respx.post(ENDPOINT).mock(
+            side_effect=[
+                httpx.ReadTimeout("timed out"),
+                httpx.Response(
+                    200,
+                    content=sse(
+                        '{"event_type":"interaction.created","id":"int_fb_to"}',
+                        '{"event_type":"step.delta","index":0,"delta":{"text":"Fallback after timeout"}}',
+                        '{"event_type":"interaction.completed","interaction":'
+                        '{"id":"int_fb_to","status":"completed","steps":[]}}',
+                    ),
+                    headers={"content-type": "text/event-stream"},
+                ),
+            ]
+        )
+        events = await collect(gemini_client, user_input="hello")
+        assert route.call_count == 2
+    else:
+        seen_models: list[str] = []
+
+        async def _fake_stream():
+            yield {"event_type": "interaction.created", "id": "int_fb_sdk_to"}
+            yield {"event_type": "step.delta", "index": 0, "delta": {"text": "Fallback after timeout"}}
+            yield {
+                "event_type": "interaction.completed",
+                "interaction": {"id": "int_fb_sdk_to", "status": "completed", "steps": []},
+            }
+
+        class _FakeInteractions:
+            async def create(self, **kwargs):
+                seen_models.append(kwargs["model"])
+                if len(seen_models) == 1:
+                    raise interactions_errors.APITimeoutError(
+                        request=httpx.Request("POST", ENDPOINT)
+                    )
+                return _fake_stream()
+
+        class _FakeSDK:
+            class aio:
+                interactions = _FakeInteractions()
+
+        async def _get_fake_sdk():
+            return _FakeSDK()
+
+        monkeypatch.setattr(gemini_client, "_get_sdk_client", _get_fake_sdk)
+        events = await collect(gemini_client, user_input="hello")
+        assert seen_models == ["gemini-primary", "gemini-fallback"]
+
+    assert events[-1].kind == "complete"
+    assert events[-1].result.text == "Fallback after timeout"
+    assert breaker.failures == 0
+    assert breaker.state == "closed"
+
+
+@respx.mock
+@pytest.mark.parametrize("timeout_kind", ["httpx_timeout", "api_timeout"])
+async def test_timeout_exhaustion_yields_unreachable_and_records_single_breaker_failure(
+    gemini_client, monkeypatch, timeout_kind
+):
+    """When all candidate models time out, stream yields assistant_unreachable and records 1 breaker failure."""
+    from google.genai import _interactions_errors as interactions_errors
+
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    monkeypatch.setattr(breaker, "threshold", 5)
+    breaker.reset()
+
+    if timeout_kind == "httpx_timeout":
+        route = respx.post(ENDPOINT).mock(side_effect=httpx.ReadTimeout("timed out"))
+        events = await collect(gemini_client, user_input="hello")
+        assert route.call_count == 2
+    else:
+        seen_models: list[str] = []
+
+        class _FakeInteractions:
+            async def create(self, **kwargs):
+                seen_models.append(kwargs["model"])
+                raise interactions_errors.APITimeoutError(
+                    request=httpx.Request("POST", ENDPOINT)
+                )
+
+        class _FakeSDK:
+            class aio:
+                interactions = _FakeInteractions()
+
+        async def _get_fake_sdk():
+            return _FakeSDK()
+
+        monkeypatch.setattr(gemini_client, "_get_sdk_client", _get_fake_sdk)
+        events = await collect(gemini_client, user_input="hello")
+        assert seen_models == ["gemini-primary", "gemini-fallback"]
+
+    assert events[-1].kind == "error"
+    assert events[-1].text == "assistant_unreachable"
+    assert breaker.failures == 1
+
+
+@pytest.mark.parametrize(
+    ("error_kind", "expected_code"),
+    [
+        ("httpx_timeout", "assistant_unreachable"),
+        ("api_timeout", "assistant_unreachable"),
+        ("http_502", "assistant_error"),
+        ("http_504", "assistant_error"),
+        ("http_529", "assistant_error"),
+    ],
+)
+async def test_timeout_or_gateway_error_after_text_streamed_does_not_fallback(
+    gemini_client, monkeypatch, error_kind, expected_code
+):
+    """Timeouts or 502/504/529 errors after text has started streaming must not trigger fallback."""
+    from google.genai import _interactions_errors as interactions_errors
+
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    monkeypatch.setattr(breaker, "threshold", 5)
+    breaker.reset()
+
+    seen_models: list[str] = []
+
+    def _build_exc() -> Exception:
+        req = httpx.Request("POST", ENDPOINT)
+        if error_kind == "httpx_timeout":
+            return httpx.ReadTimeout("mid-stream timeout", request=req)
+        if error_kind == "api_timeout":
+            return interactions_errors.APITimeoutError(request=req)
+        status_code = int(error_kind.split("_")[1])
+        resp = httpx.Response(status_code, request=req, json={"error": {"message": "mid-stream status"}})
+        return interactions_errors.APIStatusError("upstream error", response=resp, body=None)
+
+    async def _partial_then_fail():
+        yield {"event_type": "interaction.created", "id": "int_mid"}
+        yield {"event_type": "step.delta", "index": 0, "delta": {"text": "Partial reply"}}
+        raise _build_exc()
+
+    class _FakeInteractions:
+        async def create(self, **kwargs):
+            seen_models.append(kwargs["model"])
+            return _partial_then_fail()
+
+    class _FakeSDK:
+        class aio:
+            interactions = _FakeInteractions()
+
+    async def _get_fake_sdk():
+        return _FakeSDK()
+
+    monkeypatch.setattr(gemini_client, "_get_sdk_client", _get_fake_sdk)
+
+    events = await collect(gemini_client, user_input="hello")
+    assert seen_models == ["gemini-primary"]
+    assert [e.text for e in events if e.kind == "text"] == ["Partial reply"]
+    assert events[-1].kind == "error"
+    assert events[-1].text == expected_code
+    assert breaker.failures == 1
+

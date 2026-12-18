@@ -81,6 +81,38 @@ test("SwipeRow removes full-swipe auto-trigger and preserves a11y attributes", (
   assert.match(swipeRowSrc, /tabIndex=\{-1\}\s+aria-hidden="true"/);
 });
 
+test("SwipeRow hides idle reveal button and .group-list divider paints above opaque rows", async () => {
+  const indexCss = readSrc("index.css");
+  const dividerRule = indexCss.match(/\.group-list\s*>\s*\*\s*\+\s*\*::before\s*\{([^}]*)\}/);
+  assert.ok(dividerRule, ".group-list > * + *::before rule must exist in index.css");
+  const zIndexMatch = dividerRule[1].match(/z-index:\s*(\d+)\s*;/);
+  assert.ok(zIndexMatch && Number(zIndexMatch[1]) > 0, "grouped list divider must set a positive z-index");
+  assert.match(dividerRule[1], /pointer-events:\s*none\s*;/);
+
+  const swipeRowSrc = readSrc("components/SwipeRow.tsx");
+  assert.match(swipeRowSrc, /invisible pointer-events-none/);
+  assert.match(swipeRowSrc, /onTransitionEnd=/);
+  assert.match(swipeRowSrc, /HIDE_FALLBACK_MS\s*=\s*400/);
+
+  const { SwipeRow } = await server.ssrLoadModule("./src/components/SwipeRow.tsx");
+  const idleHtml = renderToStaticMarkup(
+    React.createElement(
+      SwipeRow,
+      {
+        actionLabel: "Delete",
+        onAction: () => {},
+        contentClassName: "flex items-center bg-surface-solid-2",
+      },
+      React.createElement("span", null, "Conversation row"),
+    ),
+  );
+  assert.match(
+    idleHtml,
+    /<button[^>]*tabindex="-1"[^>]*aria-hidden="true"[^>]*class="[^"]*bg-danger[^"]*invisible pointer-events-none[^"]*"/i,
+    "Idle SwipeRow must hide the behind-row delete button with invisible pointer-events-none while keeping a11y attributes",
+  );
+});
+
 test("Admin.tsx guards reject, blocklist_and_research, and revert_mutation with ConfirmSheet and styles Blocklist as destructive", () => {
   const adminSrc = readSrc("pages/Admin.tsx");
 

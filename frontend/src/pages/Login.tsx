@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 
-import { api, ApiError, PIN_PENDING } from "../api";
+import { api, ApiError, NetworkError, PIN_PENDING } from "../api";
 import { useAuth } from "../auth";
 import { AlertIcon, BookIcon, CheckIcon, Spinner } from "../components/Icons";
 import { BrandMark } from "../components/Layout";
@@ -20,6 +20,17 @@ export const MAX_CONSECUTIVE_SERVER_ERRORS = 3;
 
 export function isServerErrorStatus(status: number): boolean {
   return status >= 500 && status < 600;
+}
+
+export function isUnavailableLoginError(error: unknown): boolean {
+  return (
+    error instanceof NetworkError ||
+    (error instanceof ApiError && isServerErrorStatus(error.status))
+  );
+}
+
+export function classifyLoginError(error: unknown): "unavailable" | "failed" {
+  return isUnavailableLoginError(error) ? "unavailable" : "failed";
 }
 
 export default function LoginPage() {
@@ -83,8 +94,6 @@ export default function LoginPage() {
         shouldScheduleNext = true;
       } catch (error) {
         if (cancelled.current) return;
-        // A dropped connection mid-flow is not a rejected login — the Plex tab
-        // may still be open and about to be approved, so keep polling.
         if (error instanceof ApiError) {
           if (error.status === 403) {
             stopPolling();
@@ -98,13 +107,13 @@ export default function LoginPage() {
             setPhase(onCallback ? "handoff" : "failed");
             return;
           }
-          if (isServerErrorStatus(error.status)) {
-            consecutiveServerErrors += 1;
-            if (consecutiveServerErrors >= MAX_CONSECUTIVE_SERVER_ERRORS) {
-              stopPolling();
-              setPhase("unavailable");
-              return;
-            }
+        }
+        if (isUnavailableLoginError(error)) {
+          consecutiveServerErrors += 1;
+          if (consecutiveServerErrors >= MAX_CONSECUTIVE_SERVER_ERRORS) {
+            stopPolling();
+            setPhase("unavailable");
+            return;
           }
         }
         shouldScheduleNext = true;
@@ -170,8 +179,8 @@ export default function LoginPage() {
       }
       opened.opener = null;
       startPolling();
-    } catch {
-      setPhase("failed");
+    } catch (error) {
+      setPhase(classifyLoginError(error));
     }
   }, [startPolling]);
 
