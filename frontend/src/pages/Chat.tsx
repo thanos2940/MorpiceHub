@@ -590,6 +590,51 @@ export function hasContextualChatNavState(state: unknown): boolean {
   );
 }
 
+export interface ReconcileAttachedStreamResult {
+  nextAttachedStream: PlaybackSession | null;
+  nextUserDetached: boolean;
+}
+
+export function reconcileAttachedStream(
+  prev: PlaybackSession | null,
+  sessions: PlaybackSession[],
+  options: {
+    userDetached: boolean;
+    isExternalHandoff: boolean;
+  },
+): ReconcileAttachedStreamResult {
+  if (options.isExternalHandoff && prev) {
+    const match = sessions.find((s) => s.session_key === prev.session_key);
+    return {
+      nextAttachedStream: match ?? prev,
+      nextUserDetached: options.userDetached,
+    };
+  }
+
+  if (sessions.length === 0) {
+    return {
+      nextAttachedStream: null,
+      nextUserDetached: false,
+    };
+  }
+
+  const firstSession = sessions[0];
+  if (prev) {
+    const match = sessions.find((s) => s.session_key === prev.session_key);
+    if (match) {
+      return {
+        nextAttachedStream: match,
+        nextUserDetached: options.userDetached,
+      };
+    }
+  }
+
+  return {
+    nextAttachedStream: options.userDetached ? null : firstSession,
+    nextUserDetached: options.userDetached,
+  };
+}
+
 const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean }) {
   const { t, i18n } = useTranslation();
   const { user, refresh } = useAuth();
@@ -660,6 +705,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const [pendingImage, setPendingImage] = useState<PendingImage | null>(null);
   const [imageError, setImageError] = useState<string | null>(null);
   const userDetachedRef = useRef(false);
+  const externalStreamHandoffRef = useRef(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const landingScrollRef = useRef<HTMLDivElement>(null);
@@ -779,16 +825,16 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         api.downloads(opts),
       ]);
       if (signal?.aborted) return;
-      if (mineRes.status === "fulfilled" && mineRes.value.sessions?.length > 0) {
-        const sessions = mineRes.value.sessions;
-        const firstSession = sessions[0];
-        setActiveSession(firstSession);
+      if (mineRes.status === "fulfilled") {
+        const sessions = mineRes.value.sessions ?? [];
+        setActiveSession(sessions[0] ?? null);
         setAttachedStream((prev) => {
-          if (prev) {
-            const match = sessions.find((s: PlaybackSession) => s.session_key === prev.session_key);
-            return match || prev;
-          }
-          return userDetachedRef.current ? null : firstSession;
+          const { nextAttachedStream, nextUserDetached } = reconcileAttachedStream(prev, sessions, {
+            userDetached: userDetachedRef.current,
+            isExternalHandoff: externalStreamHandoffRef.current,
+          });
+          userDetachedRef.current = nextUserDetached;
+          return nextAttachedStream;
         });
       } else if (!(mineRes.status === "rejected" && isAbortError(mineRes.reason))) {
         setActiveSession(null);
@@ -1145,6 +1191,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       locationRef.current.pathname === "/" &&
       parseChatSearchParam(currentSearch).kind !== "none";
     const shouldPop = hadChatEntry && canSafelyPopChatEntry(pushedChatEntryRef.current);
+    if (externalStreamHandoffRef.current) {
+      externalStreamHandoffRef.current = false;
+      setAttachedStream(userDetachedRef.current ? null : activeSessionRef.current);
+    }
     resetChatLocal();
     if (hadChatEntry) {
       if (shouldPop) {
@@ -2046,9 +2096,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     lastHandledKeyRef.current = location.key;
 
     if (state.attachedStream) {
+      externalStreamHandoffRef.current = true;
       setAttachedStream(state.attachedStream);
       userDetachedRef.current = false;
     } else if (state.prompt || state.escalate || state.subtitleContext) {
+      externalStreamHandoffRef.current = false;
       setAttachedStream(null);
       userDetachedRef.current = false;
     }
@@ -2154,9 +2206,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   }, []);
   const handleToggleStream = useCallback(() => {
     if (attachedStreamRef.current) {
+      externalStreamHandoffRef.current = false;
       userDetachedRef.current = true;
       setAttachedStream(null);
     } else if (activeSessionRef.current) {
+      externalStreamHandoffRef.current = false;
       userDetachedRef.current = false;
       setAttachedStream(activeSessionRef.current);
     }
@@ -2369,6 +2423,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                       lang={lang}
                       onAsk={(prompt, stream) => {
                         if (stream) {
+                          externalStreamHandoffRef.current = false;
                           userDetachedRef.current = false;
                           setAttachedStream(stream);
                         }
@@ -2627,7 +2682,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
             <span className="min-w-0 truncate">
               {t("now.askingAbout")}{" "}
-              <span className="text-label-2">{attachedStream.title || "Plex"}</span>
+              <span className="text-label-2">
+                {attachedStream.title?.trim() || t("chat.attachedStream.defaultTitle")}
+              </span>
             </span>
           </p>
         )}
@@ -2792,6 +2849,8 @@ export const ChatComposer = memo(
     const placeholderText = isLanding ? t("home.placeholder") : t("chat.placeholder");
     const textareaAriaLabel = isLanding ? t("home.inputLabel") : t("chat.inputLabel");
     const iconSizeClass = isLanding ? "h-5 w-5" : "h-[19px] w-[19px]";
+    const attachedStreamTitle =
+      attachedStream?.title?.trim() || t("chat.attachedStream.defaultTitle");
 
     return (
       <ComposerAuraShell state={composerState}>
@@ -2819,12 +2878,12 @@ export const ChatComposer = memo(
               aria-pressed={Boolean(attachedStream)}
               aria-label={
                 attachedStream
-                  ? `${t("chat.attachedStream.detach")}: ${attachedStream.title || "Plex"}`
+                  ? `${t("chat.attachedStream.detach")}: ${attachedStreamTitle}`
                   : t("chat.attachedStream.attachActive")
               }
               title={
                 attachedStream
-                  ? `${t("now.askingAbout")} ${attachedStream.title || "Plex"}`
+                  ? `${t("now.askingAbout")} ${attachedStreamTitle}`
                   : t("chat.attachedStream.attachActive")
               }
               className={`relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-colors duration-300 active:scale-90 ${
