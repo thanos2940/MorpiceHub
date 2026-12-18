@@ -769,7 +769,7 @@ async def test_admin_get_server_health_omits_unconfigured_null_error_code_and_he
         },
     }
 
-    async def fake_server_health(_user, _session, *, include_activity=False):
+    async def fake_server_health(_user, *, include_activity=False):
         return {
             "services": raw_services,
             "disks": [{"path": "/media", "free_gb": 500}],
