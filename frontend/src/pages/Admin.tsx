@@ -1159,7 +1159,7 @@ export default function AdminPage() {
                       const badgeToneClass = selected
                         ? "bg-accent/20 text-accent-text"
                         : tone === "danger"
-                          ? "bg-danger/[0.15] text-danger"
+                          ? "bg-danger/[0.15] text-danger-text"
                           : tone === "warning"
                             ? "bg-warning/[0.15] text-warning"
                             : tone === "accent"
@@ -2099,18 +2099,18 @@ export default function AdminPage() {
                         {t("admin.quotasDegradedBanner")}
                       </span>
                     </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
+                    <div className="flex shrink-0 items-center gap-2">
                       <button
                         type="button"
                         onClick={() => void loadTab("quotas", true)}
-                        className="rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-colors hover:bg-warning/30"
+                        className="hit-44 rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/30 active:scale-[0.98]"
                       >
                         {t("common.retry")}
                       </button>
                       <button
                         type="button"
                         onClick={() => selectTab("integrations")}
-                        className="rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-colors hover:bg-warning/30"
+                        className="hit-44 rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/30 active:scale-[0.98]"
                       >
                         {t("admin.degradedBannerAction")}
                       </button>
@@ -2407,7 +2407,7 @@ export default function AdminPage() {
                             ? "bg-positive/[0.12] text-positive"
                             : inviteFeedback.tone === "warn"
                               ? "bg-warning/[0.12] text-warning"
-                              : "bg-danger/[0.12] text-danger"
+                              : "bg-danger/[0.12] text-danger-text"
                         }`}
                       >
                         <p>{inviteFeedback.text}</p>
@@ -2647,7 +2647,7 @@ export default function AdminPage() {
                                 className={`rounded-[10px] border px-3 py-2 text-footnote break-words ${
                                   inMaintenance
                                     ? "border-warning/25 bg-warning/[0.09] text-warning"
-                                    : "border-danger/25 bg-danger/[0.09] text-danger"
+                                    : "border-danger/25 bg-danger/[0.09] text-danger-text"
                                 }`}
                               >
                                 <p>{probeErr.message}</p>

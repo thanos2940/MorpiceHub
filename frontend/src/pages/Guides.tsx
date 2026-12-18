@@ -882,9 +882,9 @@ function InteractiveGuideViewer({
 
               {activePlatformContent.watchOut && isLast && (
                 <div className="mt-3 flex gap-3 rounded-[16px] bg-danger/[0.1] p-4 animate-fade-down">
-                  <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-danger" />
+                  <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-danger-text" />
                   <p className="text-subhead text-label">
-                    <span className="font-semibold text-danger">{t("guides.watchOut")} </span>
+                    <span className="font-semibold text-danger-text">{t("guides.watchOut")} </span>
                     <span className="text-label-2">{activePlatformContent.watchOut}</span>
                   </p>
                 </div>

@@ -2387,7 +2387,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   {(ownerReply || checkup) && (
                     <div className="flex flex-col gap-3">
                       {ownerReply && (
-                        <div className="rounded-[22px] bg-surface p-3.5 shadow-[inset_0_0_0_1px_rgb(255_255_255/0.08)] backdrop-blur-xl sm:p-4">
+                        <div className="rounded-card bg-surface p-3.5 sm:p-4">
                           <div className="flex items-start justify-between gap-3">
                             <div className="flex min-w-0 items-start gap-3">
                               <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent/[0.15] text-accent-text">
@@ -2414,7 +2414,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                                 setOwnerReply(null);
                               }}
                               aria-label={t("home.dismiss")}
-                              className="-mr-2 -mt-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-colors hover:bg-fill-2 hover:text-label"
+                              className="-mr-2 -mt-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-[transform,background-color,color] hover:bg-fill-2 hover:text-label active:scale-90"
                             >
                               <XIcon className="h-4 w-4" />
                             </button>
@@ -2423,7 +2423,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                       )}
 
                       {checkup && (
-                        <div className="rounded-[22px] bg-surface p-3.5 shadow-[inset_0_0_0_1px_rgb(255_255_255/0.08)] backdrop-blur-xl sm:p-4">
+                        <div className="rounded-card bg-surface p-3.5 sm:p-4">
                           <div className="flex items-center justify-between gap-2">
                             <div className="flex min-w-0 items-center gap-2.5">
                               <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-warning/[0.15] text-warning">
@@ -2438,7 +2438,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                                 setCheckup(null);
                               }}
                               aria-label={t("home.dismiss")}
-                              className="-mr-2 -mt-1 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-colors hover:bg-fill-2 hover:text-label"
+                              className="-mr-2 -mt-1 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-[transform,background-color,color] hover:bg-fill-2 hover:text-label active:scale-90"
                             >
                               <XIcon className="h-4 w-4" />
                             </button>
@@ -2516,7 +2516,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                         key={key}
                         type="button"
                         onClick={() => void send(prompt, stream ? (activeSession ?? undefined) : undefined)}
-                        className="min-h-[44px] min-w-[44px] whitespace-nowrap rounded-full bg-surface-2 px-3.5 py-2 text-footnote font-medium text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.12),inset_0_0_0_1px_rgb(255_255_255/0.08)] backdrop-blur-md transition-[transform,background-color] duration-500 ease-spring hover:bg-surface-3 active:scale-95 sm:px-4 sm:py-2.5 sm:text-subhead"
+                        className="min-h-[44px] min-w-[44px] whitespace-nowrap rounded-full bg-surface-2 px-3.5 py-2 text-footnote font-medium text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.12),inset_0_0_0_1px_rgb(255_255_255/0.08)] transition-[transform,background-color] duration-500 ease-spring hover:bg-surface-3 active:scale-95 sm:px-4 sm:py-2.5 sm:text-subhead"
                       >
                         {label}
                       </button>
@@ -3020,14 +3020,14 @@ function ImageAttachmentPreview({
       {error && (
         <div
           role="alert"
-          className="flex items-center justify-between gap-2 rounded-[16px] bg-danger/[0.12] px-3.5 py-2 text-footnote text-danger"
+          className="flex items-center justify-between gap-2 rounded-[16px] bg-danger/[0.12] px-3.5 py-2 text-footnote text-danger-text"
         >
           <span>{error}</span>
           <button
             type="button"
             onClick={onDismissError}
             aria-label={t("common.close")}
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-danger hover:bg-danger/[0.14]"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-danger-text hover:bg-danger/[0.14]"
           >
             <XIcon className="h-4 w-4" />
           </button>
@@ -3111,12 +3111,12 @@ function StatusCard({
   const progress = lead ? Math.max(2, Math.min(100, lead.progress)) : 0;
 
   return (
-    <div className="overflow-hidden rounded-[24px] bg-surface shadow-[inset_0_0_0_1px_rgb(255_255_255/0.08),inset_0_1px_0_rgb(255_255_255/0.1),0_24px_48px_-24px_rgb(0_0_0/0.7)] backdrop-blur-xl">
+    <div className="overflow-hidden rounded-card bg-surface">
       {session && (
         <div className="flex items-center gap-3.5 p-3.5 sm:p-4">
           <span className="relative h-[54px] w-[38px] shrink-0">
-            <span className="absolute inset-x-0.5 bottom-0 top-2 rounded-lg bg-[#c7743f] opacity-60 blur-[10px]" />
-            <span className="relative flex h-full w-full items-center justify-center rounded-lg bg-gradient-to-br from-[#5a3a2a] to-[#2a1c16] text-[#f0b58a] shadow-[inset_0_0_0_1px_rgb(255_255_255/0.1)]">
+            <span className="absolute inset-x-0.5 bottom-0 top-2 rounded-lg bg-accent-grad-to opacity-60 blur-[10px]" />
+            <span className="relative flex h-full w-full items-center justify-center rounded-lg bg-gradient-to-br from-surface-bubble to-surface-solid text-accent-grad-from shadow-[inset_0_0_0_1px_rgb(255_255_255/0.1)]">
               <PlayIcon className="h-4 w-4 fill-current [stroke-width:1.5]" />
             </span>
           </span>
