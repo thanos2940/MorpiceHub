@@ -117,6 +117,7 @@ const CARD_TABS = new Set<Tab>([
 const LIVE_TABS = new Set<Tab>(["streams", "downloads", "integrations"]);
 const LIVE_ACTIVE_POLL_MS = 10_000;
 const LIVE_IDLE_POLL_MS = 45_000;
+const OVERVIEW_POLL_MS = 60_000;
 
 function useIsDesktop(): boolean {
   const [isDesktop, setIsDesktop] = useState(() =>
@@ -390,33 +391,13 @@ export default function AdminPage() {
           setApprovalsConfigured(a.configured);
           setApprovals(a.approvals ?? []);
         } else if (targetTab === "downloads") {
-          const [dRes, ovRes] = await Promise.allSettled([
-            api.adminDownloads(opts),
-            api.adminOverview(opts),
-          ]);
+          const d = await api.adminDownloads(opts);
           if (isStale()) return;
-          if (ovRes.status === "fulfilled") {
-            setOverview(ovRes.value);
-          }
-          if (dRes.status === "fulfilled") {
-            setDownloads(dRes.value);
-          } else if (!isAbortError(dRes.reason)) {
-            throw dRes.reason;
-          }
+          setDownloads(d);
         } else if (targetTab === "streams") {
-          const [sRes, ovRes] = await Promise.allSettled([
-            api.adminSessions(opts),
-            api.adminOverview(opts),
-          ]);
+          const s = await api.adminSessions(opts);
           if (isStale()) return;
-          if (ovRes.status === "fulfilled") {
-            setOverview(ovRes.value);
-          }
-          if (sRes.status === "fulfilled") {
-            setSessionsData(sRes.value);
-          } else if (!isAbortError(sRes.reason)) {
-            throw sRes.reason;
-          }
+          setSessionsData(s);
         } else if (targetTab === "quotas") {
           const q = await api.adminQuotas(opts);
           if (isStale()) return;
@@ -505,9 +486,16 @@ export default function AdminPage() {
   const loadedTabsRef = useRef(loadedTabs);
   loadedTabsRef.current = loadedTabs;
 
-  useEffect(() => {
-    void loadOverview();
-  }, [loadOverview]);
+  const pollOverview = useCallback(
+    async (signal: AbortSignal) => {
+      await loadOverview(false, signal);
+    },
+    [loadOverview],
+  );
+
+  usePolling(pollOverview, {
+    activeMs: OVERVIEW_POLL_MS,
+  });
 
   const prevTabRef = useRef<Tab | null>(null);
   useEffect(() => {

@@ -84,7 +84,7 @@ export default function Layout({ children }: { children: ReactNode }) {
 
   const isAdmin = user?.role === "admin";
   const unseenSubtitles = useUnseenSubtitles(Boolean(user?.id), section);
-  const adminAttentionCount = useAdminAttentionCount(Boolean(user?.id) && isAdmin);
+  const adminAttentionCount = useAdminAttentionCount(Boolean(user?.id) && isAdmin, section);
   const badges: Record<string, number> = {
     "/subtitles": section === "subtitles" ? 0 : unseenSubtitles,
     "/admin": isAdmin ? adminAttentionCount : 0,
@@ -437,10 +437,11 @@ export function useUnseenSubtitles(signedIn: boolean, section: string): number {
 
 /**
  * Open escalations and pending Pulsarr approvals needing owner action.
- * Polls via `usePolling` without restarting on `section` changes and stays
- * synchronized whenever `api.adminOverview()` updates from any page.
+ * Polls via `usePolling` while away from `/admin`, pauses on `/admin` where
+ * `AdminPage` owns the 60s overview timer, and stays synchronized via cache
+ * subscription whenever `api.adminOverview()` updates from any page.
  */
-export function useAdminAttentionCount(enabled: boolean): number {
+export function useAdminAttentionCount(enabled: boolean, section = ""): number {
   const [count, setCount] = useState(() => {
     if (!enabled) return 0;
     const cached = peekApiCache<AdminOverview>("/admin/overview");
@@ -470,7 +471,7 @@ export function useAdminAttentionCount(enabled: boolean): number {
 
   usePolling(poll, {
     activeMs: BADGE_POLL_MS,
-    enabled,
+    enabled: enabled && section !== "admin",
   });
 
   return enabled ? count : 0;

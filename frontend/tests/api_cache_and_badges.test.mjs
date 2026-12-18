@@ -612,6 +612,92 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
     adminHook.unmount();
   });
 
+  it("pauses useAdminAttentionCount polling on /admin, updates from cache writes, and resumes off /admin", async () => {
+    let openEscalations = 2;
+    let pendingApprovals = 3;
+    globalThis.fetch = async (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      if (url.endsWith("/admin/overview")) {
+        return jsonResponse({
+          open_escalations: openEscalations,
+          unresolved_escalations: openEscalations,
+          pending_approvals: pendingApprovals,
+          stuck_downloads: 0,
+          active_streams: 0,
+          services: {},
+          disks: [],
+          arr_health: { radarr: [], sonarr: [] },
+        });
+      }
+      return jsonResponse({});
+    };
+
+    const adminHook = renderHook(
+      ({ enabled, section }) => layoutMod.useAdminAttentionCount(enabled, section),
+      { enabled: true, section: "admin" },
+    );
+    await flushMicrotasks();
+
+    assert.equal(
+      fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
+      0,
+      "useAdminAttentionCount(true, 'admin') must issue zero /admin/overview fetches",
+    );
+    assert.equal(adminHook.current, 0);
+
+    // Cache writes (e.g. from AdminPage's overview poller) still update the badge on /admin
+    apiMod.setApiCache("/admin/overview", {
+      open_escalations: 2,
+      unresolved_escalations: 2,
+      pending_approvals: 1,
+      stuck_downloads: 0,
+      active_streams: 0,
+      services: {},
+      disks: [],
+      arr_health: { radarr: [], sonarr: [] },
+    });
+    await flushMicrotasks();
+    assert.equal(
+      adminHook.current,
+      3,
+      "badge must reflect cache writes and not reset to zero on /admin",
+    );
+    assert.equal(
+      fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
+      0,
+      "cache write while on /admin must not trigger a Layout fetch",
+    );
+
+    // Leaving /admin while cache is still fresh (< 4s TTL) reuses cache with zero extra network calls
+    now += 1_000;
+    adminHook.rerender({ enabled: true, section: "requests" });
+    await flushMicrotasks();
+    assert.equal(
+      fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
+      0,
+      "resuming off /admin within 4s cache TTL should reuse fresh cache",
+    );
+    assert.equal(adminHook.current, 3);
+
+    // Re-entering /admin and leaving after cache TTL expires (> 4s) resumes network polling
+    adminHook.rerender({ enabled: true, section: "admin" });
+    await flushMicrotasks();
+    now += 5_000;
+    openEscalations = 4;
+    pendingApprovals = 2;
+    adminHook.rerender({ enabled: true, section: "requests" });
+    await flushMicrotasks();
+
+    assert.equal(
+      fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
+      1,
+      "leaving /admin after cache TTL expires must resume /admin/overview polling",
+    );
+    assert.equal(adminHook.current, 6);
+
+    adminHook.unmount();
+  });
+
   it("uses a 70s timeout for api.revertSharedMutation so slow Omnisub shifts do not abort early", async () => {
     const recordedDelays = [];
     const origSetTimeout = globalThis.setTimeout;
