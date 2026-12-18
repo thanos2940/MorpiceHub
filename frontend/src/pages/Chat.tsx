@@ -1822,11 +1822,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       if (!alertsLoadedOkRef.current) {
         void loadAlerts();
       }
-      const currentMessages = messagesRef.current;
+      const currentLoadError = threadLoadErrorRef.current;
       const retryId =
-        currentMessages.length === 1 &&
-        currentMessages[0].error === "conversation_load_failed"
-          ? currentMessages[0].retryOpenConversationId
+        currentLoadError && currentLoadError.kind === "load_failed"
+          ? currentLoadError.conversationId
           : undefined;
       if (retryId != null && !loadingConversationRef.current) {
         void openConversation(retryId);
