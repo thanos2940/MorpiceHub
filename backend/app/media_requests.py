@@ -13,7 +13,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from functools import lru_cache
 from typing import Any
 
@@ -394,6 +394,44 @@ class _AvailabilityIndex:
                 return self._season_complete[position][season_num]
         return self._complete[position]
 
+    def _iter_title_candidates(
+        self,
+        title: str,
+        year: int | None = None,
+        media_type: str | None = None,
+    ) -> Iterator[tuple[int, str, bool]]:
+        if not title:
+            return
+        checked: set[int] = set()
+        for word in set(_title_tokens(title)):
+            for position in self._by_word.get(word, ()):
+                if position in checked:
+                    continue
+                checked.add(position)
+                cand_title, cand_year, cand_type, cand_has_file, _ = self._rows[position]
+                if not _type_matches(media_type, cand_type):
+                    continue
+                if year and cand_year and abs(cand_year - year) > 1:
+                    continue
+                yield position, cand_title, cand_has_file
+
+    def _find_best_title_position(
+        self,
+        title: str,
+        year: int | None = None,
+        media_type: str | None = None,
+    ) -> int | None:
+        if not title:
+            return None
+        norm_query = _normalize_title(title)
+        first_match: int | None = None
+        for position, cand_title, _ in self._iter_title_candidates(title, year, media_type):
+            if _normalize_title(cand_title) == norm_query:
+                return position
+            if first_match is None and _matches_title(title, cand_title):
+                first_match = position
+        return first_match
+
     def is_complete(
         self,
         title: str,
@@ -410,26 +448,10 @@ class _AvailabilityIndex:
         if id_positions:
             return any(self._complete_for_position(pos, season) for pos in id_positions)
 
-        if not title:
+        position = self._find_best_title_position(title, year, media_type)
+        if position is None:
             return False
-        checked: set[int] = set()
-        norm_query = _normalize_title(title)
-        first_match: bool | None = None
-        for word in set(_title_tokens(title)):
-            for position in self._by_word.get(word, ()):
-                if position in checked:
-                    continue
-                checked.add(position)
-                cand_title, cand_year, cand_type, _, _ = self._rows[position]
-                if not _type_matches(media_type, cand_type):
-                    continue
-                if year and cand_year and abs(cand_year - year) > 1:
-                    continue
-                if _normalize_title(cand_title) == norm_query:
-                    return self._complete_for_position(position, season)
-                if first_match is None and _matches_title(title, cand_title):
-                    first_match = self._complete_for_position(position, season)
-        return bool(first_match)
+        return self._complete_for_position(position, season)
 
     def _match(
         self,
@@ -449,23 +471,13 @@ class _AvailabilityIndex:
                 return any(self._rows[pos][3] for pos in id_positions)
             return True
 
-        if not title:
-            return False
-        checked: set[int] = set()
-        for word in set(_title_tokens(title)):
-            for position in self._by_word.get(word, ()):
-                if position in checked:
-                    continue
-                checked.add(position)
-                candidate_title, candidate_year, candidate_type, candidate_has_file, _ = self._rows[position]
-                if require_file and not candidate_has_file:
-                    continue
-                if not _type_matches(media_type, candidate_type):
-                    continue
-                if year and candidate_year and abs(candidate_year - year) > 1:
-                    continue
-                if _matches_title(title, candidate_title):
-                    return True
+        for _, candidate_title, candidate_has_file in self._iter_title_candidates(
+            title, year, media_type
+        ):
+            if require_file and not candidate_has_file:
+                continue
+            if _matches_title(title, candidate_title):
+                return True
         return False
 
     def has(
@@ -520,27 +532,10 @@ class _AvailabilityIndex:
         if id_positions:
             return self._monitored_for_position(id_positions[0], season)
 
-        if not title:
+        position = self._find_best_title_position(title, year, media_type)
+        if position is None:
             return None
-        checked: set[int] = set()
-        first_match_monitored: bool | None = None
-        found_match = False
-        for word in set(_title_tokens(title)):
-            for position in self._by_word.get(word, ()):
-                if position in checked:
-                    continue
-                checked.add(position)
-                cand_title, cand_year, cand_type, _, _ = self._rows[position]
-                if not _type_matches(media_type, cand_type):
-                    continue
-                if year and cand_year and abs(cand_year - year) > 1:
-                    continue
-                if _normalize_title(title) == _normalize_title(cand_title):
-                    return self._monitored_for_position(position, season)
-                if _matches_title(title, cand_title) and not found_match:
-                    first_match_monitored = self._monitored_for_position(position, season)
-                    found_match = True
-        return first_match_monitored if found_match else None
+        return self._monitored_for_position(position, season)
 
     def get_metadata(
         self,
@@ -559,26 +554,10 @@ class _AvailabilityIndex:
         if id_positions:
             return dict(self._meta[id_positions[0]])
 
-        if not title:
+        position = self._find_best_title_position(title, year, media_type)
+        if position is None:
             return empty
-        checked: set[int] = set()
-        first_match: dict[str, Any] | None = None
-        norm_query = _normalize_title(title)
-        for word in set(_title_tokens(title)):
-            for position in self._by_word.get(word, ()):
-                if position in checked:
-                    continue
-                checked.add(position)
-                cand_title, cand_year, cand_type, _, _ = self._rows[position]
-                if not _type_matches(media_type, cand_type):
-                    continue
-                if year and cand_year and abs(cand_year - year) > 1:
-                    continue
-                if _normalize_title(cand_title) == norm_query:
-                    return dict(self._meta[position])
-                if first_match is None and _matches_title(title, cand_title):
-                    first_match = dict(self._meta[position])
-        return first_match or empty
+        return dict(self._meta[position])
 
     def __len__(self) -> int:
         return len(self._rows)
@@ -1123,30 +1102,34 @@ async def dispatch_arr_auto_search(
     service = "radarr" if is_movie else "sonarr"
     media_kind = "movie" if is_movie else "show"
     effective_backend = audit_backend if audit_backend is not None else resolved_type
+    client = radarr if is_movie else sonarr
+
+    if not client.configured:
+        return {"blocked_reason": "not_configured", "service": service}
+    if enforce_ownership:
+        allowed = await check_auto_search_ownership(
+            user,
+            session,
+            client=client,
+            resolved_type=media_kind,
+            title=title,
+            year=year,
+            tmdb_id=tmdb_id if is_movie else None,
+            tvdb_id=None if is_movie else tvdb_id,
+            season=None if is_movie else season,
+            plex_token=plex_token,
+            request_id=request_id,
+            rating_key=rating_key,
+        )
+        if not allowed:
+            return {"blocked_reason": "not_owner_request"}
+    if sync_watchlist and plex_token and rating_key:
+        try:
+            await plex_discover.add_to_watchlist(rating_key, plex_token)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Watchlist sync during auto-search skipped: %s", exc)
 
     if is_movie:
-        if not radarr.configured:
-            return {"blocked_reason": "not_configured", "service": service}
-        if enforce_ownership:
-            allowed = await check_auto_search_ownership(
-                user,
-                session,
-                client=radarr,
-                resolved_type="movie",
-                title=title,
-                year=year,
-                tmdb_id=tmdb_id,
-                plex_token=plex_token,
-                request_id=request_id,
-                rating_key=rating_key,
-            )
-            if not allowed:
-                return {"blocked_reason": "not_owner_request"}
-        if sync_watchlist and plex_token and rating_key:
-            try:
-                await plex_discover.add_to_watchlist(rating_key, plex_token)
-            except Exception as exc:  # noqa: BLE001
-                log.debug("Watchlist sync during auto-search skipped: %s", exc)
         res = await radarr.add_or_search_movie(
             term=title,
             tmdb_id=tmdb_id,
@@ -1156,29 +1139,6 @@ async def dispatch_arr_auto_search(
         )
         audit_ext_id = str(res.get("movie_id") or rating_key or "")
     else:
-        if not sonarr.configured:
-            return {"blocked_reason": "not_configured", "service": service}
-        if enforce_ownership:
-            allowed = await check_auto_search_ownership(
-                user,
-                session,
-                client=sonarr,
-                resolved_type="show",
-                title=title,
-                year=year,
-                tvdb_id=tvdb_id,
-                season=season,
-                plex_token=plex_token,
-                request_id=request_id,
-                rating_key=rating_key,
-            )
-            if not allowed:
-                return {"blocked_reason": "not_owner_request"}
-        if sync_watchlist and plex_token and rating_key:
-            try:
-                await plex_discover.add_to_watchlist(rating_key, plex_token)
-            except Exception as exc:  # noqa: BLE001
-                log.debug("Watchlist sync during auto-search skipped: %s", exc)
         res = await sonarr.add_or_search_series(
             term=title,
             tvdb_id=tvdb_id,
