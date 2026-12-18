@@ -1536,10 +1536,10 @@ export default function AdminPage() {
                       >
                         <div className="flex items-start justify-between gap-3">
                           <div className="min-w-0 flex-1">
-                            <h2 className="truncate text-body font-semibold text-label">
+                            <h2 className="min-w-0 whitespace-normal break-words text-body font-semibold text-label">
                               {cleanTitle}
                             </h2>
-                            <p className="mt-0.5 text-footnote text-label-2">
+                            <p className="mt-0.5 min-w-0 whitespace-normal break-words text-footnote text-label-2">
                               {[
                                 item.download_speed_human,
                                 item.eta_human !== "unknown" ? item.eta_human : null,
@@ -1549,7 +1549,7 @@ export default function AdminPage() {
                                 .join(" · ")}
                             </p>
                           </div>
-                          <span className={`tag ${item.stuck ? "tag-amber" : "tag-orange"}`}>
+                          <span className={`tag shrink-0 ${item.stuck ? "tag-amber" : "tag-orange"}`}>
                             {item.stuck ? t("status.stuck.badge") : `${item.progress}%`}
                           </span>
                         </div>
@@ -2011,14 +2011,16 @@ export default function AdminPage() {
                               </span>
                               <div className="min-w-0 flex-1">
                                 <div className="flex flex-wrap items-center gap-2">
-                                  <span className="tag tag-gray font-semibold text-label">
-                                    {session.user || t("chat.widgets.unknownUser")}
+                                  <span className="tag tag-gray min-w-0 max-w-full font-semibold text-label">
+                                    <span className="min-w-0 break-words">
+                                      {session.user || t("chat.widgets.unknownUser")}
+                                    </span>
                                   </span>
-                                  <p className="min-w-0 truncate text-body font-semibold text-label">
+                                  <p className="min-w-0 max-w-full whitespace-normal break-words text-body font-semibold text-label">
                                     {session.title || "Plex"}
                                   </p>
                                 </div>
-                                <p className="mt-0.5 truncate text-subhead text-label-2">
+                                <p className="mt-0.5 min-w-0 whitespace-normal break-words text-subhead text-label-2">
                                   {[session.player, session.product, session.location?.toUpperCase(), mbps]
                                     .filter(Boolean)
                                     .join(" · ")}
@@ -2141,8 +2143,8 @@ export default function AdminPage() {
                     return (
                       <article key={qUser.user_id} className="rounded-card bg-surface p-4 sm:p-5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex min-w-0 items-center gap-2">
-                            <h2 className="truncate text-body font-semibold text-label">
+                          <div className="flex min-w-0 flex-wrap items-center gap-2">
+                            <h2 className="min-w-0 max-w-full whitespace-normal break-words text-body font-semibold text-label">
                               {qUser.username}
                             </h2>
                             {qUser.role === "admin" && (
@@ -2283,15 +2285,20 @@ export default function AdminPage() {
               ) : (
                 <ul className="group-list">
                   {requests.map((item) => (
-                    <li key={item.id} className="row">
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate text-body text-label">{item.title}</p>
-                        <p className="truncate text-footnote text-label-2">
+                    <li
+                      key={item.id}
+                      className="row flex-col items-start gap-2 py-3 sm:flex-row sm:items-center sm:gap-3 sm:py-2.5"
+                    >
+                      <div className="w-full min-w-0 flex-1 sm:w-auto">
+                        <p className="min-w-0 whitespace-normal break-words text-body text-label">
+                          {item.title}
+                        </p>
+                        <p className="min-w-0 whitespace-normal break-words text-footnote text-label-2">
                           {item.user} · {formatDateTime(item.created_at, lang)}
                         </p>
                       </div>
                       <span
-                        className={`tag ${
+                        className={`tag shrink-0 ${
                           item.result === "submitted" || item.result === "completed"
                             ? "tag-green"
                             : item.result === "cancelled"
@@ -2453,15 +2460,20 @@ export default function AdminPage() {
 
                 <ul className="group-list">
                   {users.map((item) => (
-                    <li key={item.id} className="row flex-wrap justify-between gap-3 py-3">
+                    <li
+                      key={item.id}
+                      className="row flex-col items-stretch justify-between gap-3 py-3 sm:flex-row sm:items-center"
+                    >
                       <div className="min-w-0 flex-1">
-                        <p className="flex min-w-0 items-center gap-2 text-body text-label">
-                          <span className="truncate font-medium">{item.username}</span>
+                        <p className="flex min-w-0 flex-wrap items-center gap-2 text-body text-label">
+                          <span className="min-w-0 max-w-full whitespace-normal break-words font-medium">
+                            {item.username}
+                          </span>
                           {item.role === "admin" && (
                             <span className="tag tag-orange">{t("account.owner")}</span>
                           )}
                         </p>
-                        <p className="truncate text-footnote text-label-2">
+                        <p className="min-w-0 whitespace-normal break-words text-footnote text-label-2">
                           {t("admin.lastSeen")}: {formatDateOnly(item.last_seen_at, lang)}
                         </p>
                         <div className="mt-2 flex flex-wrap gap-1">
@@ -2495,7 +2507,7 @@ export default function AdminPage() {
                         </div>
                       </div>
 
-                      <div className="flex shrink-0 items-center gap-2.5">
+                      <div className="flex min-h-[44px] shrink-0 items-center justify-between gap-2.5 sm:min-h-0 sm:justify-end">
                         <span className="text-footnote text-label-2">
                           {t("admin.ops.canRequestLabel")}
                         </span>
@@ -2843,14 +2855,16 @@ const EscalationCard = memo(function EscalationCard({
   return (
     <article className="rounded-card bg-surface p-4 sm:p-5">
       <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <p className="truncate text-body font-semibold text-label">{item.user}</p>
-          <p className="text-footnote text-label-2">
+        <div className="min-w-0 flex-1">
+          <p className="min-w-0 whitespace-normal break-words text-body font-semibold text-label">
+            {item.user}
+          </p>
+          <p className="min-w-0 whitespace-normal break-words text-footnote text-label-2">
             {formatDateTime(item.created_at, lang)}
           </p>
         </div>
         <span
-          className={`tag ${
+          className={`tag shrink-0 ${
             item.status === "open"
               ? "tag-amber"
               : item.status === "resolved"

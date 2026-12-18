@@ -155,3 +155,68 @@ test("i18n.ts includes EN and EL labels for all admin groups and Server & Stream
     assert.ok(i18n.includes(token), `i18n.ts must contain ${token}`);
   }
 });
+
+test("Admin.tsx stacks Users and Requests rows on mobile and wraps metadata lines without truncating", () => {
+  const admin = readSrc("pages/Admin.tsx");
+  const indexCss = readSrc("index.css");
+
+  // Users rows stack vertically below sm and wrap username/badge + last-seen metadata.
+  assert.match(
+    admin,
+    /className="row flex-col items-stretch justify-between gap-3 py-3 sm:flex-row sm:items-center"/,
+    "Users rows must stack vertically below sm and return to horizontal alignment at sm:",
+  );
+  assert.match(
+    admin,
+    /className="flex min-w-0 flex-wrap items-center gap-2 text-body text-label"[\s\S]*?whitespace-normal break-words font-medium">\s*\{item\.username\}/,
+    "Users username/badge header must wrap and allow unbroken usernames to break cleanly",
+  );
+  assert.match(
+    admin,
+    /className="min-w-0 whitespace-normal break-words text-footnote text-label-2">\s*\{t\("admin\.lastSeen"\)\}/,
+    "Users last-seen date must wrap instead of truncating",
+  );
+
+  // Requests rows stack vertically below sm and wrap title + user/timestamp metadata.
+  assert.match(
+    admin,
+    /className="row flex-col items-start gap-2 py-3 sm:flex-row sm:items-center sm:gap-3 sm:py-2\.5"/,
+    "Requests rows must stack vertically below sm and align horizontally at sm:",
+  );
+  assert.match(
+    admin,
+    /whitespace-normal break-words text-body text-label">\s*\{item\.title\}[\s\S]*?whitespace-normal break-words text-footnote text-label-2">\s*\{item\.user\}/,
+    "Requests title and user/timestamp metadata must wrap instead of truncating",
+  );
+
+  // Streams active session title and telemetry wrap cleanly.
+  assert.match(
+    admin,
+    /whitespace-normal break-words text-body font-semibold text-label">\s*\{session\.title \|\| "Plex"\}[\s\S]*?whitespace-normal break-words text-subhead text-label-2">\s*\{\[session\.player, session\.product/,
+    "Streams session title and joined telemetry line must wrap instead of truncating",
+  );
+
+  // Downloads, Quotas, and Escalations headers wrap instead of truncating.
+  assert.match(
+    admin,
+    /whitespace-normal break-words text-body font-semibold text-label">\s*\{cleanTitle\}/,
+    "Downloads title must wrap instead of truncating",
+  );
+  assert.match(
+    admin,
+    /whitespace-normal break-words text-body font-semibold text-label">\s*\{qUser\.username\}/,
+    "Quotas username must wrap instead of truncating",
+  );
+  assert.match(
+    admin,
+    /whitespace-normal break-words text-body font-semibold text-label">\s*\{item\.user\}/,
+    "Escalations username must wrap instead of truncating",
+  );
+
+  // Shared .row utility in index.css remains intact for non-Admin screens.
+  assert.match(
+    indexCss,
+    /\.row\s*\{\s*@apply flex min-h-\[52px\] w-full items-center gap-3 px-4 py-2\.5 text-left;\s*\}/,
+    "Shared .row utility in index.css must remain intact",
+  );
+});
