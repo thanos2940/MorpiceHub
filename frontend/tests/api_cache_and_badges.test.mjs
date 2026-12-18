@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { after, before, beforeEach, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 
 // ---------------------------------------------------------------------------
@@ -640,5 +644,93 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
     } finally {
       globalThis.setTimeout = origSetTimeout;
     }
+  });
+});
+
+describe("Mobile Profile tab badge decoupling and CountBadge rendering", () => {
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const layoutSource = fs.readFileSync(
+    path.resolve(__dirname, "../src/components/Layout.tsx"),
+    "utf8",
+  );
+
+  it("renders Profile tab CountBadge outside .tab-icon with optically aligned 20px Avatar", () => {
+    const profileTabMatch = layoutSource.match(
+      /<NavLink\s+to="\/account"[\s\S]*?aria-current=\{accountActive \? "page" : undefined\}\s*>([\s\S]*?)<\/NavLink>/,
+    );
+    assert.ok(profileTabMatch, "mobile Profile NavLink must exist in Layout.tsx");
+    const profileTabMarkup = profileTabMatch[1];
+
+    const iconSlotMatch = profileTabMarkup.match(
+      /<span className="relative">([\s\S]*?)<\/span>\s*<span className="tab-label">/,
+    );
+    assert.ok(iconSlotMatch, "Profile tab must wrap its icon slot in a neutral relative span");
+    const iconSlotMarkup = iconSlotMatch[1];
+
+    const tabIconMatch = iconSlotMarkup.match(
+      /<span className="tab-icon[^"]*">([\s\S]*?)<\/span>/,
+    );
+    assert.ok(tabIconMatch, "Profile tab must apply .tab-icon to an inner wrapper span");
+    assert.doesNotMatch(
+      tabIconMatch[1],
+      /<CountBadge\b/,
+      "CountBadge must not be rendered inside the scaling .tab-icon wrapper",
+    );
+    assert.match(
+      tabIconMatch[1],
+      /<Avatar[\s\S]*?size=\{20\}[\s\S]*?ring-\[1\.5px\] !ring-accent-text/,
+      "Profile Avatar inside .tab-icon must use size={20} and ring-[1.5px] !ring-accent-text when active",
+    );
+
+    const afterTabIcon = iconSlotMarkup.slice(
+      iconSlotMarkup.indexOf(tabIconMatch[0]) + tabIconMatch[0].length,
+    );
+    assert.match(
+      afterTabIcon,
+      /<CountBadge[\s\S]*?count=\{adminAttentionCount\}[\s\S]*?label=\{t\("admin\.tabBadge", \{ count: adminAttentionCount \}\)\}[\s\S]*?compact[\s\S]*?className="absolute -right-2 -top-1"/,
+      "Profile CountBadge must sit as a compact sibling outside .tab-icon at -right-2 -top-1 with localized admin.tabBadge label",
+    );
+  });
+
+  it("preserves role=status, localized aria-label, 9+ truncation, and compact vs default CountBadge styling", () => {
+    const compactSingle = renderToStaticMarkup(
+      React.createElement(layoutMod.CountBadge, {
+        count: 4,
+        label: "4 items needing attention",
+        compact: true,
+        className: "absolute -right-2 -top-1",
+      }),
+    );
+    assert.match(compactSingle, /role="status"/);
+    assert.match(compactSingle, /aria-label="4 items needing attention"/);
+    assert.match(compactSingle, />4<\/span>/);
+    assert.match(compactSingle, /\bh-4\b/);
+    assert.match(compactSingle, /\bmin-w-\[16px\]/);
+    assert.match(compactSingle, /\btext-\[10px\]/);
+    assert.match(compactSingle, /shadow-\[0_0_0_1\.5px_var\(--color-surface-pill\)\]/);
+    assert.doesNotMatch(compactSingle, /rgb\(23_21_20\)/);
+
+    const compactOverflow = renderToStaticMarkup(
+      React.createElement(layoutMod.CountBadge, {
+        count: 14,
+        label: "14 εκκρεμότητες διαχείρισης",
+        compact: true,
+      }),
+    );
+    assert.match(compactOverflow, /role="status"/);
+    assert.match(compactOverflow, /aria-label="14 εκκρεμότητες διαχείρισης"/);
+    assert.match(compactOverflow, />9\+<\/span>/);
+
+    const desktopDefault = renderToStaticMarkup(
+      React.createElement(layoutMod.CountBadge, {
+        count: 9,
+        label: "9 items needing attention",
+      }),
+    );
+    assert.match(desktopDefault, />9<\/span>/);
+    assert.match(desktopDefault, /\bh-\[18px\]/);
+    assert.match(desktopDefault, /\bmin-w-\[18px\]/);
+    assert.match(desktopDefault, /\btext-\[11px\]/);
+    assert.match(desktopDefault, /shadow-\[0_0_0_2px_var\(--color-surface-pill\)\]/);
   });
 });
