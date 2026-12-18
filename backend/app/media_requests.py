@@ -1,9 +1,10 @@
 """Shared media request domain logic.
 
 Single source of truth for media title matching, server availability lookups,
-non-admin re-search guardrails, Radarr/Sonarr auto-search dispatch, and Plex
-Watchlist submission/removal. Both the REST router (`app.routers.requests`) and
-the AI concierge (`app.agent.handlers`) delegate to this module as thin adapters.
+non-admin re-search guardrails, Radarr/Sonarr auto-search dispatch, Plex
+Watchlist submission/removal, and upcoming/recent calendar aggregation. Both
+the REST router (`app.routers.requests`) and the AI concierge
+(`app.agent.handlers`) delegate to this module as thin adapters.
 """
 
 from __future__ import annotations
@@ -1428,4 +1429,114 @@ async def remove_watchlist_request(
         "ok": True,
         "rating_key": rating_key,
         "quota": limit_summary,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Upcoming & recently added calendar aggregation
+# ---------------------------------------------------------------------------
+
+
+def _normalize_radarr_calendar_item(item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "title": item.get("title"),
+        "year": item.get("year"),
+        "media_type": "movie",
+        "tmdb_id": item.get("tmdbId"),
+        "poster": _arr_poster(item),
+        "release_date": (
+            item.get("digitalRelease") or item.get("physicalRelease") or item.get("inCinemas")
+        ),
+        "has_file": bool(item.get("hasFile")),
+        "monitored": bool(item.get("monitored")),
+    }
+
+
+def _normalize_sonarr_calendar_item(
+    item: dict[str, Any],
+    *,
+    missing_title_fallback: str | None = "Unknown",
+) -> dict[str, Any]:
+    series = item.get("series") or {}
+    ep_title = item.get("title")
+    title = series.get("title") or ep_title
+    if not title and missing_title_fallback is not None:
+        title = missing_title_fallback
+    return {
+        "title": title,
+        "episode_title": ep_title,
+        "season": item.get("seasonNumber"),
+        "episode": item.get("episodeNumber"),
+        "year": series.get("year"),
+        "media_type": "show",
+        "tvdb_id": series.get("tvdbId"),
+        "poster": _arr_poster(series),
+        "release_date": item.get("airDateUtc") or item.get("airDate"),
+        "has_file": bool(item.get("hasFile")),
+        "monitored": bool(item.get("monitored")),
+    }
+
+
+def _upcoming_sort_key(entry: dict[str, Any]) -> str:
+    return str(entry.get("release_date") or "9999-99-99")
+
+
+async def fetch_upcoming_and_recent(
+    *,
+    days: int = 14,
+    limit: int = 12,
+    include_recent: bool = True,
+    include_upcoming: bool = True,
+    missing_title_fallback: str | None = "Unknown",
+) -> dict[str, Any]:
+    """Concurrently fetch Plex recently added items and Radarr/Sonarr calendar releases."""
+    recent_res, radarr_res, sonarr_res = await asyncio.gather(
+        plex.get_recently_added(limit=limit) if (include_recent and plex.configured) else empty_list(),
+        radarr.get_calendar(days=days) if (include_upcoming and radarr.configured) else empty_list(),
+        sonarr.get_calendar(days=days) if (include_upcoming and sonarr.configured) else empty_list(),
+        return_exceptions=True,
+    )
+
+    degraded: dict[str, str] = {}
+    recently_added: list[dict[str, Any]] = []
+    if include_recent:
+        if isinstance(recent_res, list):
+            recently_added = recent_res
+        elif isinstance(recent_res, Exception):
+            sanitized = sanitize_error_message(recent_res)
+            log.warning("Plex recently added failed: %s", sanitized)
+            degraded["plex"] = sanitized
+
+    movies_upcoming: list[dict[str, Any]] = []
+    shows_upcoming: list[dict[str, Any]] = []
+    if include_upcoming:
+        if isinstance(radarr_res, list):
+            movies_upcoming = [
+                _normalize_radarr_calendar_item(item)
+                for item in radarr_res
+                if isinstance(item, dict)
+            ]
+        elif isinstance(radarr_res, Exception):
+            sanitized = sanitize_error_message(radarr_res)
+            log.warning("Radarr calendar failed: %s", sanitized)
+            degraded["radarr"] = sanitized
+
+        if isinstance(sonarr_res, list):
+            shows_upcoming = [
+                _normalize_sonarr_calendar_item(item, missing_title_fallback=missing_title_fallback)
+                for item in sonarr_res
+                if isinstance(item, dict)
+            ]
+        elif isinstance(sonarr_res, Exception):
+            sanitized = sanitize_error_message(sonarr_res)
+            log.warning("Sonarr calendar failed: %s", sanitized)
+            degraded["sonarr"] = sanitized
+
+    upcoming = sorted([*movies_upcoming, *shows_upcoming], key=_upcoming_sort_key)
+    return {
+        "recently_added": recently_added,
+        "upcoming": upcoming,
+        "movies_upcoming": movies_upcoming,
+        "shows_upcoming": shows_upcoming,
+        "degraded": degraded,
     }
