@@ -3,6 +3,13 @@ export interface StreamingMarkdownBlocks {
   tail: string;
 }
 
+export interface StreamingMarkdownBlockState extends StreamingMarkdownBlocks {
+  /** The full source string from the previous split. */
+  source: string;
+  /** Character offset in `source` where the active tail begins. */
+  tailStart: number;
+}
+
 type BlockKind = "none" | "ul" | "ol" | "indented" | "other";
 
 interface FenceState {
@@ -87,23 +94,40 @@ function couldContinueBlock(kind: BlockKind, nextLine: string, isLastLine: boole
   return false;
 }
 
-/**
- * Splits a streaming Markdown string into immutable completed top-level blocks
- * and one mutable tail block.
- *
- * Blocks are only finalized when separated by at least one blank line followed
- * by a non-blank line that cannot continue the preceding construct (fenced code
- * block, loose/nested list, or indented code block). Multi-line constructs such
- * as fenced code blocks, lists, blockquotes, and GFM tables remain intact in
- * the active tail block until closed.
- */
-export function splitStreamingMarkdownBlocks(source: string): StreamingMarkdownBlocks {
-  if (!source) {
-    return { completed: [], tail: "" };
+function splitLinesWithOffsets(segment: string): { lines: string[]; lineStarts: number[] | null } {
+  if (!segment.includes("\r")) {
+    return { lines: segment.split("\n"), lineStarts: null };
+  }
+  const lines: string[] = [];
+  const lineStarts: number[] = [];
+  let start = 0;
+  const n = segment.length;
+  for (let i = 0; i < n; i += 1) {
+    const ch = segment.charCodeAt(i);
+    if (ch === 13 || ch === 10) {
+      lines.push(segment.slice(start, i));
+      lineStarts.push(start);
+      if (ch === 13 && i + 1 < n && segment.charCodeAt(i + 1) === 10) {
+        i += 1;
+      }
+      start = i + 1;
+    }
+  }
+  lines.push(segment.slice(start));
+  lineStarts.push(start);
+  return { lines, lineStarts };
+}
+
+function splitSegment(segment: string): {
+  completed: string[];
+  tail: string;
+  tailStart: number;
+} {
+  if (!segment) {
+    return { completed: [], tail: "", tailStart: 0 };
   }
 
-  const normalized = source.includes("\r") ? source.replace(/\r\n?/g, "\n") : source;
-  const lines = normalized.split("\n");
+  const { lines, lineStarts } = splitLinesWithOffsets(segment);
   const completed: string[] = [];
 
   let blockStart = 0;
@@ -157,6 +181,80 @@ export function splitStreamingMarkdownBlocks(source: string): StreamingMarkdownB
     }
   }
 
-  const tail = lines.slice(blockStart).join("\n");
+  let tailStart = 0;
+  if (blockStart > 0) {
+    if (lineStarts) {
+      tailStart = lineStarts[blockStart];
+    } else {
+      for (let k = 0; k < blockStart; k += 1) {
+        tailStart += lines[k].length + 1;
+      }
+    }
+  }
+
+  const tail = blockStart === 0 && !lineStarts ? segment : lines.slice(blockStart).join("\n");
+  return { completed, tail, tailStart };
+}
+
+/**
+ * Splits a streaming Markdown string into immutable completed top-level blocks
+ * and one mutable tail block.
+ *
+ * Blocks are only finalized when separated by at least one blank line followed
+ * by a non-blank line that cannot continue the preceding construct (fenced code
+ * block, loose/nested list, or indented code block). Multi-line constructs such
+ * as fenced code blocks, lists, blockquotes, and GFM tables remain intact in
+ * the active tail block until closed.
+ */
+export function splitStreamingMarkdownBlocks(source: string): StreamingMarkdownBlocks {
+  const { completed, tail } = splitSegment(source);
   return { completed, tail };
+}
+
+/**
+ * Incremental variant of `splitStreamingMarkdownBlocks` that caches finalized
+ * top-level block prefixes across append-only streaming updates, scanning only
+ * the active tail from `prev.tailStart`.
+ */
+export function splitStreamingMarkdownBlocksIncremental(
+  source: string,
+  prev: StreamingMarkdownBlockState | null,
+): StreamingMarkdownBlockState {
+  if (!source) {
+    return { source: "", completed: [], tail: "", tailStart: 0 };
+  }
+
+  if (prev && source === prev.source) {
+    return prev;
+  }
+
+  if (prev && source.length >= prev.source.length && source.startsWith(prev.source)) {
+    const segment = prev.tailStart > 0 ? source.slice(prev.tailStart) : source;
+    const local = splitSegment(segment);
+    if (local.completed.length === 0) {
+      return {
+        source,
+        completed: prev.completed,
+        tail: local.tail,
+        tailStart: prev.tailStart + local.tailStart,
+      };
+    }
+    return {
+      source,
+      completed:
+        prev.completed.length > 0
+          ? prev.completed.concat(local.completed)
+          : local.completed,
+      tail: local.tail,
+      tailStart: prev.tailStart + local.tailStart,
+    };
+  }
+
+  const full = splitSegment(source);
+  return {
+    source,
+    completed: full.completed,
+    tail: full.tail,
+    tailStart: full.tailStart,
+  };
 }

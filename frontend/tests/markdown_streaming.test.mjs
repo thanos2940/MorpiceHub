@@ -11,9 +11,8 @@ const server = await createServer({
   appType: "custom",
   logLevel: "silent",
 });
-const { splitStreamingMarkdownBlocks } = await server.ssrLoadModule(
-  "./src/utils/markdownBlocks.ts",
-);
+const { splitStreamingMarkdownBlocks, splitStreamingMarkdownBlocksIncremental } =
+  await server.ssrLoadModule("./src/utils/markdownBlocks.ts");
 const { default: Markdown } = await server.ssrLoadModule("./src/components/Markdown.tsx");
 test.after(() => server.close());
 
@@ -214,6 +213,50 @@ test("splitStreamingMarkdownBlocks keeps completed blocks strictly immutable dur
     prevCompleted = completed;
   }
   assert.ok(prevCompleted.length >= 8, `Expected multiple completed blocks, got ${prevCompleted.length}`);
+});
+
+test("splitStreamingMarkdownBlocksIncremental matches full split and reuses finalized prefixes", () => {
+  const doc = buildRealisticMarkdown(2400);
+  const chunkSize = 19;
+  let state = null;
+  let reusedCompletedArrayCount = 0;
+
+  for (let end = chunkSize; end <= doc.length; end += chunkSize) {
+    const slice = doc.slice(0, end);
+    const prevCompleted = state?.completed ?? null;
+    state = splitStreamingMarkdownBlocksIncremental(slice, state);
+    const expected = splitStreamingMarkdownBlocks(slice);
+
+    assert.deepEqual(state.completed, expected.completed, `completed mismatch at offset ${end}`);
+    assert.equal(state.tail, expected.tail, `tail mismatch at offset ${end}`);
+    if (prevCompleted && state.completed === prevCompleted) {
+      reusedCompletedArrayCount += 1;
+    }
+    if (state.completed.length > 0) {
+      assert.ok(state.tailStart > 0, `expected positive tailStart after finalized blocks at ${end}`);
+    }
+  }
+
+  assert.ok(
+    reusedCompletedArrayCount > 50,
+    `Expected finalized prefix array reuse across tail-only updates, got ${reusedCompletedArrayCount}`,
+  );
+
+  // CRLF and split \r + \n across chunk boundaries match full split exactly.
+  const crlfDoc = "Para 1\r\n\r\n- Item 1\r\n\r\n- Item 2\r\n\r\nFinal tail";
+  let crlfState = null;
+  for (let end = 1; end <= crlfDoc.length; end += 1) {
+    const slice = crlfDoc.slice(0, end);
+    crlfState = splitStreamingMarkdownBlocksIncremental(slice, crlfState);
+    const expected = splitStreamingMarkdownBlocks(slice);
+    assert.deepEqual(crlfState.completed, expected.completed, `CRLF completed mismatch at ${end}`);
+    assert.equal(crlfState.tail, expected.tail, `CRLF tail mismatch at ${end}`);
+  }
+
+  // Non-append replacement falls back cleanly.
+  const replaced = splitStreamingMarkdownBlocksIncremental("Fresh start\n\nSecond block", state);
+  assert.deepEqual(replaced.completed, ["Fresh start"]);
+  assert.equal(replaced.tail, "Second block");
 });
 
 test("Markdown preserves direct-child .prose-hub.prose-chat DOM, cross-block reference links, and safe link attributes", () => {

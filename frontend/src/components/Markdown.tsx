@@ -1,7 +1,19 @@
-import { Fragment, memo, useMemo, type ReactNode } from "react";
+import {
+  Fragment,
+  memo,
+  startTransition,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { useNavigate, type NavigateFunction } from "react-router-dom";
 import { Lexer, type Token, type Tokens } from "marked";
-import { splitStreamingMarkdownBlocks } from "../utils/markdownBlocks";
+import {
+  splitStreamingMarkdownBlocksIncremental,
+  type StreamingMarkdownBlockState,
+} from "../utils/markdownBlocks";
 
 const MARKED_OPTIONS = { gfm: true, breaks: false } as const;
 
@@ -445,25 +457,57 @@ function Markdown({
   animate?: boolean;
 }) {
   const navigate = useNavigate();
+  const blockStateRef = useRef<StreamingMarkdownBlockState | null>(null);
 
-  const blocks = useMemo(
-    () => (streaming ? splitStreamingMarkdownBlocks(children) : null),
-    [streaming, children],
-  );
+  // Defer the post-settle swap from streaming blocks to full-document Markdown
+  // inside a non-blocking transition so settling never stalls user input.
+  const [renderStreaming, setRenderStreaming] = useState(streaming);
+  const [renderAnimate, setRenderAnimate] = useState(animate);
+
+  useEffect(() => {
+    if (streaming) {
+      setRenderStreaming(true);
+      setRenderAnimate(animate);
+      return;
+    }
+    if (renderStreaming || renderAnimate) {
+      startTransition(() => {
+        setRenderStreaming(false);
+        setRenderAnimate(false);
+      });
+    } else {
+      blockStateRef.current = null;
+    }
+  }, [streaming, animate, renderStreaming, renderAnimate]);
+
+  const effectiveStreaming = streaming || renderStreaming;
+  const effectiveAnimate = streaming ? animate : renderAnimate;
+
+  const blocks = useMemo(() => {
+    if (!effectiveStreaming) return null;
+    const next = splitStreamingMarkdownBlocksIncremental(children, blockStateRef.current);
+    blockStateRef.current = next;
+    return next;
+  }, [effectiveStreaming, children]);
 
   if (blocks) {
-    const reveal = animate ? " prose-reveal" : "";
+    const reveal = effectiveAnimate ? " prose-reveal" : "";
     return (
       <div className={`prose-hub${compact ? " prose-chat" : ""}${reveal}`}>
         {blocks.completed.map((block, index) => (
-          <MarkdownBlock key={index} content={block} navigate={navigate} animate={animate} />
+          <MarkdownBlock
+            key={index}
+            content={block}
+            navigate={navigate}
+            animate={effectiveAnimate}
+          />
         ))}
         {blocks.tail && (
           <MarkdownBlock
             key={blocks.completed.length}
             content={blocks.tail}
             navigate={navigate}
-            animate={animate}
+            animate={effectiveAnimate}
           />
         )}
       </div>

@@ -1012,17 +1012,31 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => {
+    let resizeRaf: number | null = null;
+    const flushPin = () => {
+      resizeRaf = null;
       if (!activeRef.current || messagesRef.current.length === 0) return;
       if (scrollFollowRef.current.autoFollow) {
         scrollFollowRef.current = pinToBottomState(scrollFollowRef.current, pinScrollToBottom(el));
       }
+    };
+    const ro = new ResizeObserver(() => {
+      if (!activeRef.current || messagesRef.current.length === 0) return;
+      if (!scrollFollowRef.current.autoFollow) return;
+      if (resizeRaf !== null) return;
+      resizeRaf = requestAnimationFrame(flushPin);
     });
     ro.observe(el);
     // Also follow the thread content itself: a smoothly revealed reply keeps
     // growing for a moment after the last streamed chunk.
     if (el.firstElementChild) ro.observe(el.firstElementChild);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      if (resizeRaf !== null) {
+        cancelAnimationFrame(resizeRaf);
+        resizeRaf = null;
+      }
+    };
   }, []);
 
   // Keep the newest message in view as tokens stream in without fighting the
