@@ -338,6 +338,8 @@ export default function RequestsPage() {
     () => cachedSubtitles?.requests ?? [],
   );
 
+  const lastRequestsPayloadRef = useRef<unknown>(cachedRequests ?? null);
+
   useEffect(() => {
     const unsubReq = subscribeApiCache<{
       requests: UserRequestItem[];
@@ -345,7 +347,11 @@ export default function RequestsPage() {
       degraded?: Record<string, string>;
       has_more?: boolean;
     }>("/requests/me", (data) => {
-      if (!data) return;
+      if (!data) {
+        lastRequestsPayloadRef.current = null;
+        return;
+      }
+      lastRequestsPayloadRef.current = data;
       setRequests(mergeRequestPages(data.requests, olderRequestsRef.current));
       setQuota(data.quota ?? null);
       setRequestsDegraded(data.degraded ?? {});
@@ -353,6 +359,9 @@ export default function RequestsPage() {
         setHasMore(Boolean(data.has_more));
         nextOffsetRef.current = REQUESTS_PAGE_SIZE;
       }
+      const pendingKey = pendingWatchlistDeleteRef.current?.ratingKey;
+      setRemovedWatchlistKeys(pendingKey ? { [pendingKey]: true } : {});
+      setLoadFailed(false);
       setLoading(false);
     });
     const unsubLeaving = subscribeApiCache<{
@@ -423,8 +432,12 @@ export default function RequestsPage() {
     const force = forceOrSignal === true;
     const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
     try {
-      const res = await api.myRequests(force || signal ? { force, signal } : undefined);
+      const res = await api.myRequests(
+        force ? { force: true } : signal ? { signal, revalidate: "await" } : undefined,
+      );
       if (signal?.aborted) return;
+      if (lastRequestsPayloadRef.current === res) return;
+      lastRequestsPayloadRef.current = res;
       setRequests(mergeRequestPages(res.requests, olderRequestsRef.current));
       setQuota(res.quota ?? null);
       setRequestsDegraded(res.degraded ?? {});
@@ -437,6 +450,7 @@ export default function RequestsPage() {
       setLoadFailed(false);
     } catch (err) {
       if (isAbortError(err)) return;
+      lastRequestsPayloadRef.current = null;
       console.warn("Could not fetch user requests:", err);
       // Otherwise a failed load looks exactly like "you have no requests".
       setLoadFailed(true);

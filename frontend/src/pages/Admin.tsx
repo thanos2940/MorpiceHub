@@ -351,7 +351,13 @@ export default function AdminPage() {
   const tabReqIdRef = useRef(0);
 
   const loadTab = useCallback(
-    async (targetTab: Tab, force = false, signal?: AbortSignal, silent = false) => {
+    async (
+      targetTab: Tab,
+      force = false,
+      signal?: AbortSignal,
+      silent = false,
+      revalidate?: GetRequestOptions["revalidate"],
+    ) => {
       tabAbortRef.current?.abort();
       const controller = new AbortController();
       tabAbortRef.current = controller;
@@ -366,9 +372,11 @@ export default function AdminPage() {
         }
       }
 
-      const opts: GetRequestOptions = force
-        ? { force: true, signal: controller.signal }
-        : { signal: controller.signal };
+      const opts: GetRequestOptions = {
+        ...(force ? { force: true } : {}),
+        signal: controller.signal,
+        ...(revalidate ? { revalidate } : {}),
+      };
       const isStale = () => reqId !== tabReqIdRef.current || controller.signal.aborted;
 
       if (!silent) {
@@ -456,7 +464,10 @@ export default function AdminPage() {
             );
           }
         } else if (targetTab === "integrations") {
-          const i = await api.integrations(force, controller.signal);
+          const i = await api.integrations(force, {
+            signal: controller.signal,
+            ...(revalidate ? { revalidate } : {}),
+          });
           if (isStale()) return;
           setIntegrations(i);
         }
@@ -533,7 +544,7 @@ export default function AdminPage() {
     async (signal: AbortSignal) => {
       const current = tabRef.current;
       if (!LIVE_TABS.has(current)) return;
-      await loadTab(current, false, signal, loadedTabsRef.current.has(current));
+      await loadTab(current, false, signal, loadedTabsRef.current.has(current), "await");
     },
     [loadTab],
   );

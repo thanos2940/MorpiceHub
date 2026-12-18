@@ -216,6 +216,77 @@ try {
   assert(src.includes("handleLoadOlder"), "Requests.tsx must wire handleLoadOlder");
   console.log("✓ Pagination merge deduplication and Load older wiring passed");
 
+  // 5. Network-first revalidate: "await" + single state update per stale-window poll tick
+  assert(
+    fetchMyReqBody.includes('revalidate: "await"'),
+    "fetchMyRequests must pass revalidate: 'await' when called with a poll AbortSignal",
+  );
+  assert(
+    fetchMyReqBody.includes("lastRequestsPayloadRef.current === res"),
+    "fetchMyRequests must skip duplicate state updates already applied by subscribeApiCache",
+  );
+
+  const apiMod = await server.ssrLoadModule("./src/api.ts");
+  apiMod.clearApiCache();
+  const realDateNow = Date.now;
+  const realFetch = globalThis.fetch;
+  let now = 1_700_000_000_000;
+  Date.now = () => now;
+  let tickVersion = 0;
+  globalThis.fetch = async () => {
+    tickVersion += 1;
+    return {
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      async json() {
+        return { requests: [{ id: String(tickVersion), status: "downloading" }] };
+      },
+    };
+  };
+
+  try {
+    let stateUpdateCount = 0;
+    let lastPayload = null;
+    let latestRequests = [];
+    const applyRequests = (data) => {
+      if (lastPayload === data) return;
+      lastPayload = data;
+      stateUpdateCount += 1;
+      latestRequests = data.requests;
+    };
+
+    const unsub = apiMod.subscribeApiCache("/requests/me", (data) => {
+      if (!data) {
+        lastPayload = null;
+        return;
+      }
+      applyRequests(data);
+    });
+
+    // Tick 1 (cold)
+    const c1 = new AbortController();
+    const r1 = await apiMod.api.myRequests({ signal: c1.signal, revalidate: "await" });
+    if (!c1.signal.aborted) applyRequests(r1);
+    assert.strictEqual(stateUpdateCount, 1, "cold poll tick must trigger exactly 1 state update");
+    assert.strictEqual(latestRequests[0].id, "1");
+
+    // Tick 2 (10s later -> stale window > 4s TTL, < 120s staleMs)
+    now += 10_000;
+    const c2 = new AbortController();
+    const r2 = await apiMod.api.myRequests({ signal: c2.signal, revalidate: "await" });
+    if (!c2.signal.aborted) applyRequests(r2);
+    assert.strictEqual(stateUpdateCount, 2, "stale-window poll tick must trigger exactly 1 state update (not 2)");
+    assert.strictEqual(latestRequests[0].id, "2", "stale-window poll tick must apply tick 2 payload immediately");
+
+    unsub();
+  } finally {
+    Date.now = realDateNow;
+    globalThis.fetch = realFetch;
+    apiMod.clearApiCache();
+  }
+  console.log("✓ Stale-window revalidate: 'await' and single-render deduplication passed");
+
   console.log("\nALL REGRESSION CHECKS PASSED!");
 } finally {
   await server.close();
