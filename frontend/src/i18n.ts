@@ -3,6 +3,37 @@ import { initReactI18next } from "react-i18next";
 
 const DEFAULT_OWNER = "Thanos";
 
+export const LOCALE_STORAGE_KEY = "morpice_locale";
+export type SupportedLocale = "el" | "en";
+
+export function readStoredLocale(): SupportedLocale {
+  try {
+    if (typeof localStorage === "undefined") return "el";
+    const stored = localStorage.getItem(LOCALE_STORAGE_KEY);
+    if (stored === "en" || stored === "el") return stored;
+    return "el";
+  } catch {
+    return "el";
+  }
+}
+
+export function persistLocale(lng?: string): void {
+  const normalized: SupportedLocale | null =
+    lng === "en" || lng?.startsWith("en-")
+      ? "en"
+      : lng === "el" || lng?.startsWith("el-")
+        ? "el"
+        : null;
+  if (!normalized) return;
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(LOCALE_STORAGE_KEY, normalized);
+    }
+  } catch {
+    // Private mode or blocked storage — fall back to in-memory locale only.
+  }
+}
+
 const META_DESCRIPTION = {
   el: "Ο κόμβος του Plex server σου — κάνε ερωτήσεις, ζήτησε ταινίες και σειρές, βρες βοήθεια.",
   en: "Your Plex server's hub — ask questions, request content, find help.",
@@ -52,6 +83,7 @@ export const en = {
     member: "Plex member",
     owner: "Server owner",
     language: "Language",
+    languageSyncFailed: "Changed on this device, but couldn't save to your account right now.",
     ownerTools: "Owner tools",
     serverStatus: "Server status",
     serverStatusSub: "Streams, load and downloads",
@@ -103,6 +135,8 @@ export const en = {
     test: "Send a test notification",
     testSent: "Sent — it should arrive in a moment.",
     failed: "Couldn't turn notifications on. Try again.",
+    disableFailed: "Couldn't turn notifications off. Try again.",
+    testFailed: "Couldn't send a test notification. Try again.",
     promptTitle: "Want a heads-up when it's ready?",
     promptBody: "You'll get a notification the moment it lands on Plex.",
     promptSubsBody: "You'll get a notification when the subtitles are ready.",
@@ -136,10 +170,11 @@ export const en = {
     iosStep1After: "in Safari's toolbar.",
     iosStep2Before: "Choose",
     iosStep2Action: "Add to Home Screen",
-    chromeStep1Before: "Open Chrome's",
-    chromeStep1After: "menu (top right).",
-    chromeStep2Before: "Choose",
-    chromeStep2Action: "Install app",
+    browserStep1: "Open your browser's menu or address bar options.",
+    browserStep2Before: "Choose",
+    browserStep2Action: "Install app",
+    browserStep2Or: "or",
+    browserStep2AltAction: "Add to Home Screen",
     bannerTitle: "Add it to your Home Screen",
     bannerSub: "Opens like an app",
     bannerHow: "How",
@@ -1308,6 +1343,7 @@ export const el: typeof en = {
     member: "Μέλος Plex",
     owner: "Ιδιοκτήτης server",
     language: "Γλώσσα",
+    languageSyncFailed: "Άλλαξε σε αυτή τη συσκευή, αλλά δεν αποθηκεύτηκε στον λογαριασμό σου αυτή τη στιγμή.",
     ownerTools: "Εργαλεία ιδιοκτήτη",
     serverStatus: "Κατάσταση server",
     serverStatusSub: "Streams, φόρτος και λήψεις",
@@ -1359,6 +1395,8 @@ export const el: typeof en = {
     test: "Στείλε δοκιμαστική ειδοποίηση",
     testSent: "Στάλθηκε — θα φτάσει σε λίγο.",
     failed: "Δεν ενεργοποιήθηκαν οι ειδοποιήσεις. Δοκίμασε ξανά.",
+    disableFailed: "Δεν απενεργοποιήθηκαν οι ειδοποιήσεις. Δοκίμασε ξανά.",
+    testFailed: "Δεν στάλθηκε η δοκιμαστική ειδοποίηση. Δοκίμασε ξανά.",
     promptTitle: "Να σε ειδοποιήσω όταν είναι έτοιμο;",
     promptBody: "Θα λάβεις ειδοποίηση μόλις μπει στο Plex.",
     promptSubsBody: "Θα λάβεις ειδοποίηση μόλις είναι έτοιμοι οι υπότιτλοι.",
@@ -1392,10 +1430,11 @@ export const el: typeof en = {
     iosStep1After: "στη μπάρα του Safari.",
     iosStep2Before: "Επίλεξε",
     iosStep2Action: "Προσθήκη στην οθόνη αφετηρίας",
-    chromeStep1Before: "Άνοιξε το μενού",
-    chromeStep1After: "του Chrome (πάνω δεξιά).",
-    chromeStep2Before: "Επίλεξε",
-    chromeStep2Action: "Εγκατάσταση εφαρμογής",
+    browserStep1: "Άνοιξε το μενού του browser ή τις επιλογές στη γραμμή διευθύνσεων.",
+    browserStep2Before: "Επίλεξε",
+    browserStep2Action: "Εγκατάσταση εφαρμογής",
+    browserStep2Or: "ή",
+    browserStep2AltAction: "Προσθήκη στην αρχική οθόνη",
     bannerTitle: "Βάλ' το στην αρχική οθόνη",
     bannerSub: "Ανοίγει σαν εφαρμογή",
     bannerHow: "Πώς;",
@@ -2555,11 +2594,14 @@ declare module "i18next" {
   }
 }
 
-i18n.on("languageChanged", syncDocumentLang);
+i18n.on("languageChanged", (lng) => {
+  syncDocumentLang(lng);
+  persistLocale(lng);
+});
 
 void i18n.use(initReactI18next).init({
   resources: { en: { translation: en }, el: { translation: el } },
-  lng: "el",
+  lng: readStoredLocale(),
   fallbackLng: "en",
   interpolation: {
     escapeValue: false,

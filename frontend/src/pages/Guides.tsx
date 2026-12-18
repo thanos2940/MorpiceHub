@@ -427,7 +427,7 @@ function GuestActions({
   setLocale,
 }: {
   lang: GuideLang;
-  setLocale: (l: string) => Promise<void> | void;
+  setLocale: (l: string) => Promise<unknown> | void;
 }) {
   const { t } = useTranslation();
   return (
