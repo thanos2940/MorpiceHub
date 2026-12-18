@@ -898,3 +898,148 @@ def test_delete_conversation_revokes_live_pending_tokens(as_viewer, viewer: User
         loop_module.pending.consume(tok1)
         loop_module.pending.consume(tok2)
 
+
+@pytest.mark.asyncio
+async def test_non_retryable_confirm_failure_queues_failed_delta_for_next_turn(
+    as_viewer, viewer: User, db: Session, monkeypatch
+):
+    """Non-retryable confirmation failures queue a failed delta with kind and outcome for Gemini."""
+    viewer.locale = "en"
+    db.add(viewer)
+    db.commit()
+
+    conv = Conversation(
+        user_id=viewer.id or 1,
+        title="Failed Confirm Deltas",
+        gemini_interaction_id="int_prev",
+    )
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+
+    # 1. Early terminal failure: unauthorized admin_* action
+    admin_tok = loop_module.pending.add(
+        viewer.id or 1,
+        conv.id or 0,
+        {"kind": "admin_invite_plex_user", "email": "friend@example.com"},
+    )
+    resp_admin = as_viewer.post("/api/chat/confirm", json={"token": admin_tok})
+    assert resp_admin.status_code == 200
+    body_admin = resp_admin.json()
+    assert body_admin["ok"] is False
+    assert body_admin["retryable"] is False
+    assert "_confirmation_kind" not in body_admin
+
+    # 2. Early terminal failure: unavailable handler
+    unavail_tok = loop_module.pending.add(
+        viewer.id or 1,
+        conv.id or 0,
+        {"kind": "legacy_removed_action"},
+    )
+    resp_unavail = as_viewer.post("/api/chat/confirm", json={"token": unavail_tok})
+    assert resp_unavail.status_code == 200
+    body_unavail = resp_unavail.json()
+    assert body_unavail["ok"] is False
+    assert body_unavail["retryable"] is False
+    assert "_confirmation_kind" not in body_unavail
+
+    # 3. Handler-returned non-retryable failure
+    async def terminal_handler(_ctx, _arg):
+        return {
+            "ok": False,
+            "retryable": False,
+            "message": "Already processed elsewhere.",
+        }
+
+    monkeypatch.setitem(loop_module.EXECUTE_HANDLERS, "contact_owner", terminal_handler)
+    handler_tok = loop_module.pending.add(
+        viewer.id or 1,
+        conv.id or 0,
+        {"kind": "contact_owner", "summary": "Duplicate report"},
+    )
+    resp_handler = as_viewer.post("/api/chat/confirm", json={"token": handler_tok})
+    assert resp_handler.status_code == 200
+    body_handler = resp_handler.json()
+    assert body_handler["ok"] is False
+    assert body_handler["retryable"] is False
+    assert "_confirmation_kind" not in body_handler
+
+    db.expire_all()
+    reloaded = db.get(Conversation, conv.id)
+    assert reloaded is not None
+    deltas = loop_module.load_pending_confirmation_deltas(reloaded)
+    assert len(deltas) == 3
+    assert deltas[0]["status"] == "failed"
+    assert deltas[0]["kind"] == "admin_invite_plex_user"
+    assert "Admin privileges" in deltas[0]["outcome"]
+    assert deltas[1]["status"] == "failed"
+    assert deltas[1]["kind"] == "legacy_removed_action"
+    assert "no longer available" in deltas[1]["outcome"]
+    assert deltas[2]["status"] == "failed"
+    assert deltas[2]["kind"] == "contact_owner"
+    assert deltas[2]["outcome"] == "Already processed elsewhere."
+
+    # Verify the queued failure deltas reach the next Gemini turn and clear afterwards.
+    seen_inputs: list[str] = []
+
+    async def fake_stream(*, user_input, previous_interaction_id=None, **_kwargs):
+        seen_inputs.append(str(user_input))
+        yield Event(kind="text", text="Understood, those actions could not run.")
+        yield Event(
+            kind="complete",
+            result=InteractionResult(
+                interaction_id="int_next",
+                status="completed",
+                text="Understood, those actions could not run.",
+            ),
+        )
+
+    monkeypatch.setattr(loop_module.gemini, "stream", fake_stream)
+    ctx = ToolContext(user=viewer, session=db, conversation_id=reloaded.id)
+    events = [ev async for ev in loop_module.run_turn(ctx, reloaded, "What happened?")]
+    assert events[-1]["type"] == "done"
+
+    assert len(seen_inputs) == 1
+    assert "[Recent Confirmation Outcomes]" in seen_inputs[0]
+    assert "failed (admin_invite_plex_user): Admin privileges" in seen_inputs[0]
+    assert "failed (legacy_removed_action): That action is no longer available." in seen_inputs[0]
+    assert "failed (contact_owner): Already processed elsewhere." in seen_inputs[0]
+
+    db.expire_all()
+    final_conv = db.get(Conversation, conv.id)
+    assert final_conv is not None
+    assert final_conv.pending_deltas_json is None
+
+
+def test_confirm_expired_or_missing_conversation_skips_delta_writes_cleanly(
+    as_viewer, viewer: User, db: Session
+):
+    """Expired tokens and tokens without a valid conversation skip delta writes without errors."""
+    conv = Conversation(user_id=viewer.id or 1, title="Untouched")
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+
+    # Expired / unknown token
+    resp_expired = as_viewer.post("/api/chat/confirm", json={"token": "expired-token"})
+    assert resp_expired.status_code == 200
+    assert resp_expired.json()["ok"] is False
+    assert resp_expired.json()["retryable"] is False
+
+    # Non-retryable failure with no conversation_id (None)
+    tok_no_conv = loop_module.pending.add(
+        viewer.id or 1,
+        None,  # type: ignore[arg-type]
+        {"kind": "admin_invite_plex_user", "email": "x@example.com"},
+    )
+    resp_no_conv = as_viewer.post("/api/chat/confirm", json={"token": tok_no_conv})
+    assert resp_no_conv.status_code == 200
+    assert resp_no_conv.json()["ok"] is False
+    assert resp_no_conv.json()["retryable"] is False
+
+    db.expire_all()
+    untouched = db.get(Conversation, conv.id)
+    assert untouched is not None
+    assert untouched.pending_deltas_json is None
+
+

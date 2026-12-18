@@ -1419,7 +1419,7 @@ async def execute_confirmation(
 
     if isinstance(kind, str) and kind.startswith("admin_") and ctx.user.role != Role.ADMIN:
         pending.consume(token)
-        return {
+        result: dict[str, Any] = {
             "ok": False,
             "retryable": False,
             "conversation_id": conversation_id,
@@ -1429,11 +1429,14 @@ async def execute_confirmation(
                 else "Admin privileges are required for this action."
             ),
         }
+        if isinstance(kind, str) and kind:
+            result["_confirmation_kind"] = kind
+        return result
 
     handler = EXECUTE_HANDLERS.get(kind)
     if handler is None:
         pending.consume(token)
-        return {
+        result = {
             "ok": False,
             "retryable": False,
             "conversation_id": conversation_id,
@@ -1443,6 +1446,9 @@ async def execute_confirmation(
                 else "That action is no longer available."
             ),
         }
+        if isinstance(kind, str) and kind:
+            result["_confirmation_kind"] = kind
+        return result
 
     argument: Any = payload
     if kind == "request_media":
@@ -1471,6 +1477,15 @@ async def execute_confirmation(
             }
         argument = selected
 
+    bound_conversation_id: int | None = None
+    if conversation_id is not None and ctx.user.id is not None:
+        with ctx.db_session() as db_session:
+            conversation = db_session.get(Conversation, conversation_id)
+            if conversation is not None and conversation.user_id == ctx.user.id:
+                bound_conversation_id = conversation.id
+
+    previous_conversation_id = ctx.conversation_id
+    ctx.conversation_id = bound_conversation_id
     try:
         result = await handler(ctx, argument)
     except Exception:  # a failed action must stay retryable
@@ -1486,6 +1501,8 @@ async def execute_confirmation(
                 else "Something went wrong. Please try again."
             ),
         }
+    finally:
+        ctx.conversation_id = previous_conversation_id
 
     if result.get("ok"):
         pending.consume(token)
