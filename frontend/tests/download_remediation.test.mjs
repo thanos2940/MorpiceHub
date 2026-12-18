@@ -417,7 +417,7 @@ describe("download remediation deduplication guards", () => {
   it("ensures only useDownloadRemediation.ts calls api.remediateDownload", () => {
     const callers = listFiles(srcRoot)
       .filter((file) => fs.readFileSync(file, "utf8").includes("api.remediateDownload"))
-      .map((file) => path.relative(srcRoot, file));
+      .map((file) => path.relative(srcRoot, file).replace(/\\/g, "/"));
 
     assert.deepEqual(callers, ["hooks/useDownloadRemediation.ts"]);
   });

@@ -43,7 +43,16 @@ test("Custom widgets expose required ARIA roles and keyboard navigation", () => 
   const admin = readSrc("pages/Admin.tsx");
   assert.match(admin, /role="tablist"[\s\S]*?aria-label=/, "Admin switcher must use role=tablist with aria-label");
   assert.match(admin, /role="tab"[\s\S]*?aria-selected=\{selected\}[\s\S]*?aria-controls=\{`admin-panel-\$\{key\}`\}/, "Admin tabs must expose role=tab, aria-selected, and aria-controls");
-  assert.match(admin, /role="tabpanel"[\s\S]*?id=\{`admin-panel-\$\{tab\}`\}[\s\S]*?aria-labelledby=\{`admin-tab-\$\{tab\}`\}/, "Admin content must use role=tabpanel linked to active tab");
+  assert.match(
+    admin,
+    /if \(isDesktop\)\s*\{[\s\S]*?<div[\s\S]*?role="tabpanel"[\s\S]*?id=\{`admin-panel-\$\{tab\}`\}[\s\S]*?aria-labelledby=\{`admin-tab-\$\{tab\}`\}/,
+    "Desktop Admin content must use role=tabpanel linked to active tab",
+  );
+  assert.match(
+    admin,
+    /<section\s+id=\{`admin-panel-\$\{tab\}`\}\s+aria-labelledby=\{`admin-tab-\$\{tab\}`\}/,
+    "Mobile Admin content must render a named <section> landmark without role=tabpanel",
+  );
   for (const key of ["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp", "Home", "End"]) {
     assert.ok(admin.includes(`"${key}"`), `Admin tablist must handle ${key}`);
   }
@@ -112,6 +121,10 @@ test("Status indicators pair non-color icons with localized screen-reader text i
     "Πρόοδος υποτίτλων για {{title}}",
     "Admin sections",
     "Ενότητες διαχείρισης",
+    "{{count}} item needs attention in other sections",
+    "{{count}} items need attention in other sections",
+    "{{count}} εκκρεμότητα σε άλλες ενότητες",
+    "{{count}} εκκρεμότητες σε άλλες ενότητες",
     "Not linked",
     "Μη συνδεδεμένο",
   ]) {
@@ -239,12 +252,12 @@ test("Toast Undo button and OfflineBanner Retry button meet 44px touch target fl
   assert.ok(undoBtnMatch, "Toast.tsx must render the Undo button");
   assert.match(
     undoBtnMatch[0],
-    /\b(?:min-h-11|min-h-\[44px\])\b/,
-    "Toast Undo button must use min-h-11 (44px) to match the close button without clipping",
+    /(?:\bmin-h-11\b|\bmin-h-\[44px\])/,
+    "Toast Undo button must use a 44px minimum height to match the close button without clipping",
   );
   assert.doesNotMatch(
     undoBtnMatch[0],
-    /\bmin-h-\[36px\]\b/,
+    /\bmin-h-\[36px\]/,
     "Toast Undo button must not regress to min-h-[36px]",
   );
 
@@ -253,7 +266,7 @@ test("Toast Undo button and OfflineBanner Retry button meet 44px touch target fl
   assert.ok(retryBtnMatch, "OfflineBanner.tsx must render the Retry button");
   assert.match(
     retryBtnMatch[0],
-    /\b(?:hit-44|min-h-11|min-h-\[44px\])\b/,
+    /(?:\bhit-44\b|\bmin-h-11\b|\bmin-h-\[44px\])/,
     "OfflineBanner Retry button must include hit-44 or 44px min-height",
   );
 });

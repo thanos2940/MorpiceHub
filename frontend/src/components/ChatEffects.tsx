@@ -123,73 +123,271 @@ function prefersReducedMotion(): boolean {
   );
 }
 
+export const CHAT_DOTS_FRAME_INTERVAL_MS = 33;
+
+export interface ChatStageDotsControllerEnv {
+  reducedMotion?: boolean;
+  palette?: readonly Rgb[];
+  getDevicePixelRatio?: () => number;
+  now?: () => number;
+  requestAnimationFrame?: (cb: FrameRequestCallback) => number;
+  cancelAnimationFrame?: (id: number) => void;
+  ResizeObserverCtor?: typeof ResizeObserver | null;
+  addWindowResizeListener?: (cb: () => void) => () => void;
+  addVisibilityListener?: (cb: () => void) => () => void;
+  isDocumentHidden?: () => boolean;
+}
+
+export interface ChatStageDotsController {
+  update: (next: { phase: ChatStagePhase; active: boolean }) => void;
+  destroy: () => void;
+}
+
+/**
+ * Drives the `ChatStageDots` canvas outside React so dimensions stay cached via
+ * `ResizeObserver`, frames are throttled to 30fps, and the rAF loop pauses when
+ * the tab is hidden or the stage is settling.
+ */
+export function createChatStageDotsController(
+  canvas: Pick<HTMLCanvasElement, "clientWidth" | "clientHeight" | "width" | "height" | "getContext">,
+  initial: { phase: ChatStagePhase; active: boolean },
+  env: ChatStageDotsControllerEnv = {},
+): ChatStageDotsController | null {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+
+  const reduced = env.reducedMotion ?? prefersReducedMotion();
+  const palette = env.palette ?? readDotPalette(canvas as unknown as Element);
+  const getDpr = env.getDevicePixelRatio ?? (() => (typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1));
+  const nowFn = env.now ?? (() => performance.now());
+  const rafFn = env.requestAnimationFrame ?? ((cb) => requestAnimationFrame(cb));
+  const cancelRafFn = env.cancelAnimationFrame ?? ((id) => cancelAnimationFrame(id));
+  const isHidden =
+    env.isDocumentHidden ?? (() => typeof document !== "undefined" && Boolean(document.hidden));
+
+  const start = nowFn();
+  let phase = initial.phase;
+  let active = initial.active;
+  let level = 0;
+  let raf = 0;
+  let lastDraw = -Infinity;
+  let width = 0;
+  let height = 0;
+  let dpr = 1;
+  let destroyed = false;
+
+  const shouldAnimate = () =>
+    !destroyed && !reduced && active && phase !== "settling" && phase !== "idle" && !isHidden();
+
+  const applySize = (nextW: number, nextH: number): boolean => {
+    const w = Math.max(0, Math.round(nextW));
+    const h = Math.max(0, Math.round(nextH));
+    const nextDpr = Math.min(2, getDpr());
+    let resized = false;
+    width = w;
+    height = h;
+    dpr = nextDpr;
+    if (w > 0 && h > 0) {
+      const pw = Math.round(w * nextDpr);
+      const ph = Math.round(h * nextDpr);
+      if (canvas.width !== pw || canvas.height !== ph) {
+        canvas.width = pw;
+        canvas.height = ph;
+        resized = true;
+      }
+    }
+    return resized;
+  };
+
+  const syncFromDom = (): boolean => applySize(canvas.clientWidth, canvas.clientHeight);
+
+  const draw = (now: number) => {
+    if (!width || !height) return;
+    const target = DOT_LEVELS[phase];
+    level = reduced ? target : level + (target - level) * 0.07;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    const wide = width >= 640;
+    drawChatDots(ctx, width, height, reduced ? 4 : (now - start) / 1000, level, {
+      pitch: wide ? 11 : 10,
+      maxRadius: wide ? 2.1 : 1.9,
+      palette,
+    });
+  };
+
+  const stopLoop = () => {
+    if (raf !== 0) {
+      cancelRafFn(raf);
+      raf = 0;
+    }
+  };
+
+  const loop = (now: number) => {
+    raf = 0;
+    if (!shouldAnimate()) return;
+    if (now - lastDraw >= CHAT_DOTS_FRAME_INTERVAL_MS) {
+      lastDraw = now;
+      draw(now);
+    }
+    raf = rafFn(loop);
+  };
+
+  const startLoop = (drawImmediately = false) => {
+    if (!shouldAnimate()) return;
+    if (drawImmediately && width > 0 && height > 0) {
+      const now = nowFn();
+      lastDraw = now;
+      draw(now);
+    }
+    if (raf === 0) {
+      raf = rafFn(loop);
+    }
+  };
+
+  const handleSizeChange = (nextW: number, nextH: number) => {
+    if (destroyed) return;
+    const resized = applySize(nextW, nextH);
+    if (!resized || width <= 0 || height <= 0) return;
+    if (reduced) {
+      if (active) draw(nowFn());
+    } else if (shouldAnimate()) {
+      const now = nowFn();
+      lastDraw = now;
+      draw(now);
+    }
+  };
+
+  // Initial mount size read.
+  syncFromDom();
+
+  const ResizeObserverImpl =
+    env.ResizeObserverCtor !== undefined
+      ? env.ResizeObserverCtor
+      : typeof ResizeObserver !== "undefined"
+        ? ResizeObserver
+        : null;
+
+  let observer: ResizeObserver | null = null;
+  let removeWindowResize: (() => void) | null = null;
+  if (ResizeObserverImpl) {
+    observer = new ResizeObserverImpl((entries) => {
+      const entry = entries[entries.length - 1];
+      if (entry?.contentRect) {
+        handleSizeChange(entry.contentRect.width, entry.contentRect.height);
+      } else {
+        handleSizeChange(canvas.clientWidth, canvas.clientHeight);
+      }
+    });
+    observer.observe(canvas as unknown as Element);
+  } else {
+    const onResize = () => handleSizeChange(canvas.clientWidth, canvas.clientHeight);
+    if (env.addWindowResizeListener) {
+      removeWindowResize = env.addWindowResizeListener(onResize);
+    } else if (typeof window !== "undefined") {
+      window.addEventListener("resize", onResize);
+      removeWindowResize = () => window.removeEventListener("resize", onResize);
+    }
+  }
+
+  const onVisibilityChange = () => {
+    if (destroyed) return;
+    if (isHidden()) {
+      stopLoop();
+      return;
+    }
+    if (reduced) {
+      if (active) {
+        syncFromDom();
+        draw(nowFn());
+      }
+      return;
+    }
+    if (shouldAnimate()) {
+      syncFromDom();
+      startLoop(true);
+    }
+  };
+
+  let removeVisibility: (() => void) | null = null;
+  if (env.addVisibilityListener) {
+    removeVisibility = env.addVisibilityListener(onVisibilityChange);
+  } else if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    removeVisibility = () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }
+
+  if (reduced) {
+    if (active && !isHidden()) draw(start);
+  } else {
+    startLoop(false);
+  }
+
+  return {
+    update(next) {
+      if (destroyed) return;
+      const wasActive = active;
+      const prevPhase = phase;
+      phase = next.phase;
+      active = next.active;
+
+      if (reduced) {
+        if (active && !isHidden()) {
+          if (!wasActive || width === 0 || height === 0) syncFromDom();
+          draw(nowFn());
+        }
+        return;
+      }
+
+      if (!shouldAnimate()) {
+        stopLoop();
+        return;
+      }
+
+      const resumingFromHidden = !wasActive && active;
+      const resumingFromSettling = prevPhase === "settling" && phase !== "settling";
+      if (resumingFromHidden || width === 0 || height === 0) {
+        syncFromDom();
+      }
+      if (resumingFromHidden || resumingFromSettling || raf === 0) {
+        lastDraw = -Infinity;
+        startLoop(resumingFromHidden);
+      }
+    },
+    destroy() {
+      destroyed = true;
+      stopLoop();
+      observer?.disconnect();
+      removeWindowResize?.();
+      removeVisibility?.();
+    },
+  };
+}
+
 /**
  * Gemini-style halftone dots over the horizon glow, drawn on one canvas. The
  * field grows with the glow while thinking, dims while answering and fades
  * with the stage. Under reduced motion it is drawn once per phase, still.
  */
-export function ChatStageDots({ phase }: { phase: ChatStagePhase }) {
+export function ChatStageDots({ phase, active = true }: { phase: ChatStagePhase; active?: boolean }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const phaseRef = useRef(phase);
-  phaseRef.current = phase;
-  const redrawRef = useRef<(() => void) | null>(null);
+  const controllerRef = useRef<ChatStageDotsController | null>(null);
+  const initialRef = useRef({ phase, active });
+  initialRef.current = { phase, active };
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    const ctx = canvas?.getContext("2d");
-    if (!canvas || !ctx) return;
-    const reduced = prefersReducedMotion();
-    const palette = readDotPalette(canvas);
-    const start = performance.now();
-    let level = 0;
-    let raf = 0;
-    let frame = 0;
-
-    const draw = (now: number) => {
-      const width = canvas.clientWidth;
-      const height = canvas.clientHeight;
-      // The chat pane stays mounted (hidden) under other tabs.
-      if (!width || !height) return;
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
-      const pw = Math.round(width * dpr);
-      const ph = Math.round(height * dpr);
-      if (canvas.width !== pw || canvas.height !== ph) {
-        canvas.width = pw;
-        canvas.height = ph;
-      }
-      const target = DOT_LEVELS[phaseRef.current];
-      level = reduced ? target : level + (target - level) * 0.035;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, width, height);
-      const wide = width >= 640;
-      drawChatDots(ctx, width, height, reduced ? 4 : (now - start) / 1000, level, {
-        pitch: wide ? 8 : 7,
-        maxRadius: wide ? 1.9 : 1.7,
-        palette,
-      });
+    if (!canvas) return;
+    const controller = createChatStageDotsController(canvas, initialRef.current);
+    controllerRef.current = controller;
+    return () => {
+      controller?.destroy();
+      controllerRef.current = null;
     };
-
-    if (reduced) {
-      redrawRef.current = () => draw(performance.now());
-      draw(start);
-      return () => {
-        redrawRef.current = null;
-      };
-    }
-
-    const loop = (now: number) => {
-      frame += 1;
-      // Very wide screens draw at half rate: the motion is slow enough.
-      if (canvas.clientWidth * canvas.clientHeight < 420_000 || frame % 2 === 0) draw(now);
-      raf = requestAnimationFrame(loop);
-    };
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
   }, []);
 
   useEffect(() => {
-    redrawRef.current?.();
-  }, [phase]);
+    controllerRef.current?.update({ phase, active });
+  }, [phase, active]);
 
   return <canvas ref={canvasRef} className="chat-stage-dots" aria-hidden="true" />;
 }
@@ -209,7 +407,15 @@ export function ChatStageDots({ phase }: { phase: ChatStagePhase }) {
  * The parent must establish a stacking context (`isolate`) so the stage's
  * `z-index: -1` paints above the parent background but below its content.
  */
-export function ChatStage({ phase, invokeKey }: { phase: ChatStagePhase; invokeKey: number }) {
+export function ChatStage({
+  phase,
+  invokeKey,
+  active = true,
+}: {
+  phase: ChatStagePhase;
+  invokeKey: number;
+  active?: boolean;
+}) {
   if (phase === "idle") return null;
   return (
     <div className="chat-stage" data-phase={phase} aria-hidden="true">
@@ -225,7 +431,7 @@ export function ChatStage({ phase, invokeKey }: { phase: ChatStagePhase; invokeK
           <span className="chat-stage-grain" />
         </div>
       </div>
-      <ChatStageDots phase={phase} />
+      <ChatStageDots phase={phase} active={active} />
     </div>
   );
 }

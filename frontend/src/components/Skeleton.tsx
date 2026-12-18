@@ -6,28 +6,6 @@ import { useTranslation } from "react-i18next";
  * a skeleton says "this is where your list will be", and nothing jumps when
  * the data lands.
  */
-export function CardSkeleton({ count = 3 }: { count?: number }) {
-  const { t } = useTranslation();
-  return (
-    <div
-      role="status"
-      aria-label={t("common.loading")}
-      className="grid grid-cols-1 gap-3 md:grid-cols-2"
-    >
-      {Array.from({ length: count }, (_, i) => (
-        <div key={i} className="flex gap-3.5 rounded-card bg-surface p-4">
-          <div className="skeleton h-24 w-16 shrink-0 rounded-[10px]" />
-          <div className="min-w-0 flex-1 space-y-2.5 pt-1">
-            <div className="skeleton h-4 w-3/4" />
-            <div className="skeleton h-3.5 w-1/2" />
-            <div className="skeleton h-6 w-20 rounded-full" />
-          </div>
-        </div>
-      ))}
-    </div>
-  );
-}
-
 export function RowsSkeleton({ count = 4 }: { count?: number }) {
   const { t } = useTranslation();
   return (

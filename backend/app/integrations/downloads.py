@@ -502,6 +502,23 @@ def _telemetry(
     return payload
 
 
+def _merge_torrents_by_hash(*batches: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge torrent summary lists into a fresh list, deduplicated by lowercased hash."""
+    merged: list[dict[str, Any]] = []
+    seen_hashes: set[str] = set()
+    for batch in batches:
+        for torrent in batch:
+            if not isinstance(torrent, dict):
+                continue
+            h = str(torrent.get("hash") or "").strip().lower()
+            if h:
+                if h in seen_hashes:
+                    continue
+                seen_hashes.add(h)
+            merged.append(torrent)
+    return merged
+
+
 def download_monitoring_configured() -> bool:
     """Return True when any download telemetry source is configured."""
     return bool(qbittorrent.configured or radarr.configured or sonarr.configured)
@@ -700,6 +717,15 @@ async def get_filtered_download_telemetry(
         try:
             if all_have_hash and requested_hashes:
                 torrents = await qbittorrent.get_torrents_summary(hashes=requested_hashes)
+                requested_hash_set = set(requested_hashes)
+                matched_hashes = {
+                    h
+                    for t in torrents
+                    if isinstance(t, dict) and (h := str(t.get("hash") or "").strip().lower())
+                }
+                if not requested_hash_set.issubset(matched_hashes):
+                    fallback_torrents = await qbittorrent.get_non_seeding_torrents_summary()
+                    torrents = _merge_torrents_by_hash(torrents, fallback_torrents)
             else:
                 torrents = await qbittorrent.get_all_torrents_summary()
         except ServiceMaintenanceError:
@@ -757,7 +783,8 @@ async def get_filtered_download_telemetry(
         if is_arr_record_importing(record):
             group["active"] = True
         elif is_arr_record_downloading(record) and (
-            (torrent and _is_active_download(torrent))
+            torrent is None
+            or _is_active_download(torrent)
             or qb_unavailable
         ):
             group["active"] = True
@@ -836,7 +863,7 @@ async def get_admin_stuck_downloads_summary() -> dict[str, Any]:
     # --- qBittorrent-only mode (neither Radarr nor Sonarr configured) --------
     if not radarr_configured and not sonarr_configured:
         try:
-            torrents = await qbittorrent.get_torrents_summary(filter_status="downloading")
+            torrents = await qbittorrent.get_non_seeding_torrents_summary()
         except IntegrationError as exc:
             log.warning("qBittorrent unavailable during stuck download count: %s", exc)
             return {
@@ -914,22 +941,15 @@ async def get_admin_stuck_downloads_summary() -> dict[str, Any]:
 
         try:
             if queue_hashes and has_hashless:
-                by_hash, active = await asyncio.gather(
+                by_hash, non_seeding = await asyncio.gather(
                     qbittorrent.get_torrents_summary(hashes=queue_hashes),
-                    qbittorrent.get_torrents_summary(filter_status="downloading"),
+                    qbittorrent.get_non_seeding_torrents_summary(),
                 )
-                seen_hashes: set[str] = set()
-                for torrent in (*by_hash, *active):
-                    h = str(torrent.get("hash") or "").strip().lower()
-                    if h:
-                        if h in seen_hashes:
-                            continue
-                        seen_hashes.add(h)
-                    torrents.append(torrent)
+                torrents = _merge_torrents_by_hash(by_hash, non_seeding)
             elif queue_hashes:
                 torrents = await qbittorrent.get_torrents_summary(hashes=queue_hashes)
             else:
-                torrents = await qbittorrent.get_torrents_summary(filter_status="downloading")
+                torrents = await qbittorrent.get_non_seeding_torrents_summary()
         except IntegrationError as exc:
             log.warning(
                 "qBittorrent unavailable, falling back to *arr queues only: %s", exc

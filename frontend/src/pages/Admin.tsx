@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
@@ -8,6 +8,7 @@ import {
   isAbortError,
   peekApiCache,
   subscribeApiCache,
+  subscribeApiTransport,
   type AdminApprovalItem,
   type AdminApprovalsResponse,
   type AdminEscalation,
@@ -46,6 +47,7 @@ import {
   XIcon,
 } from "../components/Icons";
 import { EmptyState } from "../components/EmptyState";
+import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { BarButton, NavBar } from "../components/NavBar";
 import { PullToRefresh } from "../components/PullToRefresh";
 import { QuotaMeterRow } from "../components/QuotaMeterRow";
@@ -117,6 +119,7 @@ const CARD_TABS = new Set<Tab>([
 const LIVE_TABS = new Set<Tab>(["streams", "downloads", "integrations"]);
 const LIVE_ACTIVE_POLL_MS = 10_000;
 const LIVE_IDLE_POLL_MS = 45_000;
+const OVERVIEW_POLL_MS = 60_000;
 
 function useIsDesktop(): boolean {
   const [isDesktop, setIsDesktop] = useState(() =>
@@ -139,6 +142,38 @@ function useIsDesktop(): boolean {
   }, []);
 
   return isDesktop;
+}
+
+function AdminPanelContainer({
+  isDesktop,
+  tab,
+  children,
+}: {
+  isDesktop: boolean;
+  tab: Tab;
+  children: ReactNode;
+}) {
+  if (isDesktop) {
+    return (
+      <div
+        role="tabpanel"
+        id={`admin-panel-${tab}`}
+        aria-labelledby={`admin-tab-${tab}`}
+        className="mx-auto w-full max-w-3xl px-5 sm:px-6 lg:px-8"
+      >
+        {children}
+      </div>
+    );
+  }
+  return (
+    <section
+      id={`admin-panel-${tab}`}
+      aria-labelledby={`admin-tab-${tab}`}
+      className="mx-auto w-full max-w-3xl px-5 sm:px-6 lg:px-8"
+    >
+      {children}
+    </section>
+  );
 }
 
 const dateTimeFormatters = new Map<string, Intl.DateTimeFormat>();
@@ -288,6 +323,8 @@ export default function AdminPage() {
     if (cachedIntegrations) initial.add("integrations");
     return initial;
   });
+  const loadedTabsRef = useRef(loadedTabs);
+  loadedTabsRef.current = loadedTabs;
   const [tabLoading, setTabLoading] = useState(false);
   const [tabErrors, setTabErrors] = useState<Partial<Record<Tab, ResolvedAdminError>>>({});
   const [refreshing, setRefreshing] = useState(false);
@@ -373,11 +410,14 @@ export default function AdminPage() {
 
       if (!silent) {
         setTabLoading(true);
-        setTabErrors((prev) => {
-          const next = { ...prev };
-          delete next[targetTab];
-          return next;
-        });
+        if (!loadedTabsRef.current.has(targetTab)) {
+          setTabErrors((prev) => {
+            if (!(targetTab in prev)) return prev;
+            const next = { ...prev };
+            delete next[targetTab];
+            return next;
+          });
+        }
       }
       try {
         if (targetTab === "escalations") {
@@ -390,33 +430,13 @@ export default function AdminPage() {
           setApprovalsConfigured(a.configured);
           setApprovals(a.approvals ?? []);
         } else if (targetTab === "downloads") {
-          const [dRes, ovRes] = await Promise.allSettled([
-            api.adminDownloads(opts),
-            api.adminOverview(opts),
-          ]);
+          const d = await api.adminDownloads(opts);
           if (isStale()) return;
-          if (ovRes.status === "fulfilled") {
-            setOverview(ovRes.value);
-          }
-          if (dRes.status === "fulfilled") {
-            setDownloads(dRes.value);
-          } else if (!isAbortError(dRes.reason)) {
-            throw dRes.reason;
-          }
+          setDownloads(d);
         } else if (targetTab === "streams") {
-          const [sRes, ovRes] = await Promise.allSettled([
-            api.adminSessions(opts),
-            api.adminOverview(opts),
-          ]);
+          const s = await api.adminSessions(opts);
           if (isStale()) return;
-          if (ovRes.status === "fulfilled") {
-            setOverview(ovRes.value);
-          }
-          if (sRes.status === "fulfilled") {
-            setSessionsData(sRes.value);
-          } else if (!isAbortError(sRes.reason)) {
-            throw sRes.reason;
-          }
+          setSessionsData(s);
         } else if (targetTab === "quotas") {
           const q = await api.adminQuotas(opts);
           if (isStale()) return;
@@ -502,12 +522,17 @@ export default function AdminPage() {
   const isLiveTab = LIVE_TABS.has(tab);
   const tabRef = useRef(tab);
   tabRef.current = tab;
-  const loadedTabsRef = useRef(loadedTabs);
-  loadedTabsRef.current = loadedTabs;
 
-  useEffect(() => {
-    void loadOverview();
-  }, [loadOverview]);
+  const pollOverview = useCallback(
+    async (signal: AbortSignal) => {
+      await loadOverview(false, signal);
+    },
+    [loadOverview],
+  );
+
+  usePolling(pollOverview, {
+    activeMs: OVERVIEW_POLL_MS,
+  });
 
   const prevTabRef = useRef<Tab | null>(null);
   useEffect(() => {
@@ -550,6 +575,19 @@ export default function AdminPage() {
     isActive: isLiveActive,
     enabled: isLiveTab,
   });
+
+  // Live tabs are pulled forward by usePolling; non-live tabs and the overview
+  // summary reload directly when connectivity recovers.
+  useEffect(() => {
+    return subscribeApiTransport((event) => {
+      if (event.type !== "reconnect") return;
+      void loadOverview();
+      const current = tabRef.current;
+      if (!LIVE_TABS.has(current)) {
+        void loadTab(current);
+      }
+    });
+  }, [loadOverview, loadTab]);
 
   const handleManualRefresh = async () => {
     if (refreshing) return;
@@ -1159,7 +1197,7 @@ export default function AdminPage() {
                       const badgeToneClass = selected
                         ? "bg-accent/20 text-accent-text"
                         : tone === "danger"
-                          ? "bg-danger/[0.15] text-danger"
+                          ? "bg-danger/[0.15] text-danger-text"
                           : tone === "warning"
                             ? "bg-warning/[0.15] text-warning"
                             : tone === "accent"
@@ -1226,7 +1264,7 @@ export default function AdminPage() {
         {isDesktop ? (
           <h2 className="mt-1.5 text-title3 font-semibold text-label">{activeSectionLabel}</h2>
         ) : (
-          <div className="relative mt-1 -mx-2 rounded-[14px] px-2 py-1 transition-colors active:bg-fill has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-accent lg:hidden">
+          <div className="relative mt-1 -mx-2 rounded-[14px] px-2 py-1 transition-colors active:bg-fill has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-focus-ring lg:hidden">
             <p className="text-[11px] font-semibold uppercase tracking-wider text-label-3">
               {activeGroupLabel}
             </p>
@@ -1245,8 +1283,14 @@ export default function AdminPage() {
                 )}
               </span>
             </h2>
+            {attentionElsewhere > 0 && (
+              <span id="admin-mobile-attention" className="sr-only">
+                {t("admin.attentionElsewhere", { count: attentionElsewhere })}
+              </span>
+            )}
             <select
               aria-label={t("admin.tabsAria")}
+              aria-describedby={attentionElsewhere > 0 ? "admin-mobile-attention" : undefined}
               value={tab}
               onChange={(event) => selectTab(event.target.value as Tab)}
               className="absolute inset-0 h-full w-full cursor-pointer appearance-none opacity-0"
@@ -1291,12 +1335,7 @@ export default function AdminPage() {
 
       </NavBar>
 
-      <div
-        role="tabpanel"
-        id={`admin-panel-${tab}`}
-        aria-labelledby={`admin-tab-${tab}`}
-        className="mx-auto w-full max-w-3xl px-5 sm:px-6 lg:px-8"
-      >
+      <AdminPanelContainer isDesktop={isDesktop} tab={tab}>
         {tabLoading && !loadedTabs.has(tab) ? (
           tab === "streams" ? (
             <StatusGridSkeleton />
@@ -1305,7 +1344,7 @@ export default function AdminPage() {
           ) : (
             <RowsSkeleton />
           )
-        ) : currentTabError && !loadedTabs.has(tab) ? (
+        ) : tab !== "streams" && currentTabError && !loadedTabs.has(tab) ? (
           <div role="alert" className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
             <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
               <AlertIcon className="h-6 w-6" />
@@ -1329,6 +1368,14 @@ export default function AdminPage() {
           </div>
         ) : (
           <div key={tab} className="animate-fade-in">
+            {currentTabError && loadedTabs.has(tab) && (
+              <InlineErrorBanner
+                message={currentTabError.message}
+                onRetry={() => void loadTab(tab, true)}
+                retrying={refreshing || tabLoading}
+                className="mb-4"
+              />
+            )}
             {tab === "escalations" && (
               <div className="space-y-4">
                 <div className="flex flex-wrap gap-2">
@@ -1536,10 +1583,10 @@ export default function AdminPage() {
                       >
                         <div className="flex items-start justify-between gap-3">
                           <div className="min-w-0 flex-1">
-                            <h2 className="truncate text-body font-semibold text-label">
+                            <h2 className="min-w-0 whitespace-normal break-words text-body font-semibold text-label">
                               {cleanTitle}
                             </h2>
-                            <p className="mt-0.5 text-footnote text-label-2">
+                            <p className="mt-0.5 min-w-0 whitespace-normal break-words text-footnote text-label-2">
                               {[
                                 item.download_speed_human,
                                 item.eta_human !== "unknown" ? item.eta_human : null,
@@ -1549,7 +1596,7 @@ export default function AdminPage() {
                                 .join(" · ")}
                             </p>
                           </div>
-                          <span className={`tag ${item.stuck ? "tag-amber" : "tag-orange"}`}>
+                          <span className={`tag shrink-0 ${item.stuck ? "tag-amber" : "tag-orange"}`}>
                             {item.stuck ? t("status.stuck.badge") : `${item.progress}%`}
                           </span>
                         </div>
@@ -1755,6 +1802,19 @@ export default function AdminPage() {
                     </div>
 
                     <p className="mt-3 text-subhead text-label-2">{heroSubtext}</p>
+
+                    {telemetryState === "unreachable" && (
+                      <div className="mt-4">
+                        <button
+                          type="button"
+                          disabled={refreshing || tabLoading}
+                          onClick={() => void loadTab("streams", true)}
+                          className="btn btn-sm btn-gray"
+                        >
+                          {t("common.retry")}
+                        </button>
+                      </div>
+                    )}
 
                     {serviceEntries.length > 0 && (
                       <div className="mt-4 flex flex-wrap gap-2 border-t border-sep pt-3.5">
@@ -2011,14 +2071,16 @@ export default function AdminPage() {
                               </span>
                               <div className="min-w-0 flex-1">
                                 <div className="flex flex-wrap items-center gap-2">
-                                  <span className="tag tag-gray font-semibold text-label">
-                                    {session.user || t("chat.widgets.unknownUser")}
+                                  <span className="tag tag-gray min-w-0 max-w-full font-semibold text-label">
+                                    <span className="min-w-0 break-words">
+                                      {session.user || t("chat.widgets.unknownUser")}
+                                    </span>
                                   </span>
-                                  <p className="min-w-0 truncate text-body font-semibold text-label">
+                                  <p className="min-w-0 max-w-full whitespace-normal break-words text-body font-semibold text-label">
                                     {session.title || "Plex"}
                                   </p>
                                 </div>
-                                <p className="mt-0.5 truncate text-subhead text-label-2">
+                                <p className="mt-0.5 min-w-0 whitespace-normal break-words text-subhead text-label-2">
                                   {[session.player, session.product, session.location?.toUpperCase(), mbps]
                                     .filter(Boolean)
                                     .join(" · ")}
@@ -2099,18 +2161,18 @@ export default function AdminPage() {
                         {t("admin.quotasDegradedBanner")}
                       </span>
                     </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
+                    <div className="flex shrink-0 items-center gap-2">
                       <button
                         type="button"
                         onClick={() => void loadTab("quotas", true)}
-                        className="hit-44 rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-colors hover:bg-warning/30"
+                        className="hit-44 rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/30 active:scale-[0.98]"
                       >
                         {t("common.retry")}
                       </button>
                       <button
                         type="button"
                         onClick={() => selectTab("integrations")}
-                        className="hit-44 rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-colors hover:bg-warning/30"
+                        className="hit-44 rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/30 active:scale-[0.98]"
                       >
                         {t("admin.degradedBannerAction")}
                       </button>
@@ -2141,8 +2203,8 @@ export default function AdminPage() {
                     return (
                       <article key={qUser.user_id} className="rounded-card bg-surface p-4 sm:p-5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex min-w-0 items-center gap-2">
-                            <h2 className="truncate text-body font-semibold text-label">
+                          <div className="flex min-w-0 flex-wrap items-center gap-2">
+                            <h2 className="min-w-0 max-w-full whitespace-normal break-words text-body font-semibold text-label">
                               {qUser.username}
                             </h2>
                             {qUser.role === "admin" && (
@@ -2283,15 +2345,20 @@ export default function AdminPage() {
               ) : (
                 <ul className="group-list">
                   {requests.map((item) => (
-                    <li key={item.id} className="row">
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate text-body text-label">{item.title}</p>
-                        <p className="truncate text-footnote text-label-2">
+                    <li
+                      key={item.id}
+                      className="row flex-col items-start gap-2 py-3 sm:flex-row sm:items-center sm:gap-3 sm:py-2.5"
+                    >
+                      <div className="w-full min-w-0 flex-1 sm:w-auto">
+                        <p className="min-w-0 whitespace-normal break-words text-body text-label">
+                          {item.title}
+                        </p>
+                        <p className="min-w-0 whitespace-normal break-words text-footnote text-label-2">
                           {item.user} · {formatDateTime(item.created_at, lang)}
                         </p>
                       </div>
                       <span
-                        className={`tag ${
+                        className={`tag shrink-0 ${
                           item.result === "submitted" || item.result === "completed"
                             ? "tag-green"
                             : item.result === "cancelled"
@@ -2407,7 +2474,7 @@ export default function AdminPage() {
                             ? "bg-positive/[0.12] text-positive"
                             : inviteFeedback.tone === "warn"
                               ? "bg-warning/[0.12] text-warning"
-                              : "bg-danger/[0.12] text-danger"
+                              : "bg-danger/[0.12] text-danger-text"
                         }`}
                       >
                         <p>{inviteFeedback.text}</p>
@@ -2453,15 +2520,20 @@ export default function AdminPage() {
 
                 <ul className="group-list">
                   {users.map((item) => (
-                    <li key={item.id} className="row flex-wrap justify-between gap-3 py-3">
+                    <li
+                      key={item.id}
+                      className="row flex-col items-stretch justify-between gap-3 py-3 sm:flex-row sm:items-center"
+                    >
                       <div className="min-w-0 flex-1">
-                        <p className="flex min-w-0 items-center gap-2 text-body text-label">
-                          <span className="truncate font-medium">{item.username}</span>
+                        <p className="flex min-w-0 flex-wrap items-center gap-2 text-body text-label">
+                          <span className="min-w-0 max-w-full whitespace-normal break-words font-medium">
+                            {item.username}
+                          </span>
                           {item.role === "admin" && (
                             <span className="tag tag-orange">{t("account.owner")}</span>
                           )}
                         </p>
-                        <p className="truncate text-footnote text-label-2">
+                        <p className="min-w-0 whitespace-normal break-words text-footnote text-label-2">
                           {t("admin.lastSeen")}: {formatDateOnly(item.last_seen_at, lang)}
                         </p>
                         <div className="mt-2 flex flex-wrap gap-1">
@@ -2495,7 +2567,7 @@ export default function AdminPage() {
                         </div>
                       </div>
 
-                      <div className="flex shrink-0 items-center gap-2.5">
+                      <div className="flex min-h-[44px] shrink-0 items-center justify-between gap-2.5 sm:min-h-0 sm:justify-end">
                         <span className="text-footnote text-label-2">
                           {t("admin.ops.canRequestLabel")}
                         </span>
@@ -2647,7 +2719,7 @@ export default function AdminPage() {
                                 className={`rounded-[10px] border px-3 py-2 text-footnote break-words ${
                                   inMaintenance
                                     ? "border-warning/25 bg-warning/[0.09] text-warning"
-                                    : "border-danger/25 bg-danger/[0.09] text-danger"
+                                    : "border-danger/25 bg-danger/[0.09] text-danger-text"
                                 }`}
                               >
                                 <p>{probeErr.message}</p>
@@ -2733,7 +2805,7 @@ export default function AdminPage() {
             })()}
           </div>
         )}
-      </div>
+      </AdminPanelContainer>
 
       <ConfirmSheet
         open={pendingConfirm !== null}
@@ -2843,14 +2915,16 @@ const EscalationCard = memo(function EscalationCard({
   return (
     <article className="rounded-card bg-surface p-4 sm:p-5">
       <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <p className="truncate text-body font-semibold text-label">{item.user}</p>
-          <p className="text-footnote text-label-2">
+        <div className="min-w-0 flex-1">
+          <p className="min-w-0 whitespace-normal break-words text-body font-semibold text-label">
+            {item.user}
+          </p>
+          <p className="min-w-0 whitespace-normal break-words text-footnote text-label-2">
             {formatDateTime(item.created_at, lang)}
           </p>
         </div>
         <span
-          className={`tag ${
+          className={`tag shrink-0 ${
             item.status === "open"
               ? "tag-amber"
               : item.status === "resolved"
