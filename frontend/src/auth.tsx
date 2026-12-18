@@ -15,6 +15,7 @@ import {
   api,
   ApiError,
   clearApiCache,
+  emitConnectivityRecovery,
   NetworkError,
   subscribeApiTransport,
   type User,
@@ -67,13 +68,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const location = useLocation();
   const activeRouteRef = useRef(`${location.pathname}${location.search}`);
   activeRouteRef.current = `${location.pathname}${location.search}`;
+  const offlineRef = useRef(offline);
+  const userRef = useRef(user);
+  userRef.current = user;
 
   const refresh = useCallback(async () => {
+    const recoveringFromOffline = offlineRef.current;
     try {
       const me = await api.me();
       setUser(me);
       setSignedInHint(true);
+      offlineRef.current = false;
       setOffline(false);
+      if (recoveringFromOffline) {
+        emitConnectivityRecovery();
+      }
       // The account's saved language wins over the browser default.
       if (me.locale && me.locale !== i18n.language) {
         await i18n.changeLanguage(me.locale);
@@ -84,14 +93,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // clearing the user over it stranded people on the sign-in screen
       // holding a perfectly valid session.
       if (error instanceof NetworkError) {
+        offlineRef.current = true;
         setOffline(true);
+        if (!userRef.current && hasSignedInHint()) {
+          saveReturnPath(activeRouteRef.current);
+        }
       } else if (error instanceof ApiError && error.status === 401) {
         setUser(null);
         setSignedInHint(false);
+        offlineRef.current = false;
         setOffline(false);
+        if (recoveringFromOffline) {
+          emitConnectivityRecovery();
+        }
       } else {
         // A 5xx is the hub misbehaving, not the session expiring. Keep
         // whoever is signed in and let the next call settle it.
+        offlineRef.current = false;
         setOffline(false);
       }
     } finally {
@@ -104,7 +122,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [refresh]);
 
   useEffect(() => {
-    const onOffline = () => setOffline(true);
+    const onOffline = () => {
+      offlineRef.current = true;
+      setOffline(true);
+    };
     const onOnline = () => {
       setOffline(false);
       void refresh();
@@ -114,12 +135,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     const unsubscribe = subscribeApiTransport((event) => {
       if (event.type === "offline") {
+        offlineRef.current = true;
         setOffline(true);
       } else if (event.type === "online") {
+        offlineRef.current = false;
         setOffline(false);
       } else if (event.type === "unauthorized") {
         saveReturnPath(activeRouteRef.current);
         setUser(null);
+        offlineRef.current = false;
         setOffline(false);
       }
     });

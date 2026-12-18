@@ -8,6 +8,7 @@ import {
   isAbortError,
   peekApiCache,
   subscribeApiCache,
+  subscribeApiTransport,
   type AdminApprovalItem,
   type AdminApprovalsResponse,
   type AdminEscalation,
@@ -550,6 +551,19 @@ export default function AdminPage() {
     isActive: isLiveActive,
     enabled: isLiveTab,
   });
+
+  // Live tabs are pulled forward by usePolling; non-live tabs and the overview
+  // summary reload directly when connectivity recovers.
+  useEffect(() => {
+    return subscribeApiTransport((event) => {
+      if (event.type !== "reconnect") return;
+      void loadOverview();
+      const current = tabRef.current;
+      if (!LIVE_TABS.has(current)) {
+        void loadTab(current);
+      }
+    });
+  }, [loadOverview, loadTab]);
 
   const handleManualRefresh = async () => {
     if (refreshing) return;

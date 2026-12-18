@@ -13,6 +13,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
+import { subscribeApiTransport } from "../api";
 import { useAppConfig } from "../appConfig";
 import { useAuth } from "../auth";
 import {
@@ -157,9 +158,23 @@ class DeviceFrameErrorBoundary extends Component<
   DeviceFrameErrorBoundaryState
 > {
   state: DeviceFrameErrorBoundaryState = { hasError: false, retryKey: 0 };
+  private unsubscribeTransport: (() => void) | null = null;
 
   static getDerivedStateFromError(): Partial<DeviceFrameErrorBoundaryState> {
     return { hasError: true };
+  }
+
+  componentDidMount() {
+    this.unsubscribeTransport = subscribeApiTransport((event) => {
+      if (event.type === "reconnect" && this.state.hasError) {
+        this.setState((s) => ({ hasError: false, retryKey: s.retryKey + 1 }));
+      }
+    });
+  }
+
+  componentWillUnmount() {
+    this.unsubscribeTransport?.();
+    this.unsubscribeTransport = null;
   }
 
   componentDidCatch(_error: Error, _info: ErrorInfo) {
@@ -554,6 +569,16 @@ function InteractiveGuideViewer({
   const [loadedContent, setLoadedContent] = useState<LocalizedGuideContent | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [reloadToken, setReloadToken] = useState(0);
+  const loadErrorRef = useRef(loadError);
+  loadErrorRef.current = loadError;
+
+  useEffect(() => {
+    return subscribeApiTransport((event) => {
+      if (event.type === "reconnect" && loadErrorRef.current) {
+        setReloadToken((n) => n + 1);
+      }
+    });
+  }, []);
 
   useEffect(() => {
     return () => {

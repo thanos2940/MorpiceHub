@@ -280,3 +280,176 @@ test("Root OfflineBanner, AuthProvider listeners, App deep-link callback, and Ch
   assert.match(chatSrc, /const\s+showSignIn\s*=\s*!rawMessage\s*&&\s*base\s*===\s*"unauthorized"/);
   assert.match(chatSrc, /t\("chat\.errors\.signIn"\)/);
 });
+
+test("claimLogin emits offline on fetch rejection or 503 offline JSON and online on HTTP 202 and 200", async () => {
+  const { api, ApiError, NetworkError, PIN_PENDING, subscribeApiTransport, clearApiCache } = apiMod;
+  clearApiCache();
+
+  const events = [];
+  const unsubscribe = subscribeApiTransport((e) => events.push(e));
+  const originalFetch = globalThis.fetch;
+
+  try {
+    // 1. Fetch rejection emits offline and throws NetworkError.
+    globalThis.fetch = async () => {
+      throw new TypeError("Failed to fetch");
+    };
+    await assert.rejects(() => api.claimLogin(), NetworkError);
+    assert.deepEqual(events.at(-1), { type: "offline" });
+
+    // 2. Service worker 503 offline JSON emits offline and throws NetworkError.
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ error: "offline" }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" },
+      });
+    await assert.rejects(() => api.claimLogin(), NetworkError);
+    assert.deepEqual(events.at(-1), { type: "offline" });
+
+    // 3. HTTP 202 emits online and returns PIN_PENDING.
+    globalThis.fetch = async () => new Response(null, { status: 202 });
+    const pending = await api.claimLogin();
+    assert.equal(pending, PIN_PENDING);
+    assert.deepEqual(events.at(-1), { type: "online" });
+
+    // 4. HTTP 200 emits online and returns User.
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          id: 7,
+          username: "bob",
+          email: null,
+          avatar_url: null,
+          role: "user",
+          locale: "en",
+          can_request: true,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    const claimed = await api.claimLogin();
+    assert.equal(claimed.username, "bob");
+    assert.deepEqual(events.at(-1), { type: "online" });
+
+    // 5. HTTP 502 throws ApiError without emitting online/offline.
+    const countBefore502 = events.length;
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ detail: "Bad Gateway" }), {
+        status: 502,
+        headers: { "Content-Type": "application/json" },
+      });
+    await assert.rejects(() => api.claimLogin(), ApiError);
+    assert.equal(events.length, countBefore502);
+  } finally {
+    unsubscribe();
+    globalThis.fetch = originalFetch;
+    clearApiCache();
+  }
+});
+
+test("Login.tsx counts NetworkError toward MAX_CONSECUTIVE_SERVER_ERRORS and classifies signIn errors", () => {
+  const {
+    MAX_CONSECUTIVE_SERVER_ERRORS,
+    isUnavailableLoginError,
+    classifyLoginError,
+  } = loginMod;
+  const { ApiError, NetworkError } = apiMod;
+
+  // signIn error classification: NetworkError & 5xx -> unavailable; 4xx & others -> failed.
+  assert.equal(isUnavailableLoginError(new NetworkError()), true);
+  assert.equal(isUnavailableLoginError(new ApiError(500, "Internal")), true);
+  assert.equal(isUnavailableLoginError(new ApiError(503, "Unavailable")), true);
+  assert.equal(isUnavailableLoginError(new ApiError(400, "Bad Request")), false);
+  assert.equal(isUnavailableLoginError(new ApiError(403, "Forbidden")), false);
+  assert.equal(isUnavailableLoginError(new Error("boom")), false);
+
+  assert.equal(classifyLoginError(new NetworkError()), "unavailable");
+  assert.equal(classifyLoginError(new ApiError(502, "Bad Gateway")), "unavailable");
+  assert.equal(classifyLoginError(new ApiError(400, "Bad Request")), "failed");
+  assert.equal(classifyLoginError(new ApiError(429, "Too Many Requests")), "failed");
+  assert.equal(classifyLoginError(new Error("unexpected")), "failed");
+
+  const loginSrc = fs.readFileSync("./src/pages/Login.tsx", "utf-8");
+  assert.match(loginSrc, /if\s*\(isUnavailableLoginError\(error\)\)/);
+  assert.match(loginSrc, /setPhase\(classifyLoginError\(error\)\)/);
+
+  // Three consecutive NetworkErrors stop polling and transition to "unavailable".
+  let phase = "waiting";
+  let cancelled = false;
+  let consecutive = 0;
+  function handlePollError(err) {
+    if (isUnavailableLoginError(err)) {
+      consecutive += 1;
+      if (consecutive >= MAX_CONSECUTIVE_SERVER_ERRORS) {
+        cancelled = true;
+        phase = "unavailable";
+      }
+    }
+  }
+
+  handlePollError(new NetworkError());
+  handlePollError(new NetworkError());
+  assert.equal(phase, "waiting");
+  assert.equal(cancelled, false);
+  handlePollError(new NetworkError());
+  assert.equal(phase, "unavailable");
+  assert.equal(cancelled, true);
+});
+
+test("emitConnectivityRecovery broadcasts reconnect event and recovery fan-out is wired across hooks and pages", () => {
+  const { subscribeApiTransport, emitConnectivityRecovery } = apiMod;
+  const events = [];
+  const unsubscribe = subscribeApiTransport((e) => events.push(e));
+  try {
+    emitConnectivityRecovery();
+    assert.deepEqual(events, [{ type: "reconnect" }]);
+  } finally {
+    unsubscribe();
+  }
+
+  const authSrc = fs.readFileSync("./src/auth.tsx", "utf-8");
+  const pollingSrc = fs.readFileSync("./src/hooks/usePolling.ts", "utf-8");
+  const chatSrc = fs.readFileSync("./src/pages/Chat.tsx", "utf-8");
+  const guidesSrc = fs.readFileSync("./src/pages/Guides.tsx", "utf-8");
+  const adminSrc = fs.readFileSync("./src/pages/Admin.tsx", "utf-8");
+
+  // AuthProvider broadcasts recovery when refresh succeeds after offline state.
+  assert.match(authSrc, /emitConnectivityRecovery\(\)/);
+  assert.match(authSrc, /recoveringFromOffline/);
+
+  // usePolling subscribes to reconnect events to immediately pull next poll forward.
+  assert.match(pollingSrc, /subscribeApiTransport/);
+  assert.match(pollingSrc, /event\.type\s*!==\s*"reconnect"/);
+
+  // Non-polling loaders in ChatPage, GuidesPage, and AdminPage subscribe to reconnect.
+  assert.match(chatSrc, /subscribeApiTransport/);
+  assert.match(chatSrc, /event\.type\s*!==\s*"reconnect"/);
+  assert.match(guidesSrc, /subscribeApiTransport/);
+  assert.match(guidesSrc, /event\.type\s*===\s*"reconnect"/);
+  assert.match(adminSrc, /subscribeApiTransport/);
+  assert.match(adminSrc, /event\.type\s*!==\s*"reconnect"/);
+});
+
+test("cold-start offline guard uses hasSignedInHint to hold authenticated routes while keeping /guides accessible", async () => {
+  const appMod = await server.ssrLoadModule("./src/App.tsx");
+  const { shouldHoldOfflineSession } = appMod;
+
+  // Holds authenticated routes on cold-start offline when user has a saved sign-in hint.
+  assert.equal(shouldHoldOfflineSession(null, true, "/", true), true);
+  assert.equal(shouldHoldOfflineSession(null, true, "/requests", true), true);
+  assert.equal(shouldHoldOfflineSession(null, true, "/subtitles", true), true);
+  assert.equal(shouldHoldOfflineSession(null, true, "/admin", true), true);
+
+  // Public /guides routes remain accessible offline even with a sign-in hint.
+  assert.equal(shouldHoldOfflineSession(null, true, "/guides", true), false);
+  assert.equal(shouldHoldOfflineSession(null, true, "/guides/plex-setup", true), false);
+
+  // Does not hold when online, when already signed in, or when no sign-in hint exists.
+  assert.equal(shouldHoldOfflineSession(null, false, "/requests", true), false);
+  assert.equal(shouldHoldOfflineSession({ id: 1 }, true, "/requests", true), false);
+  assert.equal(shouldHoldOfflineSession(null, true, "/requests", false), false);
+
+  const authSrc = fs.readFileSync("./src/auth.tsx", "utf-8");
+  const appSrc = fs.readFileSync("./src/App.tsx", "utf-8");
+  assert.match(authSrc, /if\s*\(!userRef\.current\s*&&\s*hasSignedInHint\(\)\)/);
+  assert.match(appSrc, /shouldHoldOfflineSession\(user,\s*offline,\s*location\.pathname\)/);
+});
