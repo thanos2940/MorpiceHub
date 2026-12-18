@@ -2987,7 +2987,7 @@ const UserInviteForm = memo(function UserInviteForm({
                 ? "bg-positive/[0.12] text-positive"
                 : inviteFeedback.tone === "warn"
                   ? "bg-warning/[0.12] text-warning"
-                  : "bg-danger/[0.12] text-danger"
+                  : "bg-danger/[0.12] text-danger-text"
             }`}
           >
             <p>{inviteFeedback.text}</p>
@@ -3047,15 +3047,15 @@ const UserRow = memo(function UserRow({
   const { t } = useTranslation();
 
   return (
-    <li className="row flex-wrap justify-between gap-3 py-3">
+    <li className="row flex-col items-stretch justify-between gap-3 py-3 sm:flex-row sm:items-center">
       <div className="min-w-0 flex-1">
-        <p className="flex min-w-0 items-center gap-2 text-body text-label">
-          <span className="truncate font-medium">{item.username}</span>
+        <p className="flex min-w-0 flex-wrap items-center gap-2 text-body text-label">
+          <span className="min-w-0 whitespace-normal break-words font-medium">{item.username}</span>
           {item.role === "admin" && (
             <span className="tag tag-orange">{t("account.owner")}</span>
           )}
         </p>
-        <p className="truncate text-footnote text-label-2">
+        <p className="min-w-0 whitespace-normal break-words text-footnote text-label-2">
           {t("admin.lastSeen")}: {formatDateOnly(item.last_seen_at, lang)}
         </p>
         <div className="mt-2 flex flex-wrap gap-1">

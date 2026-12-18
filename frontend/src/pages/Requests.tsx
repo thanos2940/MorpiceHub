@@ -1008,7 +1008,6 @@ export default function RequestsPage() {
         setQuota(res.quota ?? null);
       }
       const wlId = `wl-${payload.ratingKey}`;
-      olderRequestsRef.current = olderRequestsRef.current.filter((r) => r.id !== wlId);
       setRequests((prev) => prev.filter((r) => r.id !== wlId));
       void fetchMyRequests();
     },

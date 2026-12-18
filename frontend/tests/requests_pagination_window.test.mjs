@@ -139,7 +139,7 @@ try {
   console.log("✓ fetchRequestsWindow refreshes full window on poll, manual refresh, cancel, and >200 chunks");
 
   // 3. Static wiring checks on Requests.tsx
-  const src = fs.readFileSync("./src/pages/Requests.tsx", "utf-8");
+  const src = fs.readFileSync("./src/pages/Requests.tsx", "utf-8").replace(/\r\n/g, "\n");
 
   assert(!src.includes("olderRequestsRef"), "olderRequestsRef must be removed in favor of loadedLimitRef");
   assert(!src.includes("nextOffsetRef"), "nextOffsetRef must be removed in favor of loadedLimitRef");
