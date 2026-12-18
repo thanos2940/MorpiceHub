@@ -20,8 +20,10 @@ import type { ToastData } from "../components/Toast";
 
 import {
   api,
+  ApiError,
   isAbortError,
   streamChat,
+  subscribeApiTransport,
   type ChatEvent,
   type ChatOption,
   type ChatWidget,
@@ -36,20 +38,23 @@ import {
 } from "../api";
 import { useAppConfig } from "../appConfig";
 import { useAuth } from "../auth";
+import { useUndoableDelete } from "../hooks/useUndoableDelete";
 import {
   applyScrollEvent,
   createChatScrollFollowState,
+  evaluateResizePin,
   jumpToLatestState,
   openConversationScrollState,
   pinToBottomState,
   requestFollowState,
   resetThreadScrollState,
+  RESIZE_CLAMP_BOTTOM_PX,
   resolveTabReturnScroll,
   smoothScrollToBottomState,
   syncTabReturnScrollState,
   type ChatScrollFollowState,
 } from "../utils/chatScrollFollow";
-import { scrollElementTo } from "../utils/scroll";
+import { getScrollBehavior, scrollElementTo } from "../utils/scroll";
 import {
   AlertIcon,
   ArrowDownIcon,
@@ -89,6 +94,7 @@ const LazyToast = lazy(() =>
 const ChatHistorySheet = lazy(() =>
   import("../components/ChatHistorySheet").then((m) => ({ default: m.ChatHistorySheet })),
 );
+const ReportIssueSheet = lazy(() => import("../components/ReportIssueSheet"));
 const ChatThreadSkeleton = lazy(() =>
   import("../components/ChatThreadSkeleton").then((m) => ({ default: m.ChatThreadSkeleton })),
 );
@@ -98,6 +104,7 @@ const PWAInstallBanner = lazy(() =>
 );
 import type { Confirmation } from "../components/ChatConfirmationCards";
 import type { ChatHistoryItem } from "../components/ChatHistorySheet";
+import type { ReportIssueResult } from "../components/ReportIssueSheet";
 import {
   ChatStage,
   ComposerAuraShell,
@@ -165,6 +172,20 @@ interface RetryEscalationPayload {
   forceNew?: boolean;
 }
 
+export type ThreadLoadErrorKind = "not_found" | "load_failed";
+
+export interface ThreadLoadError {
+  conversationId: number;
+  kind: ThreadLoadErrorKind;
+}
+
+export function classifyThreadLoadError(err: unknown): ThreadLoadErrorKind {
+  if (err instanceof ApiError && (err.status === 404 || err.status === 410)) {
+    return "not_found";
+  }
+  return "load_failed";
+}
+
 interface ChatMessage {
   id: string;
   role: "user" | "assistant";
@@ -174,12 +195,13 @@ interface ChatMessage {
   options?: ChatOption[];
   confirmations?: Confirmation[];
   isThinking?: boolean;
+  stopped?: boolean;
+  revealGeneration?: number;
   error?: string;
   errorText?: string;
   attachedStream?: PlaybackSession;
   imagePreviewUrl?: string;
   retryPayload?: RetryPayload;
-  retryOpenConversationId?: number;
   retryEscalation?: RetryEscalationPayload;
 }
 
@@ -590,6 +612,51 @@ export function hasContextualChatNavState(state: unknown): boolean {
   );
 }
 
+export interface ReconcileAttachedStreamResult {
+  nextAttachedStream: PlaybackSession | null;
+  nextUserDetached: boolean;
+}
+
+export function reconcileAttachedStream(
+  prev: PlaybackSession | null,
+  sessions: PlaybackSession[],
+  options: {
+    userDetached: boolean;
+    isExternalHandoff: boolean;
+  },
+): ReconcileAttachedStreamResult {
+  if (options.isExternalHandoff && prev) {
+    const match = sessions.find((s) => s.session_key === prev.session_key);
+    return {
+      nextAttachedStream: match ?? prev,
+      nextUserDetached: options.userDetached,
+    };
+  }
+
+  if (sessions.length === 0) {
+    return {
+      nextAttachedStream: null,
+      nextUserDetached: false,
+    };
+  }
+
+  const firstSession = sessions[0];
+  if (prev) {
+    const match = sessions.find((s) => s.session_key === prev.session_key);
+    if (match) {
+      return {
+        nextAttachedStream: match,
+        nextUserDetached: options.userDetached,
+      };
+    }
+  }
+
+  return {
+    nextAttachedStream: options.userDetached ? null : firstSession,
+    nextUserDetached: options.userDetached,
+  };
+}
+
 const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean }) {
   const { t, i18n } = useTranslation();
   const { user, refresh } = useAuth();
@@ -612,6 +679,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadingConversation, setLoadingConversation] = useState(false);
+  const [threadLoadError, setThreadLoadError] = useState<ThreadLoadError | null>(null);
   const {
     busy,
     isBusy,
@@ -624,19 +692,18 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const [history, setHistory] = useState<ChatHistoryItem[]>([]);
   const historyRef = useRef<ChatHistoryItem[]>(history);
   historyRef.current = history;
-  const pendingDeleteRef = useRef<{
-    item: ChatHistoryItem;
-    index: number;
-    wasActive: boolean;
-    previousMessages: ChatMessage[];
-    previousConversationId: number | null;
-  } | null>(null);
+  const isConversationHiddenRef = useRef<(id: number) => boolean>(() => false);
+  const hasPendingConversationDeleteRef = useRef<() => boolean>(() => false);
   const [showHistory, setShowHistory] = useState(false);
   const [hasOpenedHistory, setHasOpenedHistory] = useState(false);
+  const [showReportSheet, setShowReportSheet] = useState(false);
+  const [hasOpenedReportSheet, setHasOpenedReportSheet] = useState(false);
   const [showPWABanner, setShowPWABanner] = useState(false);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const [atTop, setAtTop] = useState(true);
   const [toast, setToast] = useState<ToastData | null>(null);
+  const toastRef = useRef<ToastData | null>(toast);
+  toastRef.current = toast;
   const [hasShownToast, setHasShownToast] = useState(false);
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
   const pendingDoneAnnounceIdRef = useRef<string | null>(null);
@@ -660,6 +727,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const [pendingImage, setPendingImage] = useState<PendingImage | null>(null);
   const [imageError, setImageError] = useState<string | null>(null);
   const userDetachedRef = useRef(false);
+  const externalStreamHandoffRef = useRef(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const landingScrollRef = useRef<HTMLDivElement>(null);
@@ -669,8 +737,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const loadingConversationRef = useRef(false);
   loadingConversationRef.current = loadingConversation;
   const loadingConversationIdRef = useRef<{ id: number; epoch: number } | null>(null);
+  const threadLoadErrorRef = useRef<ThreadLoadError | null>(threadLoadError);
+  threadLoadErrorRef.current = threadLoadError;
   const pushedChatEntryRef = useRef(false);
-  const didMountHydrateRef = useRef(false);
   const lastHandledKeyRef = useRef<string | null>(null);
 
   // The page stays mounted (hidden) while another tab is open. A hidden pane
@@ -704,6 +773,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const lastTextFlushAtRef = useRef(0);
   const scrollRafRef = useRef<number | null>(null);
   const autoScrollRafRef = useRef<number | null>(null);
+  const smoothScrollingRef = useRef(false);
+  const pendingScrollUiRef = useRef<{ atTop: boolean; showJumpToLatest: boolean } | null>(null);
   const pendingScrollRestoreRef = useRef(false);
   const showJumpToLatestRef = useRef(showJumpToLatest);
   showJumpToLatestRef.current = showJumpToLatest;
@@ -781,16 +852,16 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         api.downloads(opts),
       ]);
       if (signal?.aborted) return;
-      if (mineRes.status === "fulfilled" && mineRes.value.sessions?.length > 0) {
-        const sessions = mineRes.value.sessions;
-        const firstSession = sessions[0];
-        setActiveSession(firstSession);
+      if (mineRes.status === "fulfilled") {
+        const sessions = mineRes.value.sessions ?? [];
+        setActiveSession(sessions[0] ?? null);
         setAttachedStream((prev) => {
-          if (prev) {
-            const match = sessions.find((s: PlaybackSession) => s.session_key === prev.session_key);
-            return match || prev;
-          }
-          return userDetachedRef.current ? null : firstSession;
+          const { nextAttachedStream, nextUserDetached } = reconcileAttachedStream(prev, sessions, {
+            userDetached: userDetachedRef.current,
+            isExternalHandoff: externalStreamHandoffRef.current,
+          });
+          userDetachedRef.current = nextUserDetached;
+          return nextAttachedStream;
         });
       } else if (!(mineRes.status === "rejected" && isAbortError(mineRes.reason))) {
         setActiveSession(null);
@@ -817,16 +888,16 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     enabled: active,
   });
 
+  const historyLoadedOkRef = useRef(false);
   const loadHistory = useCallback(async () => {
     try {
       const { conversations } = await api.conversations();
-      const pendingId = pendingDeleteRef.current?.item.id;
       setHistory(
-        pendingId != null
-          ? conversations.filter((c) => c.id !== pendingId)
-          : conversations,
+        conversations.filter((c) => !isConversationHiddenRef.current(c.id)),
       );
+      historyLoadedOkRef.current = true;
     } catch {
+      historyLoadedOkRef.current = false;
       /* history is a convenience; failing to load it is not worth surfacing */
     }
   }, []);
@@ -846,26 +917,40 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     void loadHistory();
   }, [active, loadHistory]);
 
+  const alertsLoadedOkRef = useRef(false);
+  const applyAlertsResult = useCallback(
+    ([checkupRes, escalationsRes]: [
+      PromiseSettledResult<{ issue: PlaybackCheckupIssue | null }>,
+      PromiseSettledResult<{ escalations: UserEscalation[] }>,
+    ]) => {
+      if (!mountedRef.current) return;
+      if (checkupRes.status === "fulfilled" && checkupRes.value.issue) {
+        const issue = checkupRes.value.issue;
+        if (!isCheckupDismissed(issue)) setCheckup(issue);
+      }
+      if (escalationsRes.status === "fulfilled") {
+        const match = (escalationsRes.value.escalations ?? []).find(
+          (esc) => Boolean(esc.admin_reply?.trim()) && !isReplyDismissed(esc),
+        );
+        if (match) setOwnerReply(match);
+      }
+      alertsLoadedOkRef.current =
+        checkupRes.status === "fulfilled" && escalationsRes.status === "fulfilled";
+    },
+    [],
+  );
+
+  const loadAlerts = useCallback(async () => {
+    const results = await Promise.allSettled([api.playbackCheckup(), api.myEscalations()]);
+    applyAlertsResult(results);
+  }, [applyAlertsResult]);
+
   const hasLoadedAlertsRef = useRef(false);
   useEffect(() => {
     if (!active || hasLoadedAlertsRef.current) return;
     hasLoadedAlertsRef.current = true;
-    void Promise.allSettled([api.playbackCheckup(), api.myEscalations()]).then(
-      ([checkupRes, escalationsRes]) => {
-        if (!mountedRef.current) return;
-        if (checkupRes.status === "fulfilled" && checkupRes.value.issue) {
-          const issue = checkupRes.value.issue;
-          if (!isCheckupDismissed(issue)) setCheckup(issue);
-        }
-        if (escalationsRes.status === "fulfilled") {
-          const match = (escalationsRes.value.escalations ?? []).find(
-            (esc) => Boolean(esc.admin_reply?.trim()) && !isReplyDismissed(esc),
-          );
-          if (match) setOwnerReply(match);
-        }
-      },
-    );
-  }, [active]);
+    void Promise.allSettled([api.playbackCheckup(), api.myEscalations()]).then(applyAlertsResult);
+  }, [active, applyAlertsResult]);
   const patchMessageById = useCallback(
     (messageId: string, update: (m: ChatMessage) => ChatMessage) => {
       setMessages((current) =>
@@ -946,20 +1031,43 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     }
   }, [flushPendingText]);
 
+  const cancelPendingScrollUi = useCallback(() => {
+    pendingScrollUiRef.current = null;
+    if (scrollRafRef.current !== null) {
+      cancelAnimationFrame(scrollRafRef.current);
+      scrollRafRef.current = null;
+    }
+  }, []);
+
+  const scheduleScrollUiSync = useCallback(
+    (nextUi: { atTop: boolean; showJumpToLatest: boolean }) => {
+      pendingScrollUiRef.current = nextUi;
+      if (scrollRafRef.current !== null) return;
+      scrollRafRef.current = requestAnimationFrame(() => {
+        scrollRafRef.current = null;
+        const pending = pendingScrollUiRef.current;
+        pendingScrollUiRef.current = null;
+        if (!pending || !activeRef.current) return;
+        setAtTop((prev) => (prev === pending.atTop ? prev : pending.atTop));
+        setShowJumpToLatest((prev) =>
+          prev === pending.showJumpToLatest ? prev : pending.showJumpToLatest,
+        );
+      });
+    },
+    [],
+  );
+
   // Cancel any pending rAF handles on unmount.
   useEffect(() => {
     return () => {
       cancelScheduledTextFlush();
-      if (scrollRafRef.current !== null) {
-        cancelAnimationFrame(scrollRafRef.current);
-        scrollRafRef.current = null;
-      }
+      cancelPendingScrollUi();
       if (autoScrollRafRef.current !== null) {
         cancelAnimationFrame(autoScrollRafRef.current);
         autoScrollRafRef.current = null;
       }
     };
-  }, [cancelScheduledTextFlush]);
+  }, [cancelPendingScrollUi, cancelScheduledTextFlush]);
 
   // Coming back to the tab: flush any tokens buffered while hidden and pick up
   // where the reader left off, or at the newest message if they were following
@@ -972,6 +1080,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     wasActiveRef.current = active;
     if (!active) {
       cancelScheduledTextFlush();
+      cancelPendingScrollUi();
+      smoothScrollingRef.current = false;
       return;
     }
     if (!returned) return;
@@ -985,12 +1095,13 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       hasMessages: messagesRef.current.length > 0,
       scrollHeight: el.scrollHeight,
     });
+    smoothScrollingRef.current = false;
     el.scrollTop = restore.targetScrollTop;
     scrollFollowRef.current = syncTabReturnScrollState(scrollFollowRef.current, {
       restoredScrollTop: el.scrollTop,
       pinnedToBottom: restore.pinnedToBottom,
     });
-  }, [active, cancelScheduledTextFlush, flushPendingText]);
+  }, [active, cancelPendingScrollUi, cancelScheduledTextFlush, flushPendingText]);
 
   useLayoutEffect(() => {
     if (!pendingScrollRestoreRef.current || !activeRef.current) return;
@@ -1001,6 +1112,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       hasMessages: messagesRef.current.length > 0,
       scrollHeight: el.scrollHeight,
     });
+    smoothScrollingRef.current = false;
     el.scrollTop = restore.targetScrollTop;
     scrollFollowRef.current = syncTabReturnScrollState(scrollFollowRef.current, {
       restoredScrollTop: el.scrollTop,
@@ -1013,25 +1125,82 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   // if the reader was already following the bottom.
   useEffect(() => {
     const el = scrollRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
+    if (!el) return;
+    const handleScrollEnd = () => {
+      if (!smoothScrollingRef.current) return;
+      smoothScrollingRef.current = false;
+      if (!activeRef.current || messagesRef.current.length === 0) return;
+      const res = evaluateResizePin(
+        scrollFollowRef.current,
+        {
+          scrollTop: el.scrollTop,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+          hasMessages: messagesRef.current.length > 0,
+        },
+        { smoothScrolling: false },
+      );
+      scrollFollowRef.current = res.state;
+      if (res.shouldPin && !res.reachedBottom) {
+        scrollFollowRef.current = pinToBottomState(
+          scrollFollowRef.current,
+          pinScrollToBottom(el),
+        );
+      }
+    };
+    el.addEventListener("scrollend", handleScrollEnd);
+    if (typeof ResizeObserver === "undefined") {
+      return () => el.removeEventListener("scrollend", handleScrollEnd);
+    }
     const ro = new ResizeObserver(() => {
       if (!activeRef.current || messagesRef.current.length === 0) return;
-      if (scrollFollowRef.current.autoFollow) {
-        scrollFollowRef.current = pinToBottomState(scrollFollowRef.current, pinScrollToBottom(el));
+      if (!scrollFollowRef.current.autoFollow) return;
+      const res = evaluateResizePin(
+        scrollFollowRef.current,
+        {
+          scrollTop: el.scrollTop,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+          hasMessages: messagesRef.current.length > 0,
+        },
+        { smoothScrolling: smoothScrollingRef.current },
+      );
+      scrollFollowRef.current = res.state;
+      if (res.disengaged || res.reachedBottom) {
+        smoothScrollingRef.current = false;
+      }
+      if (res.disengaged) {
+        scheduleScrollUiSync({
+          atTop: res.atTop,
+          showJumpToLatest: res.showJumpToLatest,
+        });
+        return;
+      }
+      if (res.shouldPin) {
+        scrollFollowRef.current = pinToBottomState(
+          scrollFollowRef.current,
+          pinScrollToBottom(el),
+        );
       }
     });
     ro.observe(el);
     // Also follow the thread content itself: a smoothly revealed reply keeps
     // growing for a moment after the last streamed chunk.
     if (el.firstElementChild) ro.observe(el.firstElementChild);
-    return () => ro.disconnect();
-  }, []);
+    return () => {
+      el.removeEventListener("scrollend", handleScrollEnd);
+      ro.disconnect();
+    };
+  }, [scheduleScrollUiSync]);
 
   // Keep the newest message in view as tokens stream in without fighting the
   // reader if they intentionally scroll up mid-reply.
   useEffect(() => {
     if (!activeRef.current || messages.length === 0) return;
     if (!scrollFollowRef.current.follow && !scrollFollowRef.current.autoFollow) {
+      if (pendingScrollUiRef.current) {
+        pendingScrollUiRef.current = { ...pendingScrollUiRef.current, showJumpToLatest: true };
+      }
       if (!showJumpToLatestRef.current) {
         setShowJumpToLatest(true);
       }
@@ -1045,6 +1214,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       const el = scrollRef.current;
       if (!el || !activeRef.current || messagesRef.current.length === 0) return;
       if (!scrollFollowRef.current.follow && !scrollFollowRef.current.autoFollow) {
+        if (pendingScrollUiRef.current) {
+          pendingScrollUiRef.current = { ...pendingScrollUiRef.current, showJumpToLatest: true };
+        }
         if (!showJumpToLatestRef.current) {
           setShowJumpToLatest(true);
         }
@@ -1052,22 +1224,37 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       }
       const { scrollHeight } = el;
       if (scrollFollowRef.current.follow) {
+        cancelPendingScrollUi();
         scrollFollowRef.current = smoothScrollToBottomState(
           scrollFollowRef.current,
           el.scrollTop,
         );
+        smoothScrollingRef.current =
+          getScrollBehavior("smooth") === "smooth" &&
+          Math.max(0, scrollHeight - el.scrollTop - el.clientHeight) > RESIZE_CLAMP_BOTTOM_PX;
         scrollElementTo(el, { top: scrollHeight });
         setShowJumpToLatest((prev) => (prev ? false : prev));
       } else if (scrollFollowRef.current.autoFollow) {
-        if (isBusy()) {
-          scrollFollowRef.current = pinToBottomState(scrollFollowRef.current, pinScrollToBottom(el));
-        } else {
-          scrollFollowRef.current = smoothScrollToBottomState(
-            scrollFollowRef.current,
-            el.scrollTop,
-          );
-          scrollElementTo(el, { top: scrollHeight });
+        const live = applyScrollEvent(scrollFollowRef.current, {
+          scrollTop: el.scrollTop,
+          scrollHeight,
+          clientHeight: el.clientHeight,
+          hasMessages: messagesRef.current.length > 0,
+        });
+        scrollFollowRef.current = live.state;
+        if (!live.state.autoFollow) {
+          smoothScrollingRef.current = false;
+          scheduleScrollUiSync({
+            atTop: live.atTop,
+            showJumpToLatest: true,
+          });
+          return;
         }
+        smoothScrollingRef.current = false;
+        scrollFollowRef.current = pinToBottomState(
+          scrollFollowRef.current,
+          pinScrollToBottom(el),
+        );
       }
     });
     return () => {
@@ -1076,43 +1263,47 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         autoScrollRafRef.current = null;
       }
     };
-  }, [messages, busy]);
+  }, [messages, busy, cancelPendingScrollUi, scheduleScrollUiSync]);
 
   // Scrolling back up during a long answer shouldn't strand the reader or yank
   // them back down on the next streamed token.
-  // Coalesced per animation frame and only triggers state updates on boolean flips.
+  // Ref state updates synchronously on every scroll event so ResizeObserver
+  // immediately sees disengagement; React UI state stays coalesced in rAF.
   const handleScroll = useCallback(() => {
-    if (!activeRef.current || scrollRafRef.current !== null) return;
-    scrollRafRef.current = requestAnimationFrame(() => {
-      scrollRafRef.current = null;
-      const el = scrollRef.current;
-      if (!el || !activeRef.current) return;
-      const result = applyScrollEvent(scrollFollowRef.current, {
-        scrollTop: el.scrollTop,
-        scrollHeight: el.scrollHeight,
-        clientHeight: el.clientHeight,
-        hasMessages: messagesRef.current.length > 0,
-      });
-      scrollFollowRef.current = result.state;
-      setAtTop((prev) => (prev === result.atTop ? prev : result.atTop));
-      setShowJumpToLatest((prev) =>
-        prev === result.showJumpToLatest ? prev : result.showJumpToLatest,
-      );
+    const el = scrollRef.current;
+    if (!el || !activeRef.current) return;
+    const result = applyScrollEvent(scrollFollowRef.current, {
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      hasMessages: messagesRef.current.length > 0,
     });
-  }, []);
+    scrollFollowRef.current = result.state;
+    if (!result.state.autoFollow || result.distance <= RESIZE_CLAMP_BOTTOM_PX) {
+      smoothScrollingRef.current = false;
+    }
+    scheduleScrollUiSync({
+      atTop: result.atTop,
+      showJumpToLatest: result.showJumpToLatest,
+    });
+  }, [scheduleScrollUiSync]);
 
   const resetChatLocal = useCallback(() => {
     abortRequest();
     cancelScheduledTextFlush();
+    cancelPendingScrollUi();
+    smoothScrollingRef.current = false;
     pendingTextRef.current = null;
     pendingDoneAnnounceIdRef.current = null;
     conversationIdRef.current = null;
     loadingConversationIdRef.current = null;
     loadingConversationRef.current = false;
+    threadLoadErrorRef.current = null;
     pushedChatEntryRef.current = false;
     messagesRef.current = [];
     setLiveAnnouncement("");
     setLoadingConversation(false);
+    setThreadLoadError(null);
     setMessages([]);
     setConversationId(null);
     setPendingImage(null);
@@ -1123,7 +1314,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     scrollRef.current?.scrollTo({ top: 0 });
     landingScrollRef.current?.scrollTo({ top: 0 });
     setAtTop(true);
-  }, [abortRequest, cancelScheduledTextFlush]);
+  }, [abortRequest, cancelPendingScrollUi, cancelScheduledTextFlush]);
 
   const syncChatUrl = useCallback(
     (target: number | "new", options?: { replace?: boolean }) => {
@@ -1147,6 +1338,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       locationRef.current.pathname === "/" &&
       parseChatSearchParam(currentSearch).kind !== "none";
     const shouldPop = hadChatEntry && canSafelyPopChatEntry(pushedChatEntryRef.current);
+    if (externalStreamHandoffRef.current) {
+      externalStreamHandoffRef.current = false;
+      setAttachedStream(userDetachedRef.current ? null : activeSessionRef.current);
+    }
     resetChatLocal();
     if (hadChatEntry) {
       if (shouldPop) {
@@ -1163,7 +1358,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   // Tapping the Assistant tab icon closes an active chat and returns home,
   // or scrolls to the top when already on the landing screen.
   useTabReselect("/", () => {
-    if (messagesRef.current.length > 0 || loadingConversationRef.current) {
+    if (
+      messagesRef.current.length > 0 ||
+      loadingConversationRef.current ||
+      threadLoadErrorRef.current !== null
+    ) {
       startNewChat();
     } else {
       scrollElementTo(scrollRef.current, { top: 0 });
@@ -1173,10 +1372,14 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const jumpToLatest = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
+    cancelPendingScrollUi();
     scrollFollowRef.current = jumpToLatestState(scrollFollowRef.current, el.scrollTop);
+    smoothScrollingRef.current =
+      getScrollBehavior("smooth") === "smooth" &&
+      Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight) > RESIZE_CLAMP_BOTTOM_PX;
     scrollElementTo(el, { top: el.scrollHeight });
     setShowJumpToLatest(false);
-  }, []);
+  }, [cancelPendingScrollUi]);
 
   const handleEventFor = useCallback(
     (assistantMessageId: string, event: ChatEvent) => {
@@ -1366,7 +1569,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       pendingDoneAnnounceIdRef.current = null;
       setLiveAnnouncement("");
       loadingConversationIdRef.current = null;
+      loadingConversationRef.current = false;
+      threadLoadErrorRef.current = null;
       setLoadingConversation(false);
+      setThreadLoadError(null);
 
       if (forceNew) {
         cancelScheduledTextFlush();
@@ -1427,6 +1633,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           options: undefined,
           confirmations: undefined,
           isThinking: false,
+          stopped: false,
+          revealGeneration: (m.revealGeneration ?? 0) + 1,
           error: undefined,
           errorText: undefined,
           retryPayload,
@@ -1514,6 +1722,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       return {
         ...m,
         isThinking: false,
+        stopped: m.role === "assistant" ? true : m.stopped,
         tools: m.tools.map((tool) => ({ ...tool, status: "done" as const })),
         ...(isEmptyAssistant ? { error: "generation_stopped", errorText: undefined } : {}),
       };
@@ -1523,8 +1732,17 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const openConversation = useCallback(async (id: number) => {
     const { epoch } = beginRequest({ busy: false });
     cancelScheduledTextFlush();
+    cancelPendingScrollUi();
+    smoothScrollingRef.current = false;
     pendingTextRef.current = null;
+    conversationIdRef.current = null;
     loadingConversationIdRef.current = { id, epoch };
+    loadingConversationRef.current = true;
+    threadLoadErrorRef.current = null;
+    messagesRef.current = [];
+    setConversationId(null);
+    setMessages([]);
+    setThreadLoadError(null);
     setShowHistory(false);
     setShowJumpToLatest(false);
     setPendingImage(null);
@@ -1564,43 +1782,59 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           ),
         })),
       );
-    } catch {
+    } catch (err) {
       if (!isCurrentRequest(epoch)) return;
-      // Tapping a conversation and having nothing at all happen reads as the
-      // app being broken. Show the thread as failed rather than staying put.
-      setMessages([
-        {
-          id: nextId(),
-          role: "assistant",
-          content: "",
-          tools: [],
-          error: "conversation_load_failed",
-          retryOpenConversationId: id,
-        },
-      ]);
+      // Show a dedicated recovery card instead of injecting a synthetic error
+      // message, keeping conversationIdRef cleared and the composer hidden.
+      const nextError: ThreadLoadError = {
+        conversationId: id,
+        kind: classifyThreadLoadError(err),
+      };
+      threadLoadErrorRef.current = nextError;
+      setThreadLoadError(nextError);
     } finally {
       if (isCurrentRequest(epoch)) {
         loadingConversationIdRef.current = null;
+        loadingConversationRef.current = false;
         setLoadingConversation(false);
       }
     }
-  }, [beginRequest, isCurrentRequest, cancelScheduledTextFlush, syncChatUrl]);
+  }, [beginRequest, isCurrentRequest, cancelScheduledTextFlush, cancelPendingScrollUi, syncChatUrl]);
 
   useEffect(
     () => () => {
-      didMountHydrateRef.current = false;
       loadingConversationIdRef.current = null;
     },
     [],
   );
 
+  // Re-fetch failed non-polling loaders after OfflineBanner Retry without
+  // unmounting ChatPage or discarding unsent composer drafts.
+  useEffect(() => {
+    return subscribeApiTransport((event) => {
+      if (event.type !== "reconnect" || !activeRef.current) return;
+      if (!historyLoadedOkRef.current) {
+        void loadHistory();
+      }
+      if (!alertsLoadedOkRef.current) {
+        void loadAlerts();
+      }
+      const currentLoadError = threadLoadErrorRef.current;
+      const retryId =
+        currentLoadError && currentLoadError.kind === "load_failed"
+          ? currentLoadError.conversationId
+          : undefined;
+      if (retryId != null && !loadingConversationRef.current) {
+        void openConversation(retryId);
+      }
+    });
+  }, [loadHistory, loadAlerts, openConversation]);
+
   // Synchronize URL `?chat=<id>` with active thread state across mount hydration,
-  // browser Back/Forward (`POP`), and non-`POP` tab switches back to `/`.
+  // browser Back/Forward (`POP`), PUSH deep-links (e.g. notification taps),
+  // and non-`POP` tab switches back to `/`.
   useEffect(() => {
     if (!active) return;
-
-    const isInitialActiveMount = !didMountHydrateRef.current;
-    didMountHydrateRef.current = true;
 
     // Preserve router location.state handoffs (prompt, escalate, subtitleContext,
     // attachedStream) so the contextual handoff effect can consume them intact.
@@ -1612,19 +1846,18 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     const activeLoadingEntry = loadingConversationIdRef.current;
     const isActivelyLoading =
       activeLoadingEntry !== null && isCurrentRequest(activeLoadingEntry.epoch);
+    const currentLoadError = threadLoadErrorRef.current;
     const hasOpenThread =
-      messagesRef.current.length > 0 || (loadingConversationRef.current && isActivelyLoading);
+      messagesRef.current.length > 0 ||
+      (loadingConversationRef.current && isActivelyLoading) ||
+      currentLoadError !== null;
 
     if (parsed.kind === "id") {
-      if (isInitialActiveMount || navigationType === "POP") {
-        const alreadyLoaded = conversationIdRef.current === parsed.id;
-        const alreadyLoading = isActivelyLoading && activeLoadingEntry.id === parsed.id;
-        const alreadyFailed = messagesRef.current.some(
-          (m) => m.retryOpenConversationId === parsed.id,
-        );
-        if (!alreadyLoaded && !alreadyLoading && !alreadyFailed) {
-          void openConversation(parsed.id);
-        }
+      const alreadyLoaded = conversationIdRef.current === parsed.id;
+      const alreadyLoading = isActivelyLoading && activeLoadingEntry.id === parsed.id;
+      const alreadyFailed = currentLoadError?.conversationId === parsed.id;
+      if (!alreadyLoaded && !alreadyLoading && !alreadyFailed) {
+        void openConversation(parsed.id);
       }
       return;
     }
@@ -1665,8 +1898,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       const restoreTarget =
         conversationIdRef.current ??
         (isActivelyLoading ? activeLoadingEntry.id : null) ??
-        messagesRef.current.find((m) => m.retryOpenConversationId != null)
-          ?.retryOpenConversationId ??
+        currentLoadError?.conversationId ??
         "new";
       pushedChatEntryRef.current = false;
       navigate(
@@ -1687,21 +1919,34 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     isCurrentRequest,
   ]);
 
+  type PendingConversationDelete = {
+    item: ChatHistoryItem;
+    index: number;
+    wasActive: boolean;
+    previousMessages: ChatMessage[];
+    previousConversationId: number | null;
+  };
+
   const commitConversationDelete = useCallback(
-    async (pending: NonNullable<typeof pendingDeleteRef.current>) => {
-      try {
-        await api.deleteConversation(pending.item.id);
-        if (mountedRef.current) {
-          void loadHistory();
-        }
-      } catch {
-        if (!mountedRef.current) return;
-        setHistory((prev) => {
-          if (prev.some((c) => c.id === pending.item.id)) return prev;
-          const next = [...prev];
-          next.splice(Math.min(pending.index, next.length), 0, pending.item);
-          return next;
-        });
+    async (pending: PendingConversationDelete, options: { keepalive: boolean }) => {
+      await api.deleteConversation(pending.item.id, { keepalive: options.keepalive });
+      if (!options.keepalive && mountedRef.current) {
+        await loadHistory();
+      }
+    },
+    [loadHistory],
+  );
+
+  const handleConversationDeleteError = useCallback(
+    (pending: PendingConversationDelete) => {
+      if (!mountedRef.current) return;
+      setHistory((prev) => {
+        if (prev.some((c) => c.id === pending.item.id)) return prev;
+        const next = [...prev];
+        next.splice(Math.min(pending.index, next.length), 0, pending.item);
+        return next;
+      });
+      if (!hasPendingConversationDeleteRef.current()) {
         setToast({
           id: `delete-chat-${pending.item.id}-${Date.now()}`,
           type: "error",
@@ -1710,80 +1955,101 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         });
       }
     },
-    [loadHistory, t],
+    [t],
   );
 
-  const flushPendingDelete = useCallback(() => {
-    const pending = pendingDeleteRef.current;
-    if (!pending) return;
-    pendingDeleteRef.current = null;
-    void commitConversationDelete(pending);
-  }, [commitConversationDelete]);
+  const handleConversationDeleteUndo = useCallback(
+    (pending: PendingConversationDelete) => {
+      setHistory((prev) => {
+        if (prev.some((c) => c.id === pending.item.id)) return prev;
+        const next = [...prev];
+        next.splice(Math.min(pending.index, next.length), 0, pending.item);
+        return next;
+      });
+      if (
+        pending.wasActive &&
+        conversationIdRef.current === null &&
+        messagesRef.current.length === 0
+      ) {
+        conversationIdRef.current = pending.previousConversationId;
+        setConversationId(pending.previousConversationId);
+        setMessages(pending.previousMessages);
+        if (pending.previousConversationId !== null) {
+          syncChatUrl(pending.previousConversationId, { replace: true });
+        }
+      }
+      setToast(null);
+    },
+    [syncChatUrl],
+  );
 
-  const flushPendingDeleteRef = useRef(flushPendingDelete);
-  flushPendingDeleteRef.current = flushPendingDelete;
+  const handleConversationDeleteFlush = useCallback((toastId: string) => {
+    setToast((cur) => (cur?.id === toastId ? null : cur));
+  }, []);
+
+  const {
+    schedule: scheduleConversationDelete,
+    undo: undoConversationDeleteById,
+    flushIfToast: flushConversationDeleteIfToast,
+    setToastPaused: setConversationToastPaused,
+    isHidden: isConversationHidden,
+    hasPending: hasPendingConversationDelete,
+  } = useUndoableDelete<number, PendingConversationDelete>({
+    durationMs: 5000,
+    active,
+    commit: commitConversationDelete,
+    onUndo: handleConversationDeleteUndo,
+    onCommitError: handleConversationDeleteError,
+    onFlush: handleConversationDeleteFlush,
+  });
+  isConversationHiddenRef.current = isConversationHidden;
+  hasPendingConversationDeleteRef.current = hasPendingConversationDelete;
 
   useEffect(() => {
     if (!active) {
-      flushPendingDelete();
       setToast((cur) => (cur?.onUndo ? null : cur));
     }
-  }, [active, flushPendingDelete]);
+  }, [active]);
 
-  useEffect(() => {
-    return () => {
-      flushPendingDeleteRef.current();
-    };
-  }, []);
-
-  const undoConversationDelete = useCallback((id: number) => {
-    const pending = pendingDeleteRef.current;
-    if (!pending || pending.item.id !== id) return;
-    pendingDeleteRef.current = null;
-    setHistory((prev) => {
-      if (prev.some((c) => c.id === pending.item.id)) return prev;
-      const next = [...prev];
-      next.splice(Math.min(pending.index, next.length), 0, pending.item);
-      return next;
-    });
-    if (
-      pending.wasActive &&
-      conversationIdRef.current === null &&
-      messagesRef.current.length === 0
-    ) {
-      conversationIdRef.current = pending.previousConversationId;
-      setConversationId(pending.previousConversationId);
-      setMessages(pending.previousMessages);
-    }
-    setToast(null);
-  }, []);
+  const undoConversationDelete = useCallback(
+    (id: number) => {
+      undoConversationDeleteById(id);
+    },
+    [undoConversationDeleteById],
+  );
 
   const removeConversation = useCallback(
     (id: number) => {
-      if (pendingDeleteRef.current) {
-        if (pendingDeleteRef.current.item.id === id) return;
-        flushPendingDelete();
-      }
       const currentHistory = historyRef.current;
       const index = currentHistory.findIndex((c) => c.id === id);
       if (index === -1) return;
       const item = currentHistory[index];
-      const wasActive = id === conversationIdRef.current;
+      const wasActive =
+        id === conversationIdRef.current || threadLoadErrorRef.current?.conversationId === id;
       const previousMessages = wasActive ? [...messagesRef.current] : [];
+      const toastId = `undo-chat-${id}-${Date.now()}`;
 
-      pendingDeleteRef.current = {
-        item,
-        index,
-        wasActive,
-        previousMessages,
-        previousConversationId: wasActive ? id : null,
-      };
+      if (
+        !scheduleConversationDelete(
+          id,
+          {
+            item,
+            index,
+            wasActive,
+            previousMessages,
+            previousConversationId: wasActive ? id : null,
+          },
+          toastId,
+        )
+      ) {
+        return;
+      }
 
       setHistory((prev) => prev.filter((c) => c.id !== id));
       if (wasActive) startNewChat();
 
       setToast({
-        id: `undo-chat-${id}-${Date.now()}`,
+        id: toastId,
         type: "info",
         title: t("chat.deletedToastTitle"),
         message: item.title,
@@ -1792,13 +2058,16 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         onUndo: () => undoConversationDelete(id),
       });
     },
-    [flushPendingDelete, startNewChat, t, undoConversationDelete],
+    [scheduleConversationDelete, startNewChat, t, undoConversationDelete],
   );
 
   const handleToastClose = useCallback(() => {
-    flushPendingDelete();
+    const currentToast = toastRef.current;
+    if (currentToast) {
+      flushConversationDeleteIfToast(currentToast.id);
+    }
     setToast(null);
-  }, [flushPendingDelete]);
+  }, [flushConversationDeleteIfToast]);
 
   const resolveConfirmation = useCallback(
     async (messageId: string, token: string, ratingKey?: string) => {
@@ -1935,7 +2204,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       if (isBusy() && !forceNew) return;
       const { epoch, signal } = beginRequest();
       loadingConversationIdRef.current = null;
+      loadingConversationRef.current = false;
+      threadLoadErrorRef.current = null;
       setLoadingConversation(false);
+      setThreadLoadError(null);
       if (forceNew) {
         cancelScheduledTextFlush();
         pendingTextRef.current = null;
@@ -2048,9 +2320,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     lastHandledKeyRef.current = location.key;
 
     if (state.attachedStream) {
+      externalStreamHandoffRef.current = true;
       setAttachedStream(state.attachedStream);
       userDetachedRef.current = false;
     } else if (state.prompt || state.escalate || state.subtitleContext) {
+      externalStreamHandoffRef.current = false;
       setAttachedStream(null);
       userDetachedRef.current = false;
     }
@@ -2123,10 +2397,6 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const handleRetryMessage = useCallback(
     (message: ChatMessage) => {
       if (isBusy()) return;
-      if (message.retryOpenConversationId != null) {
-        void openConversation(message.retryOpenConversationId);
-        return;
-      }
       if (message.retryEscalation != null) {
         void triggerDiscordEscalation(
           message.retryEscalation.summary,
@@ -2143,22 +2413,74 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         });
       }
     },
-    [isBusy, openConversation, send, triggerDiscordEscalation],
+    [isBusy, send, triggerDiscordEscalation],
   );
 
   const openHistory = useCallback(() => {
     setHasOpenedHistory(true);
     setShowHistory(true);
   }, []);
+
+  const openReportSheet = useCallback(() => {
+    setHasOpenedReportSheet(true);
+    setShowReportSheet(true);
+  }, []);
+
+  const closeReportSheet = useCallback(() => {
+    setShowReportSheet(false);
+  }, []);
+
+  const reportInitialSummary = useMemo(() => {
+    if (conversationId == null) return "";
+    const lastUserMsg = [...messages].reverse().find((m) => m.role === "user");
+    return lastUserMsg?.content.trim() ?? "";
+  }, [conversationId, messages]);
+
+  const handleReportSubmitted = useCallback(
+    (result: ReportIssueResult) => {
+      setShowReportSheet(false);
+      const message =
+        result.message ||
+        (discordConfigured
+          ? t("triage.discordSuccess", { owner: ownerName })
+          : t("triage.reportSuccess", { owner: ownerName }));
+      setToast({
+        id: `report-${Date.now()}`,
+        type: "success",
+        title: t("triage.reportSentTitle"),
+        message,
+      });
+      if (
+        conversationIdRef.current != null &&
+        result.conversation_id === conversationIdRef.current &&
+        result.message
+      ) {
+        scrollFollowRef.current = requestFollowState(scrollFollowRef.current);
+        setMessages((current) => [
+          ...current,
+          {
+            id: nextId(),
+            role: "assistant",
+            content: result.message,
+            tools: [],
+          },
+        ]);
+        void loadHistory();
+      }
+    },
+    [discordConfigured, loadHistory, ownerName, t],
+  );
   const closeHistory = useCallback(() => setShowHistory(false), []);
   const handleAttachImageClick = useCallback(() => {
     fileInputRef.current?.click();
   }, []);
   const handleToggleStream = useCallback(() => {
     if (attachedStreamRef.current) {
+      externalStreamHandoffRef.current = false;
       userDetachedRef.current = true;
       setAttachedStream(null);
     } else if (activeSessionRef.current) {
+      externalStreamHandoffRef.current = false;
       userDetachedRef.current = false;
       setAttachedStream(activeSessionRef.current);
     }
@@ -2232,7 +2554,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   return (
     <div className="relative isolate flex h-full min-h-0 flex-1 flex-col overflow-hidden">
-      <ChatStage phase={stagePhase} invokeKey={stageInvokeKey} />
+      <ChatStage phase={stagePhase} invokeKey={stageInvokeKey} active={active} />
       <NavBar
         title={t("chat.title")}
         scrolled={!atTop}
@@ -2253,7 +2575,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   ? t("triage.discordEscalate")
                   : t("triage.reportEscalate", { owner: ownerName })
               }
-              onClick={() => void triggerDiscordEscalation()}
+              onClick={openReportSheet}
             >
               {discordConfigured ? (
                 <DiscordIcon className="h-[21px] w-[21px]" />
@@ -2261,7 +2583,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                 <SendIcon className="h-[21px] w-[21px]" />
               )}
             </BarButton>
-            {(messages.length > 0 || loadingConversation) && (
+            {(messages.length > 0 || loadingConversation || threadLoadError !== null) && (
               <BarButton
                 label={t("chat.newChat")}
                 onClick={startNewChat}
@@ -2303,6 +2625,22 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         </Suspense>
       )}
 
+      {hasOpenedReportSheet && (
+        <Suspense fallback={null}>
+          <ReportIssueSheet
+            open={showReportSheet}
+            onClose={closeReportSheet}
+            onSubmitted={handleReportSubmitted}
+            username={user?.username || ""}
+            ownerName={ownerName}
+            discordConfigured={discordConfigured}
+            conversationId={conversationId}
+            initialSummary={reportInitialSummary}
+            fallbackSession={activeSession}
+          />
+        </Suspense>
+      )}
+
       <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
         {liveAnnouncement}
       </div>
@@ -2327,14 +2665,14 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         ref={scrollRef}
         onScroll={handleScroll}
         className={
-          !loadingConversation && messages.length === 0
+          !loadingConversation && threadLoadError === null && messages.length === 0
             ? "flex min-h-0 flex-1 flex-col overflow-hidden sm:touch-pan-y sm:overflow-y-auto sm:overflow-x-hidden sm:overscroll-contain sm:[-webkit-overflow-scrolling:touch]"
             : "min-h-0 flex-1 touch-pan-y overflow-y-auto overflow-x-hidden overscroll-contain [-webkit-overflow-scrolling:touch]"
         }
       >
         <div
           className={
-            !loadingConversation && messages.length === 0
+            !loadingConversation && threadLoadError === null && messages.length === 0
               ? "flex min-h-0 flex-1 flex-col sm:mx-auto sm:min-h-full sm:w-full sm:max-w-3xl sm:flex-none sm:justify-center sm:gap-7 sm:px-6 sm:pb-6 sm:pt-4 lg:px-8"
               : "mx-auto flex min-h-full w-full max-w-3xl flex-col px-5 pb-6 pt-2 sm:px-6 lg:px-8"
           }
@@ -2347,6 +2685,12 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
             >
               <ChatThreadSkeleton />
             </Suspense>
+          ) : threadLoadError !== null ? (
+            <ThreadLoadRecoveryCard
+              error={threadLoadError}
+              onRetry={openConversation}
+              onNewChat={startNewChat}
+            />
           ) : messages.length === 0 ? (
             <>
               <div
@@ -2371,6 +2715,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                       lang={lang}
                       onAsk={(prompt, stream) => {
                         if (stream) {
+                          externalStreamHandoffRef.current = false;
                           userDetachedRef.current = false;
                           setAttachedStream(stream);
                         }
@@ -2389,7 +2734,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   {(ownerReply || checkup) && (
                     <div className="flex flex-col gap-3">
                       {ownerReply && (
-                        <div className="rounded-[22px] bg-surface p-3.5 shadow-[inset_0_0_0_1px_rgb(255_255_255/0.08)] backdrop-blur-xl sm:p-4">
+                        <div className="rounded-card bg-surface p-3.5 sm:p-4">
                           <div className="flex items-start justify-between gap-3">
                             <div className="flex min-w-0 items-start gap-3">
                               <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent/[0.15] text-accent-text">
@@ -2416,7 +2761,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                                 setOwnerReply(null);
                               }}
                               aria-label={t("home.dismiss")}
-                              className="-mr-2 -mt-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-colors hover:bg-fill-2 hover:text-label"
+                              className="-mr-2 -mt-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-[transform,background-color,color] hover:bg-fill-2 hover:text-label active:scale-90"
                             >
                               <XIcon className="h-4 w-4" />
                             </button>
@@ -2425,7 +2770,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                       )}
 
                       {checkup && (
-                        <div className="rounded-[22px] bg-surface p-3.5 shadow-[inset_0_0_0_1px_rgb(255_255_255/0.08)] backdrop-blur-xl sm:p-4">
+                        <div className="rounded-card bg-surface p-3.5 sm:p-4">
                           <div className="flex items-center justify-between gap-2">
                             <div className="flex min-w-0 items-center gap-2.5">
                               <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-warning/[0.15] text-warning">
@@ -2440,7 +2785,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                                 setCheckup(null);
                               }}
                               aria-label={t("home.dismiss")}
-                              className="-mr-2 -mt-1 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-colors hover:bg-fill-2 hover:text-label"
+                              className="-mr-2 -mt-1 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-[transform,background-color,color] hover:bg-fill-2 hover:text-label active:scale-90"
                             >
                               <XIcon className="h-4 w-4" />
                             </button>
@@ -2518,7 +2863,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                         key={key}
                         type="button"
                         onClick={() => void send(prompt, stream ? (activeSession ?? undefined) : undefined)}
-                        className="min-h-[44px] min-w-[44px] whitespace-nowrap rounded-full bg-surface-2 px-3.5 py-2 text-footnote font-medium text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.12),inset_0_0_0_1px_rgb(255_255_255/0.08)] backdrop-blur-md transition-[transform,background-color] duration-500 ease-spring hover:bg-surface-3 active:scale-95 sm:px-4 sm:py-2.5 sm:text-subhead"
+                        className="min-h-[44px] min-w-[44px] whitespace-nowrap rounded-full bg-surface-2 px-3.5 py-2 text-footnote font-medium text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.12),inset_0_0_0_1px_rgb(255_255_255/0.08)] transition-[transform,background-color] duration-500 ease-spring hover:bg-surface-3 active:scale-95 sm:px-4 sm:py-2.5 sm:text-subhead"
                       >
                         {label}
                       </button>
@@ -2586,7 +2931,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       <div
         className={`relative z-10 shrink-0 touch-none select-none overscroll-none px-5 pt-2 transition-colors duration-[1600ms] sm:px-6 lg:px-8 ${
           stageActive ? "bg-transparent" : "bg-canvas/95"
-        } ${!loadingConversation && messages.length === 0 ? "hidden" : ""}`}
+        } ${(!loadingConversation && messages.length === 0) || threadLoadError !== null ? "hidden" : ""}`}
         style={{ paddingBottom: "max(var(--tabbar-space), 16px)" }}
       >
         {/* While the stage glows, the bar goes clear so the light runs
@@ -2629,7 +2974,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
             <span className="min-w-0 truncate">
               {t("now.askingAbout")}{" "}
-              <span className="text-label-2">{attachedStream.title || "Plex"}</span>
+              <span className="text-label-2">
+                {attachedStream.title?.trim() || t("chat.attachedStream.defaultTitle")}
+              </span>
             </span>
           </p>
         )}
@@ -2650,7 +2997,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       </div>
       {hasShownToast && (
         <Suspense fallback={null}>
-          <LazyToast toast={toast} onClose={handleToastClose} />
+          <LazyToast
+            toast={toast}
+            onClose={handleToastClose}
+            onPauseChange={setConversationToastPaused}
+          />
         </Suspense>
       )}
     </div>
@@ -2794,6 +3145,8 @@ export const ChatComposer = memo(
     const placeholderText = isLanding ? t("home.placeholder") : t("chat.placeholder");
     const textareaAriaLabel = isLanding ? t("home.inputLabel") : t("chat.inputLabel");
     const iconSizeClass = isLanding ? "h-5 w-5" : "h-[19px] w-[19px]";
+    const attachedStreamTitle =
+      attachedStream?.title?.trim() || t("chat.attachedStream.defaultTitle");
 
     return (
       <ComposerAuraShell state={composerState}>
@@ -2821,12 +3174,12 @@ export const ChatComposer = memo(
               aria-pressed={Boolean(attachedStream)}
               aria-label={
                 attachedStream
-                  ? `${t("chat.attachedStream.detach")}: ${attachedStream.title || "Plex"}`
+                  ? `${t("chat.attachedStream.detach")}: ${attachedStreamTitle}`
                   : t("chat.attachedStream.attachActive")
               }
               title={
                 attachedStream
-                  ? `${t("now.askingAbout")} ${attachedStream.title || "Plex"}`
+                  ? `${t("now.askingAbout")} ${attachedStreamTitle}`
                   : t("chat.attachedStream.attachActive")
               }
               className={`relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-colors duration-300 active:scale-90 ${
@@ -3022,14 +3375,14 @@ function ImageAttachmentPreview({
       {error && (
         <div
           role="alert"
-          className="flex items-center justify-between gap-2 rounded-[16px] bg-danger/[0.12] px-3.5 py-2 text-footnote text-danger"
+          className="flex items-center justify-between gap-2 rounded-[16px] bg-danger/[0.12] px-3.5 py-2 text-footnote text-danger-text"
         >
           <span>{error}</span>
           <button
             type="button"
             onClick={onDismissError}
             aria-label={t("common.close")}
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-danger hover:bg-danger/[0.14]"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-danger-text hover:bg-danger/[0.14]"
           >
             <XIcon className="h-4 w-4" />
           </button>
@@ -3113,12 +3466,12 @@ function StatusCard({
   const progress = lead ? Math.max(2, Math.min(100, lead.progress)) : 0;
 
   return (
-    <div className="overflow-hidden rounded-[24px] bg-surface shadow-[inset_0_0_0_1px_rgb(255_255_255/0.08),inset_0_1px_0_rgb(255_255_255/0.1),0_24px_48px_-24px_rgb(0_0_0/0.7)] backdrop-blur-xl">
+    <div className="overflow-hidden rounded-card bg-surface">
       {session && (
         <div className="flex items-center gap-3.5 p-3.5 sm:p-4">
           <span className="relative h-[54px] w-[38px] shrink-0">
-            <span className="absolute inset-x-0.5 bottom-0 top-2 rounded-lg bg-[#c7743f] opacity-60 blur-[10px]" />
-            <span className="relative flex h-full w-full items-center justify-center rounded-lg bg-gradient-to-br from-[#5a3a2a] to-[#2a1c16] text-[#f0b58a] shadow-[inset_0_0_0_1px_rgb(255_255_255/0.1)]">
+            <span className="absolute inset-x-0.5 bottom-0 top-2 rounded-lg bg-accent-grad-to opacity-60 blur-[10px]" />
+            <span className="relative flex h-full w-full items-center justify-center rounded-lg bg-gradient-to-br from-surface-bubble to-surface-solid text-accent-grad-from shadow-[inset_0_0_0_1px_rgb(255_255_255/0.1)]">
               <PlayIcon className="h-4 w-4 fill-current [stroke-width:1.5]" />
             </span>
           </span>
@@ -3316,7 +3669,10 @@ export const MessageBubble = memo(function MessageBubble({
   // Streamed text flows in at a steady pace, word by word, rather than in
   // network-sized bursts. History and reduced-motion users get it at once.
   const isStreaming = Boolean(isLatestAssistant && isBusy);
-  const { shown: shownContent, revealing } = useSmoothReveal(cleanContent, isStreaming);
+  const { shown: shownContent, revealing } = useSmoothReveal(cleanContent, isStreaming, {
+    stopped: Boolean(message.stopped),
+    resetKey: message.revealGeneration,
+  });
 
   const hasError = Boolean(message.error || message.errorText);
   const confirmations = message.confirmations ?? [];
@@ -3369,9 +3725,7 @@ export const MessageBubble = memo(function MessageBubble({
   );
   const canRetry = Boolean(
     message.error &&
-      (message.retryPayload ||
-        message.retryOpenConversationId != null ||
-        message.retryEscalation != null),
+      (message.retryPayload || message.retryEscalation != null),
   );
   const showCopy = Boolean(cleanContent) && !revealing;
   const thinkingLabel = message.isThinking
@@ -3634,6 +3988,71 @@ function CopyMessageButton({ text }: { text: string }) {
         {announcement}
       </span>
     </div>
+  );
+}
+
+export function ThreadLoadRecoveryCard({
+  error,
+  onRetry,
+  onNewChat,
+}: {
+  error: ThreadLoadError;
+  onRetry: (id: number) => void;
+  onNewChat: () => void;
+}) {
+  const { t } = useTranslation();
+  const isNotFound = error.kind === "not_found";
+  const title = isNotFound
+    ? t("chat.errors.conversation_not_found_title")
+    : t("chat.errors.conversation_load_failed_title");
+  const description = isNotFound
+    ? t("chat.errors.conversation_not_found")
+    : t("chat.errors.conversation_load_failed");
+
+  return (
+    <section
+      aria-label={title}
+      className="flex flex-1 items-center justify-center py-6"
+    >
+      <div
+        role="alert"
+        className="w-full max-w-[460px] rounded-card border border-accent/25 bg-surface-solid p-6 shadow-[0_20px_50px_rgb(0_0_0/0.45)] sm:p-7"
+      >
+        <div className="flex items-start gap-3.5">
+          <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-accent/25 bg-accent/[0.12] text-accent-text">
+            <AlertIcon className="h-5 w-5" />
+          </div>
+          <div className="flex min-w-0 flex-col gap-1.5">
+            <h2 className="text-body font-semibold tracking-tight text-label">
+              {title}
+            </h2>
+            <p className="text-subhead leading-relaxed text-label-2">
+              {description}
+            </p>
+          </div>
+        </div>
+        <div className="mt-6 flex flex-wrap items-center justify-end gap-3">
+          {!isNotFound && (
+            <button
+              type="button"
+              onClick={() => onRetry(error.conversationId)}
+              className="btn btn-sm btn-gray shrink-0 gap-1.5 border border-sep"
+            >
+              <RefreshIcon className="h-3.5 w-3.5 text-label-2" />
+              <span>{t("common.retry")}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onNewChat}
+            className="btn btn-sm btn-filled shrink-0 gap-1.5"
+          >
+            <ComposeIcon className="h-3.5 w-3.5" />
+            <span>{t("chat.newChat")}</span>
+          </button>
+        </div>
+      </div>
+    </section>
   );
 }
 

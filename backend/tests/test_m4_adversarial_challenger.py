@@ -139,7 +139,6 @@ def arr_honeytrap(monkeypatch):
         "get_user_tag_ids",
         "get_category_tag_ids",
         "ensure_searchable_tag",
-        "get_or_create_user_tag",
         "request",
         "post",
         "get",

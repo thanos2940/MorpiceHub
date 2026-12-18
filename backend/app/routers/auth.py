@@ -206,11 +206,16 @@ async def update_me(
 ) -> PublicUser:
     if payload.locale not in {"el", "en"}:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unsupported locale")
-    user.locale = payload.locale
-    session.add(user)
+    db_user = session.get(User, user.id)
+    if db_user is None:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED, "Session no longer valid"
+        )
+    db_user.locale = payload.locale
+    session.add(db_user)
     session.commit()
-    session.refresh(user)
-    return PublicUser.of(user)
+    session.refresh(db_user)
+    return PublicUser.of(db_user)
 
 
 @router.post("/logout")

@@ -1,0 +1,472 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createServer } from "vite";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SRC = path.resolve(__dirname, "../src");
+
+function readSrc(relPath) {
+  return fs.readFileSync(path.join(SRC, relPath), "utf8");
+}
+
+const server = await createServer({
+  server: { middlewareMode: true, hmr: false },
+  appType: "custom",
+});
+
+test.after(async () => {
+  await server.close();
+});
+
+/**
+ * Minimal synchronous React 18 test harness using react-dom/client with a
+ * lightweight stub DOM so hooks (useEffect, timers, pagehide, keydown) run
+ * identically to a browser without pulling in jsdom.
+ */
+function createStubDom() {
+  const windowListeners = new Map();
+  const rootEl = { id: "root", inert: false };
+  const mainEl = { id: "main-content", focused: false, focus() { this.focused = true; } };
+  let activeElement = null;
+  let toastRegions = [];
+
+  class StubNode {
+    constructor(tag = "div") {
+      this.tagName = tag.toUpperCase();
+      this.nodeType = 1;
+      this.children = [];
+      this.parentNode = null;
+      this.isConnected = true;
+      this.focused = false;
+      this.attributes = new Map();
+    }
+    appendChild(child) {
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    }
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx !== -1) this.children.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    }
+    contains(target) {
+      if (!target) return false;
+      if (target === this) return true;
+      return this.children.some((c) => c.contains?.(target));
+    }
+    focus() {
+      this.focused = true;
+      activeElement = this;
+    }
+    getClientRects() {
+      return [{ width: 40, height: 40 }];
+    }
+    querySelectorAll() {
+      return this.children.filter((c) => c.tagName === "BUTTON");
+    }
+    addEventListener() {}
+    removeEventListener() {}
+  }
+
+  const stubWindow = {
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      windowListeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(event) {
+      for (const fn of [...(windowListeners.get(event.type) ?? [])]) {
+        fn(event);
+      }
+      return true;
+    },
+    requestAnimationFrame(cb) {
+      return setTimeout(cb, 0);
+    },
+    cancelAnimationFrame(id) {
+      clearTimeout(id);
+    },
+    setTimeout,
+    clearTimeout,
+    HTMLElement: StubNode,
+    HTMLIFrameElement: class extends StubNode {},
+  };
+
+  const stubDocument = {
+    nodeType: 9,
+    createElement(tag) {
+      const node = new StubNode(tag);
+      node.ownerDocument = stubDocument;
+      return node;
+    },
+    createTextNode(text) {
+      return { nodeType: 3, nodeValue: String(text) };
+    },
+    getElementById(id) {
+      if (id === "root") return rootEl;
+      if (id === "main-content") return mainEl;
+      return null;
+    },
+    querySelectorAll(selector) {
+      if (selector === '[data-toast-region="true"]') return toastRegions;
+      return [];
+    },
+    get activeElement() {
+      return activeElement;
+    },
+    set activeElement(val) {
+      activeElement = val;
+    },
+    body: new StubNode("body"),
+    defaultView: stubWindow,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  return {
+    StubNode,
+    rootEl,
+    mainEl,
+    stubWindow,
+    stubDocument,
+    setToastRegions(regions) {
+      toastRegions = regions;
+    },
+    setActiveElement(el) {
+      activeElement = el;
+    },
+    getActiveElement() {
+      return activeElement;
+    },
+  };
+}
+
+async function withStubDom(fn) {
+  const dom = createStubDom();
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLIFrameElement: globalThis.HTMLIFrameElement,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+  };
+  globalThis.window = dom.stubWindow;
+  globalThis.document = dom.stubDocument;
+  globalThis.HTMLElement = dom.StubNode;
+  globalThis.HTMLIFrameElement = dom.stubWindow.HTMLIFrameElement;
+  globalThis.requestAnimationFrame = dom.stubWindow.requestAnimationFrame;
+  globalThis.cancelAnimationFrame = dom.stubWindow.cancelAnimationFrame;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  try {
+    await fn(dom);
+  } finally {
+    globalThis.window = prev.window;
+    globalThis.document = prev.document;
+    globalThis.HTMLElement = prev.HTMLElement;
+    globalThis.HTMLIFrameElement = prev.HTMLIFrameElement;
+    globalThis.requestAnimationFrame = prev.requestAnimationFrame;
+    globalThis.cancelAnimationFrame = prev.cancelAnimationFrame;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prev.IS_REACT_ACT_ENVIRONMENT;
+  }
+}
+
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test("useUndoableDelete commits independently of Toast, tracks in-flight keys, flushes once on pagehide, and syncs pause only for matching toastId", async () => {
+  const { useUndoableDelete } = await server.ssrLoadModule("./src/hooks/useUndoableDelete.ts");
+  const { createRoot } = await import("react-dom/client");
+  const { act } = React;
+
+  await withStubDom(async (dom) => {
+    const container = dom.stubDocument.createElement("div");
+    const root = createRoot(container);
+
+    const commits = [];
+    const undos = [];
+    const errors = [];
+    const flushes = [];
+    let commitImpl = async (payload, options) => {
+      commits.push({ payload, options });
+    };
+
+    let hookApi = null;
+    function Harness({ active = true, durationMs = 60 }) {
+      hookApi = useUndoableDelete({
+        durationMs,
+        active,
+        commit: (payload, options) => commitImpl(payload, options),
+        onUndo: (payload) => undos.push(payload),
+        onCommitError: (payload, err) => errors.push({ payload, err }),
+        onFlush: (toastId) => flushes.push(toastId),
+      });
+      return null;
+    }
+
+    await act(async () => {
+      root.render(React.createElement(Harness, { active: true, durationMs: 60 }));
+    });
+
+    // 1. Independent timer commits even if no toast onClose is called (e.g. competing toast replaced it).
+    await act(async () => {
+      hookApi.schedule("rk-1", { id: "rk-1" }, "toast-1");
+    });
+    assert.equal(hookApi.isHidden("rk-1"), true);
+    assert.equal(hookApi.hiddenKeys.has("rk-1"), true);
+
+    // Unrelated toast close must NOT flush rk-1 prematurely.
+    await act(async () => {
+      assert.equal(hookApi.flushIfToast("other-toast"), false);
+    });
+    assert.equal(commits.length, 0);
+
+    await act(async () => {
+      await delay(90);
+    });
+    assert.equal(commits.length, 1);
+    assert.deepEqual(commits[0], { payload: { id: "rk-1" }, options: { keepalive: false } });
+    assert.deepEqual(flushes, ["toast-1"]);
+    assert.equal(hookApi.isHidden("rk-1"), false);
+
+    // 2. Rapid consecutive deletes: A flushes immediately & stays hidden while in-flight, B is pending.
+    let resolveA;
+    commitImpl = (payload, options) => {
+      commits.push({ payload, options });
+      if (payload.id === "rk-A") {
+        return new Promise((r) => {
+          resolveA = r;
+        });
+      }
+      return Promise.resolve();
+    };
+
+    await act(async () => {
+      hookApi.schedule("rk-A", { id: "rk-A" }, "toast-A");
+    });
+    await act(async () => {
+      hookApi.schedule("rk-B", { id: "rk-B" }, "toast-B");
+    });
+
+    assert.equal(hookApi.isHidden("rk-A"), true, "in-flight A must stay hidden");
+    assert.equal(hookApi.isInFlight("rk-A"), true, "A must be tracked as in-flight");
+    assert.equal(hookApi.isHidden("rk-B"), true, "pending B must be hidden");
+    assert.equal(hookApi.isInFlight("rk-B"), false);
+
+    // Pause only while matching toast-B is hovered/focused/dragged.
+    await act(async () => {
+      hookApi.setToastPaused(true, "toast-B");
+    });
+    await act(async () => {
+      await delay(90);
+    });
+    assert.equal(hookApi.hasPending(), true, "B must remain pending while matching toast-B is paused");
+
+    // Hovering a non-matching toast resumes the timer (simulating competing toast replacing hovered Undo toast).
+    await act(async () => {
+      hookApi.setToastPaused(true, "competing-toast");
+    });
+
+    // Resolve A while B is still pending.
+    await act(async () => {
+      resolveA();
+      await Promise.resolve();
+    });
+    assert.equal(hookApi.isHidden("rk-A"), false, "A should clear from hidden once commit settles");
+    assert.equal(hookApi.isHidden("rk-B"), true, "B must still be hidden");
+
+    // Undo B before timer finishes.
+    await act(async () => {
+      assert.equal(hookApi.undo("rk-B"), true);
+    });
+    assert.equal(undos.length, 1);
+    assert.deepEqual(undos[0], { id: "rk-B" });
+    assert.equal(hookApi.isHidden("rk-B"), false);
+
+    // 2b. Tab deactivation (active: false) flushes pending delete immediately.
+    commits.length = 0;
+    commitImpl = async (payload, options) => {
+      commits.push({ payload, options });
+    };
+    await act(async () => {
+      hookApi.schedule("rk-tab", { id: "rk-tab" }, "toast-tab");
+    });
+    await act(async () => {
+      root.render(React.createElement(Harness, { active: false, durationMs: 60 }));
+    });
+    assert.equal(commits.length, 1);
+    assert.deepEqual(commits[0], { payload: { id: "rk-tab" }, options: { keepalive: false } });
+    await act(async () => {
+      root.render(React.createElement(Harness, { active: true, durationMs: 60 }));
+    });
+
+    // 3. pagehide flushes pending item with keepalive: true exactly once (unmount does NOT double-commit).
+    commits.length = 0;
+    await act(async () => {
+      hookApi.schedule("rk-C", { id: "rk-C" }, "toast-C");
+    });
+    await act(async () => {
+      dom.stubWindow.dispatchEvent({ type: "pagehide" });
+    });
+    await act(async () => {
+      root.unmount();
+    });
+    await Promise.resolve();
+
+    assert.equal(commits.length, 1, "pagehide + unmount must commit pending item exactly once");
+    assert.deepEqual(commits[0], { payload: { id: "rk-C" }, options: { keepalive: true } });
+  });
+});
+
+test("api.deleteConversation and api.removeWatchlistItem forward keepalive and rawRequest skips AbortController timeout", async () => {
+  const { api } = await server.ssrLoadModule("./src/api.ts");
+  const prevFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    return new Response(JSON.stringify({ ok: true, status: "deleted", rating_key: "rk-9" }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  try {
+    await api.deleteConversation(42);
+    await api.deleteConversation(42, { keepalive: true });
+    await api.removeWatchlistItem("rk-9", "Dune");
+    await api.removeWatchlistItem("rk-9", "Dune", { keepalive: true });
+
+    assert.equal(calls.length, 4);
+    assert.equal(calls[0].init.keepalive, undefined);
+    assert.ok(calls[0].init.signal instanceof AbortSignal, "normal delete should attach AbortSignal timeout");
+
+    assert.equal(calls[1].init.keepalive, true);
+    assert.equal(calls[1].init.signal, undefined, "keepalive delete must skip AbortController timeout signal");
+
+    assert.equal(calls[2].init.keepalive, undefined);
+    assert.ok(calls[2].init.signal instanceof AbortSignal, "normal watchlist remove should attach AbortSignal timeout");
+
+    assert.equal(calls[3].init.keepalive, true);
+    assert.equal(calls[3].init.signal, undefined, "keepalive watchlist remove must skip AbortController timeout signal");
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("useModalDialog cycles Tab and Shift+Tab into [data-toast-region='true'] controls while keeping #root inert", async () => {
+  const { useModalDialog } = await server.ssrLoadModule("./src/hooks/useModalDialog.ts");
+  const { createRoot } = await import("react-dom/client");
+  const { act } = React;
+
+  await withStubDom(async (dom) => {
+    const container = dom.stubDocument.createElement("div");
+    const root = createRoot(container);
+
+    const panel = dom.stubDocument.createElement("div");
+    const modalBtn1 = dom.stubDocument.createElement("button");
+    const modalBtn2 = dom.stubDocument.createElement("button");
+    panel.appendChild(modalBtn1);
+    panel.appendChild(modalBtn2);
+
+    const toastRegion = dom.stubDocument.createElement("div");
+    const undoBtn = dom.stubDocument.createElement("button");
+    const closeBtn = dom.stubDocument.createElement("button");
+    toastRegion.appendChild(undoBtn);
+    toastRegion.appendChild(closeBtn);
+    dom.setToastRegions([toastRegion]);
+
+    const panelRef = { current: panel };
+
+    function ModalHarness({ open }) {
+      useModalDialog({ open, onClose: () => {}, panelRef });
+      return null;
+    }
+
+    await act(async () => {
+      root.render(React.createElement(ModalHarness, { open: true }));
+    });
+
+    assert.equal(dom.rootEl.inert, true, "#root must remain inert while modal is open");
+
+    const pressTab = (shiftKey = false) => {
+      let prevented = false;
+      dom.stubWindow.dispatchEvent({
+        type: "keydown",
+        key: "Tab",
+        shiftKey,
+        preventDefault() {
+          prevented = true;
+        },
+      });
+      return prevented;
+    };
+
+    // Start at last modal button -> Tab moves into Toast Undo button -> Close -> wraps to modalBtn1
+    dom.setActiveElement(modalBtn2);
+    assert.equal(pressTab(false), true);
+    assert.equal(dom.getActiveElement(), undoBtn, "Tab from last modal button should focus Toast Undo button");
+
+    assert.equal(pressTab(false), true);
+    assert.equal(dom.getActiveElement(), closeBtn, "Tab from Undo button should focus Toast Close button");
+
+    assert.equal(pressTab(false), true);
+    assert.equal(dom.getActiveElement(), modalBtn1, "Tab from Toast Close button should wrap to first modal button");
+
+    // Shift+Tab from first modal button -> Toast Close -> Toast Undo -> last modal button
+    assert.equal(pressTab(true), true);
+    assert.equal(dom.getActiveElement(), closeBtn);
+
+    assert.equal(pressTab(true), true);
+    assert.equal(dom.getActiveElement(), undoBtn);
+
+    assert.equal(pressTab(true), true);
+    assert.equal(dom.getActiveElement(), modalBtn2);
+
+    assert.equal(dom.rootEl.inert, true, "#root must stay inert throughout toast focus cycle");
+
+    await act(async () => {
+      root.unmount();
+    });
+    assert.equal(dom.rootEl.inert, false, "#root inert must clear on modal close");
+  });
+});
+
+test("Toast marks notification region with data-toast-region='true' and Pages wire badge filtering + syncChatUrl", async () => {
+  const { Toast } = await server.ssrLoadModule("./src/components/Toast.tsx");
+  const html = renderToStaticMarkup(
+    React.createElement(Toast, {
+      toast: {
+        id: "t-1",
+        type: "info",
+        title: "Removed",
+        message: "Dune",
+        durationMs: 5000,
+        undoLabel: "Undo",
+        onUndo: () => {},
+      },
+      onClose: () => {},
+    }),
+  );
+  assert.match(html, /data-toast-region="true"/, "Toast container must carry data-toast-region='true'");
+
+  const reqSrc = readSrc("pages/Requests.tsx");
+  assert.match(reqSrc, /const visibleRequests = useMemo/);
+  assert.match(reqSrc, /for \(const r of visibleRequests\)/);
+  assert.match(reqSrc, /key:\s*"all",[\s\S]{0,80}count:\s*visibleRequests\.length/);
+  assert.match(reqSrc, /onPauseChange=\{setWatchlistToastPaused\}/);
+
+  const chatSrc = readSrc("pages/Chat.tsx");
+  assert.match(chatSrc, /syncChatUrl\(pending\.previousConversationId,\s*\{\s*replace:\s*true\s*\}\)/);
+  assert.match(chatSrc, /!hasPendingConversationDeleteRef\.current\(\)/);
+  assert.match(chatSrc, /!isConversationHiddenRef\.current\(c\.id\)/);
+  assert.match(chatSrc, /onPauseChange=\{setConversationToastPaused\}/);
+});

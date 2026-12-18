@@ -216,7 +216,102 @@ try {
   assert(src.includes("handleLoadOlder"), "Requests.tsx must wire handleLoadOlder");
   console.log("✓ Pagination merge deduplication and Load older wiring passed");
 
-  // 5. Network-first revalidate: "await" + single state update per stale-window poll tick
+  // 5. Shared mutation error toast helper (resolveRequestMutationError)
+  const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
+  const i18n = i18nMod.default;
+  const apiMod = await server.ssrLoadModule("./src/api.ts");
+  const { ApiError, NetworkError } = apiMod;
+  const { resolveRequestMutationError } = requestsMod;
+  assert.strictEqual(
+    typeof resolveRequestMutationError,
+    "function",
+    "resolveRequestMutationError must be exported",
+  );
+
+  const tEn = i18n.getFixedT("en");
+  const tEl = i18n.getFixedT("el");
+  const fallbackEn = tEn("requests.failedToRequest");
+  const fallbackEl = tEl("requests.failedToRequest");
+
+  // 5a. ApiError with known errorCode -> localized message, errorCode diagnostic, no raw detail leak
+  const knownApiErr = new ApiError(404, "Raw backend detail", "title_not_found");
+  assert.deepStrictEqual(
+    resolveRequestMutationError(knownApiErr, tEn, fallbackEn),
+    {
+      message: tEn("requests.errors.title_not_found"),
+      diagnostic: { code: "title_not_found" },
+    },
+    "Known ApiError errorCode must localize in EN with code diagnostic",
+  );
+  assert.deepStrictEqual(
+    resolveRequestMutationError(knownApiErr, tEl, fallbackEl),
+    {
+      message: tEl("requests.errors.title_not_found"),
+      diagnostic: { code: "title_not_found" },
+    },
+    "Known ApiError errorCode must localize in EL with code diagnostic",
+  );
+
+  // 5b. ApiError with unknown errorCode -> fallback message, errorCode diagnostic
+  const unknownApiErr = new ApiError(502, "Raw upstream failure", "unmapped_request_error");
+  assert.deepStrictEqual(
+    resolveRequestMutationError(unknownApiErr, tEn, fallbackEn),
+    {
+      message: fallbackEn,
+      diagnostic: { code: "unmapped_request_error" },
+    },
+    "Unknown ApiError errorCode must fall back to fallback message while preserving code diagnostic",
+  );
+
+  // 5c. ApiError without errorCode -> fallback message, HTTP status diagnostic
+  const statusOnlyApiErr = new ApiError(503, "Service unavailable");
+  assert.deepStrictEqual(
+    resolveRequestMutationError(statusOnlyApiErr, tEn, fallbackEn),
+    {
+      message: fallbackEn,
+      diagnostic: { code: 503 },
+    },
+    "ApiError without errorCode must fall back to fallback message with HTTP status diagnostic",
+  );
+
+  // 5d. NetworkError -> localized offline message and offline detail diagnostic
+  assert.deepStrictEqual(
+    resolveRequestMutationError(new NetworkError(), tEn, fallbackEn),
+    {
+      message: tEn("common.offline"),
+      diagnostic: { detail: tEn("common.offline") },
+    },
+    "NetworkError must return common.offline message and offline detail diagnostic",
+  );
+  assert.deepStrictEqual(
+    resolveRequestMutationError(new NetworkError(), tEl, fallbackEl),
+    {
+      message: tEl("common.offline"),
+      diagnostic: { detail: tEl("common.offline") },
+    },
+    "NetworkError must return localized EL offline message and detail diagnostic",
+  );
+
+  // 5e. Generic Error and unknown thrown values -> fallback message, undefined diagnostic
+  assert.deepStrictEqual(
+    resolveRequestMutationError(new Error("Unexpected internal failure"), tEn, fallbackEn),
+    {
+      message: fallbackEn,
+      diagnostic: undefined,
+    },
+    "Generic Error must return fallback message with undefined diagnostic",
+  );
+  assert.deepStrictEqual(
+    resolveRequestMutationError("unexpected string", tEn, fallbackEn),
+    {
+      message: fallbackEn,
+      diagnostic: undefined,
+    },
+    "Non-Error thrown value must return fallback message with undefined diagnostic",
+  );
+  console.log("✓ resolveRequestMutationError unit tests passed");
+
+  // 6. Network-first revalidate: "await" + single state update per stale-window poll tick
   assert(
     fetchMyReqBody.includes('revalidate: "await"'),
     "fetchMyRequests must pass revalidate: 'await' when called with a poll AbortSignal",
@@ -226,7 +321,6 @@ try {
     "fetchMyRequests must skip duplicate state updates already applied by subscribeApiCache",
   );
 
-  const apiMod = await server.ssrLoadModule("./src/api.ts");
   apiMod.clearApiCache();
   const realDateNow = Date.now;
   const realFetch = globalThis.fetch;

@@ -973,6 +973,11 @@ describe("Search, subtitle lookup, closeSelection, and page polling abort lifecy
     );
     assert.match(
       adminSrc,
+      /await loadOverview\(false,\s*signal,\s*"await"\)/,
+      "Admin.tsx pollOverview must pass revalidate: 'await' with force=false",
+    );
+    assert.match(
+      adminSrc,
       /await loadTab\(current,\s*false,\s*signal,\s*loadedTabsRef\.current\.has\(current\),\s*"await"\)/,
       "Admin.tsx pollLiveTab must pass revalidate: 'await' with force=false",
     );
@@ -993,7 +998,7 @@ describe("Search, subtitle lookup, closeSelection, and page polling abort lifecy
     assert.match(requestsSrc, /window\.clearTimeout\(timer\);\s*controller\.abort\(\);/, "Requests.tsx search cleanup must abort controller");
     assert.match(
       requestsSrc,
-      /api\.myRequests\([\s\S]*?\{\s*signal,\s*revalidate:\s*"await"\s*\}/,
+      /fetchRequestsWindow\([\s\S]*?\{\s*signal,\s*revalidate:\s*"await"\s*\}[\s\S]*?api\.myRequests\(opts\)/,
       "Requests.tsx polling must forward signal with revalidate: 'await' to api.myRequests",
     );
 

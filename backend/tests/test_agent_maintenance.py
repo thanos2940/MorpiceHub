@@ -1,0 +1,636 @@
+"""Unit tests for centralized planned-maintenance handling in AI chat handlers and loop."""
+
+from __future__ import annotations
+
+import logging
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app import subtitles
+from app.agent.handlers import ToolContext
+from app.agent.loop import _dispatch, execute_confirmation, pending
+from app.agent.prompt import build_system_instruction
+from app.integrations.arr import radarr, sonarr
+from app.integrations.base import IntegrationError, ServiceMaintenanceError
+from app.integrations.maintainerr import maintainerr
+from app.integrations.omnisub import OmnisubMaintenanceError, omnisub
+from app.integrations.plex import plex
+from app.integrations.plex_discover import plex_discover
+from app.integrations.pulsarr import pulsarr
+from app.integrations.tautulli import tautulli
+from app.models import Role, User
+
+INTERNAL_SERVICE_NAMES = (
+    "radarr",
+    "sonarr",
+    "pulsarr",
+    "omnisub",
+    "qbittorrent",
+    "tautulli",
+    "maintainerr",
+)
+
+
+def _warnings_or_higher(records: list[logging.LogRecord]) -> list[logging.LogRecord]:
+    return [r for r in records if r.levelno >= logging.WARNING]
+
+
+def _info_records(records: list[logging.LogRecord]) -> list[logging.LogRecord]:
+    return [r for r in records if r.levelno == logging.INFO]
+
+
+def _assert_plain_maintenance_text(text: str, locale: str) -> None:
+    lower = text.lower()
+    for internal in INTERNAL_SERVICE_NAMES:
+        assert internal not in lower, f"Leaked internal service name {internal!r} in {text!r}"
+    if locale == "el":
+        assert "συντήρηση" in lower
+    else:
+        assert "maintenance" in lower
+
+
+def _configure_client(monkeypatch, client, url: str = "http://service.test") -> None:
+    monkeypatch.setattr(client, "base_url", url)
+    if hasattr(client, "api_key"):
+        monkeypatch.setattr(client, "api_key", "test-api-key")
+    if hasattr(client, "token"):
+        monkeypatch.setattr(client, "token", "test-token")
+
+
+def _make_ctx(
+    user: User,
+    db,
+    *,
+    locale: str = "en",
+    plex_token: str | None = "plex-tok",
+) -> ToolContext:
+    user.locale = locale
+    user.tautulli_user_id = user.tautulli_user_id or "42"
+    user.pulsarr_user_id = user.pulsarr_user_id or "pulsarr-42"
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    ctx = ToolContext(user=user, session=db, conversation_id=1)
+    ctx.plex_token = lambda: plex_token  # type: ignore[method-assign]
+    return ctx
+
+
+# ---------------------------------------------------------------------------
+# 1. Single-service read & prepare handlers via _dispatch (EN + EL)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+@pytest.mark.parametrize(
+    ("tool_name", "arguments", "service_name"),
+    [
+        ("get_my_playback", {}, "tautulli"),
+        ("get_my_playback_history", {}, "tautulli"),
+        ("get_server_load", {}, "tautulli"),
+        ("get_media_tracks", {"title": "Dune"}, "plex"),
+        ("get_playback_logs", {}, "plex"),
+        ("get_my_requests", {}, "pulsarr"),
+        ("request_media", {"title": "Arrival"}, "plex-discover"),
+        ("remove_from_watchlist", {"title": "Arrival"}, "plex-discover"),
+        ("rescue_leaving_soon", {"title": "Arrival"}, "maintainerr"),
+        ("download_media", {"title": "Arrival", "media_type": "movie"}, "radarr"),
+    ],
+)
+async def test_dispatch_handles_service_maintenance_error_uniformly(
+    viewer: User,
+    db,
+    monkeypatch,
+    caplog,
+    locale: str,
+    tool_name: str,
+    arguments: dict,
+    service_name: str,
+):
+    ctx = _make_ctx(viewer, db, locale=locale)
+    err = ServiceMaintenanceError(service_name)
+
+    _configure_client(monkeypatch, tautulli, "http://tautulli.test")
+    _configure_client(monkeypatch, plex, "http://plex.test")
+    _configure_client(monkeypatch, pulsarr, "http://pulsarr.test")
+    _configure_client(monkeypatch, maintainerr, "http://maintainerr.test")
+    _configure_client(monkeypatch, radarr, "http://radarr.test")
+    _configure_client(monkeypatch, sonarr, "http://sonarr.test")
+
+    monkeypatch.setattr(tautulli, "get_user_sessions", AsyncMock(side_effect=err))
+    monkeypatch.setattr(tautulli, "get_history", AsyncMock(side_effect=err), raising=False)
+    monkeypatch.setattr(tautulli, "get_user_history", AsyncMock(side_effect=err), raising=False)
+    monkeypatch.setattr(tautulli, "get_server_load", AsyncMock(side_effect=err))
+    monkeypatch.setattr(tautulli, "get_users", AsyncMock(return_value=[]))
+    monkeypatch.setattr(plex, "search", AsyncMock(side_effect=err))
+    monkeypatch.setattr(plex, "get_server_log", AsyncMock(side_effect=err))
+    monkeypatch.setattr(pulsarr, "get_user_requests", AsyncMock(side_effect=err))
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", AsyncMock(side_effect=err))
+    monkeypatch.setattr(plex_discover, "search", AsyncMock(side_effect=err))
+    monkeypatch.setattr(plex_discover, "get_watchlist", AsyncMock(side_effect=err))
+    monkeypatch.setattr(maintainerr, "get_leaving_soon", AsyncMock(side_effect=err))
+    monkeypatch.setattr(radarr, "lookup", AsyncMock(side_effect=err))
+
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        result = await _dispatch(ctx, tool_name, arguments)
+
+    assert result["maintenance"] is True
+    assert "_options" not in result
+    _assert_plain_maintenance_text(result["error"], locale)
+    assert "do not offer to notify" in result["note"].lower()
+    assert _warnings_or_higher(caplog.records) == []
+    assert _info_records(caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_genuine_outage_still_warns_and_attaches_escalation_chip(
+    viewer: User,
+    db,
+    monkeypatch,
+    caplog,
+):
+    ctx = _make_ctx(viewer, db, locale="en")
+    _configure_client(monkeypatch, tautulli, "http://tautulli.test")
+    monkeypatch.setattr(
+        tautulli,
+        "get_user_sessions",
+        AsyncMock(side_effect=IntegrationError("tautulli", "connection refused")),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.agent"):
+        result = await _dispatch(ctx, "get_my_playback", {})
+
+    assert "maintenance" not in result
+    assert "not responding" in result["error"].lower()
+    assert result.get("_options")
+    assert len(_warnings_or_higher(caplog.records)) == 1
+
+
+# ---------------------------------------------------------------------------
+# 2. Download telemetry maintenance (EN + EL)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+async def test_get_download_status_preserves_telemetry_maintenance_flag(
+    viewer: User,
+    db,
+    monkeypatch,
+    caplog,
+    locale: str,
+):
+    from app.integrations import downloads as downloads_mod
+
+    ctx = _make_ctx(viewer, db, locale=locale)
+    monkeypatch.setattr(downloads_mod, "download_monitoring_configured", lambda: True)
+    monkeypatch.setattr(
+        downloads_mod,
+        "get_filtered_download_telemetry",
+        AsyncMock(
+            return_value={
+                "available": False,
+                "maintenance": True,
+                "downloads": [],
+                "reason": "Radarr is in maintenance mode; Sonarr is in maintenance mode",
+            }
+        ),
+    )
+
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        result = await _dispatch(ctx, "get_download_status", {})
+
+    assert result["available"] is False
+    assert result["maintenance"] is True
+    assert "_options" not in result
+    _assert_plain_maintenance_text(result["error"], locale)
+    assert _warnings_or_higher(caplog.records) == []
+    assert _info_records(caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_get_download_status_outage_without_maintenance_keeps_escalation_chip(
+    viewer: User,
+    db,
+    monkeypatch,
+):
+    from app.integrations import downloads as downloads_mod
+
+    ctx = _make_ctx(viewer, db, locale="en")
+    monkeypatch.setattr(downloads_mod, "download_monitoring_configured", lambda: True)
+    monkeypatch.setattr(
+        downloads_mod,
+        "get_filtered_download_telemetry",
+        AsyncMock(
+            return_value={
+                "available": False,
+                "downloads": [],
+                "reason": "Radarr is not responding",
+                "degraded": {"radarr": "timeout"},
+            }
+        ),
+    )
+
+    result = await _dispatch(ctx, "get_download_status", {})
+
+    assert result["available"] is False
+    assert "maintenance" not in result
+    assert result.get("_options")
+    assert result.get("degraded") == {"radarr": "timeout"}
+
+
+# ---------------------------------------------------------------------------
+# 3. Subtitle handlers with OmnisubMaintenanceError (EN + EL)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+@pytest.mark.parametrize(
+    ("tool_name", "arguments", "whole_show"),
+    [
+        ("check_subtitles", {"title": "Arrival"}, False),
+        ("request_subtitles", {"title": "Arrival"}, False),
+        ("request_subtitles", {"title": "Severance", "media_type": "show"}, True),
+        (
+            "fix_subtitle_timing",
+            {"title": "Arrival", "direction": "early", "amount_ms": 500},
+            False,
+        ),
+    ],
+)
+async def test_subtitle_handlers_return_localized_maintenance_without_warning(
+    viewer: User,
+    db,
+    monkeypatch,
+    caplog,
+    locale: str,
+    tool_name: str,
+    arguments: dict,
+    whole_show: bool,
+):
+    ctx = _make_ctx(viewer, db, locale=locale)
+    monkeypatch.setattr(omnisub, "base_url", "http://omnisub.test")
+    monkeypatch.setattr(omnisub, "api_key", "key")
+
+    if whole_show:
+        lib_item = {
+            "media_type": "show",
+            "title": "Severance",
+            "year": 2022,
+            "tvdb_id": 371980,
+            "seasons": [
+                {"season": 1, "episode_file_count": 9},
+                {"season": 2, "episode_file_count": 10},
+            ],
+        }
+    else:
+        lib_item = {
+            "media_type": "movie",
+            "title": "Arrival",
+            "year": 2016,
+            "tmdb_id": 329865,
+        }
+
+    monkeypatch.setattr(subtitles, "find_library_titles", AsyncMock(return_value=[lib_item]))
+    monkeypatch.setattr(subtitles, "lookup", AsyncMock(side_effect=OmnisubMaintenanceError()))
+    monkeypatch.setattr(subtitles, "show_plan", AsyncMock(side_effect=OmnisubMaintenanceError()))
+
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        result = await _dispatch(ctx, tool_name, arguments)
+
+    assert result["maintenance"] is True
+    assert result["error"] == subtitles.error_message("maintenance", locale)
+    assert "_options" not in result
+    assert "do not offer to notify" in result["note"].lower()
+    _assert_plain_maintenance_text(result["error"], locale)
+    assert _warnings_or_higher(caplog.records) == []
+    assert _info_records(caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# 4. Multi-service asyncio.gather handlers (partial & full maintenance)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+async def test_check_media_partial_maintenance_returns_active_results_without_escalation(
+    viewer: User,
+    db,
+    monkeypatch,
+    caplog,
+    locale: str,
+):
+    ctx = _make_ctx(viewer, db, locale=locale)
+    _configure_client(monkeypatch, radarr, "http://radarr.test")
+    _configure_client(monkeypatch, sonarr, "http://sonarr.test")
+    _configure_client(monkeypatch, plex, "http://plex.test")
+    monkeypatch.setattr(pulsarr, "base_url", None)
+
+    monkeypatch.setattr(
+        radarr, "describe", AsyncMock(side_effect=ServiceMaintenanceError("radarr"))
+    )
+    monkeypatch.setattr(
+        sonarr,
+        "describe",
+        AsyncMock(
+            return_value={
+                "title": "Severance",
+                "year": 2022,
+                "media_type": "show",
+                "available": True,
+                "in_library": True,
+                "seasons": [],
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        plex,
+        "search",
+        AsyncMock(return_value=[{"title": "Severance", "year": 2022, "media_type": "show"}]),
+    )
+    monkeypatch.setattr(sonarr, "get_tags", AsyncMock(return_value=[]))
+
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        result = await _dispatch(ctx, "check_media", {"title": "Severance"})
+
+    assert result["found"] is True
+    assert result["title"] == "Severance"
+    assert result["maintenance"] is True
+    assert "partial" not in result
+    assert "_options" not in result
+    _assert_plain_maintenance_text(result["maintenance_note"], locale)
+    assert _warnings_or_higher(caplog.records) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+async def test_check_media_all_services_in_maintenance_returns_maintenance_payload(
+    viewer: User,
+    db,
+    monkeypatch,
+    caplog,
+    locale: str,
+):
+    ctx = _make_ctx(viewer, db, locale=locale)
+    _configure_client(monkeypatch, radarr, "http://radarr.test")
+    _configure_client(monkeypatch, sonarr, "http://sonarr.test")
+    _configure_client(monkeypatch, plex, "http://plex.test")
+    monkeypatch.setattr(radarr, "describe", AsyncMock(side_effect=ServiceMaintenanceError("radarr")))
+    monkeypatch.setattr(sonarr, "describe", AsyncMock(side_effect=ServiceMaintenanceError("sonarr")))
+    monkeypatch.setattr(plex, "search", AsyncMock(side_effect=ServiceMaintenanceError("plex")))
+
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        result = await _dispatch(ctx, "check_media", {"title": "Arrival"})
+
+    assert result["maintenance"] is True
+    assert "_options" not in result
+    _assert_plain_maintenance_text(result["error"], locale)
+    assert _warnings_or_higher(caplog.records) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+async def test_get_whats_new_all_services_in_maintenance_returns_maintenance_payload(
+    viewer: User,
+    db,
+    monkeypatch,
+    caplog,
+    locale: str,
+):
+    ctx = _make_ctx(viewer, db, locale=locale)
+    _configure_client(monkeypatch, plex, "http://plex.test")
+    _configure_client(monkeypatch, radarr, "http://radarr.test")
+    _configure_client(monkeypatch, sonarr, "http://sonarr.test")
+    monkeypatch.setattr(plex, "get_recently_added", AsyncMock(side_effect=ServiceMaintenanceError("plex")))
+    monkeypatch.setattr(radarr, "get_calendar", AsyncMock(side_effect=ServiceMaintenanceError("radarr")))
+    monkeypatch.setattr(sonarr, "get_calendar", AsyncMock(side_effect=ServiceMaintenanceError("sonarr")))
+
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        result = await _dispatch(ctx, "get_whats_new_and_upcoming", {"kind": "both"})
+
+    assert result["maintenance"] is True
+    assert "_options" not in result
+    _assert_plain_maintenance_text(result["error"], locale)
+    assert _warnings_or_higher(caplog.records) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+async def test_get_whats_new_partial_maintenance_returns_active_results_without_escalation(
+    viewer: User,
+    db,
+    monkeypatch,
+    caplog,
+    locale: str,
+):
+    ctx = _make_ctx(viewer, db, locale=locale)
+    _configure_client(monkeypatch, plex, "http://plex.test")
+    _configure_client(monkeypatch, radarr, "http://radarr.test")
+    _configure_client(monkeypatch, sonarr, "http://sonarr.test")
+
+    monkeypatch.setattr(
+        plex,
+        "get_recently_added",
+        AsyncMock(return_value=[{"title": "Dune: Part Two", "media_type": "movie", "year": 2024}]),
+    )
+    monkeypatch.setattr(
+        radarr, "get_calendar", AsyncMock(side_effect=ServiceMaintenanceError("radarr"))
+    )
+    monkeypatch.setattr(
+        sonarr,
+        "get_calendar",
+        AsyncMock(
+            return_value=[
+                {
+                    "title": "Episode 1",
+                    "seasonNumber": 2,
+                    "episodeNumber": 1,
+                    "airDateUtc": "2026-12-20T00:00:00Z",
+                    "series": {"title": "Severance", "year": 2022},
+                }
+            ]
+        ),
+    )
+
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        result = await _dispatch(ctx, "get_whats_new_and_upcoming", {"kind": "both"})
+
+    assert result["recently_added_count"] == 1
+    assert result["upcoming_count"] == 1
+    assert result["maintenance"] is True
+    assert "partial" not in result
+    assert "_options" not in result
+    _assert_plain_maintenance_text(result["maintenance_note"], locale)
+    assert _warnings_or_higher(caplog.records) == []
+
+
+@pytest.mark.asyncio
+async def test_prepare_download_media_partial_maintenance_uses_active_service(
+    viewer: User,
+    db,
+    monkeypatch,
+    caplog,
+):
+    ctx = _make_ctx(viewer, db, locale="en")
+    _configure_client(monkeypatch, radarr, "http://radarr.test")
+    _configure_client(monkeypatch, sonarr, "http://sonarr.test")
+    monkeypatch.setattr(
+        radarr, "lookup", AsyncMock(side_effect=ServiceMaintenanceError("radarr"))
+    )
+    monkeypatch.setattr(
+        sonarr,
+        "lookup",
+        AsyncMock(return_value=[{"title": "Severance", "year": 2022, "tvdbId": 371980}]),
+    )
+    monkeypatch.setattr(
+        sonarr,
+        "get_by_external_id",
+        AsyncMock(return_value={"id": 1, "title": "Severance", "monitored": True, "tags": []}),
+    )
+    monkeypatch.setattr(
+        "app.agent.handlers.is_library_item_research_allowed",
+        AsyncMock(return_value=True),
+    )
+
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        result = await _dispatch(ctx, "download_media", {"title": "Severance"})
+
+    assert result["confirmation"]["kind"] == "download_media"
+    assert result["confirmation"]["media_type"] == "show"
+    assert _warnings_or_higher(caplog.records) == []
+
+
+# ---------------------------------------------------------------------------
+# 5. execute_confirmation keeps token retryable on ServiceMaintenanceError
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+@pytest.mark.parametrize(
+    ("kind", "payload", "role", "service_name"),
+    [
+        (
+            "remove_from_watchlist",
+            {"kind": "remove_from_watchlist", "title": "Arrival", "rating_key": "rk-1"},
+            Role.USER,
+            "plex-discover",
+        ),
+        (
+            "rescue_leaving_soon",
+            {
+                "kind": "rescue_leaving_soon",
+                "title": "Arrival",
+                "media_server_id": "ms-1",
+                "collection_id": 7,
+            },
+            Role.USER,
+            "maintainerr",
+        ),
+        (
+            "download_media",
+            {
+                "kind": "download_media",
+                "media_type": "movie",
+                "title": "Arrival",
+                "tmdb_id": 329865,
+            },
+            Role.USER,
+            "radarr",
+        ),
+        (
+            "request_subtitles",
+            {
+                "kind": "request_subtitles",
+                "item": {"media_type": "movie", "title": "Arrival", "tmdb_id": 329865},
+            },
+            Role.USER,
+            "omnisub",
+        ),
+        (
+            "fix_subtitle_timing",
+            {
+                "kind": "fix_subtitle_timing",
+                "item": {"media_type": "movie", "title": "Arrival", "tmdb_id": 329865},
+                "direction": "early",
+                "amount_ms": 500,
+            },
+            Role.USER,
+            "omnisub",
+        ),
+        (
+            "admin_review_pulsarr_approval",
+            {
+                "kind": "admin_review_pulsarr_approval",
+                "request_id": "req-9",
+                "decision": "approve",
+                "title": "Arrival",
+            },
+            Role.ADMIN,
+            "pulsarr",
+        ),
+    ],
+)
+async def test_execute_confirmation_returns_retryable_maintenance_and_keeps_token(
+    viewer: User,
+    owner: User,
+    db,
+    monkeypatch,
+    caplog,
+    locale: str,
+    kind: str,
+    payload: dict,
+    role: Role,
+    service_name: str,
+):
+    user = owner if role == Role.ADMIN else viewer
+    ctx = _make_ctx(user, db, locale=locale)
+    err = (
+        OmnisubMaintenanceError()
+        if service_name == "omnisub"
+        else ServiceMaintenanceError(service_name)
+    )
+
+    _configure_client(monkeypatch, pulsarr, "http://pulsarr.test")
+    monkeypatch.setattr(
+        "app.agent.handlers.remove_watchlist_request", AsyncMock(side_effect=err)
+    )
+    monkeypatch.setattr(maintainerr, "rescue_item", AsyncMock(side_effect=err))
+    monkeypatch.setattr(
+        "app.agent.handlers.dispatch_arr_auto_search", AsyncMock(side_effect=err)
+    )
+    monkeypatch.setattr(subtitles, "submit", AsyncMock(side_effect=err))
+    monkeypatch.setattr(subtitles, "shift_timing", AsyncMock(side_effect=err))
+    monkeypatch.setattr(pulsarr, "approve_request", AsyncMock(side_effect=err))
+
+    token = pending.add(user.id or 0, 99, payload)
+
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        result = await execute_confirmation(ctx, token, choice=None)
+
+    assert result["ok"] is False
+    assert result["retryable"] is True
+    assert result["maintenance"] is True
+    assert result["conversation_id"] == 99
+    _assert_plain_maintenance_text(result["message"], locale)
+    assert _warnings_or_higher(caplog.records) == []
+    assert _info_records(caplog.records)
+
+    # Token must remain claimable/retryable after maintenance failure.
+    reclaimed = pending.claim(token, user.id or 0)
+    assert reclaimed is not None
+    pending.consume(token)
+
+
+# ---------------------------------------------------------------------------
+# 6. System prompt includes planned maintenance rule
+# ---------------------------------------------------------------------------
+
+
+def test_system_prompt_instructs_no_owner_escalation_on_maintenance(viewer: User):
+    instruction = build_system_instruction(viewer)
+    assert "`maintenance: true`" in instruction
+    assert "planned maintenance" in instruction.lower()

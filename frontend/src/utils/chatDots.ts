@@ -24,6 +24,42 @@ export interface DotFieldOptions {
 export const DOT_LEVELS = { idle: 0, thinking: 1, answering: 0.42, settling: 0 } as const;
 
 const TAU = Math.PI * 2;
+const COLOR_STEPS = 10;
+const ALPHA_STEPS = 5;
+export const MAX_DOT_BUCKETS = COLOR_STEPS * ALPHA_STEPS;
+
+const paletteTableCache = new WeakMap<readonly Rgb[], readonly string[]>();
+let lastPaletteRef: readonly Rgb[] | null = null;
+let lastPaletteTable: readonly string[] | null = null;
+const reusableBuckets: number[][] = Array.from({ length: MAX_DOT_BUCKETS }, () => []);
+
+function getPaletteFillTable(palette: readonly Rgb[]): readonly string[] {
+  if (palette === lastPaletteRef && lastPaletteTable) return lastPaletteTable;
+  let table = paletteTableCache.get(palette);
+  if (!table) {
+    const span = palette.length - 1;
+    const fills = new Array<string>(MAX_DOT_BUCKETS);
+    for (let ci = 0; ci < COLOR_STEPS; ci += 1) {
+      const pos = (ci / (COLOR_STEPS - 1)) * span;
+      const i0 = Math.floor(pos);
+      const f = pos - i0;
+      const c0 = palette[i0];
+      const c1 = palette[Math.min(span, i0 + 1)];
+      const r = Math.round(c0[0] + (c1[0] - c0[0]) * f);
+      const g = Math.round(c0[1] + (c1[1] - c0[1]) * f);
+      const b = Math.round(c0[2] + (c1[2] - c0[2]) * f);
+      for (let ai = 0; ai < ALPHA_STEPS; ai += 1) {
+        const alpha = Math.round((0.18 + (0.62 * ai) / (ALPHA_STEPS - 1)) * 100) / 100;
+        fills[ci * ALPHA_STEPS + ai] = `rgba(${r},${g},${b},${alpha})`;
+      }
+    }
+    table = fills;
+    paletteTableCache.set(palette, table);
+  }
+  lastPaletteRef = palette;
+  lastPaletteTable = table;
+  return table;
+}
 
 /** Parses `#rgb` / `#rrggbb` / `rgb(r g b)` / `rgb(r, g, b)` into a triplet. */
 export function parseColor(value: string): Rgb | null {
@@ -79,7 +115,12 @@ export function drawChatDots(
   const r2 = (Math.min(width, 520) * 0.42) ** 2;
   const rowStep = pitch * 0.866;
   const span = palette.length - 1;
-  const buckets = new Map<string, number[]>();
+  const fills = getPaletteFillTable(palette);
+  const colorScale = (COLOR_STEPS - 1) / span;
+  const alphaScale = ALPHA_STEPS - 1;
+  for (let b = 0; b < MAX_DOT_BUCKETS; b += 1) {
+    reusableBuckets[b].length = 0;
+  }
   let count = 0;
 
   for (let gy = 0, row = 0; gy < height + pitch; gy += rowStep, row += 1) {
@@ -115,34 +156,26 @@ export function drawChatDots(
       if (r < 0.28) continue;
 
       const pos = (((gx / width) * span * 0.75 + t * 0.06) % span + span) % span;
-      const i0 = Math.floor(pos);
-      const f = pos - i0;
-      const c0 = palette[i0];
-      const c1 = palette[Math.min(span, i0 + 1)];
-      // Quantise colour and alpha so dots batch into a handful of fills.
-      const q = (v: number) => (Math.round(v) >> 3) << 3;
-      const alpha = Math.round((0.18 + 0.62 * intensity) * 20) / 20;
-      const key = `rgba(${q(c0[0] + (c1[0] - c0[0]) * f)},${q(c0[1] + (c1[1] - c0[1]) * f)},${q(
-        c0[2] + (c1[2] - c0[2]) * f,
-      )},${alpha})`;
-      let bucket = buckets.get(key);
-      if (!bucket) {
-        bucket = [];
-        buckets.set(key, bucket);
-      }
+      const ci = Math.min(COLOR_STEPS - 1, (pos * colorScale + 0.5) | 0);
+      const ai = Math.min(ALPHA_STEPS - 1, (intensity * alphaScale + 0.5) | 0);
+      const bucket = reusableBuckets[ci * ALPHA_STEPS + ai];
       bucket.push(x, y, r);
       count += 1;
     }
   }
 
-  for (const [fill, bucket] of buckets) {
-    ctx.fillStyle = fill;
+  for (let b = 0; b < MAX_DOT_BUCKETS; b += 1) {
+    const bucket = reusableBuckets[b];
+    const len = bucket.length;
+    if (len === 0) continue;
+    ctx.fillStyle = fills[b];
     ctx.beginPath();
-    for (let i = 0; i < bucket.length; i += 3) {
+    for (let i = 0; i < len; i += 3) {
       ctx.moveTo(bucket[i] + bucket[i + 2], bucket[i + 1]);
       ctx.arc(bucket[i], bucket[i + 1], bucket[i + 2], 0, TAU);
     }
     ctx.fill();
+    bucket.length = 0;
   }
   return count;
 }
