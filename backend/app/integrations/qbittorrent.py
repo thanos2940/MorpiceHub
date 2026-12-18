@@ -523,30 +523,13 @@ class QBittorrentClient(ServiceClient):
     async def get_download_telemetry(self) -> dict[str, Any]:
         """Full telemetry payload including active downloads and global transfer metrics."""
         await self._ensure_auth()
-        transfer, *filtered_batches = await asyncio.gather(
+        transfer, parsed_torrents = await asyncio.gather(
             self.get_transfer_info(),
-            *(self.get_torrents(filter_status=status) for status in NON_SEEDING_TORRENT_FILTERS),
+            self.get_non_seeding_torrents_summary(),
         )
 
         dl_speed = _safe_int(transfer.get("dl_info_speed"))
         up_speed = _safe_int(transfer.get("up_info_speed"))
-
-        raw_torrents: list[dict] = []
-        seen_hashes: set[str] = set()
-        for batch in filtered_batches:
-            for t in batch:
-                if not isinstance(t, dict):
-                    continue
-                h = str(t.get("hash") or "").strip().lower()
-                if h:
-                    if h in seen_hashes:
-                        continue
-                    seen_hashes.add(h)
-                raw_torrents.append(t)
-
-        parsed_torrents = [
-            self._parse_torrent(t) for t in raw_torrents
-        ]
 
         # Active downloads are torrents that are currently downloading, stalled, queued, checking, or pausedDL
         # Torrents that are 100% complete and seeding/pausedUP are excluded.
@@ -578,6 +561,34 @@ class QBittorrentClient(ServiceClient):
             "connection_status": str(transfer.get("connection_status") or "unknown"),
             "downloads": active_downloads,
         }
+
+    async def get_non_seeding_torrents_summary(self) -> list[dict[str, Any]]:
+        """Return parsed summaries for non-seeding torrents (downloading, paused, errored).
+
+        Queries ``NON_SEEDING_TORRENT_FILTERS`` in parallel and deduplicates
+        torrents by lowercased hash. Callers must not mutate the returned dicts
+        in place.
+        """
+        await self._ensure_auth()
+        batches = await asyncio.gather(
+            *(
+                self.get_torrents_summary(filter_status=status)
+                for status in NON_SEEDING_TORRENT_FILTERS
+            )
+        )
+        merged: list[dict[str, Any]] = []
+        seen_hashes: set[str] = set()
+        for batch in batches:
+            for torrent in batch:
+                if not isinstance(torrent, dict):
+                    continue
+                h = str(torrent.get("hash") or "").strip().lower()
+                if h:
+                    if h in seen_hashes:
+                        continue
+                    seen_hashes.add(h)
+                merged.append(torrent)
+        return merged
 
     async def get_torrents_summary(
         self,

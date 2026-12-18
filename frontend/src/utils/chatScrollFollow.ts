@@ -31,6 +31,15 @@ export interface PrependScrollAnchor {
   prevScrollTop: number;
 }
 
+export interface ResizePinResult {
+  state: ChatScrollFollowState;
+  shouldPin: boolean;
+  disengaged: boolean;
+  reachedBottom: boolean;
+  atTop: boolean;
+  showJumpToLatest: boolean;
+}
+
 export const SCROLL_UP_THRESHOLD_PX = 3;
 export const RESIZE_CLAMP_BOTTOM_PX = 8;
 export const REENGAGE_BOTTOM_PX = 48;
@@ -89,6 +98,50 @@ export function applyScrollEvent(
     scrolledUp,
     atTop,
     showJumpToLatest,
+  };
+}
+
+/**
+ * Guard a ResizeObserver bottom pin against live scroll metrics.
+ *
+ * - Never pins when `autoFollow` is already false.
+ * - Evaluates live `scrollTop` via `applyScrollEvent` first so an upward scroll
+ *   disengages `autoFollow` even if `ResizeObserver` fires before `handleScroll`
+ *   or its deferred animation frame.
+ * - Preserves browser resize-clamping tolerance (`RESIZE_CLAMP_BOTTOM_PX`) so
+ *   soft keyboard open/close events remain pinned.
+ * - Prevents `ResizeObserver` from cancelling an active explicit smooth scroll
+ *   with an instant pin.
+ */
+export function evaluateResizePin(
+  state: ChatScrollFollowState,
+  metrics: ScrollEventMetrics,
+  options: { smoothScrolling?: boolean } = {},
+): ResizePinResult {
+  if (!state.autoFollow) {
+    const distance = Math.max(0, metrics.scrollHeight - metrics.scrollTop - metrics.clientHeight);
+    return {
+      state,
+      shouldPin: false,
+      disengaged: false,
+      reachedBottom: distance <= RESIZE_CLAMP_BOTTOM_PX,
+      atTop: metrics.scrollTop < AT_TOP_THRESHOLD_PX,
+      showJumpToLatest: distance > JUMP_TO_LATEST_DISTANCE_PX && metrics.hasMessages,
+    };
+  }
+
+  const live = applyScrollEvent(state, metrics);
+  const reachedBottom = live.distance <= RESIZE_CLAMP_BOTTOM_PX;
+  const disengaged = !live.state.autoFollow;
+  const smoothStillActive = Boolean(options.smoothScrolling) && !reachedBottom && !disengaged;
+
+  return {
+    state: live.state,
+    shouldPin: live.state.autoFollow && !smoothStillActive,
+    disengaged,
+    reachedBottom,
+    atTop: live.atTop,
+    showJumpToLatest: live.showJumpToLatest,
   };
 }
 

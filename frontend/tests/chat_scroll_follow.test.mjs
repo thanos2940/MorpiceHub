@@ -32,11 +32,33 @@ function createChatScrollHarness({ clientHeight = 600, scrollHeight = 600 } = {}
   let atTop = true;
   let smoothScrollCalls = 0;
   let instantPinCalls = 0;
+  let smoothScrolling = false;
+  let pendingScrollUi = null;
+  let uiCommitCount = 0;
 
   const maxScrollTop = () => Math.max(0, scrollHeight - clientHeight);
   const clamp = (val) => Math.max(0, Math.min(val, maxScrollTop()));
+  const distanceFromBottom = () => Math.max(0, scrollHeight - scrollTop - clientHeight);
 
-  const runHandleScroll = () => {
+  const cancelPendingScrollUi = () => {
+    pendingScrollUi = null;
+  };
+
+  const scheduleScrollUiSync = (nextUi) => {
+    pendingScrollUi = nextUi;
+  };
+
+  const flushScrollUiRaf = () => {
+    if (!pendingScrollUi) return false;
+    const pending = pendingScrollUi;
+    pendingScrollUi = null;
+    atTop = pending.atTop;
+    showJumpToLatest = pending.showJumpToLatest;
+    uiCommitCount += 1;
+    return true;
+  };
+
+  const runHandleScroll = ({ flushUiRaf = true } = {}) => {
     const res = chatScrollFollow.applyScrollEvent(state, {
       scrollTop,
       scrollHeight,
@@ -44,36 +66,81 @@ function createChatScrollHarness({ clientHeight = 600, scrollHeight = 600 } = {}
       hasMessages,
     });
     state = res.state;
-    atTop = res.atTop;
-    showJumpToLatest = res.showJumpToLatest;
+    if (!res.state.autoFollow || res.distance <= chatScrollFollow.RESIZE_CLAMP_BOTTOM_PX) {
+      smoothScrolling = false;
+    }
+    scheduleScrollUiSync({
+      atTop: res.atTop,
+      showJumpToLatest: res.showJumpToLatest,
+    });
+    if (flushUiRaf) {
+      flushScrollUiRaf();
+    }
     return res;
   };
 
   const runAutoScrollEffect = () => {
     if (!hasMessages) return;
     if (!state.follow && !state.autoFollow) {
+      if (pendingScrollUi) {
+        pendingScrollUi = { ...pendingScrollUi, showJumpToLatest: true };
+      }
       showJumpToLatest = true;
       return;
     }
     if (state.follow) {
+      cancelPendingScrollUi();
       state = chatScrollFollow.smoothScrollToBottomState(state, scrollTop);
+      smoothScrolling = distanceFromBottom() > chatScrollFollow.RESIZE_CLAMP_BOTTOM_PX;
       smoothScrollCalls += 1;
       showJumpToLatest = false;
     } else if (state.autoFollow) {
-      if (busy) {
-        scrollTop = clamp(scrollHeight);
-        state = chatScrollFollow.pinToBottomState(state, scrollTop);
-        instantPinCalls += 1;
-      } else {
-        state = chatScrollFollow.smoothScrollToBottomState(state, scrollTop);
-        smoothScrollCalls += 1;
+      const live = chatScrollFollow.applyScrollEvent(state, {
+        scrollTop,
+        scrollHeight,
+        clientHeight,
+        hasMessages,
+      });
+      state = live.state;
+      if (!live.state.autoFollow) {
+        smoothScrolling = false;
+        scheduleScrollUiSync({
+          atTop: live.atTop,
+          showJumpToLatest: true,
+        });
+        return;
       }
+      smoothScrolling = false;
+      scrollTop = clamp(scrollHeight);
+      state = chatScrollFollow.pinToBottomState(state, scrollTop);
+      instantPinCalls += 1;
     }
   };
 
   const runResizeObserver = () => {
-    if (!hasMessages) return;
-    if (state.autoFollow) {
+    if (!hasMessages || !state.autoFollow) return;
+    const res = chatScrollFollow.evaluateResizePin(
+      state,
+      {
+        scrollTop,
+        scrollHeight,
+        clientHeight,
+        hasMessages,
+      },
+      { smoothScrolling },
+    );
+    state = res.state;
+    if (res.disengaged || res.reachedBottom) {
+      smoothScrolling = false;
+    }
+    if (res.disengaged) {
+      scheduleScrollUiSync({
+        atTop: res.atTop,
+        showJumpToLatest: res.showJumpToLatest,
+      });
+      return;
+    }
+    if (res.shouldPin) {
       scrollTop = clamp(scrollHeight);
       state = chatScrollFollow.pinToBottomState(state, scrollTop);
       instantPinCalls += 1;
@@ -99,6 +166,15 @@ function createChatScrollHarness({ clientHeight = 600, scrollHeight = 600 } = {}
     get instantPinCalls() {
       return instantPinCalls;
     },
+    get smoothScrolling() {
+      return smoothScrolling;
+    },
+    get hasPendingScrollUi() {
+      return pendingScrollUi !== null;
+    },
+    get uiCommitCount() {
+      return uiCommitCount;
+    },
     setBusy(nextBusy) {
       busy = nextBusy;
     },
@@ -112,10 +188,40 @@ function createChatScrollHarness({ clientHeight = 600, scrollHeight = 600 } = {}
       scrollHeight += deltaHeight;
       runAutoScrollEffect();
     },
-    // Simulate user scrolling to a target scrollTop
-    userScrollTo(nextScrollTop) {
+    // Simulate stream completion (`busy` flipping from true -> false)
+    finishStream() {
+      busy = false;
+      runAutoScrollEffect();
+    },
+    // Simulate post-stream useSmoothReveal word growth firing ResizeObserver
+    revealWordGrowth(deltaHeight) {
+      scrollHeight += deltaHeight;
+      runResizeObserver();
+    },
+    // Simulate ResizeObserver firing (optionally with content growth)
+    triggerResizeObserver(deltaHeight = 0) {
+      scrollHeight += deltaHeight;
+      runResizeObserver();
+    },
+    // Simulate explicit user-initiated follow (sending a message / option tap)
+    requestFollow(deltaHeight = 0) {
+      hasMessages = true;
+      state = chatScrollFollow.requestFollowState(state);
+      scrollHeight += deltaHeight;
+      runAutoScrollEffect();
+    },
+    // Simulate DOM scrollTop changing before handleScroll has run
+    rawScrollTo(nextScrollTop) {
       scrollTop = clamp(nextScrollTop);
-      return runHandleScroll();
+    },
+    // Simulate user scrolling to a target scrollTop
+    userScrollTo(nextScrollTop, options) {
+      scrollTop = clamp(nextScrollTop);
+      return runHandleScroll(options);
+    },
+    // Flush deferred requestAnimationFrame UI updates (atTop / showJumpToLatest)
+    flushScrollUiRaf() {
+      return flushScrollUiRaf();
     },
     // Simulate browser clamping scrollTop when clientHeight grows (e.g. keyboard closes)
     resizeContainer(nextClientHeight) {
@@ -126,17 +232,43 @@ function createChatScrollHarness({ clientHeight = 600, scrollHeight = 600 } = {}
     },
     // Simulate tapping jump-to-latest
     jumpToLatest() {
+      cancelPendingScrollUi();
       state = chatScrollFollow.jumpToLatestState(state, scrollTop);
+      smoothScrolling = distanceFromBottom() > chatScrollFollow.RESIZE_CLAMP_BOTTOM_PX;
       smoothScrollCalls += 1;
       showJumpToLatest = false;
     },
     // Simulate smooth scroll animation stepping toward bottom
-    stepSmoothScrollTo(nextScrollTop) {
+    stepSmoothScrollTo(nextScrollTop, options) {
       scrollTop = clamp(nextScrollTop);
-      return runHandleScroll();
+      return runHandleScroll(options);
+    },
+    // Simulate browser scrollend event completing a smooth scroll
+    finishSmoothScroll() {
+      if (!smoothScrolling) return;
+      smoothScrolling = false;
+      if (!hasMessages) return;
+      const res = chatScrollFollow.evaluateResizePin(
+        state,
+        {
+          scrollTop,
+          scrollHeight,
+          clientHeight,
+          hasMessages,
+        },
+        { smoothScrolling: false },
+      );
+      state = res.state;
+      if (res.shouldPin && !res.reachedBottom) {
+        scrollTop = clamp(scrollHeight);
+        state = chatScrollFollow.pinToBottomState(state, scrollTop);
+        instantPinCalls += 1;
+      }
     },
     // Simulate resetChatLocal
     resetChatLocal() {
+      cancelPendingScrollUi();
+      smoothScrolling = false;
       hasMessages = false;
       busy = false;
       showJumpToLatest = false;
@@ -146,6 +278,8 @@ function createChatScrollHarness({ clientHeight = 600, scrollHeight = 600 } = {}
     },
     // Simulate openConversation
     openConversation(newScrollHeight) {
+      cancelPendingScrollUi();
+      smoothScrolling = false;
       busy = false;
       showJumpToLatest = false;
       state = chatScrollFollow.openConversationScrollState();
@@ -155,6 +289,7 @@ function createChatScrollHarness({ clientHeight = 600, scrollHeight = 600 } = {}
     },
     // Simulate tab return layout effect restoration
     tabReturn({ newScrollHeight = scrollHeight } = {}) {
+      smoothScrolling = false;
       scrollHeight = newScrollHeight;
       const restore = chatScrollFollow.resolveTabReturnScroll(state, {
         hasMessages,
@@ -401,6 +536,142 @@ describe("chatScrollFollow pure state transitions", () => {
     assert.equal(afterRestore.state.autoFollow, false);
     assert.equal(afterRestore.showJumpToLatest, true);
   });
+
+  it("disengages autoFollow synchronously before deferred UI rAF and ResizeObserver can pin", () => {
+    const h = createChatScrollHarness({ clientHeight: 600, scrollHeight: 1400 });
+    h.streamFlush(100); // scrollHeight = 1500, scrollTop = 900
+    const pinsBeforeScroll = h.instantPinCalls;
+
+    // User scrolls upward; handleScroll updates ref state synchronously while
+    // deferring React UI state updates (atTop / showJumpToLatest) to rAF.
+    h.userScrollTo(720, { flushUiRaf: false });
+    assert.equal(h.state.autoFollow, false, "autoFollow must disengage synchronously");
+    assert.equal(h.state.lastScrollTop, 720);
+    assert.equal(h.hasPendingScrollUi, true);
+    assert.equal(h.uiCommitCount, 0, "UI state updates must remain deferred until rAF");
+
+    // ResizeObserver fires in the same frame before the UI rAF runs.
+    h.triggerResizeObserver(36);
+    assert.equal(h.scrollTop, 720, "ResizeObserver must not yank reader back to bottom");
+    assert.equal(h.state.autoFollow, false);
+    assert.equal(h.state.lastScrollTop, 720, "lastScrollTop must not be overwritten");
+    assert.equal(h.instantPinCalls, pinsBeforeScroll);
+
+    // Additional upward scroll events in the same frame coalesce into one UI rAF.
+    h.userScrollTo(680, { flushUiRaf: false });
+    assert.equal(h.state.lastScrollTop, 680);
+    assert.equal(h.uiCommitCount, 0);
+
+    h.flushScrollUiRaf();
+    assert.equal(h.uiCommitCount, 1, "multiple scroll events in one frame must coalesce into 1 UI commit");
+    assert.equal(h.showJumpToLatest, true);
+    assert.equal(h.atTop, false);
+  });
+
+  it("guards ResizeObserver against upward scroll even when ResizeObserver fires before handleScroll", () => {
+    const h = createChatScrollHarness({ clientHeight: 600, scrollHeight: 1400 });
+    h.streamFlush(100); // scrollHeight = 1500, scrollTop = 900
+    const pinsBeforeScroll = h.instantPinCalls;
+
+    // Scroll position moves up by 200px (> 3px threshold, distance > 8px)
+    // and ResizeObserver runs before handleScroll has fired.
+    h.rawScrollTo(700);
+    h.triggerResizeObserver(40); // scrollHeight = 1540, distance = 240 > 160
+
+    assert.equal(h.state.autoFollow, false, "ResizeObserver live check must disengage autoFollow");
+    assert.equal(h.scrollTop, 700, "ResizeObserver must not pin after live upward scroll");
+    assert.equal(h.state.lastScrollTop, 700, "pinToBottomState must not overwrite lastScrollTop");
+    assert.equal(h.instantPinCalls, pinsBeforeScroll);
+
+    h.flushScrollUiRaf();
+    assert.equal(h.showJumpToLatest, true);
+  });
+
+  it("keeps stream-end pinning instant without smooth scroll collision during post-stream word reveal", () => {
+    const h = createChatScrollHarness({ clientHeight: 600, scrollHeight: 1200 });
+    h.streamFlush(100); // scrollHeight = 1300, scrollTop = 700
+    h.streamFlush(100); // scrollHeight = 1400, scrollTop = 800
+    assert.equal(h.smoothScrollCalls, 0);
+
+    // Stream ends (`busy` flips true -> false) while autoFollow is already true.
+    h.finishStream();
+    assert.equal(h.smoothScrollCalls, 0, "stream completion must not start a smooth scroll while autoFollow is active");
+    assert.equal(h.state.autoFollow, true);
+    assert.equal(h.scrollTop, 800);
+
+    // useSmoothReveal continues revealing buffered words for up to 0.9s after stream end.
+    h.revealWordGrowth(28);
+    assert.equal(h.scrollTop, 828);
+    assert.equal(h.smoothScrollCalls, 0);
+    h.revealWordGrowth(28);
+    assert.equal(h.scrollTop, 856);
+    assert.equal(h.smoothScrollCalls, 0);
+
+    // Reader scrolls up during post-stream reveal -> stays put immediately.
+    const pinsBeforeScroll = h.instantPinCalls;
+    h.userScrollTo(650, { flushUiRaf: false });
+    h.revealWordGrowth(32);
+    h.revealWordGrowth(32);
+    assert.equal(h.state.autoFollow, false);
+    assert.equal(h.scrollTop, 650, "post-stream word reveal must not yank upward-scrolling reader");
+    assert.equal(h.state.lastScrollTop, 650);
+    assert.equal(h.instantPinCalls, pinsBeforeScroll);
+    h.flushScrollUiRaf();
+    assert.equal(h.showJumpToLatest, true);
+  });
+
+  it("prevents ResizeObserver from cancelling active jumpToLatest and follow smooth scrolls", () => {
+    const h = createChatScrollHarness({ clientHeight: 600, scrollHeight: 1700 });
+    h.streamFlush(0); // scrollTop = 1100
+    h.userScrollTo(400); // scrolled far up
+    assert.equal(h.state.autoFollow, false);
+
+    // User taps jumpToLatest -> smooth scroll starts.
+    const pinsBeforeJump = h.instantPinCalls;
+    const smoothCallsBeforeJump = h.smoothScrollCalls;
+    h.jumpToLatest();
+    assert.equal(h.smoothScrollCalls, smoothCallsBeforeJump + 1);
+    assert.equal(h.smoothScrolling, true);
+
+    // ResizeObserver fires while smooth scroll is in flight -> must NOT instant-pin.
+    h.triggerResizeObserver(30); // scrollHeight = 1730
+    assert.equal(h.instantPinCalls, pinsBeforeJump, "ResizeObserver must not cancel active smooth scroll");
+    assert.equal(h.scrollTop, 400);
+
+    // Smooth scroll progresses downward; ResizeObserver still does not interrupt it.
+    h.stepSmoothScrollTo(800);
+    h.triggerResizeObserver(20); // scrollHeight = 1750
+    assert.equal(h.instantPinCalls, pinsBeforeJump);
+    assert.equal(h.scrollTop, 800);
+
+    // Smooth scroll reaches bottom -> smoothScrolling clears and subsequent growth pins normally.
+    h.stepSmoothScrollTo(1150);
+    assert.equal(h.smoothScrolling, false);
+    h.triggerResizeObserver(24); // scrollHeight = 1774
+    assert.equal(h.scrollTop, 1174);
+    assert.equal(h.instantPinCalls, pinsBeforeJump + 1);
+
+    // Explicit follow (sending a message from scrolled-up position) also uses smooth scroll
+    // and is protected from ResizeObserver until completion or upward interruption.
+    h.userScrollTo(300);
+    const pinsBeforeFollow = h.instantPinCalls;
+    const smoothCallsBeforeFollow = h.smoothScrollCalls;
+    h.requestFollow(120); // scrollHeight = 1894
+    assert.equal(h.smoothScrollCalls, smoothCallsBeforeFollow + 1);
+    assert.equal(h.smoothScrolling, true);
+    h.triggerResizeObserver(24); // scrollHeight = 1918
+    assert.equal(h.instantPinCalls, pinsBeforeFollow);
+    assert.equal(h.scrollTop, 300);
+
+    // User scrolls up mid-smooth-scroll -> interrupts smooth scroll and disengages autoFollow.
+    h.stepSmoothScrollTo(600);
+    h.userScrollTo(550);
+    assert.equal(h.state.autoFollow, false);
+    assert.equal(h.smoothScrolling, false);
+    h.triggerResizeObserver(24);
+    assert.equal(h.scrollTop, 550);
+    assert.equal(h.instantPinCalls, pinsBeforeFollow);
+  });
 });
 
 describe("Chat.tsx deterministic scroll-follow wiring", () => {
@@ -418,6 +689,7 @@ describe("Chat.tsx deterministic scroll-follow wiring", () => {
       "Chat.tsx must import helpers from ../utils/chatScrollFollow",
     );
     assert.match(src, /\bapplyScrollEvent\(/);
+    assert.match(src, /\bevaluateResizePin\(/);
     assert.match(src, /\bpinToBottomState\(/);
     assert.match(src, /\bsmoothScrollToBottomState\(/);
     assert.match(src, /\bjumpToLatestState\(/);
@@ -427,5 +699,17 @@ describe("Chat.tsx deterministic scroll-follow wiring", () => {
     assert.match(src, /\bsyncPrependScrollState\(/);
     assert.match(src, /\bresolveTabReturnScroll\(/);
     assert.match(src, /\bsyncTabReturnScrollState\(/);
+
+    // handleScroll must update scrollFollowRef.current synchronously rather than deferring
+    // applyScrollEvent inside requestAnimationFrame.
+    const handleScrollMatch = src.match(/const handleScroll = useCallback\(\(\) => \{[\s\S]*?\}, \[[^\]]*\]\);/);
+    assert.ok(handleScrollMatch, "handleScroll callback must exist in Chat.tsx");
+    assert.doesNotMatch(
+      handleScrollMatch[0],
+      /\brequestAnimationFrame\(/,
+      "handleScroll must update scrollFollowRef synchronously and coalesce UI state via scheduleScrollUiSync",
+    );
+    assert.match(handleScrollMatch[0], /\bapplyScrollEvent\(/);
+    assert.match(handleScrollMatch[0], /scrollFollowRef\.current = result\.state;/);
   });
 });

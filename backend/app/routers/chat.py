@@ -14,12 +14,12 @@ from collections.abc import AsyncIterator
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlmodel import Session, col, desc, select
 
 from app import subtitles
 from app.agent.gemini import breaker, gemini
-from app.agent.handlers import ToolContext, prepare_contact_owner
+from app.agent.handlers import ToolContext, execute_contact_owner, prepare_contact_owner
 from app.agent.loop import (
     _public_confirmation,
     append_confirmation_delta,
@@ -96,6 +96,19 @@ class CancelConfirmRequest(BaseModel):
 class PrepareEscalationRequest(BaseModel):
     summary: str | None = None
     conversation_id: int | None = None
+
+
+class SubmitEscalationRequest(BaseModel):
+    summary: str = Field(..., max_length=2000)
+    conversation_id: int | None = None
+
+    @field_validator("summary")
+    @classmethod
+    def _strip_and_require_summary(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Issue description cannot be empty.")
+        return cleaned
 
 
 def _sse(payload: dict) -> str:
@@ -428,6 +441,12 @@ async def confirm(
                     state="cancelled",
                     outcome=result.get("message"),
                 )
+                append_confirmation_delta(
+                    conversation,
+                    status="failed",
+                    kind=confirmation_kind,
+                    outcome=result.get("message"),
+                )
             if result.get("message"):
                 session.add(
                     Message(
@@ -578,6 +597,70 @@ def _resolve_escalation_summary(
         if locale == "el"
         else "User requested assistance"
     )
+
+
+@router.get("/escalation-preview")
+async def escalation_preview(
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict:
+    """Return read-only live playback diagnostics for the report modal without DB writes."""
+    ctx = ToolContext(user=user, session=session, conversation_id=None)
+    result = await prepare_contact_owner(ctx, "")
+    public_payload = _public_confirmation(result["confirmation"])
+    return {
+        "severity": public_payload.get("severity"),
+        "session_count": public_payload.get("session_count", 0),
+        "active_stream": public_payload.get("active_stream"),
+    }
+
+
+@router.post("/escalate")
+async def submit_escalation(
+    payload: SubmitEscalationRequest,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict:
+    """Submit a user-authored issue report directly without creating a ghost thread."""
+    conversation: Conversation | None = None
+    if payload.conversation_id is not None:
+        conversation = session.get(Conversation, payload.conversation_id)
+        if conversation is None or conversation.user_id != user.id:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+
+    ctx = ToolContext(
+        user=user,
+        session=session,
+        conversation_id=conversation.id if conversation is not None else None,
+    )
+    prepared = await prepare_contact_owner(ctx, payload.summary)
+    result = await execute_contact_owner(ctx, prepared["confirmation"])
+
+    if conversation is not None:
+        outcome = result.get("message")
+        if outcome:
+            session.add(
+                Message(
+                    conversation_id=conversation.id or 0,
+                    role=MessageRole.ASSISTANT,
+                    content=outcome,
+                )
+            )
+        append_confirmation_delta(
+            conversation,
+            status="confirmed",
+            kind="contact_owner",
+            outcome=outcome,
+        )
+        conversation.updated_at = utcnow()
+        session.add(conversation)
+        session.commit()
+
+    return {
+        "ok": bool(result.get("ok", True)),
+        "message": result.get("message", ""),
+        "conversation_id": conversation.id if conversation is not None else None,
+    }
 
 
 @router.post("/prepare-escalation")

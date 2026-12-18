@@ -713,3 +713,166 @@ def test_confirm_endpoint_closes_persisted_card_on_non_retryable_failure(
     assert persisted["state"] == "cancelled"
     assert "Admin privileges" in (persisted.get("outcome") or "")
 
+
+def test_confirm_contact_owner_persists_conversation_id_for_admin_api(
+    client, viewer, owner, db
+):
+    """Confirming an AI-prepared contact_owner card persists Escalation.conversation_id."""
+    from app.models import Conversation, Escalation
+
+    conv = Conversation(user_id=viewer.id or 0, title="Audio issue")
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+
+    token = pending.add(
+        viewer.id or 0,
+        conv.id or 0,
+        {"kind": "contact_owner", "summary": "Audio out of sync on 4K"},
+    )
+    client.cookies.set(COOKIE_NAME, issue_session(viewer.id))
+
+    resp = client.post("/api/chat/confirm", json={"token": token})
+    assert resp.status_code == 200
+    assert resp.json()["ok"] is True
+
+    db.expire_all()
+    escalation = db.exec(
+        select(Escalation).where(Escalation.user_id == viewer.id)
+    ).first()
+    assert escalation is not None
+    assert escalation.conversation_id == conv.id
+
+    client.cookies.set(COOKIE_NAME, issue_session(owner.id))
+    admin_resp = client.get("/api/admin/escalations")
+    assert admin_resp.status_code == 200
+    items = admin_resp.json()["escalations"]
+    matched = next(item for item in items if item["id"] == escalation.id)
+    assert matched["conversation_id"] == conv.id
+
+
+def test_prepare_escalation_confirm_persists_conversation_id_for_admin_api(
+    client, viewer, owner, db
+):
+    """Confirming a /api/chat/prepare-escalation card persists Escalation.conversation_id."""
+    from app.models import Conversation, Escalation
+
+    conv = Conversation(user_id=viewer.id or 0, title="Buffering issue")
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+
+    client.cookies.set(COOKIE_NAME, issue_session(viewer.id))
+    prep = client.post(
+        "/api/chat/prepare-escalation",
+        json={"conversation_id": conv.id, "summary": "Stream keeps buffering"},
+    )
+    assert prep.status_code == 200
+    token = prep.json()["token"]
+
+    confirm_resp = client.post("/api/chat/confirm", json={"token": token})
+    assert confirm_resp.status_code == 200
+    assert confirm_resp.json()["ok"] is True
+
+    db.expire_all()
+    escalation = db.exec(
+        select(Escalation).where(Escalation.user_id == viewer.id)
+    ).first()
+    assert escalation is not None
+    assert escalation.conversation_id == conv.id
+
+    client.cookies.set(COOKIE_NAME, issue_session(owner.id))
+    admin_resp = client.get("/api/admin/escalations")
+    assert admin_resp.status_code == 200
+    items = admin_resp.json()["escalations"]
+    matched = next(item for item in items if item["id"] == escalation.id)
+    assert matched["conversation_id"] == conv.id
+
+
+async def test_confirm_contact_owner_falls_back_to_none_for_deleted_or_unowned_conversation(
+    viewer, owner, db
+):
+    """Missing or unowned conversations fall back to None and restore ctx.conversation_id."""
+    from app.models import Conversation, Escalation
+
+    # 1. Conversation deleted before confirmation executes
+    deleted_conv = Conversation(user_id=viewer.id or 0, title="Will be deleted")
+    db.add(deleted_conv)
+    db.commit()
+    db.refresh(deleted_conv)
+    deleted_id = deleted_conv.id or 0
+
+    tok_deleted = pending.add(
+        viewer.id or 0,
+        deleted_id,
+        {"kind": "contact_owner", "summary": "Deleted thread escalation"},
+    )
+    db.delete(deleted_conv)
+    db.commit()
+
+    ctx = ToolContext(user=viewer, session=db, conversation_id=999)
+    res_deleted = await execute_confirmation(ctx, tok_deleted, None)
+    assert res_deleted["ok"] is True
+    assert ctx.conversation_id == 999
+
+    # 2. Conversation owned by another user
+    other_conv = Conversation(user_id=owner.id or 0, title="Owner thread")
+    db.add(other_conv)
+    db.commit()
+    db.refresh(other_conv)
+
+    tok_unowned = pending.add(
+        viewer.id or 0,
+        other_conv.id or 0,
+        {"kind": "contact_owner", "summary": "Unowned thread escalation"},
+    )
+    res_unowned = await execute_confirmation(ctx, tok_unowned, None)
+    assert res_unowned["ok"] is True
+    assert ctx.conversation_id == 999
+
+    db.expire_all()
+    escalations = db.exec(
+        select(Escalation)
+        .where(Escalation.user_id == viewer.id)
+        .order_by(Escalation.id.asc())
+    ).all()
+    assert len(escalations) == 2
+    assert escalations[0].summary == "Deleted thread escalation"
+    assert escalations[0].conversation_id is None
+    assert escalations[1].summary == "Unowned thread escalation"
+    assert escalations[1].conversation_id is None
+
+
+async def test_execute_confirmation_early_terminal_failures_include_confirmation_kind(
+    linked_viewer, db
+):
+    """Early retryable=False returns include _confirmation_kind when kind is a non-empty string."""
+    ctx = ToolContext(user=linked_viewer, session=db)
+
+    admin_token = pending.add(
+        linked_viewer.id or 0,
+        0,
+        {"kind": "admin_invite_plex_user", "email": "a@example.com"},
+    )
+    unauth = await execute_confirmation(ctx, admin_token, None)
+    assert unauth["ok"] is False
+    assert unauth["retryable"] is False
+    assert unauth["_confirmation_kind"] == "admin_invite_plex_user"
+
+    unknown_token = pending.add(
+        linked_viewer.id or 0,
+        0,
+        {"kind": "legacy_removed_action"},
+    )
+    unavail = await execute_confirmation(ctx, unknown_token, None)
+    assert unavail["ok"] is False
+    assert unavail["retryable"] is False
+    assert unavail["_confirmation_kind"] == "legacy_removed_action"
+
+    empty_kind_token = pending.add(linked_viewer.id or 0, 0, {"kind": ""})
+    empty_res = await execute_confirmation(ctx, empty_kind_token, None)
+    assert empty_res["ok"] is False
+    assert empty_res["retryable"] is False
+    assert "_confirmation_kind" not in empty_res
+
+

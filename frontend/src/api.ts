@@ -775,17 +775,23 @@ export function invalidateApiCache(targets: string[]): void {
 export type ApiTransportEvent =
   | { type: "offline" }
   | { type: "online" }
+  | { type: "reconnect" }
   | { type: "unauthorized"; status: 401; path: string };
 
 type ApiTransportListener = (event: ApiTransportEvent) => void;
 const transportListeners = new Set<ApiTransportListener>();
 
-/** Subscribe to transport-level API events (offline, online, HTTP 401). */
+/** Subscribe to transport-level API events (offline, online, reconnect, HTTP 401). */
 export function subscribeApiTransport(listener: ApiTransportListener): () => void {
   transportListeners.add(listener);
   return () => {
     transportListeners.delete(listener);
   };
+}
+
+/** Broadcast that connectivity has recovered so active views can reload failed data. */
+export function emitConnectivityRecovery(): void {
+  emitApiTransport({ type: "reconnect" });
 }
 
 function emitApiTransport(event: ApiTransportEvent): void {
@@ -1159,12 +1165,16 @@ async function claimLogin(): Promise<User | typeof PIN_PENDING> {
       signal: controller.signal,
     });
   } catch {
+    emitApiTransport({ type: "offline" });
     throw new NetworkError();
   } finally {
     globalThis.clearTimeout(timer);
   }
 
-  if (response.status === 202) return PIN_PENDING;
+  if (response.status === 202) {
+    emitApiTransport({ type: "online" });
+    return PIN_PENDING;
+  }
 
   if (!response.ok) {
     let detail: unknown = response.statusText;
@@ -1172,6 +1182,7 @@ async function claimLogin(): Promise<User | typeof PIN_PENDING> {
     try {
       const body = await response.json();
       if (response.status === 503 && body?.error === "offline") {
+        emitApiTransport({ type: "offline" });
         throw new NetworkError();
       }
       errorCode = extractErrorCode(body);
@@ -1183,6 +1194,7 @@ async function claimLogin(): Promise<User | typeof PIN_PENDING> {
     throw new ApiError(response.status, detail, errorCode);
   }
 
+  emitApiTransport({ type: "online" });
   return (await response.json()) as User;
 }
 
@@ -1309,6 +1321,28 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ summary: summary ?? null, conversation_id: conversationId ?? null }),
       signal,
+    }),
+  escalationPreview: (signal?: AbortSignal) =>
+    request<{
+      severity?: string;
+      session_count?: number;
+      active_stream?: {
+        title?: string;
+        player?: string;
+        is_transcoding?: boolean;
+      } | null;
+    }>("/chat/escalation-preview", { signal }),
+  submitEscalation: (summary: string, conversationId?: number | null) =>
+    request<{
+      ok: boolean;
+      message: string;
+      conversation_id: number | null;
+    }>("/chat/escalate", {
+      method: "POST",
+      body: JSON.stringify({
+        summary,
+        conversation_id: conversationId ?? null,
+      }),
     }),
 
   // --- requests -----------------------------------------------------------
