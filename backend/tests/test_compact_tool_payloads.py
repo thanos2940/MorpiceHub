@@ -493,21 +493,30 @@ async def test_admin_get_escalations_caps_rows_omits_nulls_and_truncates_text(
     db.commit()
     db.refresh(conv)
 
+    full_summary_by_id: dict[int, str] = {}
+    full_reply_by_id: dict[int, str | None] = {}
     now = datetime.now(UTC)
     for i in range(50):
         is_resolved = i % 2 == 0
+        summary_text = f"Ticket {i}: " + ("Playback stutters badly on 4K HDR content. " * 8)
+        reply_text = (
+            ("Checked Tautulli and adjusted transcoder buffer settings. " * 6)
+            if is_resolved
+            else ("   " if i == 1 else None)
+        )
         esc = Escalation(
             user_id=viewer.id or 1,
             conversation_id=conv.id,
-            summary=f"Ticket {i}: " + ("Playback stutters badly on 4K HDR content. " * 8),
+            summary=summary_text,
             status=EscalationStatus.RESOLVED if is_resolved else EscalationStatus.OPEN,
-            admin_reply=("Checked Tautulli and adjusted transcoder buffer settings. " * 6)
-            if is_resolved
-            else None,
+            admin_reply=reply_text,
             replied_at=(now - timedelta(hours=i)) if is_resolved else None,
             created_at=now - timedelta(minutes=i),
         )
         db.add(esc)
+        db.flush()
+        full_summary_by_id[esc.id or 0] = summary_text
+        full_reply_by_id[esc.id or 0] = reply_text if is_resolved else None
     db.commit()
 
     ctx = ToolContext(user=owner, session=db)
@@ -528,6 +537,20 @@ async def test_admin_get_escalations_caps_rows_omits_nulls_and_truncates_text(
             assert "replied_at" in item
             assert len(item["admin_reply"]) <= 60
             assert item["admin_reply"].endswith("…")
+
+    widget_items = result["_widgets"][0]["items"]
+    assert len(widget_items) == 15
+    for w_item in widget_items:
+        assert w_item["summary"] == full_summary_by_id[w_item["id"]]
+        assert len(w_item["summary"]) > 90
+        assert not w_item["summary"].endswith("…")
+        expected_reply = full_reply_by_id[w_item["id"]]
+        if expected_reply is None:
+            assert "admin_reply" not in w_item
+        else:
+            assert w_item["admin_reply"] == expected_reply
+            assert len(w_item["admin_reply"]) > 60
+            assert not w_item["admin_reply"].endswith("…")
 
     llm_text = _llm_json(result)
     assert len(llm_text) < 4000, f"Expected <4000 chars, got {len(llm_text)}"
@@ -591,3 +614,198 @@ async def test_admin_get_all_quotas_filters_unmetered_and_caps_users(
         assert "show" not in entry["quota"]
         assert "watchlist_items" not in entry["quota"]
         assert "reset_date" not in entry["quota"]["movie"]
+
+
+async def test_admin_get_pulsarr_approvals_caps_rows_truncates_text_and_keeps_full_widget(
+    monkeypatch, db: Session, owner: User
+):
+    raw_approvals = []
+    for i in range(22):
+        has_text = i % 2 == 0
+        raw_approvals.append(
+            {
+                "id": f"req-{i:02d}",
+                "title": f"Approval Movie {i}",
+                "media_type": "movie",
+                "username": f"user_{i}",
+                "status": "pending",
+                "reason": (f"Quota exceeded for movie {i}: " + "Please approve for family night. " * 5)
+                if has_text
+                else ("   " if i == 1 else None),
+                "notes": (f"Reviewer note {i}: " + "Waiting on storage cleanup before approving. " * 4)
+                if has_text
+                else ("" if i == 3 else None),
+                "created_at": "2026-12-17T10:00:00Z" if has_text else None,
+            }
+        )
+
+    async def fake_approvals(*, status=None, include_stats=False):
+        return {"configured": True, "approvals": raw_approvals}
+
+    monkeypatch.setattr("app.services.admin_ops.get_pulsarr_approvals", fake_approvals)
+
+    ctx = ToolContext(user=owner, session=db)
+    result = await handlers.admin_get_pulsarr_approvals(ctx)
+
+    assert result["configured"] is True
+    assert result["count"] == 22
+    assert result["truncated"] is True
+    assert len(result["items"]) == 15
+
+    for idx, item in enumerate(result["items"]):
+        assert all(v is not None for v in item.values())
+        if idx % 2 == 0:
+            assert len(item["reason"]) <= 90
+            assert item["reason"].endswith("…")
+            assert len(item["notes"]) <= 60
+            assert item["notes"].endswith("…")
+            assert item["created_at"] == "2026-12-17T10:00:00Z"
+        else:
+            assert "reason" not in item
+            assert "notes" not in item
+            assert "created_at" not in item
+
+    # Full untruncated list remains in _widgets[0]["items"]
+    widget_items = result["_widgets"][0]["items"]
+    assert widget_items == raw_approvals
+    assert len(widget_items) == 22
+    assert len(widget_items[0]["reason"]) > 90
+    assert len(widget_items[0]["notes"]) > 60
+
+    # Non-truncated list omits the truncated flag
+    async def fake_small_approvals(*, status=None, include_stats=False):
+        return {"configured": True, "approvals": raw_approvals[:5]}
+
+    monkeypatch.setattr("app.services.admin_ops.get_pulsarr_approvals", fake_small_approvals)
+    small_res = await handlers.admin_get_pulsarr_approvals(ctx)
+    assert small_res["count"] == 5
+    assert len(small_res["items"]) == 5
+    assert "truncated" not in small_res
+
+
+async def test_admin_get_server_health_omits_unconfigured_null_error_code_and_healthy_breaker(
+    monkeypatch, db: Session, owner: User
+):
+    raw_services = {
+        "plex": {
+            "configured": True,
+            "reachable": True,
+            "maintenance": False,
+            "latency_ms": 12,
+            "status_code": 200,
+            "error": None,
+            "error_code": None,
+            "checked_at": "2026-12-17T09:55:00+00:00",
+            "circuit_breaker": {
+                "state": "closed",
+                "failures": 0,
+                "threshold": 5,
+                "retry_after_seconds": 0,
+            },
+        },
+        "radarr": {
+            "configured": True,
+            "reachable": False,
+            "maintenance": False,
+            "latency_ms": 502,
+            "status_code": 502,
+            "error": "Bad Gateway",
+            "error_code": "http_error",
+            "checked_at": "2026-12-17T09:55:00+00:00",
+            "circuit_breaker": {
+                "state": "open",
+                "failures": 5,
+                "threshold": 5,
+                "retry_after_seconds": 42,
+            },
+        },
+        "sonarr": {
+            "configured": True,
+            "reachable": True,
+            "maintenance": False,
+            "latency_ms": 40,
+            "status_code": 200,
+            "error": None,
+            "error_code": None,
+            "checked_at": "2026-12-17T09:55:00+00:00",
+            "circuit_breaker": {
+                "state": "closed",
+                "failures": 2,
+                "threshold": 5,
+                "retry_after_seconds": 0,
+            },
+        },
+        "tautulli": {
+            "configured": True,
+            "reachable": True,
+            "maintenance": False,
+            "latency_ms": 35,
+            "status_code": 200,
+            "error": None,
+            "error_code": None,
+            "checked_at": "2026-12-17T09:55:00+00:00",
+            "circuit_breaker": {
+                "state": "half_open",
+                "failures": 0,
+                "threshold": 5,
+                "retry_after_seconds": 0,
+            },
+        },
+        "omnisub": {
+            "configured": False,
+            "reachable": False,
+            "maintenance": False,
+            "latency_ms": None,
+            "status_code": None,
+            "error": None,
+            "error_code": None,
+            "checked_at": "2026-12-17T09:55:00+00:00",
+            "circuit_breaker": {
+                "state": "closed",
+                "failures": 0,
+                "threshold": 5,
+                "retry_after_seconds": 0,
+            },
+        },
+    }
+
+    async def fake_server_health(_user, _session, *, include_activity=False):
+        return {
+            "services": raw_services,
+            "disks": [{"path": "/media", "free_gb": 500}],
+            "arr_health": {"radarr": [], "sonarr": [], "degraded": {}},
+            "degraded": {},
+            "open_escalations": 0,
+            "unresolved_escalations": 0,
+            "pending_approvals": 0,
+            "stuck_downloads": 0,
+            "needs_owner_downloads": 0,
+        }
+
+    monkeypatch.setattr("app.services.admin_ops.get_server_health", fake_server_health)
+
+    ctx = ToolContext(user=owner, session=db)
+    result = await handlers.admin_get_server_health(ctx)
+
+    # Unconfigured service omitted from compact model payload
+    assert "omnisub" not in result["services"]
+    assert result["healthy_services_count"] == 3
+    assert result["unhealthy_services"] == ["radarr"]
+
+    # Healthy service strips error, error_code, checked_at, and healthy circuit_breaker
+    plex_svc = result["services"]["plex"]
+    assert "checked_at" not in plex_svc
+    assert "error" not in plex_svc
+    assert "error_code" not in plex_svc
+    assert "circuit_breaker" not in plex_svc
+
+    # Tripped, failing, or half-open circuit breakers and non-null error_code are preserved
+    radarr_svc = result["services"]["radarr"]
+    assert radarr_svc["error_code"] == "http_error"
+    assert radarr_svc["circuit_breaker"] == raw_services["radarr"]["circuit_breaker"]
+    assert result["services"]["sonarr"]["circuit_breaker"] == raw_services["sonarr"]["circuit_breaker"]
+    assert result["services"]["tautulli"]["circuit_breaker"] == raw_services["tautulli"]["circuit_breaker"]
+
+    # Widget retains complete raw services including unconfigured service and healthy breakers
+    assert result["_widgets"][0]["services"] == raw_services
+
