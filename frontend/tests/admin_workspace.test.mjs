@@ -91,23 +91,57 @@ test("Admin.tsx renders grouped SidebarSlot navigation, compact mobile picker, a
     assert.ok(admin.includes(groupKey), `Admin.tsx must render localized group header ${groupKey}`);
   }
 
-  // Below lg the section switcher is one compact control: the current section's
-  // title doubles as a native <select> grouped by <optgroup>, so the picker never
-  // pushes the section's content below the first phone screen.
-  assert.match(
+  // Below lg the section switcher is a tactile bordered pill trigger that opens
+  // a grouped Sheet modal with per-section badges and degraded indicators.
+  assert.doesNotMatch(
     admin,
-    /<h2\s+id=\{`admin-tab-\$\{tab\}`\}/,
-    "Mobile picker heading must label the tabpanel",
+    /<select\s+aria-label=\{t\("admin\.tabsAria"\)\}/,
+    "Mobile picker must replace the invisible native <select> overlay",
   );
   assert.match(
     admin,
-    /<select\s+aria-label=\{t\("admin\.tabsAria"\)\}\s+value=\{tab\}/,
-    "Mobile picker must be a labelled native select bound to the active tab",
+    /aria-haspopup="dialog"[\s\S]*?aria-expanded=\{sectionSheetOpen\}[\s\S]*?border-control-border bg-surface[\s\S]*?focus-visible:ring-focus-ring/,
+    "Mobile picker trigger must be a tactile pill button with dialog ARIA attributes and focus-ring",
   );
   assert.match(
     admin,
-    /<optgroup key=\{group\.id\} label=\{group\.label\}>/,
-    "Mobile picker options must be grouped by section group",
+    /admin\.attentionElsewhere/,
+    "Mobile picker trigger must include localized sr-only text for attentionElsewhere",
+  );
+  assert.match(
+    admin,
+    /<Sheet\s+open=\{sectionSheetOpen\}\s+onClose=\{\(\) => setSectionSheetOpen\(false\)\}\s+title=\{t\("admin\.tabsAria"\)\}/,
+    "Mobile section picker must render a Sheet modal titled with admin.tabsAria",
+  );
+  assert.match(
+    admin,
+    /isDesktop \? \(\s*<div\s+role="tabpanel"/,
+    "Admin.tsx must gate role=tabpanel on isDesktop",
+  );
+  assert.match(
+    admin,
+    /<section\s+id=\{`admin-panel-\$\{tab\}`\}\s+aria-labelledby=\{mobileHeadingId\}/,
+    "Admin.tsx mobile content must render a semantic <section> labeled by the active section heading",
+  );
+  assert.doesNotMatch(
+    admin,
+    /className="truncate font-medium">\s*\{t\("admin\.degradedBannerTitle"/,
+    "Degraded service banner title must not truncate on narrow viewports",
+  );
+  assert.match(
+    admin,
+    /<ScrollFadeStrip scrollClassName="pb-1">/,
+    "Escalations filter chips must be wrapped in ScrollFadeStrip",
+  );
+  assert.match(
+    admin,
+    /flex flex-col gap-2 border-t border-sep pt-3 sm:flex-row sm:flex-wrap/,
+    "Downloads remediation action container must stack full-width on narrow mobile viewports",
+  );
+  assert.doesNotMatch(
+    admin,
+    /\btext-\[(?:10|11|13)px\]/,
+    "Admin navigation must use Dynamic Type utilities instead of hardcoded px text sizes",
   );
   assert.doesNotMatch(
     admin,
