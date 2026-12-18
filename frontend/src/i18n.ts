@@ -972,6 +972,7 @@ export const en = {
     loadOlder: "Load older requests",
     loadingOlder: "Loading older requests…",
     loadOlderFailed: "Couldn't load older requests. Tap to retry.",
+    emptyFilteredHasMoreBlurb: "None of your currently loaded requests match this filter yet. Load older requests to check earlier history.",
     cancelSuccess: "Request cancelled.",
     alreadyCancelled: "Already cancelled.",
     tabs: {
@@ -2228,6 +2229,7 @@ export const el: typeof en = {
     loadOlder: "Φόρτωση παλαιότερων αιτημάτων",
     loadingOlder: "Φόρτωση παλαιότερων αιτημάτων…",
     loadOlderFailed: "Δεν φορτώθηκαν τα παλαιότερα αιτήματα. Πάτα για επανάληψη.",
+    emptyFilteredHasMoreBlurb: "Κανένα από τα φορτωμένα αιτήματα δεν ταιριάζει σε αυτό το φίλτρο. Φόρτωσε παλαιότερα αιτήματα για να δεις το ιστορικό.",
     cancelSuccess: "Το αίτημα ακυρώθηκε.",
     alreadyCancelled: "Έχει ήδη ακυρωθεί.",
     tabs: {

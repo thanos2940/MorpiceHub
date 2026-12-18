@@ -10,6 +10,7 @@ Allows authenticated users to:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 from datetime import UTC, datetime
@@ -574,6 +575,79 @@ def _resolve_held_reason(
     return None
 
 
+def _deduplicate_audit_rows(
+    rows: list[RequestAudit],
+    *,
+    max_unique: int | None = None,
+    collect_all_keys: bool = False,
+) -> tuple[list[RequestAudit], set[str], set[str]]:
+    """Deduplicate RequestAudit rows by external_id or normalized title.
+
+    Expects ``rows`` ordered newest-first (``created_at DESC, id DESC``) and keeps
+    the newest row per key. When ``collect_all_keys`` is True, scans all rows to
+    return the complete sets of normalized titles and external IDs across the
+    user's history so page-1 synthetic items do not duplicate older audit rows.
+    """
+    deduped: list[RequestAudit] = []
+    seen_audit_keys: set[str] = set()
+    seen_norm_titles: set[str] = set()
+    all_audit_titles: set[str] = set()
+    all_audit_external_ids: set[str] = set()
+
+    for audit in rows:
+        norm_title = _normalize_title(audit.title)
+        ext_id = str(audit.external_id).strip() if audit.external_id else ""
+        dedup_key = ext_id or norm_title
+
+        if collect_all_keys:
+            if norm_title:
+                all_audit_titles.add(norm_title)
+            if ext_id:
+                all_audit_external_ids.add(ext_id)
+
+        if (dedup_key and dedup_key in seen_audit_keys) or (
+            norm_title and norm_title in seen_norm_titles
+        ):
+            continue
+
+        if dedup_key:
+            seen_audit_keys.add(dedup_key)
+        if norm_title:
+            seen_norm_titles.add(norm_title)
+
+        if max_unique is None or len(deduped) < max_unique:
+            deduped.append(audit)
+        elif not collect_all_keys:
+            break
+
+    return deduped, all_audit_titles, all_audit_external_ids
+
+
+def _synthetic_download_id(
+    dl: dict[str, Any],
+    *,
+    dl_name: str,
+    dl_media_type: str,
+    dl_season: int | None,
+) -> str:
+    """Return a stable synthetic ID for an unmatched download item.
+
+    Uses the download hash when available; otherwise derives a deterministic
+    digest from normalized title, media type, and season so downloads without a
+    hash never collide on ``dl-unknown``.
+    """
+    raw_hash = str(dl.get("hash") or "").strip()
+    if raw_hash:
+        return f"dl-{raw_hash}"
+    norm_title = _normalize_title(dl_name) or "untitled"
+    media_part = (dl_media_type or "movie").strip().lower() or "movie"
+    season_part = str(dl_season) if dl_season is not None else "none"
+    digest = hashlib.sha256(
+        f"{norm_title}|{media_part}|{season_part}".encode()
+    ).hexdigest()[:12]
+    return f"dl-synth-{digest}"
+
+
 @router.get("/me")
 async def get_my_requests(
     limit: int = Query(default=50, ge=1, le=200),
@@ -601,28 +675,32 @@ async def get_my_requests(
         str(user.pulsarr_user_id) if getattr(user, "pulsarr_user_id", None) else None
     )
 
-    # 1. Fetch a bounded page of the user's RequestAudit records and release the
-    #    SQLite connection before upstream awaits. Reusing FastAPI's injected
-    #    session (shared with get_current_user) avoids checking out a second
-    #    QueuePool connection concurrently, while expunge_all() + close()
+    # 1. Fetch and deduplicate the user's RequestAudit records before slicing and
+    #    release the SQLite connection before upstream awaits. Reusing FastAPI's
+    #    injected session (shared with get_current_user) avoids checking out a
+    #    second QueuePool connection concurrently, while expunge_all() + close()
     #    immediately returns the connection to the pool before asyncio.gather.
     audit_stmt = (
         select(RequestAudit)
         .where(RequestAudit.user_id == user.id)
         .order_by(desc(col(RequestAudit.created_at)), desc(col(RequestAudit.id)))
-        .offset(effective_offset)
-        .limit(effective_limit + 1)
     )
     if isinstance(session, Session):
-        audit_rows = list(session.exec(audit_stmt).all())
+        raw_audit_rows = list(session.exec(audit_stmt).all())
         session.expunge_all()
         session.close()
     else:
         with Session(engine, expire_on_commit=False) as db_session:
-            audit_rows = list(db_session.exec(audit_stmt).all())
+            raw_audit_rows = list(db_session.exec(audit_stmt).all())
 
-    has_more = len(audit_rows) > effective_limit
-    audit_records = audit_rows[:effective_limit]
+    deduped_audits, all_audit_titles, all_audit_external_ids = _deduplicate_audit_rows(
+        raw_audit_rows,
+        max_unique=effective_offset + effective_limit + 1,
+        collect_all_keys=(effective_offset == 0),
+    )
+    sliced_audits = deduped_audits[effective_offset : effective_offset + effective_limit + 1]
+    has_more = len(sliced_audits) > effective_limit
+    audit_records = sliced_audits[:effective_limit]
 
     if effective_offset > 0 and not audit_records:
         return {"requests": [], "quota": None, "has_more": False, "degraded": {}}
@@ -763,12 +841,24 @@ async def get_my_requests(
         for dl in active_downloads:
             dl_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or ""
             dl_lookup_title = dl.get("base_title") or _strip_episode_suffix(dl_name) or dl_name
+            norm_dl = _normalize_title(dl_name)
+            norm_lookup = _normalize_title(dl_lookup_title)
+            if (norm_dl and norm_dl in all_audit_titles) or (
+                norm_lookup and norm_lookup in all_audit_titles
+            ):
+                continue
             if dl_lookup_title:
                 dl_lookup_titles.append(dl_lookup_title)
 
     warm_candidates = [a.title for a in audit_records]
     if effective_offset == 0:
-        warm_candidates += dl_lookup_titles + [w.get("title") or "" for w in watchlist_items]
+        wl_warm_titles = [
+            w.get("title") or ""
+            for w in watchlist_items
+            if _normalize_title(w.get("title") or "") not in all_audit_titles
+            and str(w.get("rating_key") or "").strip() not in all_audit_external_ids
+        ]
+        warm_candidates += dl_lookup_titles + wl_warm_titles
 
     await warm_plex_lookups(
         [
@@ -1031,16 +1121,23 @@ async def get_my_requests(
                     pass
 
     if effective_offset == 0:
+        # Include all historical audit titles so synthetic page-1 items never
+        # duplicate titles that live on older pages.
+        processed_titles.update(all_audit_titles)
+
         # Add active downloads that weren't in audit records
         for dl in unmatched_dls:
             dl_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or "Unknown"
             dl_media_type = dl.get("media_type") or ("movie" if " - S" not in dl_name else "show")
             dl_lookup_title = dl.get("base_title") or _strip_episode_suffix(dl_name) or dl_name
             norm = _normalize_title(dl_name)
-            if norm in processed_titles:
-                continue
-            processed_titles.add(norm)
             norm_lookup = _normalize_title(dl_lookup_title)
+            if (norm and norm in processed_titles) or (
+                norm_lookup and norm_lookup in all_audit_titles
+            ):
+                continue
+            if norm:
+                processed_titles.add(norm)
             if norm_lookup:
                 processed_titles.add(norm_lookup)
             dl_year = dl.get("year")
@@ -1082,7 +1179,12 @@ async def get_my_requests(
 
             items.append(
                 {
-                    "id": f"dl-{dl.get('hash', 'unknown')}",
+                    "id": _synthetic_download_id(
+                        dl,
+                        dl_name=dl_name,
+                        dl_media_type=dl_media_type,
+                        dl_season=dl_season,
+                    ),
                     "audit_id": None,
                     "title": dl_name,
                     "year": dl_year,
@@ -1109,10 +1211,14 @@ async def get_my_requests(
         # Add remaining watchlist items not yet captured
         for wl in watchlist_items:
             wl_title = wl.get("title") or ""
+            wl_rk = str(wl.get("rating_key") or "").strip()
             norm = _normalize_title(wl_title)
-            if norm in processed_titles:
+            if (norm and norm in processed_titles) or (
+                wl_rk and wl_rk in all_audit_external_ids
+            ):
                 continue
-            processed_titles.add(norm)
+            if norm:
+                processed_titles.add(norm)
 
             wl_year = wl.get("year")
             wl_type = wl.get("media_type") or "movie"
