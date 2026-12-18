@@ -695,7 +695,7 @@ class ApplyUpdateRequest(BaseModel):
 @router.get("/update/status")
 async def admin_update_status(_: User = Depends(require_admin)) -> dict[str, Any]:
     """Current version, latest GitHub release, and auto-updater status."""
-    return updater.get_status()
+    return await updater.get_status_async()
 
 
 @router.post("/update/check")

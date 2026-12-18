@@ -572,7 +572,7 @@ async def watchdog_check_once(
     recovered_disks: list[tuple[str, float]] = []
 
     for drive, warn_gb, recover_gb in get_disk_thresholds():
-        usage = disk_reader(drive)
+        usage = await asyncio.to_thread(disk_reader, drive)
         if usage is None:
             continue
         _total, _used, free_bytes = usage
@@ -780,6 +780,13 @@ async def sync_qbit_vpn_interface() -> dict[str, Any]:
         return {"skipped": True, "rebound": False}
 
 
+def _read_backup_status_file(path: Path) -> str | None:
+    """Read backup status JSON text synchronously; return None if file is missing."""
+    if not path.is_file():
+        return None
+    return path.read_text(encoding="utf-8")
+
+
 async def check_backup_freshness(
     state: WatchdogState,
     *,
@@ -792,11 +799,12 @@ async def check_backup_freshness(
     problem: str | None = None
     age_hours: float | None = None
 
-    if not path.is_file():
-        problem = f"Backup status file missing: {path}"
-    else:
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        raw_text = await asyncio.to_thread(_read_backup_status_file, path)
+        if raw_text is None:
+            problem = f"Backup status file missing: {path}"
+        else:
+            data = json.loads(raw_text)
             if not isinstance(data, dict):
                 problem = "Backup status JSON is malformed"
             elif data.get("ok") is not True:
@@ -814,8 +822,8 @@ async def check_backup_freshness(
                     age_hours = max(0.0, (now_ts - dt.timestamp()) / 3600.0)
                     if age_hours > BACKUP_MAX_AGE_HOURS:
                         problem = f"Last successful backup is {age_hours:.1f}h old (limit {BACKUP_MAX_AGE_HOURS:.0f}h)"
-        except Exception as exc:  # noqa: BLE001
-            problem = f"Could not read backup status: {exc}"
+    except Exception as exc:  # noqa: BLE001
+        problem = f"Could not read backup status: {exc}"
 
     alerted = False
     recovered = False

@@ -162,7 +162,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
         if is_admin:
             payload["sessions"] = []
             payload["arr_health"] = await get_arr_health_summary()
-            payload["disks"] = get_disk_metrics()
+            payload["disks"] = await asyncio.to_thread(get_disk_metrics)
         return payload
 
     if is_service_in_maintenance("tautulli"):
@@ -176,7 +176,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
         if is_admin:
             payload["sessions"] = []
             payload["arr_health"] = await get_arr_health_summary()
-            payload["disks"] = get_disk_metrics()
+            payload["disks"] = await asyncio.to_thread(get_disk_metrics)
         return payload
 
     try:
@@ -192,7 +192,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
         if is_admin:
             payload["sessions"] = []
             payload["arr_health"] = await get_arr_health_summary()
-            payload["disks"] = get_disk_metrics()
+            payload["disks"] = await asyncio.to_thread(get_disk_metrics)
         return payload
     except IntegrationError as exc:
         log.warning("Status unavailable: %s", exc)
@@ -206,7 +206,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
         if is_admin:
             payload["sessions"] = []
             payload["arr_health"] = await get_arr_health_summary()
-            payload["disks"] = get_disk_metrics()
+            payload["disks"] = await asyncio.to_thread(get_disk_metrics)
         return payload
 
     telemetry_state = "degraded" if load.get("load") == "heavy" else "online"
@@ -232,7 +232,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
         arr_health = await get_arr_health_summary()
         result["sessions"] = sessions
         result["arr_health"] = arr_health
-        result["disks"] = get_disk_metrics()
+        result["disks"] = await asyncio.to_thread(get_disk_metrics)
     return result
 
 
