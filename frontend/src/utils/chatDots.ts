@@ -55,6 +55,67 @@ export interface DotSink {
   fill(): void;
 }
 
+const COLOR_SLOTS = 8;
+const ALPHA_LEVELS = 5;
+const TOTAL_BUCKETS = COLOR_SLOTS * ALPHA_LEVELS;
+
+const paletteLutCache = new WeakMap<readonly Rgb[], string[]>();
+const bucketLengths = new Int32Array(TOTAL_BUCKETS);
+const bucketData: Float64Array[] = Array.from(
+  { length: TOTAL_BUCKETS },
+  () => new Float64Array(768),
+);
+
+let colCapacity = 0;
+let colGx = new Float64Array(0);
+let colDx0 = new Float64Array(0);
+let colDx0Sq = new Float64Array(0);
+let colRippleY = new Float64Array(0);
+let colWaveX = new Float64Array(0);
+let colCosB = new Float64Array(0);
+let colSinB = new Float64Array(0);
+let colSideBase = new Float64Array(0);
+let colColorOffset = new Int32Array(0);
+
+function ensureColCapacity(needed: number): void {
+  if (needed <= colCapacity) return;
+  const next = Math.max(needed, colCapacity * 2, 128);
+  colCapacity = next;
+  colGx = new Float64Array(next);
+  colDx0 = new Float64Array(next);
+  colDx0Sq = new Float64Array(next);
+  colRippleY = new Float64Array(next);
+  colWaveX = new Float64Array(next);
+  colCosB = new Float64Array(next);
+  colSinB = new Float64Array(next);
+  colSideBase = new Float64Array(next);
+  colColorOffset = new Int32Array(next);
+}
+
+function getPaletteLut(palette: readonly Rgb[]): string[] {
+  const cached = paletteLutCache.get(palette);
+  if (cached) return cached;
+  const span = palette.length - 1;
+  const lut = new Array<string>(TOTAL_BUCKETS);
+  for (let ci = 0; ci < COLOR_SLOTS; ci += 1) {
+    const pos = (ci / (COLOR_SLOTS - 1)) * span;
+    const i0 = Math.floor(pos);
+    const f = pos - i0;
+    const c0 = palette[i0];
+    const c1 = palette[Math.min(span, i0 + 1)];
+    const r = Math.round(c0[0] + (c1[0] - c0[0]) * f);
+    const g = Math.round(c0[1] + (c1[1] - c0[1]) * f);
+    const b = Math.round(c0[2] + (c1[2] - c0[2]) * f);
+    const base = ci * ALPHA_LEVELS;
+    for (let ai = 0; ai < ALPHA_LEVELS; ai += 1) {
+      const alpha = Math.round((0.18 + 0.62 * (ai / (ALPHA_LEVELS - 1))) * 100) / 100;
+      lut[base + ai] = `rgba(${r},${g},${b},${alpha})`;
+    }
+  }
+  paletteLutCache.set(palette, lut);
+  return lut;
+}
+
 /**
  * Draws one frame of the dot field into `ctx` (already scaled to CSS pixels
  * and cleared). `level` (0–1) scales every dot, so the field grows and fades
@@ -68,7 +129,7 @@ export function drawChatDots(
   level: number,
   { pitch, maxRadius, palette }: DotFieldOptions,
 ): number {
-  if (level <= 0.01 || width <= 0 || height <= 0 || palette.length < 2) return 0;
+  if (level <= 0.01 || width <= 0 || height <= 0 || pitch <= 0 || palette.length < 2) return 0;
   const t = timeSec;
   const vx0 = width * (0.3 + 0.18 * Math.sin(t * 0.21));
   const vx1 = width * (0.72 + 0.16 * Math.sin(t * 0.17 + 2));
@@ -77,72 +138,159 @@ export function drawChatDots(
   const spin0 = 0.9 + 0.35 * Math.sin(t * 0.5);
   const spin1 = -(0.9 + 0.35 * Math.sin(t * 0.5 + 1));
   const r2 = (Math.min(width, 520) * 0.42) ** 2;
+  const invR2 = -1 / r2;
+  const cutoffSq = 12 * r2;
   const rowStep = pitch * 0.866;
   const span = palette.length - 1;
-  const buckets = new Map<string, number[]>();
+  const invWidth = 1 / width;
+  const invHeight = 1 / height;
+  const colorScale = (COLOR_SLOTS - 1) / span;
+  const alphaMax = ALPHA_LEVELS - 1;
+  const maxGx = width + pitch;
+  const halfPitch = pitch * 0.5;
+  const evenCount = Math.ceil(maxGx / pitch);
+  const oddCount = maxGx > halfPitch ? Math.ceil((maxGx - halfPitch) / pitch) : 0;
+  const totalCols = evenCount + oddCount;
+  ensureColCapacity(totalCols);
+
+  const tRippleY = t * 0.7;
+  const tWaveX = t * 0.8;
+  const tColor = t * 0.06;
+
+  // Hoist column-invariant geometry, wave terms, and quantized colour lookups
+  // once per frame across both even and odd hexagonal-grid column parities.
+  let idx = 0;
+  for (let parity = 0; parity < 2; parity += 1) {
+    const startGx = parity === 0 ? 0 : halfPitch;
+    const countForParity = parity === 0 ? evenCount : oddCount;
+    for (let c = 0; c < countForParity; c += 1, idx += 1) {
+      const gx = startGx + c * pitch;
+      colGx[idx] = gx;
+      const dx0 = gx - vx0;
+      colDx0[idx] = dx0;
+      colDx0Sq[idx] = dx0 * dx0;
+      colRippleY[idx] = 2.5 * Math.cos(gx * 0.04 - tRippleY);
+      colWaveX[idx] = 0.5 + 0.25 * Math.sin(gx * 0.021 + tWaveX);
+      const bAngle = gx * 0.008;
+      colCosB[idx] = Math.cos(bAngle);
+      colSinB[idx] = Math.sin(bAngle);
+      const u = gx * invWidth;
+      const edge = Math.max(Math.abs(u - 0.5) * 2 - 0.55, 0) / 0.45;
+      colSideBase[idx] = edge * edge * 0.4;
+      const pos = (((u * span * 0.75 + tColor) % span) + span) % span;
+      let colorIdx = Math.round(pos * colorScale);
+      if (colorIdx >= COLOR_SLOTS) colorIdx = COLOR_SLOTS - 1;
+      colColorOffset[idx] = colorIdx * ALPHA_LEVELS;
+    }
+  }
+
+  bucketLengths.fill(0);
+  const paletteLut = getPaletteLut(palette);
   let count = 0;
 
   for (let gy = 0, row = 0; gy < height + pitch; gy += rowStep, row += 1) {
-    const ey = gy / height;
+    const ey = gy * invHeight;
     const env = Math.pow(Math.max(0, (ey - 0.08) / 0.92), 1.9);
     if (env < 0.015) continue;
     const rippleX = 3 * Math.sin(gy * 0.045 + t * 0.9);
-    for (let gx = (row % 2) * pitch * 0.5; gx < width + pitch; gx += pitch) {
-      let x = gx;
-      let y = gy;
-      // Swirl around the two wandering vortices.
-      let dx = x - vx0;
-      let dy = y - vy0;
-      let a = spin0 * Math.exp(-(dx * dx + dy * dy) / r2);
-      let c = Math.cos(a);
-      let s = Math.sin(a);
-      x = vx0 + dx * c - dy * s;
-      y = vy0 + dx * s + dy * c;
-      dx = x - vx1;
-      dy = y - vy1;
-      a = spin1 * Math.exp(-(dx * dx + dy * dy) / r2);
-      c = Math.cos(a);
-      s = Math.sin(a);
-      x = vx1 + dx * c - dy * s + rippleX;
-      y = vy1 + dx * s + dy * c + 2.5 * Math.cos(gx * 0.04 - t * 0.7);
+    const rowA = gy * 0.033 - t * 0.6;
+    const sinRowA = Math.sin(rowA);
+    const cosRowA = Math.cos(rowA);
+    const eySide = ey * 1.6 < 1 ? ey * 1.6 : 1;
+    const dy0 = gy - vy0;
+    const dy0Sq = dy0 * dy0;
+    const startIdx = (row & 1) === 0 ? 0 : evenCount;
+    const endIdx = (row & 1) === 0 ? evenCount : totalCols;
 
-      const n =
-        0.5 + 0.25 * Math.sin(gx * 0.021 + t * 0.8) + 0.25 * Math.sin(gy * 0.033 - t * 0.6 + gx * 0.008);
-      const edge = Math.max(Math.abs(gx / width - 0.5) * 2 - 0.55, 0) / 0.45;
-      const side = edge * edge * Math.min(1, ey * 1.6) * 0.4;
-      const intensity = Math.min(1, (env * (0.45 + 0.75 * n) + side) * level);
+    for (let ci = startIdx; ci < endIdx; ci += 1) {
+      const n = colWaveX[ci] + 0.25 * (sinRowA * colCosB[ci] + cosRowA * colSinB[ci]);
+      let intensity = (env * (0.45 + 0.75 * n) + colSideBase[ci] * eySide) * level;
+      if (intensity > 1) intensity = 1;
       const r = maxRadius * intensity;
       if (r < 0.28) continue;
 
-      const pos = (((gx / width) * span * 0.75 + t * 0.06) % span + span) % span;
-      const i0 = Math.floor(pos);
-      const f = pos - i0;
-      const c0 = palette[i0];
-      const c1 = palette[Math.min(span, i0 + 1)];
-      // Quantise colour and alpha so dots batch into a handful of fills.
-      const q = (v: number) => (Math.round(v) >> 3) << 3;
-      const alpha = Math.round((0.18 + 0.62 * intensity) * 20) / 20;
-      const key = `rgba(${q(c0[0] + (c1[0] - c0[0]) * f)},${q(c0[1] + (c1[1] - c0[1]) * f)},${q(
-        c0[2] + (c1[2] - c0[2]) * f,
-      )},${alpha})`;
-      let bucket = buckets.get(key);
-      if (!bucket) {
-        bucket = [];
-        buckets.set(key, bucket);
+      let x = colGx[ci];
+      let y = gy;
+      // Swirl around the two wandering vortices.
+      const d0Sq = colDx0Sq[ci] + dy0Sq;
+      if (d0Sq < cutoffSq) {
+        const dx = colDx0[ci];
+        const a = spin0 * Math.exp(d0Sq * invR2);
+        const c = Math.cos(a);
+        const s = Math.sin(a);
+        x = vx0 + dx * c - dy0 * s;
+        y = vy0 + dx * s + dy0 * c;
       }
-      bucket.push(x, y, r);
+      const dx1 = x - vx1;
+      const dy1 = y - vy1;
+      const d1Sq = dx1 * dx1 + dy1 * dy1;
+      if (d1Sq < cutoffSq) {
+        const a = spin1 * Math.exp(d1Sq * invR2);
+        const c = Math.cos(a);
+        const s = Math.sin(a);
+        x = vx1 + dx1 * c - dy1 * s + rippleX;
+        y = vy1 + dx1 * s + dy1 * c + colRippleY[ci];
+      } else {
+        x += rippleX;
+        y += colRippleY[ci];
+      }
+
+      const ai = Math.round(intensity * alphaMax);
+      const bi = colColorOffset[ci] + ai;
+      const len = bucketLengths[bi];
+      let buf = bucketData[bi];
+      if (len + 3 > buf.length) {
+        const grown = new Float64Array(buf.length * 2);
+        grown.set(buf);
+        buf = grown;
+        bucketData[bi] = buf;
+      }
+      buf[len] = x;
+      buf[len + 1] = y;
+      buf[len + 2] = r;
+      bucketLengths[bi] = len + 3;
       count += 1;
     }
   }
 
-  for (const [fill, bucket] of buckets) {
-    ctx.fillStyle = fill;
-    ctx.beginPath();
-    for (let i = 0; i < bucket.length; i += 3) {
-      ctx.moveTo(bucket[i] + bucket[i + 2], bucket[i + 1]);
-      ctx.arc(bucket[i], bucket[i + 1], bucket[i + 2], 0, TAU);
+  const usePath2D =
+    typeof Path2D === "function" &&
+    typeof CanvasRenderingContext2D === "function" &&
+    ctx instanceof CanvasRenderingContext2D;
+
+  if (usePath2D) {
+    const ctx2d = ctx as CanvasRenderingContext2D;
+    for (let bi = 0; bi < TOTAL_BUCKETS; bi += 1) {
+      const len = bucketLengths[bi];
+      if (len === 0) continue;
+      const buf = bucketData[bi];
+      const path = new Path2D();
+      for (let i = 0; i < len; i += 3) {
+        const x = buf[i];
+        const y = buf[i + 1];
+        const r = buf[i + 2];
+        path.moveTo(x + r, y);
+        path.arc(x, y, r, 0, TAU);
+      }
+      ctx2d.fillStyle = paletteLut[bi];
+      ctx2d.fill(path);
     }
-    ctx.fill();
+  } else {
+    for (let bi = 0; bi < TOTAL_BUCKETS; bi += 1) {
+      const len = bucketLengths[bi];
+      if (len === 0) continue;
+      const buf = bucketData[bi];
+      ctx.fillStyle = paletteLut[bi];
+      ctx.beginPath();
+      for (let i = 0; i < len; i += 3) {
+        const x = buf[i];
+        const y = buf[i + 1];
+        const r = buf[i + 2];
+        ctx.moveTo(x + r, y);
+        ctx.arc(x, y, r, 0, TAU);
+      }
+      ctx.fill();
+    }
   }
   return count;
 }

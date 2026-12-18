@@ -122,73 +122,212 @@ function prefersReducedMotion(): boolean {
   );
 }
 
+interface ChatStageDotsCanvas {
+  readonly clientWidth: number;
+  readonly clientHeight: number;
+  width: number;
+  height: number;
+}
+
+interface ChatStageDotsContext {
+  fillStyle: string | CanvasGradient | CanvasPattern;
+  setTransform(a: number, b: number, c: number, d: number, e: number, f: number): void;
+  clearRect(x: number, y: number, w: number, h: number): void;
+  beginPath(): void;
+  moveTo(x: number, y: number): void;
+  arc(x: number, y: number, r: number, start: number, end: number): void;
+  fill(): void;
+}
+
+export interface ChatStageDotsController {
+  setPhase(next: ChatStagePhase): void;
+  setActive(next: boolean): void;
+  dispose(): void;
+}
+
+export function createChatStageDotsController(
+  canvas: ChatStageDotsCanvas,
+  ctx: ChatStageDotsContext,
+  {
+    initialPhase,
+    initialActive = true,
+    palette,
+    reduced = prefersReducedMotion(),
+  }: {
+    initialPhase: ChatStagePhase;
+    initialActive?: boolean;
+    palette: readonly Rgb[];
+    reduced?: boolean;
+  },
+): ChatStageDotsController {
+  const start = performance.now();
+  let phase = initialPhase;
+  let active = initialActive;
+  let level = 0;
+  let raf = 0;
+  let frame = 0;
+  let disposed = false;
+
+  // Measure once on mount; subsequent size changes come from ResizeObserver.
+  let width = canvas.clientWidth;
+  let height = canvas.clientHeight;
+  let dpr = Math.min(2, (typeof window !== "undefined" ? window.devicePixelRatio : 1) || 1);
+
+  const syncCanvasBuffer = () => {
+    if (width <= 0 || height <= 0) return;
+    dpr = Math.min(2, (typeof window !== "undefined" ? window.devicePixelRatio : 1) || 1);
+    const pw = Math.round(width * dpr);
+    const ph = Math.round(height * dpr);
+    if (canvas.width !== pw || canvas.height !== ph) {
+      canvas.width = pw;
+      canvas.height = ph;
+    }
+  };
+
+  const isDocumentVisible = () =>
+    typeof document === "undefined" || document.visibilityState === "visible";
+
+  const canRun = () => !disposed && active && isDocumentVisible() && width > 0 && height > 0;
+
+  const draw = (now: number) => {
+    if (width <= 0 || height <= 0) return;
+    const target = DOT_LEVELS[phase];
+    level = reduced ? target : level + (target - level) * 0.035;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    const wide = width >= 640;
+    drawChatDots(ctx, width, height, reduced ? 4 : (now - start) / 1000, level, {
+      pitch: wide ? 8 : 7,
+      maxRadius: wide ? 1.9 : 1.7,
+      palette,
+    });
+  };
+
+  const stopLoop = () => {
+    if (raf) {
+      cancelAnimationFrame(raf);
+      raf = 0;
+    }
+  };
+
+  const loop = (now: number) => {
+    raf = 0;
+    if (!canRun()) return;
+    frame += 1;
+    // Very wide screens draw at half rate: the motion is slow enough.
+    if (width * height < 420_000 || frame % 2 === 0) draw(now);
+    raf = requestAnimationFrame(loop);
+  };
+
+  const syncLoop = () => {
+    if (reduced) {
+      if (canRun()) draw(performance.now());
+      return;
+    }
+    if (canRun()) {
+      if (!raf) raf = requestAnimationFrame(loop);
+    } else {
+      stopLoop();
+    }
+  };
+
+  const updateSize = (nextWidth: number, nextHeight: number) => {
+    const w = Math.max(0, Math.round(nextWidth));
+    const h = Math.max(0, Math.round(nextHeight));
+    if (w === width && h === height) return;
+    width = w;
+    height = h;
+    syncCanvasBuffer();
+    syncLoop();
+  };
+
+  let observer: ResizeObserver | null = null;
+  if (typeof ResizeObserver !== "undefined") {
+    observer = new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (!entry) return;
+      updateSize(entry.contentRect.width, entry.contentRect.height);
+    });
+    observer.observe(canvas as unknown as Element);
+  }
+
+  const handleVisibilityChange = () => {
+    syncLoop();
+  };
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+  }
+
+  syncCanvasBuffer();
+  if (reduced) {
+    if (canRun()) draw(start);
+  } else {
+    syncLoop();
+  }
+
+  return {
+    setPhase(next: ChatStagePhase) {
+      if (next === phase) return;
+      phase = next;
+      if (reduced && canRun()) draw(performance.now());
+    },
+    setActive(next: boolean) {
+      if (next === active) return;
+      active = next;
+      syncLoop();
+    },
+    dispose() {
+      disposed = true;
+      stopLoop();
+      observer?.disconnect();
+      observer = null;
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
+    },
+  };
+}
+
 /**
  * Gemini-style halftone dots over the horizon glow, drawn on one canvas. The
  * field grows with the glow while thinking, dims while answering and fades
  * with the stage. Under reduced motion it is drawn once per phase, still.
  */
-export function ChatStageDots({ phase }: { phase: ChatStagePhase }) {
+export function ChatStageDots({
+  phase,
+  active = true,
+}: {
+  phase: ChatStagePhase;
+  active?: boolean;
+}) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const phaseRef = useRef(phase);
-  phaseRef.current = phase;
-  const redrawRef = useRef<(() => void) | null>(null);
+  const controllerRef = useRef<ChatStageDotsController | null>(null);
+  const initialPhaseRef = useRef(phase);
+  const initialActiveRef = useRef(active);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     const ctx = canvas?.getContext("2d");
     if (!canvas || !ctx) return;
-    const reduced = prefersReducedMotion();
-    const palette = readDotPalette(canvas);
-    const start = performance.now();
-    let level = 0;
-    let raf = 0;
-    let frame = 0;
-
-    const draw = (now: number) => {
-      const width = canvas.clientWidth;
-      const height = canvas.clientHeight;
-      // The chat pane stays mounted (hidden) under other tabs.
-      if (!width || !height) return;
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
-      const pw = Math.round(width * dpr);
-      const ph = Math.round(height * dpr);
-      if (canvas.width !== pw || canvas.height !== ph) {
-        canvas.width = pw;
-        canvas.height = ph;
-      }
-      const target = DOT_LEVELS[phaseRef.current];
-      level = reduced ? target : level + (target - level) * 0.035;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, width, height);
-      const wide = width >= 640;
-      drawChatDots(ctx, width, height, reduced ? 4 : (now - start) / 1000, level, {
-        pitch: wide ? 8 : 7,
-        maxRadius: wide ? 1.9 : 1.7,
-        palette,
-      });
+    const controller = createChatStageDotsController(canvas, ctx, {
+      initialPhase: initialPhaseRef.current,
+      initialActive: initialActiveRef.current,
+      palette: readDotPalette(canvas),
+    });
+    controllerRef.current = controller;
+    return () => {
+      controller.dispose();
+      controllerRef.current = null;
     };
-
-    if (reduced) {
-      redrawRef.current = () => draw(performance.now());
-      draw(start);
-      return () => {
-        redrawRef.current = null;
-      };
-    }
-
-    const loop = (now: number) => {
-      frame += 1;
-      // Very wide screens draw at half rate: the motion is slow enough.
-      if (canvas.clientWidth * canvas.clientHeight < 420_000 || frame % 2 === 0) draw(now);
-      raf = requestAnimationFrame(loop);
-    };
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
   }, []);
 
   useEffect(() => {
-    redrawRef.current?.();
+    controllerRef.current?.setPhase(phase);
   }, [phase]);
+
+  useEffect(() => {
+    controllerRef.current?.setActive(active);
+  }, [active]);
 
   return <canvas ref={canvasRef} className="chat-stage-dots" aria-hidden="true" />;
 }
@@ -208,7 +347,15 @@ export function ChatStageDots({ phase }: { phase: ChatStagePhase }) {
  * The parent must establish a stacking context (`isolate`) so the stage's
  * `z-index: -1` paints above the parent background but below its content.
  */
-export function ChatStage({ phase, invokeKey }: { phase: ChatStagePhase; invokeKey: number }) {
+export function ChatStage({
+  phase,
+  invokeKey,
+  active = true,
+}: {
+  phase: ChatStagePhase;
+  invokeKey: number;
+  active?: boolean;
+}) {
   if (phase === "idle") return null;
   return (
     <div className="chat-stage" data-phase={phase} aria-hidden="true">
@@ -224,7 +371,7 @@ export function ChatStage({ phase, invokeKey }: { phase: ChatStagePhase; invokeK
           <span className="chat-stage-grain" />
         </div>
       </div>
-      <ChatStageDots phase={phase} />
+      <ChatStageDots phase={phase} active={active} />
     </div>
   );
 }
