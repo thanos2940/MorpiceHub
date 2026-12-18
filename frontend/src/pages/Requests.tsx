@@ -1476,9 +1476,29 @@ export default function RequestsPage() {
                     </div>
                   </div>
                 ) : hasLeavingDegraded ? (
-                  <InlineErrorBanner
-                    message={t("requests.leavingDegradedWarning")}
-                    onRetry={() => void fetchLeavingSoon(true)}
+                  <EmptyState
+                    tone="amber"
+                    icon={<AlertIcon className="h-7 w-7" />}
+                    title={t("requests.tabs.leaving")}
+                    blurb={t("requests.leavingDegradedWarning")}
+                    action={
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void fetchLeavingSoon(true)}
+                          className="btn btn-gray"
+                        >
+                          {t("common.retry")}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => selectTab("all")}
+                          className="btn btn-plain"
+                        >
+                          {t("requests.tabs.all")}
+                        </button>
+                      </div>
+                    }
                   />
                 ) : (
                   <EmptyState
@@ -1593,7 +1613,7 @@ export default function RequestsPage() {
                         </button>
                       }
                     />
-                  ) : hasRequestsDegraded && requests.length === 0 ? null : (
+                  ) : (
                     <EmptyState
                       icon={<BookmarkIcon className="h-7 w-7" />}
                       title={
