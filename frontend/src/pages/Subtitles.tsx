@@ -1219,7 +1219,7 @@ export default function SubtitlesPage() {
               </p>
               <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
                 {isAdmin && (
-                  <Link to="/admin" className="btn btn-filled">
+                  <Link to="/admin?tab=integrations" className="btn btn-filled">
                     {t("subtitles.openAdminSettings")}
                   </Link>
                 )}

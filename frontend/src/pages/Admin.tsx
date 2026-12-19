@@ -707,7 +707,7 @@ export default function AdminPage() {
         circuit_breaker: res.circuit_breaker,
       };
       setIntegrations((prev) => ({ ...prev, [service]: updated }));
-      const label = service.charAt(0).toUpperCase() + service.slice(1);
+      const label = formatIntegrationName(service);
       if (res.reachable) {
         setToast({
           id: `int-test-ok-${service}-${Date.now()}`,
@@ -749,7 +749,7 @@ export default function AdminPage() {
     try {
       const res = await api.setIntegrationMaintenance(service, next);
       setIntegrations((prev) => ({ ...prev, [service]: res.status }));
-      const label = service.charAt(0).toUpperCase() + service.slice(1);
+      const label = formatIntegrationName(service);
       setToast({
         id: `int-maint-${service}-${Date.now()}`,
         type: next ? "info" : "success",
@@ -760,7 +760,7 @@ export default function AdminPage() {
       });
       void loadOverview();
     } catch (err) {
-      const label = service.charAt(0).toUpperCase() + service.slice(1);
+      const label = formatIntegrationName(service);
       const resolved = resolveAdminError(err, t, t("admin.loadError"));
       setToast({
         id: `int-maint-err-${service}-${Date.now()}`,
@@ -780,7 +780,7 @@ export default function AdminPage() {
     try {
       const res = await api.resetIntegrationBreaker(service);
       setIntegrations((prev) => ({ ...prev, [service]: res.status }));
-      const label = service.charAt(0).toUpperCase() + service.slice(1);
+      const label = formatIntegrationName(service);
       if (res.status.reachable) {
         setToast({
           id: `int-reset-ok-${service}-${Date.now()}`,
@@ -805,7 +805,7 @@ export default function AdminPage() {
       }
       void loadOverview();
     } catch (err) {
-      const label = service.charAt(0).toUpperCase() + service.slice(1);
+      const label = formatIntegrationName(service);
       setToast({
         id: `int-reset-err-${service}-${Date.now()}`,
         type: "error",
@@ -2390,30 +2390,35 @@ export default function AdminPage() {
 
                   <ul className="group-list">
                     {entries.map(([name, state]) => {
-                      const inMaintenance = Boolean(state.maintenance);
+                      const displayName = formatIntegrationName(name);
+                      const inMaintenance = state.configured && Boolean(state.maintenance);
                       const breaker = state.circuit_breaker;
                       const breakerTripped = Boolean(breaker && breaker.state !== "closed");
                       const isTesting = testingService === name;
                       const isToggling = togglingMaintenance === name;
                       const isResetting = resettingBreaker === name;
-                      const dotClass = inMaintenance
-                        ? "bg-warning"
-                        : state.reachable
-                          ? "bg-positive"
-                          : state.configured
-                            ? "bg-danger"
-                            : "bg-label-3";
+                      const dotClass = !state.configured
+                        ? "bg-label-3"
+                        : inMaintenance
+                          ? "bg-warning"
+                          : state.reachable
+                            ? "bg-positive"
+                            : "bg-danger";
 
                       return (
                         <li
                           key={name}
-                          className="flex flex-col gap-3 px-4 py-3.5"
+                          className={
+                            state.configured
+                              ? "flex flex-col gap-3 px-4 py-3.5"
+                              : "flex flex-col gap-1.5 px-4 py-3.5"
+                          }
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex min-w-0 items-center gap-2.5">
                               <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${dotClass}`} />
-                              <p className="truncate text-body font-medium capitalize text-label">
-                                {name}
+                              <p className="truncate text-body font-medium text-label">
+                                {displayName}
                               </p>
                             </div>
 
@@ -2443,13 +2448,13 @@ export default function AdminPage() {
                                 </span>
                               )}
 
-                              {state.status_code != null && !state.reachable && !inMaintenance && (
+                              {state.status_code != null && state.configured && !state.reachable && !inMaintenance && (
                                 <span className="tag tag-red tabular-nums">
                                   {t("admin.integrationDiag.httpStatus", { code: state.status_code })}
                                 </span>
                               )}
 
-                              {breaker && breaker.state !== "closed" && (
+                              {state.configured && breaker && breaker.state !== "closed" && (
                                 <span
                                   className={`tag tabular-nums ${
                                     breaker.state === "open" ? "tag-red" : "tag-amber"
@@ -2475,90 +2480,97 @@ export default function AdminPage() {
                             </div>
                           </div>
 
-                          {(inMaintenance || state.error_code || state.error) && (() => {
-                            const probeErr = resolveProbeError(state, t);
-                            return (
-                              <div
-                                className={`rounded-[10px] border px-3 py-2 text-footnote break-words ${
-                                  inMaintenance
-                                    ? "border-warning/25 bg-warning/[0.09] text-warning"
-                                    : "border-danger/25 bg-danger/[0.09] text-danger-text"
-                                }`}
-                              >
-                                <p>{probeErr.message}</p>
-                                {probeErr.diagnostic?.detail && (
-                                  <p className="mt-1 break-words font-mono text-caption text-label-2">
-                                    {probeErr.diagnostic.detail}
-                                  </p>
-                                )}
-                              </div>
-                            );
-                          })()}
+                          {state.configured ? (
+                            <>
+                              {(inMaintenance || state.error_code || state.error) && (() => {
+                                const probeErr = resolveProbeError(state, t);
+                                return (
+                                  <div
+                                    className={`rounded-[10px] border px-3 py-2 text-footnote break-words ${
+                                      inMaintenance
+                                        ? "border-warning/25 bg-warning/[0.09] text-warning"
+                                        : "border-danger/25 bg-danger/[0.09] text-danger-text"
+                                    }`}
+                                  >
+                                    <p>{probeErr.message}</p>
+                                    {probeErr.diagnostic?.detail && (
+                                      <p className="mt-1 break-words font-mono text-caption text-label-2">
+                                        {probeErr.diagnostic.detail}
+                                      </p>
+                                    )}
+                                  </div>
+                                );
+                              })()}
 
-                          <div className="flex flex-wrap items-center justify-between gap-3">
-                            <span className="text-caption text-label-3 tabular-nums">
-                              {t("admin.integrationDiag.lastChecked")}:{" "}
-                              {formatDateTime(state.checked_at, lang)}
-                            </span>
+                              <div className="flex flex-wrap items-center justify-between gap-3">
+                                <span className="text-caption text-label-3 tabular-nums">
+                                  {t("admin.integrationDiag.lastChecked")}:{" "}
+                                  {formatDateTime(state.checked_at, lang)}
+                                </span>
 
-                            <div className="flex flex-wrap items-center gap-3">
-                              {breakerTripped && (
-                                <button
-                                  type="button"
-                                  disabled={isResetting || isTesting || isToggling}
-                                  onClick={() => void handleResetBreaker(name)}
-                                  className="btn btn-sm btn-tinted inline-flex min-h-[38px] items-center gap-1.5"
-                                >
-                                  {isResetting ? (
-                                    <Spinner className="h-3.5 w-3.5" />
-                                  ) : (
-                                    <RefreshIcon className="h-3.5 w-3.5" />
+                                <div className="flex flex-wrap items-center gap-3">
+                                  {breakerTripped && (
+                                    <button
+                                      type="button"
+                                      disabled={isResetting || isTesting || isToggling}
+                                      onClick={() => void handleResetBreaker(name)}
+                                      className="btn btn-sm btn-tinted inline-flex min-h-[38px] items-center gap-1.5"
+                                    >
+                                      {isResetting ? (
+                                        <Spinner className="h-3.5 w-3.5" />
+                                      ) : (
+                                        <RefreshIcon className="h-3.5 w-3.5" />
+                                      )}
+                                      <span>
+                                        {isResetting
+                                          ? t("admin.integrationDiag.resettingBreaker")
+                                          : t("admin.integrationDiag.resetBreaker")}
+                                      </span>
+                                    </button>
                                   )}
-                                  <span>
-                                    {isResetting
-                                      ? t("admin.integrationDiag.resettingBreaker")
-                                      : t("admin.integrationDiag.resetBreaker")}
-                                  </span>
-                                </button>
-                              )}
 
-                              <button
-                                type="button"
-                                disabled={
-                                  !state.configured ||
-                                  inMaintenance ||
-                                  isTesting ||
-                                  isToggling ||
-                                  isResetting
-                                }
-                                onClick={() => void handleTestIntegration(name)}
-                                className="btn btn-sm btn-gray inline-flex min-h-[38px] items-center gap-1.5"
-                              >
-                                {isTesting ? (
-                                  <Spinner className="h-3.5 w-3.5" />
-                                ) : (
-                                  <RefreshIcon className="h-3.5 w-3.5" />
-                                )}
-                                <span>
-                                  {isTesting
-                                    ? t("admin.integrationDiag.testing")
-                                    : t("admin.integrationDiag.testNow")}
-                                </span>
-                              </button>
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      inMaintenance ||
+                                      isTesting ||
+                                      isToggling ||
+                                      isResetting
+                                    }
+                                    onClick={() => void handleTestIntegration(name)}
+                                    className="btn btn-sm btn-gray inline-flex min-h-[38px] items-center gap-1.5"
+                                  >
+                                    {isTesting ? (
+                                      <Spinner className="h-3.5 w-3.5" />
+                                    ) : (
+                                      <RefreshIcon className="h-3.5 w-3.5" />
+                                    )}
+                                    <span>
+                                      {isTesting
+                                        ? t("admin.integrationDiag.testing")
+                                        : t("admin.integrationDiag.testNow")}
+                                    </span>
+                                  </button>
 
-                              <div className="flex items-center gap-2">
-                                <span className="text-footnote text-label-2">
-                                  {t("admin.integrationDiag.maintenance")}
-                                </span>
-                                <Switch
-                                  checked={inMaintenance}
-                                  disabled={isToggling || isTesting || isResetting}
-                                  onChange={(next) => void handleToggleMaintenance(name, next)}
-                                  label={`${t("admin.integrationDiag.maintenance")} — ${name}`}
-                                />
+                                  <div className="flex items-center gap-2">
+                                    <span className="text-footnote text-label-2">
+                                      {t("admin.integrationDiag.maintenance")}
+                                    </span>
+                                    <Switch
+                                      checked={inMaintenance}
+                                      disabled={isToggling || isTesting || isResetting}
+                                      onChange={(next) => void handleToggleMaintenance(name, next)}
+                                      label={`${t("admin.integrationDiag.maintenance")} — ${displayName}`}
+                                    />
+                                  </div>
+                                </div>
                               </div>
-                            </div>
-                          </div>
+                            </>
+                          ) : (
+                            <p className="pl-5 text-caption text-label-3">
+                              {t("admin.integrationDiag.configuredViaEnv")}
+                            </p>
+                          )}
                         </li>
                       );
                     })}

@@ -238,6 +238,8 @@ test("i18n.ts includes EN and EL labels for all admin groups and Server & Stream
     'liveServer: "Ζωντανός server"',
     'governance: "Διακυβέρνηση"',
     'serverStreamsTab: "Server & Προβολές"',
+    'configuredViaEnv: "Configured via server environment"',
+    'configuredViaEnv: "Ρυθμίζεται από το περιβάλλον του server"',
     'attentionElsewhere: "{{count}} item needs attention in other sections"',
     'attentionElsewhere_other: "{{count}} items need attention in other sections"',
     'attentionElsewhere: "{{count}} εκκρεμότητα σε άλλες ενότητες"',
@@ -245,6 +247,35 @@ test("i18n.ts includes EN and EL labels for all admin groups and Server & Stream
   ]) {
     assert.ok(i18n.includes(token), `i18n.ts must contain ${token}`);
   }
+});
+
+test("Admin.tsx Integrations tab uses formatIntegrationName and suppresses controls on unconfigured rows", () => {
+  const admin = readSrc("pages/Admin.tsx");
+  const start = admin.indexOf('{tab === "integrations" && (() => {');
+  const end = admin.indexOf("<ConfirmSheet", start);
+  assert.ok(start !== -1 && end !== -1, "Admin.tsx must contain the integrations tab renderer");
+  const section = admin.slice(start, end);
+
+  assert.match(
+    section,
+    /const displayName = formatIntegrationName\(name\);/,
+    "Integrations tab must format integration keys with formatIntegrationName",
+  );
+  assert.doesNotMatch(
+    section,
+    /\bcapitalize\b/,
+    "Integrations tab must not rely on CSS capitalize for service names",
+  );
+  assert.match(
+    section,
+    /label=\{`\$\{t\("admin\.integrationDiag\.maintenance"\)\} — \$\{displayName\}`\}/,
+    "Maintenance switch accessible label must use canonical displayName",
+  );
+  assert.match(
+    section,
+    /\{state\.configured \? \([\s\S]*?admin\.integrationDiag\.lastChecked[\s\S]*?admin\.integrationDiag\.testNow[\s\S]*?<Switch[\s\S]*?\) : \(\s*<p[^>]*>\s*\{t\("admin\.integrationDiag\.configuredViaEnv"\)\}\s*<\/p>\s*\)\}/,
+    "Unconfigured integration rows must hide Last checked, Test now, and Maintenance controls and show configuredViaEnv",
+  );
 });
 
 test("Admin.tsx stacks Users and Requests rows on mobile and wraps metadata lines without truncating", () => {

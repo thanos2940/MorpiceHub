@@ -446,6 +446,14 @@ async def admin_update_integration(
             detail=f"Unknown integration: {service}",
         )
 
+    client = INTEGRATION_CLIENTS[key]
+    if not client.configured:
+        raise StructuredHTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            error_code="integration_not_configured",
+            detail=f"Integration is not configured: {key}",
+        )
+
     previous = set_service_maintenance(
         key,
         payload.maintenance,
@@ -470,7 +478,6 @@ async def admin_update_integration(
         session.commit()
 
     # Clear cached client responses where relevant and refresh diagnostic cache.
-    client = INTEGRATION_CLIENTS[key]
     if not payload.maintenance:
         client.breaker.reset()
     for attr in dir(client):
