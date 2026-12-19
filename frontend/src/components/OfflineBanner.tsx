@@ -51,7 +51,7 @@ export function OfflineBanner() {
           type="button"
           onClick={() => void handleRetry()}
           disabled={retrying}
-          className="shrink-0 whitespace-nowrap rounded-full px-2 py-1 text-footnote font-semibold text-warning transition-colors hover:text-accent-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:opacity-80 disabled:opacity-60"
+          className="hit-44 shrink-0 whitespace-nowrap rounded-full px-2 py-1 text-footnote font-semibold text-warning transition-colors hover:text-accent-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:opacity-80 disabled:opacity-60"
         >
           {t("common.retry")}
         </button>

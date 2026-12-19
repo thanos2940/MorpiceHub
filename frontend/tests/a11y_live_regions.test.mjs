@@ -50,9 +50,41 @@ test("Chat.tsx and ChatHistorySheet.tsx expose mobile delete button (>=44px), up
     /\{thinkingPill\.leaving && \([\s\S]*?<ThinkingPill\b[^>]*\bleaving\b/,
   );
   const chatEffects = readSrc("components/ChatEffects.tsx");
+  const thinkingPillMatch = chatEffects.match(
+    /export function ThinkingPill\([\s\S]*?return \([\s\S]*?\n  \);\n\}/,
+  );
+  assert.ok(thinkingPillMatch, "ChatEffects.tsx must export ThinkingPill");
+  const thinkingPillSrc = thinkingPillMatch[0];
   assert.match(
-    chatEffects,
-    /export function ThinkingPill[\s\S]*?<div\s+role=\{leaving \? undefined : "status"\}\s+aria-live=\{leaving \? undefined : "polite"\}[\s\S]*?aria-hidden=\{leaving \|\| undefined\}/,
+    thinkingPillSrc,
+    /<div\s+role=\{leaving \? undefined : "status"\}\s+aria-live=\{leaving \? undefined : "polite"\}[\s\S]*?aria-hidden=\{leaving \|\| undefined\}/,
+  );
+  assert.doesNotMatch(
+    thinkingPillSrc,
+    /\baria-label=/,
+    "ThinkingPill must not duplicate status text with aria-label",
+  );
+  assert.match(
+    thinkingPillSrc,
+    /!leaving && <span className="sr-only">\{label\}<\/span>/,
+    "ThinkingPill must render .sr-only text when showLabel and leaving are false",
+  );
+
+  // Streaming reply indicator must expose real .sr-only text without redundant aria-label
+  const streamingMatch = chat.match(
+    /\{isLatestAssistant && isBusy && running\.length === 0 && \(\s*<div[\s\S]*?<\/div>\s*\)\}/,
+  );
+  assert.ok(streamingMatch, "Chat.tsx must render streaming reply status indicator");
+  assert.match(streamingMatch[0], /role="status"\s+aria-live="polite"/);
+  assert.doesNotMatch(
+    streamingMatch[0],
+    /\baria-label=/,
+    "Streaming reply indicator must not rely on aria-label on an empty container",
+  );
+  assert.match(
+    streamingMatch[0],
+    /<span className="sr-only">\s*\{t\("chat\.replying",\s*\{\s*defaultValue:\s*"Replying…"\s*\}\)\}\s*<\/span>/,
+    "Streaming reply indicator must render .sr-only replying text beside AssistantSparkle",
   );
 
   // Swipe hint must not claim swiping is the only way

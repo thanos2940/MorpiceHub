@@ -1163,7 +1163,7 @@ export default function RequestsPage() {
         type: "info",
         title: t("requests.watchlistRemovedTitle"),
         message: t("requests.watchlistRemovedToast", { title: item.title }),
-        durationMs: 5000,
+        durationMs: 10000,
         undoLabel: t("common.undo"),
         onUndo: () => undoWatchlistRemove(ratingKey),
       });
