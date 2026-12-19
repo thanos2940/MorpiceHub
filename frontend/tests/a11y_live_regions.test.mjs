@@ -51,7 +51,7 @@ test("Chat.tsx and ChatHistorySheet.tsx expose mobile delete button (>=44px), up
   );
   const chatEffects = readSrc("components/ChatEffects.tsx");
   const thinkingPillMatch = chatEffects.match(
-    /export function ThinkingPill\([\s\S]*?return \([\s\S]*?\n  \);\n\}/,
+    /export function ThinkingPill\([\s\S]*?return \([\s\S]*?\r?\n  \);\r?\n\}/,
   );
   assert.ok(thinkingPillMatch, "ChatEffects.tsx must export ThinkingPill");
   const thinkingPillSrc = thinkingPillMatch[0];
