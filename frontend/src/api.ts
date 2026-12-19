@@ -67,7 +67,7 @@ export interface ArrHealthItem {
   wiki_url?: string | null;
 }
 
-export type ArrServiceState = "healthy" | "warnings" | "unconfigured" | "error";
+export type ArrServiceState = "healthy" | "warnings" | "maintenance" | "unconfigured" | "error";
 
 export interface ArrHealthSummary {
   radarr: ArrHealthItem[];
@@ -86,7 +86,7 @@ export interface CircuitBreakerStatus {
   retry_after_seconds: number;
 }
 
-export type TelemetryState = "online" | "degraded" | "offline" | "unconfigured" | "error";
+export type TelemetryState = "online" | "degraded" | "maintenance" | "offline" | "unconfigured" | "error";
 
 export interface IntegrationDiagnostic {
   configured: boolean;
@@ -559,6 +559,13 @@ export interface GetRequestOptions {
   force?: boolean;
   /** Optional AbortSignal to cancel the request when superseded or unmounted. */
   signal?: AbortSignal;
+  /**
+   * How to handle stale-while-revalidate hits (`ttlMs <= age < staleMs`).
+   * - `"background"` (default): return cached data immediately and revalidate in the background.
+   * - `"await"`: wait for the network revalidation (coalescing with any in-flight request)
+   *   and propagate `signal` for abort cancellation. Fresh hits (`age < ttlMs`) still return cached data.
+   */
+  revalidate?: "background" | "await";
 }
 
 interface CachePolicy {
@@ -625,6 +632,10 @@ interface InFlightEntry<T = unknown> {
   controller: AbortController;
   /** Active callers that have not aborted (including callers without a signal). */
   activeCallers: number;
+  /** Whether this in-flight GET was started with `{ force: true }`. */
+  forced: boolean;
+  /** `cacheEpoch` value when this in-flight GET was started. */
+  epoch: number;
 }
 
 const responseCache = new Map<string, CacheEntry>();
@@ -889,29 +900,37 @@ async function rawRequest<T>(
     throw new RequestAbortedError();
   }
 
-  const controller = new AbortController();
+  const keepalive = Boolean(init?.keepalive);
+  const controller = keepalive ? null : new AbortController();
   let abortedByCaller = false;
 
   const onCallerAbort = () => {
     abortedByCaller = true;
-    controller.abort();
+    controller?.abort();
   };
 
-  if (callerSignal) {
+  if (callerSignal && controller) {
     callerSignal.addEventListener("abort", onCallerAbort, { once: true });
   }
 
-  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  const timer = controller
+    ? globalThis.setTimeout(() => controller.abort(), timeoutMs)
+    : null;
 
   let response: Response;
   try {
-    response = await fetch(`${API_PREFIX}${path}`, {
+    const fetchInit: RequestInit = {
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
       ...init,
+    };
+    if (controller) {
       // Composed signal carries both the internal timeout and any caller AbortSignal.
-      signal: controller.signal,
-    });
+      fetchInit.signal = controller.signal;
+    } else if (!callerSignal) {
+      delete fetchInit.signal;
+    }
+    response = await fetch(`${API_PREFIX}${path}`, fetchInit);
   } catch {
     if (abortedByCaller || callerSignal?.aborted) {
       throw new RequestAbortedError();
@@ -919,8 +938,10 @@ async function rawRequest<T>(
     emitApiTransport({ type: "offline" });
     throw new NetworkError();
   } finally {
-    globalThis.clearTimeout(timer);
-    if (callerSignal) {
+    if (timer !== null) {
+      globalThis.clearTimeout(timer);
+    }
+    if (callerSignal && controller) {
       callerSignal.removeEventListener("abort", onCallerAbort);
     }
   }
@@ -1012,6 +1033,7 @@ function fetchAndCacheGet<T>(
   timeoutMs: number,
   policy: CachePolicy | null,
   callerSignal?: AbortSignal,
+  forced: boolean = false,
 ): Promise<T> {
   const startedEpoch = cacheEpoch;
   const controller = new AbortController();
@@ -1019,6 +1041,8 @@ function fetchAndCacheGet<T>(
     promise: null as unknown as Promise<T>,
     controller,
     activeCallers: 0,
+    forced,
+    epoch: startedEpoch,
   };
 
   const fetchInit: RequestInit = {
@@ -1058,6 +1082,7 @@ async function request<T>(
 
   if (method === "GET") {
     const force = Boolean(options?.force);
+    const revalidate = options?.revalidate ?? "background";
     const policy = getCachePolicy(path);
 
     if (!force && policy) {
@@ -1071,26 +1096,30 @@ async function request<T>(
           return entry.data as T;
         }
         if (age < entry.staleMs) {
-          // Stale hit: return cached data immediately and revalidate in background.
-          responseCache.delete(path);
-          responseCache.set(path, entry);
-          if (!inFlight.has(path)) {
-            void fetchAndCacheGet<T>(path, init, timeoutMs, policy).catch(() => undefined);
+          if (revalidate === "background") {
+            // Stale hit: return cached data immediately and revalidate in background.
+            responseCache.delete(path);
+            responseCache.set(path, entry);
+            if (!inFlight.has(path)) {
+              void fetchAndCacheGet<T>(path, init, timeoutMs, policy).catch(() => undefined);
+            }
+            return entry.data as T;
           }
-          return entry.data as T;
+          // `revalidate: "await"`: keep the stale cache entry intact (so peekApiCache
+          // and concurrent background callers still see it while revalidating) and
+          // fall through to `inFlight` coalescing + `fetchAndCacheGet` with `callerSignal`.
+        } else {
+          responseCache.delete(path);
         }
-        responseCache.delete(path);
       }
     }
 
-    if (!force) {
-      const existing = inFlight.get(path);
-      if (existing) {
-        return attachCallerToInFlight(path, existing as InFlightEntry<T>, callerSignal);
-      }
+    const existing = inFlight.get(path);
+    if (existing && (!force || (existing.forced && existing.epoch === cacheEpoch))) {
+      return attachCallerToInFlight(path, existing as InFlightEntry<T>, callerSignal);
     }
 
-    return fetchAndCacheGet<T>(path, init, timeoutMs, policy, callerSignal);
+    return fetchAndCacheGet<T>(path, init, timeoutMs, policy, callerSignal, force);
   }
 
   const effectiveInit = callerSignal ? { ...init, signal: callerSignal } : init;
@@ -1199,15 +1228,26 @@ export const api = {
   downloads: (options?: GetRequestOptions) =>
     request<DownloadTelemetry>("/status/downloads", undefined, DEFAULT_TIMEOUT_MS, options),
   /** `force` re-probes every upstream server-side and bypasses the client cache. */
-  integrations: (force = false, signal?: AbortSignal) => {
+  integrations: (
+    force = false,
+    signalOrOptions?: AbortSignal | Omit<GetRequestOptions, "force">,
+  ) => {
     // A forced re-probe answers on its own URL; drop the plain entry too so
     // the next unforced read cannot hand back the pre-probe answer.
     if (force) invalidateApiCache(["/status/integrations"]);
+    const signal =
+      signalOrOptions instanceof AbortSignal ? signalOrOptions : signalOrOptions?.signal;
+    const revalidate =
+      signalOrOptions instanceof AbortSignal ? undefined : signalOrOptions?.revalidate;
+    const reqOptions: GetRequestOptions | undefined =
+      force || signal || revalidate
+        ? { force: force || undefined, signal, revalidate }
+        : undefined;
     return request<Record<string, IntegrationDiagnostic>>(
       force ? "/status/integrations?force=true" : "/status/integrations",
       undefined,
       DEFAULT_TIMEOUT_MS,
-      force || signal ? { force: force || undefined, signal } : undefined,
+      reqOptions,
     );
   },
 
@@ -1233,8 +1273,11 @@ export const api = {
         created_at: string;
       }[];
     }>(`/chat/conversations/${id}`, undefined, DEFAULT_TIMEOUT_MS, options),
-  deleteConversation: (id: number) =>
-    request<{ status: string }>(`/chat/conversations/${id}`, { method: "DELETE" }),
+  deleteConversation: (id: number, options?: { keepalive?: boolean }) =>
+    request<{ status: string }>(`/chat/conversations/${id}`, {
+      method: "DELETE",
+      ...(options?.keepalive ? { keepalive: true } : {}),
+    }),
   confirm: (token: string, ratingKey?: string) =>
     // offer_push: a subtitle request went through and this account has no device
     // set up for notifications yet.
@@ -1324,12 +1367,17 @@ export const api = {
       Object.keys(reqOptions).length > 0 ? reqOptions : undefined,
     );
   },
-  removeWatchlistItem: (ratingKey: string, title?: string) =>
+  removeWatchlistItem: (
+    ratingKey: string,
+    title?: string,
+    options?: { keepalive?: boolean },
+  ) =>
     request<{ ok: boolean; rating_key: string; quota?: UserQuotaSummary | null }>(
       "/requests/watchlist/remove",
       {
         method: "POST",
         body: JSON.stringify({ rating_key: ratingKey, title: title ?? null }),
+        ...(options?.keepalive ? { keepalive: true } : {}),
       },
     ),
   leavingSoon: (options?: GetRequestOptions) =>

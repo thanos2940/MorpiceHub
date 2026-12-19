@@ -43,7 +43,12 @@ from sqlmodel import Session, col, select
 
 from app.config import settings
 from app.db import engine
-from app.integrations.base import build_timeout, get_http_client
+from app.integrations.base import (
+    ServiceMaintenanceError,
+    build_timeout,
+    get_http_client,
+    is_service_in_maintenance,
+)
 from app.models import PushSubscription, ReadyWatch, RequestAudit, Role, User, ensure_utc, utcnow
 
 log = logging.getLogger(__name__)
@@ -759,6 +764,76 @@ async def _has_greek_subtitles(audit: RequestAudit, index: Any) -> bool:
 # --------------------------------------------------------------------------
 
 
+def _parse_audit_detail(
+    detail: str | None,
+) -> tuple[int | None, int | None, int | None, int | None]:
+    """Extract optional (year, season, tmdb_id, tvdb_id) from RequestAudit.detail JSON."""
+    if not detail:
+        return None, None, None, None
+    try:
+        detail_data = json.loads(detail)
+    except (ValueError, TypeError):
+        return None, None, None, None
+    if not isinstance(detail_data, dict):
+        return None, None, None, None
+    return (
+        detail_data.get("year"),
+        detail_data.get("season"),
+        detail_data.get("tmdb_id"),
+        detail_data.get("tvdb_id"),
+    )
+
+
+def _is_answered_by_index(
+    index: Any,
+    audit: RequestAudit,
+    year: int | None,
+    season: int | None,
+    tmdb_id: int | None,
+    tvdb_id: int | None,
+) -> bool:
+    """Return True when the *arr index already answers completeness without needing Plex."""
+    if index is None:
+        return False
+    if hasattr(index, "is_complete"):
+        if index.is_complete(
+            audit.title,
+            year,
+            audit.media_type,
+            season=season,
+            tmdb_id=tmdb_id,
+            tvdb_id=tvdb_id,
+        ):
+            return True
+        is_show = (audit.media_type or "").strip().lower() in {"show", "series"}
+        if (
+            is_show
+            and hasattr(index, "in_library")
+            and index.in_library(
+                audit.title,
+                year,
+                "show",
+                tmdb_id=tmdb_id,
+                tvdb_id=tvdb_id,
+            )
+        ):
+            return True
+        return False
+    if hasattr(index, "has"):
+        if tmdb_id is not None or tvdb_id is not None:
+            return bool(
+                index.has(
+                    audit.title,
+                    year,
+                    audit.media_type,
+                    tmdb_id=tmdb_id,
+                    tvdb_id=tvdb_id,
+                )
+            )
+        return bool(index.has(audit.title, year, audit.media_type))
+    return False
+
+
 async def check_ready_once() -> int:
     """Notify for requests that have become available since the last look.
 
@@ -772,7 +847,7 @@ async def check_ready_once() -> int:
     from app.integrations.omnisub import omnisub
     from app.routers.requests import (
         build_availability_index,
-        is_media_available_on_server,
+        is_media_complete_on_server,
         warm_plex_lookups,
     )
 
@@ -834,15 +909,21 @@ async def check_ready_once() -> int:
         log.info("Ready watcher: library index unavailable (%s)", exc)
         return 0
 
+    parsed_meta: dict[int, tuple[int | None, int | None, int | None, int | None]] = {
+        a.id: _parse_audit_detail(a.detail)
+        for a in pending
+        if a.id is not None
+    }
+
     titles_to_warm = [
         a.title
         for a in pending
         if a.result != "completed"
         and a.title
-        and not (
-            index is not None
-            and hasattr(index, "has")
-            and index.has(a.title, None, a.media_type)
+        and not _is_answered_by_index(
+            index,
+            a,
+            *(parsed_meta.get(a.id, (None, None, None, None)) if a.id is not None else (None, None, None, None)),
         )
     ]
     if titles_to_warm:
@@ -856,10 +937,21 @@ async def check_ready_once() -> int:
     async def _check_available(audit: RequestAudit) -> tuple[RequestAudit, bool | None]:
         if audit.result == "completed":
             return audit, True
+        year, season, tmdb_id, tvdb_id = (
+            parsed_meta.get(audit.id, (None, None, None, None))
+            if audit.id is not None
+            else (None, None, None, None)
+        )
         async with check_sem:
             try:
-                avail = await is_media_available_on_server(
-                    audit.title, None, audit.media_type, index=index
+                avail = await is_media_complete_on_server(
+                    audit.title,
+                    year,
+                    audit.media_type,
+                    index=index,
+                    season=season,
+                    tmdb_id=tmdb_id,
+                    tvdb_id=tvdb_id,
                 )
                 return audit, bool(avail)
             except Exception as exc:  # noqa: BLE001
@@ -889,7 +981,7 @@ async def check_ready_once() -> int:
 
     to_notify: list[tuple[RequestAudit, Any, bool]] = []
     if available_waiting:
-        if omnisub.configured:
+        if omnisub.configured and not is_service_in_maintenance("omnisub"):
             sub_sem = asyncio.Semaphore(_CHECK_CONCURRENCY)
 
             async def _check_subs(
@@ -899,6 +991,8 @@ async def check_ready_once() -> int:
                     try:
                         has_subs = await _has_greek_subtitles(audit, index)
                         return audit, available_since, bool(has_subs)
+                    except ServiceMaintenanceError:
+                        return audit, available_since, None
                     except Exception as exc:  # noqa: BLE001 - isolate per item
                         log.info(
                             "Ready watcher: subtitle check failed for %r: %s",

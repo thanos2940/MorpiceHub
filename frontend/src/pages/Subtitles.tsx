@@ -234,9 +234,15 @@ export default function SubtitlesPage() {
   const selectionRef = useRef<HTMLElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
+  const lastMineRef = useRef<MySubtitles | null>(mine);
+
   useEffect(() => {
     const unsubMine = subscribeApiCache<MySubtitles>("/subtitles/me", (data) => {
-      if (!data) return;
+      if (!data) {
+        lastMineRef.current = null;
+        return;
+      }
+      lastMineRef.current = data;
       setMine(data);
       setMineError(false);
     });
@@ -257,12 +263,16 @@ export default function SubtitlesPage() {
     const force = forceOrSignal === true;
     const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
     try {
-      const res = await api.mySubtitles(force || signal ? { force, signal } : undefined);
-      if (signal?.aborted) return;
+      const res = await api.mySubtitles(
+        force ? { force: true } : signal ? { signal, revalidate: "await" } : undefined,
+      );
+      if (signal?.aborted || lastMineRef.current === res) return;
+      lastMineRef.current = res;
       setMine(res);
       setMineError(false);
     } catch (err) {
       if (isAbortError(err)) return;
+      lastMineRef.current = null;
       setMineError(true);
     }
   }, []);
@@ -1209,7 +1219,7 @@ export default function SubtitlesPage() {
               </p>
               <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
                 {isAdmin && (
-                  <Link to="/admin" className="btn btn-filled">
+                  <Link to="/admin?tab=integrations" className="btn btn-filled">
                     {t("subtitles.openAdminSettings")}
                   </Link>
                 )}

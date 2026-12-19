@@ -254,7 +254,9 @@ async def test_ready_watcher_notifies_only_on_transition(
     async def fake_index():
         return None
 
-    async def fake_available(title, year=None, media_type=None, index=None):
+    async def fake_available(
+        title, year=None, media_type=None, index=None, *, season=None, tmdb_id=None, tvdb_id=None
+    ):
         return title in on_server
 
     async def fake_notify(user_id, title, body, url="/", tag=None):
@@ -264,7 +266,7 @@ async def test_ready_watcher_notifies_only_on_transition(
     import app.routers.requests as requests_router
 
     monkeypatch.setattr(requests_router, "build_availability_index", fake_index)
-    monkeypatch.setattr(requests_router, "is_media_available_on_server", fake_available)
+    monkeypatch.setattr(requests_router, "is_media_complete_on_server", fake_available)
     monkeypatch.setattr(push, "notify_user", fake_notify)
 
     # First look: Dune is missing (owed a push), Heat was already there (not).
@@ -357,7 +359,9 @@ async def test_ready_watcher_retries_after_transient_push_failure(
     async def fake_index():
         return None
 
-    async def fake_available(title, year=None, media_type=None, index=None):
+    async def fake_available(
+        title, year=None, media_type=None, index=None, *, season=None, tmdb_id=None, tvdb_id=None
+    ):
         return title in on_server
 
     async def flaky_notify(user_id, title, body, url="/", tag=None):
@@ -368,7 +372,7 @@ async def test_ready_watcher_retries_after_transient_push_failure(
     import app.routers.requests as requests_router
 
     monkeypatch.setattr(requests_router, "build_availability_index", fake_index)
-    monkeypatch.setattr(requests_router, "is_media_available_on_server", fake_available)
+    monkeypatch.setattr(requests_router, "is_media_complete_on_server", fake_available)
     monkeypatch.setattr(push, "notify_user", flaky_notify)
 
     assert await push.check_ready_once() == 0
@@ -421,13 +425,15 @@ async def test_check_ready_once_filters_request_audit_by_date_in_sql(
     async def fake_index():
         return None
 
-    async def fake_available(title, year=None, media_type=None, index=None):
+    async def fake_available(
+        title, year=None, media_type=None, index=None, *, season=None, tmdb_id=None, tvdb_id=None
+    ):
         return False
 
     import app.routers.requests as requests_router
 
     monkeypatch.setattr(requests_router, "build_availability_index", fake_index)
-    monkeypatch.setattr(requests_router, "is_media_available_on_server", fake_available)
+    monkeypatch.setattr(requests_router, "is_media_complete_on_server", fake_available)
 
     event.listen(push.engine, "before_cursor_execute", _capture_sql)
     try:
@@ -496,7 +502,9 @@ async def test_no_open_sessions_during_network_awaits(
     async def fake_warm(titles):
         observed_during_io.append(("warm_plex_lookups", active_sessions))
 
-    async def fake_available(title, year=None, media_type=None, index=None):
+    async def fake_available(
+        title, year=None, media_type=None, index=None, *, season=None, tmdb_id=None, tvdb_id=None
+    ):
         observed_during_io.append((f"available:{title}", active_sessions))
         return True
 
@@ -513,7 +521,7 @@ async def test_no_open_sessions_during_network_awaits(
     monkeypatch.setattr(push, "Session", TrackingSession)
     monkeypatch.setattr(requests_router, "build_availability_index", fake_index)
     monkeypatch.setattr(requests_router, "warm_plex_lookups", fake_warm)
-    monkeypatch.setattr(requests_router, "is_media_available_on_server", fake_available)
+    monkeypatch.setattr(requests_router, "is_media_complete_on_server", fake_available)
     monkeypatch.setattr(type(omnisub), "configured", property(lambda self: True))
     monkeypatch.setattr(push, "_has_greek_subtitles", fake_has_subs)
     monkeypatch.setattr(push, "_deliver", fake_deliver)
@@ -646,7 +654,9 @@ async def test_check_ready_once_warms_plex_checks_subs_concurrently_and_commits_
     async def fake_warm(titles_list):
         warmed_titles.extend(titles_list)
 
-    async def fake_available(title, year=None, media_type=None, index=None):
+    async def fake_available(
+        title, year=None, media_type=None, index=None, *, season=None, tmdb_id=None, tvdb_id=None
+    ):
         return True
 
     async def fake_has_subs(audit, index):
@@ -667,7 +677,7 @@ async def test_check_ready_once_warms_plex_checks_subs_concurrently_and_commits_
     monkeypatch.setattr(push, "Session", CountingSession)
     monkeypatch.setattr(requests_router, "build_availability_index", fake_index)
     monkeypatch.setattr(requests_router, "warm_plex_lookups", fake_warm)
-    monkeypatch.setattr(requests_router, "is_media_available_on_server", fake_available)
+    monkeypatch.setattr(requests_router, "is_media_complete_on_server", fake_available)
     monkeypatch.setattr(type(omnisub), "configured", property(lambda self: True))
     monkeypatch.setattr(push, "_has_greek_subtitles", fake_has_subs)
     monkeypatch.setattr(push, "notify_user", fake_notify)
@@ -735,7 +745,9 @@ async def test_unsubscribe_during_inflight_io_tolerates_missing_rows_and_marks_s
     async def fake_index():
         return None
 
-    async def fake_available(title, year=None, media_type=None, index=None):
+    async def fake_available(
+        title, year=None, media_type=None, index=None, *, season=None, tmdb_id=None, tvdb_id=None
+    ):
         return True
 
     async def fake_notify_unsub(user_id, title, body, url="/", tag=None):
@@ -747,7 +759,7 @@ async def test_unsubscribe_during_inflight_io_tolerates_missing_rows_and_marks_s
         return 0
 
     monkeypatch.setattr(requests_router, "build_availability_index", fake_index)
-    monkeypatch.setattr(requests_router, "is_media_available_on_server", fake_available)
+    monkeypatch.setattr(requests_router, "is_media_complete_on_server", fake_available)
     monkeypatch.setattr(push, "notify_user", fake_notify_unsub)
 
     assert await push.check_ready_once() == 0
@@ -785,7 +797,9 @@ async def test_check_ready_once_isolates_plex_and_omnisub_failures(
     async def fake_index():
         return None
 
-    async def fake_available(title, year=None, media_type=None, index=None):
+    async def fake_available(
+        title, year=None, media_type=None, index=None, *, season=None, tmdb_id=None, tvdb_id=None
+    ):
         if title == "PlexFail" and fail_flags["plex"]:
             raise RuntimeError("plex boom")
         return True
@@ -800,7 +814,7 @@ async def test_check_ready_once_isolates_plex_and_omnisub_failures(
         return 1
 
     monkeypatch.setattr(requests_router, "build_availability_index", fake_index)
-    monkeypatch.setattr(requests_router, "is_media_available_on_server", fake_available)
+    monkeypatch.setattr(requests_router, "is_media_complete_on_server", fake_available)
     monkeypatch.setattr(type(omnisub), "configured", property(lambda self: True))
     monkeypatch.setattr(push, "_has_greek_subtitles", fake_has_subs)
     monkeypatch.setattr(push, "notify_user", fake_notify)
@@ -819,3 +833,280 @@ async def test_check_ready_once_isolates_plex_and_omnisub_failures(
     db.expire_all()
     states = {w.audit_id: w.state for w in db.exec(select(ReadyWatch)).all()}
     assert states == {plex_fail.id: "sent", sub_fail.id: "sent", good.id: "sent"}
+
+
+async def test_ready_watcher_skips_partial_tv_show_and_notifies_when_complete(
+    viewer: User, db: Session, monkeypatch: pytest.MonkeyPatch
+):
+    import app.media_requests as media_requests
+    import app.routers.requests as requests_router
+
+    body = _subscription_body()
+    db.add(
+        PushSubscription(
+            user_id=viewer.id, endpoint=ENDPOINT, p256dh=body["keys"]["p256dh"], auth=body["keys"]["auth"]
+        )
+    )
+    audit = RequestAudit(
+        user_id=viewer.id,
+        media_type="show",
+        title="Severance",
+        result="submitted",
+        detail=json.dumps({"year": 2022, "tvdb_id": 371980}),
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+    db.add(ReadyWatch(audit_id=audit.id, state="waiting"))
+    db.commit()
+
+    def _make_index(*, complete: bool) -> media_requests._AvailabilityIndex:
+        idx = media_requests._AvailabilityIndex()
+        idx.add(
+            "Severance",
+            2022,
+            "show",
+            has_file=True,
+            monitored=True,
+            tvdb_id=371980,
+            is_complete=complete,
+        )
+        return idx
+
+    current_index = _make_index(complete=False)
+    warmed: list[str] = []
+    sent: list[str] = []
+
+    async def fake_index():
+        return current_index
+
+    async def fake_warm(titles):
+        warmed.extend(titles)
+
+    async def fake_plex_has(_title, _year, _media_type):
+        return True  # Plex sees partial episodes on disk
+
+    async def fake_notify(_user_id, _title, msg_body, url="/", tag=None):
+        sent.append(msg_body)
+        return 1
+
+    monkeypatch.setattr(requests_router, "build_availability_index", fake_index)
+    monkeypatch.setattr(requests_router, "warm_plex_lookups", fake_warm)
+    monkeypatch.setattr(media_requests, "_plex_has_title", fake_plex_has)
+    monkeypatch.setattr(push, "notify_user", fake_notify)
+
+    # Partial show in Sonarr must NOT trigger a ready notification or Plex fallback.
+    assert await push.check_ready_once() == 0
+    assert sent == []
+    assert warmed == []
+    db.expire_all()
+    assert db.get(ReadyWatch, audit.id).state == "waiting"
+
+    # Once all episodes land in Sonarr, notify exactly once.
+    current_index = _make_index(complete=True)
+    assert await push.check_ready_once() == 1
+    assert len(sent) == 1 and "Severance" in sent[0]
+    db.expire_all()
+    assert db.get(ReadyWatch, audit.id).state == "sent"
+
+
+async def test_ready_watcher_respects_requested_season_metadata(
+    viewer: User, db: Session, monkeypatch: pytest.MonkeyPatch
+):
+    import app.media_requests as media_requests
+    import app.routers.requests as requests_router
+
+    body = _subscription_body()
+    db.add(
+        PushSubscription(
+            user_id=viewer.id, endpoint=ENDPOINT, p256dh=body["keys"]["p256dh"], auth=body["keys"]["auth"]
+        )
+    )
+    season_audit = RequestAudit(
+        user_id=viewer.id,
+        media_type="show",
+        title="Andor",
+        result="submitted",
+        detail=json.dumps({"year": 2022, "season": 1, "tvdb_id": 393189}),
+    )
+    full_audit = RequestAudit(
+        user_id=viewer.id,
+        media_type="show",
+        title="Andor",
+        result="submitted",
+        detail=json.dumps({"year": 2022, "tvdb_id": 393189}),
+    )
+    db.add(season_audit)
+    db.add(full_audit)
+    db.commit()
+    db.refresh(season_audit)
+    db.refresh(full_audit)
+    db.add(ReadyWatch(audit_id=season_audit.id, state="waiting"))
+    db.add(ReadyWatch(audit_id=full_audit.id, state="waiting"))
+    db.commit()
+
+    idx = media_requests._AvailabilityIndex()
+    idx.add(
+        "Andor",
+        2022,
+        "show",
+        has_file=True,
+        monitored=True,
+        tvdb_id=393189,
+        seasons=[
+            {
+                "seasonNumber": 1,
+                "monitored": True,
+                "statistics": {"episodeCount": 12, "episodeFileCount": 12},
+            },
+            {
+                "seasonNumber": 2,
+                "monitored": True,
+                "statistics": {"episodeCount": 12, "episodeFileCount": 0},
+            },
+        ],
+        is_complete=False,
+    )
+
+    sent: list[str] = []
+
+    async def fake_index():
+        return idx
+
+    async def fake_plex_has(_title, _year, _media_type):
+        return False
+
+    async def fake_notify(_user_id, _title, msg_body, url="/", tag=None):
+        sent.append(msg_body)
+        return 1
+
+    monkeypatch.setattr(requests_router, "build_availability_index", fake_index)
+    monkeypatch.setattr(media_requests, "_plex_has_title", fake_plex_has)
+    monkeypatch.setattr(push, "notify_user", fake_notify)
+
+    # Season 1 is complete so the season-1 audit notifies, while the whole-show audit stays waiting.
+    assert await push.check_ready_once() == 1
+    assert len(sent) == 1 and "Andor" in sent[0]
+    db.expire_all()
+    states = {w.audit_id: w.state for w in db.exec(select(ReadyWatch)).all()}
+    assert states == {season_audit.id: "sent", full_audit.id: "waiting"}
+
+
+async def test_ready_watcher_distinguishes_same_title_remake_by_year(
+    viewer: User, db: Session, monkeypatch: pytest.MonkeyPatch
+):
+    import app.media_requests as media_requests
+    import app.routers.requests as requests_router
+
+    body = _subscription_body()
+    db.add(
+        PushSubscription(
+            user_id=viewer.id, endpoint=ENDPOINT, p256dh=body["keys"]["p256dh"], auth=body["keys"]["auth"]
+        )
+    )
+    remake_audit = RequestAudit(
+        user_id=viewer.id,
+        media_type="movie",
+        title="Dune",
+        result="submitted",
+        detail=json.dumps({"year": 2021}),
+    )
+    db.add(remake_audit)
+    db.commit()
+    db.refresh(remake_audit)
+    db.add(ReadyWatch(audit_id=remake_audit.id, state="waiting"))
+    db.commit()
+
+    idx = media_requests._AvailabilityIndex()
+    idx.add("Dune", 1984, "movie", has_file=True, monitored=True, tmdb_id=841)
+
+    sent: list[str] = []
+
+    async def fake_index():
+        return idx
+
+    async def fake_plex_has(_title, _year, _media_type):
+        return False
+
+    async def fake_notify(_user_id, _title, msg_body, url="/", tag=None):
+        sent.append(msg_body)
+        return 1
+
+    monkeypatch.setattr(requests_router, "build_availability_index", fake_index)
+    monkeypatch.setattr(media_requests, "_plex_has_title", fake_plex_has)
+    monkeypatch.setattr(push, "notify_user", fake_notify)
+
+    # 1984 original must not satisfy the 2021 remake request.
+    assert await push.check_ready_once() == 0
+    assert sent == []
+    db.expire_all()
+    assert db.get(ReadyWatch, remake_audit.id).state == "waiting"
+
+    # Once the 2021 remake is added with a file, notify.
+    idx.add("Dune", 2021, "movie", has_file=True, monitored=True, tmdb_id=438631)
+    assert await push.check_ready_once() == 1
+    assert len(sent) == 1 and "Dune" in sent[0]
+    db.expire_all()
+    assert db.get(ReadyWatch, remake_audit.id).state == "sent"
+
+
+async def test_ready_watcher_handles_malformed_and_non_dict_audit_detail(
+    viewer: User, db: Session, monkeypatch: pytest.MonkeyPatch
+):
+    import app.routers.requests as requests_router
+
+    body = _subscription_body()
+    db.add(
+        PushSubscription(
+            user_id=viewer.id, endpoint=ENDPOINT, p256dh=body["keys"]["p256dh"], auth=body["keys"]["auth"]
+        )
+    )
+    bad_json = RequestAudit(
+        user_id=viewer.id,
+        media_type="movie",
+        title="Legacy One",
+        result="submitted",
+        detail="{not valid json",
+    )
+    non_dict = RequestAudit(
+        user_id=viewer.id,
+        media_type="movie",
+        title="Legacy Two",
+        result="submitted",
+        detail='["unexpected", "list"]',
+    )
+    db.add(bad_json)
+    db.add(non_dict)
+    db.commit()
+    db.refresh(bad_json)
+    db.refresh(non_dict)
+    db.add(ReadyWatch(audit_id=bad_json.id, state="waiting"))
+    db.add(ReadyWatch(audit_id=non_dict.id, state="waiting"))
+    db.commit()
+
+    seen_calls: list[tuple[str, int | None, int | None, int | None, int | None]] = []
+
+    async def fake_index():
+        return None
+
+    async def fake_complete(
+        title, year=None, media_type=None, index=None, *, season=None, tmdb_id=None, tvdb_id=None
+    ):
+        seen_calls.append((title, year, season, tmdb_id, tvdb_id))
+        return True
+
+    async def fake_notify(_user_id, _title, _msg_body, url="/", tag=None):
+        return 1
+
+    monkeypatch.setattr(requests_router, "build_availability_index", fake_index)
+    monkeypatch.setattr(requests_router, "is_media_complete_on_server", fake_complete)
+    monkeypatch.setattr(push, "notify_user", fake_notify)
+
+    assert await push.check_ready_once() == 2
+    assert sorted(seen_calls) == [
+        ("Legacy One", None, None, None, None),
+        ("Legacy Two", None, None, None, None),
+    ]
+    db.expire_all()
+    assert all(w.state == "sent" for w in db.exec(select(ReadyWatch)).all())
+

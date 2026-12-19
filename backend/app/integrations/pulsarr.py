@@ -127,6 +127,8 @@ class PulsarrClient(ServiceClient):
                 spec = await self.get(path)
                 if isinstance(spec, dict) and spec.get("paths"):
                     return spec
+            except ServiceMaintenanceError:
+                raise
             except IntegrationError:
                 continue
         raise IntegrationError(self.name, "could not locate the OpenAPI spec")

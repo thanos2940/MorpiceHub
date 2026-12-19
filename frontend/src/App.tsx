@@ -9,6 +9,7 @@ import Layout, { BrandMark } from "./components/Layout";
 import { SkipToContentLink } from "./components/SkipToContentLink";
 import { Spinner } from "./components/Icons";
 import { OfflineBanner } from "./components/OfflineBanner";
+import { SessionExpiredBanner } from "./components/SessionExpiredBanner";
 import { clearReturnPath, peekReturnPath, saveReturnPath } from "./utils/returnPath";
 // Split off route pages so signed-out visitors on /login or /guides never
 // download ChatPage, and signed-in users never download LoginPage, Guides,
@@ -218,6 +219,7 @@ export default function App() {
   return (
     <>
       <OfflineBanner />
+      <SessionExpiredBanner />
       <Layout>
       {shouldMountChat && (
         <div className={onChat ? "flex h-full min-h-0 flex-1 flex-col overflow-hidden" : "hidden"}>

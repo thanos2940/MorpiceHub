@@ -42,9 +42,8 @@ def get_current_user(request: Request) -> User:
     return user
 
 
-def get_current_user_detached(request: Request) -> User:
-    """Alias for `get_current_user`, which already loads a detached User snapshot."""
-    return get_current_user(request)
+# Backwards-compatible alias: get_current_user already returns a detached snapshot.
+get_current_user_detached = get_current_user
 
 
 def get_optional_user(request: Request) -> User | None:

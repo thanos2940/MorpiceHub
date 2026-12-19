@@ -475,7 +475,7 @@ async def test_pulsarr_approval_rest_and_chat_404_and_maintenance_mapping(
     assert chat_404["ok"] is False
     assert chat_404["error_code"] == "approval_not_found"
 
-    # ServiceMaintenanceError maps to HTTP 502 + service_in_maintenance on both REST routes.
+    # ServiceMaintenanceError maps to HTTP 503 + service_in_maintenance on both REST routes.
     maint_err = ServiceMaintenanceError("pulsarr")
 
     async def fail_maint(_req_id: str, notes: str | None = None):
@@ -485,12 +485,12 @@ async def test_pulsarr_approval_rest_and_chat_404_and_maintenance_mapping(
     monkeypatch.setattr(pulsarr, "reject_request", fail_maint)
 
     r_app_maint = as_owner.post("/api/admin/approvals/req-1/approve", json={})
-    assert r_app_maint.status_code == 502
+    assert r_app_maint.status_code == 503
     assert r_app_maint.json()["error_code"] == "service_in_maintenance"
     assert r_app_maint.json()["detail"] == maint_err.public_message
 
     r_rej_maint = as_owner.post("/api/admin/approvals/req-1/reject", json={})
-    assert r_rej_maint.status_code == 502
+    assert r_rej_maint.status_code == 503
     assert r_rej_maint.json()["error_code"] == "service_in_maintenance"
     assert r_rej_maint.json()["detail"] == maint_err.public_message
 
