@@ -844,7 +844,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   // Poll for active stream session & active torrent downloads
   const checkTelemetry = useCallback(async (signal?: AbortSignal) => {
-    const opts = signal ? { signal } : undefined;
+    const opts = signal
+      ? { signal, revalidate: "await" as const }
+      : { revalidate: "await" as const };
     try {
       const [mineRes, dlRes] = await Promise.allSettled([
         api.myStatus(opts),

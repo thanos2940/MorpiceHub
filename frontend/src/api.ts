@@ -559,6 +559,13 @@ export interface GetRequestOptions {
   force?: boolean;
   /** Optional AbortSignal to cancel the request when superseded or unmounted. */
   signal?: AbortSignal;
+  /**
+   * How to handle stale-while-revalidate hits (`ttlMs <= age < staleMs`).
+   * - `"background"` (default): return cached data immediately and revalidate in the background.
+   * - `"await"`: wait for the network revalidation (coalescing with any in-flight request)
+   *   and propagate `signal` for abort cancellation. Fresh hits (`age < ttlMs`) still return cached data.
+   */
+  revalidate?: "background" | "await";
 }
 
 interface CachePolicy {
@@ -1075,6 +1082,7 @@ async function request<T>(
 
   if (method === "GET") {
     const force = Boolean(options?.force);
+    const revalidate = options?.revalidate ?? "background";
     const policy = getCachePolicy(path);
 
     if (!force && policy) {
@@ -1088,15 +1096,21 @@ async function request<T>(
           return entry.data as T;
         }
         if (age < entry.staleMs) {
-          // Stale hit: return cached data immediately and revalidate in background.
-          responseCache.delete(path);
-          responseCache.set(path, entry);
-          if (!inFlight.has(path)) {
-            void fetchAndCacheGet<T>(path, init, timeoutMs, policy).catch(() => undefined);
+          if (revalidate === "background") {
+            // Stale hit: return cached data immediately and revalidate in background.
+            responseCache.delete(path);
+            responseCache.set(path, entry);
+            if (!inFlight.has(path)) {
+              void fetchAndCacheGet<T>(path, init, timeoutMs, policy).catch(() => undefined);
+            }
+            return entry.data as T;
           }
-          return entry.data as T;
+          // `revalidate: "await"`: keep the stale cache entry intact (so peekApiCache
+          // and concurrent background callers still see it while revalidating) and
+          // fall through to `inFlight` coalescing + `fetchAndCacheGet` with `callerSignal`.
+        } else {
+          responseCache.delete(path);
         }
-        responseCache.delete(path);
       }
     }
 
@@ -1214,15 +1228,26 @@ export const api = {
   downloads: (options?: GetRequestOptions) =>
     request<DownloadTelemetry>("/status/downloads", undefined, DEFAULT_TIMEOUT_MS, options),
   /** `force` re-probes every upstream server-side and bypasses the client cache. */
-  integrations: (force = false, signal?: AbortSignal) => {
+  integrations: (
+    force = false,
+    signalOrOptions?: AbortSignal | Omit<GetRequestOptions, "force">,
+  ) => {
     // A forced re-probe answers on its own URL; drop the plain entry too so
     // the next unforced read cannot hand back the pre-probe answer.
     if (force) invalidateApiCache(["/status/integrations"]);
+    const signal =
+      signalOrOptions instanceof AbortSignal ? signalOrOptions : signalOrOptions?.signal;
+    const revalidate =
+      signalOrOptions instanceof AbortSignal ? undefined : signalOrOptions?.revalidate;
+    const reqOptions: GetRequestOptions | undefined =
+      force || signal || revalidate
+        ? { force: force || undefined, signal, revalidate }
+        : undefined;
     return request<Record<string, IntegrationDiagnostic>>(
       force ? "/status/integrations?force=true" : "/status/integrations",
       undefined,
       DEFAULT_TIMEOUT_MS,
-      force || signal ? { force: force || undefined, signal } : undefined,
+      reqOptions,
     );
   },
 

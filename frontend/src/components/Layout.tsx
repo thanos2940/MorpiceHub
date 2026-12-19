@@ -422,13 +422,18 @@ export function useUnseenSubtitles(signedIn: boolean, section: string): number {
     if (!signedIn || onSubtitles) return 0;
     return peekApiCache<{ unseen: number }>("/subtitles/unseen")?.unseen ?? 0;
   });
+  const lastPayloadRef = useRef<{ unseen: number } | undefined>(
+    signedIn && !onSubtitles ? peekApiCache<{ unseen: number }>("/subtitles/unseen") : undefined,
+  );
 
   useEffect(() => {
     if (!signedIn) {
+      lastPayloadRef.current = undefined;
       setCount(0);
       return;
     }
     if (onSubtitles) {
+      lastPayloadRef.current = undefined;
       setCount(0);
       setApiCache("/subtitles/unseen", { unseen: 0 });
     }
@@ -437,17 +442,21 @@ export function useUnseenSubtitles(signedIn: boolean, section: string): number {
   useEffect(() => {
     if (!signedIn) return;
     return subscribeApiCache<{ unseen: number }>("/subtitles/unseen", (data) => {
-      if (data === undefined) {
+      if (data === undefined || onSubtitles) {
+        lastPayloadRef.current = undefined;
         setCount(0);
       } else {
-        setCount(onSubtitles ? 0 : data.unseen);
+        lastPayloadRef.current = data;
+        setCount(data.unseen);
       }
     });
   }, [signedIn, onSubtitles]);
 
   const poll = useCallback(async (signal: AbortSignal) => {
-    const res = await api.unseenSubtitles({ signal });
-    if (!signal.aborted) setCount(res.unseen);
+    const res = await api.unseenSubtitles({ signal, revalidate: "await" });
+    if (signal.aborted || lastPayloadRef.current === res) return;
+    lastPayloadRef.current = res;
+    setCount(res.unseen);
   }, []);
 
   usePolling(poll, {
@@ -471,13 +480,18 @@ export function useAdminAttentionCount(enabled: boolean, section = ""): number {
     const cached = peekApiCache<AdminOverview>("/admin/overview");
     return cached ? (cached.open_escalations ?? 0) + (cached.pending_approvals ?? 0) : 0;
   });
+  const lastPayloadRef = useRef<AdminOverview | undefined>(
+    enabled ? peekApiCache<AdminOverview>("/admin/overview") : undefined,
+  );
 
   useEffect(() => {
     if (!enabled) {
+      lastPayloadRef.current = undefined;
       setCount(0);
       return;
     }
     return subscribeApiCache<AdminOverview>("/admin/overview", (data) => {
+      lastPayloadRef.current = data;
       if (data === undefined) {
         setCount(0);
       } else {
@@ -487,10 +501,10 @@ export function useAdminAttentionCount(enabled: boolean, section = ""): number {
   }, [enabled]);
 
   const poll = useCallback(async (signal: AbortSignal) => {
-    const res = await api.adminOverview({ signal });
-    if (!signal.aborted) {
-      setCount((res.open_escalations ?? 0) + (res.pending_approvals ?? 0));
-    }
+    const res = await api.adminOverview({ signal, revalidate: "await" });
+    if (signal.aborted || lastPayloadRef.current === res) return;
+    lastPayloadRef.current = res;
+    setCount((res.open_escalations ?? 0) + (res.pending_approvals ?? 0));
   }, []);
 
   usePolling(poll, {

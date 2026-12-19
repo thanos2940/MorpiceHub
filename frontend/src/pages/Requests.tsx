@@ -16,6 +16,7 @@ import {
   NetworkError,
   peekApiCache,
   subscribeApiCache,
+  type GetRequestOptions,
   type LeavingSoonItem,
   type RequestSearchCandidate,
   type SubtitleRequestItem,
@@ -156,17 +157,34 @@ export function resolveRequestMutationError(
 
 export async function fetchRequestsWindow(
   targetLimit: number,
-  options: { force?: boolean; signal?: AbortSignal } | undefined,
+  options:
+    | { force?: boolean; signal?: AbortSignal; revalidate?: GetRequestOptions["revalidate"] }
+    | undefined,
   fetchPage: (
-    opts?: { force?: boolean; signal?: AbortSignal; limit?: number; offset?: number },
+    opts?: {
+      force?: boolean;
+      signal?: AbortSignal;
+      revalidate?: GetRequestOptions["revalidate"];
+      limit?: number;
+      offset?: number;
+    },
   ) => Promise<MyRequestsPageResponse>,
 ): Promise<MyRequestsPageResponse> {
   const force = options?.force === true;
   const signal = options?.signal;
+  const revalidate = options?.revalidate;
   const effectiveTarget = Math.max(REQUESTS_PAGE_SIZE, targetLimit);
 
   if (effectiveTarget <= REQUESTS_PAGE_SIZE) {
-    return fetchPage(force || signal ? { force, signal } : undefined);
+    return fetchPage(
+      force || signal || revalidate
+        ? {
+            ...(force ? { force: true } : {}),
+            ...(signal ? { signal } : {}),
+            ...(revalidate ? { revalidate } : {}),
+          }
+        : undefined,
+    );
   }
 
   if (effectiveTarget <= REQUESTS_API_MAX_LIMIT) {
@@ -175,6 +193,7 @@ export async function fetchRequestsWindow(
       offset: 0,
       ...(force ? { force: true } : {}),
       ...(signal ? { signal } : {}),
+      ...(revalidate ? { revalidate } : {}),
     });
   }
 
@@ -192,6 +211,7 @@ export async function fetchRequestsWindow(
       offset,
       ...(force ? { force: true } : {}),
       ...(signal ? { signal } : {}),
+      ...(revalidate ? { revalidate } : {}),
     });
     if (offset === 0) {
       mergedRequests = page.requests;
@@ -513,6 +533,8 @@ export default function RequestsPage() {
     () => cachedSubtitles?.requests ?? [],
   );
 
+  const lastRequestsPayloadRef = useRef<unknown>(cachedRequests ?? null);
+
   useEffect(() => {
     const unsubReq = subscribeApiCache<{
       requests: UserRequestItem[];
@@ -520,13 +542,18 @@ export default function RequestsPage() {
       degraded?: Record<string, string>;
       has_more?: boolean;
     }>("/requests/me", (data) => {
-      if (!data) return;
+      if (!data) {
+        lastRequestsPayloadRef.current = null;
+        return;
+      }
+      lastRequestsPayloadRef.current = data;
       setQuota(data.quota ?? null);
       setRequestsDegraded(data.degraded ?? {});
       if (loadedLimitRef.current <= REQUESTS_PAGE_SIZE) {
         setRequests(data.requests);
         setHasMore(Boolean(data.has_more));
       }
+      setLoadFailed(false);
       setLoading(false);
     });
     const unsubLeaving = subscribeApiCache<{
@@ -600,10 +627,16 @@ export default function RequestsPage() {
     try {
       const res = await fetchRequestsWindow(
         loadedLimitRef.current,
-        { force, signal },
+        force
+          ? { force: true }
+          : signal
+            ? { signal, revalidate: "await" }
+            : undefined,
         (opts) => api.myRequests(opts),
       );
       if (signal?.aborted || seq !== requestsSeqRef.current) return;
+      if (lastRequestsPayloadRef.current === res) return;
+      lastRequestsPayloadRef.current = res;
       setRequests(res.requests);
       setQuota(res.quota ?? null);
       setRequestsDegraded(res.degraded ?? {});
@@ -611,6 +644,7 @@ export default function RequestsPage() {
       setLoadFailed(false);
     } catch (err) {
       if (isAbortError(err) || seq !== requestsSeqRef.current) return;
+      lastRequestsPayloadRef.current = null;
       console.warn("Could not fetch user requests:", err);
       // Otherwise a failed load looks exactly like "you have no requests".
       setLoadFailed(true);
