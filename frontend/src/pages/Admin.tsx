@@ -51,7 +51,9 @@ import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { BarButton, NavBar } from "../components/NavBar";
 import { PullToRefresh } from "../components/PullToRefresh";
 import { QuotaMeterRow } from "../components/QuotaMeterRow";
+import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { ConfirmSheet } from "../components/Sheet";
+import { Sheet } from "../components/Sheet";
 import { SidebarSlot } from "../components/SidebarSlot";
 import { AdminCardSkeleton, RowsSkeleton, StatusGridSkeleton } from "../components/Skeleton";
 import { useStuckCopy } from "../components/StuckNotice";
@@ -994,6 +996,11 @@ export default function AdminPage() {
   }, [escalations, escalationFilter]);
 
   const isDesktop = useIsDesktop();
+  const [sectionSheetOpen, setSectionSheetOpen] = useState(false);
+  useEffect(() => {
+    if (isDesktop) setSectionSheetOpen(false);
+  }, [isDesktop]);
+
   const {
     degradedKeys,
     degradedNames,
@@ -1118,6 +1125,19 @@ export default function AdminPage() {
   };
 
   const currentTabError = tabErrors[tab];
+  const getSectionBadgeToneClass = (
+    selected: boolean,
+    tone?: SectionItem["tone"],
+  ) =>
+    selected
+      ? "bg-accent/20 text-accent-text"
+      : tone === "danger"
+        ? "bg-danger/[0.15] text-danger-text"
+        : tone === "warning"
+          ? "bg-warning/[0.15] text-warning"
+          : tone === "accent"
+            ? "bg-accent/[0.15] text-accent-text"
+            : "bg-fill-2 text-label-2";
 
   return (
     <div className="pb-tabbar">
@@ -1133,22 +1153,14 @@ export default function AdminPage() {
             >
               {sectionGroups.map((group) => (
                 <div key={group.id}>
-                  <p className="mb-1 px-3 text-[10px] font-semibold uppercase tracking-wider text-label-3">
+                  <p className="mb-1 px-3 text-caption2 font-semibold uppercase tracking-wider text-label-3">
                     {group.label}
                   </p>
                   <div className="space-y-0.5">
                     {group.items.map(({ key, label, count, degraded, tone }) => {
                       const selected = tab === key;
                       const index = tabIndexByKey.get(key) ?? 0;
-                      const badgeToneClass = selected
-                        ? "bg-accent/20 text-accent-text"
-                        : tone === "danger"
-                          ? "bg-danger/[0.15] text-danger-text"
-                          : tone === "warning"
-                            ? "bg-warning/[0.15] text-warning"
-                            : tone === "accent"
-                              ? "bg-accent/[0.15] text-accent-text"
-                              : "bg-fill-2 text-label-2";
+                      const badgeToneClass = getSectionBadgeToneClass(selected, tone);
                       return (
                         <button
                           key={key}
@@ -1163,7 +1175,7 @@ export default function AdminPage() {
                           tabIndex={selected ? 0 : -1}
                           onClick={() => selectTab(key)}
                           onKeyDown={handleTabKeyDown(index)}
-                          className={`flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-left text-[13px] font-medium transition-colors ${
+                          className={`flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-left text-footnote font-medium transition-colors ${
                             selected
                               ? "border-accent/25 bg-accent/[0.12] text-accent-text"
                               : "border-transparent text-label-2 hover:bg-fill hover:text-label"
@@ -1180,7 +1192,7 @@ export default function AdminPage() {
                             </span>
                           ) : count != null && count > 0 ? (
                             <span
-                              className={`shrink-0 rounded-full px-1.5 py-0.5 text-[11px] font-semibold leading-none tabular-nums ${badgeToneClass}`}
+                              className={`shrink-0 rounded-full px-1.5 py-0.5 text-caption2 font-semibold leading-none tabular-nums ${badgeToneClass}`}
                             >
                               {count}
                             </span>
@@ -1210,51 +1222,37 @@ export default function AdminPage() {
         {isDesktop ? (
           <h2 className="mt-1.5 text-title3 font-semibold text-label">{activeSectionLabel}</h2>
         ) : (
-          <div className="relative mt-1 -mx-2 rounded-[14px] px-2 py-1 transition-colors active:bg-fill has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-focus-ring lg:hidden">
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-label-3">
-              {activeGroupLabel}
-            </p>
-            <h2
-              id={`admin-tab-${tab}`}
-              className="flex min-w-0 items-center gap-1.5 text-title3 font-semibold text-label"
-            >
-              <span className="truncate">{activeSectionLabel}</span>
-              <span className="relative shrink-0">
-                <ChevronDown className="h-5 w-5 text-label-3 [stroke-width:2.2]" />
-                {attentionElsewhere > 0 && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute -right-1 -top-0.5 h-2 w-2 rounded-full bg-warning ring-2 ring-canvas"
-                  />
-                )}
-              </span>
+          <div className="mt-2 lg:hidden">
+            <h2 id={`admin-tab-${tab}`} className="sr-only">
+              {activeSectionLabel}
             </h2>
-            {attentionElsewhere > 0 && (
-              <span id="admin-mobile-attention" className="sr-only">
-                {t("admin.attentionElsewhere", { count: attentionElsewhere })}
-              </span>
-            )}
-            <select
-              aria-label={t("admin.tabsAria")}
-              aria-describedby={attentionElsewhere > 0 ? "admin-mobile-attention" : undefined}
-              value={tab}
-              onChange={(event) => selectTab(event.target.value as Tab)}
-              className="absolute inset-0 h-full w-full cursor-pointer appearance-none opacity-0"
+            <button
+              type="button"
+              aria-haspopup="dialog"
+              aria-expanded={sectionSheetOpen}
+              onClick={() => setSectionSheetOpen(true)}
+              className="flex min-h-[44px] w-full items-center justify-between gap-3 rounded-[14px] border border-control-border bg-surface px-3.5 py-2.5 text-left transition-colors active:bg-fill focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
             >
-              {sectionGroups.map((group) => (
-                <optgroup key={group.id} label={group.label}>
-                  {group.items.map(({ key, label, count, degraded }) => (
-                    <option key={key} value={key}>
-                      {degraded
-                        ? `${label} · ${t("admin.unavailable")}`
-                        : count != null && count > 0
-                          ? `${label} · ${count}`
-                          : label}
-                    </option>
-                  ))}
-                </optgroup>
-              ))}
-            </select>
+              <span className="min-w-0 flex-1">
+                <span className="block text-caption2 font-semibold uppercase tracking-wider text-label-3">
+                  {activeGroupLabel}
+                </span>
+                <span className="block truncate text-title3 font-semibold text-label">
+                  {activeSectionLabel}
+                </span>
+              </span>
+              <span className="flex shrink-0 items-center gap-2">
+                {attentionElsewhere > 0 && (
+                  <span className="inline-flex min-w-[24px] items-center justify-center rounded-full bg-warning/[0.18] px-2 py-0.5 text-caption2 font-semibold leading-none tabular-nums text-warning">
+                    <span aria-hidden="true">{attentionElsewhere}</span>
+                    <span className="sr-only">
+                      {t("admin.attentionElsewhere", { count: attentionElsewhere })}
+                    </span>
+                  </span>
+                )}
+                <ChevronDown className="h-5 w-5 text-label-3 [stroke-width:2.2]" />
+              </span>
+            </button>
           </div>
         )}
 
@@ -1263,9 +1261,9 @@ export default function AdminPage() {
             role="status"
             className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-warning/30 bg-warning/[0.11] px-3.5 py-2.5 text-footnote text-warning"
           >
-            <div className="flex min-w-0 items-center gap-2">
-              <AlertIcon className="h-4 w-4 shrink-0" />
-              <span className="truncate font-medium">
+            <div className="flex min-w-0 flex-1 items-start gap-2">
+              <AlertIcon className="mt-0.5 h-4 w-4 shrink-0" />
+              <span className="break-words font-medium leading-snug">
                 {t("admin.degradedBannerTitle", { services: degradedNames })}
               </span>
             </div>
@@ -1278,7 +1276,6 @@ export default function AdminPage() {
             </button>
           </div>
         )}
-
       </NavBar>
 
       <AdminPanelContainer isDesktop={isDesktop} tab={tab}>
@@ -1324,7 +1321,7 @@ export default function AdminPage() {
             )}
             {tab === "escalations" && (
               <div className="space-y-4">
-                <div className="flex flex-wrap gap-2">
+                <ScrollFadeStrip scrollClassName="pb-1">
                   {(
                     [
                       { key: "all", label: t("requests.tabs.all"), count: escalations.length },
@@ -1353,7 +1350,7 @@ export default function AdminPage() {
                       </span>
                     </button>
                   ))}
-                </div>
+                </ScrollFadeStrip>
 
                 {filteredEscalations.length === 0 ? (
                   <EmptyState
@@ -1509,7 +1506,7 @@ export default function AdminPage() {
                           );
                         })()}
 
-                        <div className="mt-3 flex flex-wrap gap-2 border-t border-sep pt-3">
+                        <div className="mt-3 flex flex-col gap-2 border-t border-sep pt-3 sm:flex-row sm:flex-wrap">
                           {canBlocklistDownload(item) && (
                             <button
                               type="button"
@@ -1519,7 +1516,7 @@ export default function AdminPage() {
                                 setPendingConfirm({ kind: "blocklist_download", item, cleanTitle });
                               }}
                               aria-label={`${t("admin.ops.blocklistAndResearch")} — ${cleanTitle}`}
-                              className="btn btn-sm btn-destructive gap-1.5"
+                              className="btn btn-sm btn-destructive w-full justify-center gap-1.5 sm:w-auto"
                             >
                               {blocklisting && <Spinner className="h-3.5 w-3.5" />}
                               <span>{t("admin.ops.blocklistAndResearch")}</span>
@@ -1531,7 +1528,7 @@ export default function AdminPage() {
                               disabled={itemBusy}
                               onClick={() => void handleDownloadAction(item, "resume_torrent")}
                               aria-label={`${t("admin.ops.resumeTorrent")} — ${cleanTitle}`}
-                              className="btn btn-sm btn-tinted gap-1.5"
+                              className="btn btn-sm btn-tinted w-full justify-center gap-1.5 sm:w-auto"
                             >
                               {resuming && <Spinner className="h-3.5 w-3.5" />}
                               <span>{t("admin.ops.resumeTorrent")}</span>
@@ -2496,6 +2493,61 @@ export default function AdminPage() {
           </div>
         )}
       </AdminPanelContainer>
+
+      <Sheet
+        open={sectionSheetOpen}
+        onClose={() => setSectionSheetOpen(false)}
+        title={t("admin.tabsAria")}
+      >
+        <div className="space-y-4 pt-1">
+          {sectionGroups.map((group) => (
+            <div key={group.id}>
+              <p className="mb-1.5 px-2 text-caption2 font-semibold uppercase tracking-wider text-label-3">
+                {group.label}
+              </p>
+              <div className="group-list">
+                {group.items.map(({ key, label, count, degraded, tone }) => {
+                  const selected = tab === key;
+                  const badgeToneClass = getSectionBadgeToneClass(selected, tone);
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      aria-current={selected ? "page" : undefined}
+                      onClick={() => {
+                        selectTab(key);
+                        setSectionSheetOpen(false);
+                      }}
+                      className={`flex min-h-[48px] w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-subhead transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-focus-ring ${
+                        selected
+                          ? "bg-accent/[0.12] font-semibold text-accent-text"
+                          : "font-medium text-label hover:bg-fill active:bg-fill"
+                      }`}
+                    >
+                      <span className="truncate">{label}</span>
+                      {degraded ? (
+                        <span
+                          className="inline-flex shrink-0 items-center text-warning"
+                          title={t("admin.unavailable")}
+                        >
+                          <AlertIcon className="h-4 w-4" />
+                          <span className="sr-only">{t("admin.unavailable")}</span>
+                        </span>
+                      ) : count != null && count > 0 ? (
+                        <span
+                          className={`inline-flex min-w-[24px] shrink-0 items-center justify-center rounded-full px-2 py-0.5 text-caption2 font-semibold leading-none tabular-nums ${badgeToneClass}`}
+                        >
+                          {count}
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </div>
+      </Sheet>
 
       <ConfirmSheet
         open={pendingConfirm !== null}
