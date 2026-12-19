@@ -986,9 +986,10 @@ export default function RequestsPage() {
         message: cancelledTitle,
       });
       void fetchMyRequests();
-    } catch (err) {
+    } catch (err: unknown) {
       console.error("Cancel request failed:", err);
-      setCancelError(t("requests.failedToCancel"));
+      const { message } = resolveRequestMutationError(err, t, t("requests.failedToCancel"));
+      setCancelError(message);
     } finally {
       setCancelling(false);
     }
@@ -1307,7 +1308,7 @@ export default function RequestsPage() {
   // An empty account has nothing to filter; the pills would only be noise.
   const showFilters =
     !loading &&
-    (requests.length > 0 ||
+    (visibleRequests.length > 0 ||
       watchlistHeldItems.length > 0 ||
       (leavingConfigured && (leavingItems.length > 0 || hasLeavingDegraded)) ||
       activeTab !== "all");
