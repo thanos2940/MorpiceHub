@@ -14,7 +14,7 @@ import { AlertIcon } from "./Icons";
  */
 export function OfflineBanner() {
   const { t } = useTranslation();
-  const { user, offline, refresh } = useAuth();
+  const { user, offline, sessionExpired, refresh } = useAuth();
   const { pathname } = useLocation();
   const [retrying, setRetrying] = useState(false);
 
@@ -28,7 +28,7 @@ export function OfflineBanner() {
     }
   }, [refresh, retrying]);
 
-  if (!offline) return null;
+  if (!offline || (user && sessionExpired)) return null;
 
   const hasTopBar = Boolean(user) || pathname === "/guides" || pathname.startsWith("/guides/");
 

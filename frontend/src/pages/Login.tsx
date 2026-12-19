@@ -35,7 +35,7 @@ export function classifyLoginError(error: unknown): "unavailable" | "failed" {
 
 export default function LoginPage() {
   const { t, i18n } = useTranslation();
-  const { refresh } = useAuth();
+  const { refresh, sessionExpired } = useAuth();
   const [phase, setPhase] = useState<Phase>("idle");
   const [authUrl, setAuthUrl] = useState<string | null>(null);
   const timer = useRef<number | null>(null);
@@ -198,6 +198,13 @@ export default function LoginPage() {
 
       {/* Actions, within thumb reach */}
       <div className="mt-10 w-full animate-fade-up [animation-delay:80ms]">
+        {sessionExpired && phase === "idle" && (
+          <div role="alert" className="mb-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4 text-left animate-fade-down">
+            <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+            <p className="text-subhead text-label">{t("login.sessionExpired")}</p>
+          </div>
+        )}
+
         {phase === "denied" && (
           <div role="alert" className="mb-4 flex gap-3 rounded-[16px] bg-danger/[0.1] p-4 text-left animate-fade-down">
             <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-danger" />

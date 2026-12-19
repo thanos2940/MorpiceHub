@@ -208,7 +208,7 @@ test("Admin.tsx merges server health & load metrics and gates usePolling to live
   const layout = readSrc("components/Layout.tsx");
   assert.match(
     layout,
-    /useAdminAttentionCount\(Boolean\(user\?\.id\) && isAdmin,\s*section\)/,
+    /useAdminAttentionCount\(\s*Boolean\(user\?\.id\) && isAdmin,\s*section(?:,\s*sessionExpired)?,?\s*\)/,
     "Layout.tsx must pass section to useAdminAttentionCount",
   );
   assert.match(
