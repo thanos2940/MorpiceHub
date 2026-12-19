@@ -39,14 +39,36 @@ interface ToastProps {
   toast: ToastData | null;
   onClose: () => void;
   showDiagnostics?: boolean;
+  onPauseChange?: (paused: boolean, toastId: string | null) => void;
 }
 
 const EXIT_MS = 240;
 const SNAP_BACK_FALLBACK_MS = 400;
 const DISMISS_OFFSET = -36;
 const DISMISS_VELOCITY = -0.3; // px per ms (-300 px/s)
+const UNDO_MIN_DURATION_MS = 10_000;
 
-export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
+function isEditableElement(el: Element | null): boolean {
+  if (!el) return false;
+  const tag = el.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if ((el as HTMLElement).isContentEditable) return true;
+  const contentEditable = el.getAttribute?.("contenteditable");
+  if (
+    contentEditable === "" ||
+    contentEditable === "true" ||
+    contentEditable === "plaintext-only"
+  ) {
+    return true;
+  }
+  return Boolean(
+    el.closest?.(
+      '[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]',
+    ),
+  );
+}
+
+export function Toast({ toast, onClose, showDiagnostics = false, onPauseChange }: ToastProps) {
   const { t, i18n } = useTranslation();
   const canPortal = typeof document !== "undefined";
   const [renderedToast, setRenderedToast] = useState<ToastData | null>(toast);
@@ -57,6 +79,8 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
   const hapticFiredRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onPauseChangeRef = useRef(onPauseChange);
+  onPauseChangeRef.current = onPauseChange;
   const dragRef = useRef<{
     pointerId: number;
     startY: number;
@@ -125,9 +149,18 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
           activeToast.type === "error" &&
           Boolean(diagnosticText))),
   );
+  const rawDurationMs =
+    activeToast?.durationMs ??
+    (activeToast?.type === "error"
+      ? 12_000
+      : activeToast?.onUndo
+        ? UNDO_MIN_DURATION_MS
+        : 5000);
   const durationMs = isPersistent
     ? 0
-    : (activeToast?.durationMs ?? (activeToast?.type === "error" ? 12_000 : 5000));
+    : activeToast?.onUndo
+      ? Math.max(rawDurationMs, UNDO_MIN_DURATION_MS)
+      : rawDurationMs;
   const remainingRef = useRef(durationMs);
   const startedAtRef = useRef(0);
   const lastToastIdRef = useRef<string | null>(null);
@@ -160,6 +193,16 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
   }, [toast?.id, durationMs]);
 
   useEffect(() => {
+    onPauseChangeRef.current?.(isPaused, toast?.id ?? null);
+  }, [isPaused, toast?.id]);
+
+  useEffect(() => {
+    return () => {
+      onPauseChangeRef.current?.(false, null);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!toast || isPersistent) return;
     if (isPaused) return;
 
@@ -190,6 +233,33 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
       }
     };
   }, [toast, isPaused, durationMs, isPersistent]);
+
+  useEffect(() => {
+    const onUndo = toast?.onUndo;
+    if (!onUndo) return;
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.repeat) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === "z"
+      ) {
+        if (isEditableElement(document.activeElement)) return;
+        event.preventDefault();
+        onUndo();
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [toast]);
 
   const tone =
     activeToast?.type === "success"
@@ -363,6 +433,7 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
           {item.onUndo && item.undoLabel && (
             <button
               type="button"
+              aria-keyshortcuts="Control+Z Meta+Z"
               onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation();
@@ -406,6 +477,7 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
       className="pointer-events-none fixed inset-x-0 top-0 z-[70] flex justify-center px-3 pt-[calc(var(--safe-top)+8px)]"
       role="region"
       aria-label={tr("common.notifications", "Notifications")}
+      data-toast-region="true"
     >
       {canPortal
         ? activeToast && (

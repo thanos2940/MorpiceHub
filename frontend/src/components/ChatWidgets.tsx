@@ -697,6 +697,11 @@ function DownloadsWidget({
           const eta = item.eta ? humanEtaLabel(item.eta, lang) : null;
           const activeSpeed = getActiveDownloadSpeed(item.speed);
           const stateLabel = localizeDownloadState(item.state, t);
+          const isIdle = isIdleDownloadState({
+            progress: item.progress_percent,
+            speed: item.speed,
+            stuck: item.stuck,
+          });
           const stuckBlurb =
             item.stuck || item.stuck_reason || item.stuck_explanation
               ? getStuckCopy(
@@ -713,7 +718,11 @@ function DownloadsWidget({
                 <p className="min-w-0 flex-1 truncate text-subhead font-semibold text-label" title={item.title}>
                   {item.title}
                 </p>
-                <span className={`tag shrink-0 ${item.stuck ? "tag-amber" : "tag-orange"}`}>
+                <span
+                  className={`tag shrink-0 ${
+                    item.stuck ? "tag-amber" : isIdle ? "tag-gray" : "tag-orange"
+                  }`}
+                >
                   {item.stuck ? t("chat.widgets.stuckLabel") : stateLabel}
                 </span>
               </div>

@@ -14,7 +14,7 @@ import { AlertIcon } from "./Icons";
  */
 export function OfflineBanner() {
   const { t } = useTranslation();
-  const { user, offline, refresh } = useAuth();
+  const { user, offline, sessionExpired, refresh } = useAuth();
   const { pathname } = useLocation();
   const [retrying, setRetrying] = useState(false);
 
@@ -28,7 +28,7 @@ export function OfflineBanner() {
     }
   }, [refresh, retrying]);
 
-  if (!offline) return null;
+  if (!offline || (user && sessionExpired)) return null;
 
   const hasTopBar = Boolean(user) || pathname === "/guides" || pathname.startsWith("/guides/");
 
@@ -51,7 +51,7 @@ export function OfflineBanner() {
           type="button"
           onClick={() => void handleRetry()}
           disabled={retrying}
-          className="shrink-0 whitespace-nowrap rounded-full px-2 py-1 text-footnote font-semibold text-warning transition-colors hover:text-accent-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:opacity-80 disabled:opacity-60"
+          className="hit-44 shrink-0 whitespace-nowrap rounded-full px-2 py-1 text-footnote font-semibold text-warning transition-colors hover:text-accent-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:opacity-80 disabled:opacity-60"
         >
           {t("common.retry")}
         </button>

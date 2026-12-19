@@ -50,6 +50,8 @@ interface AuthState {
   loading: boolean;
   /** The last call to the hub never reached it. Surfaced as a banner. */
   offline: boolean;
+  /** The active session expired mid-use. Keeps the shell mounted for in-place re-auth. */
+  sessionExpired: boolean;
   refresh: () => Promise<void>;
   signOut: () => Promise<void>;
   requireSignIn: () => void;
@@ -64,12 +66,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [offline, setOffline] = useState(
     () => typeof navigator !== "undefined" && navigator.onLine === false,
   );
+  const [sessionExpired, setSessionExpired] = useState(false);
   const { i18n } = useTranslation();
   const location = useLocation();
   const activeRouteRef = useRef(`${location.pathname}${location.search}`);
   activeRouteRef.current = `${location.pathname}${location.search}`;
   const offlineRef = useRef(offline);
-  const userRef = useRef(user);
+  const userRef = useRef<User | null>(user);
   userRef.current = user;
 
   const refresh = useCallback(async () => {
@@ -78,6 +81,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const me = await api.me();
       setUser(me);
       setSignedInHint(true);
+      setSessionExpired(false);
       offlineRef.current = false;
       setOffline(false);
       if (recoveringFromOffline) {
@@ -99,10 +103,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           saveReturnPath(activeRouteRef.current);
         }
       } else if (error instanceof ApiError && error.status === 401) {
-        setUser(null);
         setSignedInHint(false);
         offlineRef.current = false;
         setOffline(false);
+        if (userRef.current) {
+          saveReturnPath(activeRouteRef.current);
+          setSessionExpired(true);
+        } else {
+          setUser(null);
+        }
         if (recoveringFromOffline) {
           emitConnectivityRecovery();
         }
@@ -141,10 +150,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         offlineRef.current = false;
         setOffline(false);
       } else if (event.type === "unauthorized") {
-        saveReturnPath(activeRouteRef.current);
-        setUser(null);
         offlineRef.current = false;
-        setOffline(false);
+        if (userRef.current) {
+          saveReturnPath(activeRouteRef.current);
+          setSignedInHint(false);
+          setSessionExpired(true);
+          setOffline(false);
+        } else {
+          setOffline(false);
+        }
       }
     });
 
@@ -158,7 +172,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const requireSignIn = useCallback(() => {
     saveReturnPath(activeRouteRef.current);
     clearApiCache();
+    setSignedInHint(false);
+    setSessionExpired(true);
     setUser(null);
+    offlineRef.current = false;
     setOffline(false);
   }, []);
 
@@ -172,6 +189,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } finally {
       clearApiCache();
       setSignedInHint(false);
+      setSessionExpired(false);
       clearReturnPath();
       setUser(null);
     }
@@ -195,8 +213,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const value = useMemo(
-    () => ({ user, loading, offline, refresh, signOut, requireSignIn, setLocale }),
-    [user, loading, offline, refresh, signOut, requireSignIn, setLocale],
+    () => ({ user, loading, offline, sessionExpired, refresh, signOut, requireSignIn, setLocale }),
+    [user, loading, offline, sessionExpired, refresh, signOut, requireSignIn, setLocale],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

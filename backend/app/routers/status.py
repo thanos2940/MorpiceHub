@@ -83,13 +83,15 @@ async def get_arr_health_summary() -> dict[str, Any]:
     """Fetch Radarr & Sonarr /health warnings safely and surface explicit service states."""
     rad_configured = radarr.configured
     son_configured = sonarr.configured
+    rad_paused = rad_configured and is_service_in_maintenance("radarr")
+    son_paused = son_configured and is_service_in_maintenance("sonarr")
 
     rad_res, son_res = await asyncio.gather(
         radarr.get_health()
-        if (rad_configured and not is_service_in_maintenance("radarr"))
+        if (rad_configured and not rad_paused)
         else empty_list(),
         sonarr.get_health()
-        if (son_configured and not is_service_in_maintenance("sonarr"))
+        if (son_configured and not son_paused)
         else empty_list(),
         return_exceptions=True,
     )
@@ -121,9 +123,16 @@ async def get_arr_health_summary() -> dict[str, Any]:
     rad_items = _norm(rad_res)
     son_items = _norm(son_res)
 
-    def _service_status(configured: bool, res: Any, items: list[dict[str, Any]]) -> str:
+    def _service_status(
+        configured: bool,
+        paused: bool,
+        res: Any,
+        items: list[dict[str, Any]],
+    ) -> str:
         if not configured:
             return "unconfigured"
+        if paused or isinstance(res, ServiceMaintenanceError):
+            return "maintenance"
         if isinstance(res, Exception):
             return "error"
         if items:
@@ -135,8 +144,8 @@ async def get_arr_health_summary() -> dict[str, Any]:
         "sonarr": son_items,
         "degraded": degraded,
         "status": {
-            "radarr": _service_status(rad_configured, rad_res, rad_items),
-            "sonarr": _service_status(son_configured, son_res, son_items),
+            "radarr": _service_status(rad_configured, rad_paused, rad_res, rad_items),
+            "sonarr": _service_status(son_configured, son_paused, son_res, son_items),
         },
     }
 
@@ -170,6 +179,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
             "available": False,
             "is_online": False,
             "maintenance": True,
+            "telemetry_state": "maintenance",
             "app_name": settings.app_name,
             "reason": "Tautulli is in maintenance mode",
         }
@@ -186,6 +196,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
             "available": False,
             "is_online": False,
             "maintenance": True,
+            "telemetry_state": "maintenance",
             "app_name": settings.app_name,
             "reason": "Tautulli is in maintenance mode",
         }
