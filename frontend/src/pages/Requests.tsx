@@ -328,6 +328,46 @@ export function canKickstart(item: UserRequestItem): boolean {
   return false;
 }
 
+export function formatDegradedServices(
+  map: Record<string, string>,
+  isAdmin: boolean,
+  t: TFunction,
+): string {
+  if (isAdmin) {
+    const adminLabels: Record<string, string> = {
+      qbittorrent: "qBittorrent",
+      radarr: "Radarr",
+      sonarr: "Sonarr",
+      pulsarr: "Pulsarr",
+      plex: "Plex",
+      plex_discover: "Plex Discover",
+      maintainerr: "Maintainerr",
+      downloads: "Downloads",
+      availability: "Library",
+    };
+    return Object.keys(map)
+      .map((k) => adminLabels[k.toLowerCase()] ?? (k.charAt(0).toUpperCase() + k.slice(1)))
+      .join(", ");
+  }
+
+  const userLabels: Record<string, string> = {
+    qbittorrent: t("requests.degradedServices.downloads"),
+    downloads: t("requests.degradedServices.downloads"),
+    radarr: t("requests.degradedServices.movies"),
+    sonarr: t("requests.degradedServices.shows"),
+    pulsarr: t("requests.degradedServices.requests"),
+    plex: t("requests.degradedServices.library"),
+    availability: t("requests.degradedServices.library"),
+    plex_discover: t("requests.degradedServices.search"),
+    maintainerr: t("requests.degradedServices.cleanup"),
+  };
+
+  const labels = Object.keys(map).map(
+    (k) => userLabels[k.toLowerCase()] ?? t("requests.degradedServices.fallback"),
+  );
+  return Array.from(new Set(labels)).join(", ");
+}
+
 export default function RequestsPage() {
   const { t, i18n } = useTranslation();
   const { user } = useAuth();
@@ -1263,25 +1303,9 @@ export default function RequestsPage() {
           titles: stuckRequests.map((r) => r.title).join(", "),
         });
 
-  const formatDegradedServices = (map: Record<string, string>) => {
-    const labels: Record<string, string> = {
-      qbittorrent: "qBittorrent",
-      radarr: "Radarr",
-      sonarr: "Sonarr",
-      pulsarr: "Pulsarr",
-      plex: "Plex",
-      plex_discover: "Plex Discover",
-      maintainerr: "Maintainerr",
-      downloads: "Downloads",
-      availability: "Library",
-    };
-    return Object.keys(map)
-      .map((k) => labels[k.toLowerCase()] ?? (k.charAt(0).toUpperCase() + k.slice(1)))
-      .join(", ");
-  };
   const hasRequestsDegraded = Object.keys(requestsDegraded).length > 0;
   const hasLeavingDegraded = Object.keys(leavingDegraded).length > 0;
-  const requestsDegradedServices = formatDegradedServices(requestsDegraded);
+  const requestsDegradedServices = formatDegradedServices(requestsDegraded, isAdmin, t);
 
   const tabs: { key: TabKey; label: string; count: number; live?: boolean }[] = [
     { key: "all", label: t("requests.tabs.all"), count: visibleRequests.length },
