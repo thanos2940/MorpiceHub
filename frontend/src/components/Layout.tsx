@@ -407,6 +407,7 @@ export function CountBadge({
 }
 
 const BADGE_POLL_MS = 60_000;
+const BADGE_IDLE_POLL_MS = 180_000;
 
 /**
  * Finished subtitle requests the user hasn't looked at yet — the in-app
@@ -459,9 +460,10 @@ export function useUnseenSubtitles(signedIn: boolean, section: string): number {
 
 /**
  * Open escalations and pending Pulsarr approvals needing owner action.
- * Polls via `usePolling` while away from `/admin`, pauses on `/admin` where
- * `AdminPage` owns the 60s overview timer, and stays synchronized via cache
- * subscription whenever `api.adminOverview()` updates from any page.
+ * Polls via `usePolling` while away from `/admin` (slowing down when idle),
+ * pauses on `/admin` where `AdminPage` owns the 60s overview timer, and stays
+ * synchronized via cache subscription whenever `api.adminOverview()` updates
+ * from any page.
  */
 export function useAdminAttentionCount(enabled: boolean, section = ""): number {
   const [count, setCount] = useState(() => {
@@ -493,6 +495,8 @@ export function useAdminAttentionCount(enabled: boolean, section = ""): number {
 
   usePolling(poll, {
     activeMs: BADGE_POLL_MS,
+    idleMs: BADGE_IDLE_POLL_MS,
+    isActive: count > 0,
     enabled: enabled && section !== "admin",
   });
 

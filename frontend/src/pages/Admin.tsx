@@ -572,6 +572,10 @@ export default function AdminPage() {
     enabled: isLiveTab,
   });
 
+  const refreshActiveTab = useCallback(async () => {
+    await Promise.all([loadOverview(true), loadTab(tab, true)]);
+  }, [loadOverview, loadTab, tab]);
+
   // Live tabs are pulled forward by usePolling; non-live tabs and the overview
   // summary reload directly when connectivity recovers.
   useEffect(() => {
@@ -589,7 +593,7 @@ export default function AdminPage() {
     if (refreshing) return;
     setRefreshing(true);
     try {
-      await Promise.all([loadOverview(true), loadTab(tab, true)]);
+      await refreshActiveTab();
     } finally {
       setRefreshing(false);
     }
@@ -1208,7 +1212,7 @@ export default function AdminPage() {
         </SidebarSlot>
       )}
 
-      <PullToRefresh onRefresh={() => Promise.all([loadOverview(true), loadTab(tab, true)])} />
+      <PullToRefresh onRefresh={refreshActiveTab} />
       <NavBar
         title={t("admin.title")}
         large

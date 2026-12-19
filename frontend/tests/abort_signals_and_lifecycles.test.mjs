@@ -435,6 +435,23 @@ describe("api.ts AbortSignal composition and error classification", () => {
     harness.calls[1].resolve(payload);
     const resB = await pB;
     assert.deepEqual(resB, payload);
+
+    // 3. Two concurrent forced GET callers share one fetch with independent AbortSignal ref-counting
+    const forceCtrlA = new AbortController();
+    const forceCtrlB = new AbortController();
+    const fpA = apiMod.api.adminOverview({ force: true, signal: forceCtrlA.signal });
+    const fpB = apiMod.api.adminOverview({ force: true, signal: forceCtrlB.signal });
+    assert.equal(harness.calls.length, 3, "concurrent forced GETs must coalesce into one fetch");
+    assert.equal(harness.active.size, 1);
+
+    forceCtrlA.abort();
+    await assert.rejects(() => fpA, apiMod.RequestAbortedError);
+    assert.equal(harness.calls[2].signal.aborted, false, "aborting one forced caller must leave fetch alive for the other");
+    assert.equal(harness.active.size, 1);
+
+    harness.calls[2].resolve(payload);
+    const forceResB = await fpB;
+    assert.deepEqual(forceResB, payload);
   });
 });
 
@@ -850,6 +867,16 @@ describe("Search, subtitle lookup, closeSelection, and page polling abort lifecy
       adminSrc,
       /void loadTab\(tab\);\s*return \(\) => \{[\s\S]*?tabReqIdRef\.current \+= 1;[\s\S]*?tabAbortRef\.current\?\.abort\(\);/,
       "Admin.tsx tab-loading useEffect must increment tabReqIdRef and abort on cleanup",
+    );
+    assert.match(
+      adminSrc,
+      /const refreshActiveTab = useCallback\(async \(\) => \{[\s\S]*?await Promise\.all\(\[loadOverview\(true\), loadTab\(tab, true\)\]\);/,
+      "Admin.tsx must share refreshActiveTab to refresh overview and active tab",
+    );
+    assert.match(
+      adminSrc,
+      /<PullToRefresh onRefresh=\{refreshActiveTab\} \/>/,
+      "Admin.tsx PullToRefresh must reuse refreshActiveTab",
     );
 
     // Requests.tsx
