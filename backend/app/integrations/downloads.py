@@ -729,6 +729,7 @@ async def get_filtered_download_telemetry(
             else:
                 torrents = await qbittorrent.get_all_torrents_summary()
         except ServiceMaintenanceError:
+            qb_paused = True
             maintenance_reasons.append("qBittorrent is in maintenance mode")
             paused_services += 1
             all_reasons = [*degraded_reasons, *maintenance_reasons]
@@ -750,7 +751,7 @@ async def get_filtered_download_telemetry(
                 result["degraded"] = degraded
                 return result
 
-    qb_unavailable = (not qb_configured) or ("qbittorrent" in degraded)
+    qb_unavailable = (not qb_configured) or qb_paused or ("qbittorrent" in degraded)
     torrent_index = _TorrentIndex(torrents)
 
     # --- Group the caller's queue records by the torrent behind them ---------
@@ -860,10 +861,19 @@ async def get_admin_stuck_downloads_summary() -> dict[str, Any]:
     if not qb_configured and not radarr_configured and not sonarr_configured:
         return {"stuck_count": 0, "needs_owner_count": 0, "degraded": {}}
 
+    qb_paused = qb_configured and is_service_in_maintenance("qbittorrent")
+    radarr_paused = radarr_configured and is_service_in_maintenance("radarr")
+    sonarr_paused = sonarr_configured and is_service_in_maintenance("sonarr")
+
     # --- qBittorrent-only mode (neither Radarr nor Sonarr configured) --------
     if not radarr_configured and not sonarr_configured:
+        if qb_paused:
+            return {"stuck_count": 0, "needs_owner_count": 0, "degraded": {}}
         try:
             torrents = await qbittorrent.get_non_seeding_torrents_summary()
+        except ServiceMaintenanceError:
+            log.debug("qBittorrent skipped during stuck download count (maintenance mode)")
+            return {"stuck_count": 0, "needs_owner_count": 0, "degraded": {}}
         except IntegrationError as exc:
             log.warning("qBittorrent unavailable during stuck download count: %s", exc)
             return {
@@ -883,16 +893,19 @@ async def get_admin_stuck_downloads_summary() -> dict[str, Any]:
 
     # --- Fetch *arr queues (no tag lookups) and lightweight qBittorrent status
     transfer_res, radarr_res, sonarr_res = await asyncio.gather(
-        qbittorrent.get_transfer_info() if qb_configured else empty_dict(),
-        radarr.get_queue() if radarr_configured else empty_list(),
-        sonarr.get_queue() if sonarr_configured else empty_list(),
+        qbittorrent.get_transfer_info() if (qb_configured and not qb_paused) else empty_dict(),
+        radarr.get_queue() if (radarr_configured and not radarr_paused) else empty_list(),
+        sonarr.get_queue() if (sonarr_configured and not sonarr_paused) else empty_list(),
         return_exceptions=True,
     )
 
     degraded: dict[str, str] = {}
 
     if qb_configured:
-        if isinstance(transfer_res, IntegrationError):
+        if qb_paused or isinstance(transfer_res, ServiceMaintenanceError):
+            qb_paused = True
+            log.debug("qBittorrent skipped during stuck download count (maintenance mode)")
+        elif isinstance(transfer_res, IntegrationError):
             log.warning(
                 "qBittorrent unavailable during stuck download count: %s", transfer_res
             )
@@ -901,7 +914,9 @@ async def get_admin_stuck_downloads_summary() -> dict[str, Any]:
             raise transfer_res
 
     radarr_queue: list[dict] = []
-    if isinstance(radarr_res, IntegrationError):
+    if radarr_paused or isinstance(radarr_res, ServiceMaintenanceError):
+        log.debug("Radarr skipped during stuck download count (maintenance mode)")
+    elif isinstance(radarr_res, IntegrationError):
         log.warning("Radarr unavailable during stuck download count: %s", radarr_res)
         degraded["radarr"] = sanitize_error_message(radarr_res)
     elif isinstance(radarr_res, Exception):
@@ -910,7 +925,9 @@ async def get_admin_stuck_downloads_summary() -> dict[str, Any]:
         radarr_queue = list(radarr_res or [])
 
     sonarr_queue: list[dict] = []
-    if isinstance(sonarr_res, IntegrationError):
+    if sonarr_paused or isinstance(sonarr_res, ServiceMaintenanceError):
+        log.debug("Sonarr skipped during stuck download count (maintenance mode)")
+    elif isinstance(sonarr_res, IntegrationError):
         log.warning("Sonarr unavailable during stuck download count: %s", sonarr_res)
         degraded["sonarr"] = sanitize_error_message(sonarr_res)
     elif isinstance(sonarr_res, Exception):
@@ -929,7 +946,7 @@ async def get_admin_stuck_downloads_summary() -> dict[str, Any]:
 
     # --- Fetch only matching queue hashes (plus active torrents if hashless) -
     torrents: list[dict[str, Any]] = []
-    if qb_configured and "qbittorrent" not in degraded:
+    if qb_configured and not qb_paused and "qbittorrent" not in degraded:
         queue_hashes: set[str] = set()
         has_hashless = False
         for record, _ in queue_records:
@@ -950,6 +967,8 @@ async def get_admin_stuck_downloads_summary() -> dict[str, Any]:
                 torrents = await qbittorrent.get_torrents_summary(hashes=queue_hashes)
             else:
                 torrents = await qbittorrent.get_non_seeding_torrents_summary()
+        except ServiceMaintenanceError:
+            log.debug("qBittorrent skipped during stuck download count (maintenance mode)")
         except IntegrationError as exc:
             log.warning(
                 "qBittorrent unavailable, falling back to *arr queues only: %s", exc
@@ -962,11 +981,13 @@ async def get_admin_stuck_downloads_summary() -> dict[str, Any]:
     groups: dict[str, dict[str, Any]] = {}
     for record, media_type in queue_records:
         torrent = torrent_index.match(record)
-        if torrent and torrent.get("hash"):
-            key = torrent["hash"].lower()
-        else:
-            fallback_title = clean_torrent_name(str(record.get("title") or ""))
-            key = f"{media_type}:{_norm_key(record.get('title') or fallback_title)}"
+        fallback_title = clean_torrent_name(str(record.get("title") or ""))
+        key = queue_record_identity(
+            record,
+            media_type,
+            torrent=torrent,
+            fallback_title=fallback_title,
+        )
 
         group = groups.setdefault(key, {"records": [], "torrent": torrent})
         group["records"].append(record)

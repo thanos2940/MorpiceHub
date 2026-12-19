@@ -108,7 +108,9 @@ async def test_ready_watcher_waits_briefly_for_greek_subs(
     async def fake_index():
         return None
 
-    async def fake_available(title, year=None, media_type=None, index=None):
+    async def fake_available(
+        title, year=None, media_type=None, index=None, *, season=None, tmdb_id=None, tvdb_id=None
+    ):
         return title in on_server
 
     async def fake_lookup(query):
@@ -121,7 +123,7 @@ async def test_ready_watcher_waits_briefly_for_greek_subs(
     import app.routers.requests as requests_router
 
     monkeypatch.setattr(requests_router, "build_availability_index", fake_index)
-    monkeypatch.setattr(requests_router, "is_media_available_on_server", fake_available)
+    monkeypatch.setattr(requests_router, "is_media_complete_on_server", fake_available)
     monkeypatch.setattr(type(omnisub), "configured", property(lambda self: True))
     monkeypatch.setattr(omnisub, "lookup", fake_lookup)
     monkeypatch.setattr(push, "notify_user", fake_notify)
@@ -177,7 +179,9 @@ async def test_ready_watcher_falls_back_after_grace_period(
     async def fake_index():
         return None
 
-    async def fake_available(title, year=None, media_type=None, index=None):
+    async def fake_available(
+        title, year=None, media_type=None, index=None, *, season=None, tmdb_id=None, tvdb_id=None
+    ):
         return True
 
     async def fake_lookup(query):
@@ -190,7 +194,7 @@ async def test_ready_watcher_falls_back_after_grace_period(
     import app.routers.requests as requests_router
 
     monkeypatch.setattr(requests_router, "build_availability_index", fake_index)
-    monkeypatch.setattr(requests_router, "is_media_available_on_server", fake_available)
+    monkeypatch.setattr(requests_router, "is_media_complete_on_server", fake_available)
     monkeypatch.setattr(type(omnisub), "configured", property(lambda self: True))
     monkeypatch.setattr(omnisub, "lookup", fake_lookup)
     monkeypatch.setattr(push, "notify_user", fake_notify)

@@ -41,7 +41,7 @@ type Tab = {
 
 export default function Layout({ children }: { children: ReactNode }) {
   const { t } = useTranslation();
-  const { user } = useAuth();
+  const { user, sessionExpired } = useAuth();
   const { owner_name: ownerName } = useAppConfig();
   useEffect(() => {
     setOwnerNameVariable(ownerName);
@@ -83,8 +83,12 @@ export default function Layout({ children }: { children: ReactNode }) {
   }, []);
 
   const isAdmin = user?.role === "admin";
-  const unseenSubtitles = useUnseenSubtitles(Boolean(user?.id), section);
-  const adminAttentionCount = useAdminAttentionCount(Boolean(user?.id) && isAdmin, section);
+  const unseenSubtitles = useUnseenSubtitles(Boolean(user?.id), section, sessionExpired);
+  const adminAttentionCount = useAdminAttentionCount(
+    Boolean(user?.id) && isAdmin,
+    section,
+    sessionExpired,
+  );
   const badges: Record<string, number> = {
     "/subtitles": section === "subtitles" ? 0 : unseenSubtitles,
     "/admin": isAdmin ? adminAttentionCount : 0,
@@ -93,7 +97,7 @@ export default function Layout({ children }: { children: ReactNode }) {
   // Keep this device's notification subscription filed under whoever is
   // signed in on it now, and self-heal after SW updates or app resumes.
   useEffect(() => {
-    if (!user?.id) return;
+    if (!user?.id || sessionExpired) return;
     let lastSync = Date.now();
     void syncPush();
 
@@ -114,7 +118,7 @@ export default function Layout({ children }: { children: ReactNode }) {
       document.removeEventListener("visibilitychange", onVisible);
       navigator.serviceWorker?.removeEventListener("controllerchange", onControllerChange);
     };
-  }, [user?.id]);
+  }, [user?.id, sessionExpired]);
 
   // A tapped notification opens its screen inside the running app (see the
   // service worker) rather than reloading it.
@@ -407,6 +411,7 @@ export function CountBadge({
 }
 
 const BADGE_POLL_MS = 60_000;
+const BADGE_IDLE_POLL_MS = 180_000;
 
 /**
  * Finished subtitle requests the user hasn't looked at yet — the in-app
@@ -415,19 +420,24 @@ const BADGE_POLL_MS = 60_000;
  * clearing the cached count to zero, and stays synchronized via cache
  * subscription without restarting on tab switches.
  */
-export function useUnseenSubtitles(signedIn: boolean, section: string): number {
+export function useUnseenSubtitles(signedIn: boolean, section: string, paused = false): number {
   const onSubtitles = section === "subtitles";
   const [count, setCount] = useState(() => {
     if (!signedIn || onSubtitles) return 0;
     return peekApiCache<{ unseen: number }>("/subtitles/unseen")?.unseen ?? 0;
   });
+  const lastPayloadRef = useRef<{ unseen: number } | undefined>(
+    signedIn && !onSubtitles ? peekApiCache<{ unseen: number }>("/subtitles/unseen") : undefined,
+  );
 
   useEffect(() => {
     if (!signedIn) {
+      lastPayloadRef.current = undefined;
       setCount(0);
       return;
     }
     if (onSubtitles) {
+      lastPayloadRef.current = undefined;
       setCount(0);
       setApiCache("/subtitles/unseen", { unseen: 0 });
     }
@@ -436,22 +446,26 @@ export function useUnseenSubtitles(signedIn: boolean, section: string): number {
   useEffect(() => {
     if (!signedIn) return;
     return subscribeApiCache<{ unseen: number }>("/subtitles/unseen", (data) => {
-      if (data === undefined) {
+      if (data === undefined || onSubtitles) {
+        lastPayloadRef.current = undefined;
         setCount(0);
       } else {
-        setCount(onSubtitles ? 0 : data.unseen);
+        lastPayloadRef.current = data;
+        setCount(data.unseen);
       }
     });
   }, [signedIn, onSubtitles]);
 
   const poll = useCallback(async (signal: AbortSignal) => {
-    const res = await api.unseenSubtitles({ signal });
-    if (!signal.aborted) setCount(res.unseen);
+    const res = await api.unseenSubtitles({ signal, revalidate: "await" });
+    if (signal.aborted || lastPayloadRef.current === res) return;
+    lastPayloadRef.current = res;
+    setCount(res.unseen);
   }, []);
 
   usePolling(poll, {
     activeMs: BADGE_POLL_MS,
-    enabled: signedIn && !onSubtitles,
+    enabled: signedIn && !onSubtitles && !paused,
   });
 
   return onSubtitles ? 0 : count;
@@ -459,23 +473,29 @@ export function useUnseenSubtitles(signedIn: boolean, section: string): number {
 
 /**
  * Open escalations and pending Pulsarr approvals needing owner action.
- * Polls via `usePolling` while away from `/admin`, pauses on `/admin` where
- * `AdminPage` owns the 60s overview timer, and stays synchronized via cache
- * subscription whenever `api.adminOverview()` updates from any page.
+ * Polls via `usePolling` while away from `/admin` (slowing down when idle),
+ * pauses on `/admin` where `AdminPage` owns the 60s overview timer, and stays
+ * synchronized via cache subscription whenever `api.adminOverview()` updates
+ * from any page.
  */
-export function useAdminAttentionCount(enabled: boolean, section = ""): number {
+export function useAdminAttentionCount(enabled: boolean, section = "", paused = false): number {
   const [count, setCount] = useState(() => {
     if (!enabled) return 0;
     const cached = peekApiCache<AdminOverview>("/admin/overview");
     return cached ? (cached.open_escalations ?? 0) + (cached.pending_approvals ?? 0) : 0;
   });
+  const lastPayloadRef = useRef<AdminOverview | undefined>(
+    enabled ? peekApiCache<AdminOverview>("/admin/overview") : undefined,
+  );
 
   useEffect(() => {
     if (!enabled) {
+      lastPayloadRef.current = undefined;
       setCount(0);
       return;
     }
     return subscribeApiCache<AdminOverview>("/admin/overview", (data) => {
+      lastPayloadRef.current = data;
       if (data === undefined) {
         setCount(0);
       } else {
@@ -485,15 +505,17 @@ export function useAdminAttentionCount(enabled: boolean, section = ""): number {
   }, [enabled]);
 
   const poll = useCallback(async (signal: AbortSignal) => {
-    const res = await api.adminOverview({ signal });
-    if (!signal.aborted) {
-      setCount((res.open_escalations ?? 0) + (res.pending_approvals ?? 0));
-    }
+    const res = await api.adminOverview({ signal, revalidate: "await" });
+    if (signal.aborted || lastPayloadRef.current === res) return;
+    lastPayloadRef.current = res;
+    setCount((res.open_escalations ?? 0) + (res.pending_approvals ?? 0));
   }, []);
 
   usePolling(poll, {
     activeMs: BADGE_POLL_MS,
-    enabled: enabled && section !== "admin",
+    idleMs: BADGE_IDLE_POLL_MS,
+    isActive: count > 0,
+    enabled: enabled && section !== "admin" && !paused,
   });
 
   return enabled ? count : 0;

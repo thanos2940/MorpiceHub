@@ -113,8 +113,10 @@ function renderHook(hookFn, initialProps) {
   };
 
   const effectSlots = new Map();
+  let renderCount = 0;
 
   function render() {
+    renderCount += 1;
     cursor = 0;
     effects.length = 0;
     const prevDispatcher = ReactInternals.ReactCurrentDispatcher.current;
@@ -143,6 +145,9 @@ function renderHook(hookFn, initialProps) {
   return {
     get current() {
       return result;
+    },
+    get renderCount() {
+      return renderCount;
     },
     rerender(nextProps) {
       currentProps = nextProps;
@@ -337,6 +342,129 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     assert.equal(apiMod.peekApiCache("/requests/me")?.requests[0].title, "Movie 2");
   });
 
+  it("coalesces concurrent { force: true } GET calls into one fetch and resolves both with the same payload", async () => {
+    let resolveFetch;
+    globalThis.fetch = (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      return new Promise((resolve) => {
+        resolveFetch = resolve;
+      });
+    };
+
+    const overviewPayload = {
+      open_escalations: 3,
+      unresolved_escalations: 3,
+      pending_approvals: 2,
+      stuck_downloads: 1,
+      active_streams: 2,
+      services: {},
+      disks: [],
+      arr_health: { radarr: [], sonarr: [] },
+    };
+
+    const p1 = apiMod.api.adminOverview({ force: true });
+    const p2 = apiMod.api.adminOverview({ force: true });
+    assert.equal(fetchCalls.length, 1, "concurrent forced GETs must share one fetch");
+
+    resolveFetch(jsonResponse(overviewPayload));
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.deepEqual(r1, overviewPayload);
+    assert.deepEqual(r2, overviewPayload);
+    assert.deepEqual(apiMod.peekApiCache("/admin/overview"), overviewPayload);
+  });
+
+  it("starts a new fetch when { force: true } is called during a non-forced GET or background SWR revalidation", async () => {
+    const resolvers = [];
+    globalThis.fetch = (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      return new Promise((resolve) => {
+        resolvers.push(resolve);
+      });
+    };
+
+    const makeOverview = (open) => ({
+      open_escalations: open,
+      unresolved_escalations: open,
+      pending_approvals: 0,
+      stuck_downloads: 0,
+      active_streams: 0,
+      services: {},
+      disks: [],
+      arr_health: { radarr: [], sonarr: [] },
+    });
+
+    // 1. Seed cache then advance into stale window so a non-forced call triggers background revalidation
+    const seedPromise = apiMod.api.adminOverview();
+    assert.equal(fetchCalls.length, 1);
+    resolvers[0](jsonResponse(makeOverview(1)));
+    await seedPromise;
+
+    now += 10_000; // > 4s TTL, < 120s staleMs
+    const staleHit = await apiMod.api.adminOverview();
+    assert.equal(staleHit.open_escalations, 1);
+    assert.equal(fetchCalls.length, 2, "stale hit starts non-forced background revalidation");
+
+    // 2. Calling force: true while non-forced revalidation is in flight must start a new HTTP request
+    const forcedPromise = apiMod.api.adminOverview({ force: true });
+    assert.equal(fetchCalls.length, 3, "forced GET must not coalesce onto non-forced revalidation");
+
+    resolvers[2](jsonResponse(makeOverview(3)));
+    const forcedResult = await forcedPromise;
+    assert.equal(forcedResult.open_escalations, 3);
+
+    // Resolving the superseded non-forced revalidation must not overwrite the newer forced cache entry
+    resolvers[1](jsonResponse(makeOverview(2)));
+    await flushMicrotasks();
+    assert.equal(apiMod.peekApiCache("/admin/overview")?.open_escalations, 3);
+  });
+
+  it("starts a new fetch when { force: true } is called after invalidateApiCache or clearApiCache", async () => {
+    const resolvers = [];
+    globalThis.fetch = (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      return new Promise((resolve) => {
+        resolvers.push(resolve);
+      });
+    };
+
+    const makeOverview = (open) => ({
+      open_escalations: open,
+      unresolved_escalations: open,
+      pending_approvals: 0,
+      stuck_downloads: 0,
+      active_streams: 0,
+      services: {},
+      disks: [],
+      arr_health: { radarr: [], sonarr: [] },
+    });
+
+    // After invalidateApiCache: forced GET starts a fresh HTTP request
+    const p1 = apiMod.api.adminOverview({ force: true });
+    assert.equal(fetchCalls.length, 1);
+    apiMod.invalidateApiCache(["/admin/overview"]);
+    const p2 = apiMod.api.adminOverview({ force: true });
+    assert.equal(fetchCalls.length, 2, "forced GET after invalidateApiCache must start a new fetch");
+
+    resolvers[1](jsonResponse(makeOverview(2)));
+    resolvers[0](jsonResponse(makeOverview(1)));
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.open_escalations, 1);
+    assert.equal(r2.open_escalations, 2);
+    assert.equal(apiMod.peekApiCache("/admin/overview")?.open_escalations, 2);
+
+    // After clearApiCache (epoch bump): forced GET starts a fresh HTTP request
+    const p3 = apiMod.api.adminOverview({ force: true });
+    assert.equal(fetchCalls.length, 3);
+    apiMod.clearApiCache();
+    const p4 = apiMod.api.adminOverview({ force: true });
+    assert.equal(fetchCalls.length, 4, "forced GET after clearApiCache must start a new fetch");
+
+    resolvers[3](jsonResponse(makeOverview(4)));
+    resolvers[2](jsonResponse(makeOverview(3)));
+    await Promise.all([p3, p4]);
+    assert.equal(apiMod.peekApiCache("/admin/overview")?.open_escalations, 4);
+  });
+
   it("invalidates affected GET keys on POST/PATCH/DELETE mutations and never caches mutations or auth claim", async () => {
     let escalationVersion = 0;
     globalThis.fetch = async (url, init) => {
@@ -433,6 +561,93 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     assert.deepEqual(
       apiMod.peekApiCache(`/guides/item-${apiMod.MAX_CACHE_ENTRIES + 14}?locale=en`),
       { id: apiMod.MAX_CACHE_ENTRIES + 14 },
+    );
+  });
+
+  it("revalidate: 'await' returns fresh hits from cache, awaits network in stale window, preserves stale cache on failure, and coalesces in-flight calls", async () => {
+    let callNum = 0;
+    const pendingResolvers = [];
+    globalThis.fetch = (url, init) => {
+      callNum += 1;
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      return new Promise((resolve, reject) => {
+        pendingResolvers.push({ resolve, reject, callNum });
+      });
+    };
+
+    // 1. Cold fetch (t = 0)
+    const p1 = apiMod.api.myStatus({ revalidate: "await" });
+    assert.equal(fetchCalls.length, 1);
+    pendingResolvers.shift().resolve(jsonResponse({ available: true, sessions: [{ session_key: "s1" }] }));
+    const r1 = await p1;
+    assert.equal(r1.sessions[0].session_key, "s1");
+
+    // 2. Fresh window (t = 2s < 4s TTL): returns cached data with zero network calls
+    now += 2_000;
+    const rFresh = await apiMod.api.myStatus({ revalidate: "await" });
+    assert.equal(rFresh.sessions[0].session_key, "s1");
+    assert.equal(fetchCalls.length, 1, "fresh cache hit with revalidate: 'await' must not call fetch");
+
+    // 3. Stale window (t = 12s: > 4s TTL, < 120s staleMs): awaits network and coalesces concurrent callers
+    now += 10_000;
+    let resolvedAwait = false;
+    const pStaleA = apiMod.api.myStatus({ revalidate: "await" }).then((res) => {
+      resolvedAwait = true;
+      return res;
+    });
+    const pStaleB = apiMod.api.myStatus({ revalidate: "await" });
+    await flushMicrotasks();
+    assert.equal(resolvedAwait, false, "revalidate: 'await' must wait for network in stale window");
+    assert.equal(fetchCalls.length, 2, "concurrent stale revalidate: 'await' calls must coalesce into one fetch");
+    // Stale cache entry remains visible to peekApiCache while revalidating
+    assert.equal(apiMod.peekApiCache("/status/me")?.sessions[0].session_key, "s1");
+
+    pendingResolvers.shift().resolve(jsonResponse({ available: true, sessions: [{ session_key: "s2" }] }));
+    const [rStaleA, rStaleB] = await Promise.all([pStaleA, pStaleB]);
+    assert.equal(rStaleA.sessions[0].session_key, "s2", "tick N must receive tick N payload");
+    assert.equal(rStaleB.sessions[0].session_key, "s2");
+    assert.equal(apiMod.peekApiCache("/status/me")?.sessions[0].session_key, "s2");
+
+    // 4. Failed stale revalidation preserves the stale cache entry for peekApiCache
+    now += 10_000;
+    const pFail = apiMod.api.myStatus({ revalidate: "await" });
+    pendingResolvers.shift().resolve(jsonResponse({ detail: "upstream error" }, 502));
+    await assert.rejects(() => pFail, apiMod.ApiError);
+    assert.equal(
+      apiMod.peekApiCache("/status/me")?.sessions[0].session_key,
+      "s2",
+      "stale cache entry must remain intact when revalidate: 'await' fails",
+    );
+  });
+
+  it("api.integrations supports revalidate: 'await' without force=true or ?force=true query param", async () => {
+    let version = 0;
+    globalThis.fetch = async (url, init) => {
+      version += 1;
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      return jsonResponse({ plex: { configured: true, reachable: true, detail: `v${version}` } });
+    };
+
+    // Cold fetch (t = 0)
+    const r1 = await apiMod.api.integrations(false, { revalidate: "await" });
+    assert.equal(r1.plex.detail, "v1");
+    assert.equal(fetchCalls.length, 1);
+    assert.ok(fetchCalls[0].url.endsWith("/status/integrations"), "must not append ?force=true");
+
+    // Fresh window (t = 10s < 30s SLOW TTL)
+    now += 10_000;
+    const r2 = await apiMod.api.integrations(false, { revalidate: "await" });
+    assert.equal(r2.plex.detail, "v1");
+    assert.equal(fetchCalls.length, 1);
+
+    // Stale window (t = 45s: > 30s SLOW TTL, < 180s staleMs)
+    now += 35_000;
+    const r3 = await apiMod.api.integrations(false, { revalidate: "await" });
+    assert.equal(r3.plex.detail, "v2", "stale integrations poll must return fresh v2 payload");
+    assert.equal(fetchCalls.length, 2);
+    assert.ok(
+      fetchCalls[1].url.endsWith("/status/integrations") && !fetchCalls[1].url.includes("force=true"),
+      "background polling must never append ?force=true",
     );
   });
 });
@@ -616,6 +831,150 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
     adminHook.unmount();
   });
 
+  it("pauses useAdminAttentionCount polling on section === 'admin' without clearing badge and stays synced via cache", async () => {
+    let openEscalations = 2;
+    globalThis.fetch = async (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      return jsonResponse({
+        open_escalations: openEscalations,
+        unresolved_escalations: openEscalations,
+        pending_approvals: 1,
+        stuck_downloads: 0,
+        active_streams: 0,
+        services: {},
+        disks: [],
+        arr_health: { radarr: [], sonarr: [] },
+      });
+    };
+
+    // Pre-seed cache so we also verify entering /admin does NOT clear badge to 0
+    apiMod.setApiCache("/admin/overview", {
+      open_escalations: 2,
+      unresolved_escalations: 2,
+      pending_approvals: 1,
+      stuck_downloads: 0,
+      active_streams: 0,
+      services: {},
+      disks: [],
+      arr_health: { radarr: [], sonarr: [] },
+    });
+
+    const adminHook = renderHook(
+      ({ enabled, section }) => layoutMod.useAdminAttentionCount(enabled, section),
+      { enabled: true, section: "admin" },
+    );
+    await flushMicrotasks();
+
+    assert.equal(adminHook.current, 3, "entering /admin must preserve cached attention count");
+    assert.equal(
+      fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
+      0,
+      "useAdminAttentionCount must trigger zero polling fetches while on /admin",
+    );
+
+    // Admin.tsx fetching api.adminOverview() still updates the badge via cache subscription
+    openEscalations = 0;
+    await apiMod.api.adminOverview({ force: true });
+    await flushMicrotasks();
+
+    assert.equal(adminHook.current, 1, "badge must update immediately from Admin.tsx cache writes");
+    assert.equal(
+      fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
+      1,
+      "only the explicit Admin.tsx fetch should have hit the network",
+    );
+
+    adminHook.unmount();
+  });
+
+  it("badge polling hooks reflect fresh tick N payloads with at most one render per stale-window poll tick", async () => {
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const scheduled = [];
+    let nextId = 1;
+    globalThis.setTimeout = (fn, delay) => {
+      const id = nextId++;
+      scheduled.push({ id, fn, delay, cleared: false });
+      return id;
+    };
+    globalThis.clearTimeout = (id) => {
+      const item = scheduled.find((t) => t.id === id);
+      if (item) item.cleared = true;
+    };
+
+    let unseenVal = 1;
+    let openEscalations = 2;
+    globalThis.fetch = async (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      if (url.endsWith("/subtitles/unseen")) {
+        return jsonResponse({ unseen: unseenVal });
+      }
+      if (url.endsWith("/admin/overview")) {
+        return jsonResponse({
+          open_escalations: openEscalations,
+          unresolved_escalations: openEscalations,
+          pending_approvals: 0,
+          stuck_downloads: 0,
+          active_streams: 0,
+          services: {},
+          disks: [],
+          arr_health: { radarr: [], sonarr: [] },
+        });
+      }
+      return jsonResponse({});
+    };
+
+    try {
+      const subHook = renderHook(
+        ({ signedIn, section }) => layoutMod.useUnseenSubtitles(signedIn, section),
+        { signedIn: true, section: "requests" },
+      );
+      const adminHook = renderHook(({ enabled }) => layoutMod.useAdminAttentionCount(enabled), {
+        enabled: true,
+      });
+
+      await flushMicrotasks();
+      assert.equal(subHook.current, 1);
+      assert.equal(adminHook.current, 2);
+
+      const subRendersBefore = subHook.renderCount;
+      const adminRendersBefore = adminHook.renderCount;
+
+      // Advance 60s into stale window for both (/subtitles/unseen SLOW 30s/180s, /admin/overview LIVE 4s/120s)
+      now += 60_000;
+      unseenVal = 4;
+      openEscalations = 5;
+
+      // Fire the scheduled 60s poll timers
+      const activePollTimers = scheduled.filter((t) => !t.cleared && t.delay === 60_000);
+      assert.equal(activePollTimers.length, 2, "both badge hooks should have a 60s timer scheduled");
+      for (const t of activePollTimers) {
+        t.cleared = true;
+        t.fn();
+      }
+      await flushMicrotasks();
+
+      assert.equal(subHook.current, 4, "useUnseenSubtitles must show fresh tick N count");
+      assert.equal(adminHook.current, 5, "useAdminAttentionCount must show fresh tick N count");
+      assert.equal(
+        subHook.renderCount - subRendersBefore,
+        1,
+        "useUnseenSubtitles must perform at most 1 render per poll tick",
+      );
+      assert.equal(
+        adminHook.renderCount - adminRendersBefore,
+        1,
+        "useAdminAttentionCount must perform at most 1 render per poll tick",
+      );
+
+      subHook.unmount();
+      adminHook.unmount();
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
+  });
+
   it("pauses useAdminAttentionCount polling on /admin, updates from cache writes, and resumes off /admin", async () => {
     let openEscalations = 2;
     let pendingApprovals = 3;
@@ -700,6 +1059,70 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
     assert.equal(adminHook.current, 6);
 
     adminHook.unmount();
+  });
+
+  it("uses 180s idle interval when attention count is 0 and 60s active interval when count > 0 off /admin", async () => {
+    const scheduledDelays = [];
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    let nextTimerId = 1;
+    globalThis.setTimeout = (_fn, delay) => {
+      scheduledDelays.push(delay);
+      return nextTimerId++;
+    };
+    globalThis.clearTimeout = () => {};
+
+    let openEscalations = 0;
+    globalThis.fetch = async (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      return jsonResponse({
+        open_escalations: openEscalations,
+        unresolved_escalations: openEscalations,
+        pending_approvals: 0,
+        stuck_downloads: 0,
+        active_streams: 0,
+        services: {},
+        disks: [],
+        arr_health: { radarr: [], sonarr: [] },
+      });
+    };
+
+    try {
+      const adminHook = renderHook(
+        ({ enabled, section }) => layoutMod.useAdminAttentionCount(enabled, section),
+        { enabled: true, section: "requests" },
+      );
+      await flushMicrotasks();
+
+      assert.equal(adminHook.current, 0);
+      assert.ok(
+        scheduledDelays.includes(180_000),
+        `expected 180_000ms idle poll interval when count === 0, saw ${JSON.stringify(scheduledDelays)}`,
+      );
+
+      // Attention item appears via cache update -> cadence tightens to 60_000ms
+      openEscalations = 2;
+      await apiMod.api.adminOverview({ force: true });
+      await flushMicrotasks();
+
+      assert.equal(adminHook.current, 2);
+      assert.ok(
+        scheduledDelays.includes(60_000),
+        `expected 60_000ms active poll interval when count > 0, saw ${JSON.stringify(scheduledDelays)}`,
+      );
+
+      // Navigating to /admin preserves count and issues no new poll fetch
+      const fetchesBeforeAdmin = fetchCalls.length;
+      adminHook.rerender({ enabled: true, section: "admin" });
+      await flushMicrotasks();
+      assert.equal(adminHook.current, 2, "navigating to /admin must not clear badge to 0");
+      assert.equal(fetchCalls.length, fetchesBeforeAdmin);
+
+      adminHook.unmount();
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
   });
 
   it("uses a 70s timeout for api.revertSharedMutation so slow Omnisub shifts do not abort early", async () => {

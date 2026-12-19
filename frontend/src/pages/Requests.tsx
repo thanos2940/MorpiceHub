@@ -1,6 +1,6 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { TFunction } from "i18next";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
 import { useAuth } from "../auth";
@@ -16,6 +16,7 @@ import {
   NetworkError,
   peekApiCache,
   subscribeApiCache,
+  type GetRequestOptions,
   type LeavingSoonItem,
   type RequestSearchCandidate,
   type SubtitleRequestItem,
@@ -27,6 +28,7 @@ import {
   BookmarkIcon,
   ChatIcon,
   CheckIcon,
+  ChevronDown,
   ChevronRight,
   ClockIcon,
   DiscordIcon,
@@ -52,7 +54,7 @@ import { Poster } from "../components/Poster";
 import { PullToRefresh } from "../components/PullToRefresh";
 import { RequestCardSkeleton, SearchRowsSkeleton } from "../components/Skeleton";
 import { ConfirmSheet, Sheet } from "../components/Sheet";
-import { StuckBanner, StuckReasonBlock } from "../components/StuckNotice";
+import { ContactOwnerActions, StuckBadge, StuckBanner, StuckReasonBlock } from "../components/StuckNotice";
 import { Toast, type ToastData, type ToastDiagnostic } from "../components/Toast";
 
 const POLL_INTERVAL = 10_000;
@@ -60,24 +62,60 @@ const IDLE_POLL_INTERVAL = 45_000;
 const KICKSTART_COOLDOWN_MS = 20_000;
 const POST_KICKSTART_FAST_POLL_MS = 30_000;
 const REQUESTS_PAGE_SIZE = 50;
+const REQUESTS_API_MAX_LIMIT = 200;
+
+export interface MyRequestsPageResponse {
+  requests: UserRequestItem[];
+  quota?: UserQuotaSummary | null;
+  has_more?: boolean;
+  degraded?: Record<string, string>;
+}
+
+function normalizeMediaKind(mediaType: string | null | undefined): string {
+  const lower = (mediaType ?? "").trim().toLowerCase();
+  if (lower === "series" || lower === "tv" || lower === "show") return "show";
+  if (lower === "movie" || lower === "film") return "movie";
+  return lower;
+}
+
+function requestIdentityKeys(item: UserRequestItem): string[] {
+  const keys: string[] = [];
+  const kind = normalizeMediaKind(item.media_type);
+  const normTitle = normalizeTitleKey(item.title);
+  if (normTitle) {
+    keys.push(`title:${kind}:${normTitle}`);
+  }
+  if (item.tmdb_id != null) {
+    keys.push(`tmdb:${kind}:${item.tmdb_id}`);
+  }
+  if (item.tvdb_id != null) {
+    keys.push(`tvdb:${kind}:${item.tvdb_id}`);
+  }
+  return keys;
+}
 
 export function mergeRequestPages(
   firstPage: UserRequestItem[],
   olderItems: UserRequestItem[],
 ): UserRequestItem[] {
   if (olderItems.length === 0) return firstPage;
-  const seen = new Set<string>();
+  const seenIds = new Set<string>();
+  const seenIdentities = new Set<string>();
   const merged: UserRequestItem[] = [];
-  for (const item of firstPage) {
-    if (seen.has(item.id)) continue;
-    seen.add(item.id);
-    merged.push(item);
-  }
-  for (const item of olderItems) {
-    if (seen.has(item.id)) continue;
-    seen.add(item.id);
-    merged.push(item);
-  }
+  const append = (list: UserRequestItem[]) => {
+    for (const item of list) {
+      if (seenIds.has(item.id)) continue;
+      const identityKeys = requestIdentityKeys(item);
+      if (identityKeys.some((k) => seenIdentities.has(k))) continue;
+      seenIds.add(item.id);
+      for (const k of identityKeys) {
+        seenIdentities.add(k);
+      }
+      merged.push(item);
+    }
+  };
+  append(firstPage);
+  append(olderItems);
   return merged;
 }
 
@@ -114,6 +152,86 @@ export function resolveRequestMutationError(
   return {
     message: fallback,
     diagnostic: undefined,
+  };
+}
+
+export async function fetchRequestsWindow(
+  targetLimit: number,
+  options:
+    | { force?: boolean; signal?: AbortSignal; revalidate?: GetRequestOptions["revalidate"] }
+    | undefined,
+  fetchPage: (
+    opts?: {
+      force?: boolean;
+      signal?: AbortSignal;
+      revalidate?: GetRequestOptions["revalidate"];
+      limit?: number;
+      offset?: number;
+    },
+  ) => Promise<MyRequestsPageResponse>,
+): Promise<MyRequestsPageResponse> {
+  const force = options?.force === true;
+  const signal = options?.signal;
+  const revalidate = options?.revalidate;
+  const effectiveTarget = Math.max(REQUESTS_PAGE_SIZE, targetLimit);
+
+  if (effectiveTarget <= REQUESTS_PAGE_SIZE) {
+    return fetchPage(
+      force || signal || revalidate
+        ? {
+            ...(force ? { force: true } : {}),
+            ...(signal ? { signal } : {}),
+            ...(revalidate ? { revalidate } : {}),
+          }
+        : undefined,
+    );
+  }
+
+  if (effectiveTarget <= REQUESTS_API_MAX_LIMIT) {
+    return fetchPage({
+      limit: effectiveTarget,
+      offset: 0,
+      ...(force ? { force: true } : {}),
+      ...(signal ? { signal } : {}),
+      ...(revalidate ? { revalidate } : {}),
+    });
+  }
+
+  let mergedRequests: UserRequestItem[] = [];
+  let quota: UserQuotaSummary | null | undefined;
+  let degraded: Record<string, string> = {};
+  let hasMore = false;
+  let offset = 0;
+
+  while (offset < effectiveTarget) {
+    if (signal?.aborted) break;
+    const chunkLimit = Math.min(REQUESTS_API_MAX_LIMIT, effectiveTarget - offset);
+    const page = await fetchPage({
+      limit: chunkLimit,
+      offset,
+      ...(force ? { force: true } : {}),
+      ...(signal ? { signal } : {}),
+      ...(revalidate ? { revalidate } : {}),
+    });
+    if (offset === 0) {
+      mergedRequests = page.requests;
+      quota = page.quota;
+    } else {
+      mergedRequests = mergeRequestPages(mergedRequests, page.requests);
+    }
+    if (page.degraded) {
+      degraded = { ...degraded, ...page.degraded };
+    }
+    hasMore = Boolean(page.has_more);
+    if (!hasMore || page.requests.length === 0) break;
+    offset += chunkLimit;
+  }
+
+  return {
+    requests: mergedRequests,
+    quota: quota ?? null,
+    has_more: hasMore,
+    degraded,
   };
 }
 
@@ -230,6 +348,46 @@ export function canKickstart(item: UserRequestItem): boolean {
   return false;
 }
 
+export function formatDegradedServices(
+  map: Record<string, string>,
+  isAdmin: boolean,
+  t: TFunction,
+): string {
+  if (isAdmin) {
+    const adminLabels: Record<string, string> = {
+      qbittorrent: "qBittorrent",
+      radarr: "Radarr",
+      sonarr: "Sonarr",
+      pulsarr: "Pulsarr",
+      plex: "Plex",
+      plex_discover: "Plex Discover",
+      maintainerr: "Maintainerr",
+      downloads: "Downloads",
+      availability: "Library",
+    };
+    return Object.keys(map)
+      .map((k) => adminLabels[k.toLowerCase()] ?? (k.charAt(0).toUpperCase() + k.slice(1)))
+      .join(", ");
+  }
+
+  const userLabels: Record<string, string> = {
+    qbittorrent: t("requests.degradedServices.downloads"),
+    downloads: t("requests.degradedServices.downloads"),
+    radarr: t("requests.degradedServices.movies"),
+    sonarr: t("requests.degradedServices.shows"),
+    pulsarr: t("requests.degradedServices.requests"),
+    plex: t("requests.degradedServices.library"),
+    availability: t("requests.degradedServices.library"),
+    plex_discover: t("requests.degradedServices.search"),
+    maintainerr: t("requests.degradedServices.cleanup"),
+  };
+
+  const labels = Object.keys(map).map(
+    (k) => userLabels[k.toLowerCase()] ?? t("requests.degradedServices.fallback"),
+  );
+  return Array.from(new Set(labels)).join(", ");
+}
+
 export default function RequestsPage() {
   const { t, i18n } = useTranslation();
   const { user } = useAuth();
@@ -261,8 +419,8 @@ export default function RequestsPage() {
   const [hasMore, setHasMore] = useState<boolean>(() => Boolean(cachedRequests?.has_more));
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState(false);
-  const olderRequestsRef = useRef<UserRequestItem[]>([]);
-  const nextOffsetRef = useRef<number>(REQUESTS_PAGE_SIZE);
+  const loadedLimitRef = useRef<number>(REQUESTS_PAGE_SIZE);
+  const requestsSeqRef = useRef<number>(0);
   const [loading, setLoading] = useState(() => !cachedRequests);
   const [refreshing, setRefreshing] = useState(false);
   const [activeTab, setActiveTab] = useState<TabKey>(() => {
@@ -375,6 +533,8 @@ export default function RequestsPage() {
     () => cachedSubtitles?.requests ?? [],
   );
 
+  const lastRequestsPayloadRef = useRef<unknown>(cachedRequests ?? null);
+
   useEffect(() => {
     const unsubReq = subscribeApiCache<{
       requests: UserRequestItem[];
@@ -382,14 +542,18 @@ export default function RequestsPage() {
       degraded?: Record<string, string>;
       has_more?: boolean;
     }>("/requests/me", (data) => {
-      if (!data) return;
-      setRequests(mergeRequestPages(data.requests, olderRequestsRef.current));
+      if (!data) {
+        lastRequestsPayloadRef.current = null;
+        return;
+      }
+      lastRequestsPayloadRef.current = data;
       setQuota(data.quota ?? null);
       setRequestsDegraded(data.degraded ?? {});
-      if (olderRequestsRef.current.length === 0) {
+      if (loadedLimitRef.current <= REQUESTS_PAGE_SIZE) {
+        setRequests(data.requests);
         setHasMore(Boolean(data.has_more));
-        nextOffsetRef.current = REQUESTS_PAGE_SIZE;
       }
+      setLoadFailed(false);
       setLoading(false);
     });
     const unsubLeaving = subscribeApiCache<{
@@ -459,24 +623,33 @@ export default function RequestsPage() {
   const fetchMyRequests = useCallback(async (forceOrSignal?: boolean | AbortSignal) => {
     const force = forceOrSignal === true;
     const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
+    const seq = ++requestsSeqRef.current;
     try {
-      const res = await api.myRequests(force || signal ? { force, signal } : undefined);
-      if (signal?.aborted) return;
-      setRequests(mergeRequestPages(res.requests, olderRequestsRef.current));
+      const res = await fetchRequestsWindow(
+        loadedLimitRef.current,
+        force
+          ? { force: true }
+          : signal
+            ? { signal, revalidate: "await" }
+            : undefined,
+        (opts) => api.myRequests(opts),
+      );
+      if (signal?.aborted || seq !== requestsSeqRef.current) return;
+      if (lastRequestsPayloadRef.current === res) return;
+      lastRequestsPayloadRef.current = res;
+      setRequests(res.requests);
       setQuota(res.quota ?? null);
       setRequestsDegraded(res.degraded ?? {});
-      if (olderRequestsRef.current.length === 0) {
-        setHasMore(Boolean(res.has_more));
-        nextOffsetRef.current = REQUESTS_PAGE_SIZE;
-      }
+      setHasMore(Boolean(res.has_more));
       setLoadFailed(false);
     } catch (err) {
-      if (isAbortError(err)) return;
+      if (isAbortError(err) || seq !== requestsSeqRef.current) return;
+      lastRequestsPayloadRef.current = null;
       console.warn("Could not fetch user requests:", err);
       // Otherwise a failed load looks exactly like "you have no requests".
       setLoadFailed(true);
     } finally {
-      if (!signal?.aborted) setLoading(false);
+      if (!signal?.aborted && seq === requestsSeqRef.current) setLoading(false);
     }
   }, []);
 
@@ -484,13 +657,17 @@ export default function RequestsPage() {
     if (loadingMore || !hasMore) return;
     setLoadingMore(true);
     setLoadMoreError(false);
-    const offset = nextOffsetRef.current;
+    const nextLimit = loadedLimitRef.current + REQUESTS_PAGE_SIZE;
+    const seq = ++requestsSeqRef.current;
     try {
-      const res = await api.myRequests({ limit: REQUESTS_PAGE_SIZE, offset });
-      const nextOlder = mergeRequestPages(olderRequestsRef.current, res.requests);
-      olderRequestsRef.current = nextOlder;
-      nextOffsetRef.current = offset + REQUESTS_PAGE_SIZE;
-      setRequests((prev) => mergeRequestPages(prev, res.requests));
+      const res = await fetchRequestsWindow(nextLimit, undefined, (opts) =>
+        api.myRequests(opts),
+      );
+      if (seq !== requestsSeqRef.current) return;
+      loadedLimitRef.current = nextLimit;
+      setRequests(res.requests);
+      setQuota(res.quota ?? null);
+      setRequestsDegraded(res.degraded ?? {});
       setHasMore(Boolean(res.has_more));
     } catch (err) {
       if (isAbortError(err)) return;
@@ -883,9 +1060,10 @@ export default function RequestsPage() {
         message: cancelledTitle,
       });
       void fetchMyRequests();
-    } catch (err) {
+    } catch (err: unknown) {
       console.error("Cancel request failed:", err);
-      setCancelError(t("requests.failedToCancel"));
+      const { message } = resolveRequestMutationError(err, t, t("requests.failedToCancel"));
+      setCancelError(message);
     } finally {
       setCancelling(false);
     }
@@ -906,7 +1084,6 @@ export default function RequestsPage() {
         setQuota(res.quota ?? null);
       }
       const wlId = `wl-${payload.ratingKey}`;
-      olderRequestsRef.current = olderRequestsRef.current.filter((r) => r.id !== wlId);
       setRequests((prev) => prev.filter((r) => r.id !== wlId));
       void fetchMyRequests();
     },
@@ -978,7 +1155,7 @@ export default function RequestsPage() {
         type: "info",
         title: t("requests.watchlistRemovedTitle"),
         message: t("requests.watchlistRemovedToast", { title: item.title }),
-        durationMs: 5000,
+        durationMs: 10000,
         undoLabel: t("common.undo"),
         onUndo: () => undoWatchlistRemove(ratingKey),
       });
@@ -1152,25 +1329,9 @@ export default function RequestsPage() {
           titles: stuckRequests.map((r) => r.title).join(", "),
         });
 
-  const formatDegradedServices = (map: Record<string, string>) => {
-    const labels: Record<string, string> = {
-      qbittorrent: "qBittorrent",
-      radarr: "Radarr",
-      sonarr: "Sonarr",
-      pulsarr: "Pulsarr",
-      plex: "Plex",
-      plex_discover: "Plex Discover",
-      maintainerr: "Maintainerr",
-      downloads: "Downloads",
-      availability: "Library",
-    };
-    return Object.keys(map)
-      .map((k) => labels[k.toLowerCase()] ?? (k.charAt(0).toUpperCase() + k.slice(1)))
-      .join(", ");
-  };
   const hasRequestsDegraded = Object.keys(requestsDegraded).length > 0;
   const hasLeavingDegraded = Object.keys(leavingDegraded).length > 0;
-  const requestsDegradedServices = formatDegradedServices(requestsDegraded);
+  const requestsDegradedServices = formatDegradedServices(requestsDegraded, isAdmin, t);
 
   const tabs: { key: TabKey; label: string; count: number; live?: boolean }[] = [
     { key: "all", label: t("requests.tabs.all"), count: visibleRequests.length },
@@ -1192,11 +1353,12 @@ export default function RequestsPage() {
   ];
 
   const searchActive = query.trim().length > 0;
+  const canLoadOlderInTab = hasMore && activeTab !== "watchlist" && activeTab !== "leaving";
 
   // An empty account has nothing to filter; the pills would only be noise.
   const showFilters =
     !loading &&
-    (requests.length > 0 ||
+    (visibleRequests.length > 0 ||
       watchlistHeldItems.length > 0 ||
       (leavingConfigured && (leavingItems.length > 0 || hasLeavingDegraded)) ||
       activeTab !== "all");
@@ -1456,9 +1618,27 @@ export default function RequestsPage() {
               </ScrollFadeStrip>
             )}
 
-            <div className="mt-5">
+            <div className="mt-4 sm:mt-5">
+              {activeTab !== "leaving" && (
+                <MobileRequestsAlertStrip
+                  quota={quota}
+                  showQuota={hasQuotaLimits && Boolean(quota)}
+                  stuckCount={stuckRequests.length}
+                  stuckSummary={stuckSummary}
+                  showStuck={
+                    !loading &&
+                    filteredRequests.length > 0 &&
+                    activeTab !== "completed" &&
+                    activeTab !== "watchlist" &&
+                    stuckRequests.length > 0
+                  }
+                  lang={lang}
+                />
+              )}
               {activeTab !== "leaving" && hasQuotaLimits && quota && (
-                <QuotaMeterBanner quota={quota} lang={lang} />
+                <div className="hidden sm:block">
+                  <QuotaMeterBanner quota={quota} lang={lang} />
+                </div>
               )}
               {activeTab === "leaving" ? (
                 leavingLoading && leavingItems.length === 0 ? (
@@ -1550,7 +1730,9 @@ export default function RequestsPage() {
                   {filteredRequests.length > 0 ? (
                     <>
                       {activeTab !== "completed" && activeTab !== "watchlist" && (
-                        <StuckBanner count={stuckRequests.length} summary={stuckSummary} />
+                        <div className="hidden sm:block">
+                          <StuckBanner count={stuckRequests.length} summary={stuckSummary} />
+                        </div>
                       )}
                       {activeTab === "watchlist" && (
                         <p className="mb-3 text-subhead text-label-2">{t("requests.watchlistTabBlurb")}</p>
@@ -1584,7 +1766,7 @@ export default function RequestsPage() {
                           );
                         })}
                       </div>
-                      {hasMore && activeTab !== "watchlist" && (
+                      {canLoadOlderInTab && (
                         <div className="mt-4 flex flex-col items-center gap-2">
                           {loadMoreError && (
                             <p className="text-footnote text-tint-amber">{t("requests.loadOlderFailed")}</p>
@@ -1641,20 +1823,63 @@ export default function RequestsPage() {
                                   : t("requests.emptyCompleted")
                       }
                       blurb={
-                        activeTab === "all"
-                          ? t("requests.emptyAllBlurb")
-                          : activeTab === "downloading"
-                            ? t("requests.emptyDownloadingBlurb")
-                            : activeTab === "queued"
-                              ? t("requests.emptyQueuedBlurb")
-                              : activeTab === "watchlist"
-                                ? t("requests.emptyWatchlistBlurb")
-                                : activeTab === "stuck"
-                                  ? t("requests.emptyStuckBlurb")
-                                  : t("requests.emptyCompletedBlurb")
+                        canLoadOlderInTab && activeTab !== "all"
+                          ? t("requests.emptyFilteredHasMoreBlurb")
+                          : activeTab === "all"
+                            ? t("requests.emptyAllBlurb")
+                            : activeTab === "downloading"
+                              ? t("requests.emptyDownloadingBlurb")
+                              : activeTab === "queued"
+                                ? t("requests.emptyQueuedBlurb")
+                                : activeTab === "watchlist"
+                                  ? t("requests.emptyWatchlistBlurb")
+                                  : activeTab === "stuck"
+                                    ? t("requests.emptyStuckBlurb")
+                                    : t("requests.emptyCompletedBlurb")
                       }
                       action={
-                        activeTab !== "all" ? (
+                        canLoadOlderInTab ? (
+                          <div className="flex flex-col items-center gap-2.5">
+                            {loadMoreError && (
+                              <p className="text-footnote text-tint-amber">{t("requests.loadOlderFailed")}</p>
+                            )}
+                            <div className="flex flex-wrap items-center justify-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => void handleLoadOlder()}
+                                disabled={loadingMore}
+                                className="btn btn-filled min-w-[200px]"
+                              >
+                                {loadingMore ? (
+                                  <span className="inline-flex items-center gap-2">
+                                    <Spinner className="h-4 w-4" />
+                                    {t("requests.loadingOlder")}
+                                  </span>
+                                ) : (
+                                  t("requests.loadOlder")
+                                )}
+                              </button>
+                              {activeTab !== "all" ? (
+                                <button
+                                  type="button"
+                                  onClick={() => selectTab("all")}
+                                  className="btn btn-gray"
+                                >
+                                  {t("requests.tabs.all")}
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => searchInputRef.current?.focus()}
+                                  className="btn btn-gray"
+                                >
+                                  <SearchIcon className="h-[18px] w-[18px]" />
+                                  <span>{t("requests.searchBtn")}</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        ) : activeTab !== "all" ? (
                           <button
                             type="button"
                             onClick={() => selectTab("all")}
@@ -2263,12 +2488,53 @@ function formatQuotaResetDate(raw: string | null | undefined, lang: "el" | "en")
   });
 }
 
-function QuotaMeterBanner({
+function formatQuotaCompactSummary(
+  quota: UserQuotaSummary,
+  t: TFunction,
+): string | null {
+  const hasMovie = Boolean(quota.movie && quota.movie.limit != null && quota.movie.limit > 0);
+  const hasShow = Boolean(quota.show && quota.show.limit != null && quota.show.limit > 0);
+  if (hasMovie && hasShow && quota.movie && quota.show) {
+    return t("requests.mobileAlert.quotaCompactPair", {
+      mUsed: quota.movie.used,
+      mLimit: quota.movie.limit,
+      sUsed: quota.show.used,
+      sLimit: quota.show.limit,
+    });
+  }
+  if (hasMovie && quota.movie) {
+    return t("requests.quotaBannerMovies", {
+      used: quota.movie.used,
+      limit: quota.movie.limit,
+    });
+  }
+  if (hasShow && quota.show) {
+    return t("requests.quotaBannerShows", {
+      used: quota.show.used,
+      limit: quota.show.limit,
+    });
+  }
+  const watchlistCap = quota.movie?.watchlist_cap ?? quota.show?.watchlist_cap ?? null;
+  const watchlistUsage = quota.movie?.watchlist_usage ?? quota.show?.watchlist_usage ?? null;
+  if (watchlistCap != null && watchlistCap > 0 && watchlistUsage != null) {
+    return t("chat.widgets.watchlistCapCount", {
+      used: watchlistUsage,
+      limit: watchlistCap,
+    });
+  }
+  return null;
+}
+
+function QuotaMeterDetails({
   quota,
   lang,
+  hideTitle = false,
+  headingAs = "p",
 }: {
   quota: UserQuotaSummary;
   lang: "el" | "en";
+  hideTitle?: boolean;
+  headingAs?: "h2" | "p";
 }) {
   const { t } = useTranslation();
   const rawReset = quota.movie?.reset_date || quota.show?.reset_date;
@@ -2284,6 +2550,303 @@ function QuotaMeterBanner({
 
   const hasMovieBar = Boolean(quota.movie && quota.movie.limit != null && quota.movie.limit > 0);
   const hasShowBar = Boolean(quota.show && quota.show.limit != null && quota.show.limit > 0);
+  const HeadingTag = headingAs;
+
+  return (
+    <div className="min-w-0 flex-1">
+      {(!hideTitle || (watchlistCap != null && watchlistCap > 0 && watchlistUsage != null) || resetDate) && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {!hideTitle && (
+            <HeadingTag
+              className={
+                exceeded
+                  ? "text-body font-semibold text-label"
+                  : "text-subhead font-semibold text-label"
+              }
+            >
+              {exceeded ? t("requests.quotaBannerTitle") : t("requests.quotaMeterTitle")}
+            </HeadingTag>
+          )}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {watchlistCap != null && watchlistCap > 0 && watchlistUsage != null && (
+              <span
+                className={`tag tabular-nums ${
+                  watchlistUsage >= watchlistCap ? "tag-amber" : "tag-gray"
+                }`}
+              >
+                {t("chat.widgets.watchlistCapCount", {
+                  used: watchlistUsage,
+                  limit: watchlistCap,
+                })}
+              </span>
+            )}
+            {resetDate && (
+              <span className="tag tag-gray">
+                {t("requests.quotaBannerReset", { date: resetDate })}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
+      {exceeded && (
+        <p className="mt-1 text-subhead text-label-2">{t("requests.quotaBannerBody")}</p>
+      )}
+
+      {(hasMovieBar || hasShowBar) && (
+        <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          {hasMovieBar && quota.movie && quota.movie.limit != null && (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-caption text-label-2 tabular-nums">
+                <span>{t("chat.widgets.moviesQuota")}</span>
+                <span>
+                  {quota.movie.used}/{quota.movie.limit}
+                </span>
+              </div>
+              <progress
+                className={`hub-progress ${
+                  quota.movie.exceeded || quota.movie.watchlist_cap_exceeded
+                    ? "hub-progress-danger"
+                    : quota.movie.used / quota.movie.limit >= 0.8
+                      ? "hub-progress-warn"
+                      : "hub-progress-ok"
+                }`}
+                value={Math.min(quota.movie.used, quota.movie.limit)}
+                max={quota.movie.limit}
+                aria-label={t("requests.quotaBannerMovies", {
+                  used: quota.movie.used,
+                  limit: quota.movie.limit,
+                })}
+              />
+            </div>
+          )}
+          {hasShowBar && quota.show && quota.show.limit != null && (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-caption text-label-2 tabular-nums">
+                <span>{t("chat.widgets.showsQuota")}</span>
+                <span>
+                  {quota.show.used}/{quota.show.limit}
+                </span>
+              </div>
+              <progress
+                className={`hub-progress ${
+                  quota.show.exceeded || quota.show.watchlist_cap_exceeded
+                    ? "hub-progress-danger"
+                    : quota.show.used / quota.show.limit >= 0.8
+                      ? "hub-progress-warn"
+                      : "hub-progress-ok"
+                }`}
+                value={Math.min(quota.show.used, quota.show.limit)}
+                max={quota.show.limit}
+                aria-label={t("requests.quotaBannerShows", {
+                  used: quota.show.used,
+                  limit: quota.show.limit,
+                })}
+              />
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function MobileRequestsAlertStrip({
+  quota,
+  showQuota,
+  stuckCount,
+  stuckSummary,
+  showStuck,
+  lang,
+  initialExpanded = false,
+}: {
+  quota: UserQuotaSummary | null;
+  showQuota: boolean;
+  stuckCount: number;
+  stuckSummary: string;
+  showStuck: boolean;
+  lang: "el" | "en";
+  initialExpanded?: boolean;
+}) {
+  const { t } = useTranslation();
+  const { owner_name: owner, discord_invite_url: discordInvite } = useAppConfig();
+  const [expanded, setExpanded] = useState(initialExpanded);
+  const panelId = useId();
+
+  const hasQuota = showQuota && Boolean(quota);
+  const hasStuck = showStuck && stuckCount > 0;
+
+  if (!hasStuck && !hasQuota) return null;
+
+  // Stuck downloads always take priority on mobile because they need an owner report.
+  if (hasStuck) {
+    const hasSecondaryDiscord = Boolean(discordInvite);
+    const hasDisclosure = hasQuota || hasSecondaryDiscord;
+    const quotaTitle = quota?.any_exceeded
+      ? t("requests.quotaBannerTitle")
+      : t("requests.quotaMeterTitle");
+    const quotaCompact = quota ? formatQuotaCompactSummary(quota, t) : null;
+    const secondarySummary = quotaCompact ? `${quotaTitle} (${quotaCompact})` : quotaTitle;
+    const disclosureLabel = hasQuota
+      ? t("requests.mobileAlert.secondaryNotice", {
+          count: 1,
+          summary: secondarySummary,
+        })
+      : t("requests.mobileAlert.moreContactOptions", { owner });
+
+    return (
+      <section
+        aria-label={t("requests.mobileAlert.regionLabel")}
+        className="mb-4 overflow-hidden rounded-card bg-surface ring-1 ring-inset ring-warning/25 animate-fade-down sm:hidden"
+      >
+        <div className="space-y-3 p-3.5">
+          <div className="flex items-start gap-3">
+            <span className="icon-tile tile-amber">
+              <AlertIcon className="h-[18px] w-[18px] [stroke-width:2]" />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <h2 className="text-subhead font-semibold leading-snug text-label">
+                  {t("status.stuck.bannerTitle", { count: stuckCount })}
+                </h2>
+                <StuckBadge className="shrink-0" />
+              </div>
+              <p
+                className={`mt-0.5 text-footnote leading-snug text-label-2 ${
+                  expanded ? "" : "line-clamp-1"
+                }`}
+              >
+                {t("status.stuck.bannerBlurb", { owner })}
+              </p>
+            </div>
+          </div>
+          <ContactOwnerActions summary={stuckSummary} compact mode="primary" />
+        </div>
+
+        {hasDisclosure && (
+          <div className="border-t border-sep">
+            <button
+              type="button"
+              aria-expanded={expanded}
+              aria-controls={panelId}
+              onClick={() => setExpanded((v) => !v)}
+              className="flex min-h-[44px] w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left transition-colors hover:bg-fill focus-visible:outline-offset-[-2px]"
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <span
+                  aria-hidden="true"
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                    quota?.any_exceeded ? "bg-warning" : "bg-accent"
+                  }`}
+                />
+                <span className="truncate text-caption font-medium text-label-2">
+                  {disclosureLabel}
+                </span>
+              </span>
+              <ChevronDown
+                className={`h-4 w-4 shrink-0 text-label-3 transition-transform duration-300 ease-spring ${
+                  expanded ? "rotate-180" : ""
+                }`}
+              />
+            </button>
+
+            <div
+              id={panelId}
+              aria-hidden={!expanded}
+              className={`grid transition-[grid-template-rows,opacity] duration-300 ease-spring ${
+                expanded ? "grid-rows-[1fr] opacity-100" : "invisible grid-rows-[0fr] opacity-0"
+              }`}
+            >
+              <div className="overflow-hidden">
+                <div className="space-y-3 border-t border-sep px-3.5 pb-3.5 pt-3">
+                  {hasSecondaryDiscord && (
+                    <ContactOwnerActions summary={stuckSummary} compact mode="secondary" />
+                  )}
+                  {hasQuota && quota && <QuotaMeterDetails quota={quota} lang={lang} />}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+    );
+  }
+
+  // Quota-only compact collapsible strip on mobile.
+  if (!quota) return null;
+  const exceeded = Boolean(quota.any_exceeded);
+  const compactCounts = formatQuotaCompactSummary(quota, t);
+  const quotaTitle = exceeded ? t("requests.quotaBannerTitle") : t("requests.quotaMeterTitle");
+
+  return (
+    <section
+      aria-label={quotaTitle}
+      className={`mb-4 overflow-hidden rounded-card bg-surface animate-fade-down sm:hidden ${
+        exceeded ? "ring-1 ring-inset ring-warning/25" : ""
+      }`}
+    >
+      <button
+        type="button"
+        aria-expanded={expanded}
+        aria-controls={panelId}
+        onClick={() => setExpanded((v) => !v)}
+        className="flex min-h-[44px] w-full items-center justify-between gap-2.5 px-3.5 py-2.5 text-left transition-colors hover:bg-fill focus-visible:outline-offset-[-2px]"
+      >
+        <span className="flex min-w-0 flex-1 items-center gap-2.5">
+          {exceeded && (
+            <span className="icon-tile tile-amber shrink-0">
+              <AlertIcon className="h-[18px] w-[18px] [stroke-width:2]" />
+            </span>
+          )}
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-subhead font-semibold text-label">
+              {quotaTitle}
+            </span>
+            {compactCounts && (
+              <span className="block truncate text-caption text-label-2 tabular-nums">
+                {compactCounts}
+              </span>
+            )}
+          </span>
+        </span>
+        <span className="flex shrink-0 items-center gap-1.5">
+          {exceeded && (
+            <span className="tag tag-amber">{t("requests.mobileAlert.quotaExceededTag")}</span>
+          )}
+          <ChevronDown
+            className={`h-4 w-4 text-label-3 transition-transform duration-300 ease-spring ${
+              expanded ? "rotate-180" : ""
+            }`}
+          />
+        </span>
+      </button>
+
+      <div
+        id={panelId}
+        aria-hidden={!expanded}
+        className={`grid transition-[grid-template-rows,opacity] duration-300 ease-spring ${
+          expanded ? "grid-rows-[1fr] opacity-100" : "invisible grid-rows-[0fr] opacity-0"
+        }`}
+      >
+        <div className="overflow-hidden">
+          <div className="border-t border-sep px-3.5 pb-3.5 pt-3">
+            <QuotaMeterDetails quota={quota} lang={lang} hideTitle />
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function QuotaMeterBanner({
+  quota,
+  lang,
+}: {
+  quota: UserQuotaSummary;
+  lang: "el" | "en";
+}) {
+  const { t } = useTranslation();
+  const exceeded = Boolean(quota.any_exceeded);
 
   return (
     <section
@@ -2300,91 +2863,7 @@ function QuotaMeterBanner({
             <AlertIcon className="h-[18px] w-[18px] [stroke-width:2]" />
           </span>
         )}
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className={exceeded ? "text-body font-semibold text-label" : "text-subhead font-semibold text-label"}>
-              {exceeded ? t("requests.quotaBannerTitle") : t("requests.quotaMeterTitle")}
-            </h2>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {watchlistCap != null && watchlistCap > 0 && watchlistUsage != null && (
-                <span
-                  className={`tag tabular-nums ${
-                    watchlistUsage >= watchlistCap ? "tag-amber" : "tag-gray"
-                  }`}
-                >
-                  {t("chat.widgets.watchlistCapCount", {
-                    used: watchlistUsage,
-                    limit: watchlistCap,
-                  })}
-                </span>
-              )}
-              {resetDate && (
-                <span className="tag tag-gray">
-                  {t("requests.quotaBannerReset", { date: resetDate })}
-                </span>
-              )}
-            </div>
-          </div>
-
-          {exceeded && (
-            <p className="mt-1 text-subhead text-label-2">{t("requests.quotaBannerBody")}</p>
-          )}
-
-          {(hasMovieBar || hasShowBar) && (
-            <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              {hasMovieBar && quota.movie && quota.movie.limit != null && (
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between text-caption text-label-2 tabular-nums">
-                    <span>{t("chat.widgets.moviesQuota")}</span>
-                    <span>
-                      {quota.movie.used}/{quota.movie.limit}
-                    </span>
-                  </div>
-                  <progress
-                    className={`hub-progress ${
-                      quota.movie.exceeded || quota.movie.watchlist_cap_exceeded
-                        ? "hub-progress-danger"
-                        : quota.movie.used / quota.movie.limit >= 0.8
-                          ? "hub-progress-warn"
-                          : "hub-progress-ok"
-                    }`}
-                    value={Math.min(quota.movie.used, quota.movie.limit)}
-                    max={quota.movie.limit}
-                    aria-label={t("requests.quotaBannerMovies", {
-                      used: quota.movie.used,
-                      limit: quota.movie.limit,
-                    })}
-                  />
-                </div>
-              )}
-              {hasShowBar && quota.show && quota.show.limit != null && (
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between text-caption text-label-2 tabular-nums">
-                    <span>{t("chat.widgets.showsQuota")}</span>
-                    <span>
-                      {quota.show.used}/{quota.show.limit}
-                    </span>
-                  </div>
-                  <progress
-                    className={`hub-progress ${
-                      quota.show.exceeded || quota.show.watchlist_cap_exceeded
-                        ? "hub-progress-danger"
-                        : quota.show.used / quota.show.limit >= 0.8
-                          ? "hub-progress-warn"
-                          : "hub-progress-ok"
-                    }`}
-                    value={Math.min(quota.show.used, quota.show.limit)}
-                    max={quota.show.limit}
-                    aria-label={t("requests.quotaBannerShows", {
-                      used: quota.show.used,
-                      limit: quota.show.limit,
-                    })}
-                  />
-                </div>
-              )}
-            </div>
-          )}
-        </div>
+        <QuotaMeterDetails quota={quota} lang={lang} headingAs="h2" />
       </div>
     </section>
   );

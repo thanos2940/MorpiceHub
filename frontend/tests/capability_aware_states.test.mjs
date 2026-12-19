@@ -23,7 +23,7 @@ test("Subtitles.tsx unifies unconfigured empty state with role-aware actions and
   assert.match(subtitlesTsx, /t\("subtitles\.unconfiguredTitle"\)/);
   assert.match(subtitlesTsx, /t\("subtitles\.unconfiguredAdminBlurb"\)/);
   assert.match(subtitlesTsx, /t\("subtitles\.unconfiguredMemberBlurb"\)/);
-  assert.match(subtitlesTsx, /to="\/admin"/);
+  assert.match(subtitlesTsx, /to="\/admin\?tab=integrations"/);
   assert.match(subtitlesTsx, /to="\/"/);
   assert.match(subtitlesTsx, /t\("subtitles\.reportTitle", \{ owner \}\)/);
   assert.match(subtitlesTsx, /t\("subtitles\.reportSend"\)/);

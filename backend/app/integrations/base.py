@@ -681,7 +681,7 @@ class ServiceClient:
                 "status_code": None,
                 "error": None,
                 "error_code": None,
-                "checked_at": checked_at,
+                "checked_at": None,
                 "circuit_breaker": self.breaker.snapshot(),
             }
 
