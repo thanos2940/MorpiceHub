@@ -731,6 +731,8 @@ async def get_my_playback_history(ctx: ToolContext, limit: int = 8) -> dict:
             _fetch_fallback_checkup(),
             return_exceptions=True,
         )
+        if isinstance(history_res, ServiceMaintenanceError):
+            raise history_res
         if isinstance(history_res, IntegrationError):
             log.warning("get_my_playback_history failed: %s", history_res)
             return {
@@ -745,6 +747,8 @@ async def get_my_playback_history(ctx: ToolContext, limit: int = 8) -> dict:
         checkup_issue = cache_get(tautulli_uid)
         try:
             rows = await _fetch_tautulli_user_history(tautulli_uid, length=safe_limit)
+        except ServiceMaintenanceError:
+            raise
         except IntegrationError as exc:
             log.warning("get_my_playback_history failed: %s", exc)
             return {
@@ -757,6 +761,8 @@ async def get_my_playback_history(ctx: ToolContext, limit: int = 8) -> dict:
                 tautulli_uid,
                 length=max(safe_limit, 10),
             )
+        except ServiceMaintenanceError:
+            raise
         except IntegrationError as exc:
             log.warning("get_my_playback_history failed: %s", exc)
             return {
@@ -1657,15 +1663,33 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
         missing_title_fallback=None,
     )
 
+    el = ctx.locale == "el"
     degraded = calendar["degraded"]
+    maintenance_by_service = calendar.get("maintenance_errors") or {}
+    requested_configured_count = int(calendar.get("requested_configured_count") or 0)
     errors: list[str] = []
     partial_sources: list[str] = []
-    for svc_key, label, source_code in (
-        ("plex", "Plex", "plex"),
-        ("radarr", "movies calendar", "radarr_calendar"),
-        ("sonarr", "series calendar", "sonarr_calendar"),
+    maintenance_errors: list[ServiceMaintenanceError] = []
+    maintenance_labels: list[str] = []
+    for svc_key, label, maint_label, source_code in (
+        ("plex", "Plex", "το Plex" if el else "Plex", "plex"),
+        (
+            "radarr",
+            "movies calendar",
+            "το ημερολόγιο ταινιών" if el else "movies calendar",
+            "radarr_calendar",
+        ),
+        (
+            "sonarr",
+            "series calendar",
+            "το ημερολόγιο σειρών" if el else "series calendar",
+            "sonarr_calendar",
+        ),
     ):
-        if svc_key in degraded:
+        if svc_key in maintenance_by_service:
+            maintenance_errors.append(maintenance_by_service[svc_key])
+            maintenance_labels.append(maint_label)
+        elif svc_key in degraded:
             errors.append(label)
             partial_sources.append(source_code)
 
@@ -2143,6 +2167,8 @@ async def get_playback_logs(ctx: ToolContext) -> dict:
     outcomes = dict(zip((name for name, _ in tasks), raw_outcomes))
 
     plex_res = outcomes["plex"]
+    if isinstance(plex_res, ServiceMaintenanceError):
+        raise plex_res
     if isinstance(plex_res, IntegrationError):
         log.warning("get_playback_logs failed: %s", plex_res)
         return {
@@ -4928,6 +4954,20 @@ async def execute_admin_review_pulsarr_approval(
             notes=payload.get("notes"),
         )
     except AdminOpsError as exc:
+        if isinstance(exc.cause, ServiceMaintenanceError):
+            log.info(
+                "Chat admin %s request %s deferred: %s in maintenance mode",
+                decision,
+                request_id,
+                exc.cause.service,
+            )
+            out_maint = _admin_ops_exec_error(ctx.locale, exc)
+            out_maint["maintenance"] = True
+            out_maint["retryable"] = True
+            out_maint["message"] = format_maintenance_message(
+                exc.cause.service, ctx.locale
+            )
+            return out_maint
         if exc.cause is not None:
             log.warning(
                 "Chat admin %s request %s failed: %s",

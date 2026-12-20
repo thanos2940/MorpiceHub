@@ -139,15 +139,15 @@ async def test_index_hit_never_touches_plex(monkeypatch):
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_find_user_download_reuses_supplied_telemetry(db: Session, viewer: User):
+async def test_find_user_download_reuses_supplied_telemetry(db: Session, viewer: User, monkeypatch):
     """Passing telemetry in must skip re-assembling it from the upstreams."""
     from app.config import settings
     from app.integrations.qbittorrent import qbittorrent
 
     monkey_url = "http://qbittorrent-unused:8080"
-    settings.qbittorrent_url = monkey_url
-    qbittorrent.base_url = monkey_url
-    qbittorrent.username = None
+    monkeypatch.setattr(settings, "qbittorrent_url", monkey_url)
+    monkeypatch.setattr(qbittorrent, "base_url", monkey_url)
+    monkeypatch.setattr(qbittorrent, "username", None)
 
     # Deliberately unmocked: any upstream call at all would raise here.
     telemetry = {

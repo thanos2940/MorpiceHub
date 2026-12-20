@@ -96,10 +96,10 @@ def reset_qb_client(monkeypatch):
     monkeypatch.setattr(settings, "qbittorrent_url", MOCK_QB_URL)
     monkeypatch.setattr(settings, "qbittorrent_username", "admin")
     monkeypatch.setattr(settings, "qbittorrent_password", "adminadmin")
-    qbittorrent.base_url = MOCK_QB_URL
-    qbittorrent.username = "admin"
-    qbittorrent.password = "adminadmin"
-    qbittorrent._sid = None
+    monkeypatch.setattr(qbittorrent, "base_url", MOCK_QB_URL)
+    monkeypatch.setattr(qbittorrent, "username", "admin")
+    monkeypatch.setattr(qbittorrent, "password", "adminadmin")
+    monkeypatch.setattr(qbittorrent, "_sid", None)
     qbittorrent.get_transfer_info.cache_clear()
     qbittorrent.get_torrents.cache_clear()
     yield
