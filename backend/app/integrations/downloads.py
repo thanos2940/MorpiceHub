@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections.abc import Iterable
 from typing import Any
 
 from app.async_utils import empty_dict, empty_list
@@ -174,7 +175,10 @@ _is_arr_record_importing = is_arr_record_importing
 async def user_can_see_media_download(
     user: User,
     media_type: str | None,
-    item_tags: list[int] | None,
+    item_tags: Iterable[int] | None,
+    *,
+    radarr_user_tags: set[int] | None = None,
+    sonarr_user_tags: set[int] | None = None,
 ) -> bool:
     """Verify if the caller is permitted to see download status for a media item.
 
@@ -193,15 +197,27 @@ async def user_can_see_media_download(
     if not username:
         return False
 
-    tags = set(item_tags or [])
+    if not item_tags:
+        return False
+    tags = item_tags if isinstance(item_tags, (set, frozenset)) else set(item_tags)
+    if not tags:
+        return False
 
     if media_type in {"movie", None} and radarr.configured:
-        user_tags = await radarr.get_user_tag_ids(username)
+        user_tags = (
+            radarr_user_tags
+            if radarr_user_tags is not None
+            else await radarr.get_user_tag_ids(username)
+        )
         if user_tags & tags:
             return True
 
     if media_type in {"show", None} and sonarr.configured:
-        user_tags = await sonarr.get_user_tag_ids(username)
+        user_tags = (
+            sonarr_user_tags
+            if sonarr_user_tags is not None
+            else await sonarr.get_user_tag_ids(username)
+        )
         if user_tags & tags:
             return True
 
