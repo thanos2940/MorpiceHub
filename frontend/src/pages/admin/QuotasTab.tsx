@@ -40,14 +40,14 @@ export default function QuotasTab({
             <button
               type="button"
               onClick={onRetry}
-              className="hit-44 rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/30 active:scale-[0.98]"
+              className="hit-44 rounded-full bg-warning/15 px-2.5 py-1 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/25 active:scale-[0.98]"
             >
               {t("common.retry")}
             </button>
             <button
               type="button"
               onClick={() => onSelectTab("integrations")}
-              className="hit-44 rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/30 active:scale-[0.98]"
+              className="hit-44 rounded-full bg-warning/15 px-2.5 py-1 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/25 active:scale-[0.98]"
             >
               {t("admin.degradedBannerAction")}
             </button>

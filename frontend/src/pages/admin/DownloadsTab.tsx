@@ -2,7 +2,7 @@ import { useTranslation } from "react-i18next";
 
 import type { DownloadTelemetry } from "../../api";
 import { EmptyState } from "../../components/EmptyState";
-import { AlertIcon, DownloadIcon, Spinner } from "../../components/Icons";
+import { AlertIcon, DownloadIcon, InfoIcon, Spinner } from "../../components/Icons";
 import { useStuckCopy } from "../../components/StuckNotice";
 import type { ToastData } from "../../components/Toast";
 import {
@@ -60,7 +60,15 @@ export default function DownloadsTab({
           </p>
         </div>
       )}
-      {downloads && !downloads.available ? (
+      {downloads?.maintenance ? (
+        <div
+          role="status"
+          className="flex items-start gap-3 rounded-card border border-warning/25 bg-warning/[0.08] px-4 py-4 text-subhead text-label"
+        >
+          <InfoIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+          <p className="min-w-0 flex-1">{t("status.downloadsMaintenance")}</p>
+        </div>
+      ) : downloads && !downloads.available ? (
         <div
           role="alert"
           className="flex items-start gap-3 rounded-card border border-warning/25 bg-warning/[0.1] px-4 py-4 text-subhead text-label"

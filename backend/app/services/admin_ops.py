@@ -222,8 +222,10 @@ async def get_server_health(
         if isinstance(downloads_res.get("degraded"), dict):
             for src, err_msg in downloads_res["degraded"].items():
                 degraded.setdefault(str(src), sanitize_error_message(err_msg))
-        elif downloads_res.get("available") is False and (
-            qbittorrent.configured or radarr.configured or sonarr.configured
+        elif (
+            downloads_res.get("available") is False
+            and not downloads_res.get("maintenance")
+            and (qbittorrent.configured or radarr.configured or sonarr.configured)
         ):
             degraded.setdefault(
                 "downloads",
@@ -311,11 +313,26 @@ async def get_live_sessions() -> dict[str, Any]:
     if not tautulli.configured:
         return {"available": False, "sessions": [], "server_load": None}
 
+    if is_service_in_maintenance("tautulli"):
+        return {
+            "available": False,
+            "maintenance": True,
+            "sessions": [],
+            "server_load": None,
+        }
+
     try:
         activity, load = await asyncio.gather(
             tautulli.get_activity(),
             tautulli.get_server_load(),
         )
+    except ServiceMaintenanceError:
+        return {
+            "available": False,
+            "maintenance": True,
+            "sessions": [],
+            "server_load": None,
+        }
     except IntegrationError as exc:
         raise AdminOpsError(
             "upstream",

@@ -35,9 +35,8 @@ import {
   type DownloadTelemetry,
   type GetRequestOptions,
   type IntegrationDiagnostic,
-  type PlaybackSession,
+  type PlexLibrariesResponse,
   type PlexLibrarySection,
-  type ServerLoad,
   type SharedMutationItem,
 } from "../api";
 import { EmptyState } from "../components/EmptyState";
@@ -58,7 +57,12 @@ import { SidebarSlot } from "../components/SidebarSlot";
 import { AdminCardSkeleton, RowsSkeleton, StatusGridSkeleton } from "../components/Skeleton";
 import { Toast, type ToastData } from "../components/Toast";
 import { usePolling } from "../hooks/usePolling";
-import { resolveAdminError, type ResolvedAdminError } from "../utils/adminLocalization";
+import {
+  resolveAdminError,
+  resolvePlexLibrariesError,
+  type ResolvedAdminError,
+} from "../utils/adminLocalization";
+import { isCompositeDegradedKeyInMaintenance } from "../utils/maintenanceDegraded";
 import { formatDateOnly, formatDateTime } from "./admin/adminFormatters";
 import type { LazyTab, PendingAdminConfirm, Tab } from "./admin/types";
 
@@ -311,40 +315,18 @@ export function resolveAdminErrorMessage(
   return resolveAdminError(err, t, fallback).message;
 }
 
+export function shouldAutoRouteToApprovals(
+  overview: Pick<AdminOverview, "open_escalations" | "pending_approvals"> | null | undefined,
+): boolean {
+  if (!overview) return false;
+  return (overview.open_escalations ?? 0) === 0 && (overview.pending_approvals ?? 0) > 0;
+}
+
 export default function AdminPage() {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
-
-  const initialTabParam = searchParams.get("tab") as Tab | null;
-  const [tab, setTab] = useState<Tab>(
-    initialTabParam && VALID_TABS.includes(initialTabParam) ? initialTabParam : "escalations",
-  );
-
-  useEffect(() => {
-    const param = searchParams.get("tab") as Tab | null;
-    if (param && VALID_TABS.includes(param) && param !== tab) {
-      setTab(param);
-    }
-  }, [searchParams, tab]);
-
-  // Prefetch a deep-linked or newly selected non-default tab chunk in parallel
-  // with loadTab so code and data arrive together.
-  useEffect(() => {
-    prefetchAdminTab(tab);
-  }, [tab]);
-
-  const selectTab = useCallback(
-    (next: Tab) => {
-      prefetchAdminTab(next);
-      setPendingConfirm(null);
-      setConfirmError(null);
-      setTab(next);
-      setSearchParams({ tab: next }, { replace: true });
-    },
-    [setSearchParams],
-  );
 
   const [initialCache] = useState(() => ({
     overview: peekApiCache<AdminOverview>("/admin/overview"),
@@ -356,14 +338,66 @@ export default function AdminPage() {
     mutations: peekApiCache<{ mutations: SharedMutationItem[] }>("/admin/shared-mutations"),
     requests: peekApiCache<{ requests: AdminRequest[] }>("/admin/requests"),
     users: peekApiCache<{ users: AdminUser[] }>("/admin/users"),
-    libraries: peekApiCache<{
-      libraries: PlexLibrarySection[];
-      email_configured: boolean;
-    }>("/admin/plex/libraries"),
+    libraries: peekApiCache<PlexLibrariesResponse>("/admin/plex/libraries"),
     integrations: peekApiCache<Record<string, IntegrationDiagnostic>>("/status/integrations"),
   }));
 
+  const initialTabParam = searchParams.get("tab") as Tab | null;
+  const hasExplicitInitialTab = Boolean(initialTabParam && VALID_TABS.includes(initialTabParam));
+  const autoRoutedRef = useRef(hasExplicitInitialTab);
+  const userPickedTabRef = useRef(false);
+
+  const [tab, setTab] = useState<Tab>(() => {
+    if (initialTabParam && VALID_TABS.includes(initialTabParam)) {
+      return initialTabParam;
+    }
+    return shouldAutoRouteToApprovals(initialCache.overview) ? "approvals" : "escalations";
+  });
+
+  useEffect(() => {
+    const param = searchParams.get("tab") as Tab | null;
+    if (param && VALID_TABS.includes(param)) {
+      autoRoutedRef.current = true;
+      if (param !== tab) {
+        setTab(param);
+      }
+    }
+  }, [searchParams, tab]);
+
+  // Prefetch a deep-linked or newly selected non-default tab chunk in parallel
+  // with loadTab so code and data arrive together.
+  useEffect(() => {
+    prefetchAdminTab(tab);
+  }, [tab]);
+
+  const selectTab = (next: Tab) => {
+    userPickedTabRef.current = true;
+    autoRoutedRef.current = true;
+    prefetchAdminTab(next);
+    setPendingConfirm(null);
+    setConfirmError(null);
+    setTab(next);
+    setSearchParams({ tab: next }, { replace: true });
+  };
+
   const [overview, setOverview] = useState<AdminOverview | null>(() => initialCache.overview ?? null);
+
+  useEffect(() => {
+    if (!overview || autoRoutedRef.current || userPickedTabRef.current) return;
+    autoRoutedRef.current = true;
+    if (shouldAutoRouteToApprovals(overview)) {
+      prefetchAdminTab("approvals");
+      setTab("approvals");
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.set("tab", "approvals");
+          return next;
+        },
+        { replace: true },
+      );
+    }
+  }, [overview, setSearchParams]);
   const [escalations, setEscalations] = useState<AdminEscalation[]>(
     () => initialCache.escalations?.escalations ?? [],
   );
@@ -378,11 +412,9 @@ export default function AdminPage() {
   const [downloads, setDownloads] = useState<DownloadTelemetry | null>(
     () => initialCache.downloads ?? null,
   );
-  const [sessionsData, setSessionsData] = useState<{
-    available: boolean;
-    sessions: PlaybackSession[];
-    server_load: ServerLoad | null;
-  } | null>(() => initialCache.sessions ?? null);
+  const [sessionsData, setSessionsData] = useState<AdminSessionsResponse | null>(
+    () => initialCache.sessions ?? null,
+  );
 
   const [quotas, setQuotas] = useState<AdminQuotaUser[]>(() => initialCache.quotas?.users ?? []);
   const [quotasConfigured, setQuotasConfigured] = useState(
@@ -448,7 +480,34 @@ export default function AdminPage() {
       ),
   );
   const [emailConfigured, setEmailConfigured] = useState(
-    () => initialCache.libraries?.email_configured ?? true,
+    () => initialCache.libraries?.email_configured ?? false,
+  );
+  const [librariesError, setLibrariesError] = useState<ResolvedAdminError | null>(() =>
+    initialCache.libraries?.libraries_error
+      ? resolvePlexLibrariesError(initialCache.libraries.libraries_error, t)
+      : null,
+  );
+  const [retryingLibraries, setRetryingLibraries] = useState(false);
+  const librariesReqIdRef = useRef(0);
+
+  const applyLibrariesResponse = useCallback(
+    (res: PlexLibrariesResponse) => {
+      setLibraries(res.libraries);
+      setEmailConfigured(res.email_configured);
+      setLibrariesError(
+        res.libraries_error ? resolvePlexLibrariesError(res.libraries_error, t) : null,
+      );
+      setSelectedLibs((prev) =>
+        prev.size > 0
+          ? prev
+          : new Set(
+              res.libraries
+                .filter((lib) => lib.default_selected)
+                .map((lib) => lib.id),
+            ),
+      );
+    },
+    [t],
   );
 
   useEffect(() => {
@@ -557,6 +616,7 @@ export default function AdminPage() {
           if (isStale()) return;
           setRequests(r.requests);
         } else if (targetTab === "users") {
+          const libReqId = ++librariesReqIdRef.current;
           const [uRes, lRes] = await Promise.allSettled([
             api.adminUsers(opts),
             api.plexLibraries(opts),
@@ -567,18 +627,14 @@ export default function AdminPage() {
           } else {
             throw uRes.reason;
           }
-          if (lRes.status === "fulfilled") {
-            setLibraries(lRes.value.libraries);
-            setEmailConfigured(lRes.value.email_configured);
-            setSelectedLibs((prev) =>
-              prev.size > 0
-                ? prev
-                : new Set(
-                    lRes.value.libraries
-                      .filter((lib) => lib.default_selected)
-                      .map((lib) => lib.id),
-                  ),
-            );
+          if (libReqId === librariesReqIdRef.current) {
+            if (lRes.status === "fulfilled") {
+              applyLibrariesResponse(lRes.value);
+            } else if (!isAbortError(lRes.reason)) {
+              setLibrariesError(
+                resolveAdminError(lRes.reason, t, t("admin.errors.plex_libraries_failed")),
+              );
+            }
           }
         } else if (targetTab === "integrations") {
           const i = await api.integrations(force, {
@@ -621,7 +677,7 @@ export default function AdminPage() {
         }
       }
     },
-    [t],
+    [applyLibrariesResponse, t],
   );
 
   const isLiveTab = LIVE_TABS.has(tab);
@@ -794,9 +850,12 @@ export default function AdminPage() {
     }
   };
 
-  const handleReloadOverview = useCallback(() => {
-    void loadOverview();
-  }, [loadOverview]);
+  const handleReloadOverview = useCallback(
+    (force = false) => {
+      void loadOverview(force);
+    },
+    [loadOverview],
+  );
 
   const handleRemoveApproval = useCallback((id: string) => {
     setApprovals((prev) => prev.filter((a) => a.id !== id));
@@ -835,6 +894,23 @@ export default function AdminPage() {
     });
   }, []);
 
+  const handleRetryLibraries = useCallback(async () => {
+    const libReqId = ++librariesReqIdRef.current;
+    setRetryingLibraries(true);
+    try {
+      const res = await api.plexLibraries({ force: true });
+      if (libReqId !== librariesReqIdRef.current) return;
+      applyLibrariesResponse(res);
+    } catch (err) {
+      if (isAbortError(err) || libReqId !== librariesReqIdRef.current) return;
+      setLibrariesError(resolveAdminError(err, t, t("admin.errors.plex_libraries_failed")));
+    } finally {
+      if (libReqId === librariesReqIdRef.current) {
+        setRetryingLibraries(false);
+      }
+    }
+  }, [applyLibrariesResponse, t]);
+
   const { openEscalationsCount, resolvedEscalationsCount } = useMemo(() => {
     let open = 0;
     let resolved = 0;
@@ -867,7 +943,9 @@ export default function AdminPage() {
     const degradedMap = overview
       ? Object.fromEntries(
           Object.entries(overview.degraded ?? {}).filter(
-            ([key]) => !overview.services?.[key]?.maintenance,
+            ([key]) =>
+              !overview.services?.[key]?.maintenance &&
+              !isCompositeDegradedKeyInMaintenance(key, overview.services),
           ),
         )
       : {};
@@ -1121,7 +1199,7 @@ export default function AdminPage() {
           </div>
         )}
 
-        {degradedKeys.length > 0 && (
+        {degradedKeys.length > 0 && tab !== "integrations" && (
           <div
             role="status"
             className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-warning/30 bg-warning/[0.11] px-3.5 py-2.5 text-footnote text-warning"
@@ -1135,7 +1213,7 @@ export default function AdminPage() {
             <button
               type="button"
               onClick={() => selectTab("integrations")}
-              className="hit-44 shrink-0 rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-colors hover:bg-warning/30"
+              className="hit-44 shrink-0 rounded-full bg-warning/15 px-2.5 py-1 text-caption font-semibold text-warning transition-colors hover:bg-warning/25"
             >
               {t("admin.degradedBannerAction")}
             </button>
@@ -1303,9 +1381,12 @@ export default function AdminPage() {
                       users={users}
                       libraries={libraries}
                       selectedLibs={selectedLibs}
+                      librariesError={librariesError}
+                      retryingLibraries={retryingLibraries}
                       emailConfigured={emailConfigured}
                       lang={lang}
                       onToggleLibrary={toggleLibrary}
+                      onRetryLibraries={handleRetryLibraries}
                       onUserUpdated={handleUserUpdated}
                       onToast={setToast}
                     />

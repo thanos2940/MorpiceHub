@@ -14,7 +14,7 @@ export interface IntegrationsTabProps {
   lang: "el" | "en";
   onSetIntegrations: Dispatch<SetStateAction<Record<string, IntegrationDiagnostic>>>;
   onMarkLoaded: () => void;
-  onReloadOverview: () => void;
+  onReloadOverview: (force?: boolean) => void;
   onToast: (toast: ToastData | null) => void;
 }
 
@@ -39,7 +39,7 @@ export default function IntegrationsTab({
       const fresh = await api.integrations(true);
       onSetIntegrations(fresh);
       onMarkLoaded();
-      onReloadOverview();
+      onReloadOverview(true);
     } catch (err) {
       const resolved = resolveAdminError(err, t, t("admin.loadError"));
       onToast({
@@ -160,11 +160,13 @@ export default function IntegrationsTab({
           message: t("admin.integrationDiag.breakerResetClosed", { service: label }),
         });
       } else {
+        const probeErr = resolveProbeError(res.status, t);
         onToast({
           id: `int-reset-fail-${service}-${Date.now()}`,
           type: "error",
           title: t("admin.integrationDiag.breakerResetUnreachable", { service: label }),
-          message: res.status.error ?? t("admin.unreachable"),
+          message: probeErr.message,
+          diagnostic: probeErr.diagnostic,
         });
       }
       onReloadOverview();

@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -195,6 +196,13 @@ class ArrClient(ServiceClient):
         """Fetch all tag definitions from /api/v3/tag."""
         return await self.get("/api/v3/tag") or []
 
+    def _has_override(self, method_name: str, base_method: Any) -> bool:
+        ov = self.__dict__.get(method_name)
+        return (
+            (ov is not None and getattr(ov, "__func__", ov) is not base_method)
+            or getattr(type(self), method_name) is not base_method
+        )
+
     async def get_user_tag_ids(self, username: str) -> set[int]:
         """Return all tag IDs matching pulsarr-user-<username> or pulsarr-<username>."""
         if not username:
@@ -203,11 +211,7 @@ class ArrClient(ServiceClient):
         if not u:
             return set()
         # Preserve compatibility when tests monkeypatch `get_tag_id_for_user` directly.
-        ov = self.__dict__.get("get_tag_id_for_user")
-        if (
-            (ov is not None and getattr(ov, "__func__", ov) is not ArrClient.get_tag_id_for_user)
-            or type(self).get_tag_id_for_user is not ArrClient.get_tag_id_for_user
-        ):
+        if self._has_override("get_tag_id_for_user", ArrClient.get_tag_id_for_user):
             tag_id = await self.get_tag_id_for_user(username)
             return {int(tag_id)} if tag_id is not None else set()
         targets = {f"pulsarr-user-{u}", f"pulsarr-{u}"}
@@ -217,6 +221,53 @@ class ArrClient(ServiceClient):
             if label in targets and tag.get("id") is not None:
                 ids.add(int(tag["id"]))
         return ids
+
+    async def get_user_tag_ids_map(self, usernames: Iterable[str]) -> dict[str, set[int]]:
+        """Batch-resolve tag IDs for multiple usernames with a single get_tags() call.
+
+        Returns a mapping keyed by normalized (stripped, lowercased) username.
+        Preserves monkeypatch compatibility when tests override `get_user_tag_ids`
+        or `get_tag_id_for_user` directly.
+        """
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for raw in usernames:
+            if not raw:
+                continue
+            u = raw.strip().lower()
+            if u and u not in seen:
+                seen.add(u)
+                normalized.append(u)
+        if not normalized:
+            return {}
+
+        if self._has_override("get_user_tag_ids", ArrClient.get_user_tag_ids):
+            return {u: set(await self.get_user_tag_ids(u)) for u in normalized}
+
+        if self._has_override("get_tag_id_for_user", ArrClient.get_tag_id_for_user):
+            out: dict[str, set[int]] = {}
+            for u in normalized:
+                tag_id = await self.get_tag_id_for_user(u)
+                out[u] = {int(tag_id)} if tag_id is not None else set()
+            return out
+
+        label_index: dict[str, set[int]] = {}
+        for tag in await self.get_tags():
+            tag_id = tag.get("id")
+            if tag_id is None:
+                continue
+            label = str(tag.get("label", "")).strip().lower()
+            if not label:
+                continue
+            label_index.setdefault(label, set()).add(int(tag_id))
+
+        result: dict[str, set[int]] = {}
+        for u in normalized:
+            ids: set[int] = set()
+            ids.update(label_index.get(f"pulsarr-user-{u}", ()))
+            ids.update(label_index.get(f"pulsarr-{u}", ()))
+            result[u] = ids
+        return result
 
     async def get_tag_id_for_user(self, username: str) -> int | None:
         """Find the tag ID for pulsarr-user-<username> (preferred) or pulsarr-<username>."""

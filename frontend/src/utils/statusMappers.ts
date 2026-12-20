@@ -1,6 +1,12 @@
 import type { TFunction } from "i18next";
 
 import type { ArrHealthSummary, ArrServiceState, ServerLoad, TelemetryState } from "../api";
+import {
+  COMPOSITE_DEGRADED_GROUPS,
+  isCompositeDegradedKeyInMaintenance,
+} from "./maintenanceDegraded";
+
+export { COMPOSITE_DEGRADED_GROUPS, isCompositeDegradedKeyInMaintenance };
 
 /** Canonical brand capitalization for every upstream integration key. */
 export const INTEGRATION_DISPLAY_NAMES: Record<string, string> = {
@@ -13,6 +19,24 @@ export const INTEGRATION_DISPLAY_NAMES: Record<string, string> = {
   omnisub: "OmniSub",
   maintainerr: "Maintainerr",
 };
+
+/**
+ * Filter out services in maintenance mode and composite degraded keys whose
+ * configured constituent services are all in maintenance mode.
+ */
+export function filterDegradedForMaintenance(
+  degraded?: Record<string, string>,
+  services?: Record<string, { configured: boolean; maintenance?: boolean }>,
+): Record<string, string> {
+  if (!degraded) return {};
+  return Object.fromEntries(
+    Object.entries(degraded).filter(
+      ([key]) =>
+        !services?.[key]?.maintenance &&
+        !isCompositeDegradedKeyInMaintenance(key, services),
+    ),
+  );
+}
 
 /**
  * Resolve a raw integration key (e.g. `qbittorrent`, `omnisub`) to its canonical

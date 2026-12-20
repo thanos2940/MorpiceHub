@@ -135,3 +135,17 @@ test("Requests renders EmptyState below degraded warning and in degraded empty L
     /\)\s*:\s*hasLeavingDegraded\s*\?\s*\(\s*<InlineErrorBanner/,
   );
 });
+
+test("Admin hides NavBar degraded-services banner on the Integrations tab", () => {
+  const adminSrc = readFileSync(path.join(SRC_DIR, "pages/Admin.tsx"), "utf8");
+
+  assert.match(
+    adminSrc,
+    /\{degradedKeys\.length\s*>\s*0\s*&&\s*tab\s*!==\s*"integrations"\s*&&\s*\(\s*<div[\s\S]*?role="status"[\s\S]*?t\("admin\.degradedBannerTitle"[\s\S]*?onClick=\{\(\)\s*=>\s*selectTab\("integrations"\)\}[\s\S]*?t\("admin\.degradedBannerAction"\)[\s\S]*?<\/div>\s*\)\}/,
+  );
+  assert.doesNotMatch(
+    adminSrc,
+    /\{degradedKeys\.length\s*>\s*0\s*&&\s*\(\s*<div[\s\S]*?admin\.degradedBannerTitle/,
+  );
+});
+

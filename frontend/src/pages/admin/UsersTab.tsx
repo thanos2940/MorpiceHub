@@ -5,16 +5,19 @@ import { api, type AdminUser, type PlexLibrarySection } from "../../api";
 import { CheckIcon, SendIcon, Spinner, XIcon } from "../../components/Icons";
 import { Switch } from "../../components/Switch";
 import type { ToastData } from "../../components/Toast";
-import { resolveAdminError } from "../../utils/adminLocalization";
+import { resolveAdminError, type ResolvedAdminError } from "../../utils/adminLocalization";
 import { formatDateOnly } from "./adminFormatters";
 
 export interface UsersTabProps {
   users: AdminUser[];
   libraries: PlexLibrarySection[];
   selectedLibs: Set<number>;
+  librariesError: ResolvedAdminError | null;
+  retryingLibraries: boolean;
   emailConfigured: boolean;
   lang: "el" | "en";
   onToggleLibrary: (id: number) => void;
+  onRetryLibraries: () => void;
   onUserUpdated: (user: AdminUser) => void;
   onToast: (toast: ToastData | null) => void;
 }
@@ -23,9 +26,12 @@ export default function UsersTab({
   users,
   libraries,
   selectedLibs,
+  librariesError,
+  retryingLibraries,
   emailConfigured,
   lang,
   onToggleLibrary,
+  onRetryLibraries,
   onUserUpdated,
   onToast,
 }: UsersTabProps) {
@@ -68,9 +74,12 @@ export default function UsersTab({
       <UserInviteForm
         libraries={libraries}
         selectedLibs={selectedLibs}
+        librariesError={librariesError}
+        retryingLibraries={retryingLibraries}
         emailConfigured={emailConfigured}
         lang={lang}
         onToggleLibrary={onToggleLibrary}
+        onRetryLibraries={onRetryLibraries}
       />
 
       <ul className="group-list">
@@ -91,15 +100,21 @@ export default function UsersTab({
 const UserInviteForm = memo(function UserInviteForm({
   libraries,
   selectedLibs,
+  librariesError,
+  retryingLibraries,
   emailConfigured,
   lang,
   onToggleLibrary,
+  onRetryLibraries,
 }: {
   libraries: PlexLibrarySection[];
   selectedLibs: Set<number>;
+  librariesError: ResolvedAdminError | null;
+  retryingLibraries: boolean;
   emailConfigured: boolean;
   lang: "el" | "en";
   onToggleLibrary: (id: number) => void;
+  onRetryLibraries: () => void;
 }) {
   const { t } = useTranslation();
   const [inviteIdentifier, setInviteIdentifier] = useState("");
@@ -214,27 +229,47 @@ const UserInviteForm = memo(function UserInviteForm({
           className="field"
         />
 
-        {libraries.length > 0 && (
+        {(libraries.length > 0 || librariesError) && (
           <div>
             <p className="mb-2 text-footnote font-medium text-label-2">
               {t("admin.invite.librariesLabel")}
             </p>
-            <div className="flex flex-wrap gap-2">
-              {libraries.map((lib) => {
-                const active = selectedLibs.has(lib.id);
-                return (
-                  <button
-                    key={lib.id}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => onToggleLibrary(lib.id)}
-                    className="pill"
-                  >
-                    {lib.title}
-                  </button>
-                );
-              })}
-            </div>
+            {librariesError && (
+              <div
+                role="alert"
+                className="flex items-center justify-between gap-2.5 rounded-[12px] border border-warning/25 bg-warning/[0.1] px-3 py-2"
+              >
+                <span className="min-w-0 break-words text-footnote text-warning">
+                  {librariesError.message}
+                </span>
+                <button
+                  type="button"
+                  disabled={retryingLibraries}
+                  onClick={onRetryLibraries}
+                  className="hit-44 inline-flex shrink-0 items-center justify-center rounded-[8px] border border-warning/45 px-2.5 py-1 text-caption font-medium text-warning transition-colors hover:bg-warning/15 disabled:pointer-events-none disabled:opacity-50"
+                >
+                  {retryingLibraries ? <Spinner className="h-3.5 w-3.5" /> : t("common.retry")}
+                </button>
+              </div>
+            )}
+            {libraries.length > 0 && (
+              <div className={`flex flex-wrap gap-2${librariesError ? " mt-2" : ""}`}>
+                {libraries.map((lib) => {
+                  const active = selectedLibs.has(lib.id);
+                  return (
+                    <button
+                      key={lib.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => onToggleLibrary(lib.id)}
+                      className="pill"
+                    >
+                      {lib.title}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 

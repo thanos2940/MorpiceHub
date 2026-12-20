@@ -1,7 +1,7 @@
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate } from "react-router-dom";
 
-import type { AdminOverview, PlaybackSession, ServerLoad } from "../../api";
+import type { AdminOverview, AdminSessionsResponse } from "../../api";
 import { EmptyState } from "../../components/EmptyState";
 import {
   AlertIcon,
@@ -19,11 +19,7 @@ import {
 
 export interface StreamsTabProps {
   overview: AdminOverview | null;
-  sessionsData: {
-    available: boolean;
-    sessions: PlaybackSession[];
-    server_load: ServerLoad | null;
-  } | null;
+  sessionsData: AdminSessionsResponse | null;
   hasStreamsError: boolean;
   retrying: boolean;
   onRetry: () => void;
@@ -41,7 +37,9 @@ export default function StreamsTab({
 
   const serverLoad = sessionsData?.server_load ?? null;
   const streamsUnreachable = Boolean(hasStreamsError) && !sessionsData;
-  const telemetryState = resolveTelemetryState(serverLoad, streamsUnreachable);
+  const telemetryState = sessionsData?.maintenance
+    ? "maintenance"
+    : resolveTelemetryState(serverLoad, streamsUnreachable);
   const isMaintenance = telemetryState === "maintenance";
   const heroIsAlert =
     !isMaintenance &&
@@ -403,7 +401,15 @@ export default function StreamsTab({
           </Link>
         </div>
 
-        {!sessionsData?.available ? (
+        {sessionsData?.maintenance ? (
+          <EmptyState
+            framed
+            tone="amber"
+            icon={<InfoIcon className="h-7 w-7" />}
+            title={t("admin.ops.streamsMaintenanceTitle")}
+            blurb={t("admin.ops.streamsMaintenanceBlurb")}
+          />
+        ) : !sessionsData?.available ? (
           <EmptyState
             framed
             tone="amber"
