@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 
-import { api, ApiError, NetworkError, PIN_PENDING } from "../api";
+import { api, ApiError, NetworkError, PIN_PENDING, RequestTimeoutError } from "../api";
 import { useAuth } from "../auth";
 import { AlertIcon, BookIcon, CheckIcon, Spinner } from "../components/Icons";
 import { BrandMark } from "../components/Layout";
@@ -25,6 +25,7 @@ export function isServerErrorStatus(status: number): boolean {
 export function isUnavailableLoginError(error: unknown): boolean {
   return (
     error instanceof NetworkError ||
+    error instanceof RequestTimeoutError ||
     (error instanceof ApiError && isServerErrorStatus(error.status))
   );
 }

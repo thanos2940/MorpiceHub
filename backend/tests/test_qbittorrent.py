@@ -16,8 +16,14 @@ from app.integrations.base import (
     IntegrationError,
     NotConfigured,
     ServiceMaintenanceError,
+    close_http_client,
+    format_service_unavailable_reason,
+    get_http_client,
 )
 from app.integrations.qbittorrent import (
+    AUTH_FAILURE_COOLDOWN,
+    AUTH_FAILURE_THRESHOLD,
+    QB_REQUEST_DEADLINE_SECONDS,
     QBittorrentClient,
     format_eta,
     format_size,
@@ -100,12 +106,14 @@ def reset_qb_client(monkeypatch):
     qbittorrent.username = "admin"
     qbittorrent.password = "adminadmin"
     qbittorrent._sid = None
+    qbittorrent.reset_auth_backoff()
     qbittorrent.get_transfer_info.cache_clear()
     qbittorrent.get_torrents.cache_clear()
     yield
     qbittorrent.get_transfer_info.cache_clear()
     qbittorrent.get_torrents.cache_clear()
     qbittorrent._sid = None
+    qbittorrent.reset_auth_backoff()
 
 
 # --------------------------------------------------------------------------
@@ -549,7 +557,7 @@ def test_integrations_health_includes_qbittorrent(as_owner: TestClient):
     respx.get("http://radarr:7878/api/v3/system/status").respond(status_code=200, json={})
     respx.get("http://sonarr:8989/api/v3/system/status").respond(status_code=200, json={})
     respx.get("http://pulsarr:3003/api/v1/system/status").respond(status_code=200, json={})
-    respx.get("http://plex:32400/identity").respond(status_code=200, content=b"<MediaContainer/>")
+    respx.get("http://plex:32400/").respond(status_code=200, json={"MediaContainer": {}})
 
     resp = as_owner.get("/api/status/integrations")
     assert resp.status_code == 200
@@ -1638,6 +1646,376 @@ async def test_get_download_telemetry_queries_only_non_seeding_filters_and_dedup
     returned_hashes = {d["hash"].lower() for d in telemetry["downloads"]}
     assert returned_hashes == {"dl-1", "stalled-1", "paused-dl", "stopped-dl", "err-1"}
     assert telemetry["active_count"] == 5
+
+
+# --------------------------------------------------------------------------
+# Auth-failure cooldown, cookieless HTTP pool, and deadline budget tests
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "body"),
+    [
+        (403, "Forbidden"),
+        (200, "Fails."),
+    ],
+)
+@respx.mock
+async def test_login_auth_cooldown_pauses_below_five_attempts(status_code, body):
+    """Repeated HTTP 403 or HTTP 200 'Fails.' responses stop hitting /login during cooldown."""
+    client = QBittorrentClient(
+        base_url=MOCK_QB_URL,
+        username="admin",
+        password="super-secret-password",
+    )
+    login_route = respx.post(f"{MOCK_QB_URL}/api/v2/auth/login").respond(
+        status_code=status_code,
+        text=body,
+    )
+
+    assert AUTH_FAILURE_THRESHOLD < 5
+
+    for _ in range(6):
+        with pytest.raises(IntegrationError) as exc_info:
+            await client.request_qb("GET", "/api/v2/transfer/info")
+        exc = exc_info.value
+        assert exc.status_code == 403
+        assert format_service_unavailable_reason("qBittorrent", exc) == (
+            "qBittorrent authentication failed"
+        )
+        assert "super-secret-password" not in str(exc)
+        assert "super-secret-password" not in exc.public_message
+
+    assert login_route.call_count == AUTH_FAILURE_THRESHOLD
+    assert client._sid is None
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_auth_cooldown_resumes_after_expiry_and_resets_on_success(monkeypatch):
+    """Cooldown fails fast with 403, probes once on expiry, and resets on login success."""
+    from app.integrations import qbittorrent as qb_mod
+
+    now = [1000.0]
+    monkeypatch.setattr(qb_mod.time, "monotonic", lambda: now[0])
+
+    client = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="wrong")
+    responses = [
+        *[httpx.Response(200, text="Fails.") for _ in range(AUTH_FAILURE_THRESHOLD)],
+        # First probe after cooldown expiry also fails -> immediately re-enters cooldown.
+        httpx.Response(403, text="Forbidden"),
+        # Second probe after cooldown expiry succeeds -> resets cooldown.
+        httpx.Response(
+            200,
+            text="Ok.",
+            headers={"set-cookie": "SID=recovered-sid-999; HttpOnly; path=/"},
+        ),
+    ]
+    login_route = respx.post(f"{MOCK_QB_URL}/api/v2/auth/login").mock(side_effect=responses)
+
+    # Trigger cooldown.
+    for _ in range(AUTH_FAILURE_THRESHOLD):
+        with pytest.raises(IntegrationError) as exc_info:
+            await client._login()
+        assert exc_info.value.status_code == 403
+    assert login_route.call_count == AUTH_FAILURE_THRESHOLD
+
+    # Still within cooldown -> fails fast without hitting network.
+    now[0] += AUTH_FAILURE_COOLDOWN / 2
+    with pytest.raises(IntegrationError) as exc_info:
+        await client._ensure_auth()
+    assert exc_info.value.status_code == 403
+    assert login_route.call_count == AUTH_FAILURE_THRESHOLD
+
+    # Cooldown expires -> single probe fails and re-enters cooldown immediately.
+    now[0] += AUTH_FAILURE_COOLDOWN
+    with pytest.raises(IntegrationError) as exc_info:
+        await client._login()
+    assert exc_info.value.status_code == 403
+    assert login_route.call_count == AUTH_FAILURE_THRESHOLD + 1
+
+    with pytest.raises(IntegrationError) as exc_info:
+        await client._login()
+    assert exc_info.value.status_code == 403
+    assert login_route.call_count == AUTH_FAILURE_THRESHOLD + 1
+
+    # Cooldown expires again -> probe succeeds and clears failure count.
+    now[0] += AUTH_FAILURE_COOLDOWN + 1.0
+    assert await client._login() is True
+    assert login_route.call_count == AUTH_FAILURE_THRESHOLD + 2
+    assert client._sid == "recovered-sid-999"
+    assert client._auth_failures == 0
+    assert client._auth_cooldown_until is None
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_auth_cooldown_resets_when_credentials_change():
+    """Updating qBittorrent credentials clears any active auth-failure cooldown."""
+    client = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="bad-password")
+    login_route = respx.post(f"{MOCK_QB_URL}/api/v2/auth/login")
+    login_route.side_effect = [
+        *[httpx.Response(403, text="Fails.") for _ in range(AUTH_FAILURE_THRESHOLD)],
+        httpx.Response(
+            200,
+            text="Ok.",
+            headers={"set-cookie": "SID=fresh-creds-sid; HttpOnly; path=/"},
+        ),
+    ]
+
+    for _ in range(AUTH_FAILURE_THRESHOLD + 1):
+        with pytest.raises(IntegrationError) as exc_info:
+            await client._login()
+        assert exc_info.value.status_code == 403
+    assert login_route.call_count == AUTH_FAILURE_THRESHOLD
+
+    # Update password -> cooldown resets automatically and login proceeds immediately.
+    client.password = "good-password"
+    assert await client._login() is True
+    assert login_route.call_count == AUTH_FAILURE_THRESHOLD + 1
+    assert client._sid == "fresh-creds-sid"
+    assert client._auth_failures == 0
+    assert client._auth_cooldown_until is None
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_login_auth_rejection_does_not_record_breaker_success():
+    """HTTP 403 or 'Fails.' login rejections must not falsely mark the circuit breaker healthy."""
+    client = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="wrong")
+    respx.post(f"{MOCK_QB_URL}/api/v2/auth/login").mock(
+        side_effect=[
+            httpx.Response(200, text="Fails."),
+            httpx.Response(403, text="Forbidden"),
+            httpx.Response(
+                200,
+                text="Ok.",
+                headers={"set-cookie": "SID=ok-sid; HttpOnly; path=/"},
+            ),
+        ]
+    )
+
+    # Prior transport failures should not be wiped out by an auth rejection.
+    client.breaker.record_failure()
+    client.breaker.record_failure()
+    assert client.breaker.failures == 2
+
+    with pytest.raises(IntegrationError) as exc_info:
+        await client._login()
+    assert exc_info.value.status_code == 403
+    assert client.breaker.failures == 2
+
+    # Open the breaker and let its cooldown elapse so the next call is a half-open probe.
+    client.breaker.record_failure()
+    assert client.breaker.state == "open"
+    client.breaker.opened_at = (client.breaker.opened_at or 0.0) - (client.breaker.cooldown + 1)
+
+    with pytest.raises(IntegrationError) as exc_info:
+        await client._login()
+    assert exc_info.value.status_code == 403
+    assert client.breaker.state == "open"
+    assert client.breaker.failures == 3
+
+    # A genuinely successful login closes the half-open breaker cleanly.
+    client.password = "correct"
+    assert await client._login() is True
+    assert client.breaker.state == "closed"
+    assert client.breaker.failures == 0
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_request_qb_skips_relogin_when_ensure_auth_already_logged_in():
+    """Do not re-login on 401/403 if _ensure_auth already performed a fresh login in the same call."""
+    client = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="adminadmin")
+    login_route = respx.post(f"{MOCK_QB_URL}/api/v2/auth/login").respond(
+        status_code=200,
+        text="Ok.",
+        headers={"set-cookie": "SID=brand-new-sid; HttpOnly; path=/"},
+    )
+    transfer_route = respx.get(f"{MOCK_QB_URL}/api/v2/transfer/info").respond(
+        status_code=403,
+        text="Forbidden",
+    )
+
+    with pytest.raises(IntegrationError) as exc_info:
+        await client.request_qb("GET", "/api/v2/transfer/info")
+
+    assert exc_info.value.status_code == 403
+    assert login_route.call_count == 1
+    assert transfer_route.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_request_qb_enforces_shared_deadline_budget(monkeypatch):
+    """request_qb caps per-attempt timeouts to its shared deadline and skips re-login when exhausted."""
+    from app.integrations import base as base_mod
+    from app.integrations import qbittorrent as qb_mod
+
+    assert QB_REQUEST_DEADLINE_SECONDS < 15.0
+
+    now = [500.0]
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(qb_mod.time, "monotonic", lambda: now[0])
+
+    captured: list[tuple[str, str, httpx.Timeout]] = []
+
+    class _StubClient:
+        async def request(self, method: str, url: str, **kwargs) -> httpx.Response:
+            timeout = kwargs["timeout"]
+            captured.append((method, url, timeout))
+            req = httpx.Request(method, url)
+            if url.endswith("/api/v2/auth/login"):
+                # Simulate slow re-login consuming 4.0s.
+                now[0] += 4.0
+                return httpx.Response(
+                    200,
+                    text="Ok.",
+                    headers={"set-cookie": "SID=refreshed-sid; HttpOnly; path=/"},
+                    request=req,
+                )
+            if len(captured) == 1:
+                # Primary request consumes 5.0s and returns 403 (expired session).
+                now[0] += 5.0
+                return httpx.Response(403, text="Forbidden", request=req)
+            # Retry request succeeds within the remaining 3.0s budget.
+            now[0] += 1.0
+            return httpx.Response(200, json=TRANSFER_DATA, request=req)
+
+    async def fake_get_client():
+        return _StubClient()
+
+    monkeypatch.setattr(base_mod, "get_http_client", fake_get_client)
+
+    client = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="adminadmin")
+    client._sid = "stale-sid"
+
+    result = await client.request_qb("GET", "/api/v2/transfer/info")
+    assert result["connection_status"] == "connected"
+    assert len(captured) == 3
+
+    # Primary request starts with full 12s budget -> read=6.0, connect=3.0.
+    assert captured[0][2].read == pytest.approx(6.0)
+    assert captured[0][2].connect == pytest.approx(3.0)
+    # Re-login starts with 7.0s remaining -> read=6.0, connect=3.0.
+    assert captured[1][2].read == pytest.approx(6.0)
+    assert captured[1][2].connect == pytest.approx(3.0)
+    # Retry starts with only 3.0s remaining -> capped to <= 3.0s.
+    assert captured[2][2].read == pytest.approx(3.0)
+    assert captured[2][2].connect == pytest.approx(3.0)
+    assert now[0] - 500.0 <= QB_REQUEST_DEADLINE_SECONDS
+
+    # Now verify that when the primary request exhausts the entire deadline,
+    # re-login and retry are skipped completely.
+    captured.clear()
+    now[0] = 600.0
+
+    class _ExhaustingClient:
+        async def request(self, method: str, url: str, **kwargs) -> httpx.Response:
+            captured.append((method, url, kwargs["timeout"]))
+            now[0] += QB_REQUEST_DEADLINE_SECONDS + 0.5
+            return httpx.Response(403, text="Forbidden")
+
+    async def fake_exhausting_client():
+        return _ExhaustingClient()
+
+    monkeypatch.setattr(base_mod, "get_http_client", fake_exhausting_client)
+
+    client._sid = "stale-sid-2"
+    with pytest.raises(IntegrationError) as exc_info:
+        await client.request_qb("GET", "/api/v2/transfer/info")
+    assert exc_info.value.status_code == 403
+    assert len(captured) == 1
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_shared_http_client_does_not_leak_sid_cookie_to_same_host_service():
+    """After qBittorrent login sets SID, another same-host service must not receive a Cookie header."""
+    await close_http_client()
+    try:
+        qb_client = QBittorrentClient(
+            base_url="http://media-lan-host:8080",
+            username="admin",
+            password="adminadmin",
+        )
+        respx.post("http://media-lan-host:8080/api/v2/auth/login").respond(
+            status_code=200,
+            text="Ok.",
+            headers={"set-cookie": "SID=qb-only-secret-sid; HttpOnly; path=/"},
+        )
+        radarr_route = respx.get("http://media-lan-host:7878/api/v3/system/status").respond(
+            status_code=200,
+            json={"version": "5.0"},
+        )
+
+        assert await qb_client._login() is True
+        assert qb_client._sid == "qb-only-secret-sid"
+
+        http_client = await get_http_client()
+        assert len(http_client.cookies) == 0
+
+        resp = await http_client.get("http://media-lan-host:7878/api/v3/system/status")
+        assert resp.status_code == 200
+        assert radarr_route.call_count == 1
+        sent_cookie = radarr_route.calls[0].request.headers.get("cookie")
+        assert sent_cookie is None
+    finally:
+        await close_http_client()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_relogin_after_401_403_does_not_send_stale_sid_cookie():
+    """Clearing self._sid on 401/403 must not send a stale SID cookie on the re-login POST."""
+    await close_http_client()
+    try:
+        client = QBittorrentClient(
+            base_url=MOCK_QB_URL,
+            username="admin",
+            password="adminadmin",
+        )
+        login_route = respx.post(f"{MOCK_QB_URL}/api/v2/auth/login").mock(
+            side_effect=[
+                httpx.Response(
+                    200,
+                    text="Ok.",
+                    headers={"set-cookie": "SID=stale-sid-111; HttpOnly; path=/"},
+                ),
+                httpx.Response(
+                    200,
+                    text="Ok.",
+                    headers={"set-cookie": "SID=fresh-sid-222; HttpOnly; path=/"},
+                ),
+            ]
+        )
+        transfer_route = respx.get(f"{MOCK_QB_URL}/api/v2/transfer/info").mock(
+            side_effect=[
+                httpx.Response(200, json=TRANSFER_DATA),
+                httpx.Response(403, text="Forbidden"),
+                httpx.Response(200, json=TRANSFER_DATA),
+            ]
+        )
+
+        # Initial login populates SID=stale-sid-111.
+        await client.request_qb("GET", "/api/v2/transfer/info")
+        assert client._sid == "stale-sid-111"
+
+        # Next call hits 403 -> clears _sid -> re-logs in -> retries with fresh SID.
+        data = await client.request_qb("GET", "/api/v2/transfer/info")
+        assert data["connection_status"] == "connected"
+        assert client._sid == "fresh-sid-222"
+        assert login_route.call_count == 2
+        assert transfer_route.call_count == 3
+
+        # Re-login POST must NOT carry stale SID cookie from either header or shared jar.
+        assert login_route.calls[1].request.headers.get("cookie") is None
+        # Retried GET must carry only the refreshed SID cookie.
+        assert transfer_route.calls[2].request.headers.get("cookie") == "SID=fresh-sid-222"
+    finally:
+        await close_http_client()
+
 
 
 
