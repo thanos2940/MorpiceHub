@@ -56,17 +56,106 @@ test("AdminHealthWidget renders tag-amber maintenance pill in EN and EL while ke
     "en",
     React.createElement(ChatWidgets, { widgets: [widget] }),
   );
+  assert.match(enHtml, /icon-tile tile-red/);
   assert.match(enHtml, /tag tag-green"><span class="capitalize">plex<\/span><span class="font-normal">· Online<\/span>/);
   assert.match(enHtml, /tag tag-amber"><span class="capitalize">radarr<\/span><span class="font-normal">· Maintenance<\/span>/);
   assert.match(enHtml, /tag tag-red"><span class="capitalize">sonarr<\/span><span class="font-normal">· Unreachable<\/span>/);
   assert.match(enHtml, /tag tag-gray"><span class="capitalize">omnisub<\/span><span class="font-normal">· Not configured<\/span>/);
+  assert.match(enHtml, /text-danger">1 configured service is unreachable\.<\/p>/);
+  assert.doesNotMatch(enHtml, /All configured services are reachable\./);
 
   const elHtml = await renderInLang(
     "el",
     React.createElement(ChatWidgets, { widgets: [widget] }),
   );
+  assert.match(elHtml, /icon-tile tile-red/);
   assert.match(elHtml, /tag tag-amber"><span class="capitalize">radarr<\/span><span class="font-normal">· Σε συντήρηση<\/span>/);
   assert.match(elHtml, /tag tag-red"><span class="capitalize">sonarr<\/span><span class="font-normal">· Μη προσβάσιμη<\/span>/);
+  assert.match(elHtml, /text-danger">1 ρυθμισμένη υπηρεσία δεν είναι προσβάσιμη\.<\/p>/);
+  assert.doesNotMatch(elHtml, /Όλες οι ρυθμισμένες υπηρεσίες είναι προσβάσιμες\./);
+});
+
+test("AdminHealthWidget derives header tile tone and EN/EL footer summary across maintenance-only, low-disk, all-healthy, and unconfigured-only payloads", async () => {
+  // Maintenance-only (plural) -> tile-amber + text-warning maintenance summary
+  const maintenanceWidget = {
+    kind: "admin_health",
+    title: "Server health",
+    services: {
+      plex: { configured: true, reachable: true, maintenance: false },
+      radarr: { configured: true, reachable: false, maintenance: true },
+      sonarr: { configured: true, reachable: false, maintenance: true },
+    },
+  };
+  const maintEn = await renderInLang("en", React.createElement(ChatWidgets, { widgets: [maintenanceWidget] }));
+  assert.match(maintEn, /icon-tile tile-amber/);
+  assert.match(maintEn, /text-warning">2 services are in maintenance\.<\/p>/);
+  assert.doesNotMatch(maintEn, /All configured services are reachable\./);
+
+  const maintEl = await renderInLang("el", React.createElement(ChatWidgets, { widgets: [maintenanceWidget] }));
+  assert.match(maintEl, /icon-tile tile-amber/);
+  assert.match(maintEl, /text-warning">2 υπηρεσίες βρίσκονται σε συντήρηση\.<\/p>/);
+  assert.doesNotMatch(maintEl, /Όλες οι ρυθμισμένες υπηρεσίες είναι προσβάσιμες\./);
+
+  // Low-disk with all configured services reachable -> tile-red and omits allServicesHealthy
+  const lowDiskWidget = {
+    kind: "admin_health",
+    title: "Server health",
+    services: {
+      plex: { configured: true, reachable: true, maintenance: false },
+    },
+    disks: [
+      { path: "/data", total_gb: 1000, used_gb: 960, free_gb: 40, low: true },
+    ],
+  };
+  const lowDiskEn = await renderInLang("en", React.createElement(ChatWidgets, { widgets: [lowDiskWidget] }));
+  assert.match(lowDiskEn, /icon-tile tile-red/);
+  assert.doesNotMatch(lowDiskEn, /All configured services are reachable\./);
+  assert.doesNotMatch(lowDiskEn, /configured service/);
+
+  const lowDiskEl = await renderInLang("el", React.createElement(ChatWidgets, { widgets: [lowDiskWidget] }));
+  assert.match(lowDiskEl, /icon-tile tile-red/);
+  assert.doesNotMatch(lowDiskEl, /Όλες οι ρυθμισμένες υπηρεσίες είναι προσβάσιμες\./);
+
+  // All-healthy -> tile-green + allServicesHealthy
+  const healthyWidget = {
+    kind: "admin_health",
+    title: "Server health",
+    services: {
+      plex: { configured: true, reachable: true, maintenance: false },
+      omnisub: { configured: false, reachable: false, maintenance: false },
+    },
+    disks: [
+      { path: "/data", total_gb: 1000, used_gb: 400, free_gb: 600, low: false },
+    ],
+  };
+  const healthyEn = await renderInLang("en", React.createElement(ChatWidgets, { widgets: [healthyWidget] }));
+  assert.match(healthyEn, /icon-tile tile-green/);
+  assert.match(healthyEn, /text-positive">All configured services are reachable\.<\/p>/);
+
+  const healthyEl = await renderInLang("el", React.createElement(ChatWidgets, { widgets: [healthyWidget] }));
+  assert.match(healthyEl, /icon-tile tile-green/);
+  assert.match(healthyEl, /text-positive">Όλες οι ρυθμισμένες υπηρεσίες είναι προσβάσιμες\.<\/p>/);
+
+  // Unconfigured-only -> tile-green, omits allServicesHealthy, no tile-red or unreachable summary
+  const unconfiguredWidget = {
+    kind: "admin_health",
+    title: "Server health",
+    services: {
+      omnisub: { configured: false, reachable: false, maintenance: false },
+      maintainerr: { configured: false, reachable: false, maintenance: false },
+    },
+  };
+  const unconfEn = await renderInLang("en", React.createElement(ChatWidgets, { widgets: [unconfiguredWidget] }));
+  assert.match(unconfEn, /icon-tile tile-green/);
+  assert.doesNotMatch(unconfEn, /icon-tile tile-red/);
+  assert.doesNotMatch(unconfEn, /All configured services are reachable\./);
+  assert.doesNotMatch(unconfEn, /unreachable\./);
+
+  const unconfEl = await renderInLang("el", React.createElement(ChatWidgets, { widgets: [unconfiguredWidget] }));
+  assert.match(unconfEl, /icon-tile tile-green/);
+  assert.doesNotMatch(unconfEl, /icon-tile tile-red/);
+  assert.doesNotMatch(unconfEl, /Όλες οι ρυθμισμένες υπηρεσίες είναι προσβάσιμες\./);
+  assert.doesNotMatch(unconfEl, /δεν είναι προσβάσιμ/);
 });
 
 test("Admin Server & Streams renders tag-amber maintenance pills and localized maintenance status copy", () => {
