@@ -1738,7 +1738,7 @@ async def test_get_my_requests_indexed_title_scans_bounded_calls_and_cache_reuse
     async def fake_limit_summary(_pid: str):
         return limit_summary
 
-    async def fake_resolve_pid(_user):
+    async def fake_resolve_pid(_user, **_kwargs):
         return "pul-perf"
 
     monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))

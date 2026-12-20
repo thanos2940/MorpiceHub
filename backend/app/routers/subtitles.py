@@ -23,7 +23,12 @@ from app import subtitles
 from app.auth.deps import get_current_user, get_current_user_detached
 from app.config import settings
 from app.db import engine, get_session
-from app.integrations.base import IntegrationError, ServiceMaintenanceError
+from app.errors import retry_after_headers
+from app.integrations.base import (
+    CircuitBreakerOpenError,
+    IntegrationError,
+    ServiceMaintenanceError,
+)
 from app.integrations.discord import discord
 from app.integrations.omnisub import OmnisubError, omnisub
 from app.integrations.tautulli import tautulli
@@ -90,11 +95,18 @@ _STATUS_FOR_CODE = {
 }
 
 
-def _refuse(code: str, user: User, extra: dict | None = None) -> HTTPException:
+def _refuse(
+    code: str,
+    user: User,
+    extra: dict | None = None,
+    *,
+    headers: dict[str, str] | None = None,
+) -> HTTPException:
     # Anything unlisted is Omnisub misbehaving (a bad key, a 500), not the caller.
     return HTTPException(
         status_code=_STATUS_FOR_CODE.get(code, status.HTTP_502_BAD_GATEWAY),
         detail={"code": code, "message": subtitles.error_message(code, user.locale, extra)},
+        headers=headers,
     )
 
 
@@ -241,7 +253,11 @@ async def lookup_subtitles(
     try:
         result = await subtitles.lookup(_item(body), body.season, body.episodes)
     except OmnisubError as exc:
-        raise _refuse(exc.code, user, exc.extra) from exc
+        if exc.code == "maintenance" or isinstance(
+            exc, (ServiceMaintenanceError, CircuitBreakerOpenError)
+        ):
+            log.info("Subtitle lookup by %s skipped: %s", user.username, exc)
+        raise _refuse(exc.code, user, exc.extra, headers=retry_after_headers(exc)) from exc
     return subtitles.public_lookup(result, subtitles.is_admin(user))
 
 
@@ -269,11 +285,13 @@ async def request_subtitles(
     except subtitles.SubtitleError as exc:
         raise _refuse(exc.code, user, exc.extra) from exc
     except OmnisubError as exc:
-        if exc.code == "maintenance" or isinstance(exc, ServiceMaintenanceError):
-            log.info("Subtitle request by %s skipped (maintenance): %s", user.username, exc)
+        if exc.code == "maintenance" or isinstance(
+            exc, (ServiceMaintenanceError, CircuitBreakerOpenError)
+        ):
+            log.info("Subtitle request by %s skipped: %s", user.username, exc)
         else:
             log.warning("Subtitle request by %s failed: %s", user.username, exc)
-        raise _refuse(exc.code, user, exc.extra) from exc
+        raise _refuse(exc.code, user, exc.extra, headers=retry_after_headers(exc)) from exc
 
     return {
         "ok": True,
@@ -323,11 +341,13 @@ async def cancel_subtitle_request(
     except subtitles.SubtitleError as exc:
         raise _refuse(exc.code, user, exc.extra) from exc
     except OmnisubError as exc:
-        if exc.code == "maintenance" or isinstance(exc, ServiceMaintenanceError):
-            log.info("Subtitle cancel by %s skipped (maintenance): %s", user.username, exc)
+        if exc.code == "maintenance" or isinstance(
+            exc, (ServiceMaintenanceError, CircuitBreakerOpenError)
+        ):
+            log.info("Subtitle cancel by %s skipped: %s", user.username, exc)
         else:
             log.warning("Subtitle cancel by %s failed: %s", user.username, exc)
-        raise _refuse(exc.code, user, exc.extra) from exc
+        raise _refuse(exc.code, user, exc.extra, headers=retry_after_headers(exc)) from exc
     return {
         "ok": True,
         "request": subtitles.public_group(rows, subtitles.is_admin(user)),

@@ -26,6 +26,11 @@ export interface TabReturnScrollTarget {
   pinnedToBottom: boolean;
 }
 
+export interface PrependScrollAnchor {
+  prevScrollHeight: number;
+  prevScrollTop: number;
+}
+
 export interface ResizePinResult {
   state: ChatScrollFollowState;
   shouldPin: boolean;
@@ -248,5 +253,35 @@ export function syncTabReturnScrollState(
     nearBottom: input.pinnedToBottom ? true : state.nearBottom,
     lastScrollTop: input.restoredScrollTop,
     savedScrollTop: input.restoredScrollTop,
+  };
+}
+
+/**
+ * Compute the new scrollTop after prepending older messages above the current
+ * viewport so the previously top visible message stays anchored in place.
+ */
+export function resolvePrependScrollTop(
+  anchor: PrependScrollAnchor,
+  nextScrollHeight: number,
+): number {
+  const delta = Math.max(0, nextScrollHeight - anchor.prevScrollHeight);
+  return anchor.prevScrollTop + delta;
+}
+
+/**
+ * Sync scroll-follow state after restoring scrollTop for prepended messages
+ * without re-enabling bottom auto-follow.
+ */
+export function syncPrependScrollState(
+  state: ChatScrollFollowState,
+  restoredScrollTop: number,
+): ChatScrollFollowState {
+  return {
+    ...state,
+    autoFollow: false,
+    nearBottom: false,
+    follow: false,
+    lastScrollTop: restoredScrollTop,
+    savedScrollTop: restoredScrollTop,
   };
 }
