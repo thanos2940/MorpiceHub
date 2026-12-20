@@ -49,6 +49,21 @@ class _EmptyBulkQuotaResult(Exception):
     """Internal sentinel preventing async_ttl_cache from caching empty fallback results."""
 
 
+_WATCHLIST_STATUS_ALIASES = {
+    "watchlist": "watchlisted",
+    "synced": "watchlisted",
+    "completed": "available",
+}
+
+
+def normalize_watchlist_status(raw_status: Any) -> str:
+    """Normalize raw Pulsarr/Plex watchlist status tokens to canonical values."""
+    token = str(raw_status or "").strip().lower()
+    if not token:
+        return "watchlisted"
+    return _WATCHLIST_STATUS_ALIASES.get(token, token)
+
+
 def _normalize_media_type(raw_type: Any) -> str:
     mt = str(raw_type or "movie").strip().lower()
     if mt in {"show", "series", "tv"}:
@@ -572,7 +587,7 @@ class PulsarrClient(ServiceClient):
             if not isinstance(raw, dict):
                 continue
             rk = raw.get("rating_key") or raw.get("ratingKey") or raw.get("key")
-            status = str(raw.get("status") or "watchlist").strip().lower()
+            status = normalize_watchlist_status(raw.get("status"))
             entry: dict[str, Any] = {
                 "title": str(raw.get("title") or raw.get("contentTitle") or "").strip(),
                 "media_type": _normalize_media_type(
