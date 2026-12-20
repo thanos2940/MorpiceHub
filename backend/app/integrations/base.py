@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import hashlib
+import http.cookiejar
 import json
 import logging
 import re
@@ -69,6 +70,43 @@ def build_timeout(
     effective = DEFAULT_TIMEOUT if timeout is None else float(timeout)
     effective_connect = min(float(connect), effective)
     return httpx.Timeout(effective, connect=effective_connect)
+
+
+def _cap_timeout_to_remaining(
+    base_timeout: httpx.Timeout,
+    remaining: float,
+) -> httpx.Timeout:
+    """Cap every phase of an httpx.Timeout to the remaining deadline budget."""
+    budget = max(0.001, float(remaining))
+
+    def _cap(value: float | None) -> float:
+        return budget if value is None else min(value, budget)
+
+    return httpx.Timeout(
+        connect=_cap(base_timeout.connect),
+        read=_cap(base_timeout.read),
+        write=_cap(base_timeout.write),
+        pool=_cap(base_timeout.pool),
+    )
+
+
+class _CookielessJar(http.cookiejar.CookieJar):
+    """CookieJar that never stores response cookies or sends jar cookies.
+
+    The process-wide HTTP pool is shared across LAN services that often share a
+    hostname on different ports. Disabling automatic cookie persistence prevents
+    session cookies (such as qBittorrent's SID) from leaking across services or
+    lingering after an explicit client-side session reset.
+    """
+
+    def extract_cookies(self, response: Any, request: Any) -> None:
+        return None
+
+    def set_cookie(self, cookie: Any) -> None:
+        return None
+
+    def add_cookie_header(self, request: Any) -> None:
+        return None
 
 
 _client: httpx.AsyncClient | None = None
@@ -208,6 +246,7 @@ async def get_http_client() -> httpx.AsyncClient:
                     timeout=build_timeout(),
                     limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
                     follow_redirects=True,
+                    cookies=_CookielessJar(),
                 )
     return _client
 
@@ -575,40 +614,63 @@ class ServiceClient:
         *,
         timeout: float | httpx.Timeout | None = None,
         connect_only_retries: bool = False,
+        max_attempts: int | None = None,
+        deadline: float | None = None,
+        record_breaker_success: bool = True,
         **kwargs,
     ) -> httpx.Response:
+        if deadline is not None and deadline - time.monotonic() <= 0:
+            raise httpx.TimeoutException("request deadline exceeded")
+
         allowed, is_probe = self.breaker.try_acquire()
         if not allowed:
             raise self._breaker_open_error(self.breaker.retry_after())
 
         is_safe = (not connect_only_retries) and method.upper() in SAFE_HTTP_METHODS
         retry_errors = TRANSPORT_RETRY_ERRORS if is_safe else CONNECT_RETRY_ERRORS
-        # A half-open probe gets exactly one attempt so a dead service is not
-        # hammered while the breaker decides whether to close again.
-        max_attempts = 1 if is_probe else (
+        default_max_attempts = (
             SAFE_RETRY_ATTEMPTS if is_safe else CONNECT_RETRY_ATTEMPTS
         )
+        # A half-open probe gets exactly one attempt so a dead service is not
+        # hammered while the breaker decides whether to close again.
+        if is_probe:
+            effective_max_attempts = 1
+        elif max_attempts is not None:
+            effective_max_attempts = max(1, min(int(max_attempts), default_max_attempts))
+        else:
+            effective_max_attempts = default_max_attempts
         structured_timeout = build_timeout(self.timeout if timeout is None else timeout)
 
         try:
-            for attempt in range(max_attempts):
+            for attempt in range(effective_max_attempts):
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise httpx.TimeoutException("request deadline exceeded")
+                    attempt_timeout = _cap_timeout_to_remaining(structured_timeout, remaining)
+                else:
+                    attempt_timeout = structured_timeout
+
                 client = await self._get_http_client()
                 try:
                     response = await client.request(
                         method,
                         url,
-                        timeout=structured_timeout,
+                        timeout=attempt_timeout,
                         **kwargs,
                     )
                 except retry_errors:
-                    if attempt + 1 >= max_attempts:
+                    if attempt + 1 >= effective_max_attempts:
                         raise
-                    await asyncio.sleep(RETRY_BACKOFF_BASE * (2**attempt))
+                    delay = RETRY_BACKOFF_BASE * (2**attempt)
+                    if deadline is not None and deadline - time.monotonic() <= delay:
+                        raise
+                    await asyncio.sleep(delay)
                     continue
 
                 if response.status_code >= 500:
                     self.breaker.record_failure()
-                else:
+                elif record_breaker_success:
                     self.breaker.record_success()
                 return response
         except (httpx.TransportError, httpx.TimeoutException):

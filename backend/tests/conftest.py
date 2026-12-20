@@ -186,6 +186,7 @@ def fresh_upstream_caches():
         pulsarr.list_users.cache_clear()
         for svc in clients:
             svc.breaker.reset()
+        qbittorrent.reset_auth_backoff()
         gemini_client.clear_google_search_capability_cache()
         gemini_breaker.reset()
         _tracker.reset()

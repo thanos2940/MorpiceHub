@@ -7,8 +7,12 @@ and ETA calculation for MorpiceHub and its AI assistant.
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import hashlib
 import logging
+import math
 import re
+import time
 from collections.abc import Iterable
 from typing import Any
 
@@ -38,6 +42,23 @@ ACTIVE_DOWNLOAD_STATES = {
 TORRENT_HASH_CHUNK_SIZE = 50
 NON_SEEDING_TORRENT_FILTERS = ("downloading", "paused", "errored")
 _PARSED_SCOPED_CACHE_MAXSIZE = 64
+
+# Auth-failure guard: pause login attempts strictly below qBittorrent's default
+# MaxAuthenticationFailCount=5 IP ban threshold.
+AUTH_FAILURE_THRESHOLD = 3
+AUTH_FAILURE_COOLDOWN = 60.0
+
+# Total monotonic deadline budget for a single request_qb() call (initial login,
+# primary request, optional re-login, and retry) so worst-case latency stays
+# strictly below the frontend's 15s DEFAULT_TIMEOUT_MS window.
+QB_REQUEST_DEADLINE_SECONDS = 12.0
+
+_qb_deadline_var: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "_qb_deadline_var", default=None
+)
+_qb_login_max_attempts_var: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "_qb_login_max_attempts_var", default=None
+)
 
 
 def _normalize_hashes(hashes: Iterable[str] | None) -> tuple[str, ...] | None:
@@ -237,6 +258,9 @@ class QBittorrentClient(ServiceClient):
         self.password = password if password is not None else settings.qbittorrent_password
         self._sid: str | None = None
         self._auth_lock: asyncio.Lock | None = None
+        self._auth_failures: int = 0
+        self._auth_cooldown_until: float | None = None
+        self._auth_credential_fingerprint: str = self._credential_fingerprint()
         self._parsed_torrents_source: list[dict] | None = None
         self._parsed_torrents_cache: list[dict[str, Any]] | None = None
         self._parsed_scoped_cache: dict[
@@ -257,18 +281,78 @@ class QBittorrentClient(ServiceClient):
             self._auth_lock = asyncio.Lock()
         return self._auth_lock
 
+    def _credential_fingerprint(self) -> str:
+        """Hash current connection/credential tuple without storing raw secrets."""
+        payload = f"{self.base_url or ''}\x00{self.username or ''}\x00{self.password or ''}"
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def _sync_auth_credentials(self) -> None:
+        """Reset auth cooldown automatically when qBittorrent credentials or URL change."""
+        current = self._credential_fingerprint()
+        if current != self._auth_credential_fingerprint:
+            self._auth_credential_fingerprint = current
+            self._auth_failures = 0
+            self._auth_cooldown_until = None
+
+    def reset_auth_backoff(self) -> None:
+        """Clear auth-failure cooldown state (used on recovery, reload, or tests)."""
+        self._auth_failures = 0
+        self._auth_cooldown_until = None
+        self._auth_credential_fingerprint = self._credential_fingerprint()
+
+    def _check_auth_cooldown(self) -> None:
+        """Fail fast with HTTP 403 while login attempts are paused after auth failures."""
+        self._sync_auth_credentials()
+        if self._auth_cooldown_until is None:
+            return
+        remaining = self._auth_cooldown_until - time.monotonic()
+        if remaining > 0:
+            retry_s = max(1, math.ceil(remaining))
+            raise IntegrationError(
+                self.name,
+                f"Authentication paused after repeated failures (retry in {retry_s}s)",
+                status_code=403,
+            )
+        # Cooldown elapsed: allow a single probe attempt. Keep _auth_failures at
+        # threshold so a failed probe re-enters cooldown immediately rather than
+        # burning another full burst of failures toward qBittorrent's IP ban limit.
+        self._auth_cooldown_until = None
+
+    def _record_auth_failure(self) -> None:
+        self._auth_failures += 1
+        if self._auth_failures >= AUTH_FAILURE_THRESHOLD:
+            self._auth_cooldown_until = time.monotonic() + AUTH_FAILURE_COOLDOWN
+            log.warning(
+                "[%s] pausing login attempts for %ds after %d consecutive authentication failures",
+                self.name,
+                int(AUTH_FAILURE_COOLDOWN),
+                self._auth_failures,
+            )
+
+    def _record_auth_success(self) -> None:
+        self._auth_failures = 0
+        self._auth_cooldown_until = None
+        self._auth_credential_fingerprint = self._credential_fingerprint()
+
     def _auth_headers(self) -> dict[str, str]:
         headers = {"Accept": "application/json"}
         if self._sid:
             headers["Cookie"] = f"SID={self._sid}"
         return headers
 
-    async def _login(self) -> bool:
+    async def _login(
+        self,
+        *,
+        deadline: float | None = None,
+        max_attempts: int | None = None,
+    ) -> bool:
         """Authenticate with qBittorrent WebUI API v2 and store the SID cookie."""
         base = self._require()
         if not self.username:
             # If no username configured, assume auth is bypassed (e.g. localhost/LAN whitelist)
             return True
+
+        self._check_auth_cooldown()
 
         url = f"{base}/api/v2/auth/login"
         data = {
@@ -276,12 +360,22 @@ class QBittorrentClient(ServiceClient):
             "password": self.password or "",
         }
 
+        effective_deadline = (
+            deadline if deadline is not None else _qb_deadline_var.get()
+        )
+        effective_max_attempts = (
+            max_attempts if max_attempts is not None else _qb_login_max_attempts_var.get()
+        )
+
         try:
             response = await self._send(
                 "POST",
                 url,
                 data=data,
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
+                deadline=effective_deadline,
+                max_attempts=effective_max_attempts,
+                record_breaker_success=False,
             )
         except IntegrationError:
             raise
@@ -292,6 +386,8 @@ class QBittorrentClient(ServiceClient):
             ) from exc
 
         if response.status_code == 403 or response.text.strip() == "Fails.":
+            self._sid = None
+            self._record_auth_failure()
             raise IntegrationError(
                 self.name,
                 "Authentication failed: invalid username or password",
@@ -320,14 +416,31 @@ class QBittorrentClient(ServiceClient):
                 sid = match.group(1)
 
         self._sid = sid
+        self._record_auth_success()
+        self.breaker.record_success()
         log.debug("qBittorrent authentication successful (SID acquired: %s)", bool(sid))
         return True
 
-    async def _ensure_auth(self) -> None:
-        if self.username and not self._sid:
-            async with self._get_auth_lock():
-                if not self._sid:
+    async def _ensure_auth(self, *, deadline: float | None = None) -> bool:
+        """Ensure an active session exists; returns True if a fresh login occurred."""
+        if not self.username:
+            return False
+        self._sync_auth_credentials()
+        if self._sid:
+            return False
+        async with self._get_auth_lock():
+            self._sync_auth_credentials()
+            if not self._sid:
+                if deadline is not None:
+                    token = _qb_deadline_var.set(deadline)
+                    try:
+                        await self._login()
+                    finally:
+                        _qb_deadline_var.reset(token)
+                else:
                     await self._login()
+                return True
+        return False
 
     async def request_qb(
         self,
@@ -340,35 +453,15 @@ class QBittorrentClient(ServiceClient):
     ) -> Any:
         """Make an authenticated request to qBittorrent with session cookie and re-login retry."""
         base = self._require()
-        await self._ensure_auth()
-
-        url = f"{base}{path}"
-        used_sid = self._sid
-        headers = self._auth_headers()
-
+        deadline = time.monotonic() + QB_REQUEST_DEADLINE_SECONDS
+        deadline_token = _qb_deadline_var.set(deadline)
         try:
-            response = await self._send(
-                method,
-                url,
-                params=params,
-                data=data,
-                json=json_body,
-                headers=headers,
-            )
-        except (IntegrationError, Exception) as exc:
-            # Let transport/timeout exceptions propagate as IntegrationError
-            if not isinstance(exc, IntegrationError):
-                raise IntegrationError(self.name, format_transport_error(exc)) from exc
-            raise
+            logged_in = bool(await self._ensure_auth())
 
-        # If session expired or unauthorized, attempt re-login once
-        if response.status_code in {401, 403} and self.username:
-            async with self._get_auth_lock():
-                if self._sid is None or self._sid == used_sid:
-                    log.info("qBittorrent session expired or unauthorized, re-authenticating...")
-                    self._sid = None
-                    await self._login()
+            url = f"{base}{path}"
+            used_sid = self._sid
             headers = self._auth_headers()
+
             try:
                 response = await self._send(
                     method,
@@ -377,14 +470,62 @@ class QBittorrentClient(ServiceClient):
                     data=data,
                     json=json_body,
                     headers=headers,
+                    deadline=deadline,
                 )
-            except IntegrationError:
+            except (IntegrationError, Exception) as exc:
+                # Let transport/timeout exceptions propagate as IntegrationError
+                if not isinstance(exc, IntegrationError):
+                    raise IntegrationError(self.name, format_transport_error(exc)) from exc
                 raise
-            except Exception as exc:
-                raise IntegrationError(
-                    self.name,
-                    format_transport_error(exc, prefix="retry failed"),
-                ) from exc
+
+            # If session expired or unauthorized, attempt re-login once within the
+            # remaining deadline budget — unless _ensure_auth already logged in
+            # during this same call.
+            if (
+                response.status_code in {401, 403}
+                and self.username
+                and not logged_in
+                and deadline - time.monotonic() > 0
+            ):
+                refreshed = False
+                async with self._get_auth_lock():
+                    if self._sid is None or self._sid == used_sid:
+                        if deadline - time.monotonic() > 0:
+                            log.info(
+                                "qBittorrent session expired or unauthorized, re-authenticating..."
+                            )
+                            self._sid = None
+                            attempts_token = _qb_login_max_attempts_var.set(1)
+                            try:
+                                await self._login()
+                            finally:
+                                _qb_login_max_attempts_var.reset(attempts_token)
+                            refreshed = True
+                    else:
+                        refreshed = True
+
+                if refreshed and deadline - time.monotonic() > 0:
+                    headers = self._auth_headers()
+                    try:
+                        response = await self._send(
+                            method,
+                            url,
+                            params=params,
+                            data=data,
+                            json=json_body,
+                            headers=headers,
+                            deadline=deadline,
+                            max_attempts=1,
+                        )
+                    except IntegrationError:
+                        raise
+                    except Exception as exc:
+                        raise IntegrationError(
+                            self.name,
+                            format_transport_error(exc, prefix="retry failed"),
+                        ) from exc
+        finally:
+            _qb_deadline_var.reset(deadline_token)
 
         if response.status_code >= 400:
             detail = sanitize_error_message(response.text[:4000])
