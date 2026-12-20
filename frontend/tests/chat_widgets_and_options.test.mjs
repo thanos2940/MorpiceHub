@@ -20,7 +20,11 @@ const {
 } = await server.ssrLoadModule("./src/utils/media.ts");
 const { classifyOptionIntent, isOtherOption, matchesOwnerOption, resolveEscalationPrompt } =
   await server.ssrLoadModule("./src/utils/chatOptions.ts");
-const { buildResolvedEscalationsMap } = await server.ssrLoadModule("./src/utils/chatEscalations.ts");
+const {
+  appendUniqueWidget,
+  buildResolvedEscalationsMap,
+  serializeWidgetCanonical,
+} = await server.ssrLoadModule("./src/utils/chatEscalations.ts");
 const {
   WIDGET_LIST_PREVIEW_LIMIT,
   mergeEscalationState,
@@ -378,4 +382,170 @@ test("isIdleDownloadState detects 0% non-stuck idle downloads without overriding
   // Actively transferring downloads are not idle even at 0%
   assert.equal(isIdleDownloadState({ progress: 0, speed: "1.2 MB/s", stuck: false }), false);
   assert.equal(isIdleDownloadState({ progress: 42, speed: "5.8 MB/s", stuck: false }), false);
+});
+
+test("appendUniqueWidget keeps distinct widgets sharing a title (playback, media_tracks, media_status)", () => {
+  // Concurrent playback streams of the same title on different players
+  const playbackTv = {
+    kind: "playback",
+    title: "Dune: Part Two",
+    player: "Living Room Apple TV",
+    state: "playing",
+    is_transcoding: false,
+    reasons: [],
+    severity: "ok",
+  };
+  const playbackPhone = {
+    kind: "playback",
+    title: "Dune: Part Two",
+    player: "iPhone 15",
+    state: "playing",
+    is_transcoding: true,
+    reasons: ["Bandwidth limit"],
+    severity: "degraded",
+  };
+  let widgets = appendUniqueWidget([], playbackTv);
+  widgets = appendUniqueWidget(widgets, playbackPhone);
+  assert.equal(widgets.length, 2);
+  assert.equal(widgets[0].player, "Living Room Apple TV");
+  assert.equal(widgets[1].player, "iPhone 15");
+
+  // Multiple episodes of the same series sharing a title
+  const tracksEp1 = {
+    kind: "media_tracks",
+    title: "Severance",
+    media_type: "show",
+    season: 1,
+    episode: 1,
+    audio: [{ language: "English", codec: "eac3" }],
+    subtitles: [{ language: "Greek", language_code: "ell" }],
+  };
+  const tracksEp2 = {
+    kind: "media_tracks",
+    title: "Severance",
+    media_type: "show",
+    season: 1,
+    episode: 2,
+    audio: [{ language: "English", codec: "eac3" }],
+    subtitles: [],
+  };
+  widgets = appendUniqueWidget([], tracksEp1);
+  widgets = appendUniqueWidget(widgets, tracksEp2);
+  assert.equal(widgets.length, 2);
+  assert.equal(widgets[0].episode, 1);
+  assert.equal(widgets[1].episode, 2);
+
+  // Same-title media_status differentiated by year and media_type
+  const statusMovie = {
+    kind: "media_status",
+    title: "Fargo",
+    year: 1996,
+    media_type: "movie",
+    poster: null,
+    on_server: true,
+    in_library: true,
+    plex_url: "https://plex.example/movie",
+    resolution: "1080p",
+  };
+  const statusShow = {
+    kind: "media_status",
+    title: "Fargo",
+    year: 2014,
+    media_type: "show",
+    poster: null,
+    on_server: true,
+    in_library: true,
+    plex_url: "https://plex.example/show",
+    resolution: "4K",
+  };
+  widgets = appendUniqueWidget([], statusMovie);
+  widgets = appendUniqueWidget(widgets, statusShow);
+  assert.equal(widgets.length, 2);
+  assert.equal(widgets[0].year, 1996);
+  assert.equal(widgets[1].year, 2014);
+});
+
+test("appendUniqueWidget keeps distinct titleless widgets of the same kind", () => {
+  const titlelessTracksA = {
+    kind: "media_tracks",
+    season: 2,
+    episode: 1,
+    audio: [{ language: "English" }],
+  };
+  const titlelessTracksB = {
+    kind: "media_tracks",
+    season: 2,
+    episode: 2,
+    audio: [{ language: "English" }],
+  };
+  let widgets = appendUniqueWidget([], titlelessTracksA);
+  widgets = appendUniqueWidget(widgets, titlelessTracksB);
+  assert.equal(widgets.length, 2);
+
+  const downloadsA = {
+    kind: "downloads",
+    total_download_speed: "4.0 MB/s",
+    items: [{ title: "Movie A", progress_percent: 45, state: "downloading" }],
+  };
+  const downloadsB = {
+    kind: "downloads",
+    total_download_speed: "8.2 MB/s",
+    items: [{ title: "Movie B", progress_percent: 80, state: "downloading" }],
+  };
+  widgets = appendUniqueWidget([], downloadsA);
+  widgets = appendUniqueWidget(widgets, downloadsB);
+  assert.equal(widgets.length, 2);
+});
+
+test("appendUniqueWidget suppresses exact duplicates across key orders and preserves array reference", () => {
+  const first = {
+    kind: "media_tracks",
+    title: "Andor",
+    season: 1,
+    episode: 3,
+    poster: undefined,
+    audio: [{ codec: "eac3", language: "English" }],
+    subtitles: [{ language_code: "ell", language: "Greek" }],
+  };
+  const reorderedDuplicate = {
+    subtitles: [{ language: "Greek", language_code: "ell" }],
+    audio: [{ language: "English", codec: "eac3" }],
+    episode: 3,
+    season: 1,
+    title: "Andor",
+    kind: "media_tracks",
+  };
+
+  assert.equal(
+    serializeWidgetCanonical(first),
+    serializeWidgetCanonical(reorderedDuplicate),
+  );
+
+  const initial = appendUniqueWidget([], first);
+  const afterDup = appendUniqueWidget(initial, reorderedDuplicate);
+  assert.equal(afterDup, initial);
+  assert.equal(afterDup.length, 1);
+
+  // Array order is semantically significant and must not be collapsed
+  const differentArrayOrder = {
+    kind: "downloads",
+    items: [
+      { title: "First", progress_percent: 10, state: "downloading" },
+      { title: "Second", progress_percent: 20, state: "downloading" },
+    ],
+  };
+  const swappedArrayOrder = {
+    kind: "downloads",
+    items: [
+      { title: "Second", progress_percent: 20, state: "downloading" },
+      { title: "First", progress_percent: 10, state: "downloading" },
+    ],
+  };
+  assert.notEqual(
+    serializeWidgetCanonical(differentArrayOrder),
+    serializeWidgetCanonical(swappedArrayOrder),
+  );
+  const withFirstOrder = appendUniqueWidget([], differentArrayOrder);
+  const withSwappedOrder = appendUniqueWidget(withFirstOrder, swappedArrayOrder);
+  assert.equal(withSwappedOrder.length, 2);
 });

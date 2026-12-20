@@ -11,6 +11,7 @@ import {
   localizePlaybackState,
   resolvePlaybackReasons,
 } from "../utils/widgetI18n";
+import { filterDegradedForMaintenance } from "../utils/statusMappers";
 import {
   BellIcon,
   CheckIcon,
@@ -253,23 +254,36 @@ export function AdminHealthWidget({ widget }: { widget: AdminHealthData }) {
   const radarrWarnings = widget.arr_health?.radarr ?? [];
   const sonarrWarnings = widget.arr_health?.sonarr ?? [];
   const counts = widget.counts;
-  const degradedMap: Record<string, string> = {
-    ...(widget.arr_health?.degraded ?? {}),
-    ...(widget.degraded ?? {}),
-  };
+  const degradedMap = filterDegradedForMaintenance(
+    {
+      ...(widget.arr_health?.degraded ?? {}),
+      ...(widget.degraded ?? {}),
+    },
+    widget.services,
+  );
   const degradedKeys = Object.keys(degradedMap);
   const degradedNames = degradedKeys
     .map((k) => (k.toLowerCase() === "qbittorrent" ? "qBittorrent" : k.charAt(0).toUpperCase() + k.slice(1)))
     .join(", ");
 
+  const configuredServices = services.filter(([, info]) => info.configured);
+  const maintenanceServices = configuredServices.filter(([, info]) => Boolean(info.maintenance));
+  const unreachableServices = configuredServices.filter(([, info]) => !info.maintenance && !info.reachable);
+  const hasLowDisk = disks.some((disk) => Boolean(disk.low));
   const hasDegraded = degradedKeys.length > 0;
   const hasAlerts = radarrWarnings.length > 0 || sonarrWarnings.length > 0;
+  const headerTileTone =
+    unreachableServices.length > 0 || hasLowDisk
+      ? "tile-red"
+      : hasAlerts || hasDegraded || maintenanceServices.length > 0
+        ? "tile-amber"
+        : "tile-green";
 
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2.5">
-          <span className={`icon-tile ${hasAlerts || hasDegraded ? "tile-amber" : "tile-green"}`}>
+          <span className={`icon-tile ${headerTileTone}`}>
             <ServerIcon className="h-[18px] w-[18px]" />
           </span>
           <h2 className="text-body font-semibold text-label">
@@ -406,16 +420,35 @@ export function AdminHealthWidget({ widget }: { widget: AdminHealthData }) {
             ))}
           </ul>
         </div>
-      ) : (
-        !hasDegraded &&
-        services.length > 0 && (
+      ) : !hasDegraded ? (
+        unreachableServices.length > 0 ? (
+          <p className="mt-3 text-footnote text-danger">
+            {t("chat.widgets.servicesUnreachableCount", {
+              count: unreachableServices.length,
+              defaultValue:
+                unreachableServices.length === 1
+                  ? "{{count}} configured service is unreachable."
+                  : "{{count}} configured services are unreachable.",
+            })}
+          </p>
+        ) : maintenanceServices.length > 0 ? (
+          <p className="mt-3 text-footnote text-warning">
+            {t("chat.widgets.servicesMaintenanceCount", {
+              count: maintenanceServices.length,
+              defaultValue:
+                maintenanceServices.length === 1
+                  ? "{{count}} service is in maintenance."
+                  : "{{count}} services are in maintenance.",
+            })}
+          </p>
+        ) : configuredServices.length > 0 && !hasLowDisk ? (
           <p className="mt-3 text-footnote text-positive">
             {t("chat.widgets.allServicesHealthy", {
               defaultValue: "All configured services are reachable.",
             })}
           </p>
-        )
-      )}
+        ) : null
+      ) : null}
     </section>
   );
 }

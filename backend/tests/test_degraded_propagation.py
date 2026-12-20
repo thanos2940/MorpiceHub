@@ -514,6 +514,165 @@ def test_requests_me_pulsarr_http_503_propagates_degraded_end_to_end(
     assert total_calls == 3
 
 
+@respx.mock
+def test_requests_me_unlinked_user_pulsarr_lookup_503_propagates_degraded(
+    as_viewer: TestClient,
+    viewer: User,
+    db: Session,
+    monkeypatch,
+):
+    """Unlinked user (no pulsarr_user_id) gets degraded['pulsarr'] when Pulsarr list_users returns 503."""
+    viewer.plex_token_encrypted = encrypt_token("viewer-plex-token")
+    viewer.pulsarr_user_id = None
+    db.add(viewer)
+    db.commit()
+
+    media_requests._availability_index_cache.clear()
+    pulsarr.breaker.reset()
+    pulsarr.list_users.cache_clear()
+
+    monkeypatch.setattr(radarr, "base_url", "")
+    monkeypatch.setattr(radarr, "api_key", "")
+    monkeypatch.setattr(sonarr, "base_url", "")
+    monkeypatch.setattr(sonarr, "api_key", "")
+    monkeypatch.setattr(qbittorrent, "base_url", "")
+    monkeypatch.setattr(plex, "base_url", "")
+    monkeypatch.setattr(plex, "token", "")
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test:3003")
+    monkeypatch.setattr(pulsarr, "api_key", "pulsarr-key")
+    monkeypatch.setattr(plex_discover, "get_watchlist", AsyncMock(return_value=[]))
+
+    respx.get("http://pulsarr.test:3003/v1/users/list").respond(
+        status_code=503, text="service unavailable"
+    )
+
+    resp = as_viewer.get("/api/requests/me")
+    assert resp.status_code == 200
+    data = resp.json()
+
+    assert data["quota"] is None
+    assert "pulsarr" in data["degraded"]
+    assert "503" in data["degraded"]["pulsarr"]
+
+
+@respx.mock
+def test_requests_me_partial_and_cached_pulsarr_subcall_failure_preserves_quota_and_sets_degraded(
+    as_viewer: TestClient,
+    viewer: User,
+    db: Session,
+    monkeypatch,
+):
+    """Linked user with cached/200 movie quota and 503 on show/held gets surviving quota AND degraded['pulsarr']."""
+    viewer.plex_token_encrypted = encrypt_token("viewer-plex-token")
+    viewer.pulsarr_user_id = "43"
+    db.add(viewer)
+    db.commit()
+
+    media_requests._availability_index_cache.clear()
+    pulsarr.breaker.reset()
+    pulsarr.get_quota_status.cache_clear()
+    pulsarr.get_pending_held_count.cache_clear()
+    pulsarr.get_user_watchlist.cache_clear()
+
+    monkeypatch.setattr(radarr, "base_url", "")
+    monkeypatch.setattr(radarr, "api_key", "")
+    monkeypatch.setattr(sonarr, "base_url", "")
+    monkeypatch.setattr(sonarr, "api_key", "")
+    monkeypatch.setattr(qbittorrent, "base_url", "")
+    monkeypatch.setattr(plex, "base_url", "")
+    monkeypatch.setattr(plex, "token", "")
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test:3003")
+    monkeypatch.setattr(pulsarr, "api_key", "pulsarr-key")
+    monkeypatch.setattr(plex_discover, "get_watchlist", AsyncMock(return_value=[]))
+
+    respx.get(
+        "http://pulsarr.test:3003/v1/quota/users/43/status",
+        params={"contentType": "movie"},
+    ).respond(json={"quotaStatus": {"quotaLimit": 5, "currentUsage": 2, "exceeded": False}})
+    respx.get(
+        "http://pulsarr.test:3003/v1/quota/users/43/status",
+        params={"contentType": "show"},
+    ).respond(status_code=503, text="show quota down")
+    respx.get("http://pulsarr.test:3003/v1/quota/users/43/pending-held-count").respond(
+        status_code=503, text="held count down"
+    )
+    respx.get("http://pulsarr.test:3003/v1/users/43/watchlist").respond(status_code=404)
+
+    resp = as_viewer.get("/api/requests/me")
+    assert resp.status_code == 200
+    data = resp.json()
+
+    assert data["quota"] is not None
+    assert data["quota"]["movie"]["used"] == 2
+    assert data["quota"]["movie"]["limit"] == 5
+    assert data["quota"]["show"] is None
+    assert data["quota"]["degraded"] is True
+    assert set(data["quota"]["failed_subcalls"]) == {"show_quota", "pending_held_count"}
+    assert "pulsarr" in data["degraded"]
+    assert "503" in data["degraded"]["pulsarr"]
+
+    # Second call hits cached movie quota while show/held still fail -> still degraded!
+    pulsarr.breaker.reset()
+    resp2 = as_viewer.get("/api/requests/me")
+    assert resp2.status_code == 200
+    data2 = resp2.json()
+    assert data2["quota"]["movie"]["used"] == 2
+    assert "pulsarr" in data2["degraded"]
+
+
+@respx.mock
+def test_requests_me_pulsarr_all_404_not_marked_degraded(
+    as_viewer: TestClient,
+    viewer: User,
+    db: Session,
+    monkeypatch,
+):
+    """HTTP 404 across all four Pulsarr sub-endpoints means no quota/watchlist configured, not degraded."""
+    viewer.plex_token_encrypted = encrypt_token("viewer-plex-token")
+    viewer.pulsarr_user_id = "44"
+    db.add(viewer)
+    db.commit()
+
+    media_requests._availability_index_cache.clear()
+    pulsarr.breaker.reset()
+    pulsarr.get_quota_status.cache_clear()
+    pulsarr.get_pending_held_count.cache_clear()
+    pulsarr.get_user_watchlist.cache_clear()
+
+    monkeypatch.setattr(radarr, "base_url", "")
+    monkeypatch.setattr(radarr, "api_key", "")
+    monkeypatch.setattr(sonarr, "base_url", "")
+    monkeypatch.setattr(sonarr, "api_key", "")
+    monkeypatch.setattr(qbittorrent, "base_url", "")
+    monkeypatch.setattr(plex, "base_url", "")
+    monkeypatch.setattr(plex, "token", "")
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test:3003")
+    monkeypatch.setattr(pulsarr, "api_key", "pulsarr-key")
+    monkeypatch.setattr(plex_discover, "get_watchlist", AsyncMock(return_value=[]))
+
+    respx.get(
+        "http://pulsarr.test:3003/v1/quota/users/44/status",
+        params={"contentType": "movie"},
+    ).respond(status_code=404)
+    respx.get(
+        "http://pulsarr.test:3003/v1/quota/users/44/status",
+        params={"contentType": "show"},
+    ).respond(status_code=404)
+    respx.get("http://pulsarr.test:3003/v1/quota/users/44/pending-held-count").respond(
+        status_code=404
+    )
+    respx.get("http://pulsarr.test:3003/v1/users/44/watchlist").respond(status_code=404)
+
+    resp = as_viewer.get("/api/requests/me")
+    assert resp.status_code == 200
+    data = resp.json()
+
+    assert "pulsarr" not in data["degraded"]
+    assert data["quota"]["movie"] is None
+    assert data["quota"]["show"] is None
+    assert "degraded" not in data["quota"]
+
+
 def test_requests_search_returns_degraded_on_plex_discover_failure(
     as_viewer: TestClient,
     viewer: User,

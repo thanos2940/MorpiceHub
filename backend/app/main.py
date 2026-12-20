@@ -4,26 +4,34 @@ Serves the JSON API under /api and the built React SPA at everything else.
 """
 
 import asyncio
+from email.utils import parsedate
 import logging
 from logging.handlers import RotatingFileHandler
+from mimetypes import guess_type
+import os
 import re
+import stat
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import anyio
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers
+from starlette.exceptions import HTTPException
 from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES, GZipMiddleware
 from starlette.requests import Request
-from starlette.types import Scope
+from starlette.responses import Response
+from starlette.staticfiles import NotModifiedResponse
+from starlette.types import Receive, Scope, Send
 
 from app import __version__
 from app.config import REPO_ROOT, settings
 from app.db import init_db
-from app.errors import StructuredHTTPException
+from app.errors import StructuredHTTPException, integration_error_response
 from app.integrations.base import (
     IntegrationError,
-    ServiceMaintenanceError,
     close_http_client,
     load_maintenance_state,
 )
@@ -102,8 +110,199 @@ async def lifespan(_app: FastAPI):
     await close_http_client()
 
 
+_SIDECAR_ENCODINGS: tuple[tuple[str, str], ...] = (("br", ".br"), ("gzip", ".gz"))
+
+
+def _parse_accept_encoding(header_value: str) -> dict[str, float]:
+    """Parse an HTTP Accept-Encoding header into lowercase coding -> q-value."""
+    weights: dict[str, float] = {}
+    if not header_value:
+        return weights
+    for part in header_value.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        segments = [seg.strip() for seg in item.split(";")]
+        coding = segments[0].lower()
+        if not coding:
+            continue
+        q = 1.0
+        valid = True
+        for param in segments[1:]:
+            if not param:
+                continue
+            key, sep, value = param.partition("=")
+            if sep and key.strip().lower() == "q":
+                try:
+                    parsed = float(value.strip())
+                except ValueError:
+                    valid = False
+                    break
+                if not (0.0 <= parsed <= 1.0):
+                    valid = False
+                    break
+                q = parsed
+        if not valid:
+            continue
+        if coding not in weights or q > weights[coding]:
+            weights[coding] = q
+    return weights
+
+
+def _encoding_weight(weights: dict[str, float], encoding: str) -> float:
+    if encoding in weights:
+        return weights[encoding]
+    return weights.get("*", 0.0)
+
+
+def _preferred_encodings(header_value: str) -> list[str]:
+    """Return acceptable sidecar encodings ordered by q-weight, preferring br over gzip."""
+    weights = _parse_accept_encoding(header_value)
+    candidates: list[tuple[float, int, str]] = []
+    for priority, (encoding, _suffix) in enumerate(_SIDECAR_ENCODINGS):
+        weight = _encoding_weight(weights, encoding)
+        if weight > 0.0:
+            candidates.append((-weight, priority, encoding))
+    candidates.sort()
+    return [encoding for _, _, encoding in candidates]
+
+
+def _accepts_encoding(header_value: str, encoding: str) -> bool:
+    weights = _parse_accept_encoding(header_value)
+    return _encoding_weight(weights, encoding.lower()) > 0.0
+
+
+def _is_not_modified(response_headers: Headers, request_headers: Headers) -> bool:
+    if if_none_match := request_headers.get("if-none-match"):
+        if if_none_match.strip() == "*":
+            return True
+        etag = response_headers.get("etag")
+        if etag is not None:
+            return etag in [
+                tag.strip().removeprefix("W/") for tag in if_none_match.split(",")
+            ]
+
+    try:
+        if_modified_since = parsedate(request_headers["if-modified-since"])
+        last_modified = parsedate(response_headers["last-modified"])
+        if (
+            if_modified_since is not None
+            and last_modified is not None
+            and if_modified_since >= last_modified
+        ):
+            return True
+    except KeyError:
+        pass
+
+    return False
+
+
+def _resolve_sidecar(
+    logical_path: Path,
+    suffix: str,
+    root_dirs: tuple[Path, ...],
+) -> tuple[Path, os.stat_result] | None:
+    candidate = Path(f"{logical_path}{suffix}")
+    try:
+        candidate_real = os.path.realpath(candidate)
+    except OSError:
+        return None
+    if root_dirs:
+        in_bounds = False
+        for root in root_dirs:
+            root_real = os.path.realpath(root)
+            try:
+                if os.path.commonpath([candidate_real, root_real]) == root_real:
+                    in_bounds = True
+                    break
+            except ValueError:
+                continue
+        if not in_bounds:
+            return None
+    try:
+        sidecar_stat = os.stat(candidate_real)
+    except OSError:
+        return None
+    if not stat.S_ISREG(sidecar_stat.st_mode):
+        return None
+    return Path(candidate_real), sidecar_stat
+
+
+def _build_static_file_response(
+    full_path: str | os.PathLike[str],
+    stat_result: os.stat_result,
+    request_headers: Headers,
+    *,
+    media_type: str | None = None,
+    extra_headers: dict[str, str] | None = None,
+    root_dirs: tuple[Path, ...] = (),
+    status_code: int = 200,
+    check_not_modified: bool = True,
+) -> Response:
+    """Build a FileResponse negotiating precompressed .br/.gz sidecars."""
+    logical_path = Path(full_path)
+    resolved_media_type = (
+        media_type or guess_type(str(logical_path))[0] or "application/octet-stream"
+    )
+
+    available_sidecars: dict[str, tuple[Path, os.stat_result]] = {}
+    for encoding, suffix in _SIDECAR_ENCODINGS:
+        resolved = _resolve_sidecar(logical_path, suffix, root_dirs)
+        if resolved is not None:
+            available_sidecars[encoding] = resolved
+
+    chosen_encoding: str | None = None
+    served_path: Path = logical_path
+    served_stat: os.stat_result = stat_result
+    if available_sidecars:
+        for encoding in _preferred_encodings(request_headers.get("accept-encoding", "")):
+            if encoding in available_sidecars:
+                chosen_encoding = encoding
+                served_path, served_stat = available_sidecars[encoding]
+                break
+
+    headers = dict(extra_headers) if extra_headers else {}
+    if chosen_encoding is not None:
+        headers["Content-Encoding"] = chosen_encoding
+
+    response = FileResponse(
+        served_path,
+        status_code=status_code,
+        headers=headers,
+        media_type=resolved_media_type,
+        stat_result=served_stat,
+    )
+    if available_sidecars:
+        response.headers.add_vary_header("Accept-Encoding")
+    if chosen_encoding is not None and "etag" in response.headers:
+        etag = response.headers["etag"]
+        if etag.endswith('"'):
+            response.headers["etag"] = f'{etag[:-1]}-{chosen_encoding}"'
+        else:
+            response.headers["etag"] = f"{etag}-{chosen_encoding}"
+
+    if check_not_modified and _is_not_modified(response.headers, request_headers):
+        return NotModifiedResponse(response.headers)
+    return response
+
+
+class NegotiatingGZipMiddleware(GZipMiddleware):
+    """GZipMiddleware that respects RFC 9110 q=0 exclusions in Accept-Encoding."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":  # pragma: no cover
+            await self.app(scope, receive, send)
+            return
+        headers = Headers(scope=scope)
+        if not _accepts_encoding(headers.get("Accept-Encoding", ""), "gzip"):
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
+
+
 class SPAStaticFiles(StaticFiles):
-    """Serve the built SPA with cache headers that match how Vite names files.
+    """Serve the built SPA with cache headers that match how Vite names files
+    and build-time precompressed Brotli/gzip sidecar negotiation.
 
     Vite puts a content hash in every bundled asset's filename, so those can be
     cached permanently — the name changes whenever the bytes do. Everything
@@ -119,29 +318,52 @@ class SPAStaticFiles(StaticFiles):
     #: changes but their content does with every deploy.
     _ALWAYS_REVALIDATE = ("index.html", "sw.js", "manifest.webmanifest", "manifest.json")
 
-    async def get_response(self, path: str, scope: Scope):
-        response = await super().get_response(path, scope)
-        if response.status_code != 200:
-            return response
+    _SIDECAR_SUFFIXES = (".br", ".gz")
 
-        # Read the name off the file actually served, not off the request path:
-        # a request for "/" arrives here as "." and resolves to index.html, and
-        # naming it after the request would cache the deploy pointer for a day.
-        served = getattr(response, "path", None)
-        name = Path(served).name if served else path.rsplit("/", 1)[-1]
-
+    @classmethod
+    def _cache_headers_for(cls, name: str) -> dict[str, str]:
         if name == "sw.js":
-            response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-            response.headers["Service-Worker-Allowed"] = "/"
-        elif not name or name.endswith(".html") or name in self._ALWAYS_REVALIDATE:
-            response.headers["Cache-Control"] = "no-cache"
-        elif self._HASHED.search(name):
-            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
-        else:
-            # Icons and the like: stable enough to keep for a day, not so
-            # stable that a replacement should take a year to show up.
-            response.headers["Cache-Control"] = "public, max-age=86400"
-        return response
+            return {
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Service-Worker-Allowed": "/",
+            }
+        if not name or name.endswith(".html") or name in cls._ALWAYS_REVALIDATE:
+            return {"Cache-Control": "no-cache"}
+        if cls._HASHED.search(name):
+            return {"Cache-Control": "public, max-age=31536000, immutable"}
+        # Icons and the like: stable enough to keep for a day, not so
+        # stable that a replacement should take a year to show up.
+        return {"Cache-Control": "public, max-age=86400"}
+
+    async def get_response(self, path: str, scope: Scope):
+        # Do not expose generated .br/.gz sidecars directly when the logical
+        # asset exists alongside them.
+        if path.lower().endswith(self._SIDECAR_SUFFIXES):
+            base_path = path[:-3]
+            _, base_stat = await anyio.to_thread.run_sync(self.lookup_path, base_path)
+            if base_stat is not None and stat.S_ISREG(base_stat.st_mode):
+                raise HTTPException(status_code=404)
+        return await super().get_response(path, scope)
+
+    def file_response(
+        self,
+        full_path: str | os.PathLike[str],
+        stat_result: os.stat_result,
+        scope: Scope,
+        status_code: int = 200,
+    ) -> Response:
+        request_headers = Headers(scope=scope)
+        logical_name = Path(full_path).name
+        extra_headers = self._cache_headers_for(logical_name) if status_code == 200 else None
+        root_dirs = tuple(Path(d) for d in self.all_directories)
+        return _build_static_file_response(
+            full_path,
+            stat_result,
+            request_headers,
+            extra_headers=extra_headers,
+            root_dirs=root_dirs,
+            status_code=status_code,
+        )
 
 
 app = FastAPI(
@@ -158,7 +380,7 @@ app = FastAPI(
 # chat stream is meant to arrive a token at a time, and some reverse proxies
 # hold on to compressed streaming bodies.
 app.add_middleware(
-    GZipMiddleware,
+    NegotiatingGZipMiddleware,
     minimum_size=800,
     exclude_content_types=(*DEFAULT_EXCLUDED_CONTENT_TYPES, "text/event-stream"),
 )
@@ -215,23 +437,16 @@ app.include_router(push.router, prefix="/api")
 
 
 @app.exception_handler(IntegrationError)
-async def integration_error_handler(request: Request, exc: IntegrationError):
-    """Map unhandled upstream IntegrationError to HTTP 503 (maintenance) or HTTP 502."""
-    if isinstance(exc, ServiceMaintenanceError):
-        log.info(
-            "Integration in maintenance mode on %s %s: %s",
-            request.method,
-            request.url.path,
-            exc,
-        )
-        return JSONResponse(
-            {"detail": f"Service in maintenance mode: {exc.public_message}"},
-            status_code=503,
-        )
-    log.warning("Upstream integration error on %s %s: %s", request.method, request.url.path, exc)
-    return JSONResponse(
-        {"detail": f"Upstream service unavailable: {exc.public_message}"},
-        status_code=502,
+async def integration_error_handler(request: Request, exc: IntegrationError) -> JSONResponse:
+    """Map unhandled upstream IntegrationError to HTTP 503 (maintenance/open breaker) or HTTP 502."""
+    return integration_error_response(
+        exc,
+        fallback_error_code="upstream_unavailable",
+        fallback_detail=f"Upstream service unavailable: {exc.public_message}",
+        maintenance_detail=f"Service in maintenance mode: {exc.public_message}",
+        breaker_detail=f"Upstream service temporarily unavailable: {exc.public_message}",
+        logger=log,
+        log_context=f"Upstream integration error on {request.method} {request.url.path}",
     )
 
 
@@ -282,12 +497,19 @@ async def spa_fallback(request: Request, exc):
         return JSONResponse({"detail": "Not found"}, status_code=404)
 
     index = settings.static_dir / "index.html"
-    if index.is_file():
+    try:
+        index_stat = index.stat()
+    except OSError:
+        index_stat = None
+    if index_stat is not None and stat.S_ISREG(index_stat.st_mode):
         # Same reasoning as SPAStaticFiles: this file is the deploy pointer.
-        return FileResponse(
+        return _build_static_file_response(
             index,
+            index_stat,
+            request.headers,
             media_type="text/html; charset=utf-8",
-            headers={"Cache-Control": "no-cache"},
+            extra_headers={"Cache-Control": "no-cache"},
+            root_dirs=(settings.static_dir,),
         )
     return JSONResponse(
         {"detail": "Frontend not built. Run `npm run build` in ./frontend."},

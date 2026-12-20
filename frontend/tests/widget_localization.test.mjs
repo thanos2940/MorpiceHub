@@ -425,3 +425,129 @@ test("ChatWidgets renders user widgets immediately while admin widgets use heigh
   assert.match(html, /role="status"/);
   assert.match(html, /min-h-\[128px\]/);
 });
+
+test("QuotaWatchlistWidget resolves on-server items to available and localizes raw or unknown status tokens in EN and EL", async () => {
+  const widget = {
+    kind: "quota_watchlist",
+    limited: false,
+    media_type_limited: null,
+    movie_quota: null,
+    show_quota: null,
+    items: [
+      {
+        title: "Persisted On Server",
+        year: 2024,
+        media_type: "movie",
+        rating_key: "rk-1",
+        status: "watchlist",
+        thumb: null,
+        on_server: true,
+        plex_url: null,
+      },
+      {
+        title: "Synced Off Server",
+        year: 2024,
+        media_type: "show",
+        rating_key: "rk-2",
+        status: "synced",
+        thumb: null,
+        on_server: false,
+        plex_url: null,
+      },
+      {
+        title: "Future Token Item",
+        year: 2025,
+        media_type: "movie",
+        rating_key: "rk-3",
+        status: "unknown_future_token",
+        thumb: null,
+        on_server: false,
+        plex_url: null,
+      },
+      {
+        title: "Held On Server",
+        year: 2024,
+        media_type: "movie",
+        rating_key: "rk-4",
+        status: "quota_exceeded",
+        thumb: null,
+        on_server: true,
+        plex_url: null,
+      },
+      {
+        title: "Stuck On Server",
+        year: 2024,
+        media_type: "movie",
+        rating_key: "rk-5",
+        status: "stuck",
+        thumb: null,
+        on_server: true,
+        plex_url: null,
+      },
+    ],
+  };
+
+  const enHtml = await renderInLang("en", React.createElement(ChatWidgets, { widgets: [widget] }));
+  assert.match(enHtml, /Persisted On Server[\s\S]*?tag tag-wrap tag-green[^>]*>On Plex</);
+  assert.match(enHtml, /Synced Off Server[\s\S]*?tag tag-wrap tag-gray[^>]*>In Watchlist</);
+  assert.match(enHtml, /Future Token Item[\s\S]*?tag tag-wrap tag-gray[^>]*>In Watchlist</);
+  assert.match(enHtml, /Held On Server[\s\S]*?tag tag-wrap tag-amber[^>]*>Limit reached</);
+  assert.match(enHtml, /Stuck On Server[\s\S]*?tag tag-wrap tag-amber[^>]*>Stuck</);
+  assert.doesNotMatch(enHtml, />watchlist<|>synced<|>unknown_future_token</);
+
+  const elHtml = await renderInLang("el", React.createElement(ChatWidgets, { widgets: [widget] }));
+  assert.match(elHtml, /Persisted On Server[\s\S]*?tag tag-wrap tag-green[^>]*>Στο Plex</);
+  assert.match(elHtml, /Synced Off Server[\s\S]*?tag tag-wrap tag-gray[^>]*>Στο Watchlist</);
+  assert.match(elHtml, /Future Token Item[\s\S]*?tag tag-wrap tag-gray[^>]*>Στο Watchlist</);
+  assert.match(elHtml, /Held On Server[\s\S]*?tag tag-wrap tag-amber[^>]*>Όριο</);
+  assert.match(elHtml, /Stuck On Server[\s\S]*?tag tag-wrap tag-amber[^>]*>Κόλλησε</);
+  assert.doesNotMatch(elHtml, />watchlist<|>synced<|>unknown_future_token</);
+});
+
+test("MediaStatusWidget and DownloadsWidget render tag-blue Importing badge without pulsing dot in EN and EL", async () => {
+  const mediaWidget = {
+    kind: "media_status",
+    title: "Dune: Part Two",
+    year: 2024,
+    media_type: "movie",
+    on_server: false,
+    in_library: true,
+    downloading: {
+      status: "importing",
+      progress_percent: 100,
+      speed: "0 B/s",
+      eta: null,
+      stuck: false,
+    },
+  };
+  const downloadsWidget = {
+    kind: "downloads",
+    items: [
+      {
+        title: "Dune: Part Two",
+        progress_percent: 100,
+        speed: "0 B/s",
+        eta: null,
+        state: "importing",
+        stuck: false,
+      },
+    ],
+  };
+
+  const enMedia = await renderInLang("en", React.createElement(ChatWidgets, { widgets: [mediaWidget] }));
+  assert.match(enMedia, /class="tag tag-blue">Importing<\/span>/);
+  assert.ok(!enMedia.includes("dot-live"), "MediaStatusWidget must not show pulsing dot when importing");
+  assert.ok(enMedia.includes("Importing into library…"));
+  assert.ok(enMedia.includes("hub-progress-info"));
+
+  const elMedia = await renderInLang("el", React.createElement(ChatWidgets, { widgets: [mediaWidget] }));
+  assert.match(elMedia, /class="tag tag-blue">Εισαγωγή<\/span>/);
+  assert.ok(elMedia.includes("Εισαγωγή στη βιβλιοθήκη…"));
+
+  const enDownloads = await renderInLang("en", React.createElement(ChatWidgets, { widgets: [downloadsWidget] }));
+  assert.match(enDownloads, /Dune: Part Two[\s\S]*?tag shrink-0 tag-blue[^>]*>Importing</);
+  assert.ok(enDownloads.includes("hub-progress-info"));
+
+  const elDownloads = await renderInLang("el", React.createElement(ChatWidgets, { widgets: [downloadsWidget] }));
+  assert.match(elDownloads, /Dune: Part Two[\s\S]*?tag shrink-0 tag-blue[^>]*>Εισαγωγή</);
+});

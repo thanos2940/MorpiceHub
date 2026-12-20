@@ -281,3 +281,91 @@ test("nested danger controls, focused .field, MediaTracksWidget, and Subtitles r
   assert.doesNotMatch(subtitlesSrc, /<li[^>]*opacity-60/);
   assert.doesNotMatch(subtitlesSrc, /redoMode && !selectable[\s\S]{0,120}opacity-60/);
 });
+
+test("chat-stage-glow opacity keeps label, label-2, and bg-fill tool chips >= 4.5:1 over both peak glow lobes", () => {
+  const indexCss = fs.readFileSync(path.join(frontendDir, "src/index.css"), "utf8");
+  const baseGlowMatch = /\.chat-stage-glow\s*\{([^}]*)\}/.exec(indexCss);
+  assert.ok(baseGlowMatch, "Expected .chat-stage-glow rule in index.css");
+  const baseOpacityMatch = /\bopacity:\s*([\d.]+)\s*;/.exec(baseGlowMatch[1]);
+  assert.ok(baseOpacityMatch, "Expected opacity declaration in .chat-stage-glow");
+  const glowOpacity = Number(baseOpacityMatch[1]);
+  assert.ok(Number.isFinite(glowOpacity) && glowOpacity > 0 && glowOpacity <= 1);
+
+  const answeringGlowMatch = /\.chat-stage\[data-phase="answering"\]\s+\.chat-stage-glow\s*\{([^}]*)\}/.exec(
+    indexCss,
+  );
+  assert.ok(answeringGlowMatch, 'Expected .chat-stage[data-phase="answering"] .chat-stage-glow rule');
+  const answeringOpacityMatch = /\bopacity:\s*([\d.]+)\s*;/.exec(answeringGlowMatch[1]);
+  assert.ok(answeringOpacityMatch, "Expected opacity declaration in answering .chat-stage-glow");
+  const answeringOpacity = Number(answeringOpacityMatch[1]);
+  assert.ok(
+    answeringOpacity > 0 && answeringOpacity < glowOpacity,
+    `expected answering glow opacity (${answeringOpacity}) to dim below base glow opacity (${glowOpacity})`,
+  );
+
+  const colors = tailwindConfig.theme.extend.colors;
+  const canvas = parseColor(colors.canvas);
+  const label = parseColor(colors.label.DEFAULT);
+  const label2 = parseColor(colors.label[2]);
+  const fill = parseColor(colors.fill.DEFAULT);
+
+  // Peak screen-blended lobe colors at opacity: 1 from the dark-theme WCAG 2.1 audit.
+  const peakLobes = [
+    { name: "warm lobe (#a55b25)", color: parseColor("#a55b25") },
+    { name: "cool lobe (#797593)", color: parseColor("#797593") },
+  ];
+
+  for (const lobe of peakLobes) {
+    const glowBg = composite([...lobe.color.slice(0, 3), glowOpacity], canvas);
+    const fillBg = composite(fill, glowBg);
+
+    const labelContrast = contrastRatio(label, glowBg);
+    const label2Contrast = contrastRatio(composite(label2, glowBg), glowBg);
+    const chipContrast = contrastRatio(composite(label2, fillBg), fillBg);
+
+    assert.ok(
+      labelContrast >= 4.5,
+      `expected label on ${lobe.name} at opacity ${glowOpacity} >= 4.5, got ${labelContrast.toFixed(2)}`,
+    );
+    assert.ok(
+      label2Contrast >= 4.5,
+      `expected label-2 on ${lobe.name} at opacity ${glowOpacity} >= 4.5, got ${label2Contrast.toFixed(2)}`,
+    );
+    assert.ok(
+      chipContrast >= 4.5,
+      `expected label-2 on bg-fill over ${lobe.name} at opacity ${glowOpacity} >= 4.5, got ${chipContrast.toFixed(2)}`,
+    );
+  }
+});
+
+test("Admin degraded-banner warning buttons stay >= 4.5:1 at rest and hover and reject hover:bg-warning/30", () => {
+  const colors = tailwindConfig.theme.extend.colors;
+  const canvas = parseColor(colors.canvas);
+  const warning = parseColor(colors.warning);
+  const warningRgb = warning.slice(0, 3);
+
+  const bannerBg = composite([...warningRgb, 0.11], canvas);
+  const restBg = composite([...warningRgb, 0.15], bannerBg);
+  const hoverBg = composite([...warningRgb, 0.25], bannerBg);
+
+  const restContrast = contrastRatio(warning, restBg);
+  const hoverContrast = contrastRatio(warning, hoverBg);
+
+  assert.ok(
+    restContrast >= 4.5,
+    `expected text-warning on bg-warning/15 over bg-warning/[0.11] >= 4.5, got ${restContrast.toFixed(2)}`,
+  );
+  assert.ok(
+    hoverContrast >= 4.5,
+    `expected text-warning on bg-warning/25 over bg-warning/[0.11] >= 4.5, got ${hoverContrast.toFixed(2)}`,
+  );
+
+  const adminSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Admin.tsx"), "utf8");
+  assert.doesNotMatch(
+    adminSrc,
+    /hover:bg-warning\/30/,
+    "Admin.tsx must not stack hover:bg-warning/30 over bg-warning/[0.11] warning banners",
+  );
+  assert.match(adminSrc, /bg-warning\/15[^\n"]*hover:bg-warning\/25/);
+});
+
