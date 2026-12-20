@@ -9,13 +9,16 @@ import httpx
 import pytest
 
 from app.integrations.base import (
+    CircuitBreakerOpenError,
     IntegrationError,
+    NotConfigured,
     ServiceMaintenanceError,
     async_ttl_cache,
 )
 from app.integrations.discord import DiscordClient
 from app.integrations.maintainerr import MaintainerrClient
 from app.integrations.plex import PlexClient
+from app.integrations.pulsarr import PulsarrClient
 from app.integrations.tautulli import TautulliClient
 from app.models import Role, User
 
@@ -421,4 +424,191 @@ async def test_server_status_classifies_tautulli_unavailable_reasons(
     assert payload["available"] is False
     assert payload["is_online"] is False
     assert payload["reason"] == expected_reason
+
+
+# ---------------------------------------------------------------------------
+# PulsarrClient.fetch_openapi
+# ---------------------------------------------------------------------------
+
+
+async def test_pulsarr_fetch_openapi_falls_back_on_404_and_non_spec_payload(monkeypatch):
+    client = PulsarrClient()
+    client.base_url = "http://pulsarr:3003"
+    client.api_key = "test-api-key"
+
+    requested_urls: list[str] = []
+
+    class FakeHttpClient:
+        async def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+            assert method == "GET"
+            requested_urls.append(url)
+            if url.endswith("/api/docs/json"):
+                return httpx.Response(404, text="Not Found")
+            if url.endswith("/api/docs/openapi.json"):
+                # Valid 200 JSON without "paths" should fall through to the next candidate.
+                return httpx.Response(200, json={"status": "ok"})
+            if url.endswith("/openapi.json"):
+                return httpx.Response(200, json={"openapi": "3.0.0", "paths": {"/v1/users/list": {}}})
+            raise AssertionError(f"Unexpected URL: {url}")
+
+    async def fake_get_http_client() -> FakeHttpClient:
+        return FakeHttpClient()
+
+    monkeypatch.setattr(client, "_get_http_client", fake_get_http_client)
+
+    spec = await client.fetch_openapi()
+
+    assert spec == {"openapi": "3.0.0", "paths": {"/v1/users/list": {}}}
+    assert requested_urls == [
+        "http://pulsarr:3003/api/docs/json",
+        "http://pulsarr:3003/api/docs/openapi.json",
+        "http://pulsarr:3003/openapi.json",
+    ]
+    assert client.breaker.failures == 0
+
+
+async def test_pulsarr_fetch_openapi_all_404_raises_generic_error(monkeypatch):
+    client = PulsarrClient()
+    client.base_url = "http://pulsarr:3003"
+    client.api_key = "test-api-key"
+
+    requested_urls: list[str] = []
+
+    class FakeHttpClient:
+        async def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+            requested_urls.append(url)
+            return httpx.Response(404, text="Not Found")
+
+    async def fake_get_http_client() -> FakeHttpClient:
+        return FakeHttpClient()
+
+    monkeypatch.setattr(client, "_get_http_client", fake_get_http_client)
+
+    with pytest.raises(IntegrationError) as exc_info:
+        await client.fetch_openapi()
+
+    assert exc_info.value.service == "pulsarr"
+    assert "could not locate the OpenAPI spec" in str(exc_info.value)
+    assert requested_urls == [
+        "http://pulsarr:3003/api/docs/json",
+        "http://pulsarr:3003/api/docs/openapi.json",
+        "http://pulsarr:3003/openapi.json",
+    ]
+    assert client.breaker.failures == 0
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expected_breaker_failures"),
+    [
+        (401, 0),
+        (403, 0),
+        (500, 1),
+    ],
+)
+async def test_pulsarr_fetch_openapi_reraises_non_404_http_errors_immediately(
+    monkeypatch,
+    status_code: int,
+    expected_breaker_failures: int,
+):
+    client = PulsarrClient()
+    client.base_url = "http://pulsarr:3003"
+    client.api_key = "test-api-key"
+
+    requested_urls: list[str] = []
+
+    class FakeHttpClient:
+        async def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+            requested_urls.append(url)
+            return httpx.Response(status_code, text="upstream error")
+
+    async def fake_get_http_client() -> FakeHttpClient:
+        return FakeHttpClient()
+
+    monkeypatch.setattr(client, "_get_http_client", fake_get_http_client)
+
+    with pytest.raises(IntegrationError) as exc_info:
+        await client.fetch_openapi()
+
+    assert exc_info.value.service == "pulsarr"
+    assert exc_info.value.status_code == status_code
+    assert "could not locate the OpenAPI spec" not in str(exc_info.value)
+    assert requested_urls == ["http://pulsarr:3003/api/docs/json"]
+    assert client.breaker.failures == expected_breaker_failures
+    assert client.breaker.is_open is False
+
+
+async def test_pulsarr_fetch_openapi_reraises_timeout_and_records_single_breaker_failure(monkeypatch):
+    from app.integrations import base as base_mod
+
+    client = PulsarrClient()
+    client.base_url = "http://pulsarr:3003"
+    client.api_key = "test-api-key"
+
+    requested_urls: list[str] = []
+
+    class FakeHttpClient:
+        async def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+            requested_urls.append(url)
+            raise httpx.ReadTimeout("timed out")
+
+    async def fake_get_http_client() -> FakeHttpClient:
+        return FakeHttpClient()
+
+    monkeypatch.setattr(base_mod, "RETRY_BACKOFF_BASE", 0.0)
+    monkeypatch.setattr(client, "_get_http_client", fake_get_http_client)
+
+    with pytest.raises(IntegrationError) as exc_info:
+        await client.fetch_openapi()
+
+    assert exc_info.value.service == "pulsarr"
+    assert exc_info.value.status_code is None
+    assert "timed out" in str(exc_info.value)
+    assert "could not locate the OpenAPI spec" not in str(exc_info.value)
+    # Retries within _send hit only the first candidate path, never probing the others.
+    assert set(requested_urls) == {"http://pulsarr:3003/api/docs/json"}
+    assert client.breaker.failures == 1
+    assert client.breaker.is_open is False
+
+
+async def test_pulsarr_fetch_openapi_reraises_not_configured():
+    client = PulsarrClient()
+    client.base_url = None
+    client.api_key = None
+
+    with pytest.raises(NotConfigured) as exc_info:
+        await client.fetch_openapi()
+
+    assert exc_info.value.service == "pulsarr"
+    assert client.breaker.failures == 0
+
+
+async def test_pulsarr_fetch_openapi_reraises_circuit_breaker_open(monkeypatch):
+    client = PulsarrClient()
+    client.base_url = "http://pulsarr:3003"
+    client.api_key = "test-api-key"
+
+    for _ in range(client.breaker.threshold):
+        client.breaker.record_failure()
+    initial_failures = client.breaker.failures
+    assert client.breaker.is_open is True
+
+    requested_urls: list[str] = []
+
+    class FakeHttpClient:
+        async def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+            requested_urls.append(url)
+            return httpx.Response(200, json={"paths": {"/v1/users/list": {}}})
+
+    async def fake_get_http_client() -> FakeHttpClient:
+        return FakeHttpClient()
+
+    monkeypatch.setattr(client, "_get_http_client", fake_get_http_client)
+
+    with pytest.raises(CircuitBreakerOpenError) as exc_info:
+        await client.fetch_openapi()
+
+    assert exc_info.value.service == "pulsarr"
+    assert requested_urls == []
+    assert client.breaker.failures == initial_failures
+
 

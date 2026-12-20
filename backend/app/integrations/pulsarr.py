@@ -127,10 +127,10 @@ class PulsarrClient(ServiceClient):
                 spec = await self.get(path)
                 if isinstance(spec, dict) and spec.get("paths"):
                     return spec
-            except ServiceMaintenanceError:
+            except IntegrationError as exc:
+                if exc.status_code == 404:
+                    continue
                 raise
-            except IntegrationError:
-                continue
         raise IntegrationError(self.name, "could not locate the OpenAPI spec")
 
     @async_ttl_cache(ttl=TTL_METADATA)
