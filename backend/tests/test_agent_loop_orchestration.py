@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 
 import pytest
+from sqlmodel import Session
 
 from app.agent import loop as loop_module
 from app.agent.gemini import Event, FunctionCall, InteractionResult, gemini
@@ -18,7 +20,7 @@ from app.agent.loop import (
     pending,
     run_turn,
 )
-from app.models import Conversation
+from app.models import Conversation, User, ensure_utc
 
 # ---------------------------------------------------------------------------
 # _dispatch guards
@@ -378,6 +380,98 @@ async def test_run_turn_mid_turn_abort_clears_gemini_interaction_id(
     reloaded = db.get(Conversation, conv_id)
     assert reloaded is not None
     assert reloaded.gemini_interaction_id is None
+
+
+@pytest.mark.asyncio
+async def test_run_turn_mid_turn_abort_detached_session_preserves_concurrent_deltas_and_updated_at(
+    viewer, db, monkeypatch
+):
+    engine = db.get_bind()
+    conv = Conversation(
+        user_id=viewer.id,
+        title="Detached abort test",
+        gemini_interaction_id="int_old",
+        gemini_interaction_model="gemini-2.5-flash",
+    )
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+    conv_id = conv.id
+    assert conv_id is not None
+    initial_updated_at = ensure_utc(conv.updated_at)
+
+    # Mirror /api/chat/stream: load detached snapshots in a short-lived session.
+    with Session(engine, expire_on_commit=False) as init_session:
+        detached_user = init_session.get(User, viewer.id)
+        detached_conv = init_session.get(Conversation, conv_id)
+        assert detached_user is not None
+        assert detached_conv is not None
+
+    async def ok_read(ctx):
+        return {"ok": True}
+
+    monkeypatch.setitem(loop_module.READ_HANDLERS, "get_server_load", ok_read)
+
+    async def fake_stream(**kwargs):
+        yield Event(
+            kind="complete",
+            result=InteractionResult(
+                interaction_id="int_paused_requires_action",
+                status="requires_action",
+                function_calls=[
+                    FunctionCall(id="c1", name="get_server_load", arguments={})
+                ],
+            ),
+        )
+
+    monkeypatch.setattr(gemini, "stream", fake_stream)
+
+    ctx = ToolContext(
+        user=detached_user,
+        session=None,
+        conversation_id=conv_id,
+        session_factory=lambda: Session(engine, expire_on_commit=False),
+    )
+    gen = run_turn(ctx, detached_conv, "check server")
+    first_event = await gen.__anext__()
+    assert first_event == {"type": "tool", "name": "get_server_load", "status": "running"}
+
+    # Simulate a concurrent confirmation endpoint updating pending_deltas_json and updated_at
+    # while run_turn() is paused in requires_action.
+    concurrent_updated_at = initial_updated_at + timedelta(minutes=5)
+    with Session(engine) as concurrent_session:
+        other_conv = concurrent_session.get(Conversation, conv_id)
+        assert other_conv is not None
+        delta_id = loop_module.append_confirmation_delta(
+            other_conv,
+            status="confirmed",
+            kind="request_media",
+            outcome="Added Arrival to your watchlist.",
+        )
+        other_conv.updated_at = concurrent_updated_at
+        concurrent_session.add(other_conv)
+        concurrent_session.commit()
+        expected_deltas_json = other_conv.pending_deltas_json
+
+    # Client disconnects mid-turn while awaiting_function_results is True.
+    await gen.aclose()
+
+    # In-memory detached snapshot also clears both interaction fields.
+    assert detached_conv.gemini_interaction_id is None
+    assert detached_conv.gemini_interaction_model is None
+
+    # Database row clears only interaction fields and keeps concurrent writes intact.
+    with Session(engine) as verify_session:
+        reloaded = verify_session.get(Conversation, conv_id)
+        assert reloaded is not None
+        assert reloaded.gemini_interaction_id is None
+        assert reloaded.gemini_interaction_model is None
+        assert reloaded.pending_deltas_json == expected_deltas_json
+        deltas = loop_module.load_pending_confirmation_deltas(reloaded)
+        assert len(deltas) == 1
+        assert deltas[0]["id"] == delta_id
+        assert deltas[0]["status"] == "confirmed"
+        assert ensure_utc(reloaded.updated_at) == concurrent_updated_at
 
 
 # ---------------------------------------------------------------------------

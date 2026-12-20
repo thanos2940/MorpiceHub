@@ -1,4 +1,5 @@
 import { useRef, useState, type ReactNode } from "react";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 
@@ -10,6 +11,7 @@ import {
   PhoneIcon,
   ShieldIcon,
 } from "../components/Icons";
+import { CountBadge, useAdminAttentionCounts } from "../components/Layout";
 import { NavBar } from "../components/NavBar";
 import { NotificationSettings } from "../components/Notifications";
 import { PWAInstallModal } from "../components/PWAInstallModal";
@@ -35,6 +37,10 @@ export default function AccountPage() {
 
   const isAdmin = user?.role === "admin";
   const language = i18n.language === "el" ? "el" : "en";
+  const { openEscalations, pendingApprovals, total: adminAttentionTotal } =
+    useAdminAttentionCounts(isAdmin);
+  const adminRowTarget = getAdminRowTarget(openEscalations, pendingApprovals);
+  const adminRowSubtitle = formatAdminRowSubtitle(openEscalations, pendingApprovals, t);
 
   return (
     <div className="pb-tabbar">
@@ -88,11 +94,19 @@ export default function AccountPage() {
             <h2 className="group-header">{t("account.ownerTools")}</h2>
             <div className="group-list group-list-icons">
               <LinkRow
-                to="/admin"
+                to={adminRowTarget}
                 tile="tile-violet"
                 icon={<ShieldIcon className="h-[18px] w-[18px] [stroke-width:2]" />}
                 title={t("account.adminPanel")}
-                subtitle={t("account.adminPanelSub")}
+                subtitle={adminRowSubtitle}
+                badge={
+                  adminAttentionTotal > 0
+                    ? {
+                        count: adminAttentionTotal,
+                        label: t("admin.tabBadge", { count: adminAttentionTotal }),
+                      }
+                    : undefined
+                }
               />
             </div>
           </section>
@@ -158,24 +172,54 @@ function RowText({ title, subtitle }: { title: string; subtitle?: string }) {
   );
 }
 
+export function getAdminRowTarget(openEscalations: number, pendingApprovals: number): string {
+  return openEscalations === 0 && pendingApprovals > 0 ? "/admin?tab=approvals" : "/admin";
+}
+
+export function formatAdminRowSubtitle(
+  openEscalations: number,
+  pendingApprovals: number,
+  t: TFunction,
+): string {
+  const parts: string[] = [];
+  if (openEscalations > 0) {
+    parts.push(t("account.adminOpenEscalations", { count: openEscalations }));
+  }
+  if (pendingApprovals > 0) {
+    parts.push(t("account.adminPendingApprovals", { count: pendingApprovals }));
+  }
+  return parts.length > 0 ? parts.join(" · ") : t("account.adminPanelSub");
+}
+
 function LinkRow({
   to,
   tile,
   icon,
   title,
   subtitle,
+  badge,
 }: {
   to: string;
   tile: string;
   icon: ReactNode;
   title: string;
   subtitle?: string;
+  badge?: { count: number; label: string };
 }) {
   return (
     <Link to={to} className="row row-press">
       <span className={`icon-tile ${tile}`}>{icon}</span>
       <RowText title={title} subtitle={subtitle} />
-      <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
+      <span className="flex shrink-0 items-center gap-2">
+        {badge && badge.count > 0 && (
+          <CountBadge
+            count={badge.count}
+            label={badge.label}
+            className="shrink-0 !shadow-none"
+          />
+        )}
+        <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
+      </span>
     </Link>
   );
 }
