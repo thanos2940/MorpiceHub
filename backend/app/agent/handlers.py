@@ -39,7 +39,12 @@ from app.integrations.maintainerr import maintainerr
 from app.integrations.omnisub import OmnisubError, omnisub
 from app.integrations.plex import plex
 from app.integrations.plex_discover import plex_discover
-from app.integrations.pulsarr import ensure_pulsarr_user_id, is_limited_for, pulsarr
+from app.integrations.pulsarr import (
+    ensure_pulsarr_user_id,
+    is_limited_for,
+    normalize_watchlist_status,
+    pulsarr,
+)
 from app.integrations.qbittorrent import qbittorrent
 from app.integrations.tautulli import tautulli
 from app.media_requests import (
@@ -223,8 +228,8 @@ async def _enrich_watchlist_items(raw_items: list[dict], *, limit: int = 25) -> 
                     except Exception:  # noqa: BLE001
                         plex_url = None
 
-        status_val = str(raw_status or ("available" if on_server else "watchlisted"))
-        if on_server and status_val in {"watchlisted", "pending"}:
+        status_val = normalize_watchlist_status(raw_status)
+        if on_server and status_val in {"watchlisted", "pending", "queued"}:
             status_val = "available"
 
         return {
