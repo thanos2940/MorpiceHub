@@ -188,6 +188,9 @@ def fresh_upstream_caches():
         for svc in clients:
             svc.breaker.reset()
             svc._probe_outages.clear()
+        for arr_svc in (radarr, sonarr):
+            arr_svc.__dict__.pop("get_user_tag_ids", None)
+            arr_svc.__dict__.pop("get_tag_id_for_user", None)
         qbittorrent.reset_auth_backoff()
         watchdog._arr_tag_outages.clear()
         media_requests._availability_outages.clear()
