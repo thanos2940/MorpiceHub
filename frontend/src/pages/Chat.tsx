@@ -870,12 +870,12 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       if (dlRes.status === "fulfilled" && dlRes.value.downloads?.length > 0) {
         setActiveDownloads(dlRes.value.downloads);
       } else if (!(dlRes.status === "rejected" && isAbortError(dlRes.reason))) {
-        setActiveDownloads([]);
+        setActiveDownloads((prev) => (prev.length === 0 ? prev : []));
       }
     } catch (err) {
       if (isAbortError(err) || signal?.aborted) return;
       setActiveSession(null);
-      setActiveDownloads([]);
+      setActiveDownloads((prev) => (prev.length === 0 ? prev : []));
     }
   }, []);
 
