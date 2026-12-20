@@ -185,7 +185,7 @@ export default function LoginPage() {
   }, [startPolling]);
 
   return (
-    <div className="mx-auto flex min-h-full w-full max-w-md flex-col px-6 pb-[calc(var(--safe-bottom)+24px)] pt-[calc(var(--safe-top)+40px)] sm:justify-center sm:py-12">
+    <div className="mx-auto flex min-h-full w-full max-w-md flex-col px-6 pb-[calc(var(--safe-bottom)+24px)] pt-[calc(var(--nav-safe-top,var(--safe-top))+40px)] sm:justify-center sm:py-12">
       {/* Welcome */}
       <div className="flex flex-1 flex-col items-center justify-center text-center sm:flex-none">
         <BrandMark size={84} />
