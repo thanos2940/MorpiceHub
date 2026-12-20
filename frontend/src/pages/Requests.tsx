@@ -2694,11 +2694,10 @@ export function MobileRequestsAlertStrip({
       ? t("requests.quotaBannerTitle")
       : t("requests.quotaMeterTitle");
     const quotaCompact = quota ? formatQuotaCompactSummary(quota, t) : null;
-    const secondarySummary = quotaCompact ? `${quotaTitle} (${quotaCompact})` : quotaTitle;
     const disclosureLabel = hasQuota
       ? t("requests.mobileAlert.secondaryNotice", {
           count: 1,
-          summary: secondarySummary,
+          summary: quotaTitle,
         })
       : t("requests.mobileAlert.moreContactOptions", { owner });
 
@@ -2721,14 +2720,18 @@ export function MobileRequestsAlertStrip({
               </div>
               <p
                 className={`mt-0.5 text-footnote leading-snug text-label-2 ${
-                  expanded ? "" : "line-clamp-1"
+                  !expanded && hasDisclosure ? "line-clamp-2" : ""
                 }`}
               >
                 {t("status.stuck.bannerBlurb", { owner })}
               </p>
             </div>
           </div>
-          <ContactOwnerActions summary={stuckSummary} compact mode="primary" />
+          <ContactOwnerActions
+            summary={stuckSummary}
+            compact
+            mode={hasQuota && hasSecondaryDiscord ? "all" : "primary"}
+          />
         </div>
 
         {hasDisclosure && (
@@ -2740,15 +2743,22 @@ export function MobileRequestsAlertStrip({
               onClick={() => setExpanded((v) => !v)}
               className="flex min-h-[44px] w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left transition-colors hover:bg-fill focus-visible:outline-offset-[-2px]"
             >
-              <span className="flex min-w-0 items-center gap-2">
+              <span className="flex min-w-0 flex-1 items-start gap-2">
                 <span
                   aria-hidden="true"
-                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                  className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${
                     quota?.any_exceeded ? "bg-warning" : "bg-accent"
                   }`}
                 />
-                <span className="truncate text-caption font-medium text-label-2">
-                  {disclosureLabel}
+                <span className="min-w-0 flex-1">
+                  <span className="block text-caption font-medium leading-snug text-label">
+                    {disclosureLabel}
+                  </span>
+                  {hasQuota && quotaCompact && (
+                    <span className="mt-0.5 block text-caption leading-snug text-label-2 tabular-nums">
+                      {quotaCompact}
+                    </span>
+                  )}
                 </span>
               </span>
               <ChevronDown
@@ -2767,10 +2777,10 @@ export function MobileRequestsAlertStrip({
             >
               <div className="overflow-hidden">
                 <div className="space-y-3 border-t border-sep px-3.5 pb-3.5 pt-3">
-                  {hasSecondaryDiscord && (
+                  {!hasQuota && hasSecondaryDiscord && (
                     <ContactOwnerActions summary={stuckSummary} compact mode="secondary" />
                   )}
-                  {hasQuota && quota && <QuotaMeterDetails quota={quota} lang={lang} />}
+                  {hasQuota && quota && <QuotaMeterDetails quota={quota} lang={lang} hideTitle />}
                 </div>
               </div>
             </div>
