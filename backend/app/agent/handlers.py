@@ -39,7 +39,12 @@ from app.integrations.maintainerr import maintainerr
 from app.integrations.omnisub import OmnisubError, omnisub
 from app.integrations.plex import plex
 from app.integrations.plex_discover import plex_discover
-from app.integrations.pulsarr import ensure_pulsarr_user_id, is_limited_for, pulsarr
+from app.integrations.pulsarr import (
+    ensure_pulsarr_user_id,
+    is_limited_for,
+    normalize_watchlist_status,
+    pulsarr,
+)
 from app.integrations.qbittorrent import qbittorrent
 from app.integrations.tautulli import tautulli
 from app.media_requests import (
@@ -129,6 +134,12 @@ async def _fetch_limit_summary(ctx: ToolContext) -> dict[str, Any] | None:
             )
         else:
             pid = await ensure_pulsarr_user_id(ctx.user, ctx.session)
+    except ServiceMaintenanceError:
+        log.info(
+            "Pulsarr user resolution skipped for %s: service in maintenance mode",
+            ctx.user.username,
+        )
+        return None
     except Exception as exc:  # noqa: BLE001 - limits never break core chat
         log.warning("Could not resolve Pulsarr user for %s: %s", ctx.user.username, exc)
         return None
@@ -136,6 +147,9 @@ async def _fetch_limit_summary(ctx: ToolContext) -> dict[str, Any] | None:
         return None
     try:
         return await pulsarr.get_user_limit_summary(pid)
+    except ServiceMaintenanceError:
+        log.info("Pulsarr limit summary skipped for %s: service in maintenance mode", pid)
+        return None
     except Exception as exc:  # noqa: BLE001
         log.warning("Could not read Pulsarr limit summary for %s: %s", pid, exc)
         return None
@@ -223,8 +237,8 @@ async def _enrich_watchlist_items(raw_items: list[dict], *, limit: int = 25) -> 
                     except Exception:  # noqa: BLE001
                         plex_url = None
 
-        status_val = str(raw_status or ("available" if on_server else "watchlisted"))
-        if on_server and status_val in {"watchlisted", "pending"}:
+        status_val = normalize_watchlist_status(raw_status)
+        if on_server and status_val in {"watchlisted", "pending", "queued"}:
             status_val = "available"
 
         return {
@@ -1081,16 +1095,21 @@ async def check_media(
             except IntegrationError:
                 pass
         clean_title = title.strip()
-        not_found_options = [
-            _opt(
-                f"Αίτημα «{clean_title}»" if el else f"Request {clean_title}",
-                prompt=(
-                    f"Θέλω να ζητήσω το «{clean_title}»."
-                    if el
-                    else f"Please request {clean_title}."
-                ),
-                intent="prompt",
-            ),
+        can_request = ctx.user.role == Role.ADMIN or bool(getattr(ctx.user, "can_request", True))
+        not_found_options: list[dict[str, str]] = []
+        if can_request:
+            not_found_options.append(
+                _opt(
+                    f"Αίτημα «{clean_title}»" if el else f"Request {clean_title}",
+                    prompt=(
+                        f"Θέλω να ζητήσω το «{clean_title}»."
+                        if el
+                        else f"Please request {clean_title}."
+                    ),
+                    intent="prompt",
+                )
+            )
+        not_found_options.append(
             _opt(
                 "Τι προστέθηκε πρόσφατα" if el else "What's new on Plex",
                 prompt=(
@@ -1099,11 +1118,24 @@ async def check_media(
                     else "What was recently added to Plex?"
                 ),
                 intent="prompt",
-            ),
-        ]
-        if errors:
+            )
+        )
+        if errors or not can_request:
             not_found_options.append(_escalate_option(ctx.locale))
-        not_found_note = "No match. Check the spelling with the user, or offer to request it."
+        if can_request:
+            not_found_note = "No match. Check the spelling with the user, or offer to request it."
+        else:
+            not_found_note = (
+                f"Δεν βρέθηκε αντιστοιχία. Έλεγξε την ορθογραφία με τον χρήστη. "
+                f"Τα αιτήματα είναι απενεργοποιημένα για αυτόν τον λογαριασμό — "
+                f"πρότεινε να ειδοποιήσετε τον {settings.owner_display_name}."
+                if el
+                else (
+                    f"No match. Check the spelling with the user. "
+                    f"Media requests are disabled for this account — "
+                    f"offer to notify {settings.owner_display_name} instead."
+                )
+            )
         if errors:
             not_found_note += f" Note: {' and '.join(errors)} did not respond."
         if maintenance_labels:
@@ -1287,12 +1319,25 @@ async def check_media(
                 "remove items they no longer want."
             )
         else:
-            payload["note"] = (
-                "Not on the server and not downloading. Offer to request it."
-                if not in_library
-                else "Tracked by the server but no file yet — nothing is downloading "
-                     "at the moment."
-            )
+            can_request = ctx.user.role == Role.ADMIN or bool(getattr(ctx.user, "can_request", True))
+            if not in_library:
+                if can_request:
+                    payload["note"] = "Not on the server and not downloading. Offer to request it."
+                else:
+                    payload["note"] = (
+                        f"Δεν υπάρχει στον server και δεν κατεβαίνει. Τα αιτήματα είναι απενεργοποιημένα "
+                        f"για αυτόν τον λογαριασμό — πρότεινε να ειδοποιήσετε τον {settings.owner_display_name}."
+                        if el
+                        else (
+                            f"Not on the server and not downloading. Media requests are disabled "
+                            f"for this account — offer to notify {settings.owner_display_name} instead."
+                        )
+                    )
+            else:
+                payload["note"] = (
+                    "Tracked by the server but no file yet — nothing is downloading "
+                    "at the moment."
+                )
     if errors:
         payload["partial"] = f"{' and '.join(errors)} did not respond."
     if maintenance_labels:
@@ -1655,18 +1700,17 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
     want_recent = clean_kind in {"recent", "both"}
     want_upcoming = clean_kind in {"upcoming", "both"}
 
-    maintenance_by_service: dict[str, ServiceMaintenanceError] = {}
     calendar = await fetch_upcoming_and_recent(
         days=14,
         limit=12,
         include_recent=want_recent,
         include_upcoming=want_upcoming,
         missing_title_fallback=None,
-        maintenance_out=maintenance_by_service,
     )
 
     el = ctx.locale == "el"
     degraded = calendar["degraded"]
+    maintenance_services = set(calendar.get("maintenance") or ())
     errors: list[str] = []
     partial_sources: list[str] = []
     maintenance_labels: list[str] = []
@@ -1676,24 +1720,14 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
         + (1 if (want_upcoming and radarr.configured) else 0)
         + (1 if (want_upcoming and sonarr.configured) else 0)
     )
-    for svc_key, label, source_code, maint_label in (
-        ("plex", "Plex", "plex", "το Plex" if el else "Plex"),
-        (
-            "radarr",
-            "movies calendar",
-            "radarr_calendar",
-            "το ημερολόγιο ταινιών" if el else "movies calendar",
-        ),
-        (
-            "sonarr",
-            "series calendar",
-            "sonarr_calendar",
-            "το ημερολόγιο σειρών" if el else "series calendar",
-        ),
+    for svc_key, label, el_label, source_code in (
+        ("plex", "Plex", "το Plex", "plex"),
+        ("radarr", "movies calendar", "το ημερολόγιο ταινιών", "radarr_calendar"),
+        ("sonarr", "series calendar", "το ημερολόγιο σειρών", "sonarr_calendar"),
     ):
-        if svc_key in maintenance_by_service:
-            maintenance_errors.append(maintenance_by_service[svc_key])
-            maintenance_labels.append(maint_label)
+        if svc_key in maintenance_services:
+            maintenance_errors.append(ServiceMaintenanceError(svc_key))
+            maintenance_labels.append(el_label if el else label)
         elif svc_key in degraded:
             errors.append(label)
             partial_sources.append(source_code)
@@ -2033,6 +2067,25 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
             if degraded
             else f"No download matching '{query}' was found for your requests."
         )
+        missing_options = [
+            _opt(
+                f"Έλεγχος «{clean_missing_q}»" if el else f"Check {clean_missing_q}",
+                prompt=(
+                    f"Υπάρχει το «{clean_missing_q}» στον server;"
+                    if el
+                    else f"Is {clean_missing_q} on the server?"
+                ),
+                intent="prompt",
+            ),
+        ]
+        if pulsarr.configured:
+            missing_options.append(
+                _opt(
+                    "Τα αιτήματά μου" if el else "My requests",
+                    prompt="Δείξε μου τα αιτήματά μου." if el else "Show my requests.",
+                    intent="prompt",
+                )
+            )
         out_missing: dict[str, Any] = {
             "found": False,
             "query": query,
@@ -2040,22 +2093,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
             "active_downloads": [d.get("title") or d["name"] for d in downloads[:5]],
             "total_download_speed": total_dl_speed,
             "note": missing_note,
-            "_options": [
-                _opt(
-                    f"Έλεγχος «{clean_missing_q}»" if el else f"Check {clean_missing_q}",
-                    prompt=(
-                        f"Υπάρχει το «{clean_missing_q}» στον server;"
-                        if el
-                        else f"Is {clean_missing_q} on the server?"
-                    ),
-                    intent="prompt",
-                ),
-                _opt(
-                    "Τα αιτήματά μου" if el else "My requests",
-                    prompt="Δείξε μου τα αιτήματά μου." if el else "Show my requests.",
-                    intent="prompt",
-                ),
-            ],
+            "_options": missing_options,
         }
         if degraded:
             out_missing["degraded"] = degraded
@@ -2320,15 +2358,58 @@ async def get_my_requests(ctx: ToolContext) -> dict:
     if not pulsarr.configured:
         return {"error": "The request system is not configured on this server."}
 
-    if ctx.session is None and ctx.session_factory is not None:
-        pid = await ensure_pulsarr_user_id(
-            ctx.user,
-            None,
-            session_factory=ctx.db_session,
-        )
-    else:
-        pid = await ensure_pulsarr_user_id(ctx.user, ctx.session)
     token = ctx.plex_token()
+    try:
+        if ctx.session is None and ctx.session_factory is not None:
+            pid = await ensure_pulsarr_user_id(
+                ctx.user,
+                None,
+                session_factory=ctx.db_session,
+                raise_on_error=True,
+            )
+        else:
+            pid = await ensure_pulsarr_user_id(
+                ctx.user,
+                ctx.session,
+                raise_on_error=True,
+            )
+    except ServiceMaintenanceError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        sanitized_lookup_err = sanitize_error_message(exc)
+        log.warning("Pulsarr user lookup failed for %s: %s", ctx.user.username, sanitized_lookup_err)
+        watchlist_fallback: list[dict] = []
+        if token:
+            try:
+                watchlist_fallback = await plex_discover.get_watchlist(token)
+            except IntegrationError:
+                watchlist_fallback = []
+        if watchlist_fallback:
+            enriched = await _enrich_watchlist_items(watchlist_fallback)
+            out_outage_fb: dict[str, Any] = {
+                "requests": [],
+                "watchlist": _compact_watchlist_for_model(enriched),
+                "_widgets": [_build_quota_watchlist_widget(None, enriched)],
+                "degraded": {"pulsarr": sanitized_lookup_err},
+                "note": (
+                    "The request system is temporarily unavailable, so request status "
+                    "and quota details could not be loaded. Their Plex watchlist items "
+                    "are shown in the interactive card below; inform the user that the "
+                    "request system is temporarily unavailable."
+                ),
+            }
+            if len(enriched) > 15:
+                out_outage_fb["watchlist_total"] = len(enriched)
+            return out_outage_fb
+        return {
+            "error": "The request system is not responding right now.",
+            "degraded": {"pulsarr": sanitized_lookup_err},
+            "note": (
+                "The request system is temporarily unavailable, so request status "
+                "and quota details could not be loaded. Inform the user that the "
+                "request system is temporarily unavailable."
+            ),
+        }
 
     if not pid:
         watchlist_fallback: list[dict] = []
@@ -2377,10 +2458,22 @@ async def get_my_requests(ctx: ToolContext) -> dict:
     limit_summary: dict[str, Any] | None = (
         limit_res if isinstance(limit_res, dict) else None
     )
+    degraded: dict[str, str] = {}
+    limit_maintenance = False
     if isinstance(limit_res, ServiceMaintenanceError):
+        limit_maintenance = True
+        degraded["pulsarr"] = sanitize_error_message(limit_res)
         log.info("Pulsarr limit summary skipped for %s: service in maintenance mode", pid)
     elif isinstance(limit_res, Exception):
-        log.warning("Pulsarr limit summary failed for %s: %s", pid, limit_res)
+        sanitized_limit_err = sanitize_error_message(limit_res)
+        degraded["pulsarr"] = sanitized_limit_err
+        log.warning("Pulsarr limit summary failed for %s: %s", pid, sanitized_limit_err)
+    elif isinstance(limit_summary, dict) and limit_summary.get("degraded"):
+        sanitized_partial_err = sanitize_error_message(
+            limit_summary.get("degraded_reason") or "Pulsarr quota data is partially unavailable"
+        )
+        degraded["pulsarr"] = sanitized_partial_err
+        log.warning("Partial Pulsarr limit summary failure for %s: %s", pid, sanitized_partial_err)
 
     raw_watchlist = list((limit_summary or {}).get("watchlist_items") or [])
     if not raw_watchlist and token:
@@ -2406,6 +2499,26 @@ async def get_my_requests(ctx: ToolContext) -> dict:
             "status concisely in 1-2 short sentences without repeating every item."
         )
 
+    if degraded:
+        if limit_summary is None:
+            if limit_maintenance:
+                note = (
+                    "Quota details are temporarily unavailable due to planned maintenance. "
+                    "Summarize their requests and watchlist concisely, mention this plainly as "
+                    "planned maintenance (not an outage), and do NOT offer to notify the server owner."
+                )
+            else:
+                note = (
+                    "Quota details are currently unavailable because the request system is "
+                    "degraded. Summarize their requests and watchlist concisely and let them "
+                    "know quota details could not be loaded right now."
+                )
+        else:
+            note = (
+                f"{note} Quota or held status may be incomplete because part of the request "
+                "system is currently degraded; warn the user that some quota details could not be loaded."
+            )
+
     compact_requests = [
         {
             k: v
@@ -2422,7 +2535,11 @@ async def get_my_requests(ctx: ToolContext) -> dict:
         for r in (req_res or [])[:20]
         if isinstance(r, dict)
     ]
-    compact_quota = _compact_quota(limit_summary)
+    compact_quota = (
+        {"note": "Quota details are temporarily unavailable."}
+        if limit_summary is None and degraded
+        else _compact_quota(limit_summary)
+    )
 
     out_req: dict[str, Any] = {
         "requests": compact_requests,
@@ -2431,6 +2548,8 @@ async def get_my_requests(ctx: ToolContext) -> dict:
         "_widgets": [widget],
         "note": note,
     }
+    if degraded:
+        out_req["degraded"] = degraded
     if len(enriched_items) > 15:
         out_req["watchlist_total"] = len(enriched_items)
 
@@ -3517,13 +3636,22 @@ async def prepare_request_media(
         }
 
     query = f"{title} {year}" if year else title
-    try:
-        candidates = await plex_discover.search(query, token, media_type=media_type)
-    except ServiceMaintenanceError:
-        raise
-    except IntegrationError as exc:
-        log.warning("Discover search failed for %r: %s", title, exc)
+    search_res, limit_res = await asyncio.gather(
+        plex_discover.search(query, token, media_type=media_type),
+        _fetch_limit_summary(ctx),
+        return_exceptions=True,
+    )
+    if isinstance(limit_res, BaseException):
+        raise limit_res
+    if isinstance(search_res, ServiceMaintenanceError):
+        raise search_res
+    if isinstance(search_res, IntegrationError):
+        log.warning("Discover search failed for %r: %s", title, search_res)
         return {"error": "Plex search is not responding right now."}
+    if isinstance(search_res, BaseException):
+        raise search_res
+    candidates = search_res
+    limit_summary: dict[str, Any] | None = limit_res
 
     if not candidates:
         return {
@@ -3562,7 +3690,6 @@ async def prepare_request_media(
         "confirm_button_label": confirm_label,
     }
 
-    limit_summary = await _fetch_limit_summary(ctx)
     if is_limited_for(limit_summary, cand_media_type):
         meter = _pick_exceeded_meter(limit_summary, cand_media_type)
         confirmation["quota_warning"] = {
@@ -4961,7 +5088,7 @@ async def execute_admin_review_pulsarr_approval(
     except AdminOpsError as exc:
         if isinstance(exc.cause, ServiceMaintenanceError):
             log.info(
-                "Chat admin %s request %s deferred: %s in maintenance mode",
+                "Chat admin %s request %s skipped: %s in maintenance mode",
                 decision,
                 request_id,
                 exc.cause.service,
