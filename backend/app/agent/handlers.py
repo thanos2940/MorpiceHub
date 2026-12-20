@@ -129,6 +129,12 @@ async def _fetch_limit_summary(ctx: ToolContext) -> dict[str, Any] | None:
             )
         else:
             pid = await ensure_pulsarr_user_id(ctx.user, ctx.session)
+    except ServiceMaintenanceError:
+        log.info(
+            "Pulsarr user resolution skipped for %s: service in maintenance mode",
+            ctx.user.username,
+        )
+        return None
     except Exception as exc:  # noqa: BLE001 - limits never break core chat
         log.warning("Could not resolve Pulsarr user for %s: %s", ctx.user.username, exc)
         return None
@@ -136,6 +142,9 @@ async def _fetch_limit_summary(ctx: ToolContext) -> dict[str, Any] | None:
         return None
     try:
         return await pulsarr.get_user_limit_summary(pid)
+    except ServiceMaintenanceError:
+        log.info("Pulsarr limit summary skipped for %s: service in maintenance mode", pid)
+        return None
     except Exception as exc:  # noqa: BLE001
         log.warning("Could not read Pulsarr limit summary for %s: %s", pid, exc)
         return None
@@ -3486,13 +3495,22 @@ async def prepare_request_media(
         }
 
     query = f"{title} {year}" if year else title
-    try:
-        candidates = await plex_discover.search(query, token, media_type=media_type)
-    except ServiceMaintenanceError:
-        raise
-    except IntegrationError as exc:
-        log.warning("Discover search failed for %r: %s", title, exc)
+    search_res, limit_res = await asyncio.gather(
+        plex_discover.search(query, token, media_type=media_type),
+        _fetch_limit_summary(ctx),
+        return_exceptions=True,
+    )
+    if isinstance(limit_res, BaseException):
+        raise limit_res
+    if isinstance(search_res, ServiceMaintenanceError):
+        raise search_res
+    if isinstance(search_res, IntegrationError):
+        log.warning("Discover search failed for %r: %s", title, search_res)
         return {"error": "Plex search is not responding right now."}
+    if isinstance(search_res, BaseException):
+        raise search_res
+    candidates = search_res
+    limit_summary: dict[str, Any] | None = limit_res
 
     if not candidates:
         return {
@@ -3531,7 +3549,6 @@ async def prepare_request_media(
         "confirm_button_label": confirm_label,
     }
 
-    limit_summary = await _fetch_limit_summary(ctx)
     if is_limited_for(limit_summary, cand_media_type):
         meter = _pick_exceeded_meter(limit_summary, cand_media_type)
         confirmation["quota_warning"] = {
