@@ -223,7 +223,17 @@ def test_composite_index_exists_migrates_and_is_used_by_sqlite_planner(viewer, d
             {"cid": conv_id, "bid": msg_ids[-1]},
         ).fetchall()
     plan_text = " ".join(str(r) for r in plan_rows)
-    assert "ix_messages_conversation_id_id" in plan_text
+    # SQLite >=3.54 may choose the narrower ix_messages_conversation_id index
+    # because every rowid-table secondary index implicitly appends rowid
+    # (= INTEGER PRIMARY KEY id), yielding an equivalent
+    # `(conversation_id=? AND rowid<?)` range seek with no temp B-tree sort.
+    assert "ix_messages_conversation_id_id" in plan_text or (
+        "ix_messages_conversation_id" in plan_text
+        and "conversation_id=?" in plan_text
+        and "rowid<?" in plan_text
+    )
+    assert "USE TEMP B-TREE" not in plan_text
+    assert "SCAN messages" not in plan_text
 
 
 def test_benchmark_500_message_thread_bounded_payload_and_latency(as_viewer, viewer, db):
