@@ -85,10 +85,11 @@ export function ScrollFadeStrip({
     };
   }, [updateScrollCue]);
 
-  // Recompute whenever children or the active language changes (labels can grow/shrink).
+  // Recompute whenever the active language changes (labels can grow/shrink).
+  // DOM child and text mutations are tracked by ResizeObserver and MutationObserver above.
   useEffect(() => {
     updateScrollCue();
-  }, [updateScrollCue, children, lang]);
+  }, [updateScrollCue, lang]);
 
   const handleScroll: UIEventHandler<HTMLDivElement> = (event) => {
     updateScrollCue();

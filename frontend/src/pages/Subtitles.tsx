@@ -1,4 +1,14 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  forwardRef,
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 
@@ -191,7 +201,8 @@ export default function SubtitlesPage() {
   const [requestFilter, setRequestFilter] = useState<RequestFilter>("all");
   const [retryingId, setRetryingId] = useState<number | null>(null);
 
-  const [query, setQuery] = useState("");
+  const [hasQuery, setHasQuery] = useState(false);
+  const [committedQuery, setCommittedQuery] = useState("");
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState(false);
   const [searchNonce, setSearchNonce] = useState(0);
@@ -220,10 +231,6 @@ export default function SubtitlesPage() {
   const [cancelError, setCancelError] = useState<string | null>(null);
 
   const [discordTarget, setDiscordTarget] = useState<SubtitleRequestItem | null>(null);
-  const [discordMessage, setDiscordMessage] = useState("");
-  const discordMessageId = useId();
-  const [discordSending, setDiscordSending] = useState(false);
-  const [discordError, setDiscordError] = useState<string | null>(null);
 
   const searchSeqRef = useRef(0);
   const lookupSeqRef = useRef(0);
@@ -232,7 +239,9 @@ export default function SubtitlesPage() {
   const handledParamRef = useRef<string | null>(null);
   const skipNextDebounceRef = useRef<string | null>(null);
   const selectionRef = useRef<HTMLElement>(null);
-  const searchInputRef = useRef<HTMLInputElement>(null);
+  const searchInputRef = useRef<SubtitleSearchInputHandle>(null);
+  const selectedRef = useRef<SubtitleCandidate | null>(selected);
+  selectedRef.current = selected;
 
   const lastMineRef = useRef<MySubtitles | null>(mine);
 
@@ -276,7 +285,20 @@ export default function SubtitlesPage() {
       setMineError(true);
     }
   }, []);
-  const hasActive = (mine?.requests ?? []).some((r) => ACTIVE_STATUSES.has(r.status));
+  const allRequests = useMemo(() => mine?.requests ?? [], [mine]);
+  const { countInProgress, countCompleted, countFailed } = useMemo(() => {
+    let inProgress = 0;
+    let completed = 0;
+    let failed = 0;
+    for (const r of allRequests) {
+      if (ACTIVE_STATUSES.has(r.status)) inProgress++;
+      else if (r.status === "completed" || r.status === "complete" || r.status === "partial") completed++;
+      else if (r.status === "failed" || r.status === "errored" || r.status === "unavailable") failed++;
+    }
+    return { countInProgress: inProgress, countCompleted: completed, countFailed: failed };
+  }, [allRequests]);
+
+  const hasActive = countInProgress > 0;
   usePolling(fetchMine, { activeMs: ACTIVE_POLL_MS, idleMs: IDLE_POLL_MS, isActive: hasActive });
 
   const handleManualRefresh = async () => {
@@ -315,7 +337,9 @@ export default function SubtitlesPage() {
     handledParamRef.current = paramKey;
     skipNextDebounceRef.current = titleParam;
 
-    setQuery(titleParam);
+    searchInputRef.current?.setValue(titleParam);
+    setHasQuery(true);
+    setCommittedQuery(titleParam);
     setSelected(null);
     setSearchError(false);
     setSearching(true);
@@ -377,10 +401,13 @@ export default function SubtitlesPage() {
     };
   }, [configured]);
 
-  // Debounced library search: only titles the server actually has.
+  // Library search: only titles the server actually has (debounced 400 ms in SubtitleSearchInput).
   useEffect(() => {
-    const trimmed = query.trim();
+    const trimmed = committedQuery.trim();
     if (!trimmed || !configured) {
+      if (configured && skipNextDebounceRef.current) {
+        return;
+      }
       skipNextDebounceRef.current = null;
       searchAbortRef.current?.abort();
       searchAbortRef.current = null;
@@ -396,21 +423,23 @@ export default function SubtitlesPage() {
       return;
     }
     const controller = new AbortController();
-    const timer = window.setTimeout(async () => {
-      searchAbortRef.current?.abort();
-      searchAbortRef.current = controller;
-      const seq = ++searchSeqRef.current;
-      setSearching(true);
-      setSearchError(false);
-      try {
-        const res = await api.searchSubtitleTitles(trimmed, controller.signal);
+    searchAbortRef.current?.abort();
+    searchAbortRef.current = controller;
+    const seq = ++searchSeqRef.current;
+    setSearching(true);
+    setSearchError(false);
+    void api
+      .searchSubtitleTitles(trimmed, controller.signal)
+      .then((res) => {
         if (seq !== searchSeqRef.current || controller.signal.aborted) return;
         setCandidates(res.candidates);
-      } catch (err) {
+      })
+      .catch((err) => {
         if (isAbortError(err) || seq !== searchSeqRef.current) return;
         setCandidates([]);
         setSearchError(true);
-      } finally {
+      })
+      .finally(() => {
         if (searchAbortRef.current === controller) {
           searchAbortRef.current = null;
         }
@@ -418,16 +447,14 @@ export default function SubtitlesPage() {
           setHasSearched(true);
           setSearching(false);
         }
-      }
-    }, 400);
+      });
     return () => {
-      window.clearTimeout(timer);
       controller.abort();
       if (searchAbortRef.current === controller) {
         searchAbortRef.current = null;
       }
     };
-  }, [query, configured, searchNonce]);
+  }, [committedQuery, configured, searchNonce]);
 
   const isShow = selected?.media_type === "show";
   const isWhole = isShow && scope === "all";
@@ -477,8 +504,11 @@ export default function SubtitlesPage() {
   }, [selected, scope, lookupNonce, t]);
 
   const episodes = useMemo(() => lookup?.episodes ?? [], [lookup]);
-  const requestable = episodes.filter((e) => e.state === "requestable");
-  const redoCandidates = episodes.filter(redoable);
+  const requestable = useMemo(
+    () => episodes.filter((e) => e.state === "requestable"),
+    [episodes],
+  );
+  const redoCandidates = useMemo(() => episodes.filter(redoable), [episodes]);
   const seasons = useMemo(() => (isWhole ? (lookup?.seasons ?? []) : []), [isWhole, lookup]);
   const workSeasons = useMemo(
     () =>
@@ -491,19 +521,31 @@ export default function SubtitlesPage() {
     setPickedSeasons(new Set(workSeasons.map((s) => s.season)));
   }, [workSeasons]);
 
-  const missingInShow = seasons.reduce((n, s) => n + Math.max(0, s.downloaded - s.with_subtitle), 0);
-  const greekInShow = seasons.reduce((n, s) => n + s.with_subtitle, 0);
-  const downloadedInShow = seasons.reduce((n, s) => n + s.downloaded, 0);
-  const selectedSeasonEpisodes = seasons
-    .filter((s) => pickedSeasons.has(s.season))
-    .reduce((n, s) => n + (redo ? s.downloaded : Math.max(0, s.downloaded - s.with_subtitle)), 0);
+  const { missingInShow, greekInShow, downloadedInShow } = useMemo(() => {
+    let missing = 0;
+    let greek = 0;
+    let downloaded = 0;
+    for (const s of seasons) {
+      missing += Math.max(0, s.downloaded - s.with_subtitle);
+      greek += s.with_subtitle;
+      downloaded += s.downloaded;
+    }
+    return { missingInShow: missing, greekInShow: greek, downloadedInShow: downloaded };
+  }, [seasons]);
+  const selectedSeasonEpisodes = useMemo(
+    () =>
+      seasons
+        .filter((s) => pickedSeasons.has(s.season))
+        .reduce((n, s) => n + (redo ? s.downloaded : Math.max(0, s.downloaded - s.with_subtitle)), 0),
+    [seasons, pickedSeasons, redo],
+  );
   const allWorkSeasonsSelected =
     workSeasons.length > 0 && pickedSeasons.size === workSeasons.length;
 
   // Everything that can be picked is picked to start with; the mode decides which.
   const pickable = useMemo(
-    () => (redo ? episodes.filter(redoable) : episodes.filter((e) => e.state === "requestable")),
-    [episodes, redo],
+    () => (redo ? redoCandidates : requestable),
+    [redo, redoCandidates, requestable],
   );
   useEffect(() => {
     setPicked(new Set(pickable.filter((e) => e.episode != null).map((e) => e.episode as number)));
@@ -536,11 +578,34 @@ export default function SubtitlesPage() {
     setLookupLoading(false);
     setRedo(false);
   };
+  const closeSelectionRef = useRef(closeSelection);
+  closeSelectionRef.current = closeSelection;
 
-  const pickScope = (next: Scope) => {
+  const closeSelectionIfOpen = useCallback(() => {
+    if (selectedRef.current !== null) {
+      closeSelectionRef.current();
+    }
+  }, []);
+
+  const handleHasQueryChange = useCallback((nextHasQuery: boolean) => {
+    setHasQuery(nextHasQuery);
+  }, []);
+
+  const handleCommitQuery = useCallback((nextQuery: string) => {
+    setCommittedQuery(nextQuery);
+  }, []);
+
+  const handleClearSearch = useCallback(() => {
+    searchInputRef.current?.setValue("");
+    setHasQuery(false);
+    setCommittedQuery("");
+    closeSelectionRef.current();
+  }, []);
+
+  const pickScope = useCallback((next: Scope) => {
     setScope(next);
     setRedo(false);
-  };
+  }, []);
 
   // The chosen title is a pushed screen in all but URL: swipe from the left
   // edge closes it, like its back button.
@@ -557,13 +622,14 @@ export default function SubtitlesPage() {
     });
   }, []);
 
-  const toggleSeason = (season: number) =>
+  const toggleSeason = useCallback((season: number) => {
     setPickedSeasons((current) => {
       const next = new Set(current);
       if (next.has(season)) next.delete(season);
       else next.add(season);
       return next;
     });
+  }, []);
 
   const submit = async () => {
     if (!selected || selectionCount === 0) return;
@@ -630,35 +696,24 @@ export default function SubtitlesPage() {
 
   const openDiscordModal = useCallback((req: SubtitleRequestItem) => {
     setDiscordTarget(req);
-    setDiscordMessage("");
-    setDiscordError(null);
   }, []);
 
-  const sendDiscordMessage = async () => {
-    if (!discordTarget) return;
-    const trimmed = discordMessage.trim();
-    if (!trimmed) {
-      setDiscordError(t("subtitles.discordMessageRequired"));
-      return;
-    }
-    setDiscordSending(true);
-    setDiscordError(null);
-    try {
-      const res = await api.escalateSubtitleRequest(discordTarget.id, trimmed);
+  const handleCloseDiscord = useCallback(() => {
+    setDiscordTarget(null);
+  }, []);
+
+  const handleDiscordSuccess = useCallback(
+    (message: string) => {
       setToast({
         id: `sub-discord-${Date.now()}`,
         type: "success",
         title: t("subtitles.discordSentTitle"),
-        message: res.message,
+        message,
       });
       setDiscordTarget(null);
-      setDiscordMessage("");
-    } catch (err) {
-      setDiscordError(refusalMessage(err, t("subtitles.discordFailedToast")));
-    } finally {
-      setDiscordSending(false);
-    }
-  };
+    },
+    [t],
+  );
 
   const askAi = useCallback(
     (req: SubtitleRequestItem) => {
@@ -756,19 +811,7 @@ export default function SubtitlesPage() {
     setCancelTarget(req);
   }, []);
 
-  const allRequests = useMemo(() => mine?.requests ?? [], [mine]);
   const showUnifiedUnconfigured = !configured && mine !== null && allRequests.length === 0;
-  const { countInProgress, countCompleted, countFailed } = useMemo(() => {
-    let inProgress = 0;
-    let completed = 0;
-    let failed = 0;
-    for (const r of allRequests) {
-      if (ACTIVE_STATUSES.has(r.status)) inProgress++;
-      else if (r.status === "completed" || r.status === "complete" || r.status === "partial") completed++;
-      else if (r.status === "failed" || r.status === "errored" || r.status === "unavailable") failed++;
-    }
-    return { countInProgress: inProgress, countCompleted: completed, countFailed: failed };
-  }, [allRequests]);
 
   const filteredRequests = useMemo(() => {
     if (requestFilter === "all") return allRequests;
@@ -784,7 +827,10 @@ export default function SubtitlesPage() {
     });
   }, [allRequests, requestFilter]);
 
-  const downloadedSeasons = selected?.seasons.filter((s) => s.episode_file_count > 0) ?? [];
+  const downloadedSeasons = useMemo(
+    () => selected?.seasons.filter((s) => s.episode_file_count > 0) ?? [],
+    [selected],
+  );
   const submitLabel = isWhole
     ? allWorkSeasonsSelected
       ? redo
@@ -831,46 +877,20 @@ export default function SubtitlesPage() {
             </div>
           ) : null
         ) : (
-          <div className="relative mt-4 flex items-center">
-            <SearchIcon className="pointer-events-none absolute left-3.5 h-5 w-5 text-label-3" />
-            <input
-              ref={searchInputRef}
-              type="text"
-              inputMode="search"
-              enterKeyHint="search"
-              value={query}
-              onChange={(e) => {
-                setQuery(e.target.value);
-                closeSelection();
-              }}
-              placeholder={t("subtitles.searchPlaceholder")}
-              aria-label={t("subtitles.searchPlaceholder")}
-              className="search-field"
-            />
-            {searching ? (
-              <Spinner className="absolute right-3.5 h-5 w-5 text-label-3" />
-            ) : query ? (
-              <button
-                type="button"
-                onClick={() => {
-                  setQuery("");
-                  closeSelection();
-                }}
-                className="absolute right-0 flex h-11 w-11 items-center justify-center"
-                aria-label={t("subtitles.clear")}
-              >
-                <span className="flex h-5 w-5 items-center justify-center rounded-full bg-label-3 text-canvas">
-                  <XIcon className="h-3 w-3 [stroke-width:3]" />
-                </span>
-              </button>
-            ) : null}
-          </div>
+          <SubtitleSearchInput
+            ref={searchInputRef}
+            searching={searching}
+            onHasQueryChange={handleHasQueryChange}
+            onCommitQuery={handleCommitQuery}
+            onClear={handleClearSearch}
+            onTyping={closeSelectionIfOpen}
+          />
         )}
       </NavBar>
 
       <div className="mx-auto w-full max-w-3xl space-y-8 px-5 sm:px-6 lg:px-8">
         {/* Search results */}
-        {configured && query.trim() && !selected && (
+        {configured && hasQuery && !selected && (
           <section className="animate-fade-in">
             {candidates.length > 0 ? (
               <ul className="group-list">
@@ -905,7 +925,10 @@ export default function SubtitlesPage() {
                 <p className="mt-3 text-body font-semibold text-label">{t("subtitles.searchFailed")}</p>
                 <button
                   type="button"
-                  onClick={() => setSearchNonce((n) => n + 1)}
+                  onClick={() => {
+                    skipNextDebounceRef.current = null;
+                    setSearchNonce((n) => n + 1);
+                  }}
                   className="btn btn-sm btn-gray mt-4"
                 >
                   {t("common.retry")}
@@ -916,14 +939,11 @@ export default function SubtitlesPage() {
                 framed
                 icon={<SearchIcon className="h-7 w-7" />}
                 title={t("subtitles.noResultsTitle")}
-                blurb={t("subtitles.noResults", { query: query.trim() })}
+                blurb={t("subtitles.noResults", { query: committedQuery })}
                 action={
                   <button
                     type="button"
-                    onClick={() => {
-                      setQuery("");
-                      closeSelection();
-                    }}
+                    onClick={handleClearSearch}
                     className="btn btn-gray"
                   >
                     {t("subtitles.clearSearch")}
@@ -1055,8 +1075,8 @@ export default function SubtitlesPage() {
                               season={s}
                               selectable={canSelect}
                               checked={pickedSeasons.has(s.season)}
-                              onToggle={() => toggleSeason(s.season)}
-                              onOpen={() => pickScope(s.season)}
+                              onToggle={toggleSeason}
+                              onOpen={pickScope}
                             />
                           );
                         })}
@@ -1166,7 +1186,7 @@ export default function SubtitlesPage() {
         )}
 
         {/* Recently watched quick-pick */}
-        {configured && !query.trim() && !selected && recentItems.length > 0 && (
+        {configured && !hasQuery && !selected && recentItems.length > 0 && (
           <section className="animate-fade-in">
             <div className="mb-2.5">
               <h2 className="section-title mb-0">{t("subtitles.recentTitle")}</h2>
@@ -1304,8 +1324,7 @@ export default function SubtitlesPage() {
                   <button
                     type="button"
                     onClick={() => {
-                      searchInputRef.current?.focus();
-                      scrollElementIntoView(searchInputRef.current, { block: "center" });
+                      searchInputRef.current?.focusAndScroll();
                     }}
                     className="btn btn-filled"
                   >
@@ -1373,102 +1392,282 @@ export default function SubtitlesPage() {
         error={cancelError}
       />
 
-      <Sheet
-        open={discordTarget !== null}
-        onClose={() => {
-          if (!discordSending) {
-            setDiscordTarget(null);
-            setDiscordError(null);
-          }
-        }}
-        title={
-          discordConfigured
-            ? t("subtitles.discordTitle")
-            : t("subtitles.reportTitle", { owner })
-        }
-        footer={
-          <div className="flex flex-col gap-2 sm:flex-row-reverse">
-            <button
-              type="button"
-              disabled={discordSending || !discordMessage.trim()}
-              onClick={() => void sendDiscordMessage()}
-              className="btn btn-lg btn-filled w-full sm:w-auto"
-            >
-              {discordSending ? (
-                <>
-                  <Spinner className="h-[18px] w-[18px]" />
-                  <span>{t("subtitles.discordSending")}</span>
-                </>
-              ) : discordConfigured ? (
-                <>
-                  <DiscordIcon className="h-[18px] w-[18px]" />
-                  <span>{t("subtitles.discordSend")}</span>
-                </>
-              ) : (
-                <>
-                  <SendIcon className="h-[18px] w-[18px]" />
-                  <span>{t("subtitles.reportSend")}</span>
-                </>
-              )}
-            </button>
-            <button
-              type="button"
-              disabled={discordSending}
-              onClick={() => setDiscordTarget(null)}
-              className="btn btn-lg btn-gray w-full sm:w-auto"
-            >
-              {t("common.close")}
-            </button>
-          </div>
-        }
-      >
-        {discordTarget && (
-          <div className="space-y-4">
-            <p className="text-subhead text-label-2">
-              {t("subtitles.discordSubtitle", { title: discordTarget.title, owner })}
-            </p>
-            <div className="rounded-[12px] bg-fill px-3.5 py-2.5 text-footnote text-label-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-semibold text-label">{discordTarget.title}</span>
-                <StateBadge state={discordTarget.status} group="status" />
-              </div>
-              {discordTarget.error && (
-                <p className="mt-1.5 text-danger">{discordTarget.error}</p>
-              )}
-            </div>
-            <div className="space-y-1.5">
-              <label
-                htmlFor={discordMessageId}
-                className="block text-footnote font-medium text-label-2"
-              >
-                {t("subtitles.discordMessageLabel")}
-              </label>
-              <textarea
-                id={discordMessageId}
-                value={discordMessage}
-                onChange={(e) => setDiscordMessage(e.target.value)}
-                placeholder={t("subtitles.discordPlaceholder")}
-                maxLength={2000}
-                rows={4}
-                className="w-full resize-none rounded-[14px] bg-fill px-3.5 py-3 text-body text-label placeholder:text-label-3 ring-1 ring-inset ring-control-border focus:outline-none focus:ring-2 focus:ring-focus-ring"
-              />
-            </div>
-            {discordError && (
-              <div role="alert" className="flex items-start gap-2.5 rounded-[14px] bg-danger/[0.1] px-3.5 py-3 text-subhead text-label">
-                <AlertIcon className="mt-0.5 h-[18px] w-[18px] shrink-0 text-danger" />
-                <span>{discordError}</span>
-              </div>
-            )}
-          </div>
-        )}
-      </Sheet>
+      <DiscordEscalationSheet
+        target={discordTarget}
+        discordConfigured={discordConfigured}
+        owner={owner}
+        onClose={handleCloseDiscord}
+        onSuccess={handleDiscordSuccess}
+      />
 
       <Toast toast={toast} onClose={() => setToast(null)} />
     </div>
   );
 }
 
-function SeasonRow({
+type SubtitleSearchInputHandle = {
+  focus: () => void;
+  focusAndScroll: () => void;
+  setValue: (next: string) => void;
+};
+
+const SubtitleSearchInput = memo(
+  forwardRef<
+    SubtitleSearchInputHandle,
+    {
+      searching: boolean;
+      onHasQueryChange: (hasQuery: boolean) => void;
+      onCommitQuery: (query: string) => void;
+      onClear: () => void;
+      onTyping: () => void;
+    }
+  >(function SubtitleSearchInput(
+    { searching, onHasQueryChange, onCommitQuery, onClear, onTyping },
+    ref,
+  ) {
+    const { t } = useTranslation();
+    const [value, setValue] = useState("");
+    const inputRef = useRef<HTMLInputElement>(null);
+    const debounceTimerRef = useRef<number | null>(null);
+    const wasNonEmptyRef = useRef(false);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        focus: () => {
+          inputRef.current?.focus();
+        },
+        focusAndScroll: () => {
+          inputRef.current?.focus();
+          scrollElementIntoView(inputRef.current, { block: "center" });
+        },
+        setValue: (next: string) => {
+          if (debounceTimerRef.current !== null) {
+            window.clearTimeout(debounceTimerRef.current);
+            debounceTimerRef.current = null;
+          }
+          wasNonEmptyRef.current = next.trim().length > 0;
+          setValue(next);
+        },
+      }),
+      [],
+    );
+
+    useEffect(() => {
+      return () => {
+        if (debounceTimerRef.current !== null) {
+          window.clearTimeout(debounceTimerRef.current);
+          debounceTimerRef.current = null;
+        }
+      };
+    }, []);
+
+    const handleChange = (next: string) => {
+      setValue(next);
+      onTyping();
+      const trimmed = next.trim();
+      const isNonEmpty = trimmed.length > 0;
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      if (isNonEmpty !== wasNonEmptyRef.current) {
+        wasNonEmptyRef.current = isNonEmpty;
+        onHasQueryChange(isNonEmpty);
+      }
+      if (!isNonEmpty) {
+        onCommitQuery("");
+        return;
+      }
+      debounceTimerRef.current = window.setTimeout(() => {
+        debounceTimerRef.current = null;
+        onCommitQuery(trimmed);
+      }, 400);
+    };
+
+    const handleClear = () => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      wasNonEmptyRef.current = false;
+      setValue("");
+      onClear();
+    };
+
+    return (
+      <div className="relative mt-4 flex items-center">
+        <SearchIcon className="pointer-events-none absolute left-3.5 h-5 w-5 text-label-3" />
+        <input
+          ref={inputRef}
+          type="text"
+          inputMode="search"
+          enterKeyHint="search"
+          value={value}
+          onChange={(e) => handleChange(e.target.value)}
+          placeholder={t("subtitles.searchPlaceholder")}
+          aria-label={t("subtitles.searchPlaceholder")}
+          className="search-field"
+        />
+        {searching ? (
+          <Spinner className="absolute right-3.5 h-5 w-5 text-label-3" />
+        ) : value ? (
+          <button
+            type="button"
+            onClick={handleClear}
+            className="absolute right-0 flex h-11 w-11 items-center justify-center"
+            aria-label={t("subtitles.clear")}
+          >
+            <span className="flex h-5 w-5 items-center justify-center rounded-full bg-label-3 text-canvas">
+              <XIcon className="h-3 w-3 [stroke-width:3]" />
+            </span>
+          </button>
+        ) : null}
+      </div>
+    );
+  }),
+);
+
+const DiscordEscalationSheet = memo(function DiscordEscalationSheet({
+  target,
+  discordConfigured,
+  owner,
+  onClose,
+  onSuccess,
+}: {
+  target: SubtitleRequestItem | null;
+  discordConfigured: boolean;
+  owner: string;
+  onClose: () => void;
+  onSuccess: (message: string) => void;
+}) {
+  const { t } = useTranslation();
+  const [discordMessage, setDiscordMessage] = useState("");
+  const discordMessageId = useId();
+  const [discordSending, setDiscordSending] = useState(false);
+  const [discordError, setDiscordError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDiscordMessage("");
+    setDiscordError(null);
+  }, [target]);
+
+  const handleClose = useCallback(() => {
+    if (!discordSending) {
+      setDiscordError(null);
+      onClose();
+    }
+  }, [discordSending, onClose]);
+
+  const sendDiscordMessage = async () => {
+    if (!target) return;
+    const trimmed = discordMessage.trim();
+    if (!trimmed) {
+      setDiscordError(t("subtitles.discordMessageRequired"));
+      return;
+    }
+    setDiscordSending(true);
+    setDiscordError(null);
+    try {
+      const res = await api.escalateSubtitleRequest(target.id, trimmed);
+      setDiscordMessage("");
+      onSuccess(res.message);
+    } catch (err) {
+      setDiscordError(refusalMessage(err, t("subtitles.discordFailedToast")));
+    } finally {
+      setDiscordSending(false);
+    }
+  };
+
+  return (
+    <Sheet
+      open={target !== null}
+      onClose={handleClose}
+      title={
+        discordConfigured
+          ? t("subtitles.discordTitle")
+          : t("subtitles.reportTitle", { owner })
+      }
+      footer={
+        <div className="flex flex-col gap-2 sm:flex-row-reverse">
+          <button
+            type="button"
+            disabled={discordSending || !discordMessage.trim()}
+            onClick={() => void sendDiscordMessage()}
+            className="btn btn-lg btn-filled w-full sm:w-auto"
+          >
+            {discordSending ? (
+              <>
+                <Spinner className="h-[18px] w-[18px]" />
+                <span>{t("subtitles.discordSending")}</span>
+              </>
+            ) : discordConfigured ? (
+              <>
+                <DiscordIcon className="h-[18px] w-[18px]" />
+                <span>{t("subtitles.discordSend")}</span>
+              </>
+            ) : (
+              <>
+                <SendIcon className="h-[18px] w-[18px]" />
+                <span>{t("subtitles.reportSend")}</span>
+              </>
+            )}
+          </button>
+          <button
+            type="button"
+            disabled={discordSending}
+            onClick={handleClose}
+            className="btn btn-lg btn-gray w-full sm:w-auto"
+          >
+            {t("common.close")}
+          </button>
+        </div>
+      }
+    >
+      {target && (
+        <div className="space-y-4">
+          <p className="text-subhead text-label-2">
+            {t("subtitles.discordSubtitle", { title: target.title, owner })}
+          </p>
+          <div className="rounded-[12px] bg-fill px-3.5 py-2.5 text-footnote text-label-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-label">{target.title}</span>
+              <StateBadge state={target.status} group="status" />
+            </div>
+            {target.error && (
+              <p className="mt-1.5 text-danger">{target.error}</p>
+            )}
+          </div>
+          <div className="space-y-1.5">
+            <label
+              htmlFor={discordMessageId}
+              className="block text-footnote font-medium text-label-2"
+            >
+              {t("subtitles.discordMessageLabel")}
+            </label>
+            <textarea
+              id={discordMessageId}
+              value={discordMessage}
+              onChange={(e) => setDiscordMessage(e.target.value)}
+              placeholder={t("subtitles.discordPlaceholder")}
+              maxLength={2000}
+              rows={4}
+              className="w-full resize-none rounded-[14px] bg-fill px-3.5 py-3 text-body text-label placeholder:text-label-3 ring-1 ring-inset ring-control-border focus:outline-none focus:ring-2 focus:ring-focus-ring"
+            />
+          </div>
+          {discordError && (
+            <div role="alert" className="flex items-start gap-2.5 rounded-[14px] bg-danger/[0.1] px-3.5 py-3 text-subhead text-label">
+              <AlertIcon className="mt-0.5 h-[18px] w-[18px] shrink-0 text-danger" />
+              <span>{discordError}</span>
+            </div>
+          )}
+        </div>
+      )}
+    </Sheet>
+  );
+});
+
+const SeasonRow = memo(function SeasonRow({
   season,
   selectable = false,
   checked = false,
@@ -1478,8 +1677,8 @@ function SeasonRow({
   season: SubtitleLookup["seasons"][number];
   selectable?: boolean;
   checked?: boolean;
-  onToggle?: () => void;
-  onOpen: () => void;
+  onToggle?: (seasonNumber: number) => void;
+  onOpen: (seasonNumber: number) => void;
 }) {
   const { t } = useTranslation();
   const missing = Math.max(0, season.downloaded - season.with_subtitle);
@@ -1491,7 +1690,7 @@ function SeasonRow({
           role="checkbox"
           aria-checked={checked}
           aria-label={t("subtitles.season", { season: season.season })}
-          onClick={onToggle}
+          onClick={() => onToggle(season.season)}
           className="flex h-12 w-12 shrink-0 items-center justify-center pl-2"
         >
           <span
@@ -1506,7 +1705,7 @@ function SeasonRow({
       )}
       <button
         type="button"
-        onClick={onOpen}
+        onClick={() => onOpen(season.season)}
         className={`row row-press flex-1 ${selectable ? "pl-1" : ""}`}
       >
         <span className="block min-w-0 flex-1">
@@ -1526,7 +1725,7 @@ function SeasonRow({
       </button>
     </li>
   );
-}
+});
 
 const EpisodeRow = memo(function EpisodeRow({
   episode,
