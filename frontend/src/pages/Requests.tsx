@@ -15,6 +15,7 @@ import {
   isAbortError,
   NetworkError,
   peekApiCache,
+  RequestTimeoutError,
   subscribeApiCache,
   type GetRequestOptions,
   type LeavingSoonItem,
@@ -140,6 +141,13 @@ export function resolveRequestMutationError(
     return {
       message: fallback,
       diagnostic: { code: err.status },
+    };
+  }
+  if (err instanceof RequestTimeoutError) {
+    const timeoutMessage = t("common.requestTimeout");
+    return {
+      message: timeoutMessage,
+      diagnostic: { detail: timeoutMessage },
     };
   }
   if (err instanceof NetworkError) {
@@ -1095,13 +1103,15 @@ export default function RequestsPage() {
       if (!mountedRef.current || hasPendingWatchlistDeleteRef.current()) return;
       const errorCode = err instanceof ApiError ? err.errorCode : undefined;
       const errMsg =
-        err instanceof NetworkError
-          ? t("common.offline")
-          : errorCode
-            ? t(`requests.errors.${errorCode}`, {
-                defaultValue: t("requests.watchlistRemoveFailed"),
-              })
-            : t("requests.watchlistRemoveFailed");
+        err instanceof RequestTimeoutError
+          ? t("common.requestTimeout")
+          : err instanceof NetworkError
+            ? t("common.offline")
+            : errorCode
+              ? t(`requests.errors.${errorCode}`, {
+                  defaultValue: t("requests.watchlistRemoveFailed"),
+                })
+              : t("requests.watchlistRemoveFailed");
       setToast({
         id: `wl-rm-err-${Date.now()}-${payload.ratingKey}`,
         type: "error",

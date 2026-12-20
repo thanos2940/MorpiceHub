@@ -6,6 +6,7 @@ import {
   api,
   ApiError,
   NetworkError,
+  RequestTimeoutError,
   type ChatWidget,
   type QuotaMeter,
   type StuckReason,
@@ -495,6 +496,8 @@ function QuotaWatchlistWidget({
       let msg = t("chat.widgets.removeFailed", { title: item.title });
       if (err instanceof ApiError && err.errorCode) {
         msg = t(`requests.errors.${err.errorCode}`, { defaultValue: msg });
+      } else if (err instanceof RequestTimeoutError) {
+        msg = t("common.requestTimeout");
       } else if (err instanceof NetworkError) {
         msg = t("common.offline");
       }

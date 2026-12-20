@@ -513,7 +513,8 @@ function extractErrorCode(body: unknown): string | undefined {
 }
 
 /**
- * The request never reached the server: offline, DNS failure, or timed out.
+ * The request never reached the server: offline, DNS failure, or dropped
+ * transport connection.
  *
  * Kept distinct from `ApiError` because the two mean opposite things to the
  * caller. A 401 means "your session is gone, sign in again"; a dropped
@@ -524,6 +525,20 @@ export class NetworkError extends Error {
   constructor(message = "network_unavailable") {
     super(message);
     this.name = "NetworkError";
+  }
+}
+
+/**
+ * The request exceeded its local client timeout before the server replied.
+ *
+ * Kept distinct from `NetworkError` so a single slow integration call does not
+ * activate the global offline banner or trigger reconnect fan-out across
+ * mounted pollers and page loaders.
+ */
+export class RequestTimeoutError extends Error {
+  constructor(message = "request_timeout") {
+    super(message);
+    this.name = "RequestTimeoutError";
   }
 }
 
@@ -903,6 +918,7 @@ async function rawRequest<T>(
   const keepalive = Boolean(init?.keepalive);
   const controller = keepalive ? null : new AbortController();
   let abortedByCaller = false;
+  let timedOut = false;
 
   const onCallerAbort = () => {
     abortedByCaller = true;
@@ -914,7 +930,10 @@ async function rawRequest<T>(
   }
 
   const timer = controller
-    ? globalThis.setTimeout(() => controller.abort(), timeoutMs)
+    ? globalThis.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs)
     : null;
 
   let response: Response;
@@ -934,6 +953,9 @@ async function rawRequest<T>(
   } catch {
     if (abortedByCaller || callerSignal?.aborted) {
       throw new RequestAbortedError();
+    }
+    if (timedOut) {
+      throw new RequestTimeoutError();
     }
     emitApiTransport({ type: "offline" });
     throw new NetworkError();
@@ -1144,7 +1166,11 @@ export const PIN_PENDING = "pin_pending" as const;
 
 async function claimLogin(): Promise<User | typeof PIN_PENDING> {
   const controller = new AbortController();
-  const timer = globalThis.setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS);
+  let timedOut = false;
+  const timer = globalThis.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, DEFAULT_TIMEOUT_MS);
 
   let response: Response;
   try {
@@ -1155,6 +1181,9 @@ async function claimLogin(): Promise<User | typeof PIN_PENDING> {
       signal: controller.signal,
     });
   } catch {
+    if (timedOut) {
+      throw new RequestTimeoutError();
+    }
     emitApiTransport({ type: "offline" });
     throw new NetworkError();
   } finally {
