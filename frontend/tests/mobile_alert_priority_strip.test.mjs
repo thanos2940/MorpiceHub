@@ -190,17 +190,79 @@ test("MobileChatNoticeSlot prioritizes ownerReply over checkup and promotes chec
       lang,
     );
 
+    const tLang = i18n.getFixedT(lang);
+    const expectedVisibleLabel = tLang("home.mobileNotice.nextNotice", {
+      title: tLang("home.checkup.badge"),
+    });
+    const expectedAriaLabel = tLang("home.mobileNotice.switchNoticeAria", {
+      label: expectedVisibleLabel,
+    });
+
     assert.match(bothHtml, /class="[^"]*\bsm:hidden\b/, "MobileChatNoticeSlot must only show below sm");
     assert.ok(
       bothHtml.includes(sampleOwnerReply.admin_reply),
       `Expected ownerReply content first in ${lang}`,
     );
     assert.ok(
-      bothHtml.includes(i18n.getFixedT(lang)("home.checkup.badge")),
+      bothHtml.includes(expectedVisibleLabel),
       `Expected secondary checkup switcher label in ${lang}`,
     );
-    assert.match(bothHtml, /aria-expanded="false"/, "Switcher should expose aria-expanded");
+    assert.doesNotMatch(
+      bothHtml,
+      /\baria-expanded=/,
+      `Switcher must not expose aria-expanded in ${lang}`,
+    );
+    const panelIdMatch = bothHtml.match(/<div id="([^"]+)" class="p-3\.5">/);
+    assert.ok(panelIdMatch, `Expected notice panel id in ${lang}`);
+    assert.ok(
+      bothHtml.includes(`aria-controls="${panelIdMatch[1]}"`),
+      `Switcher must retain aria-controls referencing the notice panel in ${lang}`,
+    );
+    assert.ok(
+      bothHtml.includes(`aria-label="${expectedAriaLabel}"`),
+      `Switcher must expose localized action aria-label in ${lang}`,
+    );
+    assert.ok(
+      expectedAriaLabel.includes(expectedVisibleLabel),
+      `Switcher aria-label must include visible label text (WCAG 2.5.3) in ${lang}`,
+    );
+    assert.match(
+      bothHtml,
+      /<div role="status" aria-live="polite" aria-atomic="true" class="sr-only"><\/div>/,
+      `Expected empty polite sr-only status live region on initial render in ${lang}`,
+    );
     assert.match(bothHtml, /h-11 w-11/, "Dismiss button must be at least 44x44px");
+
+    const checkupFirstHtml = await renderEl(
+      React.createElement(MobileChatNoticeSlot, {
+        ownerReply: sampleOwnerReply,
+        checkup: sampleCheckup,
+        ownerName: "Thanos",
+        onDismissReply: () => {},
+        onDismissCheckup: () => {},
+        initialNotice: "checkup",
+      }),
+      lang,
+    );
+    const expectedOwnerVisibleLabel = tLang("home.mobileNotice.nextNotice", {
+      title: tLang("home.ownerReplyTitle", { owner: "Thanos" }),
+    });
+    const expectedOwnerAriaLabel = tLang("home.mobileNotice.switchNoticeAria", {
+      label: expectedOwnerVisibleLabel,
+    });
+    assert.doesNotMatch(
+      checkupFirstHtml,
+      /\baria-expanded=/,
+      `Switcher must not expose aria-expanded when checkup is active in ${lang}`,
+    );
+    assert.ok(
+      checkupFirstHtml.includes(`aria-label="${expectedOwnerAriaLabel}"`),
+      `Switcher must expose localized ownerReply switch aria-label when checkup is active in ${lang}`,
+    );
+    assert.ok(
+      expectedOwnerAriaLabel.includes(expectedOwnerVisibleLabel),
+      `Owner reply switcher aria-label must include visible label text (WCAG 2.5.3) in ${lang}`,
+    );
   }
 
   // When ownerReply is null (dismissed), checkup is immediately promoted.

@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 
@@ -28,25 +28,79 @@ export function MobileChatNoticeSlot({
 }) {
   const { t } = useTranslation();
   const [selected, setSelected] = useState<"ownerReply" | "checkup">(initialNotice);
+  const [announcement, setAnnouncement] = useState("");
   const panelId = useId();
+
+  const active: "ownerReply" | "checkup" | null =
+    !ownerReply && !checkup
+      ? null
+      : selected === "ownerReply"
+        ? ownerReply
+          ? "ownerReply"
+          : "checkup"
+        : checkup
+          ? "checkup"
+          : "ownerReply";
+  const prevActiveRef = useRef<"ownerReply" | "checkup" | null>(active);
+
+  const checkupParams = checkup
+    ? {
+        device: checkup.device,
+        count: checkup.count,
+        from_res: checkup.from_res ?? "",
+        to_res: checkup.to_res ?? "",
+        codec: checkup.codec ?? "DTS",
+      }
+    : null;
+  const checkupTitle = checkup && checkupParams ? t(`home.checkup.${checkup.kind}Title`, checkupParams) : "";
+  const checkupBlurb = checkup && checkupParams ? t(`home.checkup.${checkup.kind}Blurb`, checkupParams) : "";
+
+  useEffect(() => {
+    if (active === null) {
+      setAnnouncement("");
+      prevActiveRef.current = null;
+      return;
+    }
+
+    if (prevActiveRef.current !== null && prevActiveRef.current !== active) {
+      if (active === "ownerReply" && ownerReply) {
+        const title = t("home.ownerReplyTitle", { owner: ownerName });
+        const summary = [ownerReply.summary, ownerReply.admin_reply].filter(Boolean).join(" — ");
+        setAnnouncement(t("home.mobileNotice.switchedAnnouncement", { title, summary }));
+      } else if (active === "checkup" && checkup) {
+        setAnnouncement(
+          t("home.mobileNotice.switchedAnnouncement", {
+            title: checkupTitle,
+            summary: checkupBlurb,
+          }),
+        );
+      }
+    }
+
+    prevActiveRef.current = active;
+  }, [active, checkup, checkupBlurb, checkupTitle, ownerName, ownerReply, t]);
 
   if (!ownerReply && !checkup) return null;
 
-  const active: "ownerReply" | "checkup" =
-    selected === "ownerReply"
-      ? ownerReply
-        ? "ownerReply"
-        : "checkup"
-      : checkup
-        ? "checkup"
-        : "ownerReply";
   const hasBoth = Boolean(ownerReply && checkup);
+  const nextNoticeLabel = hasBoth
+    ? t("home.mobileNotice.nextNotice", {
+        title:
+          active === "ownerReply"
+            ? t("home.checkup.badge")
+            : t("home.ownerReplyTitle", { owner: ownerName }),
+      })
+    : "";
 
   return (
     <section
       aria-label={t("home.mobileNotice.regionLabel")}
       className="overflow-hidden rounded-card bg-surface sm:hidden"
     >
+      <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+        {announcement}
+      </div>
+
       <div id={panelId} className="p-3.5">
         {active === "ownerReply" && ownerReply ? (
           <div className="flex items-start justify-between gap-2.5">
@@ -97,22 +151,10 @@ export function MobileChatNoticeSlot({
             </div>
             <div className="mt-2 min-w-0">
               <p className="text-subhead font-semibold leading-snug text-label">
-                {t(`home.checkup.${checkup.kind}Title`, {
-                  device: checkup.device,
-                  count: checkup.count,
-                  from_res: checkup.from_res ?? "",
-                  to_res: checkup.to_res ?? "",
-                  codec: checkup.codec ?? "DTS",
-                })}
+                {checkupTitle}
               </p>
               <p className="mt-1 line-clamp-2 text-footnote leading-[1.4] text-label-2">
-                {t(`home.checkup.${checkup.kind}Blurb`, {
-                  device: checkup.device,
-                  count: checkup.count,
-                  from_res: checkup.from_res ?? "",
-                  to_res: checkup.to_res ?? "",
-                  codec: checkup.codec ?? "DTS",
-                })}
+                {checkupBlurb}
               </p>
               <Link
                 to={`/guides/${checkup.guide_id}`}
@@ -130,8 +172,8 @@ export function MobileChatNoticeSlot({
         <div className="border-t border-sep">
           <button
             type="button"
-            aria-expanded={active === "checkup"}
             aria-controls={panelId}
+            aria-label={t("home.mobileNotice.switchNoticeAria", { label: nextNoticeLabel })}
             onClick={() => setSelected(active === "ownerReply" ? "checkup" : "ownerReply")}
             className="flex min-h-[44px] w-full items-center justify-between gap-2 px-3.5 py-2 text-left transition-colors hover:bg-fill focus-visible:outline-offset-[-2px]"
           >
@@ -143,12 +185,7 @@ export function MobileChatNoticeSlot({
                 }`}
               />
               <span className="truncate text-caption font-medium text-label-2">
-                {t("home.mobileNotice.nextNotice", {
-                  title:
-                    active === "ownerReply"
-                      ? t("home.checkup.badge")
-                      : t("home.ownerReplyTitle", { owner: ownerName }),
-                })}
+                {nextNoticeLabel}
               </span>
             </span>
             <ChevronRight className="h-4 w-4 shrink-0 text-label-3" />
