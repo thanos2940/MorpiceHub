@@ -23,6 +23,7 @@ FORBIDDEN_LEAKS = (
     "Radarr",
     "Sonarr",
     "Maintainerr",
+    "qBittorrent",
     "secret-internal-trace",
     "Errno 111",
     "Connection refused",
@@ -238,6 +239,167 @@ def test_cancel_request_returns_message_key_and_backwards_compatible_message(
     assert body_again["status"] == "cancelled"
     assert body_again["message_key"] == "requests.alreadyCancelled"
     assert body_again["message"] == "Already cancelled"
+
+
+def test_cancel_request_errors_return_structured_codes_without_leaks(
+    client: TestClient, viewer: User, owner: User, db, monkeypatch
+):
+    client.cookies.set(COOKIE_NAME, issue_session(viewer.id))
+
+    async def not_complete(**kwargs):
+        return False
+
+    monkeypatch.setattr("app.routers.requests.is_media_complete_on_server", not_complete)
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+
+    # 1. cancel_forbidden (403) on another user's audit request
+    other_audit = RequestAudit(
+        user_id=owner.id,
+        media_type="movie",
+        title="Interstellar",
+        external_id="rk-interstellar",
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(other_audit)
+    db.commit()
+    db.refresh(other_audit)
+
+    resp_forbidden_audit = client.post(f"/api/requests/{other_audit.id}/cancel")
+    assert resp_forbidden_audit.status_code == 403
+    body_forbidden_audit = resp_forbidden_audit.json()
+    assert body_forbidden_audit["error_code"] == "cancel_forbidden"
+    _assert_no_leaks(body_forbidden_audit["detail"])
+
+    # 2. request_already_completed (400) on approved/completed audit
+    completed_audit = RequestAudit(
+        user_id=viewer.id,
+        media_type="movie",
+        title="Arrival",
+        external_id="rk-arrival",
+        backend="pulsarr",
+        result="approved",
+    )
+    db.add(completed_audit)
+    db.commit()
+    db.refresh(completed_audit)
+
+    resp_completed = client.post(f"/api/requests/{completed_audit.id}/cancel")
+    assert resp_completed.status_code == 400
+    body_completed = resp_completed.json()
+    assert body_completed["error_code"] == "request_already_completed"
+    _assert_no_leaks(body_completed["detail"])
+
+    # 3. request_already_completed (400) when media is complete on server
+    server_complete_audit = RequestAudit(
+        user_id=viewer.id,
+        media_type="movie",
+        title="Blade Runner 2049",
+        external_id="rk-br2049",
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(server_complete_audit)
+    db.commit()
+    db.refresh(server_complete_audit)
+
+    async def already_complete(**kwargs):
+        return True
+
+    monkeypatch.setattr("app.routers.requests.is_media_complete_on_server", already_complete)
+    resp_server_complete = client.post(f"/api/requests/{server_complete_audit.id}/cancel")
+    assert resp_server_complete.status_code == 400
+    body_server_complete = resp_server_complete.json()
+    assert body_server_complete["error_code"] == "request_already_completed"
+    _assert_no_leaks(body_server_complete["detail"])
+
+    # 4. cancel_forbidden (403) on another user's Radarr queue download
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+
+    async def empty_tags(username):
+        return {1}
+
+    async def radarr_queue_other():
+        return [{"id": 10, "downloadId": "hash-radarr", "movie": {"title": "Other Movie", "tags": [99]}}]
+
+    monkeypatch.setattr(radarr, "get_user_tag_ids", empty_tags)
+    monkeypatch.setattr(radarr, "get_queue", radarr_queue_other)
+
+    resp_radarr_forbidden = client.post("/api/requests/dl-hash-radarr/cancel")
+    assert resp_radarr_forbidden.status_code == 403
+    body_radarr_forbidden = resp_radarr_forbidden.json()
+    assert body_radarr_forbidden["error_code"] == "cancel_forbidden"
+    _assert_no_leaks(body_radarr_forbidden["detail"])
+    monkeypatch.setattr(radarr, "base_url", None)
+
+    # 5. cancel_forbidden (403) on another user's Sonarr queue download
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "sonarr-key")
+
+    async def sonarr_queue_other():
+        return [{"id": 20, "downloadId": "hash-sonarr", "series": {"title": "Other Show", "tags": [99]}}]
+
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", empty_tags)
+    monkeypatch.setattr(sonarr, "get_queue", sonarr_queue_other)
+
+    resp_sonarr_forbidden = client.post("/api/requests/dl-hash-sonarr/cancel")
+    assert resp_sonarr_forbidden.status_code == 403
+    body_sonarr_forbidden = resp_sonarr_forbidden.json()
+    assert body_sonarr_forbidden["error_code"] == "cancel_forbidden"
+    _assert_no_leaks(body_sonarr_forbidden["detail"])
+    monkeypatch.setattr(sonarr, "base_url", None)
+
+    # 6. download_cancel_failed (502) without qBittorrent leak when delete_torrent returns False
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qbit.test:8080")
+    monkeypatch.setattr(qbittorrent, "username", "admin")
+    monkeypatch.setattr(qbittorrent, "password", "secret")
+
+    async def owned_dl_telemetry(user):
+        return {"downloads": [{"hash": "hash-fail", "clean_title": "Dune"}]}
+
+    async def fail_delete(dl_hash, delete_files=True):
+        return False
+
+    monkeypatch.setattr("app.routers.requests.get_filtered_download_telemetry", owned_dl_telemetry)
+    monkeypatch.setattr(qbittorrent, "delete_torrent", fail_delete)
+
+    resp_dl_fail = client.post("/api/requests/dl-hash-fail/cancel")
+    assert resp_dl_fail.status_code == 502
+    body_dl_fail = resp_dl_fail.json()
+    assert body_dl_fail["error_code"] == "download_cancel_failed"
+    _assert_no_leaks(body_dl_fail["detail"])
+    assert "qbittorrent" not in body_dl_fail["detail"].lower()
+
+    # 7. cancel_forbidden (403) on another user's direct qBittorrent torrent
+    async def other_torrents(hashes=None):
+        return [{"hash": "hash-other"}]
+
+    monkeypatch.setattr(qbittorrent, "get_torrents", other_torrents)
+    resp_qbit_forbidden = client.post("/api/requests/dl-hash-other/cancel")
+    assert resp_qbit_forbidden.status_code == 403
+    body_qbit_forbidden = resp_qbit_forbidden.json()
+    assert body_qbit_forbidden["error_code"] == "cancel_forbidden"
+    _assert_no_leaks(body_qbit_forbidden["detail"])
+
+    # 8. request_not_found (404) on missing dl-<hash> and unknown request_id
+    async def no_torrents(hashes=None):
+        return []
+
+    monkeypatch.setattr(qbittorrent, "get_torrents", no_torrents)
+    resp_dl_missing = client.post("/api/requests/dl-nonexistent/cancel")
+    assert resp_dl_missing.status_code == 404
+    body_dl_missing = resp_dl_missing.json()
+    assert body_dl_missing["error_code"] == "request_not_found"
+    _assert_no_leaks(body_dl_missing["detail"])
+
+    resp_req_missing = client.post("/api/requests/999999/cancel")
+    assert resp_req_missing.status_code == 404
+    body_req_missing = resp_req_missing.json()
+    assert body_req_missing["error_code"] == "request_not_found"
+    _assert_no_leaks(body_req_missing["detail"])
 
 
 @pytest.mark.asyncio

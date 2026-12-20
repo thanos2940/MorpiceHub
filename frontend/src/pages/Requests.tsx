@@ -1064,6 +1064,12 @@ export default function RequestsPage() {
       console.error("Cancel request failed:", err);
       const { message } = resolveRequestMutationError(err, t, t("requests.failedToCancel"));
       setCancelError(message);
+      if (
+        err instanceof ApiError &&
+        (err.errorCode === "request_already_completed" || err.errorCode === "request_not_found")
+      ) {
+        void fetchMyRequests(true);
+      }
     } finally {
       setCancelling(false);
     }
