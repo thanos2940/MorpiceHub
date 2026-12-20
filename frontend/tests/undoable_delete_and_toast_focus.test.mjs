@@ -181,7 +181,53 @@ async function withStubDom(fn) {
   }
 }
 
-const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+function withFakeClock(fn) {
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const realDateNow = Date.now;
+  let now = 1_000_000;
+  let nextId = 1;
+  const timers = new Map();
+
+  globalThis.setTimeout = (cb, ms = 0, ...args) => {
+    const id = nextId++;
+    const delayMs = Math.max(0, Number(ms) || 0);
+    timers.set(id, { id, cb, args, dueAt: now + delayMs });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    timers.delete(id);
+  };
+  Date.now = () => now;
+
+  const clock = {
+    advance(ms) {
+      const target = now + Math.max(0, ms);
+      while (true) {
+        let nextTimer = null;
+        for (const timer of timers.values()) {
+          if (timer.dueAt <= target && (!nextTimer || timer.dueAt < nextTimer.dueAt || (timer.dueAt === nextTimer.dueAt && timer.id < nextTimer.id))) {
+            nextTimer = timer;
+          }
+        }
+        if (!nextTimer) break;
+        timers.delete(nextTimer.id);
+        now = nextTimer.dueAt;
+        nextTimer.cb(...nextTimer.args);
+      }
+      now = target;
+    },
+  };
+
+  return Promise.resolve()
+    .then(() => fn(clock))
+    .finally(() => {
+      timers.clear();
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+      Date.now = realDateNow;
+    });
+}
 
 test("useUndoableDelete commits independently of Toast, tracks in-flight keys, flushes once on pagehide, and syncs pause only for matching toastId", async () => {
   const { useUndoableDelete } = await server.ssrLoadModule("./src/hooks/useUndoableDelete.ts");
@@ -189,141 +235,146 @@ test("useUndoableDelete commits independently of Toast, tracks in-flight keys, f
   const { act } = React;
 
   await withStubDom(async (dom) => {
-    const container = dom.stubDocument.createElement("div");
-    const root = createRoot(container);
+    await withFakeClock(async (clock) => {
+      const container = dom.stubDocument.createElement("div");
+      const root = createRoot(container);
 
-    const commits = [];
-    const undos = [];
-    const errors = [];
-    const flushes = [];
-    let commitImpl = async (payload, options) => {
-      commits.push({ payload, options });
-    };
+      const commits = [];
+      const undos = [];
+      const errors = [];
+      const flushes = [];
+      let commitImpl = async (payload, options) => {
+        commits.push({ payload, options });
+      };
 
-    let hookApi = null;
-    function Harness({ active = true, durationMs = 60 }) {
-      hookApi = useUndoableDelete({
-        durationMs,
-        active,
-        commit: (payload, options) => commitImpl(payload, options),
-        onUndo: (payload) => undos.push(payload),
-        onCommitError: (payload, err) => errors.push({ payload, err }),
-        onFlush: (toastId) => flushes.push(toastId),
-      });
-      return null;
-    }
-
-    await act(async () => {
-      root.render(React.createElement(Harness, { active: true, durationMs: 60 }));
-    });
-
-    // 1. Independent timer commits even if no toast onClose is called (e.g. competing toast replaced it).
-    await act(async () => {
-      hookApi.schedule("rk-1", { id: "rk-1" }, "toast-1");
-    });
-    assert.equal(hookApi.isHidden("rk-1"), true);
-    assert.equal(hookApi.hiddenKeys.has("rk-1"), true);
-
-    // Unrelated toast close must NOT flush rk-1 prematurely.
-    await act(async () => {
-      assert.equal(hookApi.flushIfToast("other-toast"), false);
-    });
-    assert.equal(commits.length, 0);
-
-    await act(async () => {
-      await delay(90);
-    });
-    assert.equal(commits.length, 1);
-    assert.deepEqual(commits[0], { payload: { id: "rk-1" }, options: { keepalive: false } });
-    assert.deepEqual(flushes, ["toast-1"]);
-    assert.equal(hookApi.isHidden("rk-1"), false);
-
-    // 2. Rapid consecutive deletes: A flushes immediately & stays hidden while in-flight, B is pending.
-    let resolveA;
-    commitImpl = (payload, options) => {
-      commits.push({ payload, options });
-      if (payload.id === "rk-A") {
-        return new Promise((r) => {
-          resolveA = r;
+      let hookApi = null;
+      function Harness({ active = true, durationMs = 60 }) {
+        hookApi = useUndoableDelete({
+          durationMs,
+          active,
+          commit: (payload, options) => commitImpl(payload, options),
+          onUndo: (payload) => undos.push(payload),
+          onCommitError: (payload, err) => errors.push({ payload, err }),
+          onFlush: (toastId) => flushes.push(toastId),
         });
+        return null;
       }
-      return Promise.resolve();
-    };
 
-    await act(async () => {
-      hookApi.schedule("rk-A", { id: "rk-A" }, "toast-A");
-    });
-    await act(async () => {
-      hookApi.schedule("rk-B", { id: "rk-B" }, "toast-B");
-    });
+      await act(async () => {
+        root.render(React.createElement(Harness, { active: true, durationMs: 60 }));
+      });
 
-    assert.equal(hookApi.isHidden("rk-A"), true, "in-flight A must stay hidden");
-    assert.equal(hookApi.isInFlight("rk-A"), true, "A must be tracked as in-flight");
-    assert.equal(hookApi.isHidden("rk-B"), true, "pending B must be hidden");
-    assert.equal(hookApi.isInFlight("rk-B"), false);
+      // 1. Independent timer commits even if no toast onClose is called (e.g. competing toast replaced it).
+      await act(async () => {
+        hookApi.schedule("rk-1", { id: "rk-1" }, "toast-1");
+      });
+      assert.equal(hookApi.isHidden("rk-1"), true);
+      assert.equal(hookApi.hiddenKeys.has("rk-1"), true);
 
-    // Pause only while matching toast-B is hovered/focused/dragged.
-    await act(async () => {
-      hookApi.setToastPaused(true, "toast-B");
-    });
-    await act(async () => {
-      await delay(90);
-    });
-    assert.equal(hookApi.hasPending(), true, "B must remain pending while matching toast-B is paused");
+      // Unrelated toast close must NOT flush rk-1 prematurely.
+      await act(async () => {
+        assert.equal(hookApi.flushIfToast("other-toast"), false);
+      });
+      assert.equal(commits.length, 0);
 
-    // Hovering a non-matching toast resumes the timer (simulating competing toast replacing hovered Undo toast).
-    await act(async () => {
-      hookApi.setToastPaused(true, "competing-toast");
-    });
+      await act(async () => {
+        clock.advance(60);
+        await Promise.resolve();
+      });
+      assert.equal(commits.length, 1);
+      assert.deepEqual(commits[0], { payload: { id: "rk-1" }, options: { keepalive: false } });
+      assert.deepEqual(flushes, ["toast-1"]);
+      assert.equal(hookApi.isHidden("rk-1"), false);
 
-    // Resolve A while B is still pending.
-    await act(async () => {
-      resolveA();
+      // 2. Rapid consecutive deletes: A flushes immediately & stays hidden while in-flight, B is pending.
+      let resolveA;
+      commitImpl = (payload, options) => {
+        commits.push({ payload, options });
+        if (payload.id === "rk-A") {
+          return new Promise((r) => {
+            resolveA = r;
+          });
+        }
+        return Promise.resolve();
+      };
+
+      await act(async () => {
+        hookApi.schedule("rk-A", { id: "rk-A" }, "toast-A");
+      });
+      await act(async () => {
+        hookApi.schedule("rk-B", { id: "rk-B" }, "toast-B");
+      });
+
+      assert.equal(hookApi.isHidden("rk-A"), true, "in-flight A must stay hidden");
+      assert.equal(hookApi.isInFlight("rk-A"), true, "A must be tracked as in-flight");
+      assert.equal(hookApi.isHidden("rk-B"), true, "pending B must be hidden");
+      assert.equal(hookApi.isInFlight("rk-B"), false);
+
+      // Pause only while matching toast-B is hovered/focused/dragged.
+      await act(async () => {
+        clock.advance(20);
+        hookApi.setToastPaused(true, "toast-B");
+      });
+      await act(async () => {
+        clock.advance(90);
+        await Promise.resolve();
+      });
+      assert.equal(hookApi.hasPending(), true, "B must remain pending while matching toast-B is paused");
+
+      // Hovering a non-matching toast resumes the timer (simulating competing toast replacing hovered Undo toast).
+      await act(async () => {
+        hookApi.setToastPaused(true, "competing-toast");
+      });
+
+      // Resolve A while B is still pending.
+      await act(async () => {
+        resolveA();
+        await Promise.resolve();
+      });
+      assert.equal(hookApi.isHidden("rk-A"), false, "A should clear from hidden once commit settles");
+      assert.equal(hookApi.isHidden("rk-B"), true, "B must still be hidden");
+
+      // Undo B before timer finishes.
+      await act(async () => {
+        assert.equal(hookApi.undo("rk-B"), true);
+      });
+      assert.equal(undos.length, 1);
+      assert.deepEqual(undos[0], { id: "rk-B" });
+      assert.equal(hookApi.isHidden("rk-B"), false);
+
+      // 2b. Tab deactivation (active: false) flushes pending delete immediately.
+      commits.length = 0;
+      commitImpl = async (payload, options) => {
+        commits.push({ payload, options });
+      };
+      await act(async () => {
+        hookApi.schedule("rk-tab", { id: "rk-tab" }, "toast-tab");
+      });
+      await act(async () => {
+        root.render(React.createElement(Harness, { active: false, durationMs: 60 }));
+      });
+      assert.equal(commits.length, 1);
+      assert.deepEqual(commits[0], { payload: { id: "rk-tab" }, options: { keepalive: false } });
+      await act(async () => {
+        root.render(React.createElement(Harness, { active: true, durationMs: 60 }));
+      });
+
+      // 3. pagehide flushes pending item with keepalive: true exactly once (unmount does NOT double-commit).
+      commits.length = 0;
+      await act(async () => {
+        hookApi.schedule("rk-C", { id: "rk-C" }, "toast-C");
+      });
+      await act(async () => {
+        dom.stubWindow.dispatchEvent({ type: "pagehide" });
+      });
+      await act(async () => {
+        root.unmount();
+      });
       await Promise.resolve();
-    });
-    assert.equal(hookApi.isHidden("rk-A"), false, "A should clear from hidden once commit settles");
-    assert.equal(hookApi.isHidden("rk-B"), true, "B must still be hidden");
 
-    // Undo B before timer finishes.
-    await act(async () => {
-      assert.equal(hookApi.undo("rk-B"), true);
+      assert.equal(commits.length, 1, "pagehide + unmount must commit pending item exactly once");
+      assert.deepEqual(commits[0], { payload: { id: "rk-C" }, options: { keepalive: true } });
     });
-    assert.equal(undos.length, 1);
-    assert.deepEqual(undos[0], { id: "rk-B" });
-    assert.equal(hookApi.isHidden("rk-B"), false);
-
-    // 2b. Tab deactivation (active: false) flushes pending delete immediately.
-    commits.length = 0;
-    commitImpl = async (payload, options) => {
-      commits.push({ payload, options });
-    };
-    await act(async () => {
-      hookApi.schedule("rk-tab", { id: "rk-tab" }, "toast-tab");
-    });
-    await act(async () => {
-      root.render(React.createElement(Harness, { active: false, durationMs: 60 }));
-    });
-    assert.equal(commits.length, 1);
-    assert.deepEqual(commits[0], { payload: { id: "rk-tab" }, options: { keepalive: false } });
-    await act(async () => {
-      root.render(React.createElement(Harness, { active: true, durationMs: 60 }));
-    });
-
-    // 3. pagehide flushes pending item with keepalive: true exactly once (unmount does NOT double-commit).
-    commits.length = 0;
-    await act(async () => {
-      hookApi.schedule("rk-C", { id: "rk-C" }, "toast-C");
-    });
-    await act(async () => {
-      dom.stubWindow.dispatchEvent({ type: "pagehide" });
-    });
-    await act(async () => {
-      root.unmount();
-    });
-    await Promise.resolve();
-
-    assert.equal(commits.length, 1, "pagehide + unmount must commit pending item exactly once");
-    assert.deepEqual(commits[0], { payload: { id: "rk-C" }, options: { keepalive: true } });
   });
 });
 
