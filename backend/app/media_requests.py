@@ -37,6 +37,7 @@ from app.integrations.plex import plex
 from app.integrations.plex_discover import plex_discover
 from app.integrations.pulsarr import ensure_pulsarr_user_id, is_limited_for, pulsarr
 from app.models import RequestAudit, Role, User
+from app.resilience import OutageTracker
 
 log = logging.getLogger(__name__)
 
@@ -569,6 +570,7 @@ class _AvailabilityIndex:
 
 
 _availability_index_cache: dict[str, tuple[float, _AvailabilityIndex]] = {}
+_availability_outages = OutageTracker()
 
 
 async def _noop_result(service: str, value: Any) -> IntegrationCallResult[Any]:
@@ -582,8 +584,8 @@ async def build_availability_index() -> _AvailabilityIndex:
     configured library fails or is paused in maintenance, healthy data is
     preserved and returned without caching the partial composite result so the
     service recovers immediately once healthy or unpaused. Raises only if every
-    configured library genuinely fails (never when all configured libraries are
-    paused in maintenance).
+    active (configured and non-maintenance) library genuinely fails (never when
+    all configured libraries are paused in maintenance).
     """
     radarr_configured = radarr.configured
     sonarr_configured = sonarr.configured
@@ -609,6 +611,7 @@ async def build_availability_index() -> _AvailabilityIndex:
             maintenance=maintenance_sources,
             logger=log,
             context="Radarr library for availability index",
+            outage_tracker=_availability_outages,
         )
         if radarr_configured
         else _noop_result("radarr", []),
@@ -620,6 +623,7 @@ async def build_availability_index() -> _AvailabilityIndex:
             maintenance=maintenance_sources,
             logger=log,
             context="Sonarr library for availability index",
+            outage_tracker=_availability_outages,
         )
         if sonarr_configured
         else _noop_result("sonarr", []),
@@ -634,8 +638,10 @@ async def build_availability_index() -> _AvailabilityIndex:
     movies: list[dict] = movies_outcome.value if isinstance(movies_outcome.value, list) else []
     series: list[dict] = series_outcome.value if isinstance(series_outcome.value, list) else []
 
-    configured_count = int(radarr_configured) + int(sonarr_configured)
-    if configured_count > 0 and len(failures) == configured_count:
+    radarr_active = radarr_configured and movies_outcome.status != "maintenance"
+    sonarr_active = sonarr_configured and series_outcome.status != "maintenance"
+    active_count = int(radarr_active) + int(sonarr_active)
+    if active_count > 0 and len(failures) == active_count:
         raise failures[0]
 
     index = _AvailabilityIndex()

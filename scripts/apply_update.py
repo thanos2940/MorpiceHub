@@ -197,8 +197,9 @@ def _stop_process(pid: int, timeout_seconds: float = 15.0) -> None:
 
     log.warning("Server process pid=%s did not exit within %.0fs; forcing termination.", pid, timeout_seconds)
     if os.name == "nt":
+        # Omit /T so we don't kill this detached updater process (which was spawned by `pid`).
         subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            ["taskkill", "/F", "/PID", str(pid)],
             capture_output=True,
             text=True,
             timeout=10,

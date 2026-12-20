@@ -170,9 +170,13 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
             "reason": "Tautulli is not configured",
         }
         if is_admin:
+            arr_health, disks = await asyncio.gather(
+                get_arr_health_summary(),
+                asyncio.to_thread(get_disk_metrics),
+            )
             payload["sessions"] = []
-            payload["arr_health"] = await get_arr_health_summary()
-            payload["disks"] = await asyncio.to_thread(get_disk_metrics)
+            payload["arr_health"] = arr_health
+            payload["disks"] = disks
         return payload
 
     if is_service_in_maintenance("tautulli"):
@@ -185,67 +189,110 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
             "reason": "Tautulli is in maintenance mode",
         }
         if is_admin:
+            arr_health, disks = await asyncio.gather(
+                get_arr_health_summary(),
+                asyncio.to_thread(get_disk_metrics),
+            )
             payload["sessions"] = []
-            payload["arr_health"] = await get_arr_health_summary()
-            payload["disks"] = await asyncio.to_thread(get_disk_metrics)
+            payload["arr_health"] = arr_health
+            payload["disks"] = disks
         return payload
 
-    try:
-        load = await tautulli.get_server_load()
-    except ServiceMaintenanceError:
-        payload = {
+    if not is_admin:
+        try:
+            load = await tautulli.get_server_load()
+        except ServiceMaintenanceError:
+            return {
+                "available": False,
+                "is_online": False,
+                "maintenance": True,
+                "telemetry_state": "maintenance",
+                "app_name": settings.app_name,
+                "reason": "Tautulli is in maintenance mode",
+            }
+        except IntegrationError as exc:
+            log.warning("Status unavailable: %s", exc)
+            return {
+                "available": False,
+                "is_online": False,
+                "telemetry_state": "error",
+                "app_name": settings.app_name,
+                "reason": format_service_unavailable_reason("Tautulli", exc),
+            }
+
+        telemetry_state = "degraded" if load.get("load") == "heavy" else "online"
+        return {
+            "available": True,
+            "is_online": True,
+            "telemetry_state": telemetry_state,
+            "app_name": settings.app_name,
+            **load,
+        }
+
+    load_res, arr_health_res, disks_res = await asyncio.gather(
+        tautulli.get_server_load(),
+        get_arr_health_summary(),
+        asyncio.to_thread(get_disk_metrics),
+        return_exceptions=True,
+    )
+    if isinstance(load_res, BaseException) and not isinstance(
+        load_res, (ServiceMaintenanceError, IntegrationError)
+    ):
+        raise load_res
+    if isinstance(arr_health_res, BaseException):
+        raise arr_health_res
+    if isinstance(disks_res, BaseException):
+        raise disks_res
+
+    if isinstance(load_res, ServiceMaintenanceError):
+        return {
             "available": False,
             "is_online": False,
             "maintenance": True,
             "telemetry_state": "maintenance",
             "app_name": settings.app_name,
             "reason": "Tautulli is in maintenance mode",
+            "sessions": [],
+            "arr_health": arr_health_res,
+            "disks": disks_res,
         }
-        if is_admin:
-            payload["sessions"] = []
-            payload["arr_health"] = await get_arr_health_summary()
-            payload["disks"] = await asyncio.to_thread(get_disk_metrics)
-        return payload
-    except IntegrationError as exc:
-        log.warning("Status unavailable: %s", exc)
-        payload = {
+    if isinstance(load_res, IntegrationError):
+        log.warning("Status unavailable: %s", load_res)
+        return {
             "available": False,
             "is_online": False,
             "telemetry_state": "error",
             "app_name": settings.app_name,
-            "reason": format_service_unavailable_reason("Tautulli", exc),
+            "reason": format_service_unavailable_reason("Tautulli", load_res),
+            "sessions": [],
+            "arr_health": arr_health_res,
+            "disks": disks_res,
         }
-        if is_admin:
-            payload["sessions"] = []
-            payload["arr_health"] = await get_arr_health_summary()
-            payload["disks"] = await asyncio.to_thread(get_disk_metrics)
-        return payload
 
+    load = load_res
     telemetry_state = "degraded" if load.get("load") == "heavy" else "online"
-    result: dict[str, Any] = {
+    sessions: list[dict[str, Any]] = []
+    try:
+        activity = await tautulli.get_activity()
+        sessions = [
+            normalise_session(s, include_identity=True)
+            for s in (activity or {}).get("sessions", [])
+        ]
+    except ServiceMaintenanceError:
+        log.debug("Admin sessions lookup skipped (Tautulli in maintenance mode)")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Admin sessions lookup skipped: %s", redact_secrets(str(exc)))
+
+    return {
         "available": True,
         "is_online": True,
         "telemetry_state": telemetry_state,
         "app_name": settings.app_name,
         **load,
+        "sessions": sessions,
+        "arr_health": arr_health_res,
+        "disks": disks_res,
     }
-    if is_admin:
-        sessions: list[dict[str, Any]] = []
-        try:
-            activity = await tautulli.get_activity()
-            sessions = [
-                normalise_session(s, include_identity=True)
-                for s in (activity or {}).get("sessions", [])
-            ]
-        except ServiceMaintenanceError:
-            log.debug("Admin sessions lookup skipped (Tautulli in maintenance mode)")
-        except Exception as exc:  # noqa: BLE001
-            log.warning("Admin sessions lookup skipped: %s", redact_secrets(str(exc)))
-        arr_health = await get_arr_health_summary()
-        result["sessions"] = sessions
-        result["arr_health"] = arr_health
-        result["disks"] = await asyncio.to_thread(get_disk_metrics)
-    return result
 
 
 @router.get("/me")
