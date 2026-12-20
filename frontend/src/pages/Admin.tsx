@@ -1329,7 +1329,7 @@ export default function AdminPage() {
           </div>
         )}
 
-        {degradedKeys.length > 0 && (
+        {degradedKeys.length > 0 && tab !== "integrations" && (
           <div
             role="status"
             className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-warning/30 bg-warning/[0.11] px-3.5 py-2.5 text-footnote text-warning"
