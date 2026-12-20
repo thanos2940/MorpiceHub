@@ -133,6 +133,7 @@ import {
   parseCooldownSeconds,
 } from "../utils/chatErrors";
 import {
+  appendUniqueWidget,
   buildResolvedEscalationsMap,
   type ResolvedEscalationState,
 } from "../utils/chatWidgets";
@@ -1443,14 +1444,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           flushPendingText(assistantMessageId);
           targetPatch((m) => {
             const existing = m.widgets ?? [];
-            const incomingTitle = "title" in event.widget ? event.widget.title : "";
-            const dup = existing.some(
-              (w) =>
-                w.kind === event.widget.kind &&
-                ("title" in w ? w.title : "") === incomingTitle,
-            );
-            if (dup) return m;
-            return { ...m, widgets: [...existing, event.widget] };
+            const nextWidgets = appendUniqueWidget(existing, event.widget);
+            if (nextWidgets === existing) return m;
+            return { ...m, widgets: nextWidgets };
           });
           break;
 
