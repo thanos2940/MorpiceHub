@@ -113,6 +113,16 @@ test("Admin.tsx renders grouped SidebarSlot navigation, compact mobile picker, a
     /admin\.attentionElsewhere/,
     "Mobile picker trigger must include localized sr-only text for attentionElsewhere",
   );
+  assert.doesNotMatch(
+    admin,
+    /className="block truncate text-title3 font-semibold text-label">\s*\{activeSectionLabel\}/,
+    "Mobile picker active section title must not truncate beside the attentionElsewhere badge",
+  );
+  assert.match(
+    admin,
+    /className="block whitespace-normal break-words text-title3 font-semibold leading-snug text-label">\s*\{activeSectionLabel\}/,
+    "Mobile picker active section title must wrap cleanly with leading-snug",
+  );
   assert.match(
     admin,
     /<Sheet\s+open=\{sectionSheetOpen\}\s+onClose=\{\(\) => setSectionSheetOpen\(false\)\}\s+title=\{t\("admin\.tabsAria"\)\}/,

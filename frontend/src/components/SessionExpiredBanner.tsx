@@ -167,20 +167,24 @@ export function SessionExpiredBanner() {
     <div className="pointer-events-none fixed inset-x-0 top-[calc(var(--safe-top)+68px)] z-50 flex justify-center px-5 sm:px-6 lg:left-[272px] lg:px-8">
       <div
         role="alert"
-        className="glass pointer-events-auto inline-flex max-w-full items-center gap-2.5 rounded-full border border-white/10 py-1.5 pl-3.5 pr-2 text-footnote font-medium text-label shadow-[0_8px_24px_rgba(0,0,0,0.35)] animate-banner-in"
+        className="glass pointer-events-auto flex w-full max-w-full flex-col gap-2 rounded-2xl border border-white/10 px-3.5 py-2.5 text-footnote font-medium text-label shadow-[0_8px_24px_rgba(0,0,0,0.35)] animate-banner-in sm:inline-flex sm:w-auto sm:flex-row sm:items-center sm:gap-2.5 sm:rounded-full sm:py-1.5 sm:pl-3.5 sm:pr-2"
       >
         {phase === "waiting" ? (
           <>
-            <Spinner className="h-4 w-4 shrink-0 text-accent-text" />
-            <span className="truncate">{t("login.connecting")}</span>
+            <div className="flex min-w-0 items-start gap-2.5 sm:items-center">
+              <Spinner className="mt-0.5 h-4 w-4 shrink-0 text-accent-text sm:mt-0" />
+              <span className="min-w-0 whitespace-normal break-words leading-snug">
+                {t("login.connecting")}
+              </span>
+            </div>
             {authUrl && (
               <>
-                <span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-white/15" />
+                <span aria-hidden="true" className="hidden h-3.5 w-px shrink-0 bg-white/15 sm:block" />
                 <a
                   href={authUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="shrink-0 whitespace-nowrap rounded-full px-2 py-1 text-footnote font-semibold text-accent-text transition-colors hover:text-warning focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:opacity-80"
+                  className="inline-flex min-h-[44px] w-full shrink-0 items-center justify-center whitespace-normal break-words rounded-xl bg-fill px-3 py-2 text-center text-footnote font-semibold text-accent-text transition-colors hover:text-warning focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:opacity-80 sm:w-auto sm:whitespace-nowrap sm:rounded-full sm:bg-transparent sm:px-2 sm:py-1"
                 >
                   {t("login.openPlexAgain")}
                 </a>
@@ -189,15 +193,17 @@ export function SessionExpiredBanner() {
           </>
         ) : (
           <>
-            <AlertIcon
-              className={`h-4 w-4 shrink-0 ${phase === "denied" ? "text-danger" : "text-warning"}`}
-            />
-            <span className="truncate">{message}</span>
-            <span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-white/15" />
+            <div className="flex min-w-0 items-start gap-2.5 sm:items-center">
+              <AlertIcon
+                className={`mt-0.5 h-4 w-4 shrink-0 sm:mt-0 ${phase === "denied" ? "text-danger" : "text-warning"}`}
+              />
+              <span className="min-w-0 whitespace-normal break-words leading-snug">{message}</span>
+            </div>
+            <span aria-hidden="true" className="hidden h-3.5 w-px shrink-0 bg-white/15 sm:block" />
             <button
               type="button"
               onClick={() => void signIn()}
-              className="shrink-0 whitespace-nowrap rounded-full px-2 py-1 text-footnote font-semibold text-accent-text transition-colors hover:text-warning focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:opacity-80"
+              className="inline-flex min-h-[44px] w-full shrink-0 items-center justify-center whitespace-normal break-words rounded-xl bg-fill px-3 py-2 text-center text-footnote font-semibold text-accent-text transition-colors hover:text-warning focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:opacity-80 sm:w-auto sm:whitespace-nowrap sm:rounded-full sm:bg-transparent sm:px-2 sm:py-1"
             >
               {phase === "idle" ? t("login.signIn") : t("login.retry")}
             </button>

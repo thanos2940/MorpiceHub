@@ -240,3 +240,67 @@ test("Desktop sm+ expanded alert layouts remain preserved in Requests.tsx and Ch
     "Chat.tsx must preserve desktop stacked ownerReply + checkup cards on sm+",
   );
 });
+
+test("MobileRequestsAlertStrip and MobileChatNoticeSlot wrap disclosure and switcher labels without truncate", async () => {
+  for (const lang of ["en", "el"]) {
+    const stuckHtml = await renderEl(
+      React.createElement(MobileRequestsAlertStrip, {
+        quota: sampleQuota,
+        showQuota: true,
+        stuckCount: 1,
+        stuckSummary: "Stopped items: Dune: Part Two",
+        showStuck: true,
+        lang,
+      }),
+      lang,
+    );
+    assert.doesNotMatch(
+      stuckHtml,
+      /\btruncate\b/,
+      `MobileRequestsAlertStrip stuck disclosure must not use truncate in ${lang}`,
+    );
+    assert.match(
+      stuckHtml,
+      /whitespace-normal break-words/,
+      `MobileRequestsAlertStrip stuck disclosure label must wrap in ${lang}`,
+    );
+
+    const quotaOnlyHtml = await renderEl(
+      React.createElement(MobileRequestsAlertStrip, {
+        quota: sampleQuota,
+        showQuota: true,
+        stuckCount: 0,
+        stuckSummary: "",
+        showStuck: false,
+        lang,
+      }),
+      lang,
+    );
+    assert.doesNotMatch(
+      quotaOnlyHtml,
+      /\btruncate\b/,
+      `MobileRequestsAlertStrip quota-only strip must not use truncate in ${lang}`,
+    );
+
+    const chatNoticeHtml = await renderEl(
+      React.createElement(MobileChatNoticeSlot, {
+        ownerReply: sampleOwnerReply,
+        checkup: sampleCheckup,
+        ownerName: "Thanos",
+        onDismissReply: () => {},
+        onDismissCheckup: () => {},
+      }),
+      lang,
+    );
+    assert.doesNotMatch(
+      chatNoticeHtml,
+      /\btruncate\b/,
+      `MobileChatNoticeSlot switcher label must not use truncate in ${lang}`,
+    );
+    assert.match(
+      chatNoticeHtml,
+      /whitespace-normal break-words leading-snug|whitespace-normal break-words text-caption font-medium leading-snug/,
+      `MobileChatNoticeSlot switcher label must wrap cleanly in ${lang}`,
+    );
+  }
+});

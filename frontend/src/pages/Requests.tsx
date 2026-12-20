@@ -2740,14 +2740,14 @@ export function MobileRequestsAlertStrip({
               onClick={() => setExpanded((v) => !v)}
               className="flex min-h-[44px] w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left transition-colors hover:bg-fill focus-visible:outline-offset-[-2px]"
             >
-              <span className="flex min-w-0 items-center gap-2">
+              <span className="flex min-w-0 flex-1 items-start gap-2">
                 <span
                   aria-hidden="true"
-                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                  className={`mt-[0.45em] h-1.5 w-1.5 shrink-0 rounded-full ${
                     quota?.any_exceeded ? "bg-warning" : "bg-accent"
                   }`}
                 />
-                <span className="truncate text-caption font-medium text-label-2">
+                <span className="min-w-0 whitespace-normal break-words text-caption font-medium leading-snug text-label-2">
                   {disclosureLabel}
                 </span>
               </span>
@@ -2807,11 +2807,11 @@ export function MobileRequestsAlertStrip({
             </span>
           )}
           <span className="min-w-0 flex-1">
-            <span className="block truncate text-subhead font-semibold text-label">
+            <span className="block whitespace-normal break-words text-subhead font-semibold leading-snug text-label">
               {quotaTitle}
             </span>
             {compactCounts && (
-              <span className="block truncate text-caption text-label-2 tabular-nums">
+              <span className="block whitespace-normal break-words text-caption leading-snug text-label-2 tabular-nums">
                 {compactCounts}
               </span>
             )}
