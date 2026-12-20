@@ -220,6 +220,67 @@ def test_plex_configured_requires_both_url_and_token():
     assert client.configured is True
 
 
+async def test_plex_healthcheck_and_probe_succeed_with_valid_token(monkeypatch):
+    client = PlexClient()
+    client.base_url = "http://plex:32400"
+    client.token = "valid-plex-token"
+
+    calls: list[tuple[str, str, dict[str, str]]] = []
+
+    async def fake_send(method: str, url: str, **kwargs: Any) -> httpx.Response:
+        calls.append((method, url, kwargs.get("headers") or {}))
+        return httpx.Response(200, json={"MediaContainer": {"friendlyName": "Morpice"}})
+
+    monkeypatch.setattr(client, "_send", fake_send)
+
+    payload = await client.healthcheck()
+    assert payload == {"MediaContainer": {"friendlyName": "Morpice"}}
+    assert calls == [
+        (
+            "GET",
+            "http://plex:32400/",
+            {"Accept": "application/json", "X-Plex-Token": "valid-plex-token"},
+        )
+    ]
+
+    result = await client.probe()
+    assert result["configured"] is True
+    assert result["reachable"] is True
+    assert result["status_code"] == 200
+    assert result["error"] is None
+    assert result["error_code"] is None
+    assert await client.ping() is True
+
+
+async def test_plex_healthcheck_and_probe_fail_with_401_on_invalid_token(monkeypatch):
+    client = PlexClient()
+    client.base_url = "http://plex:32400"
+    client.token = "expired-plex-token"
+
+    async def fake_send(method: str, url: str, **kwargs: Any) -> httpx.Response:
+        assert method == "GET"
+        assert url == "http://plex:32400/"
+        headers = kwargs.get("headers") or {}
+        assert headers.get("X-Plex-Token") == "expired-plex-token"
+        assert headers.get("Accept") == "application/json"
+        return httpx.Response(401, text="Unauthorized")
+
+    monkeypatch.setattr(client, "_send", fake_send)
+
+    with pytest.raises(IntegrationError) as exc_info:
+        await client.healthcheck()
+    assert exc_info.value.service == "plex"
+    assert exc_info.value.status_code == 401
+
+    result = await client.probe()
+    assert result["configured"] is True
+    assert result["reachable"] is False
+    assert result["status_code"] == 401
+    assert result["error_code"] == "http_error"
+    assert result["circuit_breaker"]["state"] == "closed"
+    assert await client.ping() is False
+
+
 # ---------------------------------------------------------------------------
 # TautulliClient
 # ---------------------------------------------------------------------------
