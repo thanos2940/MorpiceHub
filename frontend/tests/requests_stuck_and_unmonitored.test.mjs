@@ -227,6 +227,73 @@ test("Requests.tsx deduplicates Search Now from overflow Sheet, gates Discord es
   );
 });
 
+test("canKickstart returns false for importing items and RequestCard renders calm blue Importing UI without Search Now", async () => {
+  assert.equal(
+    canKickstart(
+      makeItem({
+        status: "importing",
+        progress: 100,
+        download_speed: "0 B/s",
+        in_library: true,
+        monitored: true,
+        stuck_reason: null,
+        stuck_message: null,
+      }),
+    ),
+    false,
+  );
+  assert.equal(
+    canKickstart(
+      makeItem({
+        status: "importing",
+        progress: 100,
+        download_speed: "0 B/s",
+        in_library: true,
+        monitored: false,
+        stuck_reason: null,
+        stuck_message: null,
+      }),
+    ),
+    false,
+  );
+
+  const enHtml = await renderCard({
+    status: "importing",
+    progress: 100,
+    download_speed: "0 B/s",
+    eta: null,
+    in_library: true,
+    monitored: true,
+    stuck_reason: null,
+    stuck_message: null,
+    stuck_for_seconds: null,
+  });
+  assert.match(enHtml, /class="tag tag-blue">Importing<\/span>/);
+  assert.ok(!enHtml.includes("dot-live"), "Importing badge must not render a pulsing transfer dot");
+  assert.ok(enHtml.includes("Importing into library…"), "Expected localized EN library import copy");
+  assert.ok(enHtml.includes("100%"), "Expected 100% progress text");
+  assert.ok(enHtml.includes("bg-info"), "Expected blue info progress bar tone");
+  assert.ok(!enHtml.includes(i18n.t("requests.searchNow")), "Must not render Search Now during healthy import");
+
+  const elHtml = await renderCard(
+    {
+      status: "importing",
+      progress: 100,
+      download_speed: "0 B/s",
+      eta: null,
+      in_library: true,
+      monitored: true,
+      stuck_reason: null,
+      stuck_message: null,
+      stuck_for_seconds: null,
+    },
+    { lang: "el" },
+  );
+  assert.match(elHtml, /class="tag tag-blue">Εισαγωγή<\/span>/);
+  assert.ok(elHtml.includes("Εισαγωγή στη βιβλιοθήκη…"), "Expected localized EL library import copy");
+  assert.ok(!elHtml.includes("Αναζήτηση τώρα"), "Must not render EL Search Now during healthy import");
+});
+
 test("EN and EL i18n dictionaries define stuck escalation, search, and unmonitored keys", () => {
   const keys = [
     "requests.searchNow",

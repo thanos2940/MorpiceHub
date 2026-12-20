@@ -235,6 +235,11 @@ function MediaStatusWidget({
 
   const eta = dl?.eta ? humanEtaLabel(dl.eta, lang) : null;
   const dlStateLabel = dl ? localizeDownloadState(dl.status, t) : "";
+  const isImportingDl = Boolean(
+    dl &&
+      !dl.stuck &&
+      ["importing", "importpending"].includes(String(dl.status || "").trim().toLowerCase()),
+  );
   const stuckBlurb =
     dl && (dl.stuck || dl.stuck_reason || dl.stuck_explanation)
       ? getStuckCopy(dl.stuck_reason as StuckReason | null | undefined, dl.stuck_explanation).blurb
@@ -242,6 +247,7 @@ function MediaStatusWidget({
   const pct = dl ? Math.max(0, Math.min(100, Number(dl.progress_percent || 0))) : 0;
   const isIdleDl = Boolean(
     dl &&
+      !isImportingDl &&
       isIdleDownloadState({
         progress: dl.progress_percent,
         speed: dl.speed,
@@ -256,6 +262,9 @@ function MediaStatusWidget({
     if (dl.stuck) {
       statusTagClass = "tag-amber";
       statusLabel = t("chat.widgets.stuckLabel");
+    } else if (isImportingDl) {
+      statusTagClass = "tag-blue";
+      statusLabel = t("status.stateImporting");
     } else if (isIdleDl) {
       statusTagClass = "tag-gray";
       statusLabel = t("requests.waitingToStart");
@@ -294,7 +303,7 @@ function MediaStatusWidget({
 
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
             <span className={`tag ${statusTagClass}`}>
-              {isDownloading && !dl?.stuck && !isIdleDl && (
+              {isDownloading && !dl?.stuck && !isIdleDl && !isImportingDl && (
                 <span
                   aria-hidden="true"
                   className="dot-live h-1.5 w-1.5 rounded-full bg-current"
@@ -313,22 +322,26 @@ function MediaStatusWidget({
         <div className="mt-3.5">
           <div className="flex items-baseline justify-between gap-3 text-footnote">
             <span className="min-w-0 truncate text-label-2">
-              {isIdleDl
-                ? t("requests.waitingForDownload")
-                : eta
-                  ? t("now.timeLeft", { time: eta })
-                  : dlStateLabel}
-              {activeSpeed && (
+              {isImportingDl
+                ? t("requests.importingToLibrary")
+                : isIdleDl
+                  ? t("requests.waitingForDownload")
+                  : eta
+                    ? t("now.timeLeft", { time: eta })
+                    : dlStateLabel}
+              {!isImportingDl && activeSpeed && (
                 <span className="tabular-nums text-label-3"> · {activeSpeed}</span>
               )}
             </span>
-            <span className="shrink-0 font-semibold tabular-nums text-label">
-              {Math.round(pct)}%
+            <span className={`shrink-0 font-semibold tabular-nums ${isImportingDl ? "text-info" : "text-label"}`}>
+              {isImportingDl ? 100 : Math.round(pct)}%
             </span>
           </div>
           <progress
-            className={`hub-progress mt-1.5 ${dl.stuck ? "hub-progress-warn" : ""}`}
-            value={pct}
+            className={`hub-progress mt-1.5 ${
+              dl.stuck ? "hub-progress-warn" : isImportingDl ? "hub-progress-info" : ""
+            }`}
+            value={isImportingDl ? 100 : pct}
             max={100}
             aria-label={t("chat.widgets.progressLabel", { title: widget.title })}
           />
@@ -709,11 +722,16 @@ function DownloadsWidget({
           const eta = item.eta ? humanEtaLabel(item.eta, lang) : null;
           const activeSpeed = getActiveDownloadSpeed(item.speed);
           const stateLabel = localizeDownloadState(item.state, t);
-          const isIdle = isIdleDownloadState({
-            progress: item.progress_percent,
-            speed: item.speed,
-            stuck: item.stuck,
-          });
+          const isImporting =
+            !item.stuck &&
+            ["importing", "importpending"].includes(String(item.state || "").trim().toLowerCase());
+          const isIdle =
+            !isImporting &&
+            isIdleDownloadState({
+              progress: item.progress_percent,
+              speed: item.speed,
+              stuck: item.stuck,
+            });
           const stuckBlurb =
             item.stuck || item.stuck_reason || item.stuck_explanation
               ? getStuckCopy(
@@ -732,7 +750,13 @@ function DownloadsWidget({
                 </p>
                 <span
                   className={`tag shrink-0 ${
-                    item.stuck ? "tag-amber" : isIdle ? "tag-gray" : "tag-orange"
+                    item.stuck
+                      ? "tag-amber"
+                      : isImporting
+                        ? "tag-blue"
+                        : isIdle
+                          ? "tag-gray"
+                          : "tag-orange"
                   }`}
                 >
                   {item.stuck ? t("chat.widgets.stuckLabel") : stateLabel}
@@ -741,17 +765,21 @@ function DownloadsWidget({
 
               <div className="mt-1.5 flex items-baseline justify-between gap-3 text-footnote">
                 <span className="min-w-0 truncate text-label-2">
-                  {[eta ? t("now.timeLeft", { time: eta }) : null, activeSpeed]
-                    .filter(Boolean)
-                    .join(" · ") || stateLabel}
+                  {isImporting
+                    ? t("requests.importingToLibrary")
+                    : [eta ? t("now.timeLeft", { time: eta }) : null, activeSpeed]
+                        .filter(Boolean)
+                        .join(" · ") || stateLabel}
                 </span>
-                <span className="shrink-0 font-semibold tabular-nums text-label">
+                <span className={`shrink-0 font-semibold tabular-nums ${isImporting ? "text-info" : "text-label"}`}>
                   {Math.round(pct)}%
                 </span>
               </div>
 
               <progress
-                className={`hub-progress mt-1.5 ${item.stuck ? "hub-progress-warn" : ""}`}
+                className={`hub-progress mt-1.5 ${
+                  item.stuck ? "hub-progress-warn" : isImporting ? "hub-progress-info" : ""
+                }`}
                 value={pct}
                 max={100}
                 aria-label={`${item.title} ${Math.round(pct)}%`}

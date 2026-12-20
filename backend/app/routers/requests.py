@@ -1203,7 +1203,12 @@ async def get_my_requests(
                 matched_dl = prematched_dl or download_index.pop_match(audit.title)
 
                 if matched_dl:
-                    status_val = "stuck" if matched_dl.get("stuck") else "downloading"
+                    if matched_dl.get("stuck"):
+                        status_val = "stuck"
+                    elif str(matched_dl.get("state") or "").strip().lower() == "importing":
+                        status_val = "importing"
+                    else:
+                        status_val = "downloading"
                     progress_val = float(matched_dl.get("progress", 0.0))
                     speed_val = matched_dl.get("download_speed_human")
                     eta_val = matched_dl.get("eta_human")
@@ -1223,9 +1228,9 @@ async def get_my_requests(
                         if queue_stuck:
                             status_val = "stuck"
                             stuck_source = queue_stuck
-                        elif is_arr_record_downloading(matched_queue) or is_arr_record_importing(
-                            matched_queue
-                        ):
+                        elif is_arr_record_importing(matched_queue):
+                            status_val = "importing"
+                        elif is_arr_record_downloading(matched_queue):
                             status_val = "downloading"
                         else:
                             status_val = "queued"
@@ -1415,7 +1420,15 @@ async def get_my_requests(
                     "has_file": bool(dl_has_file),
                     "in_library": dl_in_library,
                     "held_reason": None,
-                    "status": "stuck" if dl.get("stuck") else "downloading",
+                    "status": (
+                        "stuck"
+                        if dl.get("stuck")
+                        else (
+                            "importing"
+                            if str(dl.get("state") or "").strip().lower() == "importing"
+                            else "downloading"
+                        )
+                    ),
                     "progress": float(dl.get("progress", 0.0)),
                     "download_speed": dl.get("download_speed_human"),
                     "eta": dl.get("eta_human"),
@@ -1489,7 +1502,9 @@ async def get_my_requests(
                 wl_stuck_info = _queue_stuck_info(wl_queue, media_type=wl_type)
                 if wl_stuck_info:
                     wl_status = "stuck"
-                elif is_arr_record_downloading(wl_queue) or is_arr_record_importing(wl_queue):
+                elif is_arr_record_importing(wl_queue):
+                    wl_status = "importing"
+                elif is_arr_record_downloading(wl_queue):
                     wl_status = "downloading"
                 else:
                     wl_status = "queued"
