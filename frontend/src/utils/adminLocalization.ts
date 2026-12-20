@@ -3,6 +3,7 @@ import type { TFunction } from "i18next";
 import {
   ApiError,
   NetworkError,
+  RequestTimeoutError,
   type IntegrationDiagnostic,
   type PlexLibrariesError,
   type SharedMutationItem,
@@ -23,6 +24,10 @@ export function resolveAdminError(
   t: TFunction,
   fallback: string,
 ): ResolvedAdminError {
+  if (err instanceof RequestTimeoutError) {
+    return { message: t("common.requestTimeout") };
+  }
+
   if (err instanceof NetworkError) {
     return { message: t("common.offline") };
   }
