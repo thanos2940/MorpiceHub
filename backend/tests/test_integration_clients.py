@@ -287,7 +287,7 @@ async def test_plex_healthcheck_and_probe_fail_with_401_on_invalid_token(monkeyp
 
 
 async def test_tautulli_concurrent_404_root_discovery_relative_redirect(monkeypatch):
-    from app.integrations import tautulli as tautulli_mod
+    from app.integrations import base as base_mod
 
     client = TautulliClient()
     client.base_url = "http://tautulli:8181"
@@ -297,21 +297,31 @@ async def test_tautulli_concurrent_404_root_discovery_relative_redirect(monkeypa
     api_calls: list[tuple[str, str]] = []
     both_initial_404s_ready = asyncio.Barrier(2)
 
-    async def fake_client_get(path: str, *, params: dict | None = None, **kwargs: Any) -> Any:
+    async def fake_client_get(
+        path: str,
+        *,
+        params: dict | None = None,
+        base_url: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
         assert path == "/api/v2"
         cmd = (params or {}).get("cmd", "")
-        api_calls.append((client.base_url or "", cmd))
-        if client.base_url == "http://tautulli:8181":
+        effective_base = base_url if base_url is not None else (client.base_url or "")
+        api_calls.append((effective_base, cmd))
+        if effective_base == "http://tautulli:8181":
             # Ensure both coroutines observe the initial 404 before either probes.
             await both_initial_404s_ready.wait()
             raise IntegrationError("tautulli", "HTTP 404: Not Found", status_code=404)
-        if client.base_url == "http://tautulli:8181/tautulli":
+        if effective_base == "http://tautulli:8181/tautulli":
             return {"response": {"result": "success", "data": {"cmd": cmd}}}
-        raise AssertionError(f"Unexpected base_url: {client.base_url}")
+        raise AssertionError(f"Unexpected base_url: {effective_base}")
 
     class FakeHttpClient:
-        async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+        async def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
             nonlocal discovery_calls
+            assert method == "GET"
+            assert url == "http://tautulli:8181"
+            assert kwargs.get("follow_redirects") is False
             discovery_calls += 1
             await asyncio.sleep(0.02)
             # Relative Location header — would double-join if probed twice!
@@ -321,7 +331,7 @@ async def test_tautulli_concurrent_404_root_discovery_relative_redirect(monkeypa
         return FakeHttpClient()
 
     monkeypatch.setattr(client, "get", fake_client_get)
-    monkeypatch.setattr(tautulli_mod, "get_http_client", fake_get_http_client)
+    monkeypatch.setattr(base_mod, "get_http_client", fake_get_http_client)
 
     res1, res2 = await asyncio.gather(
         client.command("get_activity"),
