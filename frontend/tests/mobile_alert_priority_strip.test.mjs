@@ -12,10 +12,30 @@ import { createServer } from "vite";
 
 const frontendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
+const defaultAppConfig = {
+  app_name: "MorpiceHub",
+  owner_name: "Thanos",
+  discord_invite_url: null,
+  discord_configured: false,
+  default_locale: "el",
+};
+globalThis.__TEST_APP_CONFIG__ = { ...defaultAppConfig };
+
 const server = await createServer({
   server: { middlewareMode: true },
   appType: "custom",
   logLevel: "silent",
+  plugins: [
+    {
+      name: "test-app-config-override",
+      enforce: "pre",
+      load(id) {
+        if (id.endsWith("/src/appConfig.ts")) {
+          return "export function useAppConfig() { return globalThis.__TEST_APP_CONFIG__; }";
+        }
+      },
+    },
+  ],
 });
 
 if (!globalThis.window) {
@@ -96,7 +116,8 @@ const sampleCheckup = {
   guide_id: "remote-quality",
 };
 
-async function renderEl(element, lang = "en") {
+async function renderEl(element, lang = "en", configOverrides = {}) {
+  globalThis.__TEST_APP_CONFIG__ = { ...defaultAppConfig, ...configOverrides };
   await i18n.changeLanguage(lang);
   return renderToStaticMarkup(
     React.createElement(
@@ -107,7 +128,7 @@ async function renderEl(element, lang = "en") {
   );
 }
 
-test("MobileRequestsAlertStrip prioritizes stuck download over quota and exposes accessible disclosure in EN and EL", async () => {
+test("MobileRequestsAlertStrip prioritizes stuck download over quota and exposes accessible two-line unwrapped disclosure in EN and EL", async () => {
   for (const lang of ["en", "el"]) {
     const html = await renderEl(
       React.createElement(MobileRequestsAlertStrip, {
@@ -121,25 +142,54 @@ test("MobileRequestsAlertStrip prioritizes stuck download over quota and exposes
       lang,
     );
 
+    const t = i18n.getFixedT(lang);
+    const quotaTitle = t("requests.quotaBannerTitle");
+    const expectedDisclosureTitle = t("requests.mobileAlert.secondaryNotice", {
+      count: 1,
+      summary: quotaTitle,
+    });
+    const expectedCompactCounts = t("requests.mobileAlert.quotaCompactPair", {
+      mUsed: 3,
+      mLimit: 5,
+      sUsed: 3,
+      sLimit: 3,
+    });
+
     assert.match(html, /class="[^"]*\bsm:hidden\b/, "Mobile alert strip must only show below sm");
     assert.ok(
-      html.includes(i18n.getFixedT(lang)("status.stuck.bannerTitle", { count: 1 })),
+      html.includes(t("status.stuck.bannerTitle", { count: 1 })),
       `Expected stuck banner title as lead in ${lang}`,
     );
     assert.ok(
-      html.includes(i18n.getFixedT(lang)("status.stuck.badge")),
+      html.includes(t("status.stuck.badge")),
       `Expected compact stuck status badge in ${lang}`,
     );
     assert.match(html, /aria-expanded="false"/, "Collapsed strip disclosure button must expose aria-expanded=false");
     assert.match(html, /min-h-\[44px\]/, "Controls must meet 44px minimum height");
+    assert.match(html, /\bline-clamp-2\b/, `Collapsed stuck blurb must use line-clamp-2 in ${lang}`);
+    assert.doesNotMatch(html, /\bline-clamp-1\b/, `Collapsed stuck blurb must not use line-clamp-1 in ${lang}`);
+    assert.doesNotMatch(
+      html,
+      /\btruncate\b/,
+      `Stuck-plus-quota disclosure row must not truncate quota summary in ${lang}`,
+    );
     assert.ok(
-      html.includes("+1"),
-      `Expected secondary notice count in disclosure row for ${lang}`,
+      html.includes(expectedDisclosureTitle),
+      `Expected unwrapped secondaryNotice title in ${lang}`,
+    );
+    assert.ok(
+      !html.includes(`${quotaTitle} (${expectedCompactCounts})`),
+      `Disclosure label must not concatenate quotaTitle and quotaCompact into one parenthesized string in ${lang}`,
+    );
+    assert.match(
+      html,
+      new RegExp(`tabular-nums[^>]*>${expectedCompactCounts.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}<`),
+      `Expected quotaCompact on its own tabular-nums line in ${lang}`,
     );
   }
 });
 
-test("MobileRequestsAlertStrip expanded state reveals full movie and series quota progress bars", async () => {
+test("MobileRequestsAlertStrip expanded state reveals full movie and series quota progress bars without repeating quotaTitle", async () => {
   const html = await renderEl(
     React.createElement(MobileRequestsAlertStrip, {
       quota: sampleQuota,
@@ -154,9 +204,96 @@ test("MobileRequestsAlertStrip expanded state reveals full movie and series quot
   );
 
   assert.match(html, /aria-expanded="true"/, "Expanded strip disclosure button must expose aria-expanded=true");
+  assert.doesNotMatch(html, /\bline-clamp-/, "Expanded stuck blurb must not be line-clamped");
   assert.ok(html.includes('aria-label="Movies: 3/5"'), "Expanded panel must include movie quota progress bar");
   assert.ok(html.includes('aria-label="Series: 3/3"'), "Expanded panel must include series quota progress bar");
   assert.ok(html.includes(i18n.getFixedT("en")("requests.quotaBannerBody")), "Expanded panel must include quota body copy");
+  const titleOccurrences = html.split(i18n.getFixedT("en")("requests.quotaBannerTitle")).length - 1;
+  assert.equal(titleOccurrences, 1, "QuotaMeterDetails must use hideTitle so quotaTitle is not repeated inside expanded panel");
+});
+
+test("MobileRequestsAlertStrip places secondary Discord action above quota divider when both stuck and quota are active", async () => {
+  const discordUrl = "https://discord.gg/morpicehub-test";
+  for (const lang of ["en", "el"]) {
+    const html = await renderEl(
+      React.createElement(MobileRequestsAlertStrip, {
+        quota: sampleQuota,
+        showQuota: true,
+        stuckCount: 1,
+        stuckSummary: "Stopped items: Dune: Part Two",
+        showStuck: true,
+        lang,
+        initialExpanded: true,
+      }),
+      lang,
+      { discord_invite_url: discordUrl, discord_configured: true },
+    );
+
+    const dividerIdx = html.indexOf('class="border-t border-sep"');
+    const discordIdx = html.indexOf(`href="${discordUrl}"`);
+    const lastDiscordIdx = html.lastIndexOf(`href="${discordUrl}"`);
+    const quotaProgressIdx = html.indexOf("<progress");
+
+    assert.ok(dividerIdx > -1, `Expected quota divider in ${lang}`);
+    assert.ok(discordIdx > -1, `Expected Discord fallback link in ${lang}`);
+    assert.ok(
+      discordIdx < dividerIdx,
+      `Discord fallback action must render inside stuck section above the quota divider in ${lang}`,
+    );
+    assert.equal(
+      discordIdx,
+      lastDiscordIdx,
+      `Discord fallback action must not be duplicated inside the expanded quota panel in ${lang}`,
+    );
+    assert.ok(
+      quotaProgressIdx > dividerIdx,
+      `QuotaMeterDetails must remain inside the expanded panel below the divider in ${lang}`,
+    );
+  }
+});
+
+test("MobileRequestsAlertStrip preserves moreContactOptions disclosure when stuck with Discord but no quota, and unclamps blurb when no disclosure", async () => {
+  const discordUrl = "https://discord.gg/morpicehub-test";
+  const withDiscordHtml = await renderEl(
+    React.createElement(MobileRequestsAlertStrip, {
+      quota: null,
+      showQuota: false,
+      stuckCount: 1,
+      stuckSummary: "Stopped items: Dune: Part Two",
+      showStuck: true,
+      lang: "en",
+      initialExpanded: false,
+    }),
+    "en",
+    { discord_invite_url: discordUrl },
+  );
+
+  const dividerIdx = withDiscordHtml.indexOf('class="border-t border-sep"');
+  const discordIdx = withDiscordHtml.indexOf(`href="${discordUrl}"`);
+
+  assert.ok(
+    withDiscordHtml.includes(i18n.getFixedT("en")("requests.mobileAlert.moreContactOptions", { owner: "Thanos" })),
+    "Expected moreContactOptions disclosure label when stuck with Discord and no quota",
+  );
+  assert.ok(dividerIdx > -1 && discordIdx > dividerIdx, "Discord link must stay inside moreContactOptions disclosure panel when no quota");
+  assert.match(withDiscordHtml, /\bline-clamp-2\b/, "Collapsed blurb with moreContactOptions disclosure should use line-clamp-2");
+
+  const stuckOnlyHtml = await renderEl(
+    React.createElement(MobileRequestsAlertStrip, {
+      quota: null,
+      showQuota: false,
+      stuckCount: 1,
+      stuckSummary: "Stopped items: Dune: Part Two",
+      showStuck: true,
+      lang: "en",
+      initialExpanded: false,
+    }),
+    "en",
+    { discord_invite_url: null },
+  );
+
+  assert.doesNotMatch(stuckOnlyHtml, /aria-expanded=/, "No disclosure row should render when neither quota nor Discord is present");
+  assert.doesNotMatch(stuckOnlyHtml, /\bline-clamp-/, "Stuck blurb must not be clamped when hasDisclosure is false");
 });
 
 test("MobileRequestsAlertStrip renders compact quota-only strip when no downloads are stuck", async () => {

@@ -50,8 +50,16 @@ class _RecordingClient:
         self.calls: list[dict] = []
 
     async def request(self, method: str, url: str, **kwargs) -> httpx.Response:
-        self.calls.append({"method": method, "url": url, "timeout": kwargs.get("timeout")})
-        req = httpx.Request(method, url)
+        self.calls.append(
+            {
+                "method": method,
+                "url": url,
+                "timeout": kwargs.get("timeout"),
+                "follow_redirects": kwargs.get("follow_redirects"),
+                "params": kwargs.get("params"),
+            }
+        )
+        req = httpx.Request(method, url, params=kwargs.get("params"))
         return self.handler(req, len(self.calls))
 
     async def get(self, url: str, **kwargs) -> httpx.Response:
@@ -336,12 +344,15 @@ async def test_plex_discover_and_tautulli_use_structured_timeouts(monkeypatch):
     async def fake_tautulli_client():
         return tautulli_stub
 
-    monkeypatch.setattr(tautulli_module, "get_http_client", fake_tautulli_client)
+    monkeypatch.setattr(base_module, "get_http_client", fake_tautulli_client)
 
     tautulli_client = TautulliClient()
     tautulli_client.base_url = "http://tautulli.local:8181"
-    assert await tautulli_client._try_discover_http_root() is True
+    candidate = await tautulli_client._try_discover_http_root()
+    assert candidate == "http://tautulli.local:8181/tautulli"
+    assert tautulli_client.base_url == "http://tautulli.local:8181"
     assert len(tautulli_stub.calls) == 1
+    assert tautulli_stub.calls[0]["follow_redirects"] is False
     assert isinstance(tautulli_stub.calls[0]["timeout"], httpx.Timeout)
     assert tautulli_stub.calls[0]["timeout"].connect == DEFAULT_CONNECT_TIMEOUT
 
@@ -638,3 +649,265 @@ async def test_invite_plex_user_and_welcome_handles_smtp_os_errors(monkeypatch, 
         )
     assert exc_info.value.category == "upstream"
     assert exc_info.value.error_code == "welcome_email_failed"
+
+
+async def test_tautulli_root_discovery_verifies_same_origin_candidate_via_send(monkeypatch, caplog):
+    def handler(req: httpx.Request, _n: int) -> httpx.Response:
+        url = str(req.url).split("?")[0]
+        if url == "http://tautulli.local:8181/api/v2":
+            return httpx.Response(404, text="Not Found")
+        if url == "http://tautulli.local:8181":
+            return httpx.Response(302, headers={"location": "/tautulli"})
+        if url == "http://tautulli.local:8181/tautulli/api/v2":
+            return httpx.Response(
+                200,
+                json={"response": {"result": "success", "data": {"ok": True}}},
+            )
+        raise AssertionError(f"Unexpected request URL: {req.url}")
+
+    stub = _RecordingClient(handler)
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    client = TautulliClient()
+    client.base_url = "http://tautulli.local:8181"
+    client.api_key = "TAUTULLI_TEST_KEY"
+
+    data = await client.command("get_activity")
+    assert data == {"ok": True}
+    assert client.base_url == "http://tautulli.local:8181/tautulli"
+    assert [c["url"] for c in stub.calls] == [
+        "http://tautulli.local:8181/api/v2",
+        "http://tautulli.local:8181",
+        "http://tautulli.local:8181/tautulli/api/v2",
+    ]
+    assert stub.calls[1]["follow_redirects"] is False
+    assert isinstance(stub.calls[1]["timeout"], httpx.Timeout)
+    assert stub.calls[1]["timeout"].connect == DEFAULT_CONNECT_TIMEOUT
+
+    # Candidate that fails /api/v2 verification must NOT overwrite self.base_url.
+    def unverified_handler(req: httpx.Request, _n: int) -> httpx.Response:
+        url = str(req.url).split("?")[0]
+        if url == "http://tautulli.local:8181/api/v2":
+            return httpx.Response(404, text="Not Found")
+        if url == "http://tautulli.local:8181":
+            return httpx.Response(302, headers={"location": "/other-app"})
+        if url == "http://tautulli.local:8181/other-app/api/v2":
+            return httpx.Response(404, text="Still Not Found")
+        raise AssertionError(f"Unexpected request URL: {req.url}")
+
+    stub2 = _RecordingClient(unverified_handler)
+
+    async def fake_get_client2():
+        return stub2
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client2)
+    client2 = TautulliClient()
+    client2.base_url = "http://tautulli.local:8181"
+    client2.api_key = "TAUTULLI_TEST_KEY"
+
+    with caplog.at_level(logging.WARNING, logger=tautulli_module.__name__):
+        with pytest.raises(IntegrationError) as exc_info:
+            await client2.command("get_activity")
+
+    assert exc_info.value.status_code == 404
+    assert client2.base_url == "http://tautulli.local:8181"
+    assert any("verification failed" in r.getMessage() for r in caplog.records)
+    assert all("TAUTULLI_TEST_KEY" not in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "bad_location",
+    [
+        pytest.param("https://sso.example.com/login", id="external-host-https"),
+        pytest.param("http://evil.local:8181/tautulli", id="different-host"),
+        pytest.param("https://tautulli.local:8181/tautulli", id="different-scheme"),
+        pytest.param("http://tautulli.local:9999/tautulli", id="different-port"),
+        pytest.param("//sso.example.com/tautulli", id="protocol-relative"),
+    ],
+)
+async def test_tautulli_root_discovery_rejects_cross_origin_redirects(
+    monkeypatch, caplog, bad_location
+):
+    def handler(req: httpx.Request, _n: int) -> httpx.Response:
+        url = str(req.url).split("?")[0]
+        if url == "http://tautulli.local:8181/api/v2":
+            return httpx.Response(404, text="Not Found")
+        if url == "http://tautulli.local:8181":
+            return httpx.Response(302, headers={"location": bad_location})
+        raise AssertionError(f"API key or request leaked to unexpected URL: {req.url}")
+
+    stub = _RecordingClient(handler)
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    client = TautulliClient()
+    client.base_url = "http://tautulli.local:8181"
+    client.api_key = "SUPER_SECRET_TAUTULLI_KEY"
+
+    with caplog.at_level(logging.WARNING, logger=tautulli_module.__name__):
+        with pytest.raises(IntegrationError) as exc_info:
+            await client.command("get_activity")
+
+    assert exc_info.value.status_code == 404
+    assert client.base_url == "http://tautulli.local:8181"
+    assert [c["url"] for c in stub.calls] == [
+        "http://tautulli.local:8181/api/v2",
+        "http://tautulli.local:8181",
+    ]
+    assert any("Rejected Tautulli HTTP root redirect" in r.getMessage() for r in caplog.records)
+    assert all("SUPER_SECRET_TAUTULLI_KEY" not in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "bad_location",
+    [
+        pytest.param("/auth", id="auth"),
+        pytest.param("/auth/login", id="auth-login"),
+        pytest.param("/home", id="home"),
+        pytest.param("/welcome", id="welcome"),
+        pytest.param("/settings", id="settings"),
+        pytest.param("/tautulli/auth/login", id="subpath-auth-login"),
+        pytest.param("/tautulli/home", id="subpath-home"),
+        pytest.param("/tautulli?token=secret123", id="query-params"),
+        pytest.param("/tautulli#dashboard", id="fragment"),
+        pytest.param("/", id="same-root-relative"),
+        pytest.param("http://tautulli.local:8181/", id="same-absolute"),
+    ],
+)
+async def test_tautulli_root_discovery_rejects_web_ui_query_fragment_and_same_url(
+    monkeypatch, caplog, bad_location
+):
+    def handler(req: httpx.Request, _n: int) -> httpx.Response:
+        url = str(req.url).split("?")[0]
+        if url == "http://tautulli.local:8181/api/v2":
+            return httpx.Response(404, text="Not Found")
+        if url == "http://tautulli.local:8181":
+            return httpx.Response(302, headers={"location": bad_location})
+        raise AssertionError(f"Unexpected retry request to rejected target: {req.url}")
+
+    stub = _RecordingClient(handler)
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    client = TautulliClient()
+    client.base_url = "http://tautulli.local:8181"
+    client.api_key = "SUPER_SECRET_TAUTULLI_KEY"
+
+    with caplog.at_level(logging.WARNING, logger=tautulli_module.__name__):
+        with pytest.raises(IntegrationError) as exc_info:
+            await client.command("get_activity")
+
+    assert exc_info.value.status_code == 404
+    assert client.base_url == "http://tautulli.local:8181"
+    assert [c["url"] for c in stub.calls] == [
+        "http://tautulli.local:8181/api/v2",
+        "http://tautulli.local:8181",
+    ]
+    assert any("Rejected Tautulli HTTP root redirect" in r.getMessage() for r in caplog.records)
+    assert all("secret123" not in r.getMessage() for r in caplog.records)
+
+
+async def test_tautulli_root_discovery_enforces_maintenance_and_circuit_breaker(monkeypatch):
+    stub = _RecordingClient(
+        lambda _req, _n: httpx.Response(302, headers={"location": "/tautulli"})
+    )
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    client = TautulliClient()
+    client.base_url = "http://tautulli.local:8181"
+    client.api_key = "TAUTULLI_TEST_KEY"
+
+    # 1. Maintenance mode prevents any discovery HTTP call and does not poison negative cache.
+    monkeypatch.setattr(
+        base_module,
+        "is_service_in_maintenance",
+        lambda name: name == "tautulli",
+    )
+    assert await client._try_discover_http_root() is None
+    assert stub.calls == []
+
+    monkeypatch.setattr(base_module, "is_service_in_maintenance", lambda _name: False)
+
+    # 2. Open circuit breaker prevents any discovery HTTP call and does not poison negative cache.
+    for _ in range(client.breaker.threshold):
+        client.breaker.record_failure()
+    assert await client._try_discover_http_root() is None
+    assert stub.calls == []
+
+    # 3. Once breaker closes again, discovery still succeeds.
+    client.breaker.reset()
+    assert await client._try_discover_http_root() == "http://tautulli.local:8181/tautulli"
+    assert len(stub.calls) == 1
+
+    # 4. Upstream 500 during discovery records failure on the circuit breaker via _send.
+    stub.calls.clear()
+    client.base_url = "http://tautulli-500.local:8181"
+    stub.handler = lambda _req, _n: httpx.Response(500, text="Server Error")
+    assert await client._try_discover_http_root() is None
+    assert client.breaker.snapshot()["failures"] == 1
+
+
+async def test_tautulli_root_discovery_negative_caching(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(tautulli_module.time, "monotonic", lambda: now[0])
+
+    def handler(req: httpx.Request, _n: int) -> httpx.Response:
+        url = str(req.url).split("?")[0]
+        if url.endswith("/api/v2"):
+            return httpx.Response(404, text="Not Found")
+        return httpx.Response(302, headers={"location": "https://sso.example.com/login"})
+
+    stub = _RecordingClient(handler)
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    client = TautulliClient()
+    client.base_url = "http://tautulli.local:8181"
+    client.api_key = "TAUTULLI_TEST_KEY"
+    client._root_discovery_negative_ttl = 60.0
+
+    # First 404 probes root once and caches the negative result.
+    with pytest.raises(IntegrationError) as exc1:
+        await client.command("get_activity")
+    assert exc1.value.status_code == 404
+
+    # Subsequent 404s within TTL skip the discovery probe.
+    now[0] += 10.0
+    with pytest.raises(IntegrationError) as exc2:
+        await client.command("get_activity")
+    assert exc2.value.status_code == 404
+
+    discovery_calls = [c for c in stub.calls if c["url"] == "http://tautulli.local:8181"]
+    assert len(discovery_calls) == 1
+
+    # Changing base_url allows discovery for the new base_url immediately.
+    client.base_url = "http://tautulli-alt.local:8181"
+    with pytest.raises(IntegrationError):
+        await client.command("get_activity")
+    alt_discovery_calls = [c for c in stub.calls if c["url"] == "http://tautulli-alt.local:8181"]
+    assert len(alt_discovery_calls) == 1
+
+    # After TTL expires for the original base_url, discovery probes again.
+    client.base_url = "http://tautulli.local:8181"
+    now[0] += 61.0
+    with pytest.raises(IntegrationError):
+        await client.command("get_activity")
+    discovery_calls = [c for c in stub.calls if c["url"] == "http://tautulli.local:8181"]
+    assert len(discovery_calls) == 2
