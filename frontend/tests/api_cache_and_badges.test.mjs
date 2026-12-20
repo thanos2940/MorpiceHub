@@ -650,6 +650,153 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
       "background polling must never append ?force=true",
     );
   });
+
+  it("caches parameterized GET paths within TTL, revalidates in background when stale, and refetches after stale expiry", async () => {
+    let version = 0;
+    globalThis.fetch = async (url, init) => {
+      version += 1;
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      return jsonResponse({
+        requests: [{ id: String(version), title: `Page v${version}` }],
+        has_more: true,
+      });
+    };
+
+    const observedUpdates = [];
+    const unsub = apiMod.subscribeApiCache("/requests/me?limit=100", (data) => {
+      observedUpdates.push(data?.requests?.[0]?.title);
+    });
+
+    // 3 calls within 4s LIVE TTL must execute only 1 network fetch
+    const first = await apiMod.api.myRequests({ limit: 100 });
+    assert.equal(first.requests[0].title, "Page v1");
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(apiMod.peekApiCache("/requests/me?limit=100")?.requests[0].title, "Page v1");
+
+    now += 1_000;
+    const second = await apiMod.api.myRequests({ limit: 100 });
+    assert.equal(second.requests[0].title, "Page v1");
+
+    now += 2_000;
+    const third = await apiMod.api.myRequests({ limit: 100 });
+    assert.equal(third.requests[0].title, "Page v1");
+    assert.equal(fetchCalls.length, 1, "3 calls within 4s TTL must execute 1 fetch");
+
+    // Stale hit (t = 13s: > 4s TTL, < 120s staleMs): returns cached data immediately + 1 background revalidation
+    now += 10_000;
+    const stale = await apiMod.api.myRequests({ limit: 100 });
+    assert.equal(stale.requests[0].title, "Page v1", "stale hit must return cached data immediately");
+    await flushMicrotasks();
+    assert.equal(fetchCalls.length, 2, "stale hit must trigger 1 background revalidation");
+    assert.equal(apiMod.peekApiCache("/requests/me?limit=100")?.requests[0].title, "Page v2");
+    assert.deepEqual(observedUpdates, ["Page v1", "Page v2"]);
+
+    // Expired beyond 120s staleMs: peek returns undefined and next call fetches synchronously
+    now += 130_000;
+    assert.equal(apiMod.peekApiCache("/requests/me?limit=100"), undefined);
+    const expired = await apiMod.api.myRequests({ limit: 100 });
+    assert.equal(expired.requests[0].title, "Page v3");
+    assert.equal(fetchCalls.length, 3);
+
+    unsub();
+  });
+
+  it("isolates distinct query-string cache keys without cross-contamination", async () => {
+    globalThis.fetch = async (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      if (url.includes("offset=200")) {
+        return jsonResponse({ requests: [{ id: "chunk-2", title: "Older Page" }] });
+      }
+      return jsonResponse({ requests: [{ id: "chunk-1", title: "First Page" }] });
+    };
+
+    const page1 = await apiMod.api.myRequests({ limit: 100 });
+    const page2a = await apiMod.api.myRequests({ limit: 200, offset: 200 });
+    now += 500;
+    const page2b = await apiMod.api.myRequests({ limit: 200, offset: 200 });
+
+    assert.equal(page1.requests[0].title, "First Page");
+    assert.equal(page2a.requests[0].title, "Older Page");
+    assert.equal(page2b.requests[0].title, "Older Page");
+    assert.equal(
+      fetchCalls.filter((c) => c.url.includes("offset=200")).length,
+      1,
+      "2 chunk calls within 1s must execute 1 fetch",
+    );
+    assert.equal(fetchCalls.length, 2);
+    assert.equal(apiMod.peekApiCache("/requests/me?limit=100")?.requests[0].title, "First Page");
+    assert.equal(
+      apiMod.peekApiCache("/requests/me?limit=200&offset=200")?.requests[0].title,
+      "Older Page",
+    );
+  });
+
+  it("invalidates base and all query-parameterized /requests/me entries on request mutations", async () => {
+    let version = 0;
+    globalThis.fetch = async (url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      fetchCalls.push({ url, method });
+      if (method === "GET") {
+        version += 1;
+        return jsonResponse({ requests: [{ id: String(version), title: `Req v${version}` }] });
+      }
+      return jsonResponse({ ok: true, rating_key: "rk-1" });
+    };
+
+    await apiMod.api.myRequests();
+    await apiMod.api.myRequests({ limit: 100 });
+    await apiMod.api.myRequests({ limit: 200, offset: 200 });
+    assert.ok(apiMod.peekApiCache("/requests/me"));
+    assert.ok(apiMod.peekApiCache("/requests/me?limit=100"));
+    assert.ok(apiMod.peekApiCache("/requests/me?limit=200&offset=200"));
+
+    // /requests/create clears base and all parameterized entries
+    await apiMod.api.createRequest({ rating_key: "rk-1", title: "Dune", media_type: "movie" });
+    assert.equal(apiMod.peekApiCache("/requests/me"), undefined);
+    assert.equal(apiMod.peekApiCache("/requests/me?limit=100"), undefined);
+    assert.equal(apiMod.peekApiCache("/requests/me?limit=200&offset=200"), undefined);
+
+    // Repopulate and verify /requests/watchlist/remove clears all parameterized entries too
+    const refreshed = await apiMod.api.myRequests({ limit: 100 });
+    assert.equal(refreshed.requests[0].title, "Req v4");
+    await apiMod.api.myRequests({ limit: 200, offset: 200 });
+    assert.ok(apiMod.peekApiCache("/requests/me?limit=100"));
+    assert.ok(apiMod.peekApiCache("/requests/me?limit=200&offset=200"));
+
+    await apiMod.api.removeWatchlistItem("rk-1", "Dune");
+    assert.equal(apiMod.peekApiCache("/requests/me?limit=100"), undefined);
+    assert.equal(apiMod.peekApiCache("/requests/me?limit=200&offset=200"), undefined);
+  });
+
+  it("excludes force=true query URLs, /auth/ paths, and unlisted parameterized paths from caching", async () => {
+    let probeCount = 0;
+    globalThis.fetch = async (url, init) => {
+      probeCount += 1;
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      return jsonResponse({ plex: { configured: true, reachable: true, detail: `probe-${probeCount}` } });
+    };
+
+    // Seed plain /status/integrations cache
+    const initial = await apiMod.api.integrations(false);
+    assert.equal(initial.plex.detail, "probe-1");
+    assert.equal(apiMod.peekApiCache("/status/integrations")?.plex.detail, "probe-1");
+
+    // Forced re-probe invalidates /status/integrations and must NOT cache ?force=true
+    const forced = await apiMod.api.integrations(true);
+    assert.equal(forced.plex.detail, "probe-2");
+    assert.equal(apiMod.peekApiCache("/status/integrations"), undefined);
+    assert.equal(apiMod.peekApiCache("/status/integrations?force=true"), undefined);
+
+    // Direct setApiCache on force=true, /auth/, and unlisted parameterized paths must be ignored
+    apiMod.setApiCache("/status/integrations?force=true", { plex: { detail: "bad" } });
+    apiMod.setApiCache("/requests/me?limit=100&force=true", { requests: [] });
+    apiMod.setApiCache("/auth/me?next=/requests", { username: "alice" });
+    apiMod.setApiCache("/chat/conversations?limit=10", { conversations: [] });
+    assert.equal(apiMod.peekApiCache("/status/integrations?force=true"), undefined);
+    assert.equal(apiMod.peekApiCache("/requests/me?limit=100&force=true"), undefined);
+    assert.equal(apiMod.peekApiCache("/auth/me?next=/requests"), undefined);
+    assert.equal(apiMod.peekApiCache("/chat/conversations?limit=10"), undefined);
+  });
 });
 
 describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () => {

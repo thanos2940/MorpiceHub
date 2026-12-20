@@ -644,10 +644,18 @@ const cacheListeners = new Map<string, Set<CacheListener>>();
 let cacheEpoch = 0;
 
 function getCachePolicy(path: string): CachePolicy | null {
+  const queryIndex = path.indexOf("?");
+  const pathname = queryIndex === -1 ? path : path.slice(0, queryIndex);
+  if (queryIndex !== -1) {
+    const params = new URLSearchParams(path.slice(queryIndex + 1));
+    if (params.getAll("force").includes("true")) return null;
+  }
   // Never cache authentication endpoints.
-  if (path.startsWith("/auth/")) return null;
-  if (path in EXACT_CACHE_POLICIES) return EXACT_CACHE_POLICIES[path];
-  if (path.startsWith("/guides")) return STATIC;
+  if (pathname.startsWith("/auth/")) return null;
+  if (Object.prototype.hasOwnProperty.call(EXACT_CACHE_POLICIES, pathname)) {
+    return EXACT_CACHE_POLICIES[pathname];
+  }
+  if (pathname.startsWith("/guides")) return STATIC;
   return null;
 }
 
