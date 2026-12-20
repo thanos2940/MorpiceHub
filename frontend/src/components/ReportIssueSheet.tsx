@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import { api, ApiError, type PlaybackSession } from "../api";
@@ -11,6 +11,12 @@ export interface ReportIssueResult {
   conversation_id: number | null;
 }
 
+export interface ReportIssueContext {
+  title: string;
+  badge?: ReactNode;
+  error?: string | null;
+}
+
 interface DiagnosticsPreview {
   severity?: string;
   session_count?: number;
@@ -21,7 +27,7 @@ interface DiagnosticsPreview {
   } | null;
 }
 
-interface ReportIssueSheetProps {
+export interface ReportIssueSheetProps {
   open: boolean;
   onClose: () => void;
   onSubmitted: (result: ReportIssueResult) => void;
@@ -31,6 +37,11 @@ interface ReportIssueSheetProps {
   conversationId: number | null;
   initialSummary: string;
   fallbackSession?: PlaybackSession | null;
+  context?: ReportIssueContext | null;
+  description?: string;
+  placeholder?: string;
+  onSubmit?: (summary: string) => Promise<ReportIssueResult>;
+  requestKey?: number;
 }
 
 export default function ReportIssueSheet({
@@ -43,6 +54,11 @@ export default function ReportIssueSheet({
   conversationId,
   initialSummary,
   fallbackSession,
+  context,
+  description,
+  placeholder,
+  onSubmit,
+  requestKey = 0,
 }: ReportIssueSheetProps) {
   const { t } = useTranslation();
   const titleId = useId();
@@ -93,7 +109,7 @@ export default function ReportIssueSheet({
     return () => {
       controller.abort();
     };
-  }, [open, initialSummary, fallbackSession]);
+  }, [open, initialSummary, fallbackSession, requestKey]);
 
   const trimmedSummary = summary.trim();
   const canSubmit = trimmedSummary.length > 0 && !submitting;
@@ -108,13 +124,25 @@ export default function ReportIssueSheet({
     setSubmitting(true);
     setError(null);
     try {
-      const resp = await api.submitEscalation(trimmedSummary, conversationId);
+      const resp = onSubmit
+        ? await onSubmit(trimmedSummary)
+        : await api.submitEscalation(trimmedSummary, conversationId);
       setSubmitting(false);
       onSubmitted(resp);
     } catch (err) {
       setSubmitting(false);
-      if (err instanceof ApiError && err.message) {
-        setError(err.message);
+      if (err instanceof ApiError) {
+        const detailMessage =
+          err.detail && typeof err.detail === "object"
+            ? (err.detail as { message?: unknown }).message
+            : undefined;
+        if (typeof detailMessage === "string" && detailMessage) {
+          setError(detailMessage);
+        } else if (err.message) {
+          setError(err.message);
+        } else {
+          setError(t("triage.reportSendFailed"));
+        }
       } else {
         setError(t("triage.reportSendFailed"));
       }
@@ -132,9 +160,11 @@ export default function ReportIssueSheet({
   const titleText = discordConfigured
     ? t("triage.discordCardTitle", { owner: ownerName })
     : t("triage.reportCardTitle", { owner: ownerName });
-  const blurbText = discordConfigured
-    ? t("triage.discordCardBlurb", { owner: ownerName })
-    : t("triage.reportCardBlurb", { owner: ownerName });
+  const blurbText =
+    description ||
+    (discordConfigured
+      ? t("triage.discordCardBlurb", { owner: ownerName })
+      : t("triage.reportCardBlurb", { owner: ownerName }));
 
   return (
     <Sheet
@@ -208,6 +238,20 @@ export default function ReportIssueSheet({
       </div>
 
       <div className="mt-4 space-y-3.5">
+        {context && (
+          <div className="rounded-[12px] bg-fill px-3.5 py-2.5 text-footnote text-label-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-label [overflow-wrap:anywhere]">
+                {context.title}
+              </span>
+              {context.badge}
+            </div>
+            {context.error && (
+              <p className="mt-1.5 text-danger [overflow-wrap:anywhere]">{context.error}</p>
+            )}
+          </div>
+        )}
+
         <div>
           <label
             htmlFor={inputId}
@@ -226,7 +270,7 @@ export default function ReportIssueSheet({
               setSummary(e.target.value);
               if (error) setError(null);
             }}
-            placeholder={t("triage.reportIssuePlaceholder")}
+            placeholder={placeholder || t("triage.reportIssuePlaceholder")}
             aria-describedby={trimmedSummary.length === 0 ? hintId : undefined}
             className="field resize-none text-subhead leading-relaxed"
           />

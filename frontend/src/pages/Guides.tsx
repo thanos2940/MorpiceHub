@@ -35,7 +35,7 @@ import {
   TvIcon,
 } from "../components/Icons";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
-import { BrandMark } from "../components/Layout";
+import { BrandMark, useReportIssue } from "../components/Layout";
 import { BarButton, NavBar } from "../components/NavBar";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { Toast, type ToastData } from "../components/Toast";
@@ -559,6 +559,7 @@ function InteractiveGuideViewer({
   const [showCelebration, setShowCelebration] = useState(false);
 
   // Copy-link feedback state
+  const { openReportIssue } = useReportIssue();
   const [copied, setCopied] = useState(false);
   const [toast, setToast] = useState<ToastData | null>(null);
   const copyTimerRef = useRef<number | null>(null);
@@ -1044,15 +1045,17 @@ function InteractiveGuideViewer({
                 <span className="min-w-0 flex-1 text-body text-label">{t("guides.askAboutStep")}</span>
                 <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
               </Link>
-              <Link
-                to="/"
-                state={{
-                  escalate: t("guides.escalateSummary", {
-                    guide: guide.title[lang],
-                    device: activePlatformIndex.name[lang],
-                  }),
-                }}
-                className="row row-press"
+              <button
+                type="button"
+                onClick={() =>
+                  openReportIssue({
+                    initialSummary: t("guides.escalateSummary", {
+                      guide: guide.title[lang],
+                      device: activePlatformIndex.name[lang],
+                    }),
+                  })
+                }
+                className="row row-press w-full text-left"
               >
                 <span className="icon-tile tile-violet">
                   {discordConfigured ? (
@@ -1065,7 +1068,7 @@ function InteractiveGuideViewer({
                   {t("guides.notifyOwner", { owner })}
                 </span>
                 <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
-              </Link>
+              </button>
             </div>
           </section>
         ) : (

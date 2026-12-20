@@ -1,7 +1,12 @@
 import {
+  Suspense,
+  createContext,
+  lazy,
   useCallback,
+  useContext,
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
   type MouseEvent,
@@ -17,6 +22,7 @@ import {
   setApiCache,
   subscribeApiCache,
   type AdminOverview,
+  type PlaybackSession,
 } from "../api";
 import { useAppConfig } from "../appConfig";
 import { useAuth } from "../auth";
@@ -29,8 +35,39 @@ import { scrollElementTo } from "../utils/scroll";
 import { Ambient } from "./Ambient";
 import { Avatar } from "./Avatar";
 import { BookIcon, BookmarkIcon, ChatIcon, ShieldIcon, SubtitlesIcon } from "./Icons";
+import type { ReportIssueContext, ReportIssueResult } from "./ReportIssueSheet";
 import { SidebarSlotProvider } from "./SidebarSlot";
 import { SkipToContentLink } from "./SkipToContentLink";
+import type { ToastData } from "./Toast";
+
+const ReportIssueSheet = lazy(() => import("./ReportIssueSheet"));
+const LazyToast = lazy(() =>
+  import("./Toast").then((m) => ({ default: m.Toast })),
+);
+
+export interface OpenReportIssueOptions {
+  initialSummary?: string;
+  conversationId?: number | null;
+  fallbackSession?: PlaybackSession | null;
+  context?: ReportIssueContext | null;
+  description?: string;
+  placeholder?: string;
+  onSubmit?: (summary: string) => Promise<ReportIssueResult>;
+  onSubmitted?: (result: ReportIssueResult) => void;
+  successToastTitle?: string;
+}
+
+interface ReportIssueController {
+  openReportIssue: (options?: OpenReportIssueOptions) => void;
+}
+
+const ReportIssueContextValue = createContext<ReportIssueController>({
+  openReportIssue: () => {},
+});
+
+export function useReportIssue(): ReportIssueController {
+  return useContext(ReportIssueContextValue);
+}
 
 type Tab = {
   to: string;
@@ -42,10 +79,52 @@ type Tab = {
 export default function Layout({ children }: { children: ReactNode }) {
   const { t } = useTranslation();
   const { user, sessionExpired } = useAuth();
-  const { owner_name: ownerName } = useAppConfig();
+  const { owner_name: ownerName, discord_configured: discordConfigured } = useAppConfig();
   useEffect(() => {
     setOwnerNameVariable(ownerName);
   }, [ownerName]);
+  const [reportOpen, setReportOpen] = useState(false);
+  const [hasOpenedReport, setHasOpenedReport] = useState(false);
+  const [reportRequestKey, setReportRequestKey] = useState(0);
+  const [reportOptions, setReportOptions] = useState<OpenReportIssueOptions>({});
+  const [reportToast, setReportToast] = useState<ToastData | null>(null);
+  const [hasShownReportToast, setHasShownReportToast] = useState(false);
+
+  const openReportIssue = useCallback((options: OpenReportIssueOptions = {}) => {
+    setReportOptions(options);
+    setReportRequestKey((k) => k + 1);
+    setHasOpenedReport(true);
+    setReportOpen(true);
+  }, []);
+
+  const closeReportIssue = useCallback(() => {
+    setReportOpen(false);
+  }, []);
+
+  const handleReportSubmitted = useCallback(
+    (result: ReportIssueResult) => {
+      setReportOpen(false);
+      const message =
+        result.message ||
+        (discordConfigured
+          ? t("triage.discordSuccess", { owner: ownerName })
+          : t("triage.reportSuccess", { owner: ownerName }));
+      setHasShownReportToast(true);
+      setReportToast({
+        id: `report-${Date.now()}`,
+        type: "success",
+        title: reportOptions.successToastTitle || t("triage.reportSentTitle"),
+        message,
+      });
+      reportOptions.onSubmitted?.(result);
+    },
+    [discordConfigured, ownerName, reportOptions, t],
+  );
+
+  const reportIssueController = useMemo<ReportIssueController>(
+    () => ({ openReportIssue }),
+    [openReportIssue],
+  );
   const location = useLocation();
   const navigate = useNavigate();
   const shellRef = useRef<HTMLDivElement>(null);
@@ -289,7 +368,9 @@ export default function Layout({ children }: { children: ReactNode }) {
               : "relative flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden overscroll-contain focus:outline-none"
           }
         >
-          <SidebarSlotProvider value={slotNode}>{children}</SidebarSlotProvider>
+          <ReportIssueContextValue.Provider value={reportIssueController}>
+            <SidebarSlotProvider value={slotNode}>{children}</SidebarSlotProvider>
+          </ReportIssueContextValue.Provider>
         </main>
 
         {/* Floating glass tab bar — phones and portrait tablets. */}
@@ -375,6 +456,33 @@ export default function Layout({ children }: { children: ReactNode }) {
           </div>
         </nav>
       </div>
+
+      {hasOpenedReport && (
+        <Suspense fallback={null}>
+          <ReportIssueSheet
+            open={reportOpen}
+            onClose={closeReportIssue}
+            onSubmitted={handleReportSubmitted}
+            username={user?.username || ""}
+            ownerName={ownerName}
+            discordConfigured={discordConfigured}
+            conversationId={reportOptions.conversationId ?? null}
+            initialSummary={reportOptions.initialSummary ?? ""}
+            fallbackSession={reportOptions.fallbackSession ?? null}
+            context={reportOptions.context ?? null}
+            description={reportOptions.description}
+            placeholder={reportOptions.placeholder}
+            onSubmit={reportOptions.onSubmit}
+            requestKey={reportRequestKey}
+          />
+        </Suspense>
+      )}
+
+      {hasShownReportToast && (
+        <Suspense fallback={null}>
+          <LazyToast toast={reportToast} onClose={() => setReportToast(null)} />
+        </Suspense>
+      )}
     </div>
   );
 }

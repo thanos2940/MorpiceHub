@@ -46,6 +46,7 @@ import {
 } from "../components/Icons";
 import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
+import { useReportIssue } from "../components/Layout";
 import { AnimatedProgress } from "../components/Motion";
 import { BarButton, NavBar } from "../components/NavBar";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
@@ -1979,7 +1980,7 @@ export const RequestCard = memo(function RequestCard({
   onCancel: (item: RequestItemWithKey) => void;
 }) {
   const { t } = useTranslation();
-  const navigate = useNavigate();
+  const { openReportIssue } = useReportIssue();
   const {
     owner_name: owner,
     discord_invite_url: discordInvite,
@@ -2189,7 +2190,7 @@ export const RequestCard = memo(function RequestCard({
               {needsOwner && (
                 <button
                   type="button"
-                  onClick={() => navigate("/", { state: { escalate: stuckSummary } })}
+                  onClick={() => openReportIssue({ initialSummary: stuckSummary })}
                   className="btn btn-filled btn-wrap min-w-[180px] flex-1 px-4"
                 >
                   {discordConfigured ? (

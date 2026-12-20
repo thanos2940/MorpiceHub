@@ -123,7 +123,7 @@ describe("Chat URL query parsing and building helpers", () => {
     assert.equal(hasContextualChatNavState({ unrelated: true }), false);
 
     assert.equal(hasContextualChatNavState({ prompt: "Why is Plex buffering?" }), true);
-    assert.equal(hasContextualChatNavState({ escalate: "Audio out of sync" }), true);
+    assert.equal(hasContextualChatNavState({ escalate: "Audio out of sync" }), false);
     assert.equal(hasContextualChatNavState({ subtitleContext: { title: "Dune" } }), true);
     assert.equal(hasContextualChatNavState({ attachedStream: { title: "Dune" } }), true);
   });
@@ -666,7 +666,6 @@ describe("Chat.tsx URL hydration & history guard wiring", () => {
       "Chat.tsx must use navigate(..., { replace: true }) instead of window.history.replaceState",
     );
     assert.match(src, /syncChatUrl\(event\.conversation_id,\s*\{\s*replace:\s*true\s*\}\)/);
-    assert.match(src, /syncChatUrl\(resp\.conversation_id,\s*\{\s*replace:\s*true\s*\}\)/);
     assert.match(src, /syncChatUrl\(id\)/);
     assert.match(src, /canSafelyPopChatEntry\(pushedChatEntryRef\.current\)/);
     assert.match(src, /hasContextualChatNavState\(location\.state\)/);

@@ -95,7 +95,6 @@ const LazyToast = lazy(() =>
 const ChatHistorySheet = lazy(() =>
   import("../components/ChatHistorySheet").then((m) => ({ default: m.ChatHistorySheet })),
 );
-const ReportIssueSheet = lazy(() => import("../components/ReportIssueSheet"));
 const ChatThreadSkeleton = lazy(() =>
   import("../components/ChatThreadSkeleton").then((m) => ({ default: m.ChatThreadSkeleton })),
 );
@@ -114,6 +113,7 @@ import {
   type ChatComposerState,
 } from "../components/ChatEffects";
 import { BarButton, NavBar } from "../components/NavBar";
+import { useReportIssue } from "../components/Layout";
 import { SidebarSlot } from "../components/SidebarSlot";
 import { useChatRequestLifecycle } from "../hooks/useChatRequestLifecycle";
 import { useChatStagePhase } from "../hooks/useChatStagePhase";
@@ -168,11 +168,6 @@ interface RetryPayload {
   imagePreviewUrl?: string;
 }
 
-interface RetryEscalationPayload {
-  summary?: string;
-  forceNew?: boolean;
-}
-
 export type ThreadLoadErrorKind = "not_found" | "load_failed";
 
 export interface ThreadLoadError {
@@ -203,7 +198,6 @@ interface ChatMessage {
   attachedStream?: PlaybackSession;
   imagePreviewUrl?: string;
   retryPayload?: RetryPayload;
-  retryEscalation?: RetryEscalationPayload;
 }
 
 function isStreamConnectivityError(err: unknown): boolean {
@@ -601,13 +595,11 @@ export function hasContextualChatNavState(state: unknown): boolean {
   if (!state || typeof state !== "object") return false;
   const candidate = state as {
     prompt?: unknown;
-    escalate?: unknown;
     subtitleContext?: unknown;
     attachedStream?: unknown;
   };
   return Boolean(
     candidate.prompt ||
-      candidate.escalate ||
       candidate.subtitleContext ||
       candidate.attachedStream,
   );
@@ -697,8 +689,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const hasPendingConversationDeleteRef = useRef<() => boolean>(() => false);
   const [showHistory, setShowHistory] = useState(false);
   const [hasOpenedHistory, setHasOpenedHistory] = useState(false);
-  const [showReportSheet, setShowReportSheet] = useState(false);
-  const [hasOpenedReportSheet, setHasOpenedReportSheet] = useState(false);
+  const { openReportIssue } = useReportIssue();
   const [showPWABanner, setShowPWABanner] = useState(false);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const [atTop, setAtTop] = useState(true);
@@ -1837,7 +1828,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   useEffect(() => {
     if (!active) return;
 
-    // Preserve router location.state handoffs (prompt, escalate, subtitleContext,
+    // Preserve router location.state handoffs (prompt, subtitleContext,
     // attachedStream) so the contextual handoff effect can consume them intact.
     if (hasContextualChatNavState(location.state) && lastHandledKeyRef.current !== location.key) {
       return;
@@ -2200,113 +2191,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     }
   }, [isBusy]);
 
-  const triggerDiscordEscalation = useCallback(
-    async (summary?: string, forceNew = false, retryMessageId?: string) => {
-      if (isBusy() && !forceNew) return;
-      const { epoch, signal } = beginRequest();
-      loadingConversationIdRef.current = null;
-      loadingConversationRef.current = false;
-      threadLoadErrorRef.current = null;
-      setLoadingConversation(false);
-      setThreadLoadError(null);
-      if (forceNew) {
-        cancelScheduledTextFlush();
-        pendingTextRef.current = null;
-        conversationIdRef.current = null;
-        setConversationId(null);
-        setShowJumpToLatest(false);
-        scrollFollowRef.current = resetThreadScrollState();
-      }
-      setShowHistory(false);
-      syncChatUrl(forceNew || conversationIdRef.current == null ? "new" : conversationIdRef.current);
-      warmConfirmationCards();
-      if (retryMessageId) {
-        patchMessageById(retryMessageId, (m) => ({
-          ...m,
-          error: undefined,
-          confirmations: undefined,
-        }));
-      }
-      try {
-        const resp = await api.prepareEscalation(
-          summary,
-          forceNew ? null : conversationIdRef.current,
-          signal,
-        );
-        if (!isCurrentRequest(epoch) || signal.aborted) return;
-        conversationIdRef.current = resp.conversation_id;
-        setConversationId(resp.conversation_id);
-        syncChatUrl(resp.conversation_id, { replace: true });
-        scrollFollowRef.current = requestFollowState(scrollFollowRef.current);
-        const confirmation: Confirmation = {
-          token: resp.token,
-          kind: "contact_owner",
-          summary: resp.payload.summary,
-          sessionCount: resp.payload.session_count,
-          activeStream: resp.payload.active_stream,
-          state: "pending",
-        };
-        if (retryMessageId) {
-          patchMessageById(retryMessageId, (m) => ({
-            ...m,
-            error: undefined,
-            retryEscalation: undefined,
-            confirmations: [confirmation],
-          }));
-        } else {
-          const escalationMsg: ChatMessage = {
-            id: nextId(),
-            role: "assistant",
-            content: "",
-            tools: [],
-            confirmations: [confirmation],
-          };
-          setMessages((current) => (forceNew ? [escalationMsg] : [...current, escalationMsg]));
-        }
-        void loadHistory();
-      } catch {
-        if (!isCurrentRequest(epoch) || signal.aborted) return;
-        scrollFollowRef.current = requestFollowState(scrollFollowRef.current);
-        const retryEscalation: RetryEscalationPayload = { summary, forceNew };
-        if (retryMessageId) {
-          patchMessageById(retryMessageId, (m) => ({
-            ...m,
-            error: "escalation_failed",
-            retryEscalation,
-          }));
-        } else {
-          const errorMsg: ChatMessage = {
-            id: nextId(),
-            role: "assistant",
-            content: "",
-            tools: [],
-            error: "escalation_failed",
-            retryEscalation,
-          };
-          setMessages((current) => (forceNew ? [errorMsg] : [...current, errorMsg]));
-        }
-      } finally {
-        finishRequest(epoch);
-      }
-    },
-    [
-      isBusy,
-      beginRequest,
-      isCurrentRequest,
-      finishRequest,
-      syncChatUrl,
-      patchMessageById,
-      cancelScheduledTextFlush,
-      loadHistory,
-    ],
-  );
-
-  // Handle incoming contextual navigation state (prompt, escalate, subtitleContext, attachedStream).
+  // Handle incoming contextual navigation state (prompt, subtitleContext, attachedStream).
   // Contextual jumps from other pages always start a clean new conversation.
   useEffect(() => {
     const state = location.state as {
       prompt?: string;
-      escalate?: string;
       attachedStream?: PlaybackSession;
       subtitleRequestId?: number;
       subtitleContext?: Record<string, unknown>;
@@ -2314,7 +2203,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
     if (!state || lastHandledKeyRef.current === location.key) return;
     const hasContextualState = Boolean(
-      state.prompt || state.escalate || state.subtitleContext || state.attachedStream,
+      state.prompt || state.subtitleContext || state.attachedStream,
     );
     if (!hasContextualState) return;
 
@@ -2324,16 +2213,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       externalStreamHandoffRef.current = true;
       setAttachedStream(state.attachedStream);
       userDetachedRef.current = false;
-    } else if (state.prompt || state.escalate || state.subtitleContext) {
+    } else if (state.prompt || state.subtitleContext) {
       externalStreamHandoffRef.current = false;
       setAttachedStream(null);
       userDetachedRef.current = false;
-    }
-
-    if (state.escalate) {
-      clearNavState();
-      void triggerDiscordEscalation(state.escalate, true);
-      return;
     }
 
     if (state.prompt) {
@@ -2358,99 +2241,12 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     location.key,
     location.state,
     send,
-    triggerDiscordEscalation,
     resetChatLocal,
     clearNavState,
   ]);
 
-  const handleSelectOption = useCallback(
-    (option: ChatOption, resolvedIntent: ResolvedChipIntent) => {
-      const prompt = typeof option === "string" ? option : option.prompt || option.label;
-      if (resolvedIntent === "other") {
-        threadComposerRef.current?.focus();
-      } else if (resolvedIntent === "escalate") {
-        const lastUserMsg = [...messagesRef.current]
-          .reverse()
-          .find((m) => m.role === "user");
-        const issueSummary = resolveEscalationPrompt(option, lastUserMsg?.content);
-        void triggerDiscordEscalation(issueSummary);
-      } else {
-        void send(prompt);
-      }
-    },
-    [send, triggerDiscordEscalation],
-  );
-
-  const handleWidgetActionPrompt = useCallback(
-    (prompt: string) => {
-      void send(prompt);
-    },
-    [send],
-  );
-
-  const handleWidgetEscalate = useCallback(
-    (summary: string) => {
-      void triggerDiscordEscalation(summary);
-    },
-    [triggerDiscordEscalation],
-  );
-
-  const handleRetryMessage = useCallback(
-    (message: ChatMessage) => {
-      if (isBusy()) return;
-      if (message.retryEscalation != null) {
-        void triggerDiscordEscalation(
-          message.retryEscalation.summary,
-          Boolean(message.retryEscalation.forceNew),
-          message.id,
-        );
-        return;
-      }
-      if (message.retryPayload) {
-        const rp = message.retryPayload;
-        void send(rp.text, rp.stream, rp.options, {
-          retryMessageId: message.id,
-          imagePreviewUrl: rp.imagePreviewUrl,
-        });
-      }
-    },
-    [isBusy, send, triggerDiscordEscalation],
-  );
-
-  const openHistory = useCallback(() => {
-    setHasOpenedHistory(true);
-    setShowHistory(true);
-  }, []);
-
-  const openReportSheet = useCallback(() => {
-    setHasOpenedReportSheet(true);
-    setShowReportSheet(true);
-  }, []);
-
-  const closeReportSheet = useCallback(() => {
-    setShowReportSheet(false);
-  }, []);
-
-  const reportInitialSummary = useMemo(() => {
-    if (conversationId == null) return "";
-    const lastUserMsg = [...messages].reverse().find((m) => m.role === "user");
-    return lastUserMsg?.content.trim() ?? "";
-  }, [conversationId, messages]);
-
   const handleReportSubmitted = useCallback(
     (result: ReportIssueResult) => {
-      setShowReportSheet(false);
-      const message =
-        result.message ||
-        (discordConfigured
-          ? t("triage.discordSuccess", { owner: ownerName })
-          : t("triage.reportSuccess", { owner: ownerName }));
-      setToast({
-        id: `report-${Date.now()}`,
-        type: "success",
-        title: t("triage.reportSentTitle"),
-        message,
-      });
       if (
         conversationIdRef.current != null &&
         result.conversation_id === conversationIdRef.current &&
@@ -2469,8 +2265,86 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         void loadHistory();
       }
     },
-    [discordConfigured, loadHistory, ownerName, t],
+    [loadHistory],
   );
+
+  const openChatReportSheet = useCallback(
+    (summaryOverride?: string) => {
+      let initialSummary = summaryOverride;
+      if (initialSummary === undefined) {
+        if (conversationIdRef.current != null) {
+          const lastUserMsg = [...messagesRef.current]
+            .reverse()
+            .find((m) => m.role === "user");
+          initialSummary = lastUserMsg?.content.trim() ?? "";
+        } else {
+          initialSummary = "";
+        }
+      }
+      openReportIssue({
+        initialSummary,
+        conversationId: conversationIdRef.current,
+        fallbackSession: activeSessionRef.current,
+        onSubmitted: handleReportSubmitted,
+      });
+    },
+    [handleReportSubmitted, openReportIssue],
+  );
+
+  const handleSelectOption = useCallback(
+    (option: ChatOption, resolvedIntent: ResolvedChipIntent) => {
+      const prompt = typeof option === "string" ? option : option.prompt || option.label;
+      if (resolvedIntent === "other") {
+        threadComposerRef.current?.focus();
+      } else if (resolvedIntent === "escalate") {
+        const lastUserMsg = [...messagesRef.current]
+          .reverse()
+          .find((m) => m.role === "user");
+        const issueSummary = resolveEscalationPrompt(option, lastUserMsg?.content);
+        openChatReportSheet(issueSummary);
+      } else {
+        void send(prompt);
+      }
+    },
+    [openChatReportSheet, send],
+  );
+
+  const handleWidgetActionPrompt = useCallback(
+    (prompt: string) => {
+      void send(prompt);
+    },
+    [send],
+  );
+
+  const handleWidgetEscalate = useCallback(
+    (summary: string) => {
+      openChatReportSheet(summary);
+    },
+    [openChatReportSheet],
+  );
+
+  const handleRetryMessage = useCallback(
+    (message: ChatMessage) => {
+      if (isBusy()) return;
+      if (message.retryPayload) {
+        const rp = message.retryPayload;
+        void send(rp.text, rp.stream, rp.options, {
+          retryMessageId: message.id,
+          imagePreviewUrl: rp.imagePreviewUrl,
+        });
+      }
+    },
+    [isBusy, send],
+  );
+
+  const openHistory = useCallback(() => {
+    setHasOpenedHistory(true);
+    setShowHistory(true);
+  }, []);
+
+  const openReportSheet = useCallback(() => {
+    openChatReportSheet();
+  }, [openChatReportSheet]);
   const closeHistory = useCallback(() => setShowHistory(false), []);
   const handleAttachImageClick = useCallback(() => {
     fileInputRef.current?.click();
@@ -2622,22 +2496,6 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
             onNewChat={startNewChat}
             onOpenConversation={openConversation}
             onRemoveConversation={removeConversation}
-          />
-        </Suspense>
-      )}
-
-      {hasOpenedReportSheet && (
-        <Suspense fallback={null}>
-          <ReportIssueSheet
-            open={showReportSheet}
-            onClose={closeReportSheet}
-            onSubmitted={handleReportSubmitted}
-            username={user?.username || ""}
-            ownerName={ownerName}
-            discordConfigured={discordConfigured}
-            conversationId={conversationId}
-            initialSummary={reportInitialSummary}
-            fallbackSession={activeSession}
           />
         </Suspense>
       )}
@@ -3742,10 +3600,7 @@ export const MessageBubble = memo(function MessageBubble({
   const hasPendingConfirmation = confirmations.some(
     (c) => c.state === "pending" || c.state === "sending",
   );
-  const canRetry = Boolean(
-    message.error &&
-      (message.retryPayload || message.retryEscalation != null),
-  );
+  const canRetry = Boolean(message.error && message.retryPayload);
   const showCopy = Boolean(cleanContent) && !revealing;
   const thinkingLabel = message.isThinking
     ? t("chat.thinking", { defaultValue: "Thinking…" })

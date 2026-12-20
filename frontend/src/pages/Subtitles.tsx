@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 
@@ -35,6 +35,7 @@ import {
 import { AnimatedProgress, StaggerItem } from "../components/Motion";
 import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
+import { useReportIssue } from "../components/Layout";
 import { BarButton, NavBar } from "../components/NavBar";
 import { NotifyPrompt } from "../components/Notifications";
 import { Poster } from "../components/Poster";
@@ -218,12 +219,7 @@ export default function SubtitlesPage() {
   const [cancelTarget, setCancelTarget] = useState<SubtitleRequestItem | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
-
-  const [discordTarget, setDiscordTarget] = useState<SubtitleRequestItem | null>(null);
-  const [discordMessage, setDiscordMessage] = useState("");
-  const discordMessageId = useId();
-  const [discordSending, setDiscordSending] = useState(false);
-  const [discordError, setDiscordError] = useState<string | null>(null);
+  const { openReportIssue } = useReportIssue();
 
   const searchSeqRef = useRef(0);
   const lookupSeqRef = useRef(0);
@@ -628,37 +624,30 @@ export default function SubtitlesPage() {
     }
   };
 
-  const openDiscordModal = useCallback((req: SubtitleRequestItem) => {
-    setDiscordTarget(req);
-    setDiscordMessage("");
-    setDiscordError(null);
-  }, []);
-
-  const sendDiscordMessage = async () => {
-    if (!discordTarget) return;
-    const trimmed = discordMessage.trim();
-    if (!trimmed) {
-      setDiscordError(t("subtitles.discordMessageRequired"));
-      return;
-    }
-    setDiscordSending(true);
-    setDiscordError(null);
-    try {
-      const res = await api.escalateSubtitleRequest(discordTarget.id, trimmed);
-      setToast({
-        id: `sub-discord-${Date.now()}`,
-        type: "success",
-        title: t("subtitles.discordSentTitle"),
-        message: res.message,
+  const openDiscordModal = useCallback(
+    (req: SubtitleRequestItem) => {
+      openReportIssue({
+        initialSummary: "",
+        description: t("subtitles.discordSubtitle", { title: req.title, owner }),
+        placeholder: t("subtitles.discordPlaceholder"),
+        successToastTitle: t("subtitles.discordSentTitle"),
+        context: {
+          title: req.title,
+          badge: <StateBadge state={req.status} group="status" />,
+          error: req.error,
+        },
+        onSubmit: async (summary) => {
+          const res = await api.escalateSubtitleRequest(req.id, summary);
+          return {
+            ok: res.ok,
+            message: res.message,
+            conversation_id: null,
+          };
+        },
       });
-      setDiscordTarget(null);
-      setDiscordMessage("");
-    } catch (err) {
-      setDiscordError(refusalMessage(err, t("subtitles.discordFailedToast")));
-    } finally {
-      setDiscordSending(false);
-    }
-  };
+    },
+    [openReportIssue, owner, t],
+  );
 
   const askAi = useCallback(
     (req: SubtitleRequestItem) => {
@@ -1372,96 +1361,6 @@ export default function SubtitlesPage() {
         destructive
         error={cancelError}
       />
-
-      <Sheet
-        open={discordTarget !== null}
-        onClose={() => {
-          if (!discordSending) {
-            setDiscordTarget(null);
-            setDiscordError(null);
-          }
-        }}
-        title={
-          discordConfigured
-            ? t("subtitles.discordTitle")
-            : t("subtitles.reportTitle", { owner })
-        }
-        footer={
-          <div className="flex flex-col gap-2 sm:flex-row-reverse">
-            <button
-              type="button"
-              disabled={discordSending || !discordMessage.trim()}
-              onClick={() => void sendDiscordMessage()}
-              className="btn btn-lg btn-filled w-full sm:w-auto"
-            >
-              {discordSending ? (
-                <>
-                  <Spinner className="h-[18px] w-[18px]" />
-                  <span>{t("subtitles.discordSending")}</span>
-                </>
-              ) : discordConfigured ? (
-                <>
-                  <DiscordIcon className="h-[18px] w-[18px]" />
-                  <span>{t("subtitles.discordSend")}</span>
-                </>
-              ) : (
-                <>
-                  <SendIcon className="h-[18px] w-[18px]" />
-                  <span>{t("subtitles.reportSend")}</span>
-                </>
-              )}
-            </button>
-            <button
-              type="button"
-              disabled={discordSending}
-              onClick={() => setDiscordTarget(null)}
-              className="btn btn-lg btn-gray w-full sm:w-auto"
-            >
-              {t("common.close")}
-            </button>
-          </div>
-        }
-      >
-        {discordTarget && (
-          <div className="space-y-4">
-            <p className="text-subhead text-label-2">
-              {t("subtitles.discordSubtitle", { title: discordTarget.title, owner })}
-            </p>
-            <div className="rounded-[12px] bg-fill px-3.5 py-2.5 text-footnote text-label-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-semibold text-label">{discordTarget.title}</span>
-                <StateBadge state={discordTarget.status} group="status" />
-              </div>
-              {discordTarget.error && (
-                <p className="mt-1.5 text-danger">{discordTarget.error}</p>
-              )}
-            </div>
-            <div className="space-y-1.5">
-              <label
-                htmlFor={discordMessageId}
-                className="block text-footnote font-medium text-label-2"
-              >
-                {t("subtitles.discordMessageLabel")}
-              </label>
-              <textarea
-                id={discordMessageId}
-                value={discordMessage}
-                onChange={(e) => setDiscordMessage(e.target.value)}
-                placeholder={t("subtitles.discordPlaceholder")}
-                maxLength={2000}
-                rows={4}
-                className="w-full resize-none rounded-[14px] bg-fill px-3.5 py-3 text-body text-label placeholder:text-label-3 ring-1 ring-inset ring-control-border focus:outline-none focus:ring-2 focus:ring-focus-ring"
-              />
-            </div>
-            {discordError && (
-              <div role="alert" className="flex items-start gap-2.5 rounded-[14px] bg-danger/[0.1] px-3.5 py-3 text-subhead text-label">
-                <AlertIcon className="mt-0.5 h-[18px] w-[18px] shrink-0 text-danger" />
-                <span>{discordError}</span>
-              </div>
-            )}
-          </div>
-        )}
-      </Sheet>
 
       <Toast toast={toast} onClose={() => setToast(null)} />
     </div>

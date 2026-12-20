@@ -119,7 +119,9 @@ test("All 13 error and loading banners across 8 files expose role=alert or role=
   assert.match(errorBoundary, /role="alert"/);
 
   const subtitles = readSrc("pages/Subtitles.tsx");
-  assert.equal((subtitles.match(/role="alert"/g) ?? []).length >= 3, true, "Subtitles.tsx needs role=alert on notConfigured, searchError, and discordError");
+  assert.equal((subtitles.match(/role="alert"/g) ?? []).length >= 2, true, "Subtitles.tsx needs role=alert on notConfigured and searchError");
+  const reportSheet = readSrc("components/ReportIssueSheet.tsx");
+  assert.match(reportSheet, /role="alert"/, "ReportIssueSheet.tsx needs role=alert on inline submission error");
   const inlineErr = readSrc("components/InlineErrorBanner.tsx");
   assert.match(inlineErr, /role="alert"/);
 
