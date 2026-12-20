@@ -6,6 +6,7 @@ import {
   api,
   ApiError,
   NetworkError,
+  RequestTimeoutError,
   type ChatWidget,
   type QuotaMeter,
   type StuckReason,
@@ -29,6 +30,7 @@ import {
   resolvePlaybackReasons,
 } from "../utils/widgetI18n";
 import {
+  filterDegradedForMaintenance,
   localizeDownloadState,
   localizeTrackLabel,
 } from "../utils/statusMappers";
@@ -508,6 +510,8 @@ function QuotaWatchlistWidget({
       let msg = t("chat.widgets.removeFailed", { title: item.title });
       if (err instanceof ApiError && err.errorCode) {
         msg = t(`requests.errors.${err.errorCode}`, { defaultValue: msg });
+      } else if (err instanceof RequestTimeoutError) {
+        msg = t("common.requestTimeout");
       } else if (err instanceof NetworkError) {
         msg = t("common.offline");
       }
@@ -572,17 +576,25 @@ function QuotaWatchlistWidget({
             const isRemoving = Boolean(removingKeys[itemKey]);
             const isRemoved = Boolean(removedKeys[itemKey]);
             const errMsg = errorMap[itemKey];
+            const normalizedStatus = (item.status || "").trim().toLowerCase();
             const isHeldStatus =
-              item.status === "pending_approval" ||
-              item.status === "held" ||
-              item.status === "quota_exceeded" ||
-              item.status === "watchlist_cap";
+              normalizedStatus === "pending_approval" ||
+              normalizedStatus === "held" ||
+              normalizedStatus === "quota_exceeded" ||
+              normalizedStatus === "watchlist_cap";
+            const isStuckStatus = normalizedStatus === "stuck";
+            const resolvedStatus =
+              !isHeldStatus &&
+              !isStuckStatus &&
+              (item.on_server || normalizedStatus === "completed")
+                ? "available"
+                : normalizedStatus || "watchlisted";
             const statusTone =
-              isHeldStatus || item.status === "stuck"
+              isHeldStatus || isStuckStatus
                 ? "tag-amber"
-                : item.on_server || item.status === "available"
+                : resolvedStatus === "available"
                   ? "tag-green"
-                  : item.status === "downloading"
+                  : resolvedStatus === "downloading"
                     ? "tag-orange"
                     : "tag-gray";
 
@@ -617,8 +629,8 @@ function QuotaWatchlistWidget({
                           </span>
                         ) : (
                           <span className={`tag tag-wrap ${statusTone}`}>
-                            {t(`chat.widgets.itemStatus.${item.status}`, {
-                              defaultValue: item.status,
+                            {t(`chat.widgets.itemStatus.${resolvedStatus}`, {
+                              defaultValue: t("chat.widgets.itemStatus.watchlisted"),
                             })}
                           </span>
                         )}
@@ -1336,10 +1348,13 @@ function AdminHealthWidget({ widget }: { widget: AdminHealthData }) {
   const radarrWarnings = widget.arr_health?.radarr ?? [];
   const sonarrWarnings = widget.arr_health?.sonarr ?? [];
   const counts = widget.counts;
-  const degradedMap: Record<string, string> = {
-    ...(widget.arr_health?.degraded ?? {}),
-    ...(widget.degraded ?? {}),
-  };
+  const degradedMap = filterDegradedForMaintenance(
+    {
+      ...(widget.arr_health?.degraded ?? {}),
+      ...(widget.degraded ?? {}),
+    },
+    widget.services,
+  );
   const degradedKeys = Object.keys(degradedMap);
   const degradedNames = degradedKeys
     .map((k) => (k.toLowerCase() === "qbittorrent" ? "qBittorrent" : k.charAt(0).toUpperCase() + k.slice(1)))

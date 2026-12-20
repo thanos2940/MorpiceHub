@@ -22,10 +22,9 @@ import {
   type DownloadTelemetry,
   type GetRequestOptions,
   type IntegrationDiagnostic,
-  type PlaybackSession,
+  type PlexLibrariesResponse,
   type PlexLibrarySection,
   type QuotaMeter,
-  type ServerLoad,
   type SharedMutationItem,
 } from "../api";
 import {
@@ -69,6 +68,7 @@ import { usePolling } from "../hooks/usePolling";
 import {
   formatMutationTitle,
   resolveAdminError,
+  resolvePlexLibrariesError,
   resolveProbeError,
   type ResolvedAdminError,
 } from "../utils/adminLocalization";
@@ -80,6 +80,7 @@ import {
 } from "../utils/media";
 import {
   formatIntegrationName,
+  isCompositeDegradedKeyInMaintenance,
   localizeDownloadState,
   resolveArrServiceState,
   resolveTelemetryState,
@@ -291,29 +292,19 @@ export function resolveAdminErrorMessage(
   return resolveAdminError(err, t, fallback).message;
 }
 
+export function shouldAutoRouteToApprovals(
+  overview: Pick<AdminOverview, "open_escalations" | "pending_approvals"> | null | undefined,
+): boolean {
+  if (!overview) return false;
+  return (overview.open_escalations ?? 0) === 0 && (overview.pending_approvals ?? 0) > 0;
+}
+
 export default function AdminPage() {
   const { t, i18n } = useTranslation();
   const getStuckCopy = useStuckCopy();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
-
-  const initialTabParam = searchParams.get("tab") as Tab | null;
-  const [tab, setTab] = useState<Tab>(
-    initialTabParam && VALID_TABS.includes(initialTabParam) ? initialTabParam : "escalations",
-  );
-
-  useEffect(() => {
-    const param = searchParams.get("tab") as Tab | null;
-    if (param && VALID_TABS.includes(param) && param !== tab) {
-      setTab(param);
-    }
-  }, [searchParams, tab]);
-
-  const selectTab = (next: Tab) => {
-    setTab(next);
-    setSearchParams({ tab: next }, { replace: true });
-  };
 
   const [initialCache] = useState(() => ({
     overview: peekApiCache<AdminOverview>("/admin/overview"),
@@ -325,14 +316,56 @@ export default function AdminPage() {
     mutations: peekApiCache<{ mutations: SharedMutationItem[] }>("/admin/shared-mutations"),
     requests: peekApiCache<{ requests: AdminRequest[] }>("/admin/requests"),
     users: peekApiCache<{ users: AdminUser[] }>("/admin/users"),
-    libraries: peekApiCache<{
-      libraries: PlexLibrarySection[];
-      email_configured: boolean;
-    }>("/admin/plex/libraries"),
+    libraries: peekApiCache<PlexLibrariesResponse>("/admin/plex/libraries"),
     integrations: peekApiCache<Record<string, IntegrationDiagnostic>>("/status/integrations"),
   }));
 
+  const initialTabParam = searchParams.get("tab") as Tab | null;
+  const hasExplicitInitialTab = Boolean(initialTabParam && VALID_TABS.includes(initialTabParam));
+  const autoRoutedRef = useRef(hasExplicitInitialTab);
+  const userPickedTabRef = useRef(false);
+
+  const [tab, setTab] = useState<Tab>(() => {
+    if (initialTabParam && VALID_TABS.includes(initialTabParam)) {
+      return initialTabParam;
+    }
+    return shouldAutoRouteToApprovals(initialCache.overview) ? "approvals" : "escalations";
+  });
+
+  useEffect(() => {
+    const param = searchParams.get("tab") as Tab | null;
+    if (param && VALID_TABS.includes(param)) {
+      autoRoutedRef.current = true;
+      if (param !== tab) {
+        setTab(param);
+      }
+    }
+  }, [searchParams, tab]);
+
+  const selectTab = (next: Tab) => {
+    userPickedTabRef.current = true;
+    autoRoutedRef.current = true;
+    setTab(next);
+    setSearchParams({ tab: next }, { replace: true });
+  };
+
   const [overview, setOverview] = useState<AdminOverview | null>(() => initialCache.overview ?? null);
+
+  useEffect(() => {
+    if (!overview || autoRoutedRef.current || userPickedTabRef.current) return;
+    autoRoutedRef.current = true;
+    if (shouldAutoRouteToApprovals(overview)) {
+      setTab("approvals");
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.set("tab", "approvals");
+          return next;
+        },
+        { replace: true },
+      );
+    }
+  }, [overview, setSearchParams]);
   const [escalations, setEscalations] = useState<AdminEscalation[]>(
     () => initialCache.escalations?.escalations ?? [],
   );
@@ -348,11 +381,9 @@ export default function AdminPage() {
   const [downloads, setDownloads] = useState<DownloadTelemetry | null>(
     () => initialCache.downloads ?? null,
   );
-  const [sessionsData, setSessionsData] = useState<{
-    available: boolean;
-    sessions: PlaybackSession[];
-    server_load: ServerLoad | null;
-  } | null>(() => initialCache.sessions ?? null);
+  const [sessionsData, setSessionsData] = useState<AdminSessionsResponse | null>(
+    () => initialCache.sessions ?? null,
+  );
 
   const [quotas, setQuotas] = useState<AdminQuotaUser[]>(() => initialCache.quotas?.users ?? []);
   const [quotasConfigured, setQuotasConfigured] = useState(
@@ -417,7 +448,34 @@ export default function AdminPage() {
       ),
   );
   const [emailConfigured, setEmailConfigured] = useState(
-    () => initialCache.libraries?.email_configured ?? true,
+    () => initialCache.libraries?.email_configured ?? false,
+  );
+  const [librariesError, setLibrariesError] = useState<ResolvedAdminError | null>(() =>
+    initialCache.libraries?.libraries_error
+      ? resolvePlexLibrariesError(initialCache.libraries.libraries_error, t)
+      : null,
+  );
+  const [retryingLibraries, setRetryingLibraries] = useState(false);
+  const librariesReqIdRef = useRef(0);
+
+  const applyLibrariesResponse = useCallback(
+    (res: PlexLibrariesResponse) => {
+      setLibraries(res.libraries);
+      setEmailConfigured(res.email_configured);
+      setLibrariesError(
+        res.libraries_error ? resolvePlexLibrariesError(res.libraries_error, t) : null,
+      );
+      setSelectedLibs((prev) =>
+        prev.size > 0
+          ? prev
+          : new Set(
+              res.libraries
+                .filter((lib) => lib.default_selected)
+                .map((lib) => lib.id),
+            ),
+      );
+    },
+    [t],
   );
 
   useEffect(() => {
@@ -526,6 +584,7 @@ export default function AdminPage() {
           if (isStale()) return;
           setRequests(r.requests);
         } else if (targetTab === "users") {
+          const libReqId = ++librariesReqIdRef.current;
           const [uRes, lRes] = await Promise.allSettled([
             api.adminUsers(opts),
             api.plexLibraries(opts),
@@ -536,18 +595,14 @@ export default function AdminPage() {
           } else {
             throw uRes.reason;
           }
-          if (lRes.status === "fulfilled") {
-            setLibraries(lRes.value.libraries);
-            setEmailConfigured(lRes.value.email_configured);
-            setSelectedLibs((prev) =>
-              prev.size > 0
-                ? prev
-                : new Set(
-                    lRes.value.libraries
-                      .filter((lib) => lib.default_selected)
-                      .map((lib) => lib.id),
-                  ),
-            );
+          if (libReqId === librariesReqIdRef.current) {
+            if (lRes.status === "fulfilled") {
+              applyLibrariesResponse(lRes.value);
+            } else if (!isAbortError(lRes.reason)) {
+              setLibrariesError(
+                resolveAdminError(lRes.reason, t, t("admin.errors.plex_libraries_failed")),
+              );
+            }
           }
         } else if (targetTab === "integrations") {
           const i = await api.integrations(force, {
@@ -590,7 +645,7 @@ export default function AdminPage() {
         }
       }
     },
-    [t],
+    [applyLibrariesResponse, t],
   );
 
   const downloadsDegradedServices = Object.keys(downloads?.degraded ?? {})
@@ -687,7 +742,7 @@ export default function AdminPage() {
       const fresh = await api.integrations(true);
       setIntegrations(fresh);
       setLoadedTabs((prev) => new Set([...prev, "integrations"]));
-      void loadOverview();
+      void loadOverview(true);
     } catch (err) {
       const resolved = resolveAdminError(err, t, t("admin.loadError"));
       setToast({
@@ -808,21 +863,25 @@ export default function AdminPage() {
           message: t("admin.integrationDiag.breakerResetClosed", { service: label }),
         });
       } else {
+        const probeErr = resolveProbeError(res.status, t);
         setToast({
           id: `int-reset-fail-${service}-${Date.now()}`,
           type: "error",
           title: t("admin.integrationDiag.breakerResetUnreachable", { service: label }),
-          message: res.status.error ?? t("admin.unreachable"),
+          message: probeErr.message,
+          diagnostic: probeErr.diagnostic,
         });
       }
       void loadOverview();
     } catch (err) {
       const label = formatIntegrationName(service);
+      const resolved = resolveAdminError(err, t, t("admin.loadError"));
       setToast({
         id: `int-reset-err-${service}-${Date.now()}`,
         type: "error",
         title: t("admin.integrationDiag.breakerResetError", { service: label }),
-        message: resolveAdminErrorMessage(err, t, t("admin.loadError")),
+        message: resolved.message,
+        diagnostic: resolved.diagnostic,
       });
     } finally {
       setResettingBreaker(null);
@@ -1064,6 +1123,23 @@ export default function AdminPage() {
     });
   }, []);
 
+  const handleRetryLibraries = useCallback(async () => {
+    const libReqId = ++librariesReqIdRef.current;
+    setRetryingLibraries(true);
+    try {
+      const res = await api.plexLibraries({ force: true });
+      if (libReqId !== librariesReqIdRef.current) return;
+      applyLibrariesResponse(res);
+    } catch (err) {
+      if (isAbortError(err) || libReqId !== librariesReqIdRef.current) return;
+      setLibrariesError(resolveAdminError(err, t, t("admin.errors.plex_libraries_failed")));
+    } finally {
+      if (libReqId === librariesReqIdRef.current) {
+        setRetryingLibraries(false);
+      }
+    }
+  }, [applyLibrariesResponse, t]);
+
   const { openEscalationsCount, resolvedEscalationsCount } = useMemo(() => {
     let open = 0;
     let resolved = 0;
@@ -1096,7 +1172,9 @@ export default function AdminPage() {
     const degradedMap = overview
       ? Object.fromEntries(
           Object.entries(overview.degraded ?? {}).filter(
-            ([key]) => !overview.services?.[key]?.maintenance,
+            ([key]) =>
+              !overview.services?.[key]?.maintenance &&
+              !isCompositeDegradedKeyInMaintenance(key, overview.services),
           ),
         )
       : {};
@@ -1341,7 +1419,7 @@ export default function AdminPage() {
           </div>
         )}
 
-        {degradedKeys.length > 0 && (
+        {degradedKeys.length > 0 && tab !== "integrations" && (
           <div
             role="status"
             className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-warning/30 bg-warning/[0.11] px-3.5 py-2.5 text-footnote text-warning"
@@ -1355,7 +1433,7 @@ export default function AdminPage() {
             <button
               type="button"
               onClick={() => selectTab("integrations")}
-              className="hit-44 shrink-0 rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-colors hover:bg-warning/30"
+              className="hit-44 shrink-0 rounded-full bg-warning/15 px-2.5 py-1 text-caption font-semibold text-warning transition-colors hover:bg-warning/25"
             >
               {t("admin.degradedBannerAction")}
             </button>
@@ -1507,7 +1585,15 @@ export default function AdminPage() {
                     </p>
                   </div>
                 )}
-                {downloads && !downloads.available ? (
+                {downloads?.maintenance ? (
+                  <div
+                    role="status"
+                    className="flex items-start gap-3 rounded-card border border-warning/25 bg-warning/[0.08] px-4 py-4 text-subhead text-label"
+                  >
+                    <InfoIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+                    <p className="min-w-0 flex-1">{t("status.downloadsMaintenance")}</p>
+                  </div>
+                ) : downloads && !downloads.available ? (
                   <div
                     role="alert"
                     className="flex items-start gap-3 rounded-card border border-warning/25 bg-warning/[0.1] px-4 py-4 text-subhead text-label"
@@ -1633,7 +1719,9 @@ export default function AdminPage() {
             {tab === "streams" && (() => {
               const serverLoad = sessionsData?.server_load ?? null;
               const streamsUnreachable = Boolean(tabErrors.streams) && !sessionsData;
-              const telemetryState = resolveTelemetryState(serverLoad, streamsUnreachable);
+              const telemetryState = sessionsData?.maintenance
+                ? "maintenance"
+                : resolveTelemetryState(serverLoad, streamsUnreachable);
               const isMaintenance = telemetryState === "maintenance";
               const heroIsAlert =
                 !isMaintenance &&
@@ -1995,7 +2083,15 @@ export default function AdminPage() {
                       </Link>
                     </div>
 
-                    {!sessionsData?.available ? (
+                    {sessionsData?.maintenance ? (
+                      <EmptyState
+                        framed
+                        tone="amber"
+                        icon={<InfoIcon className="h-7 w-7" />}
+                        title={t("admin.ops.streamsMaintenanceTitle")}
+                        blurb={t("admin.ops.streamsMaintenanceBlurb")}
+                      />
+                    ) : !sessionsData?.available ? (
                       <EmptyState
                         framed
                         tone="amber"
@@ -2127,14 +2223,14 @@ export default function AdminPage() {
                       <button
                         type="button"
                         onClick={() => void loadTab("quotas", true)}
-                        className="hit-44 rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/30 active:scale-[0.98]"
+                        className="hit-44 rounded-full bg-warning/15 px-2.5 py-1 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/25 active:scale-[0.98]"
                       >
                         {t("common.retry")}
                       </button>
                       <button
                         type="button"
                         onClick={() => selectTab("integrations")}
-                        className="hit-44 rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/30 active:scale-[0.98]"
+                        className="hit-44 rounded-full bg-warning/15 px-2.5 py-1 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/25 active:scale-[0.98]"
                       >
                         {t("admin.degradedBannerAction")}
                       </button>
@@ -2340,9 +2436,12 @@ export default function AdminPage() {
                 <UserInviteForm
                   libraries={libraries}
                   selectedLibs={selectedLibs}
+                  librariesError={librariesError}
+                  retryingLibraries={retryingLibraries}
                   emailConfigured={emailConfigured}
                   lang={lang}
                   onToggleLibrary={toggleLibrary}
+                  onRetryLibraries={handleRetryLibraries}
                 />
 
                 <ul className="group-list">
@@ -2945,15 +3044,21 @@ const ApprovalCard = memo(function ApprovalCard({
 const UserInviteForm = memo(function UserInviteForm({
   libraries,
   selectedLibs,
+  librariesError,
+  retryingLibraries,
   emailConfigured,
   lang,
   onToggleLibrary,
+  onRetryLibraries,
 }: {
   libraries: PlexLibrarySection[];
   selectedLibs: Set<number>;
+  librariesError: ResolvedAdminError | null;
+  retryingLibraries: boolean;
   emailConfigured: boolean;
   lang: "el" | "en";
   onToggleLibrary: (id: number) => void;
+  onRetryLibraries: () => void;
 }) {
   const { t } = useTranslation();
   const [inviteIdentifier, setInviteIdentifier] = useState("");
@@ -3068,27 +3173,47 @@ const UserInviteForm = memo(function UserInviteForm({
           className="field"
         />
 
-        {libraries.length > 0 && (
+        {(libraries.length > 0 || librariesError) && (
           <div>
             <p className="mb-2 text-footnote font-medium text-label-2">
               {t("admin.invite.librariesLabel")}
             </p>
-            <div className="flex flex-wrap gap-2">
-              {libraries.map((lib) => {
-                const active = selectedLibs.has(lib.id);
-                return (
-                  <button
-                    key={lib.id}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => onToggleLibrary(lib.id)}
-                    className="pill"
-                  >
-                    {lib.title}
-                  </button>
-                );
-              })}
-            </div>
+            {librariesError && (
+              <div
+                role="alert"
+                className="flex items-center justify-between gap-2.5 rounded-[12px] border border-warning/25 bg-warning/[0.1] px-3 py-2"
+              >
+                <span className="min-w-0 break-words text-footnote text-warning">
+                  {librariesError.message}
+                </span>
+                <button
+                  type="button"
+                  disabled={retryingLibraries}
+                  onClick={onRetryLibraries}
+                  className="hit-44 inline-flex shrink-0 items-center justify-center rounded-[8px] border border-warning/45 px-2.5 py-1 text-caption font-medium text-warning transition-colors hover:bg-warning/15 disabled:pointer-events-none disabled:opacity-50"
+                >
+                  {retryingLibraries ? <Spinner className="h-3.5 w-3.5" /> : t("common.retry")}
+                </button>
+              </div>
+            )}
+            {libraries.length > 0 && (
+              <div className={`flex flex-wrap gap-2${librariesError ? " mt-2" : ""}`}>
+                {libraries.map((lib) => {
+                  const active = selectedLibs.has(lib.id);
+                  return (
+                    <button
+                      key={lib.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => onToggleLibrary(lib.id)}
+                      className="pill"
+                    >
+                      {lib.title}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 

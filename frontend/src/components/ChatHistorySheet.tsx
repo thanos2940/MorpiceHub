@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from "react";
+import { memo } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ComposeIcon, TrashIcon } from "./Icons";
@@ -10,8 +10,6 @@ export interface ChatHistoryItem {
   title: string;
   updated_at: string;
 }
-
-const SHEET_EXIT_MS = 300;
 
 function formatWhen(iso: string, lang: "el" | "en"): string {
   return new Date(iso).toLocaleDateString(lang === "el" ? "el-GR" : "en-US", {
@@ -42,25 +40,10 @@ export const ChatHistorySheet = memo(function ChatHistorySheet({
   onRemoveConversation: (id: number) => void;
 }) {
   const { t } = useTranslation();
-  // Keep children mounted only while open or during Sheet's 300 ms exit
-  // animation so closed sheets never run history.map or formatWhen.
-  const [keepContent, setKeepContent] = useState(open);
-
-  useEffect(() => {
-    if (open) {
-      setKeepContent(true);
-      return;
-    }
-    if (!keepContent) return;
-    const timer = window.setTimeout(() => setKeepContent(false), SHEET_EXIT_MS);
-    return () => window.clearTimeout(timer);
-  }, [open, keepContent]);
-
-  const showContent = open || keepContent;
 
   return (
     <Sheet open={open} onClose={onClose} title={t("chat.history")}>
-      {showContent ? (
+      {open ? (
         <>
           <div className="group-list">
             <button
