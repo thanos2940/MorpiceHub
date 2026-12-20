@@ -22,6 +22,7 @@ from app.agent.handlers import (
     _resolve_plex_url_from_hits,
     check_media,
     execute_contact_owner,
+    get_download_status,
     get_media_tracks,
     get_my_requests,
     search_guides,
@@ -68,9 +69,10 @@ def _make_ctx(
     pulsarr_user_id: str | None = "7",
     with_plex_token: bool = True,
     role: Role = Role.USER,
+    can_request: bool = True,
 ) -> ToolContext:
     user = User(
-        plex_uuid=f"uuid-{locale}-{pulsarr_user_id or 'unlinked'}",
+        plex_uuid=f"uuid-{locale}-{pulsarr_user_id or 'unlinked'}-{role.value}-{can_request}",
         plex_user_id="1001",
         username="nikos",
         tautulli_user_id="1001",
@@ -78,6 +80,7 @@ def _make_ctx(
         plex_token_encrypted=encrypt_token("plex-token-secret") if with_plex_token else None,
         locale=locale,
         role=role,
+        can_request=can_request,
     )
     db.add(user)
     db.commit()
@@ -818,3 +821,71 @@ async def test_execute_contact_owner_discord_and_admin_push_resilience(
     saved = db.exec(select(Escalation)).all()
     assert len(saved) == 1
     assert saved[0].summary == "Playback buffering on 4K stream"
+
+
+@pytest.mark.parametrize(
+    ("locale", "expected_request_label", "expected_new_label", "expected_owner_label"),
+    [
+        ("en", "Request Lost Film", "What's new on Plex", "Notify Thanos"),
+        ("el", "Αίτημα «Lost Film»", "Τι προστέθηκε πρόσφατα", "Ειδοποίησε τον Thanos"),
+    ],
+)
+async def test_check_media_restricted_user_omits_request_chip_and_hint(
+    db: Session,
+    locale: str,
+    expected_request_label: str,
+    expected_new_label: str,
+    expected_owner_label: str,
+):
+    ctx = _make_ctx(db, locale=locale, can_request=False)
+    res = await check_media(ctx, "Lost Film")
+    assert res["found"] is False
+    labels = [opt["label"] for opt in res["_options"]]
+    assert expected_request_label not in labels
+    assert labels == [expected_new_label, expected_owner_label]
+    assert "offer to request" not in res["note"].lower()
+    assert "Thanos" in res["note"]
+
+
+@pytest.mark.parametrize(
+    ("locale", "expected_check_label", "expected_requests_label"),
+    [
+        ("en", "Check Severance", "My requests"),
+        ("el", "Έλεγχος «Severance»", "Τα αιτήματά μου"),
+    ],
+)
+async def test_get_download_status_missing_query_gates_my_requests_chip(
+    db: Session,
+    monkeypatch,
+    locale: str,
+    expected_check_label: str,
+    expected_requests_label: str,
+):
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qbit.local:8080")
+
+    async def _empty_telemetry(_user):
+        return {
+            "available": True,
+            "downloads": [],
+            "degraded": [],
+            "total_download_speed": "0 B/s",
+            "has_live_speed": True,
+        }
+
+    monkeypatch.setattr(
+        "app.integrations.downloads.get_filtered_download_telemetry",
+        _empty_telemetry,
+    )
+    ctx = _make_ctx(db, locale=locale)
+
+    res_no_pulsarr = await get_download_status(ctx, query="Severance")
+    assert res_no_pulsarr["found"] is False
+    assert [opt["label"] for opt in res_no_pulsarr["_options"]] == [expected_check_label]
+
+    _enable_pulsarr(monkeypatch)
+    res_with_pulsarr = await get_download_status(ctx, query="Severance")
+    assert res_with_pulsarr["found"] is False
+    assert [opt["label"] for opt in res_with_pulsarr["_options"]] == [
+        expected_check_label,
+        expected_requests_label,
+    ]
