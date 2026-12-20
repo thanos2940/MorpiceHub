@@ -11,6 +11,28 @@ const SNAP_BACK_FALLBACK_MS = 500;
 const DISMISS_DISTANCE = 110;
 const DISMISS_VELOCITY = 0.55; // px per ms
 
+interface SheetSurfaceSnapshot {
+  title?: ReactNode;
+  children: ReactNode;
+  footer?: ReactNode;
+  closeLabel?: string;
+  hideClose: boolean;
+  role: "dialog" | "alertdialog";
+  ariaLabel?: string;
+  ariaLabelledBy?: string;
+  ariaDescribedBy?: string;
+}
+
+interface ConfirmSheetSnapshot {
+  title: string;
+  message?: ReactNode;
+  confirmLabel: string;
+  cancelLabel: string;
+  busy: boolean;
+  destructive: boolean;
+  error?: string | null;
+}
+
 /**
  * Bottom sheet on phones, centred card on wider screens.
  *
@@ -22,19 +44,7 @@ const DISMISS_VELOCITY = 0.55; // px per ms
  * The grabber and header can be dragged down to dismiss, with the release
  * judged on distance *or* flick speed, as on iOS. A short drag springs back.
  */
-export function Sheet({
-  open,
-  onClose,
-  title,
-  children,
-  footer,
-  closeLabel,
-  hideClose = false,
-  role = "dialog",
-  ariaLabel,
-  ariaLabelledBy,
-  ariaDescribedBy,
-}: {
+export function Sheet(props: {
   open: boolean;
   onClose: () => void;
   title?: ReactNode;
@@ -48,15 +58,32 @@ export function Sheet({
   ariaLabelledBy?: string;
   ariaDescribedBy?: string;
 }) {
+  const { open, onClose } = props;
   const { t } = useTranslation();
   const titleId = useId();
   const [mounted, setMounted] = useState(open);
-  const [closing, setClosing] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
+  const snapshotRef = useRef<SheetSurfaceSnapshot | null>(null);
   const drag = useRef<{ startY: number; lastY: number; lastT: number; velocity: number } | null>(
     null,
   );
   const snapBackCleanupRef = useRef<(() => void) | null>(null);
+
+  const liveSurface: SheetSurfaceSnapshot = {
+    title: props.title,
+    children: props.children,
+    footer: props.footer,
+    closeLabel: props.closeLabel,
+    hideClose: props.hideClose ?? false,
+    role: props.role ?? "dialog",
+    ariaLabel: props.ariaLabel,
+    ariaLabelledBy: props.ariaLabelledBy,
+    ariaDescribedBy: props.ariaDescribedBy,
+  };
+
+  if (open) {
+    snapshotRef.current = liveSurface;
+  }
 
   useEffect(() => {
     return () => {
@@ -65,29 +92,46 @@ export function Sheet({
     };
   }, []);
 
-  // Keep the sheet mounted through its exit animation.
+  // Keep the sheet mounted through its exit animation and clear latched nodes
+  // once unmounted so closed sheets do not retain React trees in memory.
   useEffect(() => {
     if (open) {
+      panelRef.current?.style.removeProperty("--sheet-drag");
       setMounted(true);
-      setClosing(false);
       return;
     }
-    setClosing(true);
+    if (!mounted) {
+      snapshotRef.current = null;
+      return;
+    }
     const timer = window.setTimeout(() => {
+      snapshotRef.current = null;
       setMounted(false);
-      setClosing(false);
     }, EXIT_MS);
     return () => window.clearTimeout(timer);
-  }, [open]);
+  }, [open, mounted]);
 
   useModalDialog({ open, onClose, panelRef });
 
   if ((!open && !mounted) || typeof document === "undefined") return null;
 
+  const closing = !open;
+  const {
+    title,
+    children,
+    footer,
+    closeLabel,
+    hideClose,
+    role,
+    ariaLabel,
+    ariaLabelledBy,
+    ariaDescribedBy,
+  } = open ? liveSurface : (snapshotRef.current ?? liveSurface);
+
   const isWide = () => window.matchMedia("(min-width: 640px)").matches;
 
   const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
-    if (isWide() || event.button !== 0) return;
+    if (closing || isWide() || event.button !== 0) return;
     if ((event.target as HTMLElement).closest("button, a, input")) return;
     const panel = panelRef.current;
     if (!panel) return;
@@ -168,10 +212,12 @@ export function Sheet({
   const resolvedLabel = resolvedLabelledBy ? undefined : (ariaLabel ?? t("common.dialog", { defaultValue: "Dialog" }));
 
   return createPortal(
-    <div className="fixed inset-0 z-[60] flex items-end justify-center sm:items-center sm:p-6">
+    <div
+      className={`fixed inset-0 z-[60] flex items-end justify-center sm:items-center sm:p-6 ${closing ? "pointer-events-none" : ""}`}
+    >
       <div
         aria-hidden="true"
-        onClick={onClose}
+        onClick={closing ? undefined : onClose}
         className={`absolute inset-0 bg-black/55 ${closing ? "animate-fade-out" : "animate-fade-in"}`}
       />
       <div
@@ -185,7 +231,7 @@ export function Sheet({
         className={[
           "sheet relative flex max-h-[calc(100dvh_-_var(--safe-top)_-_10px)] w-full flex-col overflow-hidden rounded-t-sheet bg-surface-solid shadow-[0_-10px_40px_rgb(0_0_0/0.5)] outline-none",
           "sm:max-h-[85dvh] sm:max-w-md sm:rounded-sheet sm:shadow-2xl",
-          closing ? "animate-sheet-out sm:animate-dialog-out" : "animate-sheet-in sm:animate-dialog-in",
+          closing ? "pointer-events-none animate-sheet-out sm:animate-dialog-out" : "animate-sheet-in sm:animate-dialog-in",
         ].join(" ")}
       >
         <div
@@ -208,7 +254,7 @@ export function Sheet({
               {!hideClose && (
                 <button
                   type="button"
-                  onClick={onClose}
+                  onClick={closing ? undefined : onClose}
                   aria-label={closeLabel ?? t("common.close")}
                   className="-mr-1 flex h-11 w-11 shrink-0 items-center justify-center rounded-full active:scale-90"
                 >
@@ -241,18 +287,7 @@ export function Sheet({
  * A yes/no question with consequences — cancelling a request, signing out.
  * The destructive choice is red and first; "keep" is the neutral way out.
  */
-export function ConfirmSheet({
-  open,
-  onClose,
-  title,
-  message,
-  confirmLabel,
-  cancelLabel,
-  onConfirm,
-  busy = false,
-  destructive = true,
-  error,
-}: {
+export function ConfirmSheet(props: {
   open: boolean;
   onClose: () => void;
   title: string;
@@ -264,8 +299,36 @@ export function ConfirmSheet({
   destructive?: boolean;
   error?: string | null;
 }) {
+  const { open, onClose, onConfirm } = props;
   const titleId = useId();
   const descId = useId();
+  const snapshotRef = useRef<ConfirmSheetSnapshot | null>(null);
+
+  const liveConfirm: ConfirmSheetSnapshot = {
+    title: props.title,
+    message: props.message,
+    confirmLabel: props.confirmLabel,
+    cancelLabel: props.cancelLabel,
+    busy: props.busy ?? false,
+    destructive: props.destructive ?? true,
+    error: props.error,
+  };
+
+  if (open) {
+    snapshotRef.current = liveConfirm;
+  }
+
+  useEffect(() => {
+    if (open || !snapshotRef.current) return;
+    const timer = window.setTimeout(() => {
+      snapshotRef.current = null;
+    }, EXIT_MS);
+    return () => window.clearTimeout(timer);
+  }, [open]);
+
+  const { title, message, confirmLabel, cancelLabel, busy, destructive, error } = open
+    ? liveConfirm
+    : (snapshotRef.current ?? liveConfirm);
 
   return (
     <Sheet
