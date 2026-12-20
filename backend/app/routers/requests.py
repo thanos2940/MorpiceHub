@@ -748,6 +748,14 @@ def _deduplicate_audit_rows(
     return deduped, all_audit_titles, all_audit_external_ids
 
 
+def _download_card_identity(dl: dict[str, Any]) -> tuple[str, str, int | None]:
+    """Derive ``(dl_name, dl_media_type, dl_season)`` consistently for download cards."""
+    dl_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or "Unknown"
+    dl_media_type = dl.get("media_type") or ("movie" if " - S" not in dl_name else "show")
+    dl_season = dl.get("season")
+    return dl_name, dl_media_type, dl_season
+
+
 def _synthetic_download_id(
     dl: dict[str, Any],
     *,
@@ -771,6 +779,17 @@ def _synthetic_download_id(
         f"{norm_title}|{media_part}|{season_part}".encode()
     ).hexdigest()[:12]
     return f"dl-synth-{digest}"
+
+
+def _synthetic_download_id_for_item(dl: dict[str, Any]) -> str:
+    """Compute the synthetic request card ID for a download telemetry item."""
+    dl_name, dl_media_type, dl_season = _download_card_identity(dl)
+    return _synthetic_download_id(
+        dl,
+        dl_name=dl_name,
+        dl_media_type=dl_media_type,
+        dl_season=dl_season,
+    )
 
 
 @router.get("/me")
@@ -1313,8 +1332,7 @@ async def get_my_requests(
 
         # Add active downloads that weren't in audit records
         for dl in download_index.remaining():
-            dl_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or "Unknown"
-            dl_media_type = dl.get("media_type") or ("movie" if " - S" not in dl_name else "show")
+            dl_name, dl_media_type, dl_season = _download_card_identity(dl)
             dl_lookup_title = dl.get("base_title") or _strip_episode_suffix(dl_name) or dl_name
             norm = _normalize_title(dl_name)
             norm_lookup = _normalize_title(dl_lookup_title)
@@ -1330,7 +1348,6 @@ async def get_my_requests(
             dl_year = dl.get("year")
             dl_tmdb_id = dl.get("tmdb_id")
             dl_tvdb_id = dl.get("tvdb_id")
-            dl_season = dl.get("season")
 
             monitored_val = availability.get_monitored(
                 title=dl_lookup_title,
@@ -2117,6 +2134,105 @@ async def cancel_request(
             "message_key": "requests.cancelSuccess",
             "message": "Request cancelled.",
         }
+
+    # If the request was a synthetic hashless download item (dl-synth-<digest>)
+    if request_id.startswith("dl-synth-"):
+        try:
+            dl_telemetry = await get_filtered_download_telemetry(
+                user, include_queue_records=True
+            )
+        except Exception as exc:
+            log.warning("Failed to fetch download telemetry for %s: %s", request_id, exc)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Failed to fetch download telemetry.",
+            ) from exc
+
+        user_dls = dl_telemetry.get("downloads", [])
+        matched_items = [
+            dl for dl in user_dls if _synthetic_download_id_for_item(dl) == request_id
+        ]
+        if not matched_items:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Download not found.",
+            )
+
+        cancelled_something = False
+        delete_failed = False
+        for dl in matched_items:
+            _dl_name, dl_media_type, _dl_season = _download_card_identity(dl)
+            media_kind = (dl_media_type or "").strip().lower()
+            client = (
+                radarr
+                if media_kind == "movie"
+                else sonarr
+                if media_kind in {"show", "series"}
+                else None
+            )
+            if client is None:
+                continue
+
+            item_cancelled = False
+            for record in dl.get("_arr_records") or []:
+                if not isinstance(record, dict):
+                    continue
+                queue_id = record.get("id")
+                if queue_id is None:
+                    continue
+                try:
+                    deleted = await _delete_arr_queue_item(client, queue_id, record)
+                    if deleted:
+                        item_cancelled = True
+                        cancelled_something = True
+                    else:
+                        delete_failed = True
+                        log.warning(
+                            "Failed to cancel %s queue item %s for %s",
+                            media_kind,
+                            queue_id,
+                            request_id,
+                        )
+                except Exception as exc:
+                    delete_failed = True
+                    log.warning(
+                        "Failed to cancel %s queue item %s for %s: %s",
+                        media_kind,
+                        queue_id,
+                        request_id,
+                        exc,
+                    )
+
+            if item_cancelled:
+                audit_title = (
+                    dl.get("base_title")
+                    or dl.get("clean_title")
+                    or dl.get("title")
+                    or dl.get("name")
+                    or ""
+                )
+                _cancel_matching_audits(session, user.id, audit_title)
+
+        if cancelled_something:
+            session.commit()
+            return {
+                "ok": True,
+                "id": request_id,
+                "status": "cancelled",
+                "message_key": "requests.cancelSuccess",
+                "message": "Request cancelled.",
+            }
+
+        if delete_failed:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Failed to delete download from queue.",
+            )
+
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Download not found.",
+        )
 
     # If the request was a direct download item (dl-<hash>)
     if request_id.startswith("dl-"):

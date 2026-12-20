@@ -544,6 +544,7 @@ async def get_filtered_download_telemetry(
     user: User,
     *,
     include_tags: bool = False,
+    include_queue_records: bool = False,
 ) -> dict[str, Any]:
     """Fetch download telemetry, filtered strictly to the caller's own requests.
 
@@ -852,6 +853,8 @@ async def get_filtered_download_telemetry(
                 item["season"] = next(iter(seasons))
         if include_tags:
             item["_tags"] = sorted(group["tags"])
+        if include_queue_records:
+            item["_arr_records"] = list(records)
         visible.append(_apply_health(item, health, is_admin=is_admin))
 
     visible.sort(key=_sort_key, reverse=True)
