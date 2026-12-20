@@ -225,8 +225,16 @@ test("Requests.tsx maps NetworkError and ApiError.errorCode in handleConfirmCanc
     /resolveRequestMutationError\(err,\s*t,\s*t\("requests\.failedToCancel"\)\)/,
   );
   assert.match(block, /setCancelError\(message\)/);
+  assert.match(block, /res\.partial_failure\s*\|\|\s*res\.warning/);
+  assert.match(block, /type:\s*"warning"/);
+  assert.match(block, /requests\.cancelPartialTitle/);
+  assert.match(block, /requests\.cancelPartialWarning/);
 
   const { en, el } = await server.ssrLoadModule("./src/i18n.ts");
+  for (const key of ["cancelPartialTitle", "cancelPartialWarning"]) {
+    assert.equal(typeof en.requests[key], "string", `Missing en.requests.${key}`);
+    assert.equal(typeof el.requests[key], "string", `Missing el.requests.${key}`);
+  }
   for (const code of ["plex_token_missing", "watchlist_remove_failed"]) {
     assert.equal(typeof en.requests.errors[code], "string", `Missing en.requests.errors.${code}`);
     assert.equal(typeof el.requests.errors[code], "string", `Missing el.requests.errors.${code}`);

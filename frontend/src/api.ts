@@ -1442,6 +1442,9 @@ export const api = {
       ok: boolean;
       id?: string;
       status: string;
+      partial_failure?: boolean;
+      warning?: string | null;
+      failed_services?: string[];
       message_key?: string | null;
       message?: string;
     }>(`/requests/${requestId}/cancel`, {

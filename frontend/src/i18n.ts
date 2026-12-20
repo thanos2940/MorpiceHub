@@ -1005,6 +1005,8 @@ export const en = {
     loadOlderFailed: "Couldn't load older requests. Tap to retry.",
     emptyFilteredHasMoreBlurb: "None of your currently loaded requests match this filter yet. Load older requests to check earlier history.",
     cancelSuccess: "Request cancelled.",
+    cancelPartialTitle: "Watchlist removed — cleanup incomplete",
+    cancelPartialWarning: "Removed from your Watchlist, but the active download could not be stopped automatically. Please retry or check it manually.",
     alreadyCancelled: "Already cancelled.",
     tabs: {
       all: "All",
@@ -2271,6 +2273,8 @@ export const el: typeof en = {
     loadOlderFailed: "Δεν φορτώθηκαν τα παλαιότερα αιτήματα. Πάτα για επανάληψη.",
     emptyFilteredHasMoreBlurb: "Κανένα από τα φορτωμένα αιτήματα δεν ταιριάζει σε αυτό το φίλτρο. Φόρτωσε παλαιότερα αιτήματα για να δεις το ιστορικό.",
     cancelSuccess: "Το αίτημα ακυρώθηκε.",
+    cancelPartialTitle: "Αφαιρέθηκε από τη Watchlist — ημιτελής ακύρωση",
+    cancelPartialWarning: "Αφαιρέθηκε από τη Watchlist σου, αλλά η ενεργή λήψη δεν μπόρεσε να σταματήσει αυτόματα. Δοκίμασε ξανά ή έλεγξέ την χειροκίνητα.",
     alreadyCancelled: "Έχει ήδη ακυρωθεί.",
     tabs: {
       all: "Όλα",

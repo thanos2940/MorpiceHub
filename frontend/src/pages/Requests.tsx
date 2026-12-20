@@ -1048,17 +1048,31 @@ export default function RequestsPage() {
     try {
       const res = await api.cancelRequest(itemToCancel.id);
       setItemToCancel(null);
-      setToast({
-        id: `cancel-${Date.now()}`,
-        type: "success",
-        title: resolveApiMessage(
-          res.message_key,
-          "requests.cancelSuccess",
-          t("requests.cancelSuccess"),
-          res.message,
-        ),
-        message: cancelledTitle,
-      });
+      if (res.partial_failure || res.warning) {
+        setToast({
+          id: `cancel-${Date.now()}`,
+          type: "warning",
+          title: t("requests.cancelPartialTitle"),
+          message: resolveApiMessage(
+            res.message_key,
+            "requests.cancelPartialWarning",
+            t("requests.cancelPartialWarning"),
+            res.warning || res.message,
+          ),
+        });
+      } else {
+        setToast({
+          id: `cancel-${Date.now()}`,
+          type: "success",
+          title: resolveApiMessage(
+            res.message_key,
+            "requests.cancelSuccess",
+            t("requests.cancelSuccess"),
+            res.message,
+          ),
+          message: cancelledTitle,
+        });
+      }
       void fetchMyRequests();
     } catch (err: unknown) {
       console.error("Cancel request failed:", err);

@@ -1736,3 +1736,300 @@ def test_cancel_dl_hash_uses_single_hash_lookup_for_403_and_404(
 
     assert unfiltered_spy.await_count == 0
     assert seen_params == [{"hashes": "otherhash123"}, {"hashes": "missinghash999"}]
+
+
+def test_cancel_wl_request_tears_down_radarr_and_cancels_matching_audits(
+    client: TestClient, linked_viewer: User, db: Session, stub_plex_discover, monkeypatch
+):
+    """Cancelling a healthy wl-* movie removes watchlist entry, deletes user-owned Radarr queue item, and cancels audits."""
+    delete_calls: list[tuple[int, bool, bool]] = []
+
+    async def fake_user_tags(username):
+        return {42} if username == linked_viewer.username else set()
+
+    async def fake_queue():
+        return [
+            {
+                "id": 701,
+                "downloadId": "hash-challengers-ok",
+                "title": "Challengers.2024.1080p",
+                "status": "downloading",
+                "movie": {"id": 10, "title": "Challengers", "tags": [42]},
+            }
+        ]
+
+    async def fake_delete(queue_id, remove_from_client=True, blocklist=False):
+        delete_calls.append((queue_id, remove_from_client, blocklist))
+        return True
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_user_tags)
+    monkeypatch.setattr(radarr, "get_queue", fake_queue)
+    monkeypatch.setattr(radarr, "delete_queue_item", fake_delete)
+
+    audit_by_ext = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Challengers",
+        external_id="rk-challengers",
+        backend="pulsarr",
+        result="submitted",
+    )
+    audit_by_title = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Challengers",
+        external_id=None,
+        backend="radarr",
+        result="submitted",
+    )
+    db.add(audit_by_ext)
+    db.add(audit_by_title)
+    db.commit()
+    db.refresh(audit_by_ext)
+    db.refresh(audit_by_title)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post("/api/requests/wl-rk-challengers/cancel")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["id"] == "wl-rk-challengers"
+    assert body["status"] == "cancelled"
+    assert body["partial_failure"] is False
+    assert body["warning"] is None
+    assert body["message_key"] == "requests.cancelSuccess"
+
+    assert ("remove", "rk-challengers", "user-token-abc") in stub_plex_discover
+    assert delete_calls == [(701, True, False)]
+
+    db.refresh(audit_by_ext)
+    db.refresh(audit_by_title)
+    assert audit_by_ext.result == "cancelled"
+    assert audit_by_title.result == "cancelled"
+
+
+def test_cancel_wl_request_stuck_sonarr_item_blocklists_on_delete(
+    client: TestClient, linked_viewer: User, stub_plex_discover, monkeypatch
+):
+    """Cancelling a stuck wl-* show deletes the Sonarr queue item with remove_from_client=True and blocklist=True."""
+    delete_calls: list[tuple[int, bool, bool]] = []
+
+    async def fake_watchlist(token, *, limit=50):
+        return [
+            {
+                "title": "Severance",
+                "year": 2022,
+                "media_type": "show",
+                "rating_key": "rk-severance",
+            }
+        ]
+
+    async def fake_user_tags(username):
+        return {11} if username == linked_viewer.username else set()
+
+    async def fake_queue():
+        return [
+            {
+                "id": 808,
+                "downloadId": "hash-sev-stuck",
+                "title": "Severance.S02E01.1080p",
+                "status": "warning",
+                "trackedDownloadStatus": "warning",
+                "trackedDownloadState": "importPending",
+                "statusMessages": [
+                    {"title": "Import failed", "messages": ["Not a preferred word or sample file"]}
+                ],
+                "series": {"id": 55, "title": "Severance", "tags": [11]},
+            }
+        ]
+
+    async def fake_delete(queue_id, remove_from_client=True, blocklist=False):
+        delete_calls.append((queue_id, remove_from_client, blocklist))
+        return True
+
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_user_tags)
+    monkeypatch.setattr(sonarr, "get_queue", fake_queue)
+    monkeypatch.setattr(sonarr, "delete_queue_item", fake_delete)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post("/api/requests/wl-rk-severance/cancel")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["partial_failure"] is False
+    assert delete_calls == [(808, True, True)]
+
+
+def test_cancel_wl_request_multi_user_isolation(
+    client: TestClient, linked_viewer: User, other_user: User, stub_plex_discover, monkeypatch
+):
+    """Cancelling a wl-* request never deletes Radarr, Sonarr, or qBittorrent downloads owned by another user."""
+    from app.integrations.qbittorrent import qbittorrent
+
+    radarr_deleted: list[int] = []
+    qb_deleted: list[str] = []
+
+    async def fake_user_tags(username):
+        return {42} if username == linked_viewer.username else {99}
+
+    async def fake_radarr_queue():
+        return [
+            {
+                "id": 901,
+                "downloadId": "hash-other-user",
+                "title": "Challengers.2024.1080p",
+                "movie": {"id": 10, "title": "Challengers", "tags": [99]},
+            }
+        ]
+
+    async def fake_radarr_delete(queue_id, remove_from_client=True, blocklist=False):
+        radarr_deleted.append(queue_id)
+        return True
+
+    async def fake_filtered_telemetry(u):
+        # Filtered telemetry for linked_viewer contains no torrents owned by other_user
+        assert u.id == linked_viewer.id
+        return {"available": True, "downloads": []}
+
+    async def fake_qb_delete(dl_hash, delete_files=True):
+        qb_deleted.append(dl_hash)
+        return True
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_user_tags)
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "delete_queue_item", fake_radarr_delete)
+    monkeypatch.setattr(type(qbittorrent), "configured", property(lambda self: True))
+    monkeypatch.setattr("app.routers.requests.get_filtered_download_telemetry", fake_filtered_telemetry)
+    monkeypatch.setattr(qbittorrent, "delete_torrent", fake_qb_delete)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post("/api/requests/wl-rk-challengers/cancel")
+    assert resp.status_code == 200
+    assert resp.json()["partial_failure"] is False
+    assert radarr_deleted == []
+    assert qb_deleted == []
+
+
+def test_cancel_wl_request_qbittorrent_fallback_and_audit_title_fallback(
+    client: TestClient, linked_viewer: User, db: Session, stub_plex_discover, monkeypatch
+):
+    """Falls back to RequestAudit title when watchlist omits item and deletes lingering user-owned qBittorrent torrent."""
+    from app.integrations.qbittorrent import qbittorrent
+
+    qb_deleted: list[tuple[str, bool]] = []
+
+    async def empty_watchlist(token, *, limit=50):
+        return []
+
+    async def fake_radarr_tags(_username):
+        return {42}
+
+    async def empty_radarr_queue():
+        return []
+
+    async def fake_filtered_telemetry(u):
+        assert u.id == linked_viewer.id
+        return {
+            "available": True,
+            "downloads": [
+                {
+                    "hash": "abc987hash",
+                    "name": "Dune.Part.Two.2024.1080p.WEB-DL",
+                    "clean_title": "Dune Part Two",
+                }
+            ],
+        }
+
+    async def fake_qb_delete(dl_hash, delete_files=True):
+        qb_deleted.append((dl_hash, delete_files))
+        return True
+
+    monkeypatch.setattr(plex_discover, "get_watchlist", empty_watchlist)
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+    monkeypatch.setattr(radarr, "get_queue", empty_radarr_queue)
+    monkeypatch.setattr(type(qbittorrent), "configured", property(lambda self: True))
+    monkeypatch.setattr("app.routers.requests.get_filtered_download_telemetry", fake_filtered_telemetry)
+    monkeypatch.setattr(qbittorrent, "delete_torrent", fake_qb_delete)
+
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Dune: Part Two",
+        external_id="rk-dune-missing",
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post("/api/requests/wl-rk-dune-missing/cancel")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["partial_failure"] is False
+    assert qb_deleted == [("abc987hash", True)]
+
+    db.refresh(audit)
+    assert audit.result == "cancelled"
+
+
+def test_cancel_wl_request_partial_failure_returns_warning_metadata(
+    client: TestClient, linked_viewer: User, db: Session, stub_plex_discover, monkeypatch
+):
+    """When Plex Watchlist removal succeeds but Radarr/qBittorrent fails, returns structured partial-failure metadata."""
+    from app.integrations.qbittorrent import qbittorrent
+
+    async def broken_radarr_queue():
+        raise IntegrationError("radarr", "Connection refused")
+
+    async def fake_radarr_tags(_username):
+        return {42}
+
+    async def broken_telemetry(_user):
+        return {
+            "available": False,
+            "downloads": [],
+            "degraded": {"qbittorrent": "Connection timed out"},
+        }
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+    monkeypatch.setattr(radarr, "get_queue", broken_radarr_queue)
+    monkeypatch.setattr(type(qbittorrent), "configured", property(lambda self: True))
+    monkeypatch.setattr("app.routers.requests.get_filtered_download_telemetry", broken_telemetry)
+
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Challengers",
+        external_id="rk-challengers",
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post("/api/requests/wl-rk-challengers/cancel")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["id"] == "wl-rk-challengers"
+    assert body["status"] == "cancelled"
+    assert body["partial_failure"] is True
+    assert isinstance(body["warning"], str) and body["warning"]
+    assert body["failed_services"] == ["radarr", "qbittorrent"]
+    assert body["message_key"] == "requests.cancelPartialWarning"
+    assert ("remove", "rk-challengers", "user-token-abc") in stub_plex_discover
+
+    db.refresh(audit)
+    assert audit.result == "cancelled"
+
