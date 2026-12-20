@@ -218,7 +218,7 @@ export interface UserRequestItem {
   tmdb_id?: number | null;
   tvdb_id?: number | null;
   has_file?: boolean | null;
-  status: "downloading" | "queued" | "completed" | "cancelled" | "stuck";
+  status: "downloading" | "importing" | "queued" | "completed" | "cancelled" | "stuck";
   progress: number;
   download_speed: string | null;
   eta: string | null;
@@ -513,7 +513,8 @@ function extractErrorCode(body: unknown): string | undefined {
 }
 
 /**
- * The request never reached the server: offline, DNS failure, or timed out.
+ * The request never reached the server: offline, DNS failure, or dropped
+ * transport connection.
  *
  * Kept distinct from `ApiError` because the two mean opposite things to the
  * caller. A 401 means "your session is gone, sign in again"; a dropped
@@ -524,6 +525,20 @@ export class NetworkError extends Error {
   constructor(message = "network_unavailable") {
     super(message);
     this.name = "NetworkError";
+  }
+}
+
+/**
+ * The request exceeded its local client timeout before the server replied.
+ *
+ * Kept distinct from `NetworkError` so a single slow integration call does not
+ * activate the global offline banner or trigger reconnect fan-out across
+ * mounted pollers and page loaders.
+ */
+export class RequestTimeoutError extends Error {
+  constructor(message = "request_timeout") {
+    super(message);
+    this.name = "RequestTimeoutError";
   }
 }
 
@@ -566,6 +581,32 @@ export interface GetRequestOptions {
    *   and propagate `signal` for abort cancellation. Fresh hits (`age < ttlMs`) still return cached data.
    */
   revalidate?: "background" | "await";
+}
+
+export interface ConversationDetailOptions extends GetRequestOptions {
+  /** Maximum number of messages to return (backend default 40, bounded 1..100). */
+  limit?: number;
+  /** Cursor message id; returns messages with id < beforeId. */
+  beforeId?: number;
+}
+
+export interface ConversationMessage {
+  id: number;
+  role: string;
+  content: string;
+  tools: { name: string }[];
+  widgets?: ChatWidget[];
+  options?: ChatOption[];
+  confirmations?: PersistedConfirmation[];
+  created_at: string;
+}
+
+export interface ConversationDetailResponse {
+  id: number;
+  title: string;
+  has_more: boolean;
+  next_before_id: number | null;
+  messages: ConversationMessage[];
 }
 
 interface CachePolicy {
@@ -645,11 +686,18 @@ const cacheListeners = new Map<string, Set<CacheListener>>();
 let cacheEpoch = 0;
 
 function getCachePolicy(path: string): CachePolicy | null {
+  const queryIndex = path.indexOf("?");
+  const pathname = queryIndex === -1 ? path : path.slice(0, queryIndex);
+  if (queryIndex !== -1) {
+    const params = new URLSearchParams(path.slice(queryIndex + 1));
+    if (params.getAll("force").includes("true")) return null;
+  }
   // Never cache authentication endpoints.
-  if (path.startsWith("/auth/")) return null;
-  if (path in EXACT_CACHE_POLICIES) return EXACT_CACHE_POLICIES[path];
-  if (path.startsWith("/requests/me?")) return LIVE;
-  if (path.startsWith("/guides")) return STATIC;
+  if (pathname.startsWith("/auth/")) return null;
+  if (Object.prototype.hasOwnProperty.call(EXACT_CACHE_POLICIES, pathname)) {
+    return EXACT_CACHE_POLICIES[pathname];
+  }
+  if (pathname.startsWith("/guides")) return STATIC;
   return null;
 }
 
@@ -845,13 +893,26 @@ function invalidationTargetsForMutation(path: string, method: string): string[] 
     return ["/chat/conversations", path];
   }
   if (path === "/chat/confirm") {
-    return ["/requests/", "/subtitles/", "/status", "/admin/", "/chat/conversations"];
+    return [
+      "/requests/",
+      "/subtitles/",
+      "/status",
+      "/admin/",
+      "/chat/conversations",
+      "/chat/conversations/",
+    ];
   }
   if (path === "/chat/confirm/cancel") {
-    return ["/chat/conversations"];
+    return ["/chat/conversations", "/chat/conversations/"];
   }
   if (path === "/chat/prepare-escalation") {
-    return ["/status/escalations/mine", "/admin/escalations", "/admin/overview", "/chat/conversations"];
+    return [
+      "/status/escalations/mine",
+      "/admin/escalations",
+      "/admin/overview",
+      "/chat/conversations",
+      "/chat/conversations/",
+    ];
   }
 
   if (path === "/requests/watchlist/remove") {
@@ -928,6 +989,7 @@ async function rawRequest<T>(
   const keepalive = Boolean(init?.keepalive);
   const controller = keepalive ? null : new AbortController();
   let abortedByCaller = false;
+  let timedOut = false;
 
   const onCallerAbort = () => {
     abortedByCaller = true;
@@ -939,7 +1001,10 @@ async function rawRequest<T>(
   }
 
   const timer = controller
-    ? globalThis.setTimeout(() => controller.abort(), timeoutMs)
+    ? globalThis.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs)
     : null;
 
   let response: Response;
@@ -959,6 +1024,9 @@ async function rawRequest<T>(
   } catch {
     if (abortedByCaller || callerSignal?.aborted) {
       throw new RequestAbortedError();
+    }
+    if (timedOut) {
+      throw new RequestTimeoutError();
     }
     emitApiTransport({ type: "offline" });
     throw new NetworkError();
@@ -1169,7 +1237,11 @@ export const PIN_PENDING = "pin_pending" as const;
 
 async function claimLogin(): Promise<User | typeof PIN_PENDING> {
   const controller = new AbortController();
-  const timer = globalThis.setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS);
+  let timedOut = false;
+  const timer = globalThis.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, DEFAULT_TIMEOUT_MS);
 
   let response: Response;
   try {
@@ -1180,6 +1252,9 @@ async function claimLogin(): Promise<User | typeof PIN_PENDING> {
       signal: controller.signal,
     });
   } catch {
+    if (timedOut) {
+      throw new RequestTimeoutError();
+    }
     emitApiTransport({ type: "offline" });
     throw new NetworkError();
   } finally {
@@ -1257,9 +1332,9 @@ export const api = {
     force = false,
     signalOrOptions?: AbortSignal | Omit<GetRequestOptions, "force">,
   ) => {
-    // A forced re-probe answers on its own URL; drop the plain entry too so
-    // the next unforced read cannot hand back the pre-probe answer.
-    if (force) invalidateApiCache(["/status/integrations"]);
+    // A forced re-probe answers on its own URL; drop the plain entry and the
+    // overview summary too so subsequent reads cannot hand back pre-probe health.
+    if (force) invalidateApiCache(["/status/integrations", "/admin/overview"]);
     const signal =
       signalOrOptions instanceof AbortSignal ? signalOrOptions : signalOrOptions?.signal;
     const revalidate =
@@ -1284,20 +1359,25 @@ export const api = {
       DEFAULT_TIMEOUT_MS,
       options,
     ),
-  conversation: (id: number, options?: GetRequestOptions) =>
-    request<{
-      id: number;
-      title: string;
-      messages: {
-        role: string;
-        content: string;
-        tools: { name: string }[];
-        widgets?: ChatWidget[];
-        options?: ChatOption[];
-        confirmations?: PersistedConfirmation[];
-        created_at: string;
-      }[];
-    }>(`/chat/conversations/${id}`, undefined, DEFAULT_TIMEOUT_MS, options),
+  conversation: (id: number, options?: ConversationDetailOptions) => {
+    const params = new URLSearchParams();
+    if (options?.limit != null) params.set("limit", String(options.limit));
+    if (options?.beforeId != null) params.set("before_id", String(options.beforeId));
+    const qs = params.toString();
+    const requestOptions: GetRequestOptions | undefined =
+      options &&
+      (options.force !== undefined ||
+        options.signal !== undefined ||
+        options.revalidate !== undefined)
+        ? { force: options.force, signal: options.signal, revalidate: options.revalidate }
+        : undefined;
+    return request<ConversationDetailResponse>(
+      qs ? `/chat/conversations/${id}?${qs}` : `/chat/conversations/${id}`,
+      undefined,
+      DEFAULT_TIMEOUT_MS,
+      requestOptions,
+    );
+  },
   deleteConversation: (id: number, options?: { keepalive?: boolean }) =>
     request<{ status: string }>(`/chat/conversations/${id}`, {
       method: "DELETE",
@@ -1615,7 +1695,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   plexLibraries: (options?: GetRequestOptions) =>
-    request<{ libraries: PlexLibrarySection[]; email_configured: boolean }>(
+    request<PlexLibrariesResponse>(
       "/admin/plex/libraries",
       undefined,
       DEFAULT_TIMEOUT_MS,
@@ -1657,6 +1737,7 @@ export interface AdminOverview {
 
 export interface AdminSessionsResponse {
   available: boolean;
+  maintenance?: boolean;
   sessions: PlaybackSession[];
   server_load: ServerLoad | null;
 }
@@ -1790,6 +1871,17 @@ export interface PlexLibrarySection {
   title: string;
   type: string;
   default_selected: boolean;
+}
+
+export interface PlexLibrariesError {
+  error_code: string;
+  detail?: string | null;
+}
+
+export interface PlexLibrariesResponse {
+  libraries: PlexLibrarySection[];
+  email_configured: boolean;
+  libraries_error?: PlexLibrariesError | null;
 }
 
 export interface InviteUserPayload {

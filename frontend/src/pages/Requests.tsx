@@ -15,6 +15,7 @@ import {
   isAbortError,
   NetworkError,
   peekApiCache,
+  RequestTimeoutError,
   subscribeApiCache,
   type GetRequestOptions,
   type LeavingSoonItem,
@@ -153,6 +154,13 @@ export function resolveRequestMutationError(
       diagnostic: { code: err.status },
     };
   }
+  if (err instanceof RequestTimeoutError) {
+    const timeoutMessage = t("common.requestTimeout");
+    return {
+      message: timeoutMessage,
+      diagnostic: { detail: timeoutMessage },
+    };
+  }
   if (err instanceof NetworkError) {
     const offline = t("common.offline");
     return {
@@ -164,6 +172,21 @@ export function resolveRequestMutationError(
     message: fallback,
     diagnostic: undefined,
   };
+}
+
+export async function fetchOlderRequestsPage(
+  currentOffset: number,
+  fetchPage: (
+    opts?: {
+      limit?: number;
+      offset?: number;
+    },
+  ) => Promise<MyRequestsPageResponse>,
+): Promise<MyRequestsPageResponse> {
+  return fetchPage({
+    limit: REQUESTS_PAGE_SIZE,
+    offset: Math.max(REQUESTS_PAGE_SIZE, currentOffset),
+  });
 }
 
 export async function fetchRequestsWindow(
@@ -317,6 +340,32 @@ const ACTIVE_SUB_STATES = new Set([
 const DONE_SUB_STATES = new Set(["available", "completed", "complete"]);
 
 export type SubtitleIndex = Map<string, SubtitleRequestItem[]>;
+export type DiscoverRequestStatus = Exclude<UserRequestItem["status"], "cancelled">;
+export interface DiscoverStatusIndex {
+  byRatingKey: Map<string, DiscoverRequestStatus>;
+  byKindTitle: Map<string, Array<{ year: number | null; status: DiscoverRequestStatus }>>;
+}
+export interface RequestedSessionEntry {
+  title: string;
+  media_type: string;
+  year: number | null;
+}
+
+const DISCOVER_STATUS_PRIORITY: Record<DiscoverRequestStatus, number> = {
+  stuck: 5,
+  importing: 4,
+  downloading: 3,
+  queued: 2,
+  completed: 1,
+};
+
+function pickHigherDiscoverStatus(
+  current: DiscoverRequestStatus | null,
+  next: DiscoverRequestStatus,
+): DiscoverRequestStatus {
+  if (!current) return next;
+  return DISCOVER_STATUS_PRIORITY[next] > DISCOVER_STATUS_PRIORITY[current] ? next : current;
+}
 
 const requestDateFormatters = new Map<string, Intl.DateTimeFormat>();
 
@@ -353,6 +402,90 @@ export function buildSubtitleIndex(mySubs: SubtitleRequestItem[]): SubtitleIndex
     bucket.push(sub);
   }
   return index;
+}
+
+export function buildDiscoverStatusIndex(requests: RequestItemWithKey[]): DiscoverStatusIndex {
+  const byRatingKey = new Map<string, DiscoverRequestStatus>();
+  const byKindTitle = new Map<string, Array<{ year: number | null; status: DiscoverRequestStatus }>>();
+
+  for (const r of requests) {
+    if (r.status === "cancelled") continue;
+    const status: DiscoverRequestStatus = r.status;
+    const ratingKey =
+      r.rating_key?.trim() || (r.id.startsWith("wl-") ? r.id.replace(/^wl-/, "").trim() : "");
+    if (ratingKey) {
+      byRatingKey.set(ratingKey, pickHigherDiscoverStatus(byRatingKey.get(ratingKey) ?? null, status));
+    }
+
+    const normTitle = normalizeTitleKey(r.title);
+    if (!normTitle) continue;
+    const key = `${normalizeMediaKind(r.media_type)}::${normTitle}`;
+    let bucket = byKindTitle.get(key);
+    if (!bucket) {
+      bucket = [];
+      byKindTitle.set(key, bucket);
+    }
+    bucket.push({ year: r.year ?? null, status });
+  }
+
+  return { byRatingKey, byKindTitle };
+}
+
+export function matchDiscoverCandidateStatus(
+  candidate: Pick<RequestSearchCandidate, "rating_key" | "title" | "media_type" | "year">,
+  index: DiscoverStatusIndex,
+): DiscoverRequestStatus | null {
+  const ratingKey = candidate.rating_key?.trim();
+  if (ratingKey) {
+    const exact = index.byRatingKey.get(ratingKey);
+    if (exact) return exact;
+  }
+
+  const normTitle = normalizeTitleKey(candidate.title);
+  if (!normTitle) return null;
+
+  const bucket = index.byKindTitle.get(`${normalizeMediaKind(candidate.media_type)}::${normTitle}`);
+  if (!bucket || bucket.length === 0) return null;
+
+  let best: DiscoverRequestStatus | null = null;
+  for (const entry of bucket) {
+    if (candidate.year != null && entry.year != null && Math.abs(candidate.year - entry.year) > 1) {
+      continue;
+    }
+    best = pickHigherDiscoverStatus(best, entry.status);
+  }
+  return best;
+}
+
+export function clearMatchingRequestedKeys(
+  prev: Record<string, RequestedSessionEntry>,
+  item: Pick<RequestItemWithKey, "id" | "rating_key" | "title" | "media_type" | "year">,
+): Record<string, RequestedSessionEntry> {
+  const keys = Object.keys(prev);
+  if (keys.length === 0) return prev;
+
+  const itemRatingKey =
+    item.rating_key?.trim() || (item.id.startsWith("wl-") ? item.id.replace(/^wl-/, "").trim() : "");
+  const itemKind = normalizeMediaKind(item.media_type);
+  const itemNormTitle = normalizeTitleKey(item.title);
+
+  let changed = false;
+  const next: Record<string, RequestedSessionEntry> = {};
+  for (const key of keys) {
+    const entry = prev[key];
+    const matchesByKey = Boolean(itemRatingKey && key === itemRatingKey);
+    const matchesByMeta =
+      Boolean(itemNormTitle) &&
+      normalizeMediaKind(entry.media_type) === itemKind &&
+      normalizeTitleKey(entry.title) === itemNormTitle &&
+      (item.year == null || entry.year == null || Math.abs(item.year - entry.year) <= 1);
+    if (matchesByKey || matchesByMeta) {
+      changed = true;
+    } else {
+      next[key] = entry;
+    }
+  }
+  return changed ? next : prev;
 }
 
 export function matchSubtitleStatusForCard(
@@ -398,7 +531,7 @@ export function canKickstart(item: UserRequestItem): boolean {
   if (!item.in_library || Boolean(item.held_reason) || Boolean(item.needs_owner)) {
     return false;
   }
-  if (item.status === "completed" || item.status === "cancelled") {
+  if (item.status === "completed" || item.status === "cancelled" || item.status === "importing") {
     return false;
   }
   if (item.status === "queued" || item.status === "stuck") {
@@ -485,6 +618,7 @@ export default function RequestsPage() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState(false);
   const loadedLimitRef = useRef<number>(REQUESTS_PAGE_SIZE);
+  const retainedOlderRequestsRef = useRef<UserRequestItem[]>([]);
   const requestsSeqRef = useRef<number>(0);
   const [loading, setLoading] = useState(() => !cachedRequests);
   const [refreshing, setRefreshing] = useState(false);
@@ -526,7 +660,7 @@ export default function RequestsPage() {
   const [candidates, setCandidates] = useState<RequestSearchCandidate[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
   const [requestingKeys, setRequestingKeys] = useState<Record<string, boolean>>({});
-  const [requestedKeys, setRequestedKeys] = useState<Record<string, boolean>>({});
+  const [requestedKeys, setRequestedKeys] = useState<Record<string, RequestedSessionEntry>>({});
   const [autoSearchingKeys, setAutoSearchingKeys] = useState<Record<string, boolean>>({});
   const [kickstartCooldownKeys, setKickstartCooldownKeys] = useState<Record<string, boolean>>({});
   const [postKickstartFastPoll, setPostKickstartFastPoll] = useState(false);
@@ -617,6 +751,8 @@ export default function RequestsPage() {
       if (loadedLimitRef.current <= REQUESTS_PAGE_SIZE) {
         setRequests(data.requests);
         setHasMore(Boolean(data.has_more));
+      } else {
+        setRequests(mergeRequestPages(data.requests, retainedOlderRequestsRef.current));
       }
       setLoadFailed(false);
       setLoading(false);
@@ -689,9 +825,10 @@ export default function RequestsPage() {
     const force = forceOrSignal === true;
     const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
     const seq = ++requestsSeqRef.current;
+    const targetLimit = force ? loadedLimitRef.current : REQUESTS_PAGE_SIZE;
     try {
       const res = await fetchRequestsWindow(
-        loadedLimitRef.current,
+        targetLimit,
         force
           ? { force: true }
           : signal
@@ -702,10 +839,21 @@ export default function RequestsPage() {
       if (signal?.aborted || seq !== requestsSeqRef.current) return;
       if (lastRequestsPayloadRef.current === res) return;
       lastRequestsPayloadRef.current = res;
-      setRequests(res.requests);
+      if (force) {
+        retainedOlderRequestsRef.current =
+          loadedLimitRef.current > REQUESTS_PAGE_SIZE
+            ? res.requests.slice(REQUESTS_PAGE_SIZE)
+            : [];
+        setRequests(res.requests);
+        setHasMore(Boolean(res.has_more));
+      } else if (loadedLimitRef.current > REQUESTS_PAGE_SIZE) {
+        setRequests(mergeRequestPages(res.requests, retainedOlderRequestsRef.current));
+      } else {
+        setRequests(res.requests);
+        setHasMore(Boolean(res.has_more));
+      }
       setQuota(res.quota ?? null);
       setRequestsDegraded(res.degraded ?? {});
-      setHasMore(Boolean(res.has_more));
       setLoadFailed(false);
     } catch (err) {
       if (isAbortError(err) || seq !== requestsSeqRef.current) return;
@@ -722,21 +870,29 @@ export default function RequestsPage() {
     if (loadingMore || !hasMore) return;
     setLoadingMore(true);
     setLoadMoreError(false);
-    const nextLimit = loadedLimitRef.current + REQUESTS_PAGE_SIZE;
+    const currentOffset = loadedLimitRef.current;
+    const nextLimit = currentOffset + REQUESTS_PAGE_SIZE;
     const seq = ++requestsSeqRef.current;
     try {
-      const res = await fetchRequestsWindow(nextLimit, undefined, (opts) =>
+      const res = await fetchOlderRequestsPage(currentOffset, (opts) =>
         api.myRequests(opts),
       );
       if (seq !== requestsSeqRef.current) return;
       loadedLimitRef.current = nextLimit;
-      lastRequestsPayloadRef.current = res;
-      setRequests(res.requests);
-      setQuota(res.quota ?? null);
-      setRequestsDegraded(res.degraded ?? {});
+      retainedOlderRequestsRef.current = mergeRequestPages(
+        retainedOlderRequestsRef.current,
+        res.requests,
+      );
+      setRequests((prev) => mergeRequestPages(prev, res.requests));
+      if (res.quota != null) {
+        setQuota(res.quota);
+      }
+      if (res.degraded && Object.keys(res.degraded).length > 0) {
+        setRequestsDegraded((prev) => ({ ...prev, ...res.degraded }));
+      }
       setHasMore(Boolean(res.has_more));
     } catch (err) {
-      if (isAbortError(err)) return;
+      if (isAbortError(err) || seq !== requestsSeqRef.current) return;
       console.warn("Could not load older user requests:", err);
       setLoadMoreError(true);
     } finally {
@@ -808,7 +964,7 @@ export default function RequestsPage() {
   // A page full of settled requests changes about as often as the library
   // does; one with a live download changes every few seconds.
   const hasMovingRequest = requests.some(
-    (r) => r.status === "downloading" || r.status === "stuck",
+    (r) => r.status === "downloading" || r.status === "importing" || r.status === "stuck",
   );
   usePolling(fetchMyRequests, {
     activeMs: POLL_INTERVAL,
@@ -1054,7 +1210,14 @@ export default function RequestsPage() {
       if (res.quota) {
         setQuota(res.quota);
       }
-      setRequestedKeys((prev) => ({ ...prev, [candidate.rating_key]: true }));
+      setRequestedKeys((prev) => ({
+        ...prev,
+        [candidate.rating_key]: {
+          title: candidate.title,
+          media_type: candidate.media_type,
+          year: candidate.year ?? null,
+        },
+      }));
       if (res.quota_exceeded || res.reason_code === "quota_exceeded") {
         setToast({
           id: `${Date.now()}-${candidate.rating_key}`,
@@ -1108,12 +1271,19 @@ export default function RequestsPage() {
 
   const handleConfirmCancel = async () => {
     if (!itemToCancel) return;
-    const cancelledTitle = itemToCancel.title;
+    const cancelledItem = itemToCancel;
+    const cancelledId = cancelledItem.id;
+    const cancelledTitle = cancelledItem.title;
     setCancelling(true);
     setCancelError(null);
     try {
-      const res = await api.cancelRequest(itemToCancel.id);
+      const res = await api.cancelRequest(cancelledId);
       setItemToCancel(null);
+      setRequestedKeys((prev) => clearMatchingRequestedKeys(prev, cancelledItem));
+      retainedOlderRequestsRef.current = retainedOlderRequestsRef.current.filter(
+        (r) => r.id !== cancelledId,
+      );
+      setRequests((prev) => prev.filter((r) => r.id !== cancelledId));
       setToast({
         id: `cancel-${Date.now()}`,
         type: "success",
@@ -1130,6 +1300,12 @@ export default function RequestsPage() {
       console.error("Cancel request failed:", err);
       const { message } = resolveRequestMutationError(err, t, t("requests.failedToCancel"));
       setCancelError(message);
+      if (
+        err instanceof ApiError &&
+        (err.errorCode === "request_already_completed" || err.errorCode === "request_not_found")
+      ) {
+        void fetchMyRequests(true);
+      }
     } finally {
       setCancelling(false);
     }
@@ -1150,7 +1326,16 @@ export default function RequestsPage() {
         setQuota(res.quota ?? null);
       }
       const wlId = `wl-${payload.ratingKey}`;
+      retainedOlderRequestsRef.current = retainedOlderRequestsRef.current.filter(
+        (r) => r.id !== wlId,
+      );
       setRequests((prev) => prev.filter((r) => r.id !== wlId));
+      setRequestedKeys((prev) => {
+        if (!(payload.ratingKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[payload.ratingKey];
+        return next;
+      });
       void fetchMyRequests();
     },
     [fetchMyRequests],
@@ -1161,13 +1346,15 @@ export default function RequestsPage() {
       if (!mountedRef.current || hasPendingWatchlistDeleteRef.current()) return;
       const errorCode = err instanceof ApiError ? err.errorCode : undefined;
       const errMsg =
-        err instanceof NetworkError
-          ? t("common.offline")
-          : errorCode
-            ? t(`requests.errors.${errorCode}`, {
-                defaultValue: t("requests.watchlistRemoveFailed"),
-              })
-            : t("requests.watchlistRemoveFailed");
+        err instanceof RequestTimeoutError
+          ? t("common.requestTimeout")
+          : err instanceof NetworkError
+            ? t("common.offline")
+            : errorCode
+              ? t(`requests.errors.${errorCode}`, {
+                  defaultValue: t("requests.watchlistRemoveFailed"),
+                })
+              : t("requests.watchlistRemoveFailed");
       setToast({
         id: `wl-rm-err-${Date.now()}-${payload.ratingKey}`,
         type: "error",
@@ -1332,19 +1519,6 @@ export default function RequestsPage() {
     return out;
   }, [requests, quota, resolveRatingKey, hiddenWatchlistKeys]);
 
-  // Existing request status lookup for Discover search candidates
-  const requestStatusByNorm = useMemo(() => {
-    const map = new Map<string, UserRequestItem["status"]>();
-    for (const r of requests) {
-      if (r.status === "cancelled") continue;
-      const norm = normalizeTitleKey(r.title);
-      if (norm && !map.has(norm)) {
-        map.set(norm, r.status);
-      }
-    }
-    return map;
-  }, [requests]);
-
   // Pre-index user subtitle jobs by media type + normalized title for O(1) card badge lookups
   const subtitleIndex = useMemo(() => buildSubtitleIndex(mySubtitles), [mySubtitles]);
 
@@ -1361,6 +1535,12 @@ export default function RequestsPage() {
     [requests, hiddenWatchlistKeys],
   );
 
+  // Disambiguated existing request status lookup for Discover search candidates
+  const discoverStatusIndex = useMemo(
+    () => buildDiscoverStatusIndex(visibleRequests),
+    [visibleRequests],
+  );
+
   // Single-pass status counts and stuck list over `visibleRequests`
   const { countDownloading, countQueued, countCompleted, stuckRequests } = useMemo(() => {
     let downloading = 0;
@@ -1368,7 +1548,7 @@ export default function RequestsPage() {
     let completed = 0;
     const stuck: UserRequestItem[] = [];
     for (const r of visibleRequests) {
-      if (r.status === "downloading") downloading++;
+      if (r.status === "downloading" || r.status === "importing") downloading++;
       else if (r.status === "queued") queued++;
       else if (r.status === "completed") completed++;
       else if (r.status === "stuck") stuck.push(r);
@@ -1387,7 +1567,7 @@ export default function RequestsPage() {
     if (activeTab === "all") return visibleRequests;
     if (activeTab === "stuck") return stuckRequests;
     return visibleRequests.filter((r) => {
-      if (activeTab === "downloading") return r.status === "downloading";
+      if (activeTab === "downloading") return r.status === "downloading" || r.status === "importing";
       if (activeTab === "queued") return r.status === "queued";
       if (activeTab === "completed") return r.status === "completed";
       return true;
@@ -1571,8 +1751,22 @@ export default function RequestsPage() {
               <ul className="group-list">
                 {candidates.map((c) => {
                   const isRequesting = Boolean(requestingKeys[c.rating_key]);
-                  const existingStatus = requestStatusByNorm.get(normalizeTitleKey(c.title));
-                  const isRequested = Boolean(requestedKeys[c.rating_key] || existingStatus);
+                  const existingStatus = matchDiscoverCandidateStatus(c, discoverStatusIndex);
+                  const isSessionRequested =
+                    Boolean(requestedKeys[c.rating_key]) && !hiddenWatchlistKeys.has(c.rating_key);
+                  const isRequested = Boolean(existingStatus || isSessionRequested);
+                  const statusToneClass =
+                    existingStatus === "completed"
+                      ? "bg-positive/[0.14] text-positive"
+                      : existingStatus === "downloading"
+                        ? "bg-accent/[0.15] text-accent-text"
+                        : existingStatus === "queued"
+                          ? "bg-fill-2 text-label-2"
+                          : existingStatus === "stuck"
+                            ? "bg-warning/[0.14] text-warning"
+                            : isSessionRequested
+                              ? "bg-positive/[0.14] text-positive"
+                              : "btn-tinted";
                   return (
                     <li key={c.rating_key} className="row gap-3.5 py-3">
                       <Poster src={c.thumb} alt={c.title} className="h-[72px] w-12 rounded-lg" />
@@ -1597,19 +1791,35 @@ export default function RequestsPage() {
                         onClick={() => void handleCreateRequest(c)}
                         className={[
                           "btn btn-sm shrink-0 disabled:opacity-100",
-                          isRequested ? "bg-positive/[0.12] text-positive" : "btn-tinted",
+                          statusToneClass,
                         ].join(" ")}
                       >
                         {isRequesting ? (
                           <Spinner className="h-4 w-4" />
-                        ) : isRequested ? (
+                        ) : existingStatus === "completed" ? (
                           <>
                             <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
-                            <span>
-                              {existingStatus === "completed"
-                                ? t("requests.status.completed")
-                                : t("requests.requested")}
-                            </span>
+                            <span>{t("requests.status.completed")}</span>
+                          </>
+                        ) : existingStatus === "downloading" ? (
+                          <>
+                            <ClockIcon className="h-4 w-4 [stroke-width:2.2]" />
+                            <span>{t("requests.status.downloading")}</span>
+                          </>
+                        ) : existingStatus === "queued" ? (
+                          <>
+                            <ClockIcon className="h-4 w-4 [stroke-width:2.2]" />
+                            <span>{t("requests.status.queued")}</span>
+                          </>
+                        ) : existingStatus === "stuck" ? (
+                          <>
+                            <AlertIcon className="h-4 w-4 [stroke-width:2.2]" />
+                            <span>{t("requests.status.stuck")}</span>
+                          </>
+                        ) : isSessionRequested ? (
+                          <>
+                            <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
+                            <span>{t("requests.requested")}</span>
                           </>
                         ) : (
                           <span>{t("requests.request")}</span>
@@ -1815,7 +2025,7 @@ export default function RequestsPage() {
                           one is only an offer. */}
                       <NotifyPrompt
                         variant="requests"
-                        show={requests.some((r) => ["downloading", "queued", "stuck"].includes(r.status))}
+                        show={requests.some((r) => ["downloading", "importing", "queued", "stuck"].includes(r.status))}
                       />
                       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                         {filteredRequests.map((item) => {
@@ -2012,6 +2222,7 @@ export default function RequestsPage() {
 const STATUS_TAG: Record<UserRequestItem["status"], string> = {
   stuck: "tag-amber",
   downloading: "tag-orange",
+  importing: "tag-blue",
   completed: "tag-green",
   queued: "tag-gray",
   cancelled: "tag-red",
@@ -2053,6 +2264,7 @@ export const RequestCard = memo(function RequestCard({
   } = useAppConfig();
   const [actionsOpen, setActionsOpen] = useState(false);
   const isDownloading = item.status === "downloading";
+  const isImporting = item.status === "importing";
   const isIdle = isIdleDownload(item);
   const isActivelyDownloading = isDownloading && !isIdle;
   const isCompleted = item.status === "completed";
@@ -2196,6 +2408,27 @@ export const RequestCard = memo(function RequestCard({
             active={isActivelyDownloading}
             className="mt-1.5"
             toneClass="bg-accent"
+            ariaLabel={t("chat.widgets.progressLabel", { title: item.title })}
+          />
+        </div>
+      )}
+
+      {/* Library import progress */}
+      {isImporting && (
+        <div className="mt-4">
+          <div className="flex items-baseline justify-between gap-3 text-footnote">
+            <span className="min-w-0 truncate text-label-2">
+              {t("requests.importingToLibrary")}
+            </span>
+            <span className="shrink-0 font-semibold tabular-nums text-info">
+              100%
+            </span>
+          </div>
+          <AnimatedProgress
+            value={100}
+            active={false}
+            className="mt-1.5"
+            toneClass="bg-info"
             ariaLabel={t("chat.widgets.progressLabel", { title: item.title })}
           />
         </div>
@@ -2760,11 +2993,10 @@ export function MobileRequestsAlertStrip({
       ? t("requests.quotaBannerTitle")
       : t("requests.quotaMeterTitle");
     const quotaCompact = quota ? formatQuotaCompactSummary(quota, t) : null;
-    const secondarySummary = quotaCompact ? `${quotaTitle} (${quotaCompact})` : quotaTitle;
     const disclosureLabel = hasQuota
       ? t("requests.mobileAlert.secondaryNotice", {
           count: 1,
-          summary: secondarySummary,
+          summary: quotaTitle,
         })
       : t("requests.mobileAlert.moreContactOptions", { owner });
 
@@ -2787,14 +3019,18 @@ export function MobileRequestsAlertStrip({
               </div>
               <p
                 className={`mt-0.5 text-footnote leading-snug text-label-2 ${
-                  expanded ? "" : "line-clamp-1"
+                  !expanded && hasDisclosure ? "line-clamp-2" : ""
                 }`}
               >
                 {t("status.stuck.bannerBlurb", { owner })}
               </p>
             </div>
           </div>
-          <ContactOwnerActions summary={stuckSummary} compact mode="primary" />
+          <ContactOwnerActions
+            summary={stuckSummary}
+            compact
+            mode={hasQuota && hasSecondaryDiscord ? "all" : "primary"}
+          />
         </div>
 
         {hasDisclosure && (
@@ -2806,15 +3042,22 @@ export function MobileRequestsAlertStrip({
               onClick={() => setExpanded((v) => !v)}
               className="flex min-h-[44px] w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left transition-colors hover:bg-fill focus-visible:outline-offset-[-2px]"
             >
-              <span className="flex min-w-0 items-center gap-2">
+              <span className="flex min-w-0 flex-1 items-start gap-2">
                 <span
                   aria-hidden="true"
-                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                  className={`mt-[0.45em] h-1.5 w-1.5 shrink-0 rounded-full ${
                     quota?.any_exceeded ? "bg-warning" : "bg-accent"
                   }`}
                 />
-                <span className="truncate text-caption font-medium text-label-2">
-                  {disclosureLabel}
+                <span className="min-w-0 flex-1">
+                  <span className="block whitespace-normal break-words text-caption font-medium leading-snug text-label">
+                    {disclosureLabel}
+                  </span>
+                  {hasQuota && quotaCompact && (
+                    <span className="mt-0.5 block text-caption leading-snug text-label-2 tabular-nums">
+                      {quotaCompact}
+                    </span>
+                  )}
                 </span>
               </span>
               <ChevronDown
@@ -2833,10 +3076,10 @@ export function MobileRequestsAlertStrip({
             >
               <div className="overflow-hidden">
                 <div className="space-y-3 border-t border-sep px-3.5 pb-3.5 pt-3">
-                  {hasSecondaryDiscord && (
+                  {!hasQuota && hasSecondaryDiscord && (
                     <ContactOwnerActions summary={stuckSummary} compact mode="secondary" />
                   )}
-                  {hasQuota && quota && <QuotaMeterDetails quota={quota} lang={lang} />}
+                  {hasQuota && quota && <QuotaMeterDetails quota={quota} lang={lang} hideTitle />}
                 </div>
               </div>
             </div>
@@ -2873,11 +3116,11 @@ export function MobileRequestsAlertStrip({
             </span>
           )}
           <span className="min-w-0 flex-1">
-            <span className="block truncate text-subhead font-semibold text-label">
+            <span className="block whitespace-normal break-words text-subhead font-semibold leading-snug text-label">
               {quotaTitle}
             </span>
             {compactCounts && (
-              <span className="block truncate text-caption text-label-2 tabular-nums">
+              <span className="block whitespace-normal break-words text-caption leading-snug text-label-2 tabular-nums">
                 {compactCounts}
               </span>
             )}

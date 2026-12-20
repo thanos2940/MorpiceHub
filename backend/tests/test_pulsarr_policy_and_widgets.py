@@ -469,10 +469,86 @@ async def test_pulsarr_fixed_endpoints_and_limit_summary(monkeypatch):
     assert summary["movie"]["used"] == 3
     assert summary["movie"]["limit"] == 3
     assert summary["watchlist_items"][0]["thumb"] == "https://image.tmdb.org/t/p/w342/dune2.jpg"
+    assert summary["watchlist_items"][0]["status"] == "quota_exceeded"
     assert summary["watchlist_items"][1]["media_type"] == "show"
+    assert summary["watchlist_items"][1]["status"] == "watchlisted"
     assert len(summary["pending_items"]) == 1
     assert is_limited_for(summary, "movie") is True
     assert is_limited_for(summary, "show") is False
+
+
+@respx.mock
+async def test_pulsarr_limit_summary_and_enrich_normalize_watchlist_statuses(monkeypatch):
+    _enable_pulsarr(monkeypatch)
+    _enable_radarr(monkeypatch)
+
+    respx.get("http://pulsarr.test:3003/v1/quota/users/pul-norm/status", params={"contentType": "movie"}).respond(
+        json={"success": True, "quotaStatus": None}
+    )
+    respx.get("http://pulsarr.test:3003/v1/quota/users/pul-norm/status", params={"contentType": "show"}).respond(
+        json={"success": True, "quotaStatus": None}
+    )
+    respx.get("http://pulsarr.test:3003/v1/quota/users/pul-norm/pending-held-count").respond(
+        json={"movieCount": 0, "showCount": 0}
+    )
+    respx.get("http://pulsarr.test:3003/v1/users/pul-norm/watchlist").respond(
+        json={
+            "data": {
+                "items": [
+                    {"title": "Missing Status Film", "contentType": "movie", "ratingKey": "rk-missing", "year": 2024},
+                    {"title": "Raw Watchlist Film", "contentType": "movie", "ratingKey": "rk-raw", "status": "watchlist", "year": 2024},
+                    {"title": "Synced Film", "contentType": "movie", "ratingKey": "rk-synced", "status": "synced", "year": 2024},
+                    {"title": "Completed Film", "contentType": "movie", "ratingKey": "rk-done", "status": "completed", "year": 2024},
+                    {"title": "Held Film", "contentType": "movie", "ratingKey": "rk-held", "status": "watchlist_cap", "year": 2024},
+                ]
+            }
+        }
+    )
+
+    summary = await pulsarr.get_user_limit_summary("pul-norm")
+    statuses_by_title = {item["title"]: item["status"] for item in summary["watchlist_items"]}
+    assert statuses_by_title == {
+        "Missing Status Film": "watchlisted",
+        "Raw Watchlist Film": "watchlisted",
+        "Synced Film": "watchlisted",
+        "Completed Film": "available",
+        "Held Film": "watchlist_cap",
+    }
+
+    # Verify _enrich_watchlist_items normalizes raw tokens and promotes on-server non-held items
+    respx.get("http://radarr.test:7878/api/v3/movie").respond(
+        json=[
+            {"id": 1, "title": "On Server Watchlist", "year": 2024, "tmdbId": 1001, "hasFile": True, "monitored": True},
+            {"id": 2, "title": "On Server Synced", "year": 2024, "tmdbId": 1002, "hasFile": True, "monitored": True},
+            {"id": 3, "title": "On Server Queued", "year": 2024, "tmdbId": 1003, "hasFile": True, "monitored": True},
+            {"id": 4, "title": "On Server Held", "year": 2024, "tmdbId": 1004, "hasFile": True, "monitored": True},
+            {"id": 5, "title": "On Server Stuck", "year": 2024, "tmdbId": 1005, "hasFile": True, "monitored": True},
+        ]
+    )
+
+    enriched = await handlers._enrich_watchlist_items(
+        [
+            {"title": "On Server Watchlist", "year": 2024, "media_type": "movie", "rating_key": "rk-1", "status": "watchlist"},
+            {"title": "On Server Synced", "year": 2024, "media_type": "movie", "rating_key": "rk-2", "status": "synced"},
+            {"title": "On Server Queued", "year": 2024, "media_type": "movie", "rating_key": "rk-3", "status": "queued"},
+            {"title": "On Server Held", "year": 2024, "media_type": "movie", "rating_key": "rk-4", "status": "pending_approval"},
+            {"title": "On Server Stuck", "year": 2024, "media_type": "movie", "rating_key": "rk-5", "status": "stuck"},
+            {"title": "Off Server Missing", "year": 2024, "media_type": "movie", "rating_key": "rk-6"},
+        ]
+    )
+    enriched_by_title = {item["title"]: item for item in enriched}
+    assert enriched_by_title["On Server Watchlist"]["on_server"] is True
+    assert enriched_by_title["On Server Watchlist"]["status"] == "available"
+    assert enriched_by_title["On Server Synced"]["on_server"] is True
+    assert enriched_by_title["On Server Synced"]["status"] == "available"
+    assert enriched_by_title["On Server Queued"]["on_server"] is True
+    assert enriched_by_title["On Server Queued"]["status"] == "available"
+    assert enriched_by_title["On Server Held"]["on_server"] is True
+    assert enriched_by_title["On Server Held"]["status"] == "pending_approval"
+    assert enriched_by_title["On Server Stuck"]["on_server"] is True
+    assert enriched_by_title["On Server Stuck"]["status"] == "stuck"
+    assert enriched_by_title["Off Server Missing"]["on_server"] is False
+    assert enriched_by_title["Off Server Missing"]["status"] == "watchlisted"
 
 
 @respx.mock
