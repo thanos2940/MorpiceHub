@@ -56,12 +56,18 @@ export default function ReportIssueSheet({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const initialSummaryRef = useRef(initialSummary);
+  initialSummaryRef.current = initialSummary;
+  const fallbackSessionRef = useRef(fallbackSession);
+  fallbackSessionRef.current = fallbackSession;
+  const submittingRef = useRef(false);
 
   useEffect(() => {
     if (!open) return;
 
-    setSummary(initialSummary);
+    setSummary(initialSummaryRef.current);
     setError(null);
+    submittingRef.current = false;
     setSubmitting(false);
     setLoadingPreview(true);
     setPreview(null);
@@ -76,12 +82,13 @@ export default function ReportIssueSheet({
       })
       .catch(() => {
         if (controller.signal.aborted) return;
-        if (fallbackSession) {
+        const fallback = fallbackSessionRef.current;
+        if (fallback) {
           setPreview({
             session_count: 1,
             active_stream: {
-              title: fallbackSession.title,
-              player: fallbackSession.player,
+              title: fallback.title,
+              player: fallback.player,
             },
           });
         } else {
@@ -93,25 +100,28 @@ export default function ReportIssueSheet({
     return () => {
       controller.abort();
     };
-  }, [open, initialSummary, fallbackSession]);
+  }, [open]);
 
   const trimmedSummary = summary.trim();
   const canSubmit = trimmedSummary.length > 0 && !submitting;
 
   const handleClose = () => {
-    if (submitting) return;
+    if (submitting || submittingRef.current) return;
     onClose();
   };
 
   const handleSubmit = async () => {
-    if (!canSubmit) return;
+    if (!canSubmit || submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting(true);
     setError(null);
     try {
       const resp = await api.submitEscalation(trimmedSummary, conversationId);
+      submittingRef.current = false;
       setSubmitting(false);
       onSubmitted(resp);
     } catch (err) {
+      submittingRef.current = false;
       setSubmitting(false);
       if (err instanceof ApiError && err.message) {
         setError(err.message);
