@@ -703,7 +703,7 @@ class ArrClient(ServiceClient):
 
     def _format_queue_entry(self, record: dict[str, Any], **extra: Any) -> dict[str, Any]:
         """Serialize shared queue status, progress, and health fields for a queue record."""
-        return {
+        entry: dict[str, Any] = {
             **extra,
             "status": queue_status(record),
             "progress_percent": _progress(record),
@@ -711,6 +711,10 @@ class ArrClient(ServiceClient):
             "error": record.get("errorMessage"),
             **_queue_health_fields(record, self.media_type),
         }
+        download_id = str(record.get("downloadId") or "").strip().lower()
+        if download_id:
+            entry["_download_id"] = download_id
+        return entry
 
 
 class RadarrClient(ArrClient):
