@@ -18,7 +18,11 @@ from app.integrations.base import (
     ServiceClient,
     _build_public_message,
 )
-from app.integrations.omnisub import OmnisubClient, OmnisubError
+from app.integrations.omnisub import (
+    OmnisubCircuitBreakerOpenError,
+    OmnisubClient,
+    OmnisubError,
+)
 from app.integrations.qbittorrent import AUTH_FAILURE_THRESHOLD, QBittorrentClient
 
 
@@ -440,12 +444,17 @@ def test_breaker_open_public_messages_for_service_client_and_omnisub():
 
     omni = OmnisubClient()
     omni_err = omni._breaker_open_error(35)
+    assert isinstance(omni_err, OmnisubCircuitBreakerOpenError)
     assert isinstance(omni_err, OmnisubError)
+    assert isinstance(omni_err, CircuitBreakerOpenError)
+    assert omni_err.retry_after == 35
     assert omni_err.code == "unreachable"
     assert "circuit breaker open" in str(omni_err)
     assert omni_err.public_message == "[omnisub] temporarily unavailable (retry in 35s)"
 
     omni_err_zero = omni._breaker_open_error(0)
+    assert isinstance(omni_err_zero, OmnisubCircuitBreakerOpenError)
+    assert omni_err_zero.retry_after == 0
     assert omni_err_zero.public_message == "[omnisub] temporarily unavailable; please retry shortly"
 
     # Generic IntegrationError with circuit breaker message also formats safely without leaking details.

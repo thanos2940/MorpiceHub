@@ -23,9 +23,15 @@ from sqlmodel import Session, col, desc, select
 from app.auth.deps import get_current_user
 from app.config import settings
 from app.db import engine, get_session
-from app.errors import StructuredHTTPException
+from app.errors import StructuredHTTPException, map_integration_error
 from app.integrations.arr import radarr, sonarr
-from app.integrations.base import IntegrationError, NotConfigured, sanitize_error_message
+from app.integrations.base import (
+    CircuitBreakerOpenError,
+    IntegrationError,
+    NotConfigured,
+    ServiceMaintenanceError,
+    sanitize_error_message,
+)
 from app.integrations.downloads import (
     get_filtered_download_telemetry,
     is_arr_record_downloading,
@@ -505,17 +511,15 @@ async def rescue_leaving_soon(
     try:
         res = await maintainerr.rescue_item(payload.media_server_id, payload.collection_id)
     except IntegrationError as exc:
-        log.warning(
-            "Maintainerr rescue failed for user %s (media=%s, collection=%s): %s",
-            user.username,
-            payload.media_server_id,
-            payload.collection_id,
+        raise map_integration_error(
             exc,
-        )
-        raise StructuredHTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            error_code="rescue_failed",
-            detail="Could not save this title right now.",
+            fallback_error_code="rescue_failed",
+            fallback_detail="Could not save this title right now.",
+            logger=log,
+            log_context=(
+                f"Maintainerr rescue failed for user {user.username} "
+                f"(media={payload.media_server_id}, collection={payload.collection_id})"
+            ),
         ) from exc
 
     resolved_title = (payload.title or "").strip() or None
@@ -614,6 +618,15 @@ async def remove_watchlist_item(
             ),
             refresh_quota=True,
         )
+    except IntegrationError as exc:
+        raise map_integration_error(
+            exc,
+            fallback_error_code="watchlist_remove_failed",
+            fallback_detail="Failed to remove from watchlist.",
+            logger=log,
+            log_context=f"Failed to remove rating_key={rk} from Plex watchlist for user {user.username}",
+            fallback_log_level=logging.ERROR,
+        ) from exc
     except Exception as exc:
         log.error(
             "Failed to remove rating_key=%s from Plex watchlist for user %s: %s",
@@ -1641,11 +1654,13 @@ async def create_request(
             refresh_audit=True,
         )
     except IntegrationError as exc:
-        log.error("Failed to add to Plex watchlist for user %s: %s", user.username, exc)
-        raise StructuredHTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            error_code="watchlist_add_failed",
-            detail="Failed to add to Plex watchlist.",
+        raise map_integration_error(
+            exc,
+            fallback_error_code="watchlist_add_failed",
+            fallback_detail="Failed to add to Plex watchlist.",
+            logger=log,
+            log_context=f"Failed to add to Plex watchlist for user {user.username}",
+            fallback_log_level=logging.ERROR,
         ) from exc
     except Exception as exc:
         log.error(
@@ -1931,19 +1946,24 @@ async def trigger_auto_search(
             detail="Media search service is not configured on this server.",
         ) from exc
     except IntegrationError as exc:
-        log.warning("Integration error during auto-search for %s: %s", payload.title, exc)
         exc_lower = str(exc).lower()
-        if "not configured" in exc_lower:
+        if (
+            not isinstance(exc, (ServiceMaintenanceError, CircuitBreakerOpenError))
+            and "not configured" in exc_lower
+        ):
+            log.warning("Integration error during auto-search for %s: %s", payload.title, exc)
             raise StructuredHTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 error_code="search_service_not_configured",
                 detail="Media search service is not configured on this server.",
             ) from exc
         err_code = "title_not_found" if "not found" in exc_lower else "auto_search_failed"
-        raise StructuredHTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            error_code=err_code,
-            detail="Auto search failed.",
+        raise map_integration_error(
+            exc,
+            fallback_error_code=err_code,
+            fallback_detail="Auto search failed.",
+            logger=log,
+            log_context=f"Integration error during auto-search for {payload.title}",
         ) from exc
     except Exception as exc:
         log.exception(
@@ -2355,6 +2375,18 @@ async def cancel_request(
                 "message_key": "requests.cancelSuccess",
                 "message": "Request cancelled.",
             }
+        except IntegrationError as exc:
+            raise map_integration_error(
+                exc,
+                fallback_error_code="watchlist_remove_failed",
+                fallback_detail="Failed to remove from watchlist.",
+                logger=log,
+                log_context=(
+                    f"Failed to remove rating_key={rating_key} from Plex watchlist "
+                    f"during cancel for user {user.username}"
+                ),
+                fallback_log_level=logging.ERROR,
+            ) from exc
         except Exception as exc:
             log.error(
                 "Failed to remove rating_key=%s from Plex watchlist during cancel for user %s: %s",

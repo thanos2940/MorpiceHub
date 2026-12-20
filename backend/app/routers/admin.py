@@ -13,9 +13,14 @@ from sqlmodel import Session, col, desc, select
 from app import updater
 from app.auth.deps import require_admin
 from app.db import get_session
-from app.errors import StructuredHTTPException
+from app.errors import StructuredHTTPException, map_integration_error
 from app.integrations import onboarding
-from app.integrations.base import IntegrationError, ServiceMaintenanceError, set_service_maintenance
+from app.integrations.base import (
+    CircuitBreakerOpenError,
+    IntegrationError,
+    ServiceMaintenanceError,
+    set_service_maintenance,
+)
 from app.integrations.pulsarr import pulsarr
 from app.models import (
     Escalation,
@@ -46,25 +51,26 @@ _ERROR_STATUS_MAP = {
 }
 
 
-def _upstream_error_code(exc: BaseException | None, default_code: str) -> str:
-    """Report maintenance-mode pauses with their own code instead of a generic failure."""
-    if isinstance(exc, ServiceMaintenanceError):
-        return "service_in_maintenance"
-    return default_code
-
-
 def _raise_http_error(exc: AdminOpsError, log_context: str | None = None) -> NoReturn:
-    if isinstance(exc.cause, ServiceMaintenanceError):
-        if log_context:
-            log.info("%s (maintenance mode): %s", log_context, exc.cause)
-        code = status.HTTP_503_SERVICE_UNAVAILABLE
-    else:
-        if log_context and (exc.cause is not None or exc.category == "upstream"):
-            log.warning("%s: %s", log_context, exc.cause or exc.message)
-        code = _ERROR_STATUS_MAP.get(exc.category, status.HTTP_502_BAD_GATEWAY)
+    if isinstance(exc.cause, (ServiceMaintenanceError, CircuitBreakerOpenError)) or (
+        exc.category == "upstream" and isinstance(exc.cause, IntegrationError)
+    ):
+        raise map_integration_error(
+            exc.cause,
+            fallback_error_code=exc.error_code or "error",
+            fallback_detail=exc.public_message,
+            maintenance_detail=exc.public_message,
+            breaker_detail=exc.public_message,
+            logger=log,
+            log_context=log_context,
+        ) from exc.cause
+
+    if log_context and (exc.cause is not None or exc.category == "upstream"):
+        log.warning("%s: %s", log_context, exc.cause or exc.message)
+    code = _ERROR_STATUS_MAP.get(exc.category, status.HTTP_502_BAD_GATEWAY)
     raise StructuredHTTPException(
         status_code=code,
-        error_code=_upstream_error_code(exc.cause, exc.error_code or "error"),
+        error_code=exc.error_code or "error",
         detail=exc.public_message,
     ) from (exc.cause or exc)
 
@@ -273,19 +279,12 @@ async def pulsarr_spec(_: User = Depends(require_admin)) -> dict:
         )
     try:
         spec = await pulsarr.fetch_openapi()
-    except ServiceMaintenanceError as exc:
-        log.info("Pulsarr OpenAPI lookup skipped (maintenance mode): %s", exc)
-        raise StructuredHTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            error_code="service_in_maintenance",
-            detail=exc.public_message,
-        ) from exc
     except IntegrationError as exc:
-        log.warning("Pulsarr OpenAPI lookup failed: %s", exc)
-        raise StructuredHTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            error_code=_upstream_error_code(exc, "pulsarr_spec_failed"),
-            detail=exc.public_message,
+        raise map_integration_error(
+            exc,
+            fallback_error_code="pulsarr_spec_failed",
+            logger=log,
+            log_context="Pulsarr OpenAPI lookup failed",
         ) from exc
 
     return {"paths": sorted(spec.get("paths", {}).keys())}
