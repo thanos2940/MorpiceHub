@@ -44,8 +44,13 @@ test("Owner navigation consolidates to one Admin entry and redirects /status to 
   );
   assert.match(
     account,
-    /to="\/admin"/,
-    "Account.tsx Owner tools must render the single Admin row",
+    /<LinkRow[\s\S]*?to=\{adminRowTarget\}/,
+    "Account.tsx Owner tools must render the single Admin row targeting adminRowTarget",
+  );
+  assert.match(
+    account,
+    /getAdminRowTarget\([\s\S]*?"\/admin\?tab=approvals"\s*:\s*"\/admin"/,
+    "Account.tsx getAdminRowTarget must route to /admin or /admin?tab=approvals",
   );
 });
 
@@ -112,6 +117,16 @@ test("Admin.tsx renders grouped SidebarSlot navigation, compact mobile picker, a
     admin,
     /admin\.attentionElsewhere/,
     "Mobile picker trigger must include localized sr-only text for attentionElsewhere",
+  );
+  assert.doesNotMatch(
+    admin,
+    /className="block truncate text-title3 font-semibold text-label">\s*\{activeSectionLabel\}/,
+    "Mobile picker active section title must not truncate beside the attentionElsewhere badge",
+  );
+  assert.match(
+    admin,
+    /className="block whitespace-normal break-words text-title3 font-semibold leading-snug text-label">\s*\{activeSectionLabel\}/,
+    "Mobile picker active section title must wrap cleanly with leading-snug",
   );
   assert.match(
     admin,

@@ -12,7 +12,7 @@ import unicodedata
 from collections.abc import AsyncIterator
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlmodel import Session, col, desc, select
@@ -744,6 +744,8 @@ async def list_conversations(
 @router.get("/conversations/{conversation_id}")
 async def conversation_detail(
     conversation_id: int,
+    limit: int = Query(default=40, ge=1, le=100),
+    before_id: int | None = Query(default=None, ge=1),
     user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
 ) -> dict:
@@ -751,17 +753,26 @@ async def conversation_detail(
     if conversation is None or conversation.user_id != user.id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
 
-    messages = session.exec(
-        select(Message)
-        .where(Message.conversation_id == conversation_id)
-        .order_by(col(Message.created_at).asc())
-    ).all()
+    stmt = select(Message).where(Message.conversation_id == conversation_id)
+    if before_id is not None:
+        stmt = stmt.where(col(Message.id) < before_id)
+    rows = list(
+        session.exec(
+            stmt.order_by(col(Message.id).desc()).limit(limit + 1)
+        ).all()
+    )
+    has_more = len(rows) > limit
+    page_rows = list(reversed(rows[:limit]))
+    next_before_id = page_rows[0].id if has_more and page_rows else None
 
     return {
         "id": conversation.id,
         "title": conversation.title,
+        "has_more": has_more,
+        "next_before_id": next_before_id,
         "messages": [
             {
+                "id": m.id,
                 "role": m.role,
                 "content": m.content,
                 "tools": json.loads(m.tool_calls_json) if m.tool_calls_json else [],
@@ -772,7 +783,7 @@ async def conversation_detail(
                 ),
                 "created_at": ensure_utc(m.created_at).isoformat(),
             }
-            for m in messages
+            for m in page_rows
         ],
     }
 
