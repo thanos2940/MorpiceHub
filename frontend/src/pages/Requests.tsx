@@ -287,7 +287,8 @@ export interface RequestedSessionEntry {
 }
 
 const DISCOVER_STATUS_PRIORITY: Record<DiscoverRequestStatus, number> = {
-  stuck: 4,
+  stuck: 5,
+  importing: 4,
   downloading: 3,
   queued: 2,
   completed: 1,

@@ -354,6 +354,7 @@ describe("Session-expired recovery & badge polling pause", () => {
 
   it("SessionExpiredBanner wraps labels cleanly on mobile without truncate and enforces 44px touch targets", () => {
     const bannerSrc = fs.readFileSync("./src/components/SessionExpiredBanner.tsx", "utf-8");
+    const slotSrc = fs.readFileSync("./src/components/StatusBannerSlot.tsx", "utf-8");
 
     assert.doesNotMatch(
       bannerSrc,
@@ -362,32 +363,32 @@ describe("Session-expired recovery & badge polling pause", () => {
     );
     assert.match(
       bannerSrc,
-      /rounded-2xl[\s\S]*?sm:rounded-full/,
-      "SessionExpiredBanner must use a responsive rounded-2xl card on mobile and rounded-full pill on sm+",
+      /<StatusBannerCard\b/,
+      "SessionExpiredBanner must render inside StatusBannerCard",
+    );
+    assert.match(
+      slotSrc,
+      /flex-col[\s\S]*?rounded-card[\s\S]*?sm:flex-row/,
+      "StatusBannerCard must stack vertically on mobile and align horizontally on sm+",
+    );
+    assert.match(
+      slotSrc,
+      /min-w-0 flex-1 break-words[\s\S]*?\{message\}/,
+      "StatusBannerCard message must wrap with break-words",
     );
     assert.match(
       bannerSrc,
-      /whitespace-normal break-words[\s\S]*?t\("login\.connecting"\)/,
-      "SessionExpiredBanner waiting message must wrap with whitespace-normal break-words",
+      /actionClass =[\s\S]*?min-h-\[44px\][\s\S]*?whitespace-normal/,
+      "SessionExpiredBanner action controls must enforce 44px touch targets and wrap cleanly",
     );
     assert.match(
       bannerSrc,
-      /whitespace-normal break-words[\s\S]*?\{message\}/,
-      "SessionExpiredBanner alert message must wrap with whitespace-normal break-words",
-    );
-    assert.match(
-      bannerSrc,
-      /hidden h-3\.5 w-px shrink-0 bg-white\/15 sm:block/,
-      "SessionExpiredBanner vertical divider must hide on stacked mobile widths",
-    );
-    assert.match(
-      bannerSrc,
-      /<a[\s\S]*?min-h-\[44px\][\s\S]*?t\("login\.openPlexAgain"\)/,
+      /<a[\s\S]*?className=\{actionClass\}[\s\S]*?t\("login\.openPlexAgain"\)/,
       "SessionExpiredBanner fallback link must enforce a 44px minimum height",
     );
     assert.match(
       bannerSrc,
-      /<button[\s\S]*?min-h-\[44px\][\s\S]*?t\("login\.signIn"\)/,
+      /<button[\s\S]*?className=\{actionClass\}[\s\S]*?t\("login\.signIn"\)/,
       "SessionExpiredBanner sign-in button must enforce a 44px minimum height",
     );
   });

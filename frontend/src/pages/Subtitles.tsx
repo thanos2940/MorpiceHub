@@ -237,7 +237,6 @@ export default function SubtitlesPage() {
   const handledParamRef = useRef<string | null>(null);
   const skipNextDebounceRef = useRef<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
-  const selectionRef = useRef<HTMLElement>(null);
   const searchInputRef = useRef<SubtitleSearchInputHandle>(null);
   const selectedRef = useRef<SubtitleCandidate | null>(selected);
   selectedRef.current = selected;
@@ -889,6 +888,7 @@ export default function SubtitlesPage() {
               />
             )}
           </>
+        )}
       </NavBar>
 
       <div
