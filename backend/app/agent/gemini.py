@@ -265,6 +265,109 @@ def _is_stale_interaction_error(
     )
 
 
+_SSE_RATE_LIMIT_CODES = frozenset(
+    {"429", "resource_exhausted", "rate_limit_exceeded", "too_many_requests"}
+)
+_SSE_TIMEOUT_CODES = frozenset(
+    {"504", "deadline_exceeded", "timeout", "gateway_timeout"}
+)
+_SSE_NON_RETRYABLE_CLIENT_CODES = frozenset(
+    {
+        "400",
+        "401",
+        "403",
+        "invalid_argument",
+        "unauthenticated",
+        "permission_denied",
+        "failed_precondition",
+    }
+)
+_SSE_STALE_CHECK_400_CODES = frozenset(
+    {"400", "invalid_argument", "failed_precondition"}
+)
+_SSE_NOT_FOUND_CODES = frozenset({"404", "not_found"})
+_SSE_TRANSIENT_CODES = frozenset(
+    {
+        "500",
+        "502",
+        "503",
+        "529",
+        "internal",
+        "internal_error",
+        "unavailable",
+        "service_unavailable",
+        "overloaded",
+        "aborted",
+    }
+)
+
+
+def _extract_sse_error(ev: Any) -> tuple[str, str]:
+    """Extract ``(code, message)`` strings from an SSE ``error`` frame."""
+    err_obj = _attr(ev, "error")
+    raw_code = _attr(err_obj, "code") if err_obj is not None else None
+    if raw_code is None:
+        raw_code = _attr(ev, "code")
+
+    raw_message = _attr(err_obj, "message") if err_obj is not None else None
+    if raw_message is None and isinstance(err_obj, str):
+        raw_message = err_obj
+    if raw_message is None:
+        raw_message = _attr(ev, "message")
+
+    code = str(raw_code).strip() if raw_code is not None else ""
+    message = str(raw_message).strip() if raw_message is not None else ""
+    return code, message
+
+
+def _normalize_sse_error_code(code: str) -> str:
+    cleaned = code.strip()
+    if not cleaned:
+        return ""
+    segment = re.split(r"[/:#.]", cleaned)[-1].strip()
+    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", segment)
+    return snake.lower().replace("-", "_").replace(" ", "_")
+
+
+def _classify_sse_error(
+    ev: Any,
+    *,
+    previous_interaction_id: str | None = None,
+) -> tuple[str, bool, str, str]:
+    """Classify a Gemini SSE ``error`` event for failover and breaker handling.
+
+    Returns ``(event_code, should_record_breaker_failure, raw_code, message)``.
+    """
+    raw_code, message = _extract_sse_error(ev)
+    norm_code = _normalize_sse_error_code(raw_code)
+
+    if norm_code in _SSE_RATE_LIMIT_CODES:
+        return "assistant_rate_limited", False, raw_code, message
+
+    if norm_code in _SSE_TIMEOUT_CODES:
+        return "assistant_retryable_timeout", False, raw_code, message
+
+    if norm_code in _SSE_STALE_CHECK_400_CODES and _is_stale_interaction_error(
+        400, message, previous_interaction_id
+    ):
+        return "stale_interaction", False, raw_code, message
+
+    if norm_code in _SSE_NOT_FOUND_CODES:
+        if _is_stale_interaction_error(404, message, previous_interaction_id):
+            return "stale_interaction", False, raw_code, message
+        if _is_model_not_found_error(404, message) or not previous_interaction_id:
+            return "assistant_retryable_model_error", False, raw_code, message
+        return "assistant_error", True, raw_code, message
+
+    if norm_code in _SSE_NON_RETRYABLE_CLIENT_CODES:
+        return "assistant_error", True, raw_code, message
+
+    if norm_code in _SSE_TRANSIENT_CODES or not norm_code:
+        return "assistant_retryable_model_error", False, raw_code, message
+
+    return "assistant_retryable_model_error", False, raw_code, message
+
+
 class GeminiClient:
     def __init__(self, *, google_search_incompat_ttl: float | None = None) -> None:
         self.base_url = settings.gemini_base_url.rstrip("/")
@@ -764,9 +867,23 @@ class GeminiClient:
                                 result.usage = usage
 
                     elif kind == "error":
-                        breaker.record_failure()
-                        log.error("Gemini stream error: %s", ev)
-                        yield Event(kind="error", text="assistant_error")
+                        (
+                            err_event_code,
+                            record_failure,
+                            err_code,
+                            err_message,
+                        ) = _classify_sse_error(
+                            ev, previous_interaction_id=previous_interaction_id
+                        )
+                        log.error(
+                            "Gemini stream error (%s, code=%s): %s",
+                            model,
+                            err_code or "unknown",
+                            err_message or ev,
+                        )
+                        if record_failure:
+                            breaker.record_failure()
+                        yield Event(kind="error", text=err_event_code)
                         return
 
             except interactions_errors.APIStatusError as exc:

@@ -1,4 +1,13 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  forwardRef,
+  memo,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 
@@ -20,7 +29,6 @@ import {
   AlertIcon,
   ChatIcon,
   CheckIcon,
-  ChevronLeft,
   ChevronRight,
   ClockIcon,
   DiscordIcon,
@@ -49,7 +57,6 @@ import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { ConfirmSheet, Sheet } from "../components/Sheet";
 import { Toast, type ToastData } from "../components/Toast";
 import { usePolling } from "../hooks/usePolling";
-import { useSwipeBack } from "../hooks/useSwipeBack";
 import { useTabReselect } from "../hooks/useTabReselect";
 import { scrollElementIntoView } from "../utils/scroll";
 
@@ -192,7 +199,8 @@ export default function SubtitlesPage() {
   const [requestFilter, setRequestFilter] = useState<RequestFilter>("all");
   const [retryingId, setRetryingId] = useState<number | null>(null);
 
-  const [query, setQuery] = useState("");
+  const [hasQuery, setHasQuery] = useState(false);
+  const [committedQuery, setCommittedQuery] = useState("");
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState(false);
   const [searchNonce, setSearchNonce] = useState(0);
@@ -227,8 +235,10 @@ export default function SubtitlesPage() {
   const lookupAbortRef = useRef<AbortController | null>(null);
   const handledParamRef = useRef<string | null>(null);
   const skipNextDebounceRef = useRef<string | null>(null);
-  const selectionRef = useRef<HTMLElement>(null);
-  const searchInputRef = useRef<HTMLInputElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<SubtitleSearchInputHandle>(null);
+  const selectedRef = useRef<SubtitleCandidate | null>(selected);
+  selectedRef.current = selected;
 
   const lastMineRef = useRef<MySubtitles | null>(mine);
 
@@ -272,7 +282,20 @@ export default function SubtitlesPage() {
       setMineError(true);
     }
   }, []);
-  const hasActive = (mine?.requests ?? []).some((r) => ACTIVE_STATUSES.has(r.status));
+  const allRequests = useMemo(() => mine?.requests ?? [], [mine]);
+  const { countInProgress, countCompleted, countFailed } = useMemo(() => {
+    let inProgress = 0;
+    let completed = 0;
+    let failed = 0;
+    for (const r of allRequests) {
+      if (ACTIVE_STATUSES.has(r.status)) inProgress++;
+      else if (r.status === "completed" || r.status === "complete" || r.status === "partial") completed++;
+      else if (r.status === "failed" || r.status === "errored" || r.status === "unavailable") failed++;
+    }
+    return { countInProgress: inProgress, countCompleted: completed, countFailed: failed };
+  }, [allRequests]);
+
+  const hasActive = countInProgress > 0;
   usePolling(fetchMine, { activeMs: ACTIVE_POLL_MS, idleMs: IDLE_POLL_MS, isActive: hasActive });
 
   const handleManualRefresh = async () => {
@@ -298,6 +321,7 @@ export default function SubtitlesPage() {
         ? (downloaded[downloaded.length - 1]?.season ?? fallbackScope)
         : null,
     );
+    rootRef.current?.closest<HTMLElement>(".overflow-y-auto")?.scrollTo({ top: 0 });
   }, []);
 
   useEffect(() => {
@@ -311,7 +335,9 @@ export default function SubtitlesPage() {
     handledParamRef.current = paramKey;
     skipNextDebounceRef.current = titleParam;
 
-    setQuery(titleParam);
+    searchInputRef.current?.setValue(titleParam);
+    setHasQuery(true);
+    setCommittedQuery(titleParam);
     setSelected(null);
     setSearchError(false);
     setSearching(true);
@@ -373,10 +399,13 @@ export default function SubtitlesPage() {
     };
   }, [configured]);
 
-  // Debounced library search: only titles the server actually has.
+  // Library search: only titles the server actually has (debounced 400 ms in SubtitleSearchInput).
   useEffect(() => {
-    const trimmed = query.trim();
+    const trimmed = committedQuery.trim();
     if (!trimmed || !configured) {
+      if (configured && skipNextDebounceRef.current) {
+        return;
+      }
       skipNextDebounceRef.current = null;
       searchAbortRef.current?.abort();
       searchAbortRef.current = null;
@@ -392,21 +421,23 @@ export default function SubtitlesPage() {
       return;
     }
     const controller = new AbortController();
-    const timer = window.setTimeout(async () => {
-      searchAbortRef.current?.abort();
-      searchAbortRef.current = controller;
-      const seq = ++searchSeqRef.current;
-      setSearching(true);
-      setSearchError(false);
-      try {
-        const res = await api.searchSubtitleTitles(trimmed, controller.signal);
+    searchAbortRef.current?.abort();
+    searchAbortRef.current = controller;
+    const seq = ++searchSeqRef.current;
+    setSearching(true);
+    setSearchError(false);
+    void api
+      .searchSubtitleTitles(trimmed, controller.signal)
+      .then((res) => {
         if (seq !== searchSeqRef.current || controller.signal.aborted) return;
         setCandidates(res.candidates);
-      } catch (err) {
+      })
+      .catch((err) => {
         if (isAbortError(err) || seq !== searchSeqRef.current) return;
         setCandidates([]);
         setSearchError(true);
-      } finally {
+      })
+      .finally(() => {
         if (searchAbortRef.current === controller) {
           searchAbortRef.current = null;
         }
@@ -414,16 +445,14 @@ export default function SubtitlesPage() {
           setHasSearched(true);
           setSearching(false);
         }
-      }
-    }, 400);
+      });
     return () => {
-      window.clearTimeout(timer);
       controller.abort();
       if (searchAbortRef.current === controller) {
         searchAbortRef.current = null;
       }
     };
-  }, [query, configured, searchNonce]);
+  }, [committedQuery, configured, searchNonce]);
 
   const isShow = selected?.media_type === "show";
   const isWhole = isShow && scope === "all";
@@ -473,8 +502,11 @@ export default function SubtitlesPage() {
   }, [selected, scope, lookupNonce, t]);
 
   const episodes = useMemo(() => lookup?.episodes ?? [], [lookup]);
-  const requestable = episodes.filter((e) => e.state === "requestable");
-  const redoCandidates = episodes.filter(redoable);
+  const requestable = useMemo(
+    () => episodes.filter((e) => e.state === "requestable"),
+    [episodes],
+  );
+  const redoCandidates = useMemo(() => episodes.filter(redoable), [episodes]);
   const seasons = useMemo(() => (isWhole ? (lookup?.seasons ?? []) : []), [isWhole, lookup]);
   const workSeasons = useMemo(
     () =>
@@ -487,19 +519,31 @@ export default function SubtitlesPage() {
     setPickedSeasons(new Set(workSeasons.map((s) => s.season)));
   }, [workSeasons]);
 
-  const missingInShow = seasons.reduce((n, s) => n + Math.max(0, s.downloaded - s.with_subtitle), 0);
-  const greekInShow = seasons.reduce((n, s) => n + s.with_subtitle, 0);
-  const downloadedInShow = seasons.reduce((n, s) => n + s.downloaded, 0);
-  const selectedSeasonEpisodes = seasons
-    .filter((s) => pickedSeasons.has(s.season))
-    .reduce((n, s) => n + (redo ? s.downloaded : Math.max(0, s.downloaded - s.with_subtitle)), 0);
+  const { missingInShow, greekInShow, downloadedInShow } = useMemo(() => {
+    let missing = 0;
+    let greek = 0;
+    let downloaded = 0;
+    for (const s of seasons) {
+      missing += Math.max(0, s.downloaded - s.with_subtitle);
+      greek += s.with_subtitle;
+      downloaded += s.downloaded;
+    }
+    return { missingInShow: missing, greekInShow: greek, downloadedInShow: downloaded };
+  }, [seasons]);
+  const selectedSeasonEpisodes = useMemo(
+    () =>
+      seasons
+        .filter((s) => pickedSeasons.has(s.season))
+        .reduce((n, s) => n + (redo ? s.downloaded : Math.max(0, s.downloaded - s.with_subtitle)), 0),
+    [seasons, pickedSeasons, redo],
+  );
   const allWorkSeasonsSelected =
     workSeasons.length > 0 && pickedSeasons.size === workSeasons.length;
 
   // Everything that can be picked is picked to start with; the mode decides which.
   const pickable = useMemo(
-    () => (redo ? episodes.filter(redoable) : episodes.filter((e) => e.state === "requestable")),
-    [episodes, redo],
+    () => (redo ? redoCandidates : requestable),
+    [redo, redoCandidates, requestable],
   );
   useEffect(() => {
     setPicked(new Set(pickable.filter((e) => e.episode != null).map((e) => e.episode as number)));
@@ -532,15 +576,35 @@ export default function SubtitlesPage() {
     setLookupLoading(false);
     setRedo(false);
   };
+  const closeSelectionRef = useRef(closeSelection);
+  closeSelectionRef.current = closeSelection;
 
-  const pickScope = (next: Scope) => {
+  const closeSelectionIfOpen = useCallback(() => {
+    if (selectedRef.current !== null) {
+      closeSelectionRef.current();
+    }
+  }, []);
+
+  const handleHasQueryChange = useCallback((nextHasQuery: boolean) => {
+    setHasQuery(nextHasQuery);
+  }, []);
+
+  const handleCommitQuery = useCallback((nextQuery: string) => {
+    setCommittedQuery(nextQuery);
+  }, []);
+
+  const handleClearSearch = useCallback(() => {
+    searchInputRef.current?.setValue("");
+    setHasQuery(false);
+    setCommittedQuery("");
+    closeSelectionRef.current();
+  }, []);
+
+  const pickScope = useCallback((next: Scope) => {
     setScope(next);
     setRedo(false);
-  };
+  }, []);
 
-  // The chosen title is a pushed screen in all but URL: swipe from the left
-  // edge closes it, like its back button.
-  useSwipeBack(selectionRef, selected ? closeSelection : undefined);
   // Tapping the Subtitles tab again returns to the list.
   useTabReselect("/subtitles", closeSelection);
 
@@ -553,13 +617,14 @@ export default function SubtitlesPage() {
     });
   }, []);
 
-  const toggleSeason = (season: number) =>
+  const toggleSeason = useCallback((season: number) => {
     setPickedSeasons((current) => {
       const next = new Set(current);
       if (next.has(season)) next.delete(season);
       else next.add(season);
       return next;
     });
+  }, []);
 
   const submit = async () => {
     if (!selected || selectionCount === 0) return;
@@ -745,19 +810,7 @@ export default function SubtitlesPage() {
     setCancelTarget(req);
   }, []);
 
-  const allRequests = useMemo(() => mine?.requests ?? [], [mine]);
   const showUnifiedUnconfigured = !configured && mine !== null && allRequests.length === 0;
-  const { countInProgress, countCompleted, countFailed } = useMemo(() => {
-    let inProgress = 0;
-    let completed = 0;
-    let failed = 0;
-    for (const r of allRequests) {
-      if (ACTIVE_STATUSES.has(r.status)) inProgress++;
-      else if (r.status === "completed" || r.status === "complete" || r.status === "partial") completed++;
-      else if (r.status === "failed" || r.status === "errored" || r.status === "unavailable") failed++;
-    }
-    return { countInProgress: inProgress, countCompleted: completed, countFailed: failed };
-  }, [allRequests]);
 
   const filteredRequests = useMemo(() => {
     if (requestFilter === "all") return allRequests;
@@ -773,7 +826,10 @@ export default function SubtitlesPage() {
     });
   }, [allRequests, requestFilter]);
 
-  const downloadedSeasons = selected?.seasons.filter((s) => s.episode_file_count > 0) ?? [];
+  const downloadedSeasons = useMemo(
+    () => selected?.seasons.filter((s) => s.episode_file_count > 0) ?? [],
+    [selected],
+  );
   const submitLabel = isWhole
     ? allWorkSeasonsSelected
       ? redo
@@ -798,68 +854,57 @@ export default function SubtitlesPage() {
       ? t("subtitles.redoHint")
       : t("subtitles.redoMovieHint");
 
+  const showDockedSubmit = Boolean(selected && !lookupLoading && !lookupError && lookup && hasWork);
+
   return (
-    <div className="pb-tabbar">
+    <div ref={rootRef} className={selected ? "flex min-h-full flex-col" : "pb-tabbar"}>
       <PullToRefresh onRefresh={() => fetchMine(true)} />
       <NavBar
-        title={t("subtitles.title")}
-        large
+        title={selected ? selected.title : t("subtitles.title")}
+        large={!selected}
+        back={selected ? { label: t("subtitles.back"), onClick: closeSelection } : undefined}
         trailing={
           <BarButton label={t("requests.refresh")} onClick={() => void handleManualRefresh()}>
             <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
           </BarButton>
         }
       >
-        <p className="mt-1.5 text-subhead text-label-2">{t("subtitles.blurb")}</p>
+        {!selected && (
+          <>
+            <p className="mt-1.5 text-subhead text-label-2">{t("subtitles.blurb")}</p>
 
-        {!configured ? (
-          !showUnifiedUnconfigured ? (
-            <div role="alert" className="mt-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4">
-              <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
-              <p className="text-subhead text-label">{t("subtitles.notConfigured")}</p>
-            </div>
-          ) : null
-        ) : (
-          <div className="relative mt-4 flex items-center">
-            <SearchIcon className="pointer-events-none absolute left-3.5 h-5 w-5 text-label-3" />
-            <input
-              ref={searchInputRef}
-              type="text"
-              inputMode="search"
-              enterKeyHint="search"
-              value={query}
-              onChange={(e) => {
-                setQuery(e.target.value);
-                closeSelection();
-              }}
-              placeholder={t("subtitles.searchPlaceholder")}
-              aria-label={t("subtitles.searchPlaceholder")}
-              className="search-field"
-            />
-            {searching ? (
-              <Spinner className="absolute right-3.5 h-5 w-5 text-label-3" />
-            ) : query ? (
-              <button
-                type="button"
-                onClick={() => {
-                  setQuery("");
-                  closeSelection();
-                }}
-                className="absolute right-0 flex h-11 w-11 items-center justify-center"
-                aria-label={t("subtitles.clear")}
-              >
-                <span className="flex h-5 w-5 items-center justify-center rounded-full bg-label-3 text-canvas">
-                  <XIcon className="h-3 w-3 [stroke-width:3]" />
-                </span>
-              </button>
-            ) : null}
-          </div>
+            {!configured ? (
+              !showUnifiedUnconfigured ? (
+                <div role="alert" className="mt-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4">
+                  <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+                  <p className="text-subhead text-label">{t("subtitles.notConfigured")}</p>
+                </div>
+              ) : null
+            ) : (
+              <SubtitleSearchInput
+                ref={searchInputRef}
+                searching={searching}
+                onHasQueryChange={handleHasQueryChange}
+                onCommitQuery={handleCommitQuery}
+                onClear={handleClearSearch}
+                onTyping={closeSelectionIfOpen}
+              />
+            )}
+          </>
         )}
       </NavBar>
 
-      <div className="mx-auto w-full max-w-3xl space-y-8 px-5 sm:px-6 lg:px-8">
+      <div
+        className={`mx-auto w-full max-w-3xl px-5 sm:px-6 lg:px-8 ${
+          selected
+            ? showDockedSubmit
+              ? "flex-1 pb-6"
+              : "pb-tabbar flex-1"
+            : "space-y-8"
+        }`}
+      >
         {/* Search results */}
-        {configured && query.trim() && !selected && (
+        {configured && hasQuery && !selected && (
           <section className="animate-fade-in">
             {candidates.length > 0 ? (
               <ul className="group-list">
@@ -894,7 +939,10 @@ export default function SubtitlesPage() {
                 <p className="mt-3 text-body font-semibold text-label">{t("subtitles.searchFailed")}</p>
                 <button
                   type="button"
-                  onClick={() => setSearchNonce((n) => n + 1)}
+                  onClick={() => {
+                    skipNextDebounceRef.current = null;
+                    setSearchNonce((n) => n + 1);
+                  }}
                   className="btn btn-sm btn-gray mt-4"
                 >
                   {t("common.retry")}
@@ -905,14 +953,11 @@ export default function SubtitlesPage() {
                 framed
                 icon={<SearchIcon className="h-7 w-7" />}
                 title={t("subtitles.noResultsTitle")}
-                blurb={t("subtitles.noResults", { query: query.trim() })}
+                blurb={t("subtitles.noResults", { query: committedQuery })}
                 action={
                   <button
                     type="button"
-                    onClick={() => {
-                      setQuery("");
-                      closeSelection();
-                    }}
+                    onClick={handleClearSearch}
                     className="btn btn-gray"
                   >
                     {t("subtitles.clearSearch")}
@@ -927,39 +972,27 @@ export default function SubtitlesPage() {
 
         {/* The chosen title */}
         {selected && (
-          <section ref={selectionRef} className="animate-push-in">
-            <button
-              type="button"
-              onClick={closeSelection}
-              className="bar-btn pl-2.5 pr-4"
-            >
-              <ChevronLeft className="h-[20px] w-[20px] [stroke-width:2.2]" />
-              <span className="text-subhead font-semibold">{t("subtitles.back")}</span>
-            </button>
-
-            <div className="relative mt-3 overflow-hidden rounded-[22px] bg-surface p-4 ring-1 ring-inset ring-white/[0.07]">
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_top_left,rgb(216_140_90/0.14),transparent_62%),linear-gradient(135deg,rgb(255_246_236/0.04),transparent_55%)]"
+          <section className="animate-push-in">
+            <div className="flex items-center gap-3">
+              <Poster
+                src={selected.poster}
+                className="h-16 w-11 shrink-0 rounded-lg ring-1 ring-white/[0.08]"
+                iconClassName="h-5 w-5"
               />
-              <div className="relative flex gap-4">
-                <Poster
-                  src={selected.poster}
-                  className="h-28 w-[76px] rounded-xl shadow-[0_12px_24px_-8px_rgb(0_0_0/0.65)] ring-1 ring-white/[0.1]"
-                />
-                <div className="min-w-0 flex-1 pt-1">
-                  <h2 className="text-title2 font-bold text-label">{selected.title}</h2>
-                  <p className="mt-1 text-subhead text-label-2">
-                    {[selected.year, selected.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show")]
-                      .filter(Boolean)
-                      .join(" · ")}
-                  </p>
-                </div>
+              <div className="min-w-0 flex-1">
+                <p className="text-subhead font-medium text-label-2 [overflow-wrap:anywhere]">
+                  {[
+                    selected.year,
+                    selected.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show"),
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </p>
               </div>
             </div>
 
             {isShow && (
-              <ScrollFadeStrip className="mt-5" scrollClassName="pb-1">
+              <ScrollFadeStrip className="mt-2.5" scrollClassName="pb-1">
                 {downloadedSeasons.length > 1 && (
                   <button
                     type="button"
@@ -984,7 +1017,7 @@ export default function SubtitlesPage() {
               </ScrollFadeStrip>
             )}
 
-            <div className="mt-5">
+            <div className="mt-2">
               {lookupLoading ? (
                 <RowsSkeleton count={4} />
               ) : lookupError ? (
@@ -1014,7 +1047,7 @@ export default function SubtitlesPage() {
                   {isWhole ? (
                     <>
                       {workSeasons.length > 1 && (
-                        <div className="mb-2.5 flex items-center justify-between gap-2">
+                        <div className="mb-2 flex items-center justify-between gap-2">
                           <button
                             type="button"
                             onClick={() => setPickedSeasons(new Set(workSeasons.map((s) => s.season)))}
@@ -1044,8 +1077,8 @@ export default function SubtitlesPage() {
                               season={s}
                               selectable={canSelect}
                               checked={pickedSeasons.has(s.season)}
-                              onToggle={() => toggleSeason(s.season)}
-                              onOpen={() => pickScope(s.season)}
+                              onToggle={toggleSeason}
+                              onOpen={pickScope}
                             />
                           );
                         })}
@@ -1054,7 +1087,7 @@ export default function SubtitlesPage() {
                   ) : (
                     <>
                       {isShow && pickable.length > 1 && (
-                        <div className="mb-2.5 flex items-center justify-between gap-2">
+                        <div className="mb-2 flex items-center justify-between gap-2">
                           <button
                             type="button"
                             onClick={() =>
@@ -1093,11 +1126,11 @@ export default function SubtitlesPage() {
                     </>
                   )}
 
-                  {!hasWork ? (
+                  {!hasWork &&
                     // While something is being made its badge says so; "nothing
                     // missing" would read as if the request had been dropped.
                     !episodes.some((e) => e.state === "in_progress") && (
-                      <div className="rounded-card bg-surface px-4 py-4">
+                      <div className="mt-3 rounded-card bg-surface px-4 py-4">
                         <p className="text-subhead text-label-2">
                           {isShow && downloadedSeasons.length === 0
                             ? t("subtitles.noDownloadedEpisodes")
@@ -1106,34 +1139,7 @@ export default function SubtitlesPage() {
                               : t("subtitles.nothingMissing")}
                         </p>
                       </div>
-                    )
-                  ) : (
-                    // Floats above the tab bar so it is reachable from anywhere
-                    // in a long episode list.
-                    <div
-                      className="sticky z-20 mt-4"
-                      style={{ bottom: "calc(var(--tabbar-space) + 8px)" }}
-                    >
-                      <button
-                        type="button"
-                        disabled={submitting || selectionCount === 0}
-                        onClick={() => void submit()}
-                        className="btn btn-lg btn-filled w-full shadow-[0_10px_30px_-8px_rgb(0_0_0/0.7)] disabled:opacity-100 disabled:bg-surface-3 disabled:text-label-3"
-                      >
-                        {submitting ? (
-                          <>
-                            <Spinner className="h-5 w-5" />
-                            <span>{t("subtitles.requesting")}</span>
-                          </>
-                        ) : (
-                          <>
-                            <SubtitlesIcon className="h-5 w-5 shrink-0" />
-                            <span>{submitLabel}</span>
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  )}
+                    )}
 
                   {/* The way to a new translation stays quiet: most visits
                       are for missing subtitles, not bad ones. */}
@@ -1155,7 +1161,7 @@ export default function SubtitlesPage() {
         )}
 
         {/* Recently watched quick-pick */}
-        {configured && !query.trim() && !selected && recentItems.length > 0 && (
+        {configured && !hasQuery && !selected && recentItems.length > 0 && (
           <section className="animate-fade-in">
             <div className="mb-2.5">
               <h2 className="section-title mb-0">{t("subtitles.recentTitle")}</h2>
@@ -1192,7 +1198,8 @@ export default function SubtitlesPage() {
         )}
 
         {/* The user's own requests — or a single unified notice when unconfigured with no history */}
-        {showUnifiedUnconfigured ? (
+        {!selected &&
+          (showUnifiedUnconfigured ? (
           <section className="animate-fade-up">
             <div className="card flex flex-col items-center px-6 py-12 text-center sm:px-8 sm:py-14">
               <span className="flex h-14 w-14 items-center justify-center rounded-full border border-accent/25 bg-accent/15 text-accent-text">
@@ -1293,8 +1300,7 @@ export default function SubtitlesPage() {
                   <button
                     type="button"
                     onClick={() => {
-                      searchInputRef.current?.focus();
-                      scrollElementIntoView(searchInputRef.current, { block: "center" });
+                      searchInputRef.current?.focusAndScroll();
                     }}
                     className="btn btn-filled"
                   >
@@ -1339,8 +1345,37 @@ export default function SubtitlesPage() {
             </div>
           )}
           </section>
-        )}
+          ))}
       </div>
+
+      {showDockedSubmit && (
+        <div
+          data-subtitle-dock=""
+          className="material-thick sticky bottom-0 z-20 mt-auto border-t border-sep"
+          style={{ paddingBottom: "max(var(--tabbar-space), 12px)" }}
+        >
+          <div className="mx-auto w-full max-w-3xl px-5 pt-3 sm:px-6 lg:px-8">
+            <button
+              type="button"
+              disabled={submitting || selectionCount === 0}
+              onClick={() => void submit()}
+              className="btn btn-lg btn-filled w-full shadow-[0_10px_30px_-8px_rgb(0_0_0/0.7)] disabled:opacity-100 disabled:bg-surface-3 disabled:text-label-3"
+            >
+              {submitting ? (
+                <>
+                  <Spinner className="h-5 w-5" />
+                  <span>{t("subtitles.requesting")}</span>
+                </>
+              ) : (
+                <>
+                  <SubtitlesIcon className="h-5 w-5 shrink-0" />
+                  <span>{submitLabel}</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+      )}
 
       <ConfirmSheet
         open={cancelTarget !== null}
@@ -1367,7 +1402,130 @@ export default function SubtitlesPage() {
   );
 }
 
-function SeasonRow({
+type SubtitleSearchInputHandle = {
+  focus: () => void;
+  focusAndScroll: () => void;
+  setValue: (next: string) => void;
+};
+
+const SubtitleSearchInput = memo(
+  forwardRef<
+    SubtitleSearchInputHandle,
+    {
+      searching: boolean;
+      onHasQueryChange: (hasQuery: boolean) => void;
+      onCommitQuery: (query: string) => void;
+      onClear: () => void;
+      onTyping: () => void;
+    }
+  >(function SubtitleSearchInput(
+    { searching, onHasQueryChange, onCommitQuery, onClear, onTyping },
+    ref,
+  ) {
+    const { t } = useTranslation();
+    const [value, setValue] = useState("");
+    const inputRef = useRef<HTMLInputElement>(null);
+    const debounceTimerRef = useRef<number | null>(null);
+    const wasNonEmptyRef = useRef(false);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        focus: () => {
+          inputRef.current?.focus();
+        },
+        focusAndScroll: () => {
+          inputRef.current?.focus();
+          scrollElementIntoView(inputRef.current, { block: "center" });
+        },
+        setValue: (next: string) => {
+          if (debounceTimerRef.current !== null) {
+            window.clearTimeout(debounceTimerRef.current);
+            debounceTimerRef.current = null;
+          }
+          wasNonEmptyRef.current = next.trim().length > 0;
+          setValue(next);
+        },
+      }),
+      [],
+    );
+
+    useEffect(() => {
+      return () => {
+        if (debounceTimerRef.current !== null) {
+          window.clearTimeout(debounceTimerRef.current);
+          debounceTimerRef.current = null;
+        }
+      };
+    }, []);
+
+    const handleChange = (next: string) => {
+      setValue(next);
+      onTyping();
+      const trimmed = next.trim();
+      const isNonEmpty = trimmed.length > 0;
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      if (isNonEmpty !== wasNonEmptyRef.current) {
+        wasNonEmptyRef.current = isNonEmpty;
+        onHasQueryChange(isNonEmpty);
+      }
+      if (!isNonEmpty) {
+        onCommitQuery("");
+        return;
+      }
+      debounceTimerRef.current = window.setTimeout(() => {
+        debounceTimerRef.current = null;
+        onCommitQuery(trimmed);
+      }, 400);
+    };
+
+    const handleClear = () => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      wasNonEmptyRef.current = false;
+      setValue("");
+      onClear();
+    };
+
+    return (
+      <div className="relative mt-4 flex items-center">
+        <SearchIcon className="pointer-events-none absolute left-3.5 h-5 w-5 text-label-3" />
+        <input
+          ref={inputRef}
+          type="text"
+          inputMode="search"
+          enterKeyHint="search"
+          value={value}
+          onChange={(e) => handleChange(e.target.value)}
+          placeholder={t("subtitles.searchPlaceholder")}
+          aria-label={t("subtitles.searchPlaceholder")}
+          className="search-field"
+        />
+        {searching ? (
+          <Spinner className="absolute right-3.5 h-5 w-5 text-label-3" />
+        ) : value ? (
+          <button
+            type="button"
+            onClick={handleClear}
+            className="absolute right-0 flex h-11 w-11 items-center justify-center"
+            aria-label={t("subtitles.clear")}
+          >
+            <span className="flex h-5 w-5 items-center justify-center rounded-full bg-label-3 text-canvas">
+              <XIcon className="h-3 w-3 [stroke-width:3]" />
+            </span>
+          </button>
+        ) : null}
+      </div>
+    );
+  }),
+);
+
+const SeasonRow = memo(function SeasonRow({
   season,
   selectable = false,
   checked = false,
@@ -1377,8 +1535,8 @@ function SeasonRow({
   season: SubtitleLookup["seasons"][number];
   selectable?: boolean;
   checked?: boolean;
-  onToggle?: () => void;
-  onOpen: () => void;
+  onToggle?: (seasonNumber: number) => void;
+  onOpen: (seasonNumber: number) => void;
 }) {
   const { t } = useTranslation();
   const missing = Math.max(0, season.downloaded - season.with_subtitle);
@@ -1390,7 +1548,7 @@ function SeasonRow({
           role="checkbox"
           aria-checked={checked}
           aria-label={t("subtitles.season", { season: season.season })}
-          onClick={onToggle}
+          onClick={() => onToggle(season.season)}
           className="flex h-12 w-12 shrink-0 items-center justify-center pl-2"
         >
           <span
@@ -1405,7 +1563,7 @@ function SeasonRow({
       )}
       <button
         type="button"
-        onClick={onOpen}
+        onClick={() => onOpen(season.season)}
         className={`row row-press flex-1 ${selectable ? "pl-1" : ""}`}
       >
         <span className="block min-w-0 flex-1">
@@ -1425,7 +1583,7 @@ function SeasonRow({
       </button>
     </li>
   );
-}
+});
 
 const EpisodeRow = memo(function EpisodeRow({
   episode,

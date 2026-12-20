@@ -8,6 +8,65 @@ const apiProxy = {
   changeOrigin: true,
 };
 
+const VENDOR_PACKAGES = new Set([
+  "react",
+  "react-dom",
+  "react-router",
+  "react-router-dom",
+  "@remix-run/router",
+  "i18next",
+  "react-i18next",
+  "scheduler",
+  "html-parse-stringify",
+  "void-elements",
+  "@babel/runtime",
+  "loose-envify",
+  "js-tokens",
+]);
+
+const UI_SHARED_MODULES = new Set([
+  "src/components/Sheet.tsx",
+  "src/hooks/useModalDialog.ts",
+  "src/components/Toast.tsx",
+  "src/components/ScrollFadeStrip.tsx",
+  "src/components/PullToRefresh.tsx",
+  "src/components/Notifications.tsx",
+  "src/components/Switch.tsx",
+  "src/components/Motion.tsx",
+  "src/components/PWAInstallModal.tsx",
+  "src/components/PWAInstallPrompt.tsx",
+  "src/components/EmptyState.tsx",
+  "src/components/InlineErrorBanner.tsx",
+]);
+
+const MEDIA_SHARED_MODULES = new Set([
+  "src/components/Poster.tsx",
+  "src/components/Skeleton.tsx",
+  "src/components/QuotaMeterRow.tsx",
+  "src/components/StuckNotice.tsx",
+  "src/utils/media.ts",
+  "src/utils/statusMappers.ts",
+]);
+
+function getNodeModulePackageName(normalizedId: string): string | null {
+  const marker = "/node_modules/";
+  const idx = normalizedId.lastIndexOf(marker);
+  if (idx === -1) return null;
+  const rest = normalizedId.slice(idx + marker.length);
+  const parts = rest.split("/");
+  if (parts[0]?.startsWith("@") && parts.length >= 2) {
+    return `${parts[0]}/${parts[1]}`;
+  }
+  return parts[0] ?? null;
+}
+
+function getFrontendSrcPath(normalizedId: string): string | null {
+  const marker = "/src/";
+  const idx = normalizedId.lastIndexOf(marker);
+  if (idx === -1) return null;
+  return normalizedId.slice(idx + 1);
+}
+
 export default defineConfig({
   base,
   plugins: [react()],
@@ -25,23 +84,32 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       output: {
-        manualChunks: {
-          // `react/jsx-runtime` must be named explicitly. Listing only "react"
-          // left it unassigned, so it was swept into whichever chunk reached
-          // it first — the markdown chunk — which made 48kB of gzipped
-          // markdown parser a hard dependency of the entry chunk and undid
-          // its lazy loading.
-          vendor: [
-            "react",
-            "react-dom",
-            "react/jsx-runtime",
-            "react-router-dom",
-            "i18next",
-            "react-i18next",
-          ],
+        // Keep Rollup from hoisting entry-chunk dependencies (api, Icons,
+        // appConfig, haptics, etc.) into ui-shared or media-shared.
+        onlyExplicitManualChunks: true,
+        manualChunks(id) {
+          const cleanId = id.replace(/\\/g, "/").split("?")[0];
+
+          // Preserve the exact vendor chunk (react, react-dom, react/jsx-runtime,
+          // react-router-dom, i18next, react-i18next and their transitive deps).
           // `marked` (used by `src/components/Markdown.tsx`) is deliberately NOT
-          // named here: it is reached only through the dynamic import in Chat,
-          // and letting Rollup split it keeps it off the critical path.
+          // included here so it stays off the critical path in the async Markdown chunk.
+          const pkgName = getNodeModulePackageName(cleanId);
+          if ((pkgName && VENDOR_PACKAGES.has(pkgName)) || cleanId.includes("commonjsHelpers")) {
+            return "vendor";
+          }
+
+          const srcPath = getFrontendSrcPath(cleanId);
+          if (!srcPath) return undefined;
+
+          if (UI_SHARED_MODULES.has(srcPath)) {
+            return "ui-shared";
+          }
+          if (MEDIA_SHARED_MODULES.has(srcPath)) {
+            return "media-shared";
+          }
+
+          return undefined;
         },
       },
     },

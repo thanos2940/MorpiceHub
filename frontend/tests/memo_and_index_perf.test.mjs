@@ -275,14 +275,45 @@ test("memoization and indexing regressions are guarded in Requests.tsx, Subtitle
   assert.ok(reqSrc.includes("onCancel={handleCardCancel}"), "Must pass stable handleCardCancel");
 
   // Subtitles.tsx guards
+  const subPageStart = subSrc.indexOf("export default function SubtitlesPage()");
+  const subPageEnd = subSrc.indexOf("type SubtitleSearchInputHandle");
+  assert.ok(subPageStart !== -1 && subPageEnd > subPageStart, "SubtitlesPage body boundaries must exist");
+  const subPageBody = subSrc.slice(subPageStart, subPageEnd);
+
   assert.match(subSrc, /const allRequests = useMemo\(\(\) => mine\?\.requests \?\? \[\], \[mine\]\)/);
   assert.match(subSrc, /const \{ countInProgress, countCompleted, countFailed \} = useMemo\(/);
+  assert.match(subSrc, /const hasActive = countInProgress > 0;/);
   assert.match(subSrc, /const filteredRequests = useMemo\(/);
+  assert.match(subSrc, /const requestable = useMemo\(/);
+  assert.match(subSrc, /const redoCandidates = useMemo\(/);
+  assert.match(subSrc, /const \{ missingInShow, greekInShow, downloadedInShow \} = useMemo\(/);
+  assert.match(subSrc, /const selectedSeasonEpisodes = useMemo\(/);
+  assert.match(subSrc, /const downloadedSeasons = useMemo\(/);
+  assert.match(subSrc, /const SubtitleSearchInput = memo\(\s*forwardRef</);
+  assert.match(subSrc, /const SeasonRow = memo\(function SeasonRow/);
   assert.match(subSrc, /const EpisodeRow = memo\(function EpisodeRow/);
   assert.match(subSrc, /const RequestCard = memo\(function RequestCard/);
+  assert.ok(!subPageBody.includes("const [query, setQuery]"), "Live search query state must be isolated inside SubtitleSearchInput");
+  assert.ok(!subPageBody.includes("setDiscordMessage"), "Escalation message state must not live in SubtitlesPage");
+  assert.ok(!subPageBody.includes("setDiscordSending"), "Escalation sending state must not live in SubtitlesPage");
+  assert.ok(!subPageBody.includes("setDiscordError"), "Escalation error state must not live in SubtitlesPage");
+  assert.ok(subSrc.includes("onHasQueryChange={handleHasQueryChange}"), "Must pass stable handleHasQueryChange to SubtitleSearchInput");
+  assert.ok(subSrc.includes("onCommitQuery={handleCommitQuery}"), "Must pass stable handleCommitQuery to SubtitleSearchInput");
+  assert.ok(subSrc.includes("onClear={handleClearSearch}"), "Must pass stable handleClearSearch to SubtitleSearchInput");
+  assert.ok(subSrc.includes("onToggle={toggleSeason}"), "Must pass stable toggleSeason to SeasonRow");
+  assert.ok(subSrc.includes("onOpen={pickScope}"), "Must pass stable pickScope to SeasonRow");
+  assert.ok(!subSrc.includes("onToggle={() => toggleSeason("), "Must not allocate inline onToggle arrow function for SeasonRow");
+  assert.ok(!subSrc.includes("onOpen={() => pickScope("), "Must not allocate inline onOpen arrow function for SeasonRow");
   assert.ok(subSrc.includes("onToggle={togglePick}"), "Must pass stable togglePick to EpisodeRow");
   assert.ok(subSrc.includes("onRetry={handleRetryRequest}"), "Must pass stable handleRetryRequest to RequestCard");
   assert.ok(subSrc.includes("onCancel={handleCancelRequest}"), "Must pass stable handleCancelRequest to RequestCard");
+
+  // Motion.tsx & ScrollFadeStrip.tsx guards
+  const motionSrc = fs.readFileSync("./src/components/Motion.tsx", "utf-8");
+  const stripSrc = fs.readFileSync("./src/components/ScrollFadeStrip.tsx", "utf-8");
+  assert.match(motionSrc, /export const StaggerItem = memo\(function StaggerItem/);
+  assert.match(stripSrc, /useEffect\(\(\) => \{\s*scheduleUpdateScrollCue\(\);\s*\}, \[scheduleUpdateScrollCue, lang\]\);/);
+  assert.ok(!stripSrc.includes("[scheduleUpdateScrollCue, children, lang]"), "ScrollFadeStrip must not depend on children in layout effect");
 
   // Admin.tsx guards
   assert.match(adminSrc, /const \[initialCache\] = useState\(\(\) => \(\{[\s\S]*?peekApiCache/);

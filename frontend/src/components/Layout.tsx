@@ -38,6 +38,7 @@ import { BookIcon, BookmarkIcon, ChatIcon, ShieldIcon, SubtitlesIcon } from "./I
 import type { ReportIssueContext, ReportIssueResult } from "./ReportIssueSheet";
 import { SidebarSlotProvider } from "./SidebarSlot";
 import { SkipToContentLink } from "./SkipToContentLink";
+import { StatusBannerSlot, useActiveStatusBanner } from "./StatusBannerSlot";
 import type { ToastData } from "./Toast";
 
 const ReportIssueSheet = lazy(() => import("./ReportIssueSheet"));
@@ -79,6 +80,7 @@ type Tab = {
 export default function Layout({ children }: { children: ReactNode }) {
   const { t } = useTranslation();
   const { user, sessionExpired } = useAuth();
+  const hasStatusBanner = useActiveStatusBanner() !== null;
   const { owner_name: ownerName, discord_configured: discordConfigured } = useAppConfig();
   useEffect(() => {
     setOwnerNameVariable(ownerName);
@@ -357,7 +359,11 @@ export default function Layout({ children }: { children: ReactNode }) {
         </div>
       </aside>
 
-      <div className="relative z-[1] flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <div
+        data-status-banner={hasStatusBanner ? "active" : undefined}
+        className="relative z-[1] flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+      >
+        <StatusBannerSlot />
         <main
           id="main-content"
           ref={mainRef}
@@ -579,6 +585,68 @@ export function useUnseenSubtitles(signedIn: boolean, section: string, paused = 
   return onSubtitles ? 0 : count;
 }
 
+export type AdminAttentionCounts = {
+  openEscalations: number;
+  pendingApprovals: number;
+  total: number;
+};
+
+const ZERO_ADMIN_ATTENTION: AdminAttentionCounts = {
+  openEscalations: 0,
+  pendingApprovals: 0,
+  total: 0,
+};
+
+function readAdminAttentionCounts(data: AdminOverview | undefined): AdminAttentionCounts {
+  if (!data) return ZERO_ADMIN_ATTENTION;
+  const openEscalations = Math.max(0, data.open_escalations ?? 0);
+  const pendingApprovals = Math.max(0, data.pending_approvals ?? 0);
+  return {
+    openEscalations,
+    pendingApprovals,
+    total: openEscalations + pendingApprovals,
+  };
+}
+
+/**
+ * Read-only subscription to the shared `/admin/overview` cache entry.
+ * Exposes open escalations, pending approvals, and their combined total so
+ * secondary screens (like AccountPage) reuse the polling already owned by
+ * `Layout` and `AdminPage` without issuing extra API calls.
+ */
+export function useAdminAttentionCounts(enabled: boolean): AdminAttentionCounts {
+  const [counts, setCounts] = useState<AdminAttentionCounts>(() =>
+    enabled
+      ? readAdminAttentionCounts(peekApiCache<AdminOverview>("/admin/overview"))
+      : ZERO_ADMIN_ATTENTION,
+  );
+
+  useEffect(() => {
+    if (!enabled) {
+      setCounts(ZERO_ADMIN_ATTENTION);
+      return;
+    }
+    const cached = readAdminAttentionCounts(peekApiCache<AdminOverview>("/admin/overview"));
+    setCounts((prev) =>
+      prev.openEscalations === cached.openEscalations &&
+      prev.pendingApprovals === cached.pendingApprovals
+        ? prev
+        : cached,
+    );
+    return subscribeApiCache<AdminOverview>("/admin/overview", (data) => {
+      const next = readAdminAttentionCounts(data);
+      setCounts((prev) =>
+        prev.openEscalations === next.openEscalations &&
+        prev.pendingApprovals === next.pendingApprovals
+          ? prev
+          : next,
+      );
+    });
+  }, [enabled]);
+
+  return enabled ? counts : ZERO_ADMIN_ATTENTION;
+}
+
 /**
  * Open escalations and pending Pulsarr approvals needing owner action.
  * Polls via `usePolling` while away from `/admin` (slowing down when idle),
@@ -589,8 +657,7 @@ export function useUnseenSubtitles(signedIn: boolean, section: string, paused = 
 export function useAdminAttentionCount(enabled: boolean, section = "", paused = false): number {
   const [count, setCount] = useState(() => {
     if (!enabled) return 0;
-    const cached = peekApiCache<AdminOverview>("/admin/overview");
-    return cached ? (cached.open_escalations ?? 0) + (cached.pending_approvals ?? 0) : 0;
+    return readAdminAttentionCounts(peekApiCache<AdminOverview>("/admin/overview")).total;
   });
   const lastPayloadRef = useRef<AdminOverview | undefined>(
     enabled ? peekApiCache<AdminOverview>("/admin/overview") : undefined,
@@ -604,11 +671,7 @@ export function useAdminAttentionCount(enabled: boolean, section = "", paused = 
     }
     return subscribeApiCache<AdminOverview>("/admin/overview", (data) => {
       lastPayloadRef.current = data;
-      if (data === undefined) {
-        setCount(0);
-      } else {
-        setCount((data.open_escalations ?? 0) + (data.pending_approvals ?? 0));
-      }
+      setCount(readAdminAttentionCounts(data).total);
     });
   }, [enabled]);
 
@@ -616,7 +679,7 @@ export function useAdminAttentionCount(enabled: boolean, section = "", paused = 
     const res = await api.adminOverview({ signal, revalidate: "await" });
     if (signal.aborted || lastPayloadRef.current === res) return;
     lastPayloadRef.current = res;
-    setCount((res.open_escalations ?? 0) + (res.pending_approvals ?? 0));
+    setCount(readAdminAttentionCounts(res).total);
   }, []);
 
   usePolling(poll, {
