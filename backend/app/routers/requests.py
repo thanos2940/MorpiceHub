@@ -36,7 +36,6 @@ from app.integrations.download_health import (
     diagnose_arr_record,
     queue_record_identity,
     reason_severity,
-    select_worst_arr_record,
 )
 from app.integrations.maintainerr import maintainerr
 from app.integrations.plex import plex
