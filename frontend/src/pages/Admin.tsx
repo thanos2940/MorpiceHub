@@ -279,29 +279,19 @@ export function resolveAdminErrorMessage(
   return resolveAdminError(err, t, fallback).message;
 }
 
+export function shouldAutoRouteToApprovals(
+  overview: Pick<AdminOverview, "open_escalations" | "pending_approvals"> | null | undefined,
+): boolean {
+  if (!overview) return false;
+  return (overview.open_escalations ?? 0) === 0 && (overview.pending_approvals ?? 0) > 0;
+}
+
 export default function AdminPage() {
   const { t, i18n } = useTranslation();
   const getStuckCopy = useStuckCopy();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
-
-  const initialTabParam = searchParams.get("tab") as Tab | null;
-  const [tab, setTab] = useState<Tab>(
-    initialTabParam && VALID_TABS.includes(initialTabParam) ? initialTabParam : "escalations",
-  );
-
-  useEffect(() => {
-    const param = searchParams.get("tab") as Tab | null;
-    if (param && VALID_TABS.includes(param) && param !== tab) {
-      setTab(param);
-    }
-  }, [searchParams, tab]);
-
-  const selectTab = (next: Tab) => {
-    setTab(next);
-    setSearchParams({ tab: next }, { replace: true });
-  };
 
   const [initialCache] = useState(() => ({
     overview: peekApiCache<AdminOverview>("/admin/overview"),
@@ -320,7 +310,52 @@ export default function AdminPage() {
     integrations: peekApiCache<Record<string, IntegrationDiagnostic>>("/status/integrations"),
   }));
 
+  const initialTabParam = searchParams.get("tab") as Tab | null;
+  const hasExplicitInitialTab = Boolean(initialTabParam && VALID_TABS.includes(initialTabParam));
+  const autoRoutedRef = useRef(hasExplicitInitialTab);
+  const userPickedTabRef = useRef(false);
+
+  const [tab, setTab] = useState<Tab>(() => {
+    if (initialTabParam && VALID_TABS.includes(initialTabParam)) {
+      return initialTabParam;
+    }
+    return shouldAutoRouteToApprovals(initialCache.overview) ? "approvals" : "escalations";
+  });
+
+  useEffect(() => {
+    const param = searchParams.get("tab") as Tab | null;
+    if (param && VALID_TABS.includes(param)) {
+      autoRoutedRef.current = true;
+      if (param !== tab) {
+        setTab(param);
+      }
+    }
+  }, [searchParams, tab]);
+
+  const selectTab = (next: Tab) => {
+    userPickedTabRef.current = true;
+    autoRoutedRef.current = true;
+    setTab(next);
+    setSearchParams({ tab: next }, { replace: true });
+  };
+
   const [overview, setOverview] = useState<AdminOverview | null>(() => initialCache.overview ?? null);
+
+  useEffect(() => {
+    if (!overview || autoRoutedRef.current || userPickedTabRef.current) return;
+    autoRoutedRef.current = true;
+    if (shouldAutoRouteToApprovals(overview)) {
+      setTab("approvals");
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.set("tab", "approvals");
+          return next;
+        },
+        { replace: true },
+      );
+    }
+  }, [overview, setSearchParams]);
   const [escalations, setEscalations] = useState<AdminEscalation[]>(
     () => initialCache.escalations?.escalations ?? [],
   );
