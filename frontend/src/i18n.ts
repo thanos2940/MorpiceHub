@@ -115,6 +115,8 @@ export const en = {
     mobileNotice: {
       regionLabel: "Notices",
       nextNotice: "+1 notice: {{title}}",
+      showMore: "Show more",
+      showLess: "Show less",
     },
     checkup: {
       badge: "Playback tip",
@@ -1406,6 +1408,8 @@ export const el: typeof en = {
     mobileNotice: {
       regionLabel: "Ειδοποιήσεις",
       nextNotice: "+1 ειδοποίηση: {{title}}",
+      showMore: "Περισσότερα",
+      showLess: "Λιγότερα",
     },
     checkup: {
       badge: "Συμβουλή ποιότητας",
