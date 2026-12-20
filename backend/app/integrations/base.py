@@ -629,9 +629,11 @@ class ServiceClient:
         json_body: Any = None,
         json: Any = None,
         headers: dict[str, str] | None = None,
+        base_url: str | None = None,
     ) -> Any:
         base = self._require()
-        url = f"{base}{path}"
+        target_base = base_url.rstrip("/") if base_url is not None else base
+        url = f"{target_base}{path}"
         merged = {**self._headers(), **(headers or {})}
         body = json if json is not None else json_body
 
