@@ -218,7 +218,7 @@ export interface UserRequestItem {
   tmdb_id?: number | null;
   tvdb_id?: number | null;
   has_file?: boolean | null;
-  status: "downloading" | "queued" | "completed" | "cancelled" | "stuck";
+  status: "downloading" | "importing" | "queued" | "completed" | "cancelled" | "stuck";
   progress: number;
   download_speed: string | null;
   eta: string | null;

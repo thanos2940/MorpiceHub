@@ -156,6 +156,9 @@ export function localizeDownloadState(
   switch (normalized) {
     case "downloading":
       return t("status.stateDownloading");
+    case "importing":
+    case "importpending":
+      return t("status.stateImporting");
     case "stalled":
       return t("status.stateStalled");
     case "paused":

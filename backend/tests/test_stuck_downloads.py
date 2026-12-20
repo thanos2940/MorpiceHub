@@ -569,9 +569,10 @@ async def test_importing_items_stay_visible_during_grace(viewer: User, tracked_s
     assert item["stuck"] is False
 
 
+@pytest.mark.parametrize("tracked_state", ["importing", "importPending"])
 @respx.mock
 def test_requests_me_does_not_regress_importing_item_to_queued(
-    as_viewer: TestClient, db: Session, viewer: User
+    as_viewer: TestClient, db: Session, viewer: User, tracked_state: str
 ):
     from app.models import RequestAudit
 
@@ -585,7 +586,7 @@ def test_requests_me_does_not_regress_importing_item_to_queued(
     )
     db.commit()
 
-    record = radarr_record(tracked_state="importPending", status="completed")
+    record = radarr_record(tracked_state=tracked_state, status="completed")
     record["trackedDownloadStatus"] = "ok"
     record["statusMessages"] = []
 
@@ -595,7 +596,26 @@ def test_requests_me_does_not_regress_importing_item_to_queued(
 
     data = as_viewer.get("/api/requests/me").json()
     row = next(r for r in data["requests"] if "Dune" in r["title"])
-    assert row["status"] == "downloading"
+    assert row["status"] == "importing"
+
+
+@pytest.mark.parametrize("tracked_state", ["importing", "importPending"])
+@respx.mock
+def test_requests_me_synthetic_download_emits_importing_status(
+    as_viewer: TestClient, viewer: User, tracked_state: str
+):
+    """Unmatched active downloads in the import phase emit status='importing' on synthetic dl-* rows."""
+    record = radarr_record(tracked_state=tracked_state, status="completed")
+    record["trackedDownloadStatus"] = "ok"
+    record["statusMessages"] = []
+
+    mock_upstreams(torrents=[TORRENT_DUNE_SEEDING], radarr_queue=[record])
+    respx.get(f"{MOCK_RADARR_URL}/api/v3/movie").respond(200, json=[])
+    respx.get(f"{MOCK_SONARR_URL}/api/v3/series").respond(200, json=[])
+
+    data = as_viewer.get("/api/requests/me").json()
+    row = next(r for r in data["requests"] if r["id"].startswith("dl-") and "Dune" in r["title"])
+    assert row["status"] == "importing"
 
 
 @pytest.mark.asyncio
@@ -875,14 +895,14 @@ def test_requests_me_queue_fallback_importing_respects_grace_window(
     respx.get(f"{MOCK_RADARR_URL}/api/v3/movie").respond(200, json=[])
     respx.get(f"{MOCK_SONARR_URL}/api/v3/series").respond(200, json=[])
 
-    # Within IMPORT_STUCK grace window -> both report downloading with no stuck_reason.
+    # Within IMPORT_STUCK grace window -> both report importing with no stuck_reason.
     first = as_viewer.get("/api/requests/me").json()["requests"]
     dune = next(r for r in first if r["title"] == "Dune: Part Two")
     sev = next(r for r in first if r["id"] == "wl-rk-sev")
 
-    assert dune["status"] == "downloading"
+    assert dune["status"] == "importing"
     assert dune["stuck_reason"] is None
-    assert sev["status"] == "downloading"
+    assert sev["status"] == "importing"
     assert sev["stuck_reason"] is None
 
     # Tracker identities must use lowercase downloadId (matching downloads.py).

@@ -92,6 +92,8 @@ test("localizeDownloadState maps known and unknown states to plain language in E
   const tEl = i18n.getFixedT("el");
 
   assert.equal(localizeDownloadState("downloading", tEn), "Downloading");
+  assert.equal(localizeDownloadState("importing", tEn), "Importing");
+  assert.equal(localizeDownloadState("importPending", tEn), "Importing");
   assert.equal(localizeDownloadState("stalled", tEn), "Stalled");
   assert.equal(localizeDownloadState("paused", tEn), "Paused");
   assert.equal(localizeDownloadState("delay", tEn), "Queued");
@@ -100,6 +102,8 @@ test("localizeDownloadState maps known and unknown states to plain language in E
   assert.equal(localizeDownloadState(null, tEn), "In progress");
 
   assert.equal(localizeDownloadState("downloading", tEl), "Λήψη");
+  assert.equal(localizeDownloadState("importing", tEl), "Εισαγωγή");
+  assert.equal(localizeDownloadState("importPending", tEl), "Εισαγωγή");
   assert.equal(localizeDownloadState("stalled", tEl), "Στάσιμη");
   assert.equal(localizeDownloadState("paused", tEl), "Σε παύση");
   assert.equal(localizeDownloadState("queued", tEl), "Στην ουρά");

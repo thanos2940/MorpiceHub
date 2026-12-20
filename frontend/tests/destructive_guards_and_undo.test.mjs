@@ -292,15 +292,37 @@ test("Requests.tsx maps NetworkError and ApiError.errorCode in handleConfirmCanc
   assert.match(block, /type:\s*"warning"/);
   assert.match(block, /requests\.cancelPartialTitle/);
   assert.match(block, /requests\.cancelPartialWarning/);
+  assert.match(
+    block,
+    /catch\s*\(err:\s*unknown\)\s*\{[\s\S]*?err instanceof ApiError[\s\S]*?request_already_completed[\s\S]*?request_not_found[\s\S]*?void fetchMyRequests\(/,
+    "handleConfirmCancel catch block must refresh requests on request_already_completed or request_not_found",
+  );
 
   const { en, el } = await server.ssrLoadModule("./src/i18n.ts");
   for (const key of ["cancelPartialTitle", "cancelPartialWarning"]) {
     assert.equal(typeof en.requests[key], "string", `Missing en.requests.${key}`);
     assert.equal(typeof el.requests[key], "string", `Missing el.requests.${key}`);
   }
-  for (const code of ["plex_token_missing", "watchlist_remove_failed"]) {
+  for (const code of [
+    "plex_token_missing",
+    "watchlist_remove_failed",
+    "cancel_forbidden",
+    "request_already_completed",
+    "download_cancel_failed",
+    "request_not_found",
+  ]) {
     assert.equal(typeof en.requests.errors[code], "string", `Missing en.requests.errors.${code}`);
     assert.equal(typeof el.requests.errors[code], "string", `Missing el.requests.errors.${code}`);
+    assert.doesNotMatch(
+      en.requests.errors[code],
+      /qBittorrent|Radarr|Sonarr|Pulsarr|Maintainerr/i,
+      `EN requests.errors.${code} must not leak internal service names`,
+    );
+    assert.doesNotMatch(
+      el.requests.errors[code],
+      /qBittorrent|Radarr|Sonarr|Pulsarr|Maintainerr/i,
+      `EL requests.errors.${code} must not leak internal service names`,
+    );
   }
 });
 

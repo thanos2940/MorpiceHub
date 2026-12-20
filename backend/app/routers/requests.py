@@ -1203,7 +1203,12 @@ async def get_my_requests(
                 matched_dl = prematched_dl or download_index.pop_match(audit.title)
 
                 if matched_dl:
-                    status_val = "stuck" if matched_dl.get("stuck") else "downloading"
+                    if matched_dl.get("stuck"):
+                        status_val = "stuck"
+                    elif str(matched_dl.get("state") or "").strip().lower() == "importing":
+                        status_val = "importing"
+                    else:
+                        status_val = "downloading"
                     progress_val = float(matched_dl.get("progress", 0.0))
                     speed_val = matched_dl.get("download_speed_human")
                     eta_val = matched_dl.get("eta_human")
@@ -1223,9 +1228,9 @@ async def get_my_requests(
                         if queue_stuck:
                             status_val = "stuck"
                             stuck_source = queue_stuck
-                        elif is_arr_record_downloading(matched_queue) or is_arr_record_importing(
-                            matched_queue
-                        ):
+                        elif is_arr_record_importing(matched_queue):
+                            status_val = "importing"
+                        elif is_arr_record_downloading(matched_queue):
                             status_val = "downloading"
                         else:
                             status_val = "queued"
@@ -1415,7 +1420,15 @@ async def get_my_requests(
                     "has_file": bool(dl_has_file),
                     "in_library": dl_in_library,
                     "held_reason": None,
-                    "status": "stuck" if dl.get("stuck") else "downloading",
+                    "status": (
+                        "stuck"
+                        if dl.get("stuck")
+                        else (
+                            "importing"
+                            if str(dl.get("state") or "").strip().lower() == "importing"
+                            else "downloading"
+                        )
+                    ),
                     "progress": float(dl.get("progress", 0.0)),
                     "download_speed": dl.get("download_speed_human"),
                     "eta": dl.get("eta_human"),
@@ -1489,7 +1502,9 @@ async def get_my_requests(
                 wl_stuck_info = _queue_stuck_info(wl_queue, media_type=wl_type)
                 if wl_stuck_info:
                     wl_status = "stuck"
-                elif is_arr_record_downloading(wl_queue) or is_arr_record_importing(wl_queue):
+                elif is_arr_record_importing(wl_queue):
+                    wl_status = "importing"
+                elif is_arr_record_downloading(wl_queue):
                     wl_status = "downloading"
                 else:
                     wl_status = "queued"
@@ -2011,8 +2026,9 @@ async def cancel_request(
 
     if audit is not None:
         if audit.user_id != user.id:
-            raise HTTPException(
+            raise StructuredHTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
+                error_code="cancel_forbidden",
                 detail="You cannot cancel another user's request.",
             )
 
@@ -2073,8 +2089,9 @@ async def cancel_request(
                     audit.result = "completed"
                     session.add(audit)
                     session.commit()
-                raise HTTPException(
+                raise StructuredHTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
+                    error_code="request_already_completed",
                     detail="Cannot cancel an already completed request.",
                 )
             is_complete = await is_media_complete_on_server(
@@ -2090,8 +2107,9 @@ async def cancel_request(
                     audit.result = "completed"
                     session.add(audit)
                     session.commit()
-                raise HTTPException(
+                raise StructuredHTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
+                    error_code="request_already_completed",
                     detail="Cannot cancel an already completed request.",
                 )
 
@@ -2243,8 +2261,9 @@ async def cancel_request(
                         movie = r.get("movie") or {}
                         tags = set(movie.get("tags") or [])
                         if not is_admin and not (user_tags & tags):
-                            raise HTTPException(
+                            raise StructuredHTTPException(
                                 status_code=status.HTTP_403_FORBIDDEN,
+                                error_code="cancel_forbidden",
                                 detail="You cannot cancel another user's download.",
                             )
                         if queue_id := r.get("id"):
@@ -2267,8 +2286,9 @@ async def cancel_request(
                         series = s.get("series") or {}
                         tags = set(series.get("tags") or [])
                         if not is_admin and not (user_tags & tags):
-                            raise HTTPException(
+                            raise StructuredHTTPException(
                                 status_code=status.HTTP_403_FORBIDDEN,
+                                error_code="cancel_forbidden",
                                 detail="You cannot cancel another user's download.",
                             )
                         if queue_id := s.get("id"):
@@ -2290,9 +2310,10 @@ async def cancel_request(
                 if matching_dl:
                     deleted = await qbittorrent.delete_torrent(dl_hash, delete_files=True)
                     if not deleted:
-                        raise HTTPException(
+                        raise StructuredHTTPException(
                             status_code=status.HTTP_502_BAD_GATEWAY,
-                            detail="Failed to delete torrent from qBittorrent.",
+                            error_code="download_cancel_failed",
+                            detail="Failed to cancel the active download.",
                         )
                     cancelled_something = True
                     t_name = matching_dl.get("clean_title") or matching_dl.get("name") or ""
@@ -2300,8 +2321,9 @@ async def cancel_request(
                 else:
                     matching_torrents = await qbittorrent.get_torrents(hashes=[dl_hash])
                     if any(str(t.get("hash", "")).strip().lower() == dl_hash for t in matching_torrents):
-                        raise HTTPException(
+                        raise StructuredHTTPException(
                             status_code=status.HTTP_403_FORBIDDEN,
+                            error_code="cancel_forbidden",
                             detail="You cannot cancel another user's download.",
                         )
             except HTTPException:
@@ -2313,7 +2335,11 @@ async def cancel_request(
             session.commit()
             return _build_cancel_response(request_id=request_id)
 
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Download not found.")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            error_code="request_not_found",
+            detail="Download not found.",
+        )
 
     # If the request was a direct watchlist item (wl-<rating_key>)
     if request_id.startswith("wl-"):
@@ -2414,7 +2440,11 @@ async def cancel_request(
             failed_services=failed_services,
         )
 
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Request not found.")
+    raise StructuredHTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        error_code="request_not_found",
+        detail="Request not found.",
+    )
 
 
 async def _find_user_arr_queue_matches(

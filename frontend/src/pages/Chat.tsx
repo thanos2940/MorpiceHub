@@ -18,6 +18,7 @@ import { Link, useLocation, useNavigate, useNavigationType } from "react-router-
 
 import type { ToastData } from "../components/Toast";
 import { MobileChatNoticeSlot } from "../components/MobileChatNoticeSlot";
+import { triggerInPlaceSignIn } from "../components/SessionExpiredBanner";
 
 import {
   api,
@@ -697,9 +698,89 @@ export function resolveStatusCardAskStream(
   return stream ?? null;
 }
 
+function isUnauthorizedError(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 401;
+}
+
+export function useChatTelemetry({
+  active,
+  sessionExpired,
+  setAttachedStream,
+  userDetachedRef,
+  externalStreamHandoffRef,
+}: {
+  active: boolean;
+  sessionExpired: boolean;
+  setAttachedStream: React.Dispatch<React.SetStateAction<PlaybackSession | null>>;
+  userDetachedRef: React.MutableRefObject<boolean>;
+  externalStreamHandoffRef: React.MutableRefObject<boolean>;
+}) {
+  const [activeSession, setActiveSession] = useState<PlaybackSession | null>(null);
+  const [activeDownloads, setActiveDownloads] = useState<DownloadItem[]>([]);
+
+  // Poll for active stream session & active torrent downloads
+  const checkTelemetry = useCallback(async (signal?: AbortSignal) => {
+    const opts = signal
+      ? { signal, revalidate: "await" as const }
+      : { revalidate: "await" as const };
+    try {
+      const [mineRes, dlRes] = await Promise.allSettled([
+        api.myStatus(opts),
+        api.downloads(opts),
+      ]);
+      if (signal?.aborted) return;
+      if (mineRes.status === "fulfilled") {
+        const sessions = mineRes.value.sessions ?? [];
+        setActiveSession(sessions[0] ?? null);
+        setAttachedStream((prev) => {
+          const { nextAttachedStream, nextUserDetached } = reconcileAttachedStream(prev, sessions, {
+            userDetached: userDetachedRef.current,
+            isExternalHandoff: externalStreamHandoffRef.current,
+          });
+          userDetachedRef.current = nextUserDetached;
+          return nextAttachedStream;
+        });
+      } else if (
+        !(
+          mineRes.status === "rejected" &&
+          (isAbortError(mineRes.reason) || isUnauthorizedError(mineRes.reason))
+        )
+      ) {
+        setActiveSession(null);
+      }
+      if (dlRes.status === "fulfilled" && dlRes.value.downloads?.length > 0) {
+        setActiveDownloads(dlRes.value.downloads);
+      } else if (
+        !(
+          dlRes.status === "rejected" &&
+          (isAbortError(dlRes.reason) || isUnauthorizedError(dlRes.reason))
+        )
+      ) {
+        setActiveDownloads([]);
+      }
+    } catch (err) {
+      if (isAbortError(err) || isUnauthorizedError(err) || signal?.aborted) return;
+      setActiveSession(null);
+      setActiveDownloads([]);
+    }
+  }, [setAttachedStream, userDetachedRef, externalStreamHandoffRef]);
+
+  // Backs right off when there is nothing playing and nothing downloading —
+  // which, for most people most of the time, is the normal state of the hub.
+  // Paused entirely while another tab is in front or the session is expired.
+  usePolling(checkTelemetry, {
+    activeMs: 12_000,
+    idleMs: 45_000,
+    isActive: Boolean(activeSession) || activeDownloads.length > 0,
+    enabled: active && !sessionExpired,
+  });
+
+  return { activeSession, activeDownloads, checkTelemetry };
+}
+
 const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean }) {
   const { t, i18n } = useTranslation();
-  const { user, refresh } = useAuth();
+  const { user, sessionExpired } = useAuth();
   const { owner_name: ownerName, discord_configured: discordConfigured } = useAppConfig();
   const location = useLocation();
   const navigate = useNavigate();
@@ -761,8 +842,6 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   }, [toast]);
 
   // Live Stream Telemetry & Active Downloads State
-  const [activeSession, setActiveSession] = useState<PlaybackSession | null>(null);
-  const [activeDownloads, setActiveDownloads] = useState<DownloadItem[]>([]);
   const [checkup, setCheckup] = useState<PlaybackCheckupIssue | null>(null);
   const [ownerReply, setOwnerReply] = useState<UserEscalation | null>(null);
 
@@ -772,6 +851,14 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const [imageError, setImageError] = useState<string | null>(null);
   const userDetachedRef = useRef(false);
   const externalStreamHandoffRef = useRef(false);
+
+  const { activeSession, activeDownloads } = useChatTelemetry({
+    active,
+    sessionExpired,
+    setAttachedStream,
+    userDetachedRef,
+    externalStreamHandoffRef,
+  });
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const landingScrollRef = useRef<HTMLDivElement>(null);
@@ -893,53 +980,6 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     },
     [attachImageFile],
   );
-
-  // Poll for active stream session & active torrent downloads
-  const checkTelemetry = useCallback(async (signal?: AbortSignal) => {
-    const opts = signal
-      ? { signal, revalidate: "await" as const }
-      : { revalidate: "await" as const };
-    try {
-      const [mineRes, dlRes] = await Promise.allSettled([
-        api.myStatus(opts),
-        api.downloads(opts),
-      ]);
-      if (signal?.aborted) return;
-      if (mineRes.status === "fulfilled") {
-        const sessions = mineRes.value.sessions ?? [];
-        setActiveSession(sessions[0] ?? null);
-        setAttachedStream((prev) => {
-          const { nextAttachedStream, nextUserDetached } = reconcileAttachedStream(prev, sessions, {
-            userDetached: userDetachedRef.current,
-            isExternalHandoff: externalStreamHandoffRef.current,
-          });
-          userDetachedRef.current = nextUserDetached;
-          return nextAttachedStream;
-        });
-      } else if (!(mineRes.status === "rejected" && isAbortError(mineRes.reason))) {
-        setActiveSession(null);
-      }
-      if (dlRes.status === "fulfilled" && dlRes.value.downloads?.length > 0) {
-        setActiveDownloads(dlRes.value.downloads);
-      } else if (!(dlRes.status === "rejected" && isAbortError(dlRes.reason))) {
-        setActiveDownloads([]);
-      }
-    } catch (err) {
-      if (isAbortError(err) || signal?.aborted) return;
-      setActiveSession(null);
-      setActiveDownloads([]);
-    }
-  }, []);
-
-  // Backs right off when there is nothing playing and nothing downloading —
-  // which, for most people most of the time, is the normal state of the hub.
-  // Paused entirely while another tab is in front.
-  usePolling(checkTelemetry, {
-    activeMs: 12_000,
-    idleMs: 45_000,
-    isActive: Boolean(activeSession) || activeDownloads.length > 0,
-    enabled: active,
-  });
 
   const historyLoadedOkRef = useRef(false);
   const loadHistory = useCallback(async () => {
@@ -1568,13 +1608,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         case "error":
           flushPendingText(assistantMessageId);
           targetPatch((m) => ({ ...m, isThinking: false, error: event.code, errorText: undefined }));
-          if (event.code === "unauthorized") {
-            void refresh();
-          }
           break;
       }
     },
-    [patchMessageById, flushPendingText, scheduleTextFlush, syncChatUrl, loadHistory, refresh, t, lang],
+    [patchMessageById, flushPendingText, scheduleTextFlush, syncChatUrl, loadHistory, t, lang],
   );
 
   // Announce completed assistant replies once streaming finishes instead of
@@ -4311,7 +4348,7 @@ export function ThreadLoadRecoveryCard({
   );
 }
 
-function ErrorNotice({
+export function ErrorNotice({
   code,
   rawMessage,
   onRetry,
@@ -4323,7 +4360,7 @@ function ErrorNotice({
   disabled?: boolean;
 }) {
   const { t, i18n } = useTranslation();
-  const { requireSignIn } = useAuth();
+  const { sessionExpired } = useAuth();
   const base = code ? code.split(":")[0] : "";
   const isCooldown = !rawMessage && isCooldownErrorCode(code);
   const initialSeconds = useMemo(
@@ -4363,9 +4400,13 @@ function ErrorNotice({
         ? t("chat.errors.assistant_unavailable", { seconds: remainingSeconds })
         : t("chat.errors.cooldown_ready");
   } else if (base === "unauthorized") {
-    text = t("chat.errors.unauthorized", {
-      defaultValue: "Your session expired. Sign in again to continue.",
-    });
+    text = sessionExpired
+      ? t("chat.errors.unauthorized", {
+          defaultValue: "Your session expired. Sign in again to continue.",
+        })
+      : t("chat.errors.unauthorized_restored", {
+          defaultValue: "You're signed back in. Try again to send your message.",
+        });
   } else {
     text = t(`chat.errors.${base}`, { defaultValue: t("chat.errors.assistant_error") });
   }
@@ -4380,8 +4421,10 @@ function ErrorNotice({
       base === "escalation_failed" ||
       base === "rate_limited");
   const showRetry =
-    Boolean(onRetry) && base !== "assistant_not_configured" && base !== "unauthorized";
-  const showSignIn = !rawMessage && base === "unauthorized";
+    Boolean(onRetry) &&
+    base !== "assistant_not_configured" &&
+    !(base === "unauthorized" && sessionExpired);
+  const showSignIn = !rawMessage && base === "unauthorized" && sessionExpired;
   const retryLabel = isCoolingDown
     ? t("chat.errors.retryIn", { time: countdownLabel })
     : base === "escalation_failed"
@@ -4421,7 +4464,9 @@ function ErrorNotice({
           {showSignIn && (
             <button
               type="button"
-              onClick={requireSignIn}
+              onClick={() => {
+                triggerInPlaceSignIn();
+              }}
               className="btn btn-sm btn-filled shrink-0"
             >
               {t("chat.errors.signIn")}
