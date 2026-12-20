@@ -1,9 +1,21 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 
 import type { PlaybackCheckupIssue, UserEscalation } from "../api";
-import { ChevronRight, LightbulbIcon, SparklesIcon, XIcon } from "./Icons";
+import { ChevronDown, ChevronRight, LightbulbIcon, SparklesIcon, XIcon } from "./Icons";
+
+const OWNER_REPLY_CHAR_THRESHOLD = 110;
+const OWNER_REPLY_LINE_THRESHOLD = 3;
+const CHECKUP_BLURB_CHAR_THRESHOLD = 95;
+const CHECKUP_BLURB_LINE_THRESHOLD = 2;
+
+function exceedsTextThreshold(text: string, charThreshold: number, lineThreshold: number): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (trimmed.length > charThreshold) return true;
+  return trimmed.split(/\r?\n/).length >= lineThreshold;
+}
 
 /**
  * Compact prioritized mobile notice slot for the Assistant landing page (< sm).
@@ -18,6 +30,7 @@ export function MobileChatNoticeSlot({
   onDismissReply,
   onDismissCheckup,
   initialNotice = "ownerReply",
+  initialExpanded = false,
 }: {
   ownerReply: UserEscalation | null;
   checkup: PlaybackCheckupIssue | null;
@@ -25,12 +38,15 @@ export function MobileChatNoticeSlot({
   onDismissReply: () => void;
   onDismissCheckup: () => void;
   initialNotice?: "ownerReply" | "checkup";
+  initialExpanded?: boolean;
 }) {
   const { t } = useTranslation();
   const [selected, setSelected] = useState<"ownerReply" | "checkup">(initialNotice);
+  const [expanded, setExpanded] = useState(initialExpanded);
+  const [measuredOverflow, setMeasuredOverflow] = useState<boolean | null>(null);
   const panelId = useId();
-
-  if (!ownerReply && !checkup) return null;
+  const bodyId = useId();
+  const bodyRef = useRef<HTMLParagraphElement | null>(null);
 
   const active: "ownerReply" | "checkup" =
     selected === "ownerReply"
@@ -40,7 +56,61 @@ export function MobileChatNoticeSlot({
       : checkup
         ? "checkup"
         : "ownerReply";
+
+  const checkupIdentity = checkup
+    ? `${checkup.kind}:${checkup.device}:${checkup.guide_id}:${checkup.count}:${checkup.from_res ?? ""}:${checkup.to_res ?? ""}:${checkup.codec ?? ""}`
+    : "";
+  const noticeKey = `${active}|${ownerReply?.id ?? ""}|${checkupIdentity}`;
+  const prevNoticeKeyRef = useRef(noticeKey);
+
+  useEffect(() => {
+    if (prevNoticeKeyRef.current !== noticeKey) {
+      prevNoticeKeyRef.current = noticeKey;
+      setExpanded(false);
+      setMeasuredOverflow(null);
+    }
+  }, [noticeKey]);
+
+  const checkupBlurb = checkup
+    ? t(`home.checkup.${checkup.kind}Blurb`, {
+        device: checkup.device,
+        count: checkup.count,
+        from_res: checkup.from_res ?? "",
+        to_res: checkup.to_res ?? "",
+        codec: checkup.codec ?? "DTS",
+      })
+    : "";
+
+  const activeText =
+    active === "ownerReply" && ownerReply ? (ownerReply.admin_reply ?? "") : checkupBlurb;
+
+  const likelyClipped =
+    active === "ownerReply" && ownerReply
+      ? exceedsTextThreshold(activeText, OWNER_REPLY_CHAR_THRESHOLD, OWNER_REPLY_LINE_THRESHOLD)
+      : checkup
+        ? exceedsTextThreshold(activeText, CHECKUP_BLURB_CHAR_THRESHOLD, CHECKUP_BLURB_LINE_THRESHOLD)
+        : false;
+
+  useEffect(() => {
+    if (expanded) return;
+    const el = bodyRef.current;
+    if (!el) return;
+
+    const measure = () => {
+      setMeasuredOverflow(el.scrollHeight > el.clientHeight + 1);
+    };
+
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [expanded, noticeKey, activeText]);
+
+  if (!ownerReply && !checkup) return null;
+
   const hasBoth = Boolean(ownerReply && checkup);
+  const showExpandToggle = expanded || (measuredOverflow ?? likelyClipped);
 
   return (
     <section
@@ -63,9 +133,35 @@ export function MobileChatNoticeSlot({
                     {ownerReply.summary}
                   </p>
                 )}
-                <p className="mt-1 line-clamp-3 text-footnote leading-[1.4] text-label-2">
+                <p
+                  id={bodyId}
+                  ref={bodyRef}
+                  className={`mt-1 whitespace-pre-line break-words text-footnote leading-[1.4] text-label-2${
+                    expanded ? "" : " line-clamp-3"
+                  }`}
+                >
                   {ownerReply.admin_reply}
                 </p>
+                {showExpandToggle && (
+                  <button
+                    type="button"
+                    aria-expanded={expanded}
+                    aria-controls={bodyId}
+                    onClick={() => setExpanded((prev) => !prev)}
+                    className="-mb-1.5 -ml-2 mt-0.5 inline-flex min-h-[44px] items-center gap-1 rounded-lg px-2 text-footnote font-medium text-accent-text transition-colors hover:bg-fill active:opacity-80"
+                  >
+                    <span>
+                      {expanded
+                        ? t("home.mobileNotice.showLess")
+                        : t("home.mobileNotice.showMore")}
+                    </span>
+                    <ChevronDown
+                      className={`h-3.5 w-3.5 shrink-0 transition-transform duration-200 ${
+                        expanded ? "rotate-180" : ""
+                      }`}
+                    />
+                  </button>
+                )}
               </div>
             </div>
             <button
@@ -105,18 +201,40 @@ export function MobileChatNoticeSlot({
                   codec: checkup.codec ?? "DTS",
                 })}
               </p>
-              <p className="mt-1 line-clamp-2 text-footnote leading-[1.4] text-label-2">
-                {t(`home.checkup.${checkup.kind}Blurb`, {
-                  device: checkup.device,
-                  count: checkup.count,
-                  from_res: checkup.from_res ?? "",
-                  to_res: checkup.to_res ?? "",
-                  codec: checkup.codec ?? "DTS",
-                })}
+              <p
+                id={bodyId}
+                ref={bodyRef}
+                className={`mt-1 text-footnote leading-[1.4] text-label-2${
+                  expanded ? "" : " line-clamp-2"
+                }`}
+              >
+                {checkupBlurb}
               </p>
+              {showExpandToggle && (
+                <button
+                  type="button"
+                  aria-expanded={expanded}
+                  aria-controls={bodyId}
+                  onClick={() => setExpanded((prev) => !prev)}
+                  className="-ml-2 mt-0.5 inline-flex min-h-[44px] items-center gap-1 rounded-lg px-2 text-footnote font-medium text-accent-text transition-colors hover:bg-fill active:opacity-80"
+                >
+                  <span>
+                    {expanded
+                      ? t("home.mobileNotice.showLess")
+                      : t("home.mobileNotice.showMore")}
+                  </span>
+                  <ChevronDown
+                    className={`h-3.5 w-3.5 shrink-0 transition-transform duration-200 ${
+                      expanded ? "rotate-180" : ""
+                    }`}
+                  />
+                </button>
+              )}
               <Link
                 to={`/guides/${checkup.guide_id}`}
-                className="btn btn-tinted mt-2.5 flex min-h-[44px] w-full items-center justify-center gap-1 px-4 py-2 text-footnote"
+                className={`btn btn-tinted flex min-h-[44px] w-full items-center justify-center gap-1 px-4 py-2 text-footnote ${
+                  showExpandToggle ? "mt-1" : "mt-2.5"
+                }`}
               >
                 <span className="min-w-0">{t("home.checkup.openGuide")}</span>
                 <ChevronRight className="h-3.5 w-3.5 shrink-0" />
@@ -132,7 +250,11 @@ export function MobileChatNoticeSlot({
             type="button"
             aria-expanded={active === "checkup"}
             aria-controls={panelId}
-            onClick={() => setSelected(active === "ownerReply" ? "checkup" : "ownerReply")}
+            onClick={() => {
+              setSelected(active === "ownerReply" ? "checkup" : "ownerReply");
+              setExpanded(false);
+              setMeasuredOverflow(null);
+            }}
             className="flex min-h-[44px] w-full items-center justify-between gap-2 px-3.5 py-2 text-left transition-colors hover:bg-fill focus-visible:outline-offset-[-2px]"
           >
             <span className="flex min-w-0 items-center gap-2">
