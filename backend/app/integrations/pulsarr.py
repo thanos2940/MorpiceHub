@@ -28,6 +28,7 @@ from app.integrations.base import (
     ServiceClient,
     ServiceMaintenanceError,
     async_ttl_cache,
+    sanitize_error_message,
 )
 
 if TYPE_CHECKING:
@@ -47,6 +48,21 @@ _BULK_FALLBACK_STATUS_CODES = {404, 405, 501}
 
 class _EmptyBulkQuotaResult(Exception):
     """Internal sentinel preventing async_ttl_cache from caching empty fallback results."""
+
+
+_WATCHLIST_STATUS_ALIASES = {
+    "watchlist": "watchlisted",
+    "synced": "watchlisted",
+    "completed": "available",
+}
+
+
+def normalize_watchlist_status(raw_status: Any) -> str:
+    """Normalize raw Pulsarr/Plex watchlist status tokens to canonical values."""
+    token = str(raw_status or "").strip().lower()
+    if not token:
+        return "watchlisted"
+    return _WATCHLIST_STATUS_ALIASES.get(token, token)
 
 
 def _normalize_media_type(raw_type: Any) -> str:
@@ -127,10 +143,10 @@ class PulsarrClient(ServiceClient):
                 spec = await self.get(path)
                 if isinstance(spec, dict) and spec.get("paths"):
                     return spec
-            except ServiceMaintenanceError:
+            except IntegrationError as exc:
+                if exc.status_code == 404:
+                    continue
                 raise
-            except IntegrationError:
-                continue
         raise IntegrationError(self.name, "could not locate the OpenAPI spec")
 
     @async_ttl_cache(ttl=TTL_METADATA)
@@ -533,26 +549,37 @@ class PulsarrClient(ServiceClient):
         if all(isinstance(res, Exception) for res in sub_results):
             raise sub_results[0]
 
+        failed_subcalls: list[str] = []
+        failure_reasons: list[str] = []
+
         if isinstance(movie_q_res, Exception):
             log.warning("Pulsarr movie quota fetch failed for %s: %s", pulsarr_user_id, movie_q_res)
+            failed_subcalls.append("movie_quota")
+            failure_reasons.append(sanitize_error_message(movie_q_res))
             movie_q: dict[str, Any] | None = None
         else:
             movie_q = movie_q_res if isinstance(movie_q_res, dict) else None
 
         if isinstance(show_q_res, Exception):
             log.warning("Pulsarr show quota fetch failed for %s: %s", pulsarr_user_id, show_q_res)
+            failed_subcalls.append("show_quota")
+            failure_reasons.append(sanitize_error_message(show_q_res))
             show_q: dict[str, Any] | None = None
         else:
             show_q = show_q_res if isinstance(show_q_res, dict) else None
 
         if isinstance(held_res, Exception):
             log.warning("Pulsarr held count fetch failed for %s: %s", pulsarr_user_id, held_res)
+            failed_subcalls.append("pending_held_count")
+            failure_reasons.append(sanitize_error_message(held_res))
             held_counts = {"movie": 0, "show": 0}
         else:
             held_counts = held_res if isinstance(held_res, dict) else {"movie": 0, "show": 0}
 
         if isinstance(watchlist_res, Exception):
             log.warning("Pulsarr watchlist fetch failed for %s: %s", pulsarr_user_id, watchlist_res)
+            failed_subcalls.append("watchlist")
+            failure_reasons.append(sanitize_error_message(watchlist_res))
             watchlist_raw: list[dict] = []
         else:
             watchlist_raw = watchlist_res if isinstance(watchlist_res, list) else []
@@ -572,7 +599,7 @@ class PulsarrClient(ServiceClient):
             if not isinstance(raw, dict):
                 continue
             rk = raw.get("rating_key") or raw.get("ratingKey") or raw.get("key")
-            status = str(raw.get("status") or "watchlist").strip().lower()
+            status = normalize_watchlist_status(raw.get("status"))
             entry: dict[str, Any] = {
                 "title": str(raw.get("title") or raw.get("contentTitle") or "").strip(),
                 "media_type": _normalize_media_type(
@@ -592,7 +619,7 @@ class PulsarrClient(ServiceClient):
             if item["status"] in _PENDING_WATCHLIST_STATUSES
         ]
 
-        return {
+        summary: dict[str, Any] = {
             "movie": movie,
             "show": show,
             "any_exceeded": any_exceeded,
@@ -601,13 +628,28 @@ class PulsarrClient(ServiceClient):
             "pending_items": pending_items,
             "watchlist_items": normalized_watchlist,
         }
+        if failed_subcalls:
+            unique_reasons = list(dict.fromkeys(r for r in failure_reasons if r))
+            degraded_reason = sanitize_error_message(
+                "; ".join(unique_reasons) if unique_reasons else "Partial Pulsarr quota failure"
+            )
+            summary["degraded"] = True
+            summary["degraded_reason"] = degraded_reason
+            summary["failed_subcalls"] = failed_subcalls
+        return summary
 
 
-async def resolve_pulsarr_user_id(user: User) -> str | None:
+async def resolve_pulsarr_user_id(
+    user: User,
+    *,
+    raise_on_error: bool = False,
+) -> str | None:
     """Look up the Pulsarr user id for `user` without touching any DB session.
 
     Returns the stored id when present, otherwise asks Pulsarr. Safe to run
     inside an `asyncio.gather` alongside other work; callers persist the result.
+    When `raise_on_error=True`, lookup exceptions propagate instead of
+    collapsing to `None`.
     """
     if getattr(user, "pulsarr_user_id", None):
         return str(user.pulsarr_user_id)
@@ -616,6 +658,8 @@ async def resolve_pulsarr_user_id(user: User) -> str | None:
     try:
         rec = await pulsarr.find_user(user.username, getattr(user, "plex_uuid", None))
     except Exception as exc:  # noqa: BLE001 - best-effort user resolution
+        if raise_on_error:
+            raise
         log.warning("Could not resolve Pulsarr user id for %s: %s", getattr(user, "username", "?"), exc)
         return None
     if rec and rec.get("id") is not None:
@@ -628,11 +672,12 @@ async def ensure_pulsarr_user_id(
     session: Session | None = None,
     *,
     session_factory: Any = None,
+    raise_on_error: bool = False,
 ) -> str | None:
     """Resolve and persist `user.pulsarr_user_id` lazily if missing."""
     if getattr(user, "pulsarr_user_id", None):
         return str(user.pulsarr_user_id)
-    pid = await resolve_pulsarr_user_id(user)
+    pid = await resolve_pulsarr_user_id(user, raise_on_error=raise_on_error)
     if not pid:
         return None
     from app.models import User as UserModel

@@ -8,8 +8,7 @@ import ErrorBoundary from "./components/ErrorBoundary";
 import Layout, { BrandMark } from "./components/Layout";
 import { SkipToContentLink } from "./components/SkipToContentLink";
 import { Spinner } from "./components/Icons";
-import { OfflineBanner } from "./components/OfflineBanner";
-import { SessionExpiredBanner } from "./components/SessionExpiredBanner";
+import { StatusBannerSlot, useActiveStatusBanner } from "./components/StatusBannerSlot";
 import { clearReturnPath, peekReturnPath, saveReturnPath } from "./utils/returnPath";
 // Split off route pages so signed-out visitors on /login or /guides never
 // download ChatPage, and signed-in users never download LoginPage, Guides,
@@ -130,6 +129,7 @@ function RouteFallback() {
 export default function App() {
   const { t } = useTranslation();
   const { user, loading, offline } = useAuth();
+  const hasStatusBanner = useActiveStatusBanner() !== null;
   const location = useLocation();
   const onChat = location.pathname === "/";
   const [hasVisitedChat, setHasVisitedChat] = useState(
@@ -163,9 +163,12 @@ export default function App() {
     // index.html, so starting the app reads as one continuous picture. The
     // spinner hangs below it without moving it off centre.
     return (
-      <>
-        <OfflineBanner />
-        <div role="status" aria-live="polite" className="relative flex h-full items-center justify-center bg-canvas">
+      <div
+        data-status-banner={hasStatusBanner ? "active" : undefined}
+        className="relative flex h-full w-full flex-col overflow-hidden bg-canvas"
+      >
+        <StatusBannerSlot />
+        <div role="status" aria-live="polite" className="relative flex min-h-0 flex-1 items-center justify-center">
           <BrandMark size={72} />
           {loading && (
             <>
@@ -174,24 +177,26 @@ export default function App() {
             </>
           )}
         </div>
-      </>
+      </div>
     );
   }
 
   if (!user) {
     return (
-      <>
-        <OfflineBanner />
+      <div
+        data-status-banner={hasStatusBanner ? "active" : undefined}
+        className="relative flex h-full w-full flex-col overflow-hidden bg-canvas"
+      >
         {/* Signed-out screens have no shell, so they bring their own scroller
          (the document itself never scrolls — see index.css). */}
-        <div className="relative h-full overflow-hidden bg-canvas">
-          <Ambient />
-          <SkipToContentLink />
-          <main
-            id="main-content"
-            tabIndex={-1}
-            className="relative z-[1] h-full overflow-y-auto overflow-x-hidden overscroll-contain focus:outline-none"
-          >
+        <Ambient />
+        <SkipToContentLink />
+        <StatusBannerSlot />
+        <main
+          id="main-content"
+          tabIndex={-1}
+          className="relative z-[1] flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden overscroll-contain focus:outline-none"
+        >
           <ErrorBoundary resetKey={location.pathname}>
             <Suspense fallback={<RouteFallback />}>
               <Routes>
@@ -203,9 +208,8 @@ export default function App() {
               </Routes>
             </Suspense>
           </ErrorBoundary>
-          </main>
-        </div>
-      </>
+        </main>
+      </div>
     );
   }
 
@@ -217,10 +221,7 @@ export default function App() {
   const section = location.pathname.split("/")[1] ?? "";
 
   return (
-    <>
-      <OfflineBanner />
-      <SessionExpiredBanner />
-      <Layout>
+    <Layout>
       {shouldMountChat && (
         <div className={onChat ? "flex h-full min-h-0 flex-1 flex-col overflow-hidden" : "hidden"}>
           <ErrorBoundary resetKey={location.pathname}>
@@ -270,6 +271,5 @@ export default function App() {
         </ErrorBoundary>
       )}
       </Layout>
-    </>
   );
 }

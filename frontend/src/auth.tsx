@@ -17,6 +17,7 @@ import {
   clearApiCache,
   emitConnectivityRecovery,
   NetworkError,
+  RequestTimeoutError,
   subscribeApiTransport,
   type User,
 } from "./api";
@@ -102,6 +103,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (!userRef.current && hasSignedInHint()) {
           saveReturnPath(activeRouteRef.current);
         }
+      } else if (error instanceof RequestTimeoutError) {
+        // A timed-out /auth/me check does not mean the session expired or the
+        // whole hub is offline. Keep the active session intact without forcing
+        // sign-out or setting global offline to true.
       } else if (error instanceof ApiError && error.status === 401) {
         setSignedInHint(false);
         offlineRef.current = false;

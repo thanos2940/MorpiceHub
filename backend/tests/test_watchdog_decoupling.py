@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import itertools
+import logging
 import time
 from datetime import UTC, datetime, timedelta
 
@@ -14,8 +15,10 @@ from sqlmodel import Session
 from app import main, push, watchdog
 from app.integrations import arr as arr_mod
 from app.integrations.arr import radarr, sonarr
+from app.integrations.downloads import user_can_see_media_download
 from app.integrations.maintainerr import maintainerr
 from app.integrations.pulsarr import pulsarr
+from app.integrations.qbittorrent import qbittorrent
 from app.integrations.tautulli import tautulli
 from app.models import PushSubscription, RequestAudit, Role, User, WatchdogStateEntry, utcnow
 
@@ -508,3 +511,342 @@ def test_regression_loops_are_decoupled_and_launched_independently():
     assert "asyncio.create_task(housekeeping_loop())" in lifespan_src
     assert "throttle_task.cancel()" in lifespan_src
     assert "housekeeping_task.cancel()" in lifespan_src
+
+
+@pytest.mark.asyncio
+async def test_arr_get_user_tag_ids_map_single_fetch_edge_cases_and_monkeypatch_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """ArrClient.get_user_tag_ids_map fetches tags once, handles edge cases, and preserves monkeypatch fallbacks."""
+    get_tags_calls = 0
+
+    async def fake_get_tags():
+        nonlocal get_tags_calls
+        get_tags_calls += 1
+        return [
+            {"id": 10, "label": "pulsarr-Nikos"},
+            {"id": 11, "label": "PULSARR-nikos"},
+            {"id": 20, "label": "pulsarr-user-nikos"},
+            {"id": 30, "label": "pulsarr-user-user-alex"},
+            {"id": 31, "label": "pulsarr-user-alex"},
+            {"id": 0, "label": "pulsarr-zero"},
+            {"id": None, "label": "pulsarr-broken"},
+            {"id": 99, "label": "   "},
+        ]
+
+    monkeypatch.setattr(radarr, "get_tags", fake_get_tags)
+
+    # Empty or blank usernames should not call get_tags at all.
+    assert await radarr.get_user_tag_ids_map(["", "   "]) == {}
+    assert get_tags_calls == 0
+
+    tag_map = await radarr.get_user_tag_ids_map(
+        ["  Nikos ", "NIKOS", "user-alex", "zero", "nobody", "", "  "]
+    )
+    assert get_tags_calls == 1
+    assert tag_map == {
+        "nikos": {10, 11, 20},
+        "user-alex": {30, 31},
+        "zero": {0},
+        "nobody": set(),
+    }
+
+    # Monkeypatch fallback: get_tag_id_for_user called once per distinct normalized username.
+    legacy_calls: list[str] = []
+
+    async def fake_legacy(username: str) -> int | None:
+        legacy_calls.append(username)
+        return 42 if username == "nikos" else None
+
+    monkeypatch.setattr(radarr, "get_tag_id_for_user", fake_legacy)
+    assert await radarr.get_user_tag_ids_map([" Nikos ", "nikos", "other"]) == {
+        "nikos": {42},
+        "other": set(),
+    }
+    assert legacy_calls == ["nikos", "other"]
+    assert get_tags_calls == 1
+
+    # Monkeypatch fallback: get_user_tag_ids takes precedence and is called once per distinct username.
+    direct_calls: list[str] = []
+
+    async def fake_direct(username: str) -> set[int]:
+        direct_calls.append(username)
+        return {7, 8} if username == "nikos" else set()
+
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_direct)
+    assert await radarr.get_user_tag_ids_map(["Nikos", "NIKOS", "other"]) == {
+        "nikos": {7, 8},
+        "other": set(),
+    }
+    assert direct_calls == ["nikos", "other"]
+
+
+@pytest.mark.asyncio
+async def test_user_can_see_media_download_short_circuits_empty_tags_and_uses_precomputed_sets(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Empty item_tags short-circuit without Arr lookups; precomputed tag sets bypass get_user_tag_ids."""
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "rad-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "son-key")
+
+    async def fail_if_called(_username: str) -> set[int]:
+        raise AssertionError("get_user_tag_ids should not be called")
+
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fail_if_called)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fail_if_called)
+
+    regular = User(id=1, plex_uuid="u1", plex_user_id="1", username="nikos", role=Role.USER)
+    admin = User(id=2, plex_uuid="a1", plex_user_id="2", username="admin", role=Role.ADMIN)
+
+    # Admin still sees untagged items.
+    assert await user_can_see_media_download(admin, "movie", []) is True
+    assert await user_can_see_media_download(admin, None, None) is True
+
+    # Regular user with empty/None tags short-circuits without calling Arr.
+    assert await user_can_see_media_download(regular, "movie", None) is False
+    assert await user_can_see_media_download(regular, "show", []) is False
+    assert await user_can_see_media_download(regular, None, set()) is False
+
+    # Precomputed sets (including empty set()) avoid calling get_user_tag_ids.
+    assert (
+        await user_can_see_media_download(
+            regular, "movie", {5}, radarr_user_tags={5}, sonarr_user_tags=set()
+        )
+        is True
+    )
+    assert (
+        await user_can_see_media_download(
+            regular, "movie", {5}, radarr_user_tags=set(), sonarr_user_tags={5}
+        )
+        is False
+    )
+    assert (
+        await user_can_see_media_download(
+            regular, None, {9}, radarr_user_tags=set(), sonarr_user_tags={9}
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_stuck_downloads_precomputes_arr_tags_once_and_skips_untagged(
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Watchdog calls radarr/sonarr get_tags at most once per pass and skips untagged downloads."""
+    users: list[User] = []
+    for idx, uname in enumerate(("alice", "bob", "charlie", "  ")):
+        u = User(
+            plex_uuid=f"sd-uuid-{idx}",
+            plex_user_id=f"sd-plex-{idx}",
+            username=uname,
+            role=Role.USER,
+        )
+        db.add(u)
+        users.append(u)
+    db.commit()
+    for u in users:
+        db.refresh(u)
+
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "rad-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "son-key")
+
+    radarr_tag_fetches = 0
+    sonarr_tag_fetches = 0
+
+    async def fake_radarr_get_tags():
+        nonlocal radarr_tag_fetches
+        radarr_tag_fetches += 1
+        return [
+            {"id": 101, "label": "pulsarr-user-alice"},
+            {"id": 102, "label": "pulsarr-bob"},
+        ]
+
+    async def fake_sonarr_get_tags():
+        nonlocal sonarr_tag_fetches
+        sonarr_tag_fetches += 1
+        return [
+            {"id": 201, "label": "pulsarr-alice"},
+            {"id": 202, "label": "pulsarr-user-charlie"},
+        ]
+
+    monkeypatch.setattr(radarr, "get_tags", fake_radarr_get_tags)
+    monkeypatch.setattr(sonarr, "get_tags", fake_sonarr_get_tags)
+
+    # Guard against regression back to per-pair get_user_tag_ids calls.
+    orig_radarr_get_user_tag_ids = arr_mod.ArrClient.get_user_tag_ids
+    per_pair_calls = 0
+
+    async def guarded_get_user_tag_ids(self, username: str) -> set[int]:
+        nonlocal per_pair_calls
+        per_pair_calls += 1
+        return await orig_radarr_get_user_tag_ids(self, username)
+
+    monkeypatch.setattr(arr_mod.ArrClient, "get_user_tag_ids", guarded_get_user_tag_ids)
+
+    stuck_items = [
+        {"hash": "h1", "title": "Alice Movie", "media_type": "movie", "stuck": True, "stuck_reason": "stalled", "_tags": [101]},
+        {"hash": "h2", "title": "Bob Movie", "media_type": "movie", "stuck": True, "stuck_reason": "stalled", "_tags": [102]},
+        {"hash": "h3", "title": "Charlie Show", "media_type": "show", "stuck": True, "stuck_reason": "no_space", "_tags": [202]},
+        {"hash": "h4", "title": "Unknown Type Sonarr", "media_type": None, "stuck": True, "stuck_reason": "stalled", "_tags": [201]},
+        {"hash": "h5", "title": "Untagged Item", "media_type": "movie", "stuck": True, "stuck_reason": "stalled", "_tags": []},
+        {"hash": "h6", "title": "Missing Tags Item", "media_type": None, "stuck": True, "stuck_reason": "stalled"},
+    ]
+
+    async def fake_telemetry(_user, *, include_tags: bool = False):
+        assert include_tags is True
+        return {"downloads": stuck_items}
+
+    notified: list[tuple[int, str, str]] = []
+
+    async def fake_notify_user_stuck(user_id: int, title: str, reason: str) -> int:
+        notified.append((user_id, title, reason))
+        return 1
+
+    monkeypatch.setattr(watchdog, "get_filtered_download_telemetry", fake_telemetry)
+    monkeypatch.setattr(push, "notify_user_stuck_download", fake_notify_user_stuck)
+
+    state = watchdog.WatchdogState()
+    sent = await watchdog._check_stuck_downloads_notifications(state)
+
+    assert sent == 4
+    assert radarr_tag_fetches == 1
+    assert sonarr_tag_fetches == 1
+    assert per_pair_calls == 0
+    assert set(notified) == {
+        (users[0].id, "Alice Movie", "stalled"),
+        (users[0].id, "Unknown Type Sonarr", "stalled"),
+        (users[1].id, "Bob Movie", "stalled"),
+        (users[2].id, "Charlie Show", "no_space"),
+    }
+
+    # If only untagged stuck downloads exist, neither Radarr nor Sonarr get_tags is called.
+    radarr_tag_fetches = 0
+    sonarr_tag_fetches = 0
+    stuck_items[:] = [
+        {"hash": "u1", "title": "Untagged", "media_type": "movie", "stuck": True, "stuck_reason": "stalled", "_tags": []},
+    ]
+    assert await watchdog._check_stuck_downloads_notifications(state) == 0
+    assert radarr_tag_fetches == 0
+    assert sonarr_tag_fetches == 0
+
+    # If only movie stuck downloads exist, only Radarr get_tags is called (0 Sonarr calls).
+    stuck_items[:] = [
+        {"hash": "m1", "title": "Only Movie", "media_type": "movie", "stuck": True, "stuck_reason": "stalled", "_tags": [101]},
+    ]
+    notified.clear()
+    assert await watchdog._check_stuck_downloads_notifications(state) == 1
+    assert radarr_tag_fetches == 1
+    assert sonarr_tag_fetches == 0
+    assert notified == [(users[0].id, "Only Movie", "stalled")]
+
+
+@pytest.mark.asyncio
+async def test_stuck_downloads_unconfigured_arr_fallback_notifies_regular_users(
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """When neither Radarr nor Sonarr is configured (only qBittorrent), regular users see stuck downloads."""
+    u = User(plex_uuid="qb-u1", plex_user_id="qb-1", username="alice", role=Role.USER)
+    db.add(u)
+    db.commit()
+    db.refresh(u)
+
+    monkeypatch.setattr(radarr, "base_url", "")
+    monkeypatch.setattr(radarr, "api_key", "")
+    monkeypatch.setattr(sonarr, "base_url", "")
+    monkeypatch.setattr(sonarr, "api_key", "")
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qbit.test:8080")
+
+    async def fake_telemetry(_user, *, include_tags: bool = False):
+        return {
+            "downloads": [
+                {"hash": "qb1", "title": "Untagged Torrent", "media_type": None, "stuck": True, "stuck_reason": "stalled"}
+            ]
+        }
+
+    notified: list[tuple[int, str, str]] = []
+
+    async def fake_notify(user_id: int, title: str, reason: str) -> int:
+        notified.append((user_id, title, reason))
+        return 1
+
+    monkeypatch.setattr(watchdog, "get_filtered_download_telemetry", fake_telemetry)
+    monkeypatch.setattr(push, "notify_user_stuck_download", fake_notify)
+
+    sent = await watchdog._check_stuck_downloads_notifications(watchdog.WatchdogState())
+    assert sent == 1
+    assert notified == [(u.id, "Untagged Torrent", "stalled")]
+
+
+@pytest.mark.asyncio
+async def test_stuck_downloads_isolates_single_arr_tag_fetch_outage(
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """If Radarr get_tags fails once, watchdog logs once, skips Radarr matches, and still evaluates Sonarr."""
+    alice = User(plex_uuid="iso-u1", plex_user_id="iso-1", username="alice", role=Role.USER)
+    bob = User(plex_uuid="iso-u2", plex_user_id="iso-2", username="bob", role=Role.USER)
+    db.add(alice)
+    db.add(bob)
+    db.commit()
+    db.refresh(alice)
+    db.refresh(bob)
+
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "rad-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "son-key")
+
+    radarr_attempts = 0
+    sonarr_attempts = 0
+
+    async def failing_radarr_get_tags():
+        nonlocal radarr_attempts
+        radarr_attempts += 1
+        raise RuntimeError("radarr timeout")
+
+    async def ok_sonarr_get_tags():
+        nonlocal sonarr_attempts
+        sonarr_attempts += 1
+        return [{"id": 50, "label": "pulsarr-user-alice"}]
+
+    monkeypatch.setattr(radarr, "get_tags", failing_radarr_get_tags)
+    monkeypatch.setattr(sonarr, "get_tags", ok_sonarr_get_tags)
+
+    async def fake_telemetry(_user, *, include_tags: bool = False):
+        return {
+            "downloads": [
+                {"hash": "m1", "title": "Radarr Movie", "media_type": "movie", "stuck": True, "stuck_reason": "stalled", "_tags": [50]},
+                {"hash": "s1", "title": "Sonarr Show", "media_type": "show", "stuck": True, "stuck_reason": "stalled", "_tags": [50]},
+                {"hash": "n1", "title": "Untyped Sonarr", "media_type": None, "stuck": True, "stuck_reason": "stalled", "_tags": [50]},
+            ]
+        }
+
+    notified: list[tuple[int, str, str]] = []
+
+    async def fake_notify(user_id: int, title: str, reason: str) -> int:
+        notified.append((user_id, title, reason))
+        return 1
+
+    monkeypatch.setattr(watchdog, "get_filtered_download_telemetry", fake_telemetry)
+    monkeypatch.setattr(push, "notify_user_stuck_download", fake_notify)
+
+    with caplog.at_level(logging.WARNING, logger="app.watchdog"):
+        sent = await watchdog._check_stuck_downloads_notifications(watchdog.WatchdogState())
+
+    assert radarr_attempts == 1
+    assert sonarr_attempts == 1
+    radarr_warnings = [r for r in caplog.records if "Radarr tag lookup failed" in r.message]
+    assert len(radarr_warnings) == 1
+    assert sent == 2
+    assert set(notified) == {
+        (alice.id, "Sonarr Show", "stalled"),
+        (alice.id, "Untyped Sonarr", "stalled"),
+    }
+
