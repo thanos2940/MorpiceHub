@@ -22,7 +22,6 @@ import {
   type DownloadTelemetry,
   type GetRequestOptions,
   type IntegrationDiagnostic,
-  type PlaybackSession,
   type PlexLibrariesResponse,
   type PlexLibrarySection,
   type QuotaMeter,

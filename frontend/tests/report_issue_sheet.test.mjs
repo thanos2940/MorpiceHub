@@ -106,6 +106,7 @@ function createStubDom() {
       this.attributes = new Map();
       this.style = {
         setProperty() {},
+        removeProperty() {},
       };
       this.disabled = false;
       this.value = "";
