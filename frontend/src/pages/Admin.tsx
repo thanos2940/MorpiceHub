@@ -733,7 +733,7 @@ export default function AdminPage() {
       const fresh = await api.integrations(true);
       setIntegrations(fresh);
       setLoadedTabs((prev) => new Set([...prev, "integrations"]));
-      void loadOverview();
+      void loadOverview(true);
     } catch (err) {
       const resolved = resolveAdminError(err, t, t("admin.loadError"));
       setToast({
@@ -854,21 +854,25 @@ export default function AdminPage() {
           message: t("admin.integrationDiag.breakerResetClosed", { service: label }),
         });
       } else {
+        const probeErr = resolveProbeError(res.status, t);
         setToast({
           id: `int-reset-fail-${service}-${Date.now()}`,
           type: "error",
           title: t("admin.integrationDiag.breakerResetUnreachable", { service: label }),
-          message: res.status.error ?? t("admin.unreachable"),
+          message: probeErr.message,
+          diagnostic: probeErr.diagnostic,
         });
       }
       void loadOverview();
     } catch (err) {
       const label = formatIntegrationName(service);
+      const resolved = resolveAdminError(err, t, t("admin.loadError"));
       setToast({
         id: `int-reset-err-${service}-${Date.now()}`,
         type: "error",
         title: t("admin.integrationDiag.breakerResetError", { service: label }),
-        message: resolveAdminErrorMessage(err, t, t("admin.loadError")),
+        message: resolved.message,
+        diagnostic: resolved.diagnostic,
       });
     } finally {
       setResettingBreaker(null);
