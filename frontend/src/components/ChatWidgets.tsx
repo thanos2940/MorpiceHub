@@ -30,6 +30,7 @@ import {
   resolvePlaybackReasons,
 } from "../utils/widgetI18n";
 import {
+  filterDegradedForMaintenance,
   localizeDownloadState,
   localizeTrackLabel,
 } from "../utils/statusMappers";
@@ -1319,10 +1320,13 @@ function AdminHealthWidget({ widget }: { widget: AdminHealthData }) {
   const radarrWarnings = widget.arr_health?.radarr ?? [];
   const sonarrWarnings = widget.arr_health?.sonarr ?? [];
   const counts = widget.counts;
-  const degradedMap: Record<string, string> = {
-    ...(widget.arr_health?.degraded ?? {}),
-    ...(widget.degraded ?? {}),
-  };
+  const degradedMap = filterDegradedForMaintenance(
+    {
+      ...(widget.arr_health?.degraded ?? {}),
+      ...(widget.degraded ?? {}),
+    },
+    widget.services,
+  );
   const degradedKeys = Object.keys(degradedMap);
   const degradedNames = degradedKeys
     .map((k) => (k.toLowerCase() === "qbittorrent" ? "qBittorrent" : k.charAt(0).toUpperCase() + k.slice(1)))

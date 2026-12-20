@@ -1713,6 +1713,7 @@ export interface AdminOverview {
 
 export interface AdminSessionsResponse {
   available: boolean;
+  maintenance?: boolean;
   sessions: PlaybackSession[];
   server_load: ServerLoad | null;
 }

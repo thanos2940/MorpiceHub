@@ -26,7 +26,6 @@ import {
   type PlexLibrariesResponse,
   type PlexLibrarySection,
   type QuotaMeter,
-  type ServerLoad,
   type SharedMutationItem,
 } from "../api";
 import {
@@ -82,6 +81,7 @@ import {
 } from "../utils/media";
 import {
   formatIntegrationName,
+  isCompositeDegradedKeyInMaintenance,
   localizeDownloadState,
   resolveArrServiceState,
   resolveTelemetryState,
@@ -370,11 +370,9 @@ export default function AdminPage() {
   const [downloads, setDownloads] = useState<DownloadTelemetry | null>(
     () => initialCache.downloads ?? null,
   );
-  const [sessionsData, setSessionsData] = useState<{
-    available: boolean;
-    sessions: PlaybackSession[];
-    server_load: ServerLoad | null;
-  } | null>(() => initialCache.sessions ?? null);
+  const [sessionsData, setSessionsData] = useState<AdminSessionsResponse | null>(
+    () => initialCache.sessions ?? null,
+  );
 
   const [quotas, setQuotas] = useState<AdminQuotaUser[]>(() => initialCache.quotas?.users ?? []);
   const [quotasConfigured, setQuotasConfigured] = useState(
@@ -1163,7 +1161,9 @@ export default function AdminPage() {
     const degradedMap = overview
       ? Object.fromEntries(
           Object.entries(overview.degraded ?? {}).filter(
-            ([key]) => !overview.services?.[key]?.maintenance,
+            ([key]) =>
+              !overview.services?.[key]?.maintenance &&
+              !isCompositeDegradedKeyInMaintenance(key, overview.services),
           ),
         )
       : {};
@@ -1574,7 +1574,15 @@ export default function AdminPage() {
                     </p>
                   </div>
                 )}
-                {downloads && !downloads.available ? (
+                {downloads?.maintenance ? (
+                  <div
+                    role="status"
+                    className="flex items-start gap-3 rounded-card border border-warning/25 bg-warning/[0.08] px-4 py-4 text-subhead text-label"
+                  >
+                    <InfoIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+                    <p className="min-w-0 flex-1">{t("status.downloadsMaintenance")}</p>
+                  </div>
+                ) : downloads && !downloads.available ? (
                   <div
                     role="alert"
                     className="flex items-start gap-3 rounded-card border border-warning/25 bg-warning/[0.1] px-4 py-4 text-subhead text-label"
@@ -1700,7 +1708,9 @@ export default function AdminPage() {
             {tab === "streams" && (() => {
               const serverLoad = sessionsData?.server_load ?? null;
               const streamsUnreachable = Boolean(tabErrors.streams) && !sessionsData;
-              const telemetryState = resolveTelemetryState(serverLoad, streamsUnreachable);
+              const telemetryState = sessionsData?.maintenance
+                ? "maintenance"
+                : resolveTelemetryState(serverLoad, streamsUnreachable);
               const isMaintenance = telemetryState === "maintenance";
               const heroIsAlert =
                 !isMaintenance &&
@@ -2062,7 +2072,15 @@ export default function AdminPage() {
                       </Link>
                     </div>
 
-                    {!sessionsData?.available ? (
+                    {sessionsData?.maintenance ? (
+                      <EmptyState
+                        framed
+                        tone="amber"
+                        icon={<InfoIcon className="h-7 w-7" />}
+                        title={t("admin.ops.streamsMaintenanceTitle")}
+                        blurb={t("admin.ops.streamsMaintenanceBlurb")}
+                      />
+                    ) : !sessionsData?.available ? (
                       <EmptyState
                         framed
                         tone="amber"
