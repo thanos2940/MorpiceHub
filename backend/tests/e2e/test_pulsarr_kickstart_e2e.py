@@ -425,7 +425,7 @@ class TestTier1F3ChatPromptRouting:
         assert "request_media" in instruction
         assert "watchlist" in instruction.lower()
 
-    def test_f3_02_prompt_text_reserves_download_media_for_kickstart(self, linked_user):
+    def test_f3_02_prompt_text_reserves_download_media_for_kickstart(self, linked_user, mock_radarr_configured):
         instruction = build_system_instruction(linked_user)
         # Verify prompt documents that download_media triggers auto-search / kickstart
         assert "download_media" in instruction

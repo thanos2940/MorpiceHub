@@ -29,10 +29,9 @@ from starlette.types import Receive, Scope, Send
 from app import __version__
 from app.config import REPO_ROOT, settings
 from app.db import init_db
-from app.errors import StructuredHTTPException
+from app.errors import StructuredHTTPException, integration_error_response
 from app.integrations.base import (
     IntegrationError,
-    ServiceMaintenanceError,
     close_http_client,
     load_maintenance_state,
 )
@@ -438,23 +437,16 @@ app.include_router(push.router, prefix="/api")
 
 
 @app.exception_handler(IntegrationError)
-async def integration_error_handler(request: Request, exc: IntegrationError):
-    """Map unhandled upstream IntegrationError to HTTP 503 (maintenance) or HTTP 502."""
-    if isinstance(exc, ServiceMaintenanceError):
-        log.info(
-            "Integration in maintenance mode on %s %s: %s",
-            request.method,
-            request.url.path,
-            exc,
-        )
-        return JSONResponse(
-            {"detail": f"Service in maintenance mode: {exc.public_message}"},
-            status_code=503,
-        )
-    log.warning("Upstream integration error on %s %s: %s", request.method, request.url.path, exc)
-    return JSONResponse(
-        {"detail": f"Upstream service unavailable: {exc.public_message}"},
-        status_code=502,
+async def integration_error_handler(request: Request, exc: IntegrationError) -> JSONResponse:
+    """Map unhandled upstream IntegrationError to HTTP 503 (maintenance/open breaker) or HTTP 502."""
+    return integration_error_response(
+        exc,
+        fallback_error_code="upstream_unavailable",
+        fallback_detail=f"Upstream service unavailable: {exc.public_message}",
+        maintenance_detail=f"Service in maintenance mode: {exc.public_message}",
+        breaker_detail=f"Upstream service temporarily unavailable: {exc.public_message}",
+        logger=log,
+        log_context=f"Upstream integration error on {request.method} {request.url.path}",
     )
 
 
