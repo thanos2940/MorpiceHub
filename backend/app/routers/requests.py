@@ -25,7 +25,17 @@ from app.config import settings
 from app.db import engine, get_session
 from app.errors import StructuredHTTPException
 from app.integrations.arr import radarr, sonarr
-from app.integrations.base import IntegrationError, NotConfigured, sanitize_error_message
+from app.integrations.base import (
+    IntegrationCallResult,
+    IntegrationError,
+    NotConfigured,
+    ServiceMaintenanceError,
+    call_integration,
+    ensure_maintenance_state_loaded,
+    is_service_in_maintenance,
+    record_maintenance,
+    sanitize_error_message,
+)
 from app.integrations.downloads import (
     get_filtered_download_telemetry,
     is_arr_record_downloading,
@@ -36,7 +46,6 @@ from app.integrations.download_health import (
     diagnose_arr_record,
     queue_record_identity,
     reason_severity,
-    select_worst_arr_record,
 )
 from app.integrations.maintainerr import maintainerr
 from app.integrations.plex import plex
@@ -480,14 +489,24 @@ class _PendingItemIndex:
 async def leaving_soon(_: User = Depends(get_current_user)) -> dict[str, Any]:
     """Items currently scheduled for Maintainerr cleanup."""
     if not maintainerr.configured:
-        return {"configured": False, "items": [], "degraded": {}}
-    try:
-        items = await maintainerr.get_leaving_soon()
-        return {"configured": True, "items": items, "degraded": {}}
-    except IntegrationError as exc:
-        sanitized = sanitize_error_message(exc)
-        log.warning("Maintainerr leaving-soon fetch failed: %s", sanitized)
-        return {"configured": True, "items": [], "degraded": {"maintainerr": sanitized}}
+        return {"configured": False, "items": [], "degraded": {}, "maintenance": []}
+    degraded: dict[str, str] = {}
+    maintenance: list[str] = []
+    outcome = await call_integration(
+        "maintainerr",
+        maintainerr.get_leaving_soon,
+        default=[],
+        degraded=degraded,
+        maintenance=maintenance,
+        logger=log,
+        context="Maintainerr leaving-soon fetch",
+    )
+    return {
+        "configured": True,
+        "items": outcome.value,
+        "degraded": degraded,
+        "maintenance": maintenance,
+    }
 
 
 @router.post("/leaving-soon/rescue")
@@ -811,11 +830,13 @@ async def get_my_requests(
     )
     if isinstance(session, Session):
         raw_audit_rows = list(session.exec(audit_stmt).all())
+        ensure_maintenance_state_loaded(session=session)
         session.expunge_all()
         session.close()
     else:
         with Session(engine, expire_on_commit=False) as db_session:
             raw_audit_rows = list(db_session.exec(audit_stmt).all())
+            ensure_maintenance_state_loaded(session=db_session)
 
     deduped_audits, all_audit_titles, all_audit_external_ids = _deduplicate_audit_rows(
         raw_audit_rows,
@@ -827,7 +848,7 @@ async def get_my_requests(
     audit_records = sliced_audits[:effective_limit]
 
     if effective_offset > 0 and not audit_records:
-        return {"requests": [], "quota": None, "has_more": False, "degraded": {}}
+        return {"requests": [], "quota": None, "has_more": False, "degraded": {}, "maintenance": []}
 
     # 2. Fetch downloads, queues, user tags, the shared availability index,
     #    the watchlist, and Pulsarr quota resolution all concurrently in one gather.
@@ -844,21 +865,25 @@ async def get_my_requests(
     resolved_pulsarr_uid: str | None = None
 
     degraded: dict[str, str] = {}
+    maintenance: list[str] = []
 
-    async def _fetch_pulsarr_quota() -> tuple[str | None, dict[str, Any] | None, str | None]:
+    async def _fetch_pulsarr_quota() -> tuple[str | None, dict[str, Any] | None]:
         # Session-free lookup: this runs inside the gather below, so the
         # discovered id is persisted on `session` only after the gather.
         pid = existing_pulsarr_uid or await resolve_pulsarr_user_id(user)
         discovered_pid = pid if pid and not existing_pulsarr_uid else None
         if not pid:
-            return None, None, None
-        try:
-            summary = await pulsarr.get_user_limit_summary(pid)
-        except Exception as exc:  # noqa: BLE001
-            sanitized = sanitize_error_message(exc)
-            log.warning("Failed to fetch quota for %s: %s", user.username, sanitized)
-            return discovered_pid, None, sanitized
-        return discovered_pid, summary, None
+            return None, None
+        summary_outcome = await call_integration(
+            "pulsarr",
+            lambda: pulsarr.get_user_limit_summary(pid),
+            default=None,
+            degraded=degraded,
+            maintenance=maintenance,
+            logger=log,
+            context=f"Quota fetch for {user.username}",
+        )
+        return discovered_pid, summary_outcome.value
 
     if effective_offset == 0:
         fetch_downloads = True
@@ -884,25 +909,89 @@ async def get_my_requests(
     task_keys: list[str] = []
 
     if fetch_downloads:
+        if qbittorrent.configured and is_service_in_maintenance("qbittorrent"):
+            record_maintenance(maintenance, "qbittorrent")
         tasks.append(get_filtered_download_telemetry(user))
         task_keys.append("downloads")
 
     if fetch_radarr:
-        tasks.extend([radarr.get_queue(), radarr.get_user_tag_ids(username)])
+        tasks.extend(
+            [
+                call_integration(
+                    "radarr",
+                    radarr.get_queue,
+                    default=[],
+                    degraded=degraded,
+                    maintenance=maintenance,
+                    logger=log,
+                    context=f"Radarr queue fetch for {user.username}",
+                ),
+                call_integration(
+                    "radarr",
+                    lambda: radarr.get_user_tag_ids(username),
+                    default=set(),
+                    degraded=degraded,
+                    maintenance=maintenance,
+                    logger=log,
+                    context=f"Radarr user tags fetch for {user.username}",
+                ),
+            ]
+        )
         task_keys.extend(["radarr_queue", "radarr_user_tags"])
     if fetch_sonarr:
-        tasks.extend([sonarr.get_queue(), sonarr.get_user_tag_ids(username)])
+        tasks.extend(
+            [
+                call_integration(
+                    "sonarr",
+                    sonarr.get_queue,
+                    default=[],
+                    degraded=degraded,
+                    maintenance=maintenance,
+                    logger=log,
+                    context=f"Sonarr queue fetch for {user.username}",
+                ),
+                call_integration(
+                    "sonarr",
+                    lambda: sonarr.get_user_tag_ids(username),
+                    default=set(),
+                    degraded=degraded,
+                    maintenance=maintenance,
+                    logger=log,
+                    context=f"Sonarr user tags fetch for {user.username}",
+                ),
+            ]
+        )
         task_keys.extend(["sonarr_queue", "sonarr_user_tags"])
 
     tasks.append(build_availability_index())
     task_keys.append("availability")
 
     if fetch_watchlist:
-        tasks.append(plex_discover.get_watchlist(plex_token))
+        tasks.append(
+            call_integration(
+                "plex_discover",
+                lambda: plex_discover.get_watchlist(plex_token),
+                default=[],
+                degraded=degraded,
+                maintenance=maintenance,
+                logger=log,
+                context=f"Plex watchlist fetch for {user.username}",
+            )
+        )
         task_keys.append("watchlist")
 
     if fetch_quota:
-        tasks.append(_fetch_pulsarr_quota())
+        tasks.append(
+            call_integration(
+                "pulsarr",
+                _fetch_pulsarr_quota,
+                default=(None, None),
+                degraded=degraded,
+                maintenance=maintenance,
+                logger=log,
+                context=f"Pulsarr quota fetch for {user.username}",
+            )
+        )
         task_keys.append("quota")
 
     _task_source_map = {
@@ -916,6 +1005,11 @@ async def get_my_requests(
 
     results = await asyncio.gather(*tasks, return_exceptions=True)
     for key, res in zip(task_keys, results):
+        if isinstance(res, ServiceMaintenanceError):
+            source = (res.service or _task_source_map.get(key, key)).strip().lower()
+            log.debug("Skipped %s for %s (%s in maintenance mode)", key, user.username, source)
+            record_maintenance(maintenance, source)
+            continue
         if isinstance(res, Exception):
             sanitized = sanitize_error_message(res)
             if key == "downloads":
@@ -937,12 +1031,16 @@ async def get_my_requests(
                 source = _task_source_map.get(key, key)
             degraded.setdefault(source, sanitized)
             continue
+        if isinstance(res, IntegrationCallResult):
+            res = res.value
         if key == "downloads" and isinstance(res, dict):
             if isinstance(res.get("degraded"), dict):
                 for src, err_msg in res["degraded"].items():
                     degraded.setdefault(str(src), sanitize_error_message(err_msg))
-            elif res.get("available") is False and (
-                qbittorrent.configured or radarr.configured or sonarr.configured
+            elif (
+                res.get("available") is False
+                and not res.get("maintenance")
+                and (qbittorrent.configured or radarr.configured or sonarr.configured)
             ):
                 degraded.setdefault(
                     "downloads",
@@ -963,16 +1061,17 @@ async def get_my_requests(
             if availability is not None and isinstance(getattr(availability, "degraded", None), dict):
                 for src, err_msg in availability.degraded.items():
                     degraded.setdefault(str(src), sanitize_error_message(err_msg))
+            if availability is not None and isinstance(getattr(availability, "maintenance", None), list):
+                for svc in availability.maintenance:
+                    record_maintenance(maintenance, str(svc))
         elif key == "watchlist" and isinstance(res, list):
             watchlist_items = res
         elif key == "quota" and isinstance(res, tuple):
-            discovered_pid, summary, quota_err = res
+            discovered_pid, summary = res
             if discovered_pid:
                 resolved_pulsarr_uid = discovered_pid
             if isinstance(summary, dict):
                 limit_summary = summary
-            if quota_err:
-                degraded.setdefault("pulsarr", quota_err)
 
     # If the index could not be built, hand the loops an empty one rather than
     # None: None makes each row try to rebuild it, so one Radarr outage would
@@ -1471,43 +1570,55 @@ async def get_my_requests(
         if (it.get("status") == "completed" or it.get("has_file")) and it.get("title")
     ]
     if completed_items and plex.configured and settings.plex_machine_id:
-        uncached_completed_titles = list(
-            dict.fromkeys(
-                it["title"]
-                for it in completed_items
-                if not _resolve_plex_url.cache_has(
-                    it["title"], it.get("year"), it.get("media_type")
+        if is_service_in_maintenance("plex"):
+            log.debug("Skipped Plex deep-link resolution for %s (maintenance mode)", user.username)
+            record_maintenance(maintenance, "plex")
+            for it in items:
+                it["plex_url"] = None
+        else:
+            uncached_completed_titles = list(
+                dict.fromkeys(
+                    it["title"]
+                    for it in completed_items
+                    if not _resolve_plex_url.cache_has(
+                        it["title"], it.get("year"), it.get("media_type")
+                    )
                 )
             )
-        )
-        plex_gate = asyncio.Semaphore(6)
-        if uncached_completed_titles:
-            await warm_plex_lookups(uncached_completed_titles, gate=plex_gate)
+            plex_gate = asyncio.Semaphore(6)
+            if uncached_completed_titles:
+                await warm_plex_lookups(uncached_completed_titles, gate=plex_gate)
 
-        async def _bounded_resolve_plex_url(
-            title: str, year: int | None, media_type: str | None
-        ) -> str | None:
-            async with plex_gate:
-                try:
-                    return await _resolve_plex_url(title, year, media_type)
-                except Exception:  # noqa: BLE001 - best-effort deep link
-                    return None
+            async def _bounded_resolve_plex_url(
+                title: str, year: int | None, media_type: str | None
+            ) -> str | None:
+                async with plex_gate:
+                    try:
+                        return await _resolve_plex_url(title, year, media_type)
+                    except Exception:  # noqa: BLE001 - best-effort deep link
+                        return None
 
-        urls = await asyncio.gather(
-            *(
-                _bounded_resolve_plex_url(it["title"], it.get("year"), it.get("media_type"))
-                if (it.get("status") == "completed" or it.get("has_file"))
-                else _none()
-                for it in items
+            urls = await asyncio.gather(
+                *(
+                    _bounded_resolve_plex_url(it["title"], it.get("year"), it.get("media_type"))
+                    if (it.get("status") == "completed" or it.get("has_file"))
+                    else _none()
+                    for it in items
+                )
             )
-        )
-        for it, purl in zip(items, urls, strict=True):
-            it["plex_url"] = purl
+            for it, purl in zip(items, urls, strict=True):
+                it["plex_url"] = purl
     else:
         for it in items:
             it["plex_url"] = None
 
-    return {"requests": items, "quota": limit_summary, "has_more": has_more, "degraded": degraded}
+    return {
+        "requests": items,
+        "quota": limit_summary,
+        "has_more": has_more,
+        "degraded": degraded,
+        "maintenance": maintenance,
+    }
 
 
 @router.post("/search")

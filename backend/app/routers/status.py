@@ -26,6 +26,7 @@ from app.integrations.base import (
     ServiceMaintenanceError,
     TTL_METADATA,
     async_ttl_cache,
+    call_integration,
     format_service_unavailable_reason,
     is_service_in_maintenance,
     sanitize_error_message,
@@ -461,13 +462,19 @@ async def _compute_playback_checkup(tautulli_user_id: str) -> dict | None:
 async def playback_checkup(user: User = Depends(get_current_user)) -> dict:
     """Detect recurring transcodes on the caller's own recent plays."""
     if not tautulli.configured or not user.tautulli_user_id:
-        return {"issue": None}
-    try:
-        issue = await _compute_playback_checkup(user.tautulli_user_id)
-    except IntegrationError as exc:
-        log.debug("Playback checkup skipped for %s: %s", user.username, exc)
-        return {"issue": None}
-    return {"issue": issue}
+        return {"issue": None, "degraded": {}, "maintenance": []}
+    degraded: dict[str, str] = {}
+    maintenance: list[str] = []
+    outcome = await call_integration(
+        "tautulli",
+        lambda: _compute_playback_checkup(user.tautulli_user_id),
+        default=None,
+        degraded=degraded,
+        maintenance=maintenance,
+        logger=log,
+        context=f"Playback checkup for {user.username}",
+    )
+    return {"issue": outcome.value, "degraded": degraded, "maintenance": maintenance}
 
 
 @router.get("/escalations/mine")

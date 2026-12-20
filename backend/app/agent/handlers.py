@@ -1657,15 +1657,26 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
         missing_title_fallback=None,
     )
 
+    requested_configured_count = (
+        int(want_recent and plex.configured)
+        + int(want_upcoming and radarr.configured)
+        + int(want_upcoming and sonarr.configured)
+    )
     degraded = calendar["degraded"]
+    maintenance_services = set(calendar.get("maintenance") or [])
     errors: list[str] = []
     partial_sources: list[str] = []
+    maintenance_errors: list[ServiceMaintenanceError] = []
+    maintenance_labels: list[str] = []
     for svc_key, label, source_code in (
         ("plex", "Plex", "plex"),
         ("radarr", "movies calendar", "radarr_calendar"),
         ("sonarr", "series calendar", "sonarr_calendar"),
     ):
-        if svc_key in degraded:
+        if svc_key in maintenance_services:
+            maintenance_errors.append(ServiceMaintenanceError(svc_key))
+            maintenance_labels.append(label)
+        elif svc_key in degraded:
             errors.append(label)
             partial_sources.append(source_code)
 

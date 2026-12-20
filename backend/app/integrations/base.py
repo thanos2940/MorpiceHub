@@ -20,8 +20,9 @@ import re
 import threading
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, TypeVar
+from typing import Any, Generic, Literal, TypeVar
 
 import httpx
 
@@ -131,6 +132,12 @@ def load_maintenance_state(session: Session | None = None) -> dict[str, bool]:
         except Exception as exc:  # noqa: BLE001
             log.debug("Could not load integration maintenance state: %s", exc)
         return dict(_maintenance_flags)
+
+
+def ensure_maintenance_state_loaded(session: Session | None = None) -> None:
+    """Populate the in-memory maintenance cache once, reusing `session` if provided."""
+    if not _maintenance_loaded:
+        load_maintenance_state(session=session)
 
 
 def is_service_in_maintenance(service: str) -> bool:
@@ -452,6 +459,90 @@ def format_service_unavailable_reason(service_label: str, exc: IntegrationError)
 
 
 T = TypeVar("T")
+
+
+@dataclass(slots=True)
+class IntegrationCallResult(Generic[T]):
+    """Structured outcome of a maintenance-aware integration call."""
+
+    service: str
+    value: T
+    status: Literal["ok", "maintenance", "degraded"] = "ok"
+    error: str | None = None
+    exception: Exception | None = None
+
+
+def record_maintenance(maintenance: list[str] | None, service: str) -> None:
+    """Append a normalized service name to `maintenance` without duplicates."""
+    if maintenance is None:
+        return
+    key = (service or "").strip().lower()
+    if key and key not in maintenance:
+        maintenance.append(key)
+
+
+async def call_integration(
+    service: str,
+    fn: Callable[[], Awaitable[T]],
+    *,
+    default: T,
+    degraded: dict[str, str] | None = None,
+    maintenance: list[str] | None = None,
+    logger: logging.Logger | None = None,
+    context: str | None = None,
+) -> IntegrationCallResult[T]:
+    """Invoke an integration call with consistent maintenance gating and outcome classification.
+
+    Checks ``is_service_in_maintenance`` before invoking ``fn`` so paused
+    services are skipped cleanly without warning logs or degraded entries.
+    In-flight ``ServiceMaintenanceError`` exceptions are likewise logged at
+    ``DEBUG`` and recorded in ``maintenance``; all other exceptions are
+    sanitized with ``sanitize_error_message``, logged at ``WARNING``, and
+    recorded in ``degraded``.
+    """
+    key = (service or "").strip().lower()
+    active_log = logger or log
+
+    if is_service_in_maintenance(key):
+        if context:
+            active_log.debug("%s skipped (%s in maintenance mode)", context, key)
+        else:
+            active_log.debug("Skipped %s call (maintenance mode)", key)
+        record_maintenance(maintenance, key)
+        return IntegrationCallResult(service=key, value=default, status="maintenance")
+
+    try:
+        value = await fn()
+    except ServiceMaintenanceError as exc:
+        svc = (exc.service or key).strip().lower()
+        if context:
+            active_log.debug("%s skipped (%s in maintenance mode)", context, svc)
+        else:
+            active_log.debug("Skipped %s call (maintenance mode)", svc)
+        record_maintenance(maintenance, svc)
+        return IntegrationCallResult(service=svc, value=default, status="maintenance")
+    except Exception as exc:  # noqa: BLE001
+        sanitized = sanitize_error_message(exc)
+        svc = (
+            exc.service.strip().lower()
+            if isinstance(exc, IntegrationError) and exc.service
+            else key
+        )
+        if context:
+            active_log.warning("%s failed (%s): %s", context, svc, sanitized)
+        else:
+            active_log.warning("Integration call failed (%s): %s", svc, sanitized)
+        if degraded is not None:
+            degraded.setdefault(svc, sanitized)
+        return IntegrationCallResult(
+            service=svc,
+            value=default,
+            status="degraded",
+            error=sanitized,
+            exception=exc,
+        )
+
+    return IntegrationCallResult(service=key, value=value, status="ok")
 
 
 def async_ttl_cache(
