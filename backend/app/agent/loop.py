@@ -610,8 +610,11 @@ async def run_turn(
     """Drive one user turn to completion, yielding SSE-shaped events."""
     if conversation is None:
         conversation = Conversation(user_id=ctx.user.id or 0)
-    system_instruction = build_system_instruction(ctx.user)
     tools = get_tools_for_user(ctx.user)
+    system_instruction = build_system_instruction(
+        ctx.user,
+        active_tools={tool["name"] for tool in tools},
+    )
 
     clean_user_text = (user_input or "").strip()
     if not clean_user_text and image:

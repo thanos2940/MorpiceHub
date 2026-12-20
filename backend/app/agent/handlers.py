@@ -1075,16 +1075,21 @@ async def check_media(
             except IntegrationError:
                 pass
         clean_title = title.strip()
-        not_found_options = [
-            _opt(
-                f"Αίτημα «{clean_title}»" if el else f"Request {clean_title}",
-                prompt=(
-                    f"Θέλω να ζητήσω το «{clean_title}»."
-                    if el
-                    else f"Please request {clean_title}."
-                ),
-                intent="prompt",
-            ),
+        can_request = ctx.user.role == Role.ADMIN or bool(getattr(ctx.user, "can_request", True))
+        not_found_options: list[dict[str, str]] = []
+        if can_request:
+            not_found_options.append(
+                _opt(
+                    f"Αίτημα «{clean_title}»" if el else f"Request {clean_title}",
+                    prompt=(
+                        f"Θέλω να ζητήσω το «{clean_title}»."
+                        if el
+                        else f"Please request {clean_title}."
+                    ),
+                    intent="prompt",
+                )
+            )
+        not_found_options.append(
             _opt(
                 "Τι προστέθηκε πρόσφατα" if el else "What's new on Plex",
                 prompt=(
@@ -1093,11 +1098,24 @@ async def check_media(
                     else "What was recently added to Plex?"
                 ),
                 intent="prompt",
-            ),
-        ]
-        if errors:
+            )
+        )
+        if errors or not can_request:
             not_found_options.append(_escalate_option(ctx.locale))
-        not_found_note = "No match. Check the spelling with the user, or offer to request it."
+        if can_request:
+            not_found_note = "No match. Check the spelling with the user, or offer to request it."
+        else:
+            not_found_note = (
+                f"Δεν βρέθηκε αντιστοιχία. Έλεγξε την ορθογραφία με τον χρήστη. "
+                f"Τα αιτήματα είναι απενεργοποιημένα για αυτόν τον λογαριασμό — "
+                f"πρότεινε να ειδοποιήσετε τον {settings.owner_display_name}."
+                if el
+                else (
+                    f"No match. Check the spelling with the user. "
+                    f"Media requests are disabled for this account — "
+                    f"offer to notify {settings.owner_display_name} instead."
+                )
+            )
         if errors:
             not_found_note += f" Note: {' and '.join(errors)} did not respond."
         if maintenance_labels:
@@ -1281,12 +1299,25 @@ async def check_media(
                 "remove items they no longer want."
             )
         else:
-            payload["note"] = (
-                "Not on the server and not downloading. Offer to request it."
-                if not in_library
-                else "Tracked by the server but no file yet — nothing is downloading "
-                     "at the moment."
-            )
+            can_request = ctx.user.role == Role.ADMIN or bool(getattr(ctx.user, "can_request", True))
+            if not in_library:
+                if can_request:
+                    payload["note"] = "Not on the server and not downloading. Offer to request it."
+                else:
+                    payload["note"] = (
+                        f"Δεν υπάρχει στον server και δεν κατεβαίνει. Τα αιτήματα είναι απενεργοποιημένα "
+                        f"για αυτόν τον λογαριασμό — πρότεινε να ειδοποιήσετε τον {settings.owner_display_name}."
+                        if el
+                        else (
+                            f"Not on the server and not downloading. Media requests are disabled "
+                            f"for this account — offer to notify {settings.owner_display_name} instead."
+                        )
+                    )
+            else:
+                payload["note"] = (
+                    "Tracked by the server but no file yet — nothing is downloading "
+                    "at the moment."
+                )
     if errors:
         payload["partial"] = f"{' and '.join(errors)} did not respond."
     if maintenance_labels:
@@ -2004,6 +2035,25 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
             if degraded
             else f"No download matching '{query}' was found for your requests."
         )
+        missing_options = [
+            _opt(
+                f"Έλεγχος «{clean_missing_q}»" if el else f"Check {clean_missing_q}",
+                prompt=(
+                    f"Υπάρχει το «{clean_missing_q}» στον server;"
+                    if el
+                    else f"Is {clean_missing_q} on the server?"
+                ),
+                intent="prompt",
+            ),
+        ]
+        if pulsarr.configured:
+            missing_options.append(
+                _opt(
+                    "Τα αιτήματά μου" if el else "My requests",
+                    prompt="Δείξε μου τα αιτήματά μου." if el else "Show my requests.",
+                    intent="prompt",
+                )
+            )
         out_missing: dict[str, Any] = {
             "found": False,
             "query": query,
@@ -2011,22 +2061,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
             "active_downloads": [d.get("title") or d["name"] for d in downloads[:5]],
             "total_download_speed": total_dl_speed,
             "note": missing_note,
-            "_options": [
-                _opt(
-                    f"Έλεγχος «{clean_missing_q}»" if el else f"Check {clean_missing_q}",
-                    prompt=(
-                        f"Υπάρχει το «{clean_missing_q}» στον server;"
-                        if el
-                        else f"Is {clean_missing_q} on the server?"
-                    ),
-                    intent="prompt",
-                ),
-                _opt(
-                    "Τα αιτήματά μου" if el else "My requests",
-                    prompt="Δείξε μου τα αιτήματά μου." if el else "Show my requests.",
-                    intent="prompt",
-                ),
-            ],
+            "_options": missing_options,
         }
         if degraded:
             out_missing["degraded"] = degraded
