@@ -186,6 +186,7 @@ def test_cancel_request_flow(client: TestClient, linked_viewer: User, other_user
     client.cookies.set(COOKIE_NAME, issue_session(other_user.id))
     forbidden_resp = client.post(f"/api/requests/{audit.id}/cancel")
     assert forbidden_resp.status_code == 403
+    assert forbidden_resp.json()["error_code"] == "cancel_forbidden"
 
     # linked_viewer cancels their own request -> 200 OK
     client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
@@ -208,6 +209,7 @@ def test_cancel_nonexistent_request(client: TestClient, linked_viewer: User):
     client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
     resp = client.post("/api/requests/99999/cancel")
     assert resp.status_code == 404
+    assert resp.json()["error_code"] == "request_not_found"
 
 
 def test_cannot_cancel_completed_request(client: TestClient, linked_viewer: User, db: Session):
@@ -226,7 +228,9 @@ def test_cannot_cancel_completed_request(client: TestClient, linked_viewer: User
     client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
     resp = client.post(f"/api/requests/{audit.id}/cancel")
     assert resp.status_code == 400
-    assert "already completed" in resp.json()["detail"]
+    body = resp.json()
+    assert body["error_code"] == "request_already_completed"
+    assert "already completed" in body["detail"]
 
 
 def test_title_matching_accuracy():

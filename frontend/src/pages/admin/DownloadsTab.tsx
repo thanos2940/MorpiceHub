@@ -94,7 +94,7 @@ export default function DownloadsTab({
           const blocklisting = isDownloadActionBusy(item, "blocklist_and_research");
           const resuming = isDownloadActionBusy(item, "resume_torrent");
           const itemBusy = isDownloadItemBusy(item);
-          const { pct, metadataLine, badgeClass, badgeLabel } = getAdminDownloadDisplay(
+          const { pct, metadataLine, badgeClass, badgeLabel, isImporting } = getAdminDownloadDisplay(
             item,
             lang,
             t,
@@ -124,7 +124,7 @@ export default function DownloadsTab({
 
               <progress
                 className={`hub-progress mt-3 ${
-                  item.stuck ? "hub-progress-warn" : ""
+                  item.stuck ? "hub-progress-warn" : isImporting ? "hub-progress-info" : ""
                 }`}
                 value={pct}
                 max={100}

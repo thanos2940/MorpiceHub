@@ -15,6 +15,7 @@
        can sit under hardware chrome must pad by these — forgetting the top
        one is what put the chat header behind the clock on iPhone. */
     --safe-top: env(safe-area-inset-top, 0px);
+    --nav-safe-top: var(--safe-top);
     --safe-bottom: env(safe-area-inset-bottom, 0px);
     --safe-left: env(safe-area-inset-left, 0px);
     --safe-right: env(safe-area-inset-right, 0px);
@@ -79,6 +80,11 @@
      sits directly on the keyboard. Desktop has no bar at all. */
   [data-keyboard="open"] {
     --tabbar-space: 0px;
+  }
+  /* When an in-flow top status banner is active, the banner slot absorbs
+     --safe-top so NavBar and signed-out screens below omit duplicate padding. */
+  [data-status-banner="active"] {
+    --nav-safe-top: 0px;
   }
   @media (min-width: 1024px) {
     :root,
@@ -250,6 +256,9 @@
   /* --- Safe areas -------------------------------------------------------- */
   .pt-safe {
     padding-top: var(--safe-top);
+  }
+  .pt-nav-safe {
+    padding-top: var(--nav-safe-top, var(--safe-top));
   }
   .pb-safe {
     padding-bottom: var(--safe-bottom);
@@ -1198,6 +1207,9 @@
   }
   .hub-progress-ok {
     --progress-fill: var(--color-positive);
+  }
+  .hub-progress-info {
+    --progress-fill: var(--color-info);
   }
 
   /* Placeholder shape while content loads: the layout arrives before the

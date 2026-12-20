@@ -1180,7 +1180,7 @@ export default function AdminPage() {
                 <span className="block text-caption2 font-semibold uppercase tracking-wider text-label-3">
                   {activeGroupLabel}
                 </span>
-                <span className="block truncate text-title3 font-semibold text-label">
+                <span className="block whitespace-normal break-words text-title3 font-semibold leading-snug text-label">
                   {activeSectionLabel}
                 </span>
               </span>

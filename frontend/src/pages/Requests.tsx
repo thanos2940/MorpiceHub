@@ -287,7 +287,8 @@ export interface RequestedSessionEntry {
 }
 
 const DISCOVER_STATUS_PRIORITY: Record<DiscoverRequestStatus, number> = {
-  stuck: 4,
+  stuck: 5,
+  importing: 4,
   downloading: 3,
   queued: 2,
   completed: 1,
@@ -465,7 +466,7 @@ export function canKickstart(item: UserRequestItem): boolean {
   if (!item.in_library || Boolean(item.held_reason) || Boolean(item.needs_owner)) {
     return false;
   }
-  if (item.status === "completed" || item.status === "cancelled") {
+  if (item.status === "completed" || item.status === "cancelled" || item.status === "importing") {
     return false;
   }
   if (item.status === "queued" || item.status === "stuck") {
@@ -898,7 +899,7 @@ export default function RequestsPage() {
   // A page full of settled requests changes about as often as the library
   // does; one with a live download changes every few seconds.
   const hasMovingRequest = requests.some(
-    (r) => r.status === "downloading" || r.status === "stuck",
+    (r) => r.status === "downloading" || r.status === "importing" || r.status === "stuck",
   );
   usePolling(fetchMyRequests, {
     activeMs: POLL_INTERVAL,
@@ -1234,6 +1235,12 @@ export default function RequestsPage() {
       console.error("Cancel request failed:", err);
       const { message } = resolveRequestMutationError(err, t, t("requests.failedToCancel"));
       setCancelError(message);
+      if (
+        err instanceof ApiError &&
+        (err.errorCode === "request_already_completed" || err.errorCode === "request_not_found")
+      ) {
+        void fetchMyRequests(true);
+      }
     } finally {
       setCancelling(false);
     }
@@ -1476,7 +1483,7 @@ export default function RequestsPage() {
     let completed = 0;
     const stuck: UserRequestItem[] = [];
     for (const r of visibleRequests) {
-      if (r.status === "downloading") downloading++;
+      if (r.status === "downloading" || r.status === "importing") downloading++;
       else if (r.status === "queued") queued++;
       else if (r.status === "completed") completed++;
       else if (r.status === "stuck") stuck.push(r);
@@ -1495,7 +1502,7 @@ export default function RequestsPage() {
     if (activeTab === "all") return visibleRequests;
     if (activeTab === "stuck") return stuckRequests;
     return visibleRequests.filter((r) => {
-      if (activeTab === "downloading") return r.status === "downloading";
+      if (activeTab === "downloading") return r.status === "downloading" || r.status === "importing";
       if (activeTab === "queued") return r.status === "queued";
       if (activeTab === "completed") return r.status === "completed";
       return true;
@@ -1953,7 +1960,7 @@ export default function RequestsPage() {
                           one is only an offer. */}
                       <NotifyPrompt
                         variant="requests"
-                        show={requests.some((r) => ["downloading", "queued", "stuck"].includes(r.status))}
+                        show={requests.some((r) => ["downloading", "importing", "queued", "stuck"].includes(r.status))}
                       />
                       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                         {filteredRequests.map((item) => {
@@ -2150,6 +2157,7 @@ export default function RequestsPage() {
 const STATUS_TAG: Record<UserRequestItem["status"], string> = {
   stuck: "tag-amber",
   downloading: "tag-orange",
+  importing: "tag-blue",
   completed: "tag-green",
   queued: "tag-gray",
   cancelled: "tag-red",
@@ -2191,6 +2199,7 @@ export const RequestCard = memo(function RequestCard({
   } = useAppConfig();
   const [actionsOpen, setActionsOpen] = useState(false);
   const isDownloading = item.status === "downloading";
+  const isImporting = item.status === "importing";
   const isIdle = isIdleDownload(item);
   const isActivelyDownloading = isDownloading && !isIdle;
   const isCompleted = item.status === "completed";
@@ -2334,6 +2343,27 @@ export const RequestCard = memo(function RequestCard({
             active={isActivelyDownloading}
             className="mt-1.5"
             toneClass="bg-accent"
+            ariaLabel={t("chat.widgets.progressLabel", { title: item.title })}
+          />
+        </div>
+      )}
+
+      {/* Library import progress */}
+      {isImporting && (
+        <div className="mt-4">
+          <div className="flex items-baseline justify-between gap-3 text-footnote">
+            <span className="min-w-0 truncate text-label-2">
+              {t("requests.importingToLibrary")}
+            </span>
+            <span className="shrink-0 font-semibold tabular-nums text-info">
+              100%
+            </span>
+          </div>
+          <AnimatedProgress
+            value={100}
+            active={false}
+            className="mt-1.5"
+            toneClass="bg-info"
             ariaLabel={t("chat.widgets.progressLabel", { title: item.title })}
           />
         </div>
@@ -2950,12 +2980,12 @@ export function MobileRequestsAlertStrip({
               <span className="flex min-w-0 flex-1 items-start gap-2">
                 <span
                   aria-hidden="true"
-                  className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${
+                  className={`mt-[0.45em] h-1.5 w-1.5 shrink-0 rounded-full ${
                     quota?.any_exceeded ? "bg-warning" : "bg-accent"
                   }`}
                 />
                 <span className="min-w-0 flex-1">
-                  <span className="block text-caption font-medium leading-snug text-label">
+                  <span className="block whitespace-normal break-words text-caption font-medium leading-snug text-label">
                     {disclosureLabel}
                   </span>
                   {hasQuota && quotaCompact && (
@@ -3021,11 +3051,11 @@ export function MobileRequestsAlertStrip({
             </span>
           )}
           <span className="min-w-0 flex-1">
-            <span className="block truncate text-subhead font-semibold text-label">
+            <span className="block whitespace-normal break-words text-subhead font-semibold leading-snug text-label">
               {quotaTitle}
             </span>
             {compactCounts && (
-              <span className="block truncate text-caption text-label-2 tabular-nums">
+              <span className="block whitespace-normal break-words text-caption leading-snug text-label-2 tabular-nums">
                 {compactCounts}
               </span>
             )}

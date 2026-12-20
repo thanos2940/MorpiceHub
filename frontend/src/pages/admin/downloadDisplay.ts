@@ -20,17 +20,28 @@ export function getAdminDownloadDisplay(
   const activeSpeed = getActiveDownloadSpeed(item.download_speed_human);
   const eta = humanEtaLabel(item.eta_human, lang);
   const stateLabel = localizeDownloadState(item.state, t);
-  const isIdle = isIdleDownloadState({
-    progress: item.progress,
-    speed: item.download_speed_human,
-    stuck: item.stuck,
-  });
+  const isImporting =
+    !item.stuck &&
+    ["importing", "importpending"].includes(String(item.state || "").trim().toLowerCase());
+  const isIdle =
+    !isImporting &&
+    isIdleDownloadState({
+      progress: item.progress,
+      speed: item.download_speed_human,
+      stuck: item.stuck,
+    });
   const metadataLine =
     [activeSpeed, eta, item.size_human].filter(Boolean).join(" · ") || stateLabel;
-  const badgeClass = item.stuck ? "tag-amber" : isIdle ? "tag-gray" : "tag-orange";
+  const badgeClass = item.stuck
+    ? "tag-amber"
+    : isImporting
+      ? "tag-blue"
+      : isIdle
+        ? "tag-gray"
+        : "tag-orange";
   const badgeLabel = item.stuck
     ? t("status.stuck.badge")
-    : isIdle
+    : isImporting || isIdle
       ? stateLabel
       : `${Math.round(pct)}%`;
 
@@ -39,6 +50,7 @@ export function getAdminDownloadDisplay(
     activeSpeed,
     eta,
     stateLabel,
+    isImporting,
     isIdle,
     metadataLine,
     badgeClass,
