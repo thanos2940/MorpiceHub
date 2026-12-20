@@ -28,6 +28,7 @@ from app.integrations.base import (
     TTL_METADATA,
     TTL_QUERY,
     IntegrationError,
+    ServiceMaintenanceError,
     async_ttl_cache,
     sanitize_error_message,
 )
@@ -1493,6 +1494,7 @@ async def fetch_upcoming_and_recent(
     include_recent: bool = True,
     include_upcoming: bool = True,
     missing_title_fallback: str | None = "Unknown",
+    separate_maintenance: bool = False,
 ) -> dict[str, Any]:
     """Concurrently fetch Plex recently added items and Radarr/Sonarr calendar releases."""
     recent_res, radarr_res, sonarr_res = await asyncio.gather(
@@ -1503,10 +1505,14 @@ async def fetch_upcoming_and_recent(
     )
 
     degraded: dict[str, str] = {}
+    maintenance: dict[str, ServiceMaintenanceError] = {}
     recently_added: list[dict[str, Any]] = []
     if include_recent:
         if isinstance(recent_res, list):
             recently_added = recent_res
+        elif separate_maintenance and isinstance(recent_res, ServiceMaintenanceError):
+            log.info("Plex recently added skipped: service in maintenance mode")
+            maintenance["plex"] = recent_res
         elif isinstance(recent_res, Exception):
             sanitized = sanitize_error_message(recent_res)
             log.warning("Plex recently added failed: %s", sanitized)
@@ -1521,6 +1527,9 @@ async def fetch_upcoming_and_recent(
                 for item in radarr_res
                 if isinstance(item, dict)
             ]
+        elif separate_maintenance and isinstance(radarr_res, ServiceMaintenanceError):
+            log.info("Radarr calendar skipped: service in maintenance mode")
+            maintenance["radarr"] = radarr_res
         elif isinstance(radarr_res, Exception):
             sanitized = sanitize_error_message(radarr_res)
             log.warning("Radarr calendar failed: %s", sanitized)
@@ -1532,16 +1541,22 @@ async def fetch_upcoming_and_recent(
                 for item in sonarr_res
                 if isinstance(item, dict)
             ]
+        elif separate_maintenance and isinstance(sonarr_res, ServiceMaintenanceError):
+            log.info("Sonarr calendar skipped: service in maintenance mode")
+            maintenance["sonarr"] = sonarr_res
         elif isinstance(sonarr_res, Exception):
             sanitized = sanitize_error_message(sonarr_res)
             log.warning("Sonarr calendar failed: %s", sanitized)
             degraded["sonarr"] = sanitized
 
     upcoming = sorted([*movies_upcoming, *shows_upcoming], key=_upcoming_sort_key)
-    return {
+    result: dict[str, Any] = {
         "recently_added": recently_added,
         "upcoming": upcoming,
         "movies_upcoming": movies_upcoming,
         "shows_upcoming": shows_upcoming,
         "degraded": degraded,
     }
+    if separate_maintenance:
+        result["maintenance"] = maintenance
+    return result
