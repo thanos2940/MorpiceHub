@@ -1243,12 +1243,7 @@ async def run_turn(
                 conversation.id,
             )
             _clear_interaction_state(conversation)
-            try:
-                with ctx.db_session() as s:
-                    _persist_conversation(s)
-                    s.commit()
-            except Exception:
-                pass
+            _persist_cleared_interaction_state()
         elif not turn_finished and not conversation_committed:
             if ctx.session is not None:
                 try:
