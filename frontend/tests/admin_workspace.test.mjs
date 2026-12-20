@@ -44,8 +44,13 @@ test("Owner navigation consolidates to one Admin entry and redirects /status to 
   );
   assert.match(
     account,
-    /to="\/admin"/,
-    "Account.tsx Owner tools must render the single Admin row",
+    /<LinkRow[\s\S]*?to=\{adminRowTarget\}/,
+    "Account.tsx Owner tools must render the single Admin row targeting adminRowTarget",
+  );
+  assert.match(
+    account,
+    /getAdminRowTarget\([\s\S]*?"\/admin\?tab=approvals"\s*:\s*"\/admin"/,
+    "Account.tsx getAdminRowTarget must route to /admin or /admin?tab=approvals",
   );
 });
 

@@ -315,8 +315,11 @@ test("memoization and indexing regressions are guarded in Requests.tsx, Subtitle
   const motionSrc = fs.readFileSync("./src/components/Motion.tsx", "utf-8");
   const stripSrc = fs.readFileSync("./src/components/ScrollFadeStrip.tsx", "utf-8");
   assert.match(motionSrc, /export const StaggerItem = memo\(function StaggerItem/);
-  assert.match(stripSrc, /useEffect\(\(\) => \{\s*updateScrollCue\(\);\s*\}, \[updateScrollCue, lang\]\);/);
-  assert.ok(!stripSrc.includes("[updateScrollCue, children, lang]"), "ScrollFadeStrip must not depend on children in layout effect");
+  assert.match(
+    stripSrc,
+    /useEffect\(\(\) => \{\s*scheduleUpdateScrollCue\(\);\s*\}, \[scheduleUpdateScrollCue, lang\]\);/,
+  );
+  assert.ok(!stripSrc.includes("children, lang]"), "ScrollFadeStrip must not depend on children in layout effect");
 
   // Admin.tsx guards
   assert.match(adminSrc, /const \[initialCache\] = useState\(\(\) => \(\{[\s\S]*?peekApiCache/);

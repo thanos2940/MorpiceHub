@@ -393,43 +393,49 @@ export function Toast({ toast, onClose, showDiagnostics = false, onPauseChange }
           <tone.Icon className="h-5 w-5 [stroke-width:2]" />
         </span>
 
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <p className="text-subhead font-semibold text-label">{item.title}</p>
-            {item.badge && (
-              <span
-                className={`tag h-5 px-2 ${
-                  item.createdNew
-                    ? "bg-accent/[0.16] text-accent-text ring-1 ring-inset ring-accent/30"
-                    : tone.badge
-                }`}
-              >
-                {item.badge}
-              </span>
-            )}
-            {resolveActionLabel(item) && (
-              <span className="tag tag-gray h-5 px-2">{resolveActionLabel(item)}</span>
+        <div className="flex min-w-0 flex-1 flex-col gap-2.5 sm:flex-row sm:items-start sm:gap-3">
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <p className="text-subhead font-semibold text-label">{item.title}</p>
+              {item.badge && (
+                <span
+                  className={`tag h-5 px-2 ${
+                    item.createdNew
+                      ? "bg-accent/[0.16] text-accent-text ring-1 ring-inset ring-accent/30"
+                      : tone.badge
+                  }`}
+                >
+                  {item.badge}
+                </span>
+              )}
+              {resolveActionLabel(item) && (
+                <span className="tag tag-gray h-5 px-2">{resolveActionLabel(item)}</span>
+              )}
+            </div>
+
+            <p
+              className={`mt-0.5 break-words text-subhead text-label-2${
+                item.onUndo ? " line-clamp-2" : ""
+              }`}
+            >
+              {item.message}
+            </p>
+
+            {showDiagnostics && diagnosticText && (
+              <div className="mt-2.5 rounded-[12px] bg-danger/[0.1] px-3 py-2">
+                <div className="flex items-center justify-between gap-2 text-caption font-semibold text-danger-text">
+                  <span>{tr("requests.diagnosticLabel", "Diagnostics")}</span>
+                  {typeof item.diagnostic === "object" && item.diagnostic?.code && (
+                    <span className="font-mono">{item.diagnostic.code}</span>
+                  )}
+                </div>
+                <p className="mt-0.5 break-words font-mono text-footnote text-label-2">
+                  {diagnosticText}
+                </p>
+              </div>
             )}
           </div>
 
-          <p className="mt-0.5 break-words text-subhead text-label-2">{item.message}</p>
-
-          {showDiagnostics && diagnosticText && (
-            <div className="mt-2.5 rounded-[12px] bg-danger/[0.1] px-3 py-2">
-              <div className="flex items-center justify-between gap-2 text-caption font-semibold text-danger-text">
-                <span>{tr("requests.diagnosticLabel", "Diagnostics")}</span>
-                {typeof item.diagnostic === "object" && item.diagnostic?.code && (
-                  <span className="font-mono">{item.diagnostic.code}</span>
-                )}
-              </div>
-              <p className="mt-0.5 break-words font-mono text-footnote text-label-2">
-                {diagnosticText}
-              </p>
-            </div>
-          )}
-        </div>
-
-        <div className="-mr-1.5 -mt-1.5 flex shrink-0 items-center gap-1">
           {item.onUndo && item.undoLabel && (
             <button
               type="button"
@@ -439,11 +445,14 @@ export function Toast({ toast, onClose, showDiagnostics = false, onPauseChange }
                 e.stopPropagation();
                 item.onUndo?.();
               }}
-              className="flex min-h-[44px] shrink-0 items-center justify-center rounded-full bg-accent/[0.18] px-3.5 py-1.5 text-footnote font-semibold text-accent-text ring-1 ring-inset ring-accent/35 transition-transform hover:bg-accent/[0.26] active:scale-95"
+              className="flex min-h-[44px] shrink-0 self-start items-center justify-center rounded-full bg-accent/[0.18] px-3.5 py-1.5 text-footnote font-semibold text-accent-text ring-1 ring-inset ring-accent/35 sm:-mt-1.5 transition-transform hover:bg-accent/[0.26] active:scale-95"
             >
               {item.undoLabel}
             </button>
           )}
+        </div>
+
+        <div className="-mr-1.5 -mt-1.5 flex shrink-0 items-center">
           <button
             type="button"
             onPointerDown={(e) => e.stopPropagation()}

@@ -806,12 +806,15 @@ def test_safe_json_and_to_dict_helpers():
 
 
 @respx.mock
-async def test_in_stream_error_frame_records_breaker_failure(gemini_client):
-    """An SSE frame with event_type=error records a breaker failure and emits assistant_error."""
+async def test_in_stream_error_frame_records_breaker_failure(
+    gemini_client, monkeypatch
+):
+    """A retryable SSE error frame records 1 breaker failure when no fallback model is configured."""
     from app.agent.gemini import breaker
 
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary"])
     breaker.reset()
-    respx.post(ENDPOINT).mock(
+    route = respx.post(ENDPOINT).mock(
         return_value=httpx.Response(
             200,
             content=sse(
@@ -822,7 +825,8 @@ async def test_in_stream_error_frame_records_breaker_failure(gemini_client):
         )
     )
 
-    events = await collect(gemini_client, user_input="fail mid-stream")
+    events = await collect(gemini_client, user_input="fail single model")
+    assert route.call_count == 1
     assert events[-1].kind == "error"
     assert events[-1].text == "assistant_error"
     assert breaker.failures == 1
@@ -1068,5 +1072,334 @@ async def test_timeout_or_gateway_error_after_text_streamed_does_not_fallback(
     assert [e.text for e in events if e.kind == "text"] == ["Partial reply"]
     assert events[-1].kind == "error"
     assert events[-1].text == expected_code
+    assert breaker.failures == 1
+
+
+def test_classify_sse_error_supports_sdk_objects_and_dicts():
+    """_classify_sse_error handles google-genai ErrorEvent objects and dict frames."""
+    from google.genai._gaos.types.interactions.error import Error as SdkError
+    from google.genai._gaos.types.interactions.errorevent import ErrorEvent
+
+    from app.agent.gemini import _classify_sse_error
+
+    sdk_rate_limit = ErrorEvent(
+        error=SdkError(code="RESOURCE_EXHAUSTED", message="Quota exceeded")
+    )
+    assert _classify_sse_error(sdk_rate_limit) == (
+        "assistant_rate_limited",
+        False,
+        "RESOURCE_EXHAUSTED",
+        "Quota exceeded",
+    )
+
+    sdk_timeout = ErrorEvent(
+        error=SdkError(
+            code="https://generativelanguage.googleapis.com/errors/deadline_exceeded",
+            message="Timed out",
+        )
+    )
+    assert _classify_sse_error(sdk_timeout) == (
+        "assistant_retryable_timeout",
+        False,
+        "https://generativelanguage.googleapis.com/errors/deadline_exceeded",
+        "Timed out",
+    )
+
+    sdk_client_err = ErrorEvent(
+        error=SdkError(code="INVALID_ARGUMENT", message="bad request")
+    )
+    assert _classify_sse_error(sdk_client_err) == (
+        "assistant_error",
+        True,
+        "INVALID_ARGUMENT",
+        "bad request",
+    )
+
+    # Top-level dict fields and integer codes
+    assert _classify_sse_error({"event_type": "error", "code": 429, "message": "slow down"}) == (
+        "assistant_rate_limited",
+        False,
+        "429",
+        "slow down",
+    )
+    # Missing code defaults to retryable model error
+    assert _classify_sse_error({"event_type": "error", "error": {"message": "mystery"}}) == (
+        "assistant_retryable_model_error",
+        False,
+        "",
+        "mystery",
+    )
+    # Stale interaction detection when previous_interaction_id is set
+    assert _classify_sse_error(
+        {"event_type": "error", "error": {"code": "invalid_argument", "message": "previous_interaction_id expired"}},
+        previous_interaction_id="int_old",
+    ) == (
+        "stale_interaction",
+        False,
+        "invalid_argument",
+        "previous_interaction_id expired",
+    )
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    "sse_code",
+    [
+        "internal",
+        "unavailable",
+        "overloaded",
+        "aborted",
+        "500",
+        "502",
+        "503",
+        "529",
+        "429",
+        "resource_exhausted",
+        "rate_limit_exceeded",
+        "deadline_exceeded",
+        "timeout",
+        "504",
+        None,
+        "unclassified_upstream_code",
+    ],
+)
+async def test_sse_error_pre_text_failover_without_tripping_breaker(
+    gemini_client, monkeypatch, sse_code
+):
+    """Transient, rate-limit, timeout, and unclassified SSE errors before text fall back without tripping breaker."""
+    import json
+
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    breaker.reset()
+
+    err_payload: dict[str, str] = {"message": "upstream stream error"}
+    if sse_code is not None:
+        err_payload["code"] = sse_code
+    err_frame = json.dumps({"event_type": "error", "error": err_payload})
+
+    route = respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_err_primary"}',
+                    err_frame,
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_fb_sse"}',
+                    '{"event_type":"step.delta","index":0,"delta":{"text":"Recovered after SSE error"}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_fb_sse","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    events = await collect(
+        gemini_client,
+        user_input="hello",
+        previous_interaction_id="int_prev",
+        fallback_input_builder=lambda: "rebuilt context",
+    )
+
+    assert route.call_count == 2
+    first_body = json.loads(route.calls[0].request.content)
+    second_body = json.loads(route.calls[1].request.content)
+    assert first_body["model"] == "gemini-primary"
+    assert second_body["model"] == "gemini-fallback"
+    assert second_body["input"] == "rebuilt context"
+    assert "previous_interaction_id" not in second_body
+    assert events[-1].kind == "complete"
+    assert events[-1].result.text == "Recovered after SSE error"
+    assert breaker.failures == 0
+    assert breaker.state == "closed"
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    "sse_code",
+    [
+        "invalid_argument",
+        "unauthenticated",
+        "permission_denied",
+        "failed_precondition",
+        "400",
+        "401",
+        "403",
+    ],
+)
+async def test_sse_non_retryable_client_error_does_not_fallback(
+    gemini_client, monkeypatch, sse_code
+):
+    """Non-retryable client SSE error codes record 1 breaker failure and do not try fallback models."""
+    import json
+
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    breaker.reset()
+
+    err_frame = json.dumps(
+        {
+            "event_type": "error",
+            "error": {"code": sse_code, "message": "client error"},
+        }
+    )
+    route = respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(
+            200,
+            content=sse(
+                '{"event_type":"interaction.created","id":"int_client_err"}',
+                err_frame,
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+
+    events = await collect(gemini_client, user_input="hello")
+    assert route.call_count == 1
+    assert events[-1].kind == "error"
+    assert events[-1].text == "assistant_error"
+    assert breaker.failures == 1
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("sse_code", "message"),
+    [
+        ("invalid_argument", "previous_interaction_id is expired"),
+        ("400", "Interaction not found"),
+        ("404", "previous_interaction_id expired"),
+    ],
+)
+async def test_sse_stale_interaction_error_does_not_fallback_or_trip_breaker(
+    gemini_client, monkeypatch, sse_code, message
+):
+    """Stale interaction SSE errors yield stale_interaction without failover or breaker failure."""
+    import json
+
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    breaker.reset()
+
+    err_frame = json.dumps(
+        {"event_type": "error", "error": {"code": sse_code, "message": message}}
+    )
+    route = respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(
+            200,
+            content=sse(
+                '{"event_type":"interaction.created","id":"int_stale"}',
+                err_frame,
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+
+    events = await collect(
+        gemini_client,
+        user_input="hello",
+        previous_interaction_id="int_old",
+    )
+    assert route.call_count == 1
+    assert events[-1].kind == "error"
+    assert events[-1].text == "stale_interaction"
+    assert breaker.failures == 0
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("sse_code", "expected_error"),
+    [
+        ("unavailable", "assistant_error"),
+        ("resource_exhausted", "assistant_rate_limited"),
+        ("deadline_exceeded", "assistant_unreachable"),
+        (None, "assistant_error"),
+    ],
+)
+async def test_sse_error_after_text_streamed_does_not_fallback(
+    gemini_client, monkeypatch, sse_code, expected_error
+):
+    """An SSE error after text has started streaming skips fallback and records 1 breaker failure."""
+    import json
+
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    monkeypatch.setattr(breaker, "threshold", 5)
+    breaker.reset()
+
+    err_payload: dict[str, str] = {"message": "mid-stream failure"}
+    if sse_code is not None:
+        err_payload["code"] = sse_code
+    err_frame = json.dumps({"event_type": "error", "error": err_payload})
+
+    route = respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(
+            200,
+            content=sse(
+                '{"event_type":"interaction.created","id":"int_mid_sse"}',
+                '{"event_type":"step.delta","index":0,"delta":{"text":"Partial reply"}}',
+                err_frame,
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+
+    events = await collect(gemini_client, user_input="hello")
+    assert route.call_count == 1
+    assert [e.text for e in events if e.kind == "text"] == ["Partial reply"]
+    assert events[-1].kind == "error"
+    assert events[-1].text == expected_error
+    assert breaker.failures == 1
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("sse_code", "expected_error"),
+    [
+        ("unavailable", "assistant_error"),
+        ("429", "assistant_rate_limited"),
+        ("deadline_exceeded", "assistant_unreachable"),
+    ],
+)
+async def test_sse_error_all_models_exhausted_records_single_breaker_failure(
+    gemini_client, monkeypatch, sse_code, expected_error
+):
+    """When all candidate models emit retryable SSE errors, stream records 1 breaker failure."""
+    import json
+
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    monkeypatch.setattr(breaker, "threshold", 5)
+    breaker.reset()
+
+    err_frame = json.dumps(
+        {"event_type": "error", "error": {"code": sse_code, "message": "upstream error"}}
+    )
+    route = respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(
+            200,
+            content=sse(
+                '{"event_type":"interaction.created","id":"int_exhaust"}',
+                err_frame,
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+
+    events = await collect(gemini_client, user_input="hello")
+    assert route.call_count == 2
+    assert events[-1].kind == "error"
+    assert events[-1].text == expected_error
     assert breaker.failures == 1
 
