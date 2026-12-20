@@ -825,7 +825,7 @@ function invalidationTargetsForMutation(path: string, method: string): string[] 
   if (path === "/chat/confirm/cancel") {
     return ["/chat/conversations"];
   }
-  if (path === "/chat/prepare-escalation") {
+  if (path === "/chat/prepare-escalation" || path === "/chat/escalate") {
     return ["/status/escalations/mine", "/admin/escalations", "/admin/overview", "/chat/conversations"];
   }
 

@@ -515,6 +515,97 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     assert.equal(apiMod.peekApiCache("/auth/claim"), undefined);
   });
 
+  it("invalidates /status/escalations/mine, /admin/escalations, and /admin/overview on api.submitEscalation and preserves cache on failure", async () => {
+    let myEscalationsVersion = 0;
+    let adminEscalationsVersion = 0;
+    let shouldFailSubmit = true;
+
+    globalThis.fetch = async (url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      fetchCalls.push({ url, method });
+      if (url.endsWith("/status/escalations/mine") && method === "GET") {
+        myEscalationsVersion += 1;
+        return jsonResponse({
+          escalations:
+            myEscalationsVersion === 1
+              ? []
+              : [{ id: 42, summary: "Buffering on 4K", status: "open" }],
+        });
+      }
+      if (url.endsWith("/admin/escalations") && method === "GET") {
+        adminEscalationsVersion += 1;
+        return jsonResponse({
+          escalations:
+            adminEscalationsVersion === 1
+              ? []
+              : [{ id: 42, summary: "Buffering on 4K", status: "open" }],
+        });
+      }
+      if (url.endsWith("/admin/overview") && method === "GET") {
+        return jsonResponse({
+          open_escalations: adminEscalationsVersion <= 1 ? 0 : 1,
+          unresolved_escalations: adminEscalationsVersion <= 1 ? 0 : 1,
+          pending_approvals: 0,
+          stuck_downloads: 0,
+          active_streams: 0,
+          services: {},
+          disks: [],
+          arr_health: { radarr: [], sonarr: [] },
+        });
+      }
+      if (url.endsWith("/chat/escalate") && method === "POST") {
+        if (shouldFailSubmit) {
+          return jsonResponse({ detail: "Temporary failure" }, 500);
+        }
+        return jsonResponse({ ok: true, message: "Sent", conversation_id: 7 });
+      }
+      return jsonResponse({ ok: true });
+    };
+
+    // Prime all three escalation caches
+    const initialMine = await apiMod.api.myEscalations();
+    assert.equal(initialMine.escalations.length, 0);
+    await apiMod.api.escalations();
+    await apiMod.api.adminOverview();
+    assert.ok(apiMod.peekApiCache("/status/escalations/mine"));
+    assert.ok(apiMod.peekApiCache("/admin/escalations"));
+    assert.ok(apiMod.peekApiCache("/admin/overview"));
+
+    // Failed submitEscalation must leave cached views intact
+    await assert.rejects(
+      () => apiMod.api.submitEscalation("Buffering on 4K", 7),
+      apiMod.ApiError,
+    );
+    assert.ok(
+      apiMod.peekApiCache("/status/escalations/mine"),
+      "failed /chat/escalate must not invalidate /status/escalations/mine",
+    );
+    assert.ok(
+      apiMod.peekApiCache("/admin/escalations"),
+      "failed /chat/escalate must not invalidate /admin/escalations",
+    );
+    assert.ok(
+      apiMod.peekApiCache("/admin/overview"),
+      "failed /chat/escalate must not invalidate /admin/overview",
+    );
+
+    // Successful submitEscalation must immediately invalidate all cached escalation views
+    shouldFailSubmit = false;
+    const submitRes = await apiMod.api.submitEscalation("Buffering on 4K", 7);
+    assert.equal(submitRes.ok, true);
+    assert.equal(apiMod.peekApiCache("/status/escalations/mine"), undefined);
+    assert.equal(apiMod.peekApiCache("/admin/escalations"), undefined);
+    assert.equal(apiMod.peekApiCache("/admin/overview"), undefined);
+
+    // Subsequent GETs immediately fetch fresh server state instead of waiting out the 30s SLOW TTL
+    const refreshedMine = await apiMod.api.myEscalations();
+    assert.equal(refreshedMine.escalations.length, 1);
+    assert.equal(refreshedMine.escalations[0].id, 42);
+    const refreshedAdmin = await apiMod.api.escalations();
+    assert.equal(refreshedAdmin.escalations.length, 1);
+    assert.equal(refreshedAdmin.escalations[0].id, 42);
+  });
+
   it("clears all cached GET responses on logout and on 401 responses", async () => {
     globalThis.fetch = async (url, init) => {
       const method = (init?.method ?? "GET").toUpperCase();

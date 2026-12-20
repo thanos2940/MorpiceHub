@@ -56,11 +56,15 @@ export default function ReportIssueSheet({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const initialSummaryRef = useRef(initialSummary);
+  initialSummaryRef.current = initialSummary;
+  const fallbackSessionRef = useRef(fallbackSession);
+  fallbackSessionRef.current = fallbackSession;
 
   useEffect(() => {
     if (!open) return;
 
-    setSummary(initialSummary);
+    setSummary(initialSummaryRef.current);
     setError(null);
     setSubmitting(false);
     setLoadingPreview(true);
@@ -76,12 +80,13 @@ export default function ReportIssueSheet({
       })
       .catch(() => {
         if (controller.signal.aborted) return;
-        if (fallbackSession) {
+        const latestFallbackSession = fallbackSessionRef.current;
+        if (latestFallbackSession) {
           setPreview({
             session_count: 1,
             active_stream: {
-              title: fallbackSession.title,
-              player: fallbackSession.player,
+              title: latestFallbackSession.title,
+              player: latestFallbackSession.player,
             },
           });
         } else {
@@ -93,7 +98,7 @@ export default function ReportIssueSheet({
     return () => {
       controller.abort();
     };
-  }, [open, initialSummary, fallbackSession]);
+  }, [open]);
 
   const trimmedSummary = summary.trim();
   const canSubmit = trimmedSummary.length > 0 && !submitting;
