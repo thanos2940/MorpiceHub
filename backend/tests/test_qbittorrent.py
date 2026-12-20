@@ -549,7 +549,7 @@ def test_integrations_health_includes_qbittorrent(as_owner: TestClient):
     respx.get("http://radarr:7878/api/v3/system/status").respond(status_code=200, json={})
     respx.get("http://sonarr:8989/api/v3/system/status").respond(status_code=200, json={})
     respx.get("http://pulsarr:3003/api/v1/system/status").respond(status_code=200, json={})
-    respx.get("http://plex:32400/identity").respond(status_code=200, content=b"<MediaContainer/>")
+    respx.get("http://plex:32400/").respond(status_code=200, json={"MediaContainer": {}})
 
     resp = as_owner.get("/api/status/integrations")
     assert resp.status_code == 200
