@@ -11,6 +11,9 @@ Verifies:
 4. `prepare_download_media` runs `radarr.lookup` and `sonarr.lookup` concurrently when
    `media_type` is omitted, reuses the selected service's candidates without a second
    `lookup` call, and returns `_download_failure` if the selected service failed.
+5. `prepare_request_media` runs `plex_discover.search` and `_fetch_limit_summary`
+   concurrently while preserving normal/quota-warning payloads, `IntegrationError` and
+   `ServiceMaintenanceError` handling, `CancelledError` propagation, and pre-gather guards.
 """
 
 from __future__ import annotations
@@ -24,12 +27,20 @@ import pytest
 from sqlmodel import Session
 
 from app.agent import handlers
-from app.agent.handlers import ToolContext, check_media, prepare_download_media
+from app.agent.handlers import (
+    ToolContext,
+    check_media,
+    prepare_download_media,
+    prepare_request_media,
+)
 from app.integrations.arr import RadarrClient, SonarrClient, radarr, sonarr
-from app.integrations.base import IntegrationError
+from app.integrations.base import IntegrationError, ServiceMaintenanceError
 from app.integrations.plex import plex
+from app.integrations.plex_discover import plex_discover
+from app.integrations.pulsarr import pulsarr
 from app.integrations.qbittorrent import qbittorrent
 from app.models import User
+from app.security import encrypt_token
 
 
 def _ctx(db: Session, user: User, *, locale: str = "en") -> ToolContext:
@@ -805,3 +816,352 @@ async def test_prepare_download_media_handles_inference_integration_errors(
     monkeypatch.setattr(radarr, "lookup", radarr_boom)
     with pytest.raises(ValueError, match="bad payload"):
         await prepare_download_media(ctx, title="Missing Movie")
+
+
+# ---------------------------------------------------------------------------
+# 5. prepare_request_media concurrent Plex Discover search and quota check
+# ---------------------------------------------------------------------------
+
+
+def _linked_ctx(
+    db: Session,
+    user: User,
+    *,
+    locale: str = "en",
+    can_request: bool = True,
+    token: str | None = "plex-user-token",
+) -> ToolContext:
+    user.locale = locale
+    user.can_request = can_request
+    user.plex_token_encrypted = encrypt_token(token) if token else None
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return ToolContext(user=user, session=db)
+
+
+@pytest.mark.asyncio
+async def test_prepare_request_media_runs_discover_and_quota_concurrently(
+    db: Session, viewer: User, monkeypatch
+):
+    """Plex Discover search and Pulsarr quota check overlap (~1x delay vs 2x serial)."""
+    delay = 0.08
+    in_flight = 0
+    max_in_flight = 0
+    started: list[str] = []
+
+    async def fake_discover_search(
+        query: str, token: str, *, media_type: str | None = None
+    ) -> list[dict[str, Any]]:
+        nonlocal in_flight, max_in_flight
+        started.append("discover")
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(delay)
+            return [
+                {
+                    "title": "Dune",
+                    "year": 2021,
+                    "media_type": "movie",
+                    "rating_key": "rk-dune",
+                    "thumb": "/dune.jpg",
+                }
+            ]
+        finally:
+            in_flight -= 1
+
+    async def fake_limit_summary(pulsarr_user_id: str) -> dict[str, Any]:
+        nonlocal in_flight, max_in_flight
+        started.append("quota")
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(delay)
+            return {
+                "any_exceeded": False,
+                "movie": {
+                    "used": 1,
+                    "limit": 5,
+                    "exceeded": False,
+                    "reset_date": None,
+                    "watchlist_cap_exceeded": False,
+                },
+                "show": {
+                    "used": 0,
+                    "limit": 3,
+                    "exceeded": False,
+                    "reset_date": None,
+                    "watchlist_cap_exceeded": False,
+                },
+                "watchlist_items": [],
+            }
+        finally:
+            in_flight -= 1
+
+    monkeypatch.setattr(type(pulsarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(plex_discover, "search", fake_discover_search)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", fake_limit_summary)
+
+    ctx = _linked_ctx(db, viewer, locale="en")
+
+    t0 = time.perf_counter()
+    res = await prepare_request_media(ctx, title="Dune", media_type="movie")
+    parallel_elapsed = time.perf_counter() - t0
+
+    serial_t0 = time.perf_counter()
+    await fake_discover_search("Dune", "plex-user-token", media_type="movie")
+    await fake_limit_summary(viewer.pulsarr_user_id)
+    serial_elapsed = time.perf_counter() - serial_t0
+
+    assert max_in_flight == 2
+    assert set(started) == {"discover", "quota"}
+    assert parallel_elapsed < delay * 1.8, (
+        f"Expected concurrent search + quota (~{delay * 1000:.0f}ms), "
+        f"took {parallel_elapsed * 1000:.1f}ms"
+    )
+    assert serial_elapsed / parallel_elapsed >= 1.5
+
+    assert res["confirmation"] == {
+        "kind": "request_media",
+        "candidates": [
+            {
+                "title": "Dune",
+                "year": 2021,
+                "media_type": "movie",
+                "rating_key": "rk-dune",
+                "thumb": "/dune.jpg",
+            }
+        ],
+    }
+    assert res["candidates"] == [{"title": "Dune", "year": 2021, "media_type": "movie"}]
+    assert res["confirm_button_label"] == "Add to Watchlist"
+    assert "quota_warning" not in res
+    assert "_widgets" not in res
+    assert "Do NOT say the request has been sent." in res["note"]
+
+
+@pytest.mark.asyncio
+async def test_prepare_request_media_preserves_quota_warning_payload_when_concurrent(
+    db: Session, viewer: User, monkeypatch
+):
+    """When quota is exceeded, concurrent execution preserves quota_warning and widget payload."""
+    delay = 0.05
+    in_flight = 0
+    max_in_flight = 0
+
+    async def fake_discover_search(
+        query: str, token: str, *, media_type: str | None = None
+    ) -> list[dict[str, Any]]:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(delay)
+            return [
+                {
+                    "title": "Arrival",
+                    "year": 2016,
+                    "media_type": "movie",
+                    "rating_key": "rk-arrival",
+                    "thumb": "/arrival.jpg",
+                }
+            ]
+        finally:
+            in_flight -= 1
+
+    async def fake_limit_summary(pulsarr_user_id: str) -> dict[str, Any]:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(delay)
+            return {
+                "any_exceeded": True,
+                "movie_exceeded": True,
+                "show_exceeded": False,
+                "movie": {
+                    "used": 3,
+                    "limit": 3,
+                    "exceeded": True,
+                    "reset_date": "2026-05-01T00:00:00Z",
+                    "watchlist_cap_exceeded": False,
+                },
+                "show": {
+                    "used": 0,
+                    "limit": 3,
+                    "exceeded": False,
+                    "reset_date": None,
+                    "watchlist_cap_exceeded": False,
+                },
+                "pending_items": [],
+                "watchlist_items": [
+                    {
+                        "rating_key": "rk-old",
+                        "title": "Old Film",
+                        "year": 2020,
+                        "media_type": "movie",
+                    }
+                ],
+            }
+        finally:
+            in_flight -= 1
+
+    monkeypatch.setattr(type(pulsarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(plex_discover, "search", fake_discover_search)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", fake_limit_summary)
+
+    ctx = _linked_ctx(db, viewer, locale="en")
+    res = await prepare_request_media(ctx, title="Arrival", media_type="movie")
+
+    expected_warning = {
+        "exceeded": True,
+        "used": 3,
+        "limit": 3,
+        "reset_date": "2026-05-01T00:00:00Z",
+        "watchlist_cap_exceeded": False,
+    }
+    assert max_in_flight == 2
+    assert res["confirmation"]["quota_warning"] == expected_warning
+    assert res["quota_warning"] == expected_warning
+    assert len(res["_widgets"]) == 1
+    assert res["_widgets"][0]["kind"] == "quota_watchlist"
+    assert "hit their current request limit" in res["note"]
+
+
+@pytest.mark.asyncio
+async def test_prepare_request_media_handles_integration_and_maintenance_errors(
+    db: Session, viewer: User, monkeypatch, caplog
+):
+    """IntegrationError returns existing error dict; ServiceMaintenanceError re-raises; quota errors degrade."""
+    monkeypatch.setattr(type(pulsarr), "configured", property(lambda self: True))
+
+    async def quota_ok(pulsarr_user_id: str) -> dict[str, Any]:
+        return {"any_exceeded": False, "watchlist_items": []}
+
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", quota_ok)
+    ctx = _linked_ctx(db, viewer, locale="en")
+
+    # Case 1: IntegrationError from plex_discover.search logs warning and returns error dict
+    async def discover_integration_err(
+        query: str, token: str, *, media_type: str | None = None
+    ):
+        raise IntegrationError("plex_discover", "Discover timed out")
+
+    monkeypatch.setattr(plex_discover, "search", discover_integration_err)
+    with caplog.at_level(logging.WARNING, logger=handlers.log.name):
+        res_err = await prepare_request_media(ctx, title="Dune", media_type="movie")
+
+    assert res_err == {"error": "Plex search is not responding right now."}
+    assert "Discover search failed for 'Dune'" in caplog.text
+
+    # Case 2: ServiceMaintenanceError from plex_discover.search is re-raised
+    async def discover_maintenance_err(
+        query: str, token: str, *, media_type: str | None = None
+    ):
+        raise ServiceMaintenanceError("plex_discover", "Plex Discover in maintenance")
+
+    monkeypatch.setattr(plex_discover, "search", discover_maintenance_err)
+    with pytest.raises(ServiceMaintenanceError):
+        await prepare_request_media(ctx, title="Dune", media_type="movie")
+
+    # Case 3: Normal Exception in quota lookup is still swallowed to None by _fetch_limit_summary
+    async def discover_ok(query: str, token: str, *, media_type: str | None = None):
+        return [
+            {
+                "title": "Dune",
+                "year": 2021,
+                "media_type": "movie",
+                "rating_key": "rk-dune",
+            }
+        ]
+
+    async def quota_err(pulsarr_user_id: str):
+        raise IntegrationError("pulsarr", "Pulsarr unreachable")
+
+    monkeypatch.setattr(plex_discover, "search", discover_ok)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", quota_err)
+
+    res_ok = await prepare_request_media(ctx, title="Dune", media_type="movie")
+    assert res_ok["confirmation"]["kind"] == "request_media"
+    assert "quota_warning" not in res_ok
+
+
+@pytest.mark.asyncio
+async def test_prepare_request_media_propagates_cancelled_error(
+    db: Session, viewer: User, monkeypatch
+):
+    """CancelledError and unexpected BaseException from either branch propagate cleanly."""
+    ctx = _linked_ctx(db, viewer, locale="en")
+
+    # Case 1: CancelledError from plex_discover.search
+    async def discover_cancelled(query: str, token: str, *, media_type: str | None = None):
+        raise asyncio.CancelledError()
+
+    async def quota_none(_ctx: ToolContext):
+        return None
+
+    monkeypatch.setattr(plex_discover, "search", discover_cancelled)
+    monkeypatch.setattr(handlers, "_fetch_limit_summary", quota_none)
+    with pytest.raises(asyncio.CancelledError):
+        await prepare_request_media(ctx, title="Dune", media_type="movie")
+
+    # Case 2: CancelledError from _fetch_limit_summary propagates even if search raises IntegrationError
+    async def discover_integration_err(
+        query: str, token: str, *, media_type: str | None = None
+    ):
+        raise IntegrationError("plex_discover", "Discover failed")
+
+    async def quota_cancelled(_ctx: ToolContext):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(plex_discover, "search", discover_integration_err)
+    monkeypatch.setattr(handlers, "_fetch_limit_summary", quota_cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await prepare_request_media(ctx, title="Dune", media_type="movie")
+
+    # Case 3: Unexpected non-IntegrationError from plex_discover.search propagates
+    async def discover_boom(query: str, token: str, *, media_type: str | None = None):
+        raise RuntimeError("unexpected search crash")
+
+    monkeypatch.setattr(plex_discover, "search", discover_boom)
+    monkeypatch.setattr(handlers, "_fetch_limit_summary", quota_none)
+    with pytest.raises(RuntimeError, match="unexpected search crash"):
+        await prepare_request_media(ctx, title="Dune", media_type="movie")
+
+
+@pytest.mark.asyncio
+async def test_prepare_request_media_guards_skip_upstream_calls(
+    db: Session, viewer: User, monkeypatch
+):
+    """When can_request is False or Plex token is missing, neither search nor quota runs."""
+    discover_calls = 0
+    quota_calls = 0
+
+    async def spy_discover(query: str, token: str, *, media_type: str | None = None):
+        nonlocal discover_calls
+        discover_calls += 1
+        return []
+
+    async def spy_quota(_ctx: ToolContext):
+        nonlocal quota_calls
+        quota_calls += 1
+        return None
+
+    monkeypatch.setattr(plex_discover, "search", spy_discover)
+    monkeypatch.setattr(handlers, "_fetch_limit_summary", spy_quota)
+
+    # Case 1: can_request is False
+    ctx_disabled = _linked_ctx(db, viewer, locale="en", can_request=False, token="valid-tok")
+    res_disabled = await prepare_request_media(ctx_disabled, title="Dune", media_type="movie")
+    assert "disabled on your account" in res_disabled["error"]
+    assert discover_calls == 0
+    assert quota_calls == 0
+
+    # Case 2: missing Plex token
+    ctx_no_token = _linked_ctx(db, viewer, locale="en", can_request=True, token=None)
+    res_no_token = await prepare_request_media(ctx_no_token, title="Dune", media_type="movie")
+    assert "no longer linked" in res_no_token["error"]
+    assert discover_calls == 0
+    assert quota_calls == 0
+

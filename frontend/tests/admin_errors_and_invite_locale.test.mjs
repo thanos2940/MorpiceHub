@@ -115,3 +115,43 @@ test("admin.invite.subtitle reflects bilingual welcome emails and locale keys ex
   assert.ok(i18n.exists("admin.invite.localeOption.el", { lng: "el" }));
   assert.ok(i18n.exists("admin.invite.localeOption.en", { lng: "el" }));
 });
+
+test("handleResetBreaker routes probe failures through resolveProbeError and errors through resolveAdminError with diagnostic", () => {
+  const adminSrc = fs.readFileSync(path.join(FRONTEND_ROOT, "src/pages/Admin.tsx"), "utf8");
+  const handlerMatch = adminSrc.match(
+    /const handleResetBreaker = async \(service: string\) => \{([\s\S]*?)^\s*\};/m,
+  );
+  assert.ok(handlerMatch, "handleResetBreaker must exist in Admin.tsx");
+  const body = handlerMatch[1];
+
+  assert.match(
+    body,
+    /const probeErr = resolveProbeError\(res\.status,\s*t\);/,
+    "handleResetBreaker must pass res.status through resolveProbeError(res.status, t)",
+  );
+  assert.match(
+    body,
+    /message:\s*probeErr\.message,\s*diagnostic:\s*probeErr\.diagnostic/,
+    "handleResetBreaker probe failure toast must pass localized message and diagnostic",
+  );
+  assert.doesNotMatch(
+    body,
+    /res\.status\.error/,
+    "handleResetBreaker must not display raw res.status.error directly",
+  );
+  assert.match(
+    body,
+    /const resolved = resolveAdminError\(err,\s*t,\s*t\("admin\.loadError"\)\);/,
+    "handleResetBreaker catch block must use resolveAdminError",
+  );
+  assert.match(
+    body,
+    /message:\s*resolved\.message,\s*diagnostic:\s*resolved\.diagnostic/,
+    "handleResetBreaker catch toast must include resolved diagnostic metadata",
+  );
+  assert.doesNotMatch(
+    body,
+    /resolveAdminErrorMessage\(/,
+    "handleResetBreaker must not call resolveAdminErrorMessage",
+  );
+});
