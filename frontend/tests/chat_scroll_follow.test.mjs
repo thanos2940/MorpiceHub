@@ -500,6 +500,43 @@ describe("chatScrollFollow pure state transitions", () => {
     assert.equal(h.state.savedScrollTop, 500);
   });
 
+  it("preserves scroll position when prepending earlier messages without re-enabling autoFollow", () => {
+    let state = chatScrollFollow.createChatScrollFollowState();
+    state = chatScrollFollow.pinToBottomState(state, 1000);
+
+    // User scrolls up to top of the transcript (distance = 1000 > 8)
+    const scrolled = chatScrollFollow.applyScrollEvent(state, {
+      scrollTop: 20,
+      scrollHeight: 1600,
+      clientHeight: 600,
+      hasMessages: true,
+    });
+    state = scrolled.state;
+    assert.equal(state.autoFollow, false);
+
+    // Prepend an earlier page that adds 1400px above the viewport (scrollHeight 1600 -> 3000)
+    const anchor = { prevScrollHeight: 1600, prevScrollTop: 20 };
+    const nextScrollTop = chatScrollFollow.resolvePrependScrollTop(anchor, 3000);
+    assert.equal(nextScrollTop, 1420);
+
+    state = chatScrollFollow.syncPrependScrollState(state, nextScrollTop);
+    assert.equal(state.autoFollow, false, "prepending older messages must not re-enable autoFollow");
+    assert.equal(state.nearBottom, false);
+    assert.equal(state.follow, false);
+    assert.equal(state.lastScrollTop, 1420);
+    assert.equal(state.savedScrollTop, 1420);
+
+    // Browser fires scroll event at the anchored scrollTop -> still stays disengaged
+    const afterRestore = chatScrollFollow.applyScrollEvent(state, {
+      scrollTop: 1420,
+      scrollHeight: 3000,
+      clientHeight: 600,
+      hasMessages: true,
+    });
+    assert.equal(afterRestore.state.autoFollow, false);
+    assert.equal(afterRestore.showJumpToLatest, true);
+  });
+
   it("disengages autoFollow synchronously before deferred UI rAF and ResizeObserver can pin", () => {
     const h = createChatScrollHarness({ clientHeight: 600, scrollHeight: 1400 });
     h.streamFlush(100); // scrollHeight = 1500, scrollTop = 900
@@ -658,6 +695,8 @@ describe("Chat.tsx deterministic scroll-follow wiring", () => {
     assert.match(src, /\bjumpToLatestState\(/);
     assert.match(src, /\bresetThreadScrollState\(/);
     assert.match(src, /\bopenConversationScrollState\(/);
+    assert.match(src, /\bresolvePrependScrollTop\(/);
+    assert.match(src, /\bsyncPrependScrollState\(/);
     assert.match(src, /\bresolveTabReturnScroll\(/);
     assert.match(src, /\bsyncTabReturnScrollState\(/);
 

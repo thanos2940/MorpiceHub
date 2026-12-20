@@ -30,6 +30,7 @@ import {
   type ChatWidget,
   type ConfirmationKind,
   type ConfirmationPayload,
+  type ConversationMessage,
   type DownloadItem,
   type PersistedConfirmation,
   type PlaybackCheckupIssue,
@@ -50,10 +51,13 @@ import {
   requestFollowState,
   resetThreadScrollState,
   RESIZE_CLAMP_BOTTOM_PX,
+  resolvePrependScrollTop,
   resolveTabReturnScroll,
   smoothScrollToBottomState,
+  syncPrependScrollState,
   syncTabReturnScrollState,
   type ChatScrollFollowState,
+  type PrependScrollAnchor,
 } from "../utils/chatScrollFollow";
 import { getScrollBehavior, scrollElementTo } from "../utils/scroll";
 import {
@@ -133,6 +137,7 @@ import {
   parseCooldownSeconds,
 } from "../utils/chatErrors";
 import {
+  appendUniqueWidget,
   buildResolvedEscalationsMap,
   type ResolvedEscalationState,
 } from "../utils/chatWidgets";
@@ -351,6 +356,27 @@ function toConfirmation(
     revert: payload.revert,
     state,
     outcome: raw.outcome ?? undefined,
+  };
+}
+
+function mapHistoryMessage(m: ConversationMessage): ChatMessage {
+  return {
+    id: m.id != null ? `msg-${m.id}` : nextId(),
+    role: m.role === "user" ? "user" : "assistant",
+    content: m.content,
+    // The backend sends the tool trace back; dropping it meant a
+    // reloaded conversation silently lost the "checked your stream"
+    // chips that explain how the answer was reached.
+    tools: (m.tools ?? []).map((tool, idx) => ({
+      id: `hist-${idx}-${tool.name}`,
+      name: tool.name,
+      status: "done" as const,
+    })),
+    widgets: m.widgets ?? [],
+    options: m.options ?? [],
+    confirmations: (m.confirmations ?? []).map((c: PersistedConfirmation) =>
+      toConfirmation(c, c.state),
+    ),
   };
 }
 
@@ -658,6 +684,19 @@ export function reconcileAttachedStream(
   };
 }
 
+export function resolveQuickAskStream(
+  wantsStream: boolean,
+  activeSession: PlaybackSession | null,
+): PlaybackSession | null | undefined {
+  return wantsStream ? (activeSession ?? undefined) : null;
+}
+
+export function resolveStatusCardAskStream(
+  stream?: PlaybackSession | null,
+): PlaybackSession | null {
+  return stream ?? null;
+}
+
 const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean }) {
   const { t, i18n } = useTranslation();
   const { user, refresh, sessionExpired } = useAuth();
@@ -680,6 +719,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadingConversation, setLoadingConversation] = useState(false);
+  const [hasMoreMessages, setHasMoreMessages] = useState(false);
+  const [nextBeforeId, setNextBeforeId] = useState<number | null>(null);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const [loadEarlierError, setLoadEarlierError] = useState(false);
   const [threadLoadError, setThreadLoadError] = useState<ThreadLoadError | null>(null);
   const {
     busy,
@@ -777,6 +820,15 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const smoothScrollingRef = useRef(false);
   const pendingScrollUiRef = useRef<{ atTop: boolean; showJumpToLatest: boolean } | null>(null);
   const pendingScrollRestoreRef = useRef(false);
+  const pendingPrependAnchorRef = useRef<PrependScrollAnchor | null>(null);
+  const skipAutoScrollAfterPrependRef = useRef(false);
+  const hasMoreMessagesRef = useRef(hasMoreMessages);
+  hasMoreMessagesRef.current = hasMoreMessages;
+  const nextBeforeIdRef = useRef(nextBeforeId);
+  nextBeforeIdRef.current = nextBeforeId;
+  const loadingEarlierRef = useRef(false);
+  const paginationEpochRef = useRef(0);
+  const earlierAbortRef = useRef<AbortController | null>(null);
   const showJumpToLatestRef = useRef(showJumpToLatest);
   showJumpToLatestRef.current = showJumpToLatest;
 
@@ -1067,6 +1119,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         cancelAnimationFrame(autoScrollRafRef.current);
         autoScrollRafRef.current = null;
       }
+      paginationEpochRef.current += 1;
+      earlierAbortRef.current?.abort();
+      earlierAbortRef.current = null;
+      loadingEarlierRef.current = false;
     };
   }, [cancelPendingScrollUi, cancelScheduledTextFlush]);
 
@@ -1105,6 +1161,21 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   }, [active, cancelPendingScrollUi, cancelScheduledTextFlush, flushPendingText]);
 
   useLayoutEffect(() => {
+    const prependAnchor = pendingPrependAnchorRef.current;
+    if (prependAnchor && activeRef.current) {
+      pendingPrependAnchorRef.current = null;
+      const el = scrollRef.current;
+      if (el) {
+        smoothScrollingRef.current = false;
+        el.scrollTop = resolvePrependScrollTop(prependAnchor, el.scrollHeight);
+        scrollFollowRef.current = syncPrependScrollState(
+          scrollFollowRef.current,
+          el.scrollTop,
+        );
+        skipAutoScrollAfterPrependRef.current = true;
+      }
+      return;
+    }
     if (!pendingScrollRestoreRef.current || !activeRef.current) return;
     pendingScrollRestoreRef.current = false;
     const el = scrollRef.current;
@@ -1198,6 +1269,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   // reader if they intentionally scroll up mid-reply.
   useEffect(() => {
     if (!activeRef.current || messages.length === 0) return;
+    if (skipAutoScrollAfterPrependRef.current) {
+      skipAutoScrollAfterPrependRef.current = false;
+      return;
+    }
     if (!scrollFollowRef.current.follow && !scrollFollowRef.current.autoFollow) {
       if (pendingScrollUiRef.current) {
         pendingScrollUiRef.current = { ...pendingScrollUiRef.current, showJumpToLatest: true };
@@ -1299,11 +1374,21 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     conversationIdRef.current = null;
     loadingConversationIdRef.current = null;
     loadingConversationRef.current = false;
+    paginationEpochRef.current += 1;
+    earlierAbortRef.current?.abort();
+    earlierAbortRef.current = null;
+    loadingEarlierRef.current = false;
+    pendingPrependAnchorRef.current = null;
+    skipAutoScrollAfterPrependRef.current = false;
     threadLoadErrorRef.current = null;
     pushedChatEntryRef.current = false;
     messagesRef.current = [];
     setLiveAnnouncement("");
     setLoadingConversation(false);
+    setHasMoreMessages(false);
+    setNextBeforeId(null);
+    setLoadingEarlier(false);
+    setLoadEarlierError(false);
     setThreadLoadError(null);
     setMessages([]);
     setConversationId(null);
@@ -1443,14 +1528,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           flushPendingText(assistantMessageId);
           targetPatch((m) => {
             const existing = m.widgets ?? [];
-            const incomingTitle = "title" in event.widget ? event.widget.title : "";
-            const dup = existing.some(
-              (w) =>
-                w.kind === event.widget.kind &&
-                ("title" in w ? w.title : "") === incomingTitle,
-            );
-            if (dup) return m;
-            return { ...m, widgets: [...existing, event.widget] };
+            const nextWidgets = appendUniqueWidget(existing, event.widget);
+            if (nextWidgets === existing) return m;
+            return { ...m, widgets: nextWidgets };
           });
           break;
 
@@ -1732,6 +1812,12 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   const openConversation = useCallback(async (id: number) => {
     const { epoch } = beginRequest({ busy: false });
+    paginationEpochRef.current += 1;
+    earlierAbortRef.current?.abort();
+    earlierAbortRef.current = null;
+    loadingEarlierRef.current = false;
+    pendingPrependAnchorRef.current = null;
+    skipAutoScrollAfterPrependRef.current = false;
     cancelScheduledTextFlush();
     cancelPendingScrollUi();
     smoothScrollingRef.current = false;
@@ -1748,6 +1834,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     setShowJumpToLatest(false);
     setPendingImage(null);
     setImageError(null);
+    setHasMoreMessages(false);
+    setNextBeforeId(null);
+    setLoadingEarlier(false);
+    setLoadEarlierError(false);
     setLoadingConversation(true);
     scrollFollowRef.current = openConversationScrollState();
     syncChatUrl(id);
@@ -1763,28 +1853,15 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       setConversationId(id);
       setShowJumpToLatest(false);
       scrollFollowRef.current = openConversationScrollState();
-      setMessages(
-        conversation.messages.map((m) => ({
-          id: nextId(),
-          role: m.role === "user" ? "user" : "assistant",
-          content: m.content,
-          // The backend sends the tool trace back; dropping it meant a
-          // reloaded conversation silently lost the "checked your stream"
-          // chips that explain how the answer was reached.
-          tools: (m.tools ?? []).map((tool, idx) => ({
-            id: `hist-${idx}-${tool.name}`,
-            name: tool.name,
-            status: "done" as const,
-          })),
-          widgets: m.widgets ?? [],
-          options: m.options ?? [],
-          confirmations: (m.confirmations ?? []).map((c: PersistedConfirmation) =>
-            toConfirmation(c, c.state),
-          ),
-        })),
-      );
+      setHasMoreMessages(Boolean(conversation.has_more));
+      setNextBeforeId(conversation.next_before_id ?? null);
+      setLoadEarlierError(false);
+      setMessages(conversation.messages.map(mapHistoryMessage));
     } catch (err) {
       if (!isCurrentRequest(epoch)) return;
+      setHasMoreMessages(false);
+      setNextBeforeId(null);
+      setLoadEarlierError(false);
       // Show a dedicated recovery card instead of injecting a synthetic error
       // message, keeping conversationIdRef cleared and the composer hidden.
       const nextError: ThreadLoadError = {
@@ -1801,6 +1878,71 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       }
     }
   }, [beginRequest, isCurrentRequest, cancelScheduledTextFlush, cancelPendingScrollUi, syncChatUrl]);
+
+  const loadEarlierMessages = useCallback(async () => {
+    if (loadingEarlierRef.current) return;
+    const targetConvId = conversationIdRef.current;
+    const cursor = nextBeforeIdRef.current;
+    if (targetConvId == null || cursor == null || !hasMoreMessagesRef.current) {
+      return;
+    }
+
+    const requestEpoch = ++paginationEpochRef.current;
+    earlierAbortRef.current?.abort();
+    const controller = new AbortController();
+    earlierAbortRef.current = controller;
+    loadingEarlierRef.current = true;
+    setLoadingEarlier(true);
+    setLoadEarlierError(false);
+
+    try {
+      const page = await api.conversation(targetConvId, {
+        beforeId: cursor,
+        signal: controller.signal,
+      });
+      if (
+        !mountedRef.current ||
+        paginationEpochRef.current !== requestEpoch ||
+        conversationIdRef.current !== targetConvId
+      ) {
+        return;
+      }
+
+      const el = scrollRef.current;
+      if (el) {
+        pendingPrependAnchorRef.current = {
+          prevScrollHeight: el.scrollHeight,
+          prevScrollTop: el.scrollTop,
+        };
+      }
+      const earlierMessages = page.messages.map(mapHistoryMessage);
+      setHasMoreMessages(Boolean(page.has_more));
+      setNextBeforeId(page.next_before_id ?? null);
+      if (earlierMessages.length > 0) {
+        setMessages((prev) => [...earlierMessages, ...prev]);
+      }
+    } catch (err) {
+      if (
+        isAbortError(err) ||
+        !mountedRef.current ||
+        paginationEpochRef.current !== requestEpoch ||
+        conversationIdRef.current !== targetConvId
+      ) {
+        return;
+      }
+      setLoadEarlierError(true);
+    } finally {
+      if (paginationEpochRef.current === requestEpoch) {
+        if (earlierAbortRef.current === controller) {
+          earlierAbortRef.current = null;
+        }
+        loadingEarlierRef.current = false;
+        if (mountedRef.current) {
+          setLoadingEarlier(false);
+        }
+      }
+    }
+  }, []);
 
   useEffect(
     () => () => {
@@ -1926,6 +2068,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     wasActive: boolean;
     previousMessages: ChatMessage[];
     previousConversationId: number | null;
+    previousHasMoreMessages: boolean;
+    previousNextBeforeId: number | null;
   };
 
   const commitConversationDelete = useCallback(
@@ -1974,6 +2118,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       ) {
         conversationIdRef.current = pending.previousConversationId;
         setConversationId(pending.previousConversationId);
+        setHasMoreMessages(pending.previousHasMoreMessages);
+        setNextBeforeId(pending.previousNextBeforeId);
+        setLoadEarlierError(false);
         setMessages(pending.previousMessages);
         if (pending.previousConversationId !== null) {
           syncChatUrl(pending.previousConversationId, { replace: true });
@@ -2039,6 +2186,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
             wasActive,
             previousMessages,
             previousConversationId: wasActive ? id : null,
+            previousHasMoreMessages: wasActive ? hasMoreMessagesRef.current : false,
+            previousNextBeforeId: wasActive ? nextBeforeIdRef.current : null,
           },
           toastId,
         )
@@ -2475,14 +2624,22 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const handleAttachImageClick = useCallback(() => {
     fileInputRef.current?.click();
   }, []);
+  const handleDetachStream = useCallback(() => {
+    externalStreamHandoffRef.current = false;
+    userDetachedRef.current = true;
+    attachedStreamRef.current = null;
+    setAttachedStream(null);
+  }, []);
   const handleToggleStream = useCallback(() => {
     if (attachedStreamRef.current) {
       externalStreamHandoffRef.current = false;
       userDetachedRef.current = true;
+      attachedStreamRef.current = null;
       setAttachedStream(null);
     } else if (activeSessionRef.current) {
       externalStreamHandoffRef.current = false;
       userDetachedRef.current = false;
+      attachedStreamRef.current = activeSessionRef.current;
       setAttachedStream(activeSessionRef.current);
     }
   }, []);
@@ -2715,12 +2872,14 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                       downloads={activeDownloads}
                       lang={lang}
                       onAsk={(prompt, stream) => {
-                        if (stream) {
+                        const streamOverride = resolveStatusCardAskStream(stream);
+                        if (streamOverride) {
                           externalStreamHandoffRef.current = false;
                           userDetachedRef.current = false;
-                          setAttachedStream(stream);
+                          attachedStreamRef.current = streamOverride;
+                          setAttachedStream(streamOverride);
                         }
-                        void send(prompt, stream ?? undefined);
+                        void send(prompt, streamOverride);
                       }}
                     />
                   ) : (
@@ -2865,23 +3024,61 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                     onDismissError={handleDismissImageError}
                     lang={lang}
                   />
-                  <ChatComposer
-                    ref={landingComposerRef}
-                    variant="landing"
-                    hasPendingImage={Boolean(pendingImage)}
-                    onAttachImageClick={handleAttachImageClick}
-                    onPaste={handlePaste}
-                    onSubmit={handleComposerSubmit}
-                    onBlur={handleLandingBlur}
-                    lang={lang}
-                  />
+                  <div className="flex flex-col gap-2">
+                    {attachedStream && (
+                      <div className="flex items-center justify-between gap-2 px-2 text-footnote text-label-3 animate-fade-in">
+                        <p className="flex min-w-0 items-center gap-1.5">
+                          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
+                          <span className="min-w-0 truncate">
+                            {t("now.askingAbout")}{" "}
+                            <span className="font-medium text-label">
+                              {attachedStream.title?.trim() || t("chat.attachedStream.defaultTitle")}
+                            </span>
+                          </span>
+                        </p>
+                        <button
+                          type="button"
+                          onClick={handleDetachStream}
+                          aria-label={`${t("chat.attachedStream.detach")}: ${attachedStream.title?.trim() || t("chat.attachedStream.defaultTitle")}`}
+                          className="group -my-2 -mr-1 inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-end px-1 text-caption1 font-medium text-label-2 transition-[transform,color] active:scale-95"
+                        >
+                          <span className="inline-flex items-center gap-1 rounded-full bg-surface-2 px-2.5 py-1 ring-1 ring-inset ring-sep transition-colors group-hover:bg-surface-3 group-hover:text-label">
+                            <XIcon className="h-3 w-3 shrink-0" />
+                            <span>{t("chat.attachedStream.detach")}</span>
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                    <ChatComposer
+                      ref={landingComposerRef}
+                      variant="landing"
+                      hasPendingImage={Boolean(pendingImage)}
+                      attachedStream={attachedStream}
+                      activeSession={activeSession}
+                      onToggleStream={handleToggleStream}
+                      onAttachImageClick={handleAttachImageClick}
+                      onPaste={handlePaste}
+                      onSubmit={handleComposerSubmit}
+                      onBlur={handleLandingBlur}
+                      lang={lang}
+                    />
+                  </div>
 
                   <div className="flex flex-wrap items-center justify-center gap-2 sm:justify-start sm:gap-2.5">
                     {quickAsks.map(({ key, label, prompt, stream }) => (
                       <button
                         key={key}
                         type="button"
-                        onClick={() => void send(prompt, stream ? (activeSession ?? undefined) : undefined)}
+                        onClick={() => {
+                          const streamOverride = resolveQuickAskStream(stream, activeSession);
+                          if (streamOverride) {
+                            externalStreamHandoffRef.current = false;
+                            userDetachedRef.current = false;
+                            attachedStreamRef.current = streamOverride;
+                            setAttachedStream(streamOverride);
+                          }
+                          void send(prompt, streamOverride);
+                        }}
                         className="min-h-[44px] min-w-[44px] whitespace-nowrap rounded-full bg-surface-2 px-3.5 py-2 text-footnote font-medium text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.12),inset_0_0_0_1px_rgb(255_255_255/0.08)] transition-[transform,background-color] duration-500 ease-spring hover:bg-surface-3 active:scale-95 sm:px-4 sm:py-2.5 sm:text-subhead"
                       >
                         {label}
@@ -2900,6 +3097,41 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
               })}
               className="space-y-6 pb-2 pt-3"
             >
+              {hasMoreMessages && (
+                <div className="flex flex-col items-center gap-2 pb-1">
+                  {loadEarlierError && (
+                    <p
+                      role="status"
+                      className="text-center text-caption1 text-danger-text"
+                    >
+                      {t("chat.loadEarlierFailed")}
+                    </p>
+                  )}
+                  <button
+                    type="button"
+                    disabled={loadingEarlier}
+                    aria-busy={loadingEarlier}
+                    onClick={() => void loadEarlierMessages()}
+                    className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-full bg-surface-2 px-4 py-2 text-footnote font-medium text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.12),inset_0_0_0_1px_rgb(255_255_255/0.08)] backdrop-blur-md transition-[transform,background-color,opacity] duration-300 ease-spring hover:bg-surface-3 active:scale-95 disabled:pointer-events-none disabled:opacity-60"
+                  >
+                    {loadingEarlier ? (
+                      <>
+                        <Spinner className="h-4 w-4 text-accent-text" />
+                        <span>{t("chat.loadingEarlier")}</span>
+                      </>
+                    ) : (
+                      <>
+                        <ArrowUpIcon className="h-4 w-4 text-label-2" />
+                        <span>
+                          {loadEarlierError
+                            ? t("chat.retryLoadEarlier")
+                            : t("chat.loadEarlier")}
+                        </span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
               {messages.map((message, idx) => (
                 <MessageBubble
                   key={message.id}
@@ -3186,7 +3418,7 @@ export const ChatComposer = memo(
               : "bg-surface-composer/[0.94] p-1.5"
           }`}
         >
-          {!isLanding && (attachedStream || activeSession) && (
+          {(attachedStream || activeSession) && (
             <button
               type="button"
               onClick={onToggleStream}
@@ -3202,10 +3434,12 @@ export const ChatComposer = memo(
                   : t("chat.attachedStream.attachActive")
               }
               className={`relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-colors duration-300 active:scale-90 ${
-                attachedStream ? "bg-warning/[0.14] text-warning" : "text-label-3 active:bg-fill-2"
+                attachedStream
+                  ? "bg-warning/[0.14] text-warning hover:bg-warning/[0.2]"
+                  : "text-label-3 hover:text-label active:bg-fill-2"
               }`}
             >
-              <FilmIcon className="h-[19px] w-[19px]" />
+              <FilmIcon className={iconSizeClass} />
               {attachedStream && (
                 <span className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-warning ring-2 ring-surface-solid" />
               )}

@@ -20,7 +20,6 @@ import {
   AlertIcon,
   ChatIcon,
   CheckIcon,
-  ChevronLeft,
   ChevronRight,
   ClockIcon,
   DiscordIcon,
@@ -48,7 +47,6 @@ import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { ConfirmSheet, Sheet } from "../components/Sheet";
 import { Toast, type ToastData } from "../components/Toast";
 import { usePolling } from "../hooks/usePolling";
-import { useSwipeBack } from "../hooks/useSwipeBack";
 import { useTabReselect } from "../hooks/useTabReselect";
 import { scrollElementIntoView } from "../utils/scroll";
 
@@ -232,7 +230,7 @@ export default function SubtitlesPage() {
   const lookupAbortRef = useRef<AbortController | null>(null);
   const handledParamRef = useRef<string | null>(null);
   const skipNextDebounceRef = useRef<string | null>(null);
-  const selectionRef = useRef<HTMLElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   const lastMineRef = useRef<MySubtitles | null>(mine);
@@ -308,6 +306,7 @@ export default function SubtitlesPage() {
         ? (downloaded[downloaded.length - 1]?.season ?? fallbackScope)
         : null,
     );
+    rootRef.current?.closest<HTMLElement>(".overflow-y-auto")?.scrollTo({ top: 0 });
   }, []);
 
   useEffect(() => {
@@ -548,9 +547,6 @@ export default function SubtitlesPage() {
     setRedo(false);
   };
 
-  // The chosen title is a pushed screen in all but URL: swipe from the left
-  // edge closes it, like its back button.
-  useSwipeBack(selectionRef, selected ? closeSelection : undefined);
   // Tapping the Subtitles tab again returns to the list.
   useTabReselect("/subtitles", closeSelection);
 
@@ -815,66 +811,81 @@ export default function SubtitlesPage() {
       ? t("subtitles.redoHint")
       : t("subtitles.redoMovieHint");
 
+  const showDockedSubmit = Boolean(selected && !lookupLoading && !lookupError && lookup && hasWork);
+
   return (
-    <div className="pb-tabbar">
+    <div ref={rootRef} className={selected ? "flex min-h-full flex-col" : "pb-tabbar"}>
       <PullToRefresh onRefresh={() => fetchMine(true)} />
       <NavBar
-        title={t("subtitles.title")}
-        large
+        title={selected ? selected.title : t("subtitles.title")}
+        large={!selected}
+        back={selected ? { label: t("subtitles.back"), onClick: closeSelection } : undefined}
         trailing={
           <BarButton label={t("requests.refresh")} onClick={() => void handleManualRefresh()}>
             <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
           </BarButton>
         }
       >
-        <p className="mt-1.5 text-subhead text-label-2">{t("subtitles.blurb")}</p>
+        {!selected && (
+          <>
+            <p className="mt-1.5 text-subhead text-label-2">{t("subtitles.blurb")}</p>
 
-        {!configured ? (
-          !showUnifiedUnconfigured ? (
-            <div role="alert" className="mt-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4">
-              <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
-              <p className="text-subhead text-label">{t("subtitles.notConfigured")}</p>
-            </div>
-          ) : null
-        ) : (
-          <div className="relative mt-4 flex items-center">
-            <SearchIcon className="pointer-events-none absolute left-3.5 h-5 w-5 text-label-3" />
-            <input
-              ref={searchInputRef}
-              type="text"
-              inputMode="search"
-              enterKeyHint="search"
-              value={query}
-              onChange={(e) => {
-                setQuery(e.target.value);
-                closeSelection();
-              }}
-              placeholder={t("subtitles.searchPlaceholder")}
-              aria-label={t("subtitles.searchPlaceholder")}
-              className="search-field"
-            />
-            {searching ? (
-              <Spinner className="absolute right-3.5 h-5 w-5 text-label-3" />
-            ) : query ? (
-              <button
-                type="button"
-                onClick={() => {
-                  setQuery("");
-                  closeSelection();
-                }}
-                className="absolute right-0 flex h-11 w-11 items-center justify-center"
-                aria-label={t("subtitles.clear")}
-              >
-                <span className="flex h-5 w-5 items-center justify-center rounded-full bg-label-3 text-canvas">
-                  <XIcon className="h-3 w-3 [stroke-width:3]" />
-                </span>
-              </button>
-            ) : null}
-          </div>
+            {!configured ? (
+              !showUnifiedUnconfigured ? (
+                <div role="alert" className="mt-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4">
+                  <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+                  <p className="text-subhead text-label">{t("subtitles.notConfigured")}</p>
+                </div>
+              ) : null
+            ) : (
+              <div className="relative mt-4 flex items-center">
+                <SearchIcon className="pointer-events-none absolute left-3.5 h-5 w-5 text-label-3" />
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  inputMode="search"
+                  enterKeyHint="search"
+                  value={query}
+                  onChange={(e) => {
+                    setQuery(e.target.value);
+                    closeSelection();
+                  }}
+                  placeholder={t("subtitles.searchPlaceholder")}
+                  aria-label={t("subtitles.searchPlaceholder")}
+                  className="search-field"
+                />
+                {searching ? (
+                  <Spinner className="absolute right-3.5 h-5 w-5 text-label-3" />
+                ) : query ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuery("");
+                      closeSelection();
+                    }}
+                    className="absolute right-0 flex h-11 w-11 items-center justify-center"
+                    aria-label={t("subtitles.clear")}
+                  >
+                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-label-3 text-canvas">
+                      <XIcon className="h-3 w-3 [stroke-width:3]" />
+                    </span>
+                  </button>
+                ) : null}
+              </div>
+            )}
+          </>
         )}
       </NavBar>
 
-      <div className="mx-auto w-full max-w-3xl space-y-8 px-5 sm:px-6 lg:px-8">
+      <div
+        className={`mx-auto w-full max-w-3xl px-5 sm:px-6 lg:px-8 ${
+          selected
+            ? showDockedSubmit
+              ? "flex-1 pb-6"
+              : "pb-tabbar flex-1"
+            : "space-y-8"
+        }`}
+      >
         {/* Search results */}
         {configured && query.trim() && !selected && (
           <section className="animate-fade-in">
@@ -944,39 +955,27 @@ export default function SubtitlesPage() {
 
         {/* The chosen title */}
         {selected && (
-          <section ref={selectionRef} className="animate-push-in">
-            <button
-              type="button"
-              onClick={closeSelection}
-              className="bar-btn pl-2.5 pr-4"
-            >
-              <ChevronLeft className="h-[20px] w-[20px] [stroke-width:2.2]" />
-              <span className="text-subhead font-semibold">{t("subtitles.back")}</span>
-            </button>
-
-            <div className="relative mt-3 overflow-hidden rounded-[22px] bg-surface p-4 ring-1 ring-inset ring-white/[0.07]">
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_top_left,rgb(216_140_90/0.14),transparent_62%),linear-gradient(135deg,rgb(255_246_236/0.04),transparent_55%)]"
+          <section className="animate-push-in">
+            <div className="flex items-center gap-3">
+              <Poster
+                src={selected.poster}
+                className="h-16 w-11 shrink-0 rounded-lg ring-1 ring-white/[0.08]"
+                iconClassName="h-5 w-5"
               />
-              <div className="relative flex gap-4">
-                <Poster
-                  src={selected.poster}
-                  className="h-28 w-[76px] rounded-xl shadow-[0_12px_24px_-8px_rgb(0_0_0/0.65)] ring-1 ring-white/[0.1]"
-                />
-                <div className="min-w-0 flex-1 pt-1">
-                  <h2 className="text-title2 font-bold text-label">{selected.title}</h2>
-                  <p className="mt-1 text-subhead text-label-2">
-                    {[selected.year, selected.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show")]
-                      .filter(Boolean)
-                      .join(" · ")}
-                  </p>
-                </div>
+              <div className="min-w-0 flex-1">
+                <p className="text-subhead font-medium text-label-2 [overflow-wrap:anywhere]">
+                  {[
+                    selected.year,
+                    selected.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show"),
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </p>
               </div>
             </div>
 
             {isShow && (
-              <ScrollFadeStrip className="mt-5" scrollClassName="pb-1">
+              <ScrollFadeStrip className="mt-2.5" scrollClassName="pb-1">
                 {downloadedSeasons.length > 1 && (
                   <button
                     type="button"
@@ -1001,7 +1000,7 @@ export default function SubtitlesPage() {
               </ScrollFadeStrip>
             )}
 
-            <div className="mt-5">
+            <div className="mt-2">
               {lookupLoading ? (
                 <RowsSkeleton count={4} />
               ) : lookupError ? (
@@ -1031,7 +1030,7 @@ export default function SubtitlesPage() {
                   {isWhole ? (
                     <>
                       {workSeasons.length > 1 && (
-                        <div className="mb-2.5 flex items-center justify-between gap-2">
+                        <div className="mb-2 flex items-center justify-between gap-2">
                           <button
                             type="button"
                             onClick={() => setPickedSeasons(new Set(workSeasons.map((s) => s.season)))}
@@ -1071,7 +1070,7 @@ export default function SubtitlesPage() {
                   ) : (
                     <>
                       {isShow && pickable.length > 1 && (
-                        <div className="mb-2.5 flex items-center justify-between gap-2">
+                        <div className="mb-2 flex items-center justify-between gap-2">
                           <button
                             type="button"
                             onClick={() =>
@@ -1110,11 +1109,11 @@ export default function SubtitlesPage() {
                     </>
                   )}
 
-                  {!hasWork ? (
+                  {!hasWork &&
                     // While something is being made its badge says so; "nothing
                     // missing" would read as if the request had been dropped.
                     !episodes.some((e) => e.state === "in_progress") && (
-                      <div className="rounded-card bg-surface px-4 py-4">
+                      <div className="mt-3 rounded-card bg-surface px-4 py-4">
                         <p className="text-subhead text-label-2">
                           {isShow && downloadedSeasons.length === 0
                             ? t("subtitles.noDownloadedEpisodes")
@@ -1123,34 +1122,7 @@ export default function SubtitlesPage() {
                               : t("subtitles.nothingMissing")}
                         </p>
                       </div>
-                    )
-                  ) : (
-                    // Floats above the tab bar so it is reachable from anywhere
-                    // in a long episode list.
-                    <div
-                      className="sticky z-20 mt-4"
-                      style={{ bottom: "calc(var(--tabbar-space) + 8px)" }}
-                    >
-                      <button
-                        type="button"
-                        disabled={submitting || selectionCount === 0}
-                        onClick={() => void submit()}
-                        className="btn btn-lg btn-filled w-full shadow-[0_10px_30px_-8px_rgb(0_0_0/0.7)] disabled:opacity-100 disabled:bg-surface-3 disabled:text-label-3"
-                      >
-                        {submitting ? (
-                          <>
-                            <Spinner className="h-5 w-5" />
-                            <span>{t("subtitles.requesting")}</span>
-                          </>
-                        ) : (
-                          <>
-                            <SubtitlesIcon className="h-5 w-5 shrink-0" />
-                            <span>{submitLabel}</span>
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  )}
+                    )}
 
                   {/* The way to a new translation stays quiet: most visits
                       are for missing subtitles, not bad ones. */}
@@ -1209,7 +1181,8 @@ export default function SubtitlesPage() {
         )}
 
         {/* The user's own requests — or a single unified notice when unconfigured with no history */}
-        {showUnifiedUnconfigured ? (
+        {!selected &&
+          (showUnifiedUnconfigured ? (
           <section className="animate-fade-up">
             <div className="card flex flex-col items-center px-6 py-12 text-center sm:px-8 sm:py-14">
               <span className="flex h-14 w-14 items-center justify-center rounded-full border border-accent/25 bg-accent/15 text-accent-text">
@@ -1356,8 +1329,37 @@ export default function SubtitlesPage() {
             </div>
           )}
           </section>
-        )}
+          ))}
       </div>
+
+      {showDockedSubmit && (
+        <div
+          data-subtitle-dock=""
+          className="material-thick sticky bottom-0 z-20 mt-auto border-t border-sep"
+          style={{ paddingBottom: "max(var(--tabbar-space), 12px)" }}
+        >
+          <div className="mx-auto w-full max-w-3xl px-5 pt-3 sm:px-6 lg:px-8">
+            <button
+              type="button"
+              disabled={submitting || selectionCount === 0}
+              onClick={() => void submit()}
+              className="btn btn-lg btn-filled w-full shadow-[0_10px_30px_-8px_rgb(0_0_0/0.7)] disabled:opacity-100 disabled:bg-surface-3 disabled:text-label-3"
+            >
+              {submitting ? (
+                <>
+                  <Spinner className="h-5 w-5" />
+                  <span>{t("subtitles.requesting")}</span>
+                </>
+              ) : (
+                <>
+                  <SubtitlesIcon className="h-5 w-5 shrink-0" />
+                  <span>{submitLabel}</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+      )}
 
       <ConfirmSheet
         open={cancelTarget !== null}

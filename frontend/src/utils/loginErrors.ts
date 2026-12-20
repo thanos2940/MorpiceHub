@@ -1,4 +1,4 @@
-import { ApiError, NetworkError } from "../api";
+import { ApiError, NetworkError, RequestTimeoutError } from "../api";
 
 export const MAX_CONSECUTIVE_SERVER_ERRORS = 3;
 
@@ -9,6 +9,7 @@ export function isServerErrorStatus(status: number): boolean {
 export function isUnavailableLoginError(error: unknown): boolean {
   return (
     error instanceof NetworkError ||
+    error instanceof RequestTimeoutError ||
     (error instanceof ApiError && isServerErrorStatus(error.status))
   );
 }
