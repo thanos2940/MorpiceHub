@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { memo, type ReactNode } from "react";
 
 /** Cap stagger delays so long episode or request lists stay snappy on mobile. */
 export function staggerDelay(index: number, step = 0.035, max = 0.22): number {
@@ -6,7 +6,7 @@ export function staggerDelay(index: number, step = 0.035, max = 0.22): number {
 }
 
 /** GPU-composited staggered list/card entrance. */
-export function StaggerItem({
+export const StaggerItem = memo(function StaggerItem({
   index,
   children,
   className = "",
@@ -24,7 +24,7 @@ export function StaggerItem({
       {children}
     </div>
   );
-}
+});
 
 /** Smooth CSS-animated progress bar with optional active shimmer. */
 export function AnimatedProgress({

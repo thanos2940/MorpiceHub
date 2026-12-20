@@ -205,3 +205,77 @@ test("PWAInstallModal uses browser-neutral fallback steps without Chrome-specifi
   assert.doesNotMatch(elCopy, /Chrome/);
   assert.doesNotMatch(elCopy, /⋮/);
 });
+
+test("getDeniedCopyKey selects mobile vs desktop copy and both locales define denial/retry keys", async () => {
+  const { en, el } = i18nMod;
+  const notifMod = await server.ssrLoadModule("./src/components/Notifications.tsx");
+  const { getDeniedCopyKey } = notifMod;
+
+  // Verify EN and EL dictionaries include all new keys with distinct mobile/desktop denied guidance.
+  for (const catalog of [en.push, el.push]) {
+    assert.ok(catalog.denied.length > 0);
+    assert.ok(catalog.deniedDesktop.length > 0);
+    assert.notEqual(catalog.denied, catalog.deniedDesktop);
+    assert.ok(catalog.deniedTitle.length > 0);
+    assert.ok(catalog.retry.length > 0);
+    assert.ok(catalog.dismiss.length > 0);
+  }
+  assert.match(en.push.denied, /phone's Settings/i);
+  assert.match(en.push.deniedDesktop, /browser's site settings/i);
+  assert.match(el.push.deniedDesktop, /browser/i);
+
+  const prevWindow = globalThis.window;
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+
+  const setEnv = (userAgent, coarsePointer) => {
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { userAgent, maxTouchPoints: coarsePointer ? 5 : 0 },
+    });
+    globalThis.window = {
+      matchMedia: (query) => ({
+        matches: query === "(pointer: coarse)" ? coarsePointer : false,
+      }),
+    };
+  };
+
+  try {
+    setEnv("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)", false);
+    assert.equal(getDeniedCopyKey(), "push.denied");
+
+    setEnv("Mozilla/5.0 (Linux; Android 14; Pixel 8)", true);
+    assert.equal(getDeniedCopyKey(), "push.denied");
+
+    setEnv("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0", false);
+    assert.equal(getDeniedCopyKey(), "push.deniedDesktop");
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    if (prevNavigator) Object.defineProperty(globalThis, "navigator", prevNavigator);
+  }
+});
+
+test("NotifyPrompt keeps mounted on error and denial with aria-live feedback, retry, and visibilitychange recovery", () => {
+  const notifSrc = fs.readFileSync(
+    path.join(frontendRoot, "src/components/Notifications.tsx"),
+    "utf8",
+  );
+
+  // NotificationSettings shares device-aware denied copy.
+  assert.match(notifSrc, /state\s*===\s*"denied"\s*\?\s*t\(getDeniedCopyKey\(\)\)/);
+
+  // NotifyPrompt tracks inline error, retry label, and post-interaction denial without nagging on initial mount.
+  assert.match(notifSrc, /const showDenied = state === "denied" && deniedFromPrompt;/);
+  assert.match(notifSrc, /role="status"\s+aria-live="polite"/);
+  assert.match(notifSrc, /t\("push\.failed"\)/);
+  assert.match(notifSrc, /failedAttempt \? t\("push\.retry"\) : t\("push\.enable"\)/);
+  assert.match(notifSrc, /t\("push\.deniedTitle"\)/);
+  assert.match(notifSrc, /t\("push\.dismiss"\)/);
+
+  // visibilitychange listener refreshes push state while showing denied recovery.
+  assert.match(
+    notifSrc,
+    /if\s*\(!show \|\| dismissed \|\| !deniedFromPrompt \|\| state !== "denied"\)\s*return;[\s\S]*?document\.addEventListener\("visibilitychange", onVisible\)/,
+  );
+  assert.match(notifSrc, /getPushState\(\{\s*heal:\s*true\s*\}\)/);
+});

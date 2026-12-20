@@ -298,6 +298,41 @@ test("getAdminDownloadDisplay formats active, idle, stuck, and missing-metadata 
   assert.equal(activeEl.badgeLabel, "43%");
   assert.equal(activeEl.metadataLine, "12.4 MB/s · 15 λεπτά · 8.1 GB");
 
+  // Importing download uses tag-blue and localized Importing badge label in EN and EL
+  const importingEn = getAdminDownloadDisplay(
+    {
+      progress: 100,
+      download_speed_human: "0 B/s",
+      eta_human: "unknown",
+      size_human: "14.2 GB",
+      state: "importing",
+      stuck: false,
+    },
+    "en",
+    tEn,
+  );
+  assert.equal(importingEn.isImporting, true);
+  assert.equal(importingEn.isIdle, false);
+  assert.equal(importingEn.badgeClass, "tag-blue");
+  assert.equal(importingEn.badgeLabel, "Importing");
+
+  const importingEl = getAdminDownloadDisplay(
+    {
+      progress: 100,
+      download_speed_human: "0 B/s",
+      eta_human: null,
+      size_human: "",
+      state: "importPending",
+      stuck: false,
+    },
+    "el",
+    tEl,
+  );
+  assert.equal(importingEl.isImporting, true);
+  assert.equal(importingEl.badgeClass, "tag-blue");
+  assert.equal(importingEl.badgeLabel, "Εισαγωγή");
+  assert.equal(importingEl.metadataLine, "Εισαγωγή");
+
   // Stuck download uses tag-amber and stuck badge
   const stuckEn = getAdminDownloadDisplay(
     {
