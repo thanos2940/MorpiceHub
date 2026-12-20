@@ -1232,9 +1232,9 @@ export const api = {
     force = false,
     signalOrOptions?: AbortSignal | Omit<GetRequestOptions, "force">,
   ) => {
-    // A forced re-probe answers on its own URL; drop the plain entry too so
-    // the next unforced read cannot hand back the pre-probe answer.
-    if (force) invalidateApiCache(["/status/integrations"]);
+    // A forced re-probe answers on its own URL; drop the plain entry and the
+    // overview summary too so subsequent reads cannot hand back pre-probe health.
+    if (force) invalidateApiCache(["/status/integrations", "/admin/overview"]);
     const signal =
       signalOrOptions instanceof AbortSignal ? signalOrOptions : signalOrOptions?.signal;
     const revalidate =

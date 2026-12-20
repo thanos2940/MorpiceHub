@@ -650,6 +650,79 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
       "background polling must never append ?force=true",
     );
   });
+
+  it("api.integrations(true) invalidates both /status/integrations and /admin/overview so overview reloads fresh health", async () => {
+    let overviewCalls = 0;
+    globalThis.fetch = async (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      if (url.endsWith("/admin/overview")) {
+        overviewCalls += 1;
+        return jsonResponse({
+          open_escalations: 0,
+          unresolved_escalations: 0,
+          pending_approvals: 0,
+          stuck_downloads: 0,
+          active_streams: 0,
+          services: { plex: { configured: true, reachable: overviewCalls > 1 } },
+          disks: [],
+          arr_health: { radarr: [], sonarr: [] },
+        });
+      }
+      if (url.includes("/status/integrations")) {
+        return jsonResponse({
+          plex: { configured: true, reachable: url.includes("force=true") },
+        });
+      }
+      return jsonResponse({});
+    };
+
+    // Seed both caches with pre-probe data
+    await apiMod.api.integrations(false);
+    const initialOverview = await apiMod.api.adminOverview();
+    assert.equal(initialOverview.services.plex.reachable, false);
+    assert.ok(apiMod.peekApiCache("/status/integrations"));
+    assert.ok(apiMod.peekApiCache("/admin/overview"));
+
+    // Forced integration re-probe must invalidate both /status/integrations and /admin/overview
+    await apiMod.api.integrations(true);
+    assert.equal(
+      apiMod.peekApiCache("/status/integrations"),
+      undefined,
+      "api.integrations(true) must invalidate /status/integrations",
+    );
+    assert.equal(
+      apiMod.peekApiCache("/admin/overview"),
+      undefined,
+      "api.integrations(true) must invalidate /admin/overview",
+    );
+
+    // Subsequent adminOverview() hits the network even within the LIVE TTL window
+    const freshOverview = await apiMod.api.adminOverview();
+    assert.equal(freshOverview.services.plex.reachable, true);
+    assert.equal(overviewCalls, 2);
+  });
+
+  it("Admin.tsx handleForceRefreshIntegrations calls loadOverview(true) after api.integrations(true)", () => {
+    const __dirname = path.dirname(fileURLToPath(import.meta.url));
+    const adminSource = fs.readFileSync(
+      path.resolve(__dirname, "../src/pages/Admin.tsx"),
+      "utf8",
+    );
+    const handlerMatch = adminSource.match(
+      /const handleForceRefreshIntegrations = async \(\) => \{([\s\S]*?)^\s*\};/m,
+    );
+    assert.ok(handlerMatch, "handleForceRefreshIntegrations must exist in Admin.tsx");
+    assert.match(
+      handlerMatch[1],
+      /await api\.integrations\(true\)/,
+      "handleForceRefreshIntegrations must call api.integrations(true)",
+    );
+    assert.match(
+      handlerMatch[1],
+      /loadOverview\(true\)/,
+      "handleForceRefreshIntegrations must force-reload overview with loadOverview(true)",
+    );
+  });
 });
 
 describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () => {
