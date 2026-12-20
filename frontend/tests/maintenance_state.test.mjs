@@ -70,7 +70,7 @@ test("AdminHealthWidget renders tag-amber maintenance pill in EN and EL while ke
 });
 
 test("Admin Server & Streams renders tag-amber maintenance pills and localized maintenance status copy", () => {
-  const statusSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Admin.tsx"), "utf8");
+  const statusSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/admin/StreamsTab.tsx"), "utf8");
   const apiSrc = fs.readFileSync(path.join(frontendRoot, "src/api.ts"), "utf8");
   assert.match(apiSrc, /maintenance\?: boolean/);
   assert.match(statusSrc, /state\.maintenance\s*\?\s*"maintenance"/);
@@ -84,8 +84,12 @@ test("Admin Server & Streams renders tag-amber maintenance pills and localized m
 
 test("Admin.tsx excludes paused services from degraded banner and online failure counter", () => {
   const adminSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Admin.tsx"), "utf8");
+  const integrationsSrc = fs.readFileSync(
+    path.join(frontendRoot, "src/pages/admin/IntegrationsTab.tsx"),
+    "utf8",
+  );
   assert.match(adminSrc, /!overview\.services\?\.\[key\]\?\.maintenance/);
-  assert.match(adminSrc, /const pausedCount = configuredEntries\.filter\(\(\[, s\]\) => Boolean\(s\.maintenance\)\)\.length/);
-  assert.match(adminSrc, /const activeConfiguredCount = configuredEntries\.length - pausedCount/);
-  assert.match(adminSrc, /admin\.integrationDiag\.summaryOnlineWithPaused/);
+  assert.match(integrationsSrc, /const pausedCount = configuredEntries\.filter\(\(\[, s\]\) => Boolean\(s\.maintenance\)\)\.length/);
+  assert.match(integrationsSrc, /const activeConfiguredCount = configuredEntries\.length - pausedCount/);
+  assert.match(integrationsSrc, /admin\.integrationDiag\.summaryOnlineWithPaused/);
 });

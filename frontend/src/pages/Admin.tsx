@@ -1,7 +1,21 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import {
+  Component,
+  Suspense,
+  lazy,
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+  type ErrorInfo,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 
 import {
   api,
@@ -18,128 +32,39 @@ import {
   type AdminRequest,
   type AdminSessionsResponse,
   type AdminUser,
-  type DownloadItem,
   type DownloadTelemetry,
   type GetRequestOptions,
   type IntegrationDiagnostic,
   type PlaybackSession,
   type PlexLibrarySection,
-  type QuotaMeter,
   type ServerLoad,
   type SharedMutationItem,
 } from "../api";
+import { EmptyState } from "../components/EmptyState";
 import {
   AlertIcon,
-  BookmarkIcon,
   ChatIcon,
   CheckIcon,
-  DownloadIcon,
-  FilmIcon,
-  FlameIcon,
   ChevronDown,
-  HistoryIcon,
-  InfoIcon,
-  PlayIcon,
   RefreshIcon,
-  SendIcon,
-  SlidersIcon,
   Spinner,
-  XIcon,
 } from "../components/Icons";
-import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { BarButton, NavBar } from "../components/NavBar";
 import { PullToRefresh } from "../components/PullToRefresh";
-import { QuotaMeterRow } from "../components/QuotaMeterRow";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
-import { ConfirmSheet } from "../components/Sheet";
-import { Sheet } from "../components/Sheet";
+import { ConfirmSheet, Sheet } from "../components/Sheet";
 import { SidebarSlot } from "../components/SidebarSlot";
 import { AdminCardSkeleton, RowsSkeleton, StatusGridSkeleton } from "../components/Skeleton";
-import { useStuckCopy } from "../components/StuckNotice";
-import { Switch } from "../components/Switch";
 import { Toast, type ToastData } from "../components/Toast";
-import {
-  canBlocklistDownload,
-  canResumeDownload,
-  getDownloadItemKey,
-  useDownloadRemediation,
-} from "../hooks/useDownloadRemediation";
 import { usePolling } from "../hooks/usePolling";
-import {
-  formatMutationTitle,
-  resolveAdminError,
-  resolveProbeError,
-  type ResolvedAdminError,
-} from "../utils/adminLocalization";
-import {
-  getActiveDownloadSpeed,
-  getCleanMediaTitle,
-  humanEtaLabel,
-  isIdleDownloadState,
-} from "../utils/media";
-import {
-  formatIntegrationName,
-  localizeDownloadState,
-  resolveArrServiceState,
-  resolveTelemetryState,
-} from "../utils/statusMappers";
+import { resolveAdminError, type ResolvedAdminError } from "../utils/adminLocalization";
+import { formatDateOnly, formatDateTime } from "./admin/adminFormatters";
+import type { LazyTab, PendingAdminConfirm, Tab } from "./admin/types";
 
-export function getAdminDownloadDisplay(
-  item: Pick<
-    DownloadItem,
-    "progress" | "download_speed_human" | "eta_human" | "size_human" | "state" | "stuck"
-  >,
-  lang: "el" | "en",
-  t: TFunction,
-) {
-  const pct = Math.max(0, Math.min(100, Number(item.progress || 0)));
-  const activeSpeed = getActiveDownloadSpeed(item.download_speed_human);
-  const eta = humanEtaLabel(item.eta_human, lang);
-  const stateLabel = localizeDownloadState(item.state, t);
-  const isIdle = isIdleDownloadState({
-    progress: item.progress,
-    speed: item.download_speed_human,
-    stuck: item.stuck,
-  });
-  const metadataLine =
-    [activeSpeed, eta, item.size_human].filter(Boolean).join(" · ") || stateLabel;
-  const badgeClass = item.stuck ? "tag-amber" : isIdle ? "tag-gray" : "tag-orange";
-  const badgeLabel = item.stuck
-    ? t("status.stuck.badge")
-    : isIdle
-      ? stateLabel
-      : `${Math.round(pct)}%`;
-
-  return {
-    pct,
-    activeSpeed,
-    eta,
-    stateLabel,
-    isIdle,
-    metadataLine,
-    badgeClass,
-    badgeLabel,
-  };
-}
-
-type Tab =
-  | "escalations"
-  | "approvals"
-  | "downloads"
-  | "streams"
-  | "quotas"
-  | "users"
-  | "mutations"
-  | "requests"
-  | "integrations";
+export { formatDateOnly, formatDateTime };
 
 type EscalationFilter = "all" | "open" | "resolved";
-
-type PendingAdminConfirm =
-  | { kind: "reject_approval"; item: AdminApprovalItem; note: string }
-  | { kind: "blocklist_download"; item: DownloadItem; cleanTitle: string }
-  | { kind: "revert_mutation"; item: SharedMutationItem };
 
 type SectionItem = {
   key: Tab;
@@ -180,6 +105,147 @@ const LIVE_TABS = new Set<Tab>(["streams", "downloads", "integrations"]);
 const LIVE_ACTIVE_POLL_MS = 10_000;
 const LIVE_IDLE_POLL_MS = 45_000;
 const OVERVIEW_POLL_MS = 60_000;
+
+// Lazy-load all 8 non-default admin tabs so default /admin (escalations) loads
+// without downloading inactive tab UI or tab-exclusive shared chunks.
+const LAZY_TAB_FACTORIES = {
+  approvals: () => lazy(() => import("./admin/ApprovalsTab")),
+  downloads: () => lazy(() => import("./admin/DownloadsTab")),
+  streams: () => lazy(() => import("./admin/StreamsTab")),
+  quotas: () => lazy(() => import("./admin/QuotasTab")),
+  users: () => lazy(() => import("./admin/UsersTab")),
+  mutations: () => lazy(() => import("./admin/MutationsTab")),
+  requests: () => lazy(() => import("./admin/RequestsTab")),
+  integrations: () => lazy(() => import("./admin/IntegrationsTab")),
+} as const;
+
+const LAZY_TAB_PREFETCHERS: Record<LazyTab, () => Promise<unknown>> = {
+  approvals: () => import("./admin/ApprovalsTab"),
+  downloads: () => import("./admin/DownloadsTab"),
+  streams: () => import("./admin/StreamsTab"),
+  quotas: () => import("./admin/QuotasTab"),
+  users: () => import("./admin/UsersTab"),
+  mutations: () => import("./admin/MutationsTab"),
+  requests: () => import("./admin/RequestsTab"),
+  integrations: () => import("./admin/IntegrationsTab"),
+};
+
+type LazyTabComponentMap = {
+  [K in LazyTab]: ReturnType<(typeof LAZY_TAB_FACTORIES)[K]>;
+};
+
+const lazyTabComponents: LazyTabComponentMap = {
+  approvals: LAZY_TAB_FACTORIES.approvals(),
+  downloads: LAZY_TAB_FACTORIES.downloads(),
+  streams: LAZY_TAB_FACTORIES.streams(),
+  quotas: LAZY_TAB_FACTORIES.quotas(),
+  users: LAZY_TAB_FACTORIES.users(),
+  mutations: LAZY_TAB_FACTORIES.mutations(),
+  requests: LAZY_TAB_FACTORIES.requests(),
+  integrations: LAZY_TAB_FACTORIES.integrations(),
+};
+
+function resetLazyTab(target: LazyTab) {
+  (lazyTabComponents as Record<LazyTab, ComponentType<never>>)[target] =
+    LAZY_TAB_FACTORIES[target]() as ComponentType<never>;
+}
+
+function prefetchAdminTab(target: Tab) {
+  if (target === "escalations") return;
+  void LAZY_TAB_PREFETCHERS[target]().catch(() => {
+    /* Chunk load failures are surfaced by AdminTabErrorBoundary with a retry control. */
+  });
+}
+
+function renderTabSkeleton(target: Tab) {
+  if (target === "streams") return <StatusGridSkeleton />;
+  if (CARD_TABS.has(target)) return <AdminCardSkeleton />;
+  return <RowsSkeleton />;
+}
+
+interface AdminTabErrorBoundaryProps {
+  resetKey: Tab;
+  errorTitle: string;
+  retryLabel: string;
+  onRetryChunk: (tab: LazyTab) => void;
+  children: ReactNode;
+}
+
+interface AdminTabErrorBoundaryState {
+  hasError: boolean;
+  retryKey: number;
+}
+
+class AdminTabErrorBoundary extends Component<
+  AdminTabErrorBoundaryProps,
+  AdminTabErrorBoundaryState
+> {
+  state: AdminTabErrorBoundaryState = { hasError: false, retryKey: 0 };
+  private unsubscribeTransport: (() => void) | null = null;
+
+  static getDerivedStateFromError(): Partial<AdminTabErrorBoundaryState> {
+    return { hasError: true };
+  }
+
+  componentDidMount() {
+    this.unsubscribeTransport = subscribeApiTransport((event) => {
+      if (event.type === "reconnect" && this.state.hasError) {
+        this.handleRetry();
+      }
+    });
+  }
+
+  componentWillUnmount() {
+    this.unsubscribeTransport?.();
+    this.unsubscribeTransport = null;
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error("Admin tab chunk error caught by AdminTabErrorBoundary:", error, info);
+  }
+
+  componentDidUpdate(prevProps: AdminTabErrorBoundaryProps) {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false });
+    }
+  }
+
+  private handleRetry = () => {
+    if (this.props.resetKey !== "escalations") {
+      this.props.onRetryChunk(this.props.resetKey);
+    }
+    this.setState((s) => ({ hasError: false, retryKey: s.retryKey + 1 }));
+  };
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          role="alert"
+          className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center"
+        >
+          <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
+            <AlertIcon className="h-6 w-6" />
+          </span>
+          <p className="mt-3 text-body font-semibold text-label">{this.props.errorTitle}</p>
+          <button
+            type="button"
+            onClick={this.handleRetry}
+            className="btn btn-sm btn-gray mt-4"
+          >
+            {this.props.retryLabel}
+          </button>
+        </div>
+      );
+    }
+
+    return (
+      <div key={`${this.props.resetKey}-${this.state.retryKey}`}>
+        {this.props.children}
+      </div>
+    );
+  }
+}
 
 function useIsDesktop(): boolean {
   const [isDesktop, setIsDesktop] = useState(() =>
@@ -236,40 +302,6 @@ function AdminPanelContainer({
   );
 }
 
-const dateTimeFormatters = new Map<string, Intl.DateTimeFormat>();
-const dateOnlyFormatters = new Map<string, Intl.DateTimeFormat>();
-
-export function formatDateTime(iso: string | null | undefined, lang: "el" | "en"): string {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  const locale = lang === "el" ? "el-GR" : "en-US";
-  let fmt = dateTimeFormatters.get(locale);
-  if (!fmt) {
-    fmt = new Intl.DateTimeFormat(locale, {
-      dateStyle: "medium",
-      timeStyle: "short",
-    });
-    dateTimeFormatters.set(locale, fmt);
-  }
-  return fmt.format(d);
-}
-
-export function formatDateOnly(iso: string | null | undefined, lang: "el" | "en"): string {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  const locale = lang === "el" ? "el-GR" : "en-US";
-  let fmt = dateOnlyFormatters.get(locale);
-  if (!fmt) {
-    fmt = new Intl.DateTimeFormat(locale, {
-      dateStyle: "medium",
-    });
-    dateOnlyFormatters.set(locale, fmt);
-  }
-  return fmt.format(d);
-}
-
 /** Localized primary message only (see resolveAdminError for the diagnostic split). */
 export function resolveAdminErrorMessage(
   err: unknown,
@@ -281,7 +313,6 @@ export function resolveAdminErrorMessage(
 
 export default function AdminPage() {
   const { t, i18n } = useTranslation();
-  const getStuckCopy = useStuckCopy();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
@@ -298,10 +329,22 @@ export default function AdminPage() {
     }
   }, [searchParams, tab]);
 
-  const selectTab = (next: Tab) => {
-    setTab(next);
-    setSearchParams({ tab: next }, { replace: true });
-  };
+  // Prefetch a deep-linked or newly selected non-default tab chunk in parallel
+  // with loadTab so code and data arrive together.
+  useEffect(() => {
+    prefetchAdminTab(tab);
+  }, [tab]);
+
+  const selectTab = useCallback(
+    (next: Tab) => {
+      prefetchAdminTab(next);
+      setPendingConfirm(null);
+      setConfirmError(null);
+      setTab(next);
+      setSearchParams({ tab: next }, { replace: true });
+    },
+    [setSearchParams],
+  );
 
   const [initialCache] = useState(() => ({
     overview: peekApiCache<AdminOverview>("/admin/overview"),
@@ -331,7 +374,6 @@ export default function AdminPage() {
   const [approvalsConfigured, setApprovalsConfigured] = useState(
     () => initialCache.approvals?.configured ?? true,
   );
-  const [decidingApprovalId, setDecidingApprovalId] = useState<string | null>(null);
 
   const [downloads, setDownloads] = useState<DownloadTelemetry | null>(
     () => initialCache.downloads ?? null,
@@ -353,19 +395,13 @@ export default function AdminPage() {
   const [mutations, setMutations] = useState<SharedMutationItem[]>(
     () => initialCache.mutations?.mutations ?? [],
   );
-  const [revertingId, setRevertingId] = useState<number | null>(null);
 
   const [requests, setRequests] = useState<AdminRequest[]>(() => initialCache.requests?.requests ?? []);
   const [users, setUsers] = useState<AdminUser[]>(() => initialCache.users?.users ?? []);
-  const [updatingUserId, setUpdatingUserId] = useState<number | null>(null);
 
   const [integrations, setIntegrations] = useState<
     Record<string, IntegrationDiagnostic>
   >(() => initialCache.integrations ?? {});
-  const [testingService, setTestingService] = useState<string | null>(null);
-  const [togglingMaintenance, setTogglingMaintenance] = useState<string | null>(null);
-  const [resettingBreaker, setResettingBreaker] = useState<string | null>(null);
-  const [forceRefreshingIntegrations, setForceRefreshingIntegrations] = useState(false);
 
   const [loadedTabs, setLoadedTabs] = useState<Set<Tab>>(() => {
     const initial = new Set<Tab>();
@@ -390,7 +426,14 @@ export default function AdminPage() {
   const [savingId, setSavingId] = useState<number | null>(null);
   const [toast, setToast] = useState<ToastData | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingAdminConfirm | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
   const [confirmError, setConfirmError] = useState<string | null>(null);
+  const [, setChunkRetryVersion] = useState(0);
+
+  const handleRetryChunk = useCallback((target: LazyTab) => {
+    resetLazyTab(target);
+    setChunkRetryVersion((v) => v + 1);
+  }, []);
 
   // Invite & onboarding library state
   const [libraries, setLibraries] = useState<PlexLibrarySection[]>(
@@ -581,9 +624,6 @@ export default function AdminPage() {
     [t],
   );
 
-  const downloadsDegradedServices = Object.keys(downloads?.degraded ?? {})
-    .map(formatIntegrationName)
-    .join(", ");
   const isLiveTab = LIVE_TABS.has(tab);
   const tabRef = useRef(tab);
   tabRef.current = tab;
@@ -668,155 +708,6 @@ export default function AdminPage() {
     }
   };
 
-  const handleForceRefreshIntegrations = async () => {
-    if (forceRefreshingIntegrations) return;
-    setForceRefreshingIntegrations(true);
-    try {
-      const fresh = await api.integrations(true);
-      setIntegrations(fresh);
-      setLoadedTabs((prev) => new Set([...prev, "integrations"]));
-      void loadOverview();
-    } catch (err) {
-      const resolved = resolveAdminError(err, t, t("admin.loadError"));
-      setToast({
-        id: `int-refresh-err-${Date.now()}`,
-        type: "error",
-        title: t("common.error"),
-        message: resolved.message,
-        diagnostic: resolved.diagnostic,
-      });
-    } finally {
-      setForceRefreshingIntegrations(false);
-    }
-  };
-
-  const handleTestIntegration = async (service: string) => {
-    if (testingService) return;
-    setTestingService(service);
-    try {
-      const res = await api.testIntegration(service);
-      const updated: IntegrationDiagnostic = {
-        configured: res.configured,
-        reachable: res.reachable,
-        maintenance: res.maintenance,
-        latency_ms: res.latency_ms,
-        status_code: res.status_code,
-        error: res.error,
-        error_code: res.error_code,
-        checked_at: res.checked_at,
-        circuit_breaker: res.circuit_breaker,
-      };
-      setIntegrations((prev) => ({ ...prev, [service]: updated }));
-      const label = formatIntegrationName(service);
-      if (res.reachable) {
-        setToast({
-          id: `int-test-ok-${service}-${Date.now()}`,
-          type: "success",
-          title: label,
-          message:
-            res.latency_ms != null
-              ? t("admin.integrationDiag.testSuccess", { service: label, ms: res.latency_ms })
-              : t("admin.integrationDiag.testSuccessNoLatency", { service: label }),
-        });
-      } else {
-        const probeErr = resolveProbeError(res, t);
-        setToast({
-          id: `int-test-fail-${service}-${Date.now()}`,
-          type: "error",
-          title: t("admin.integrationDiag.testFailed", { service: label }),
-          message: probeErr.message,
-          diagnostic: probeErr.diagnostic,
-        });
-      }
-      void loadOverview();
-    } catch (err) {
-      const resolved = resolveAdminError(err, t, t("admin.loadError"));
-      setToast({
-        id: `int-test-err-${service}-${Date.now()}`,
-        type: "error",
-        title: t("common.error"),
-        message: resolved.message,
-        diagnostic: resolved.diagnostic,
-      });
-    } finally {
-      setTestingService(null);
-    }
-  };
-
-  const handleToggleMaintenance = async (service: string, next: boolean) => {
-    if (togglingMaintenance) return;
-    setTogglingMaintenance(service);
-    try {
-      const res = await api.setIntegrationMaintenance(service, next);
-      setIntegrations((prev) => ({ ...prev, [service]: res.status }));
-      const label = formatIntegrationName(service);
-      setToast({
-        id: `int-maint-${service}-${Date.now()}`,
-        type: next ? "info" : "success",
-        title: label,
-        message: next
-          ? t("admin.integrationDiag.maintenanceEnabled", { service: label })
-          : t("admin.integrationDiag.maintenanceDisabled", { service: label }),
-      });
-      void loadOverview();
-    } catch (err) {
-      const label = formatIntegrationName(service);
-      const resolved = resolveAdminError(err, t, t("admin.loadError"));
-      setToast({
-        id: `int-maint-err-${service}-${Date.now()}`,
-        type: "error",
-        title: t("admin.integrationDiag.maintenanceError", { service: label }),
-        message: resolved.message,
-        diagnostic: resolved.diagnostic,
-      });
-    } finally {
-      setTogglingMaintenance(null);
-    }
-  };
-
-  const handleResetBreaker = async (service: string) => {
-    if (resettingBreaker) return;
-    setResettingBreaker(service);
-    try {
-      const res = await api.resetIntegrationBreaker(service);
-      setIntegrations((prev) => ({ ...prev, [service]: res.status }));
-      const label = formatIntegrationName(service);
-      if (res.status.reachable) {
-        setToast({
-          id: `int-reset-ok-${service}-${Date.now()}`,
-          type: "success",
-          title: label,
-          message: t("admin.integrationDiag.breakerResetSuccess", { service: label }),
-        });
-      } else if (res.status.maintenance || !res.status.configured) {
-        setToast({
-          id: `int-reset-closed-${service}-${Date.now()}`,
-          type: "info",
-          title: label,
-          message: t("admin.integrationDiag.breakerResetClosed", { service: label }),
-        });
-      } else {
-        setToast({
-          id: `int-reset-fail-${service}-${Date.now()}`,
-          type: "error",
-          title: t("admin.integrationDiag.breakerResetUnreachable", { service: label }),
-          message: res.status.error ?? t("admin.unreachable"),
-        });
-      }
-      void loadOverview();
-    } catch (err) {
-      const label = formatIntegrationName(service);
-      setToast({
-        id: `int-reset-err-${service}-${Date.now()}`,
-        type: "error",
-        title: t("admin.integrationDiag.breakerResetError", { service: label }),
-        message: resolveAdminErrorMessage(err, t, t("admin.loadError")),
-      });
-    } finally {
-      setResettingBreaker(null);
-    }
-  };
-
   const repliesRef = useRef(replies);
   repliesRef.current = replies;
 
@@ -883,165 +774,57 @@ export default function AdminPage() {
     [updateEscalation],
   );
 
-  const handleApprovalDecision = useCallback(
-    async (
-      item: AdminApprovalItem,
-      decision: "approve" | "reject",
-      note = "",
-      inlineOnError = false,
-    ): Promise<boolean> => {
-      const notes = note.trim() || undefined;
-      setDecidingApprovalId(item.id);
-      setToast(null);
-      if (inlineOnError) setConfirmError(null);
-      try {
-        if (decision === "approve") {
-          await api.approvePulsarrRequest(item.id, notes);
-        } else {
-          await api.rejectPulsarrRequest(item.id, notes);
-        }
-        setApprovals((prev) => prev.filter((a) => a.id !== item.id));
-        setToast({
-          id: `appr-${Date.now()}-${item.id}`,
-          type: "success",
-          title:
-            decision === "approve"
-              ? t("admin.ops.approvedToast")
-              : t("admin.ops.rejectedToast"),
-          message: item.title,
-        });
-        void loadOverview();
-        return true;
-      } catch (err) {
-        const resolved = resolveAdminError(err, t, t("admin.ops.approvalFailed"));
-        if (inlineOnError) {
-          setConfirmError(resolved.message);
-        } else {
-          setToast({
-            id: `appr-err-${Date.now()}-${item.id}`,
-            type: "error",
-            title: t("common.error"),
-            message: resolved.message,
-            diagnostic: resolved.diagnostic,
-          });
-        }
-        return false;
-      } finally {
-        setDecidingApprovalId(null);
-      }
-    },
-    [t, loadOverview],
-  );
-
-  const handleApproveItem = useCallback(
-    (item: AdminApprovalItem, note: string) => {
-      void handleApprovalDecision(item, "approve", note);
-    },
-    [handleApprovalDecision],
-  );
-
-  const handleRequestRejectApproval = useCallback(
-    (item: AdminApprovalItem, note: string) => {
-      setConfirmError(null);
-      setPendingConfirm({ kind: "reject_approval", item, note });
-    },
-    [],
-  );
-
-  const {
-    remediate: handleDownloadAction,
-    isActionBusy: isDownloadActionBusy,
-    isItemBusy: isDownloadItemBusy,
-  } = useDownloadRemediation({
-    onToast: setToast,
-    onRefresh: () => Promise.all([loadTab("downloads", true), loadOverview()]),
-  });
-
-  const handleRevertMutation = async (
-    item: SharedMutationItem,
-    inlineOnError = false,
-  ): Promise<boolean> => {
-    setRevertingId(item.id);
-    setToast(null);
-    if (inlineOnError) setConfirmError(null);
-    try {
-      await api.revertSharedMutation(item.id);
-      setToast({
-        id: `rev-${Date.now()}-${item.id}`,
-        type: "success",
-        title: t("admin.ops.revertedToast"),
-        message: item.title,
-      });
-      await loadTab("mutations", true);
-      return true;
-    } catch (err) {
-      const resolved = resolveAdminError(err, t, t("admin.ops.revertFailed"));
-      if (inlineOnError) {
-        setConfirmError(resolved.message);
-      } else {
-        setToast({
-          id: `rev-err-${Date.now()}-${item.id}`,
-          type: "error",
-          title: t("common.error"),
-          message: resolved.message,
-          diagnostic: resolved.diagnostic,
-        });
-      }
-      return false;
-    } finally {
-      setRevertingId(null);
-    }
-  };
+  const handleRequestConfirm = useCallback((confirm: PendingAdminConfirm) => {
+    setConfirmError(null);
+    setPendingConfirm(confirm);
+  }, []);
 
   const handleConfirmAdminAction = async () => {
-    if (!pendingConfirm) return;
-    let ok = false;
-    if (pendingConfirm.kind === "reject_approval") {
-      ok = await handleApprovalDecision(pendingConfirm.item, "reject", pendingConfirm.note, true);
-    } else if (pendingConfirm.kind === "blocklist_download") {
-      setConfirmError(null);
-      ok = await handleDownloadAction(pendingConfirm.item, "blocklist_and_research", {
-        onError: setConfirmError,
-      });
-    } else if (pendingConfirm.kind === "revert_mutation") {
-      ok = await handleRevertMutation(pendingConfirm.item, true);
-    }
-    if (ok) {
-      setPendingConfirm(null);
-      setConfirmError(null);
+    if (!pendingConfirm || confirmBusy) return;
+    setConfirmBusy(true);
+    setConfirmError(null);
+    try {
+      const ok = await pendingConfirm.onConfirm(setConfirmError);
+      if (ok) {
+        setPendingConfirm(null);
+        setConfirmError(null);
+      }
+    } finally {
+      setConfirmBusy(false);
     }
   };
 
-  const handleToggleCanRequest = useCallback(
-    async (target: AdminUser, next: boolean) => {
-      setUpdatingUserId(target.id);
-      setToast(null);
-      try {
-        const res = await api.updateAdminUser(target.id, { can_request: next });
-        setUsers((prev) => prev.map((u) => (u.id === target.id ? res.user : u)));
-        setToast({
-          id: `user-${Date.now()}-${target.id}`,
-          type: "success",
-          title: target.username,
-          message: next
-            ? t("admin.ops.canRequestEnabled")
-            : t("admin.ops.canRequestDisabled"),
-        });
-      } catch (err) {
-        const resolved = resolveAdminError(err, t, t("admin.ops.userUpdateFailed"));
-        setToast({
-          id: `user-err-${Date.now()}-${target.id}`,
-          type: "error",
-          title: t("common.error"),
-          message: resolved.message,
-          diagnostic: resolved.diagnostic,
-        });
-      } finally {
-        setUpdatingUserId(null);
-      }
-    },
-    [t],
-  );
+  const handleReloadOverview = useCallback(() => {
+    void loadOverview();
+  }, [loadOverview]);
+
+  const handleRemoveApproval = useCallback((id: string) => {
+    setApprovals((prev) => prev.filter((a) => a.id !== id));
+  }, []);
+
+  const handleRefreshDownloads = useCallback(async () => {
+    await Promise.all([loadTab("downloads", true), loadOverview()]);
+  }, [loadTab, loadOverview]);
+
+  const handleRetryStreams = useCallback(() => {
+    void loadTab("streams", true);
+  }, [loadTab]);
+
+  const handleRetryQuotas = useCallback(() => {
+    void loadTab("quotas", true);
+  }, [loadTab]);
+
+  const handleReloadMutations = useCallback(async () => {
+    await loadTab("mutations", true);
+  }, [loadTab]);
+
+  const handleUserUpdated = useCallback((updated: AdminUser) => {
+    setUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
+  }, []);
+
+  const handleMarkIntegrationsLoaded = useCallback(() => {
+    setLoadedTabs((prev) => (prev.has("integrations") ? prev : new Set([...prev, "integrations"])));
+  }, []);
 
   const toggleLibrary = useCallback((id: number) => {
     setSelectedLibs((prev) => {
@@ -1212,6 +995,15 @@ export default function AdminPage() {
             ? "bg-accent/[0.15] text-accent-text"
             : "bg-fill-2 text-label-2";
 
+  const ApprovalsTab = lazyTabComponents.approvals;
+  const DownloadsTab = lazyTabComponents.downloads;
+  const StreamsTab = lazyTabComponents.streams;
+  const QuotasTab = lazyTabComponents.quotas;
+  const UsersTab = lazyTabComponents.users;
+  const MutationsTab = lazyTabComponents.mutations;
+  const RequestsTab = lazyTabComponents.requests;
+  const IntegrationsTab = lazyTabComponents.integrations;
+
   return (
     <div className="pb-tabbar">
       {isDesktop && (
@@ -1353,13 +1145,7 @@ export default function AdminPage() {
 
       <AdminPanelContainer isDesktop={isDesktop} tab={tab}>
         {tabLoading && !loadedTabs.has(tab) ? (
-          tab === "streams" ? (
-            <StatusGridSkeleton />
-          ) : CARD_TABS.has(tab) ? (
-            <AdminCardSkeleton />
-          ) : (
-            <RowsSkeleton />
-          )
+          renderTabSkeleton(tab)
         ) : tab !== "streams" && currentTabError && !loadedTabs.has(tab) ? (
           <div role="alert" className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
             <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
@@ -1392,7 +1178,7 @@ export default function AdminPage() {
                 className="mb-4"
               />
             )}
-            {tab === "escalations" && (
+            {tab === "escalations" ? (
               <div className="space-y-4">
                 <ScrollFadeStrip scrollClassName="pb-1">
                   {(
@@ -1448,1136 +1234,96 @@ export default function AdminPage() {
                   </div>
                 )}
               </div>
-            )}
-
-            {tab === "approvals" && (
-              <div className="space-y-3">
-                {!approvalsConfigured ? (
-                  <EmptyState
-                    framed
-                    tone="amber"
-                    icon={<AlertIcon className="h-7 w-7" />}
-                    title={t("admin.ops.pulsarrNotConfigured")}
-                    blurb={t("admin.ops.pulsarrNotConfiguredBlurb")}
-                  />
-                ) : approvals.length === 0 ? (
-                  <EmptyState
-                    framed
-                    icon={<CheckIcon className="h-7 w-7" />}
-                    title={t("admin.ops.noApprovals")}
-                    blurb={t("admin.ops.noApprovalsBlurb")}
-                  />
-                ) : (
-                  approvals.map((item) => (
-                    <ApprovalCard
-                      key={item.id}
-                      item={item}
+            ) : (
+              <AdminTabErrorBoundary
+                resetKey={tab}
+                errorTitle={t("admin.loadError")}
+                retryLabel={t("common.retry")}
+                onRetryChunk={handleRetryChunk}
+              >
+                <Suspense fallback={renderTabSkeleton(tab)}>
+                  {tab === "approvals" && (
+                    <ApprovalsTab
+                      approvals={approvals}
+                      approvalsConfigured={approvalsConfigured}
                       lang={lang}
-                      busy={decidingApprovalId === item.id}
-                      onApprove={handleApproveItem}
-                      onRequestReject={handleRequestRejectApproval}
+                      onRemoveApproval={handleRemoveApproval}
+                      onRequestConfirm={handleRequestConfirm}
+                      onToast={setToast}
+                      onReloadOverview={handleReloadOverview}
                     />
-                  ))
-                )}
-              </div>
-            )}
-
-            {tab === "downloads" && (
-              <div className="space-y-3">
-                {downloadsDegradedServices && downloads?.available !== false && (
-                  <div
-                    role="alert"
-                    className="flex items-start gap-3 rounded-[14px] border border-warning/25 bg-warning/[0.1] px-4 py-3 text-footnote text-label"
-                  >
-                    <AlertIcon className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
-                    <p className="min-w-0 flex-1">
-                      {t("status.downloadsPartialWarning", { services: downloadsDegradedServices })}
-                    </p>
-                  </div>
-                )}
-                {downloads && !downloads.available ? (
-                  <div
-                    role="alert"
-                    className="flex items-start gap-3 rounded-card border border-warning/25 bg-warning/[0.1] px-4 py-4 text-subhead text-label"
-                  >
-                    <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
-                    <p className="min-w-0 flex-1">
-                      {downloadsDegradedServices
-                        ? t("status.downloadsUnavailableServices", { services: downloadsDegradedServices })
-                        : t("status.downloadsUnavailable")}
-                    </p>
-                  </div>
-                ) : !downloads || downloads.downloads.length === 0 ? (
-                  <EmptyState
-                    framed
-                    icon={<DownloadIcon className="h-7 w-7" />}
-                    title={t("status.noDownloads")}
-                    blurb={t("admin.ops.noDownloadsBlurb")}
-                  />
-                ) : (
-                  downloads.downloads.map((item) => {
-                    const cleanTitle = getCleanMediaTitle(item);
-                    const baseKey = getDownloadItemKey(item);
-                    const blocklisting = isDownloadActionBusy(item, "blocklist_and_research");
-                    const resuming = isDownloadActionBusy(item, "resume_torrent");
-                    const itemBusy = isDownloadItemBusy(item);
-                    const { pct, metadataLine, badgeClass, badgeLabel } = getAdminDownloadDisplay(
-                      item,
-                      lang,
-                      t,
-                    );
-                    const hasDownloadActions =
-                      canBlocklistDownload(item) || canResumeDownload(item);
-                    return (
-                      <article
-                        key={baseKey}
-                        className={`rounded-card bg-surface p-4 sm:p-5 ${
-                          item.stuck ? "ring-1 ring-inset ring-warning/25" : ""
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="min-w-0 flex-1">
-                            <h2 className="min-w-0 whitespace-normal break-words text-body font-semibold text-label">
-                              {cleanTitle}
-                            </h2>
-                            <p className="mt-0.5 min-w-0 whitespace-normal break-words text-footnote text-label-2">
-                              {metadataLine}
-                            </p>
-                          </div>
-                          <span className={`tag shrink-0 ${badgeClass}`}>
-                            {badgeLabel}
-                          </span>
-                        </div>
-
-                        <progress
-                          className={`hub-progress mt-3 ${
-                            item.stuck ? "hub-progress-warn" : ""
-                          }`}
-                          value={pct}
-                          max={100}
-                          aria-label={t("chat.widgets.progressLabel", { title: cleanTitle })}
-                        />
-
-                        {(item.stuck || item.stuck_reason || item.stuck_message || item.stuck_detail) && (() => {
-                          const stuckCopy =
-                            item.stuck || item.stuck_reason || item.stuck_message
-                              ? getStuckCopy(item.stuck_reason, item.stuck_message)
-                              : null;
-                          return (
-                            <div className="mt-2.5 rounded-[10px] bg-surface-2 px-3 py-2 text-footnote text-label-2">
-                              {stuckCopy && (
-                                <>
-                                  <p className="font-semibold text-label">{stuckCopy.title}</p>
-                                  <p className="mt-0.5 text-label-2">{stuckCopy.blurb}</p>
-                                </>
-                              )}
-                              {item.stuck_detail && (
-                                <p className={`${stuckCopy ? "mt-1.5" : ""} break-words font-mono text-caption text-label-3`}>
-                                  {item.stuck_detail}
-                                </p>
-                              )}
-                            </div>
-                          );
-                        })()}
-
-                        {hasDownloadActions && (
-                          <div className="mt-3 flex flex-col gap-2 border-t border-sep pt-3 sm:flex-row sm:flex-wrap">
-                            {canBlocklistDownload(item) && (
-                              <button
-                                type="button"
-                                disabled={itemBusy}
-                                onClick={() => {
-                                  setConfirmError(null);
-                                  setPendingConfirm({ kind: "blocklist_download", item, cleanTitle });
-                                }}
-                                aria-label={`${t("admin.ops.blocklistAndResearch")} — ${cleanTitle}`}
-                                className="btn btn-sm btn-destructive w-full justify-center gap-1.5 sm:w-auto"
-                              >
-                                {blocklisting && <Spinner className="h-3.5 w-3.5" />}
-                                <span>{t("admin.ops.blocklistAndResearch")}</span>
-                              </button>
-                            )}
-                            {canResumeDownload(item) && (
-                              <button
-                                type="button"
-                                disabled={itemBusy}
-                                onClick={() => void handleDownloadAction(item, "resume_torrent")}
-                                aria-label={`${t("admin.ops.resumeTorrent")} — ${cleanTitle}`}
-                                className="btn btn-sm btn-tinted w-full justify-center gap-1.5 sm:w-auto"
-                              >
-                                {resuming && <Spinner className="h-3.5 w-3.5" />}
-                                <span>{t("admin.ops.resumeTorrent")}</span>
-                              </button>
-                            )}
-                          </div>
-                        )}
-                      </article>
-                    );
-                  })
-                )}
-              </div>
-            )}
-
-            {tab === "streams" && (() => {
-              const serverLoad = sessionsData?.server_load ?? null;
-              const streamsUnreachable = Boolean(tabErrors.streams) && !sessionsData;
-              const telemetryState = resolveTelemetryState(serverLoad, streamsUnreachable);
-              const isMaintenance = telemetryState === "maintenance";
-              const heroIsAlert =
-                !isMaintenance &&
-                (telemetryState === "unreachable" ||
-                  telemetryState === "error" ||
-                  telemetryState === "offline");
-              const isDegraded = !isMaintenance && telemetryState === "degraded";
-              const isUnconfigured = !isMaintenance && telemetryState === "unconfigured";
-              const tone = isMaintenance
-                ? "amber"
-                : heroIsAlert
-                  ? "red"
-                  : isUnconfigured
-                    ? "gray"
-                    : isDegraded
-                      ? "amber"
-                      : "green";
-              const toneTile = {
-                red: "tile-red",
-                amber: "tile-amber",
-                green: "tile-green",
-                gray: "tile-gray",
-              }[tone];
-              const loadLabel =
-                serverLoad?.load === "heavy"
-                  ? t("status.loadHeavy")
-                  : serverLoad?.load === "moderate"
-                    ? t("status.loadModerate")
-                    : t("status.loadLight");
-              const loadTone =
-                serverLoad?.load === "heavy"
-                  ? "text-danger"
-                  : serverLoad?.load === "moderate"
-                    ? "text-warning"
-                    : "text-positive";
-              const heroPillLabel =
-                telemetryState === "unreachable"
-                  ? t("status.pillUnreachable")
-                  : isMaintenance
-                    ? t("status.pillMaintenance")
-                    : telemetryState === "unconfigured"
-                      ? t("status.telemetryUnconfiguredPill")
-                      : telemetryState === "error"
-                        ? t("status.telemetryErrorPill")
-                        : telemetryState === "offline"
-                          ? t("status.pillOffline")
-                          : isDegraded
-                            ? t("status.pillBusy")
-                            : t("status.pillOnline");
-              const heroTitle =
-                telemetryState === "unreachable"
-                  ? t("status.hubUnreachable")
-                  : isMaintenance
-                    ? t("status.serverMaintenance")
-                    : telemetryState === "unconfigured"
-                      ? t("status.telemetryUnconfiguredTitle")
-                      : telemetryState === "error"
-                        ? t("status.telemetryErrorTitle")
-                        : telemetryState === "offline"
-                          ? t("status.serverUnavailable")
-                          : isDegraded
-                            ? t("status.serverDegraded")
-                            : t("status.serverOperational");
-              const heroSubtext =
-                telemetryState === "unreachable"
-                  ? t("status.hubUnreachableSub")
-                  : isMaintenance
-                    ? t("status.maintenanceSub")
-                    : telemetryState === "unconfigured"
-                      ? t("status.telemetryUnconfiguredSub")
-                      : telemetryState === "error"
-                        ? t("status.telemetryErrorSub")
-                        : telemetryState === "offline"
-                          ? t("status.unavailable")
-                          : isDegraded
-                            ? `${loadLabel} · ${t("status.transcodesCount", { count: serverLoad?.transcode_count ?? 0 })}`
-                            : t("status.serverOperationalSub");
-              const disks = overview?.disks ?? serverLoad?.disks ?? [];
-              const arrHealth = overview?.arr_health ?? serverLoad?.arr_health ?? { radarr: [], sonarr: [] };
-              const arrWarnings = [
-                ...arrHealth.radarr.map((w) => ({ service: "Radarr", ...w })),
-                ...arrHealth.sonarr.map((w) => ({ service: "Sonarr", ...w })),
-              ];
-              const serviceEntries = Object.entries(overview?.services ?? {});
-              const arrServices = (["radarr", "sonarr"] as const).map((key) => ({
-                key,
-                name: formatIntegrationName(key),
-                state: resolveArrServiceState(arrHealth, key, overview?.services),
-                warningCount: arrHealth[key]?.length ?? 0,
-                errorDetail: arrHealth.degraded?.[key],
-              }));
-              const arrErrors = arrServices.filter((s) => s.state === "error");
-              const allArrUnconfigured = arrServices.every((s) => s.state === "unconfigured");
-
-              return (
-                <div className="space-y-4">
-                  {/* Server Health Summary */}
-                  <div
-                    role={heroIsAlert ? "alert" : "status"}
-                    className="rounded-card bg-surface p-4 sm:p-5"
-                  >
-                    <div className="flex items-center gap-4">
-                      <span className={`icon-tile h-12 w-12 rounded-[14px] ${toneTile}`}>
-                        {isUnconfigured ? (
-                          <InfoIcon className="h-6 w-6 [stroke-width:2]" />
-                        ) : heroIsAlert || isDegraded || isMaintenance ? (
-                          <AlertIcon className="h-6 w-6 [stroke-width:2]" />
-                        ) : (
-                          <CheckIcon className="h-6 w-6 [stroke-width:2.6]" />
-                        )}
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        <p
-                          className={`text-footnote font-semibold ${
-                            tone === "red"
-                              ? "text-danger"
-                              : tone === "amber"
-                                ? "text-warning"
-                                : tone === "gray"
-                                  ? "text-label-2"
-                                  : "text-positive"
-                          }`}
-                        >
-                          {heroPillLabel}
-                        </p>
-                        <h2 className="text-title3 font-semibold text-label">{heroTitle}</h2>
-                      </div>
-                    </div>
-
-                    <p className="mt-3 text-subhead text-label-2">{heroSubtext}</p>
-
-                    {telemetryState === "unreachable" && (
-                      <div className="mt-4">
-                        <button
-                          type="button"
-                          disabled={refreshing || tabLoading}
-                          onClick={() => void loadTab("streams", true)}
-                          className="btn btn-sm btn-gray"
-                        >
-                          {t("common.retry")}
-                        </button>
-                      </div>
-                    )}
-
-                    {serviceEntries.length > 0 && (
-                      <div className="mt-4 flex flex-wrap gap-2 border-t border-sep pt-3.5">
-                        {serviceEntries.map(([name, state]) => {
-                          const displayName = formatIntegrationName(name);
-                          const statusKey = !state.configured
-                            ? "unconfigured"
-                            : state.maintenance
-                              ? "maintenance"
-                              : state.reachable
-                                ? "reachable"
-                                : "unreachable";
-                          const statusText = t(`status.integrationState.${statusKey}`);
-                          return (
-                            <span
-                              key={name}
-                              title={`${displayName} — ${statusText}`}
-                              className={`tag h-7 gap-1.5 px-2.5 ${
-                                !state.configured
-                                  ? "tag-gray"
-                                  : state.maintenance
-                                    ? "tag-amber"
-                                    : state.reachable
-                                      ? "tag-green"
-                                      : "tag-red"
-                              }`}
-                            >
-                              {!state.configured || state.maintenance ? (
-                                <span
-                                  aria-hidden="true"
-                                  className={`h-2 w-2 shrink-0 rounded-full bg-current ${
-                                    state.configured ? "" : "opacity-60"
-                                  }`}
-                                />
-                              ) : state.reachable ? (
-                                <CheckIcon className="h-3.5 w-3.5 shrink-0 [stroke-width:2.5]" />
-                              ) : (
-                                <AlertIcon className="h-3.5 w-3.5 shrink-0 [stroke-width:2.2]" />
-                              )}
-                              <span>{displayName}</span>
-                              <span className="sr-only"> — {statusText}</span>
-                            </span>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Live Load Metrics */}
-                  {serverLoad && serverLoad.available !== false && (
-                    <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-                      <ServerStatCard
-                        label={t("status.streams")}
-                        value={String(serverLoad.stream_count)}
-                        subtext={
-                          serverLoad.direct_play_count > 0
-                            ? t("status.directPlayCount", { count: serverLoad.direct_play_count })
-                            : undefined
-                        }
-                      />
-                      <ServerStatCard
-                        label={t("status.transcodes")}
-                        value={String(serverLoad.transcode_count)}
-                        tone={serverLoad.transcode_count > 2 ? "text-warning" : undefined}
-                        subtext={
-                          serverLoad.transcode_count > 0
-                            ? t("status.activeTranscoding")
-                            : t("status.gpuIdle")
-                        }
-                      />
-                      <ServerStatCard
-                        label={t("status.bandwidth")}
-                        value={`${serverLoad.total_bandwidth_mbps}`}
-                        unit="Mbps"
-                        subtext={t("status.throughput")}
-                      />
-                      <ServerStatCard
-                        label={t("status.load")}
-                        value={loadLabel}
-                        tone={loadTone}
-                        subtext={
-                          serverLoad.buffering_count > 0
-                            ? `${serverLoad.buffering_count} ${t("status.buffering")}`
-                            : t("status.normalOps")
-                        }
-                      />
-                    </div>
                   )}
 
-                  {/* Storage & Arr Health */}
-                  {disks.length > 0 && (
-                    <div className="rounded-card bg-surface p-4 sm:p-5">
-                      <p className="text-subhead font-semibold text-label">{t("status.disksTitle")}</p>
-                      <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                        {disks.map((disk) => {
-                          const pct =
-                            disk.total_gb > 0
-                              ? Math.min(100, Math.max(0, Math.round((disk.used_gb / disk.total_gb) * 100)))
-                              : 0;
-                          return (
-                            <div key={disk.path} className="space-y-1.5 rounded-[14px] bg-surface-2 p-3">
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <span className="min-w-0 break-words font-mono text-subhead font-semibold text-label">
-                                  {disk.path}
-                                </span>
-                                <span className={`tag tag-wrap ${disk.low ? "tag-red" : "tag-gray"} tabular-nums`}>
-                                  {t("status.diskFree", { free: disk.free_gb, total: disk.total_gb })}
-                                </span>
-                              </div>
-                              <progress
-                                className={`hub-progress ${
-                                  disk.low
-                                    ? "hub-progress-danger"
-                                    : pct >= 85
-                                      ? "hub-progress-warn"
-                                      : "hub-progress-ok"
-                                }`}
-                                value={pct}
-                                max={100}
-                                aria-label={t("status.diskUsageAria", { path: disk.path, pct })}
-                              />
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  {(overview || serverLoad) && (
-                    <div className="rounded-card bg-surface p-4 sm:p-5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <p className="text-subhead font-semibold text-label">{t("status.arrHealthTitle")}</p>
-                        <div className="flex flex-wrap items-center gap-2">
-                          {arrServices.map(({ key, name, state, warningCount }) => {
-                            const stateLabel =
-                              state === "warnings"
-                                ? t("status.arrServiceState.warnings", { count: warningCount })
-                                : t(`status.arrServiceState.${state}`);
-                            const tagTone =
-                              state === "healthy"
-                                ? "tag-green"
-                                : state === "warnings" || state === "maintenance"
-                                  ? "tag-amber"
-                                  : state === "error"
-                                    ? "tag-red"
-                                    : "tag-gray";
-                            return (
-                              <span key={key} className={`tag tag-wrap ${tagTone}`}>
-                                {state === "healthy" ? (
-                                  <CheckIcon className="h-3.5 w-3.5 shrink-0 [stroke-width:2.5]" />
-                                ) : state === "warnings" || state === "maintenance" || state === "error" ? (
-                                  <AlertIcon className="h-3.5 w-3.5 shrink-0 [stroke-width:2.2]" />
-                                ) : null}
-                                <span>{t("status.arrServiceBadge", { service: name, state: stateLabel })}</span>
-                              </span>
-                            );
-                          })}
-                        </div>
-                      </div>
-                      {allArrUnconfigured && arrErrors.length === 0 && arrWarnings.length === 0 && (
-                        <p className="mt-2.5 text-footnote text-label-2">
-                          {t("status.arrHealthUnconfiguredSub")}
-                        </p>
-                      )}
-                      {arrErrors.length > 0 && (
-                        <ul className="mt-3 space-y-2">
-                          {arrErrors.map((err) => (
-                            <li
-                              key={`${err.key}-error`}
-                              className="flex items-start gap-2.5 rounded-[12px] bg-danger/[0.1] px-3.5 py-2.5 text-footnote"
-                            >
-                              <AlertIcon className="mt-0.5 h-4 w-4 shrink-0 text-danger" />
-                              <div className="min-w-0 flex-1">
-                                <span className="font-semibold text-label">{err.name}</span>
-                                <p className="mt-0.5 text-label-2">
-                                  {err.errorDetail || t("status.arrHealthErrorFallback")}
-                                </p>
-                              </div>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                      {arrWarnings.length > 0 && (
-                        <ul className="mt-3 space-y-2">
-                          {arrWarnings.map((w, idx) => (
-                            <li
-                              key={`${w.service}-${idx}`}
-                              className="flex items-start gap-2.5 rounded-[12px] bg-warning/[0.1] px-3.5 py-2.5 text-footnote"
-                            >
-                              <AlertIcon className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
-                              <div className="min-w-0 flex-1">
-                                <span className="font-semibold text-label">{w.service}</span>
-                                {w.source && <span className="text-label-3"> · {w.source}</span>}
-                                <p className="mt-0.5 text-label-2">{w.message}</p>
-                              </div>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Active Streams */}
-                  <div className="space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-1">
-                      <div className="flex min-w-0 items-center gap-2">
-                        <h2 className="section-title pb-0">{t("status.allStreamsTitle")}</h2>
-                        {(sessionsData?.sessions.length ?? 0) > 0 && (
-                          <span className="tag tag-orange shrink-0 tabular-nums">
-                            {sessionsData?.sessions.length}
-                          </span>
-                        )}
-                      </div>
-                      <Link to="/guides/playback-quality" className="btn btn-plain text-subhead">
-                        {t("status.qualityGuide")}
-                      </Link>
-                    </div>
-
-                    {!sessionsData?.available ? (
-                      <EmptyState
-                        framed
-                        tone="amber"
-                        icon={<AlertIcon className="h-7 w-7" />}
-                        title={t("status.unavailable")}
-                        blurb={t("admin.ops.streamsUnavailableBlurb")}
-                      />
-                    ) : sessionsData.sessions.length === 0 ? (
-                      <EmptyState
-                        framed
-                        icon={<PlayIcon className="h-7 w-7" />}
-                        title={t("status.noActiveStreams")}
-                        blurb={t("admin.ops.noActiveStreamsBlurb")}
-                      />
-                    ) : (
-                      sessionsData.sessions.map((session) => {
-                        const isDirect = !session.diagnosis.is_transcoding;
-                        const mbps = session.bandwidth_kbps
-                          ? `${(session.bandwidth_kbps / 1000).toFixed(1)} Mbps`
-                          : null;
-                        return (
-                          <article
-                            key={session.session_key}
-                            className={`rounded-card bg-surface p-4 sm:p-5 ${
-                              isDirect ? "" : "ring-1 ring-inset ring-warning/25"
-                            }`}
-                          >
-                            <div className="flex items-start gap-3">
-                              <span
-                                className={`icon-tile h-10 w-10 rounded-[11px] ${
-                                  isDirect ? "tile-green" : "tile-amber"
-                                }`}
-                              >
-                                <PlayIcon className="h-5 w-5 fill-current [stroke-width:1.5]" />
-                              </span>
-                              <div className="min-w-0 flex-1">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span className="tag tag-gray min-w-0 max-w-full font-semibold text-label">
-                                    <span className="min-w-0 break-words">
-                                      {session.user || t("chat.widgets.unknownUser")}
-                                    </span>
-                                  </span>
-                                  <p className="min-w-0 max-w-full whitespace-normal break-words text-body font-semibold text-label">
-                                    {session.title || "Plex"}
-                                  </p>
-                                </div>
-                                <p className="mt-0.5 min-w-0 whitespace-normal break-words text-subhead text-label-2">
-                                  {[session.player, session.product, session.location?.toUpperCase(), mbps]
-                                    .filter(Boolean)
-                                    .join(" · ")}
-                                </p>
-                                <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                                  <span className={`tag ${isDirect ? "tag-green" : "tag-amber"}`}>
-                                    {isDirect ? (
-                                      <CheckIcon className="h-3.5 w-3.5 [stroke-width:2.6]" />
-                                    ) : (
-                                      <FlameIcon className="h-3.5 w-3.5" />
-                                    )}
-                                    {isDirect ? t("status.directPlay") : t("status.transcoding")}
-                                  </span>
-                                  {session.source_resolution && (
-                                    <span className="tag tag-gray font-mono">
-                                      {session.source_resolution}
-                                      {session.stream_resolution &&
-                                      session.stream_resolution !== session.source_resolution
-                                        ? ` → ${session.stream_resolution}`
-                                        : ""}
-                                    </span>
-                                  )}
-                                </div>
-                              </div>
-                            </div>
-                            <progress
-                              className={`hub-progress mt-3 ${
-                                isDirect ? "hub-progress-ok" : "hub-progress-warn"
-                              }`}
-                              value={Math.max(0, Math.min(100, session.progress_percent))}
-                              max={100}
-                              aria-label={t("status.watchedPercent", { percent: session.progress_percent })}
-                            />
-                            <div className="mt-4 flex flex-wrap gap-2 border-t border-sep pt-3.5">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  navigate("/", {
-                                    state: {
-                                      attachedStream: session,
-                                      prompt: isDirect
-                                        ? t("status.askAboutAdminStreamPrompt", {
-                                            user: session.user || t("chat.widgets.unknownUser"),
-                                            title: session.title || "Plex",
-                                          })
-                                        : t("status.askAboutAdminTranscodePrompt", {
-                                            user: session.user || t("chat.widgets.unknownUser"),
-                                            title: session.title || "Plex",
-                                          }),
-                                    },
-                                  })
-                                }
-                                className="btn btn-sm btn-gray btn-wrap gap-1.5"
-                              >
-                                <ChatIcon className="h-4 w-4 shrink-0" />
-                                <span>{t("status.askAboutIt")}</span>
-                              </button>
-                            </div>
-                          </article>
-                        );
-                      })
-                    )}
-                  </div>
-                </div>
-              );
-            })()}
-
-            {tab === "quotas" && (
-              <div className="space-y-3">
-                {quotasConfigured && Object.keys(quotasDegraded).length > 0 && (
-                  <div
-                    role="alert"
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-warning/30 bg-warning/[0.11] px-3.5 py-2.5 text-footnote text-warning"
-                  >
-                    <div className="flex min-w-0 items-center gap-2">
-                      <AlertIcon className="h-4 w-4 shrink-0" />
-                      <span className="min-w-0 break-words font-medium">
-                        {t("admin.quotasDegradedBanner")}
-                      </span>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void loadTab("quotas", true)}
-                        className="hit-44 rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/30 active:scale-[0.98]"
-                      >
-                        {t("common.retry")}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => selectTab("integrations")}
-                        className="hit-44 rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/30 active:scale-[0.98]"
-                      >
-                        {t("admin.degradedBannerAction")}
-                      </button>
-                    </div>
-                  </div>
-                )}
-                {!quotasConfigured ? (
-                  <EmptyState
-                    framed
-                    tone="amber"
-                    icon={<AlertIcon className="h-7 w-7" />}
-                    title={t("admin.ops.pulsarrNotConfigured")}
-                    blurb={t("admin.ops.pulsarrNotConfiguredBlurb")}
-                  />
-                ) : quotas.length === 0 ? (
-                  <EmptyState
-                    framed
-                    icon={<SlidersIcon className="h-7 w-7" />}
-                    title={t("admin.ops.noQuotas")}
-                    blurb={t("admin.ops.noQuotasBlurb")}
-                  />
-                ) : (
-                  quotas.map((qUser) => {
-                    const movieMeter = qUser.quota?.movie ?? extractFallbackMeter(qUser.quota, "movie");
-                    const showMeter = qUser.quota?.show ?? extractFallbackMeter(qUser.quota, "show");
-                    const heldTotal =
-                      (qUser.pending_held?.movie ?? 0) + (qUser.pending_held?.show ?? 0);
-                    return (
-                      <article key={qUser.user_id} className="rounded-card bg-surface p-4 sm:p-5">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex min-w-0 flex-wrap items-center gap-2">
-                            <h2 className="min-w-0 max-w-full whitespace-normal break-words text-body font-semibold text-label">
-                              {qUser.username}
-                            </h2>
-                            {qUser.role === "admin" && (
-                              <span className="tag tag-orange">{t("account.owner")}</span>
-                            )}
-                          </div>
-                          <div className="flex flex-wrap gap-1.5">
-                            {!qUser.can_request && (
-                              <span className="tag tag-red">{t("admin.ops.requestsDisabledTag")}</span>
-                            )}
-                            {heldTotal > 0 && (
-                              <span className="tag tag-amber">
-                                {t("chat.widgets.pendingHeld", { count: heldTotal })}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-
-                        {!qUser.pulsarr_user_id ? (
-                          <p className="mt-2 text-footnote text-label-3">
-                            {t("admin.ops.unlinkedPulsarr")}
-                          </p>
-                        ) : (
-                          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                            <QuotaMeterRow
-                              label={t("chat.widgets.moviesQuota")}
-                              meter={movieMeter}
-                              variant="card"
-                            />
-                            <QuotaMeterRow
-                              label={t("chat.widgets.showsQuota")}
-                              meter={showMeter}
-                              variant="card"
-                            />
-                          </div>
-                        )}
-                      </article>
-                    );
-                  })
-                )}
-              </div>
-            )}
-
-            {tab === "mutations" && (
-              <div className="space-y-3">
-                {mutations.length === 0 ? (
-                  <EmptyState
-                    framed
-                    icon={<HistoryIcon className="h-7 w-7" />}
-                    title={t("admin.ops.noMutations")}
-                    blurb={t("admin.ops.noMutationsBlurb")}
-                  />
-                ) : (
-                  mutations.map((item) => {
-                    const isTiming = item.kind === "subtitle_timing";
-                    const canRevert = isTiming && !item.reverted_at;
-                    const detail = (item.detail && typeof item.detail === "object"
-                      ? item.detail
-                      : {}) as Record<string, unknown>;
-                    const offsetMs =
-                      typeof detail.offset_ms === "number"
-                        ? detail.offset_ms
-                        : typeof detail.amount_ms === "number"
-                          ? detail.amount_ms
-                          : null;
-                    const mutationTitle = formatMutationTitle(item, t);
-                    return (
-                      <article key={item.id} className="rounded-card bg-surface p-4 sm:p-5">
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="min-w-0 flex-1">
-                            <h2 className="text-body font-semibold text-label">{mutationTitle}</h2>
-                            <p className="mt-0.5 text-footnote text-label-2">
-                              {item.username} · {formatDateTime(item.created_at, lang)}
-                            </p>
-                          </div>
-                          <span
-                            className={`tag ${
-                              item.reverted_at
-                                ? "tag-gray"
-                                : isTiming
-                                  ? "tag-orange"
-                                  : "tag-blue"
-                            }`}
-                          >
-                            {t(`admin.ops.mutationKind.${item.kind}`, { defaultValue: item.kind })}
-                          </span>
-                        </div>
-
-                        {offsetMs != null && (
-                          <p className="mt-2 font-mono text-footnote text-label-2">
-                            {t("admin.ops.timingOffset", {
-                              offset: offsetMs > 0 ? `+${offsetMs}` : `${offsetMs}`,
-                            })}
-                          </p>
-                        )}
-
-                        {item.reverted_at ? (
-                          <p className="mt-2 text-footnote text-label-3">
-                            {t("admin.ops.revertedMeta", {
-                              user: item.reverted_by_username || t("account.owner"),
-                              date: formatDateTime(item.reverted_at, lang),
-                            })}
-                          </p>
-                        ) : (
-                          canRevert && (
-                            <div className="mt-3 border-t border-sep pt-3">
-                              <button
-                                type="button"
-                                disabled={revertingId === item.id}
-                                onClick={() => {
-                                  setConfirmError(null);
-                                  setPendingConfirm({ kind: "revert_mutation", item });
-                                }}
-                                aria-label={`${t("admin.ops.revertTiming")} — ${mutationTitle}`}
-                                className="btn btn-sm btn-tinted gap-1.5"
-                              >
-                                {revertingId === item.id && <Spinner className="h-3.5 w-3.5" />}
-                                <span>{t("admin.ops.revertTiming")}</span>
-                              </button>
-                            </div>
-                          )
-                        )}
-                      </article>
-                    );
-                  })
-                )}
-              </div>
-            )}
-
-            {tab === "requests" &&
-              (requests.length === 0 ? (
-                <EmptyState
-                  framed
-                  icon={<BookmarkIcon className="h-7 w-7" />}
-                  title={t("admin.noRequests")}
-                  blurb={t("admin.noRequestsBlurb")}
-                />
-              ) : (
-                <ul className="group-list">
-                  {requests.map((item) => (
-                    <li
-                      key={item.id}
-                      className="row flex-col items-start gap-2 py-3 sm:flex-row sm:items-center sm:gap-3 sm:py-2.5"
-                    >
-                      <div className="w-full min-w-0 flex-1 sm:w-auto">
-                        <p className="min-w-0 whitespace-normal break-words text-body text-label">
-                          {item.title}
-                        </p>
-                        <p className="min-w-0 whitespace-normal break-words text-footnote text-label-2">
-                          {item.user} · {formatDateTime(item.created_at, lang)}
-                        </p>
-                      </div>
-                      <span
-                        className={`tag shrink-0 ${
-                          item.result === "submitted" || item.result === "completed"
-                            ? "tag-green"
-                            : item.result === "cancelled"
-                              ? "tag-gray"
-                              : "tag-red"
-                        }`}
-                      >
-                        {t(`admin.requestResult.${item.result}`, { defaultValue: item.result })}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              ))}
-
-            {tab === "users" && (
-              <div className="space-y-4">
-                <UserInviteForm
-                  libraries={libraries}
-                  selectedLibs={selectedLibs}
-                  emailConfigured={emailConfigured}
-                  lang={lang}
-                  onToggleLibrary={toggleLibrary}
-                />
-
-                <ul className="group-list">
-                  {users.map((item) => (
-                    <UserRow
-                      key={item.id}
-                      item={item}
+                  {tab === "downloads" && (
+                    <DownloadsTab
+                      downloads={downloads}
                       lang={lang}
-                      updating={updatingUserId === item.id}
-                      onToggleCanRequest={handleToggleCanRequest}
+                      onRequestConfirm={handleRequestConfirm}
+                      onToast={setToast}
+                      onRefreshDownloads={handleRefreshDownloads}
                     />
-                  ))}
-                </ul>
-              </div>
+                  )}
+
+                  {tab === "streams" && (
+                    <StreamsTab
+                      overview={overview}
+                      sessionsData={sessionsData}
+                      hasStreamsError={Boolean(tabErrors.streams)}
+                      retrying={refreshing || tabLoading}
+                      onRetry={handleRetryStreams}
+                    />
+                  )}
+
+                  {tab === "quotas" && (
+                    <QuotasTab
+                      quotas={quotas}
+                      quotasConfigured={quotasConfigured}
+                      quotasDegraded={quotasDegraded}
+                      onRetry={handleRetryQuotas}
+                      onSelectTab={selectTab}
+                    />
+                  )}
+
+                  {tab === "mutations" && (
+                    <MutationsTab
+                      mutations={mutations}
+                      lang={lang}
+                      onRequestConfirm={handleRequestConfirm}
+                      onToast={setToast}
+                      onReloadMutations={handleReloadMutations}
+                    />
+                  )}
+
+                  {tab === "requests" && (
+                    <RequestsTab requests={requests} lang={lang} />
+                  )}
+
+                  {tab === "users" && (
+                    <UsersTab
+                      users={users}
+                      libraries={libraries}
+                      selectedLibs={selectedLibs}
+                      emailConfigured={emailConfigured}
+                      lang={lang}
+                      onToggleLibrary={toggleLibrary}
+                      onUserUpdated={handleUserUpdated}
+                      onToast={setToast}
+                    />
+                  )}
+
+                  {tab === "integrations" && (
+                    <IntegrationsTab
+                      integrations={integrations}
+                      lang={lang}
+                      onSetIntegrations={setIntegrations}
+                      onMarkLoaded={handleMarkIntegrationsLoaded}
+                      onReloadOverview={handleReloadOverview}
+                      onToast={setToast}
+                    />
+                  )}
+                </Suspense>
+              </AdminTabErrorBoundary>
             )}
-
-            {tab === "integrations" && (() => {
-              const entries = Object.entries(integrations);
-              const configuredEntries = entries.filter(([, s]) => s.configured);
-              const pausedCount = configuredEntries.filter(([, s]) => Boolean(s.maintenance)).length;
-              const activeConfiguredCount = configuredEntries.length - pausedCount;
-              const onlineCount = configuredEntries.filter(
-                ([, s]) => !s.maintenance && s.reachable,
-              ).length;
-
-              return (
-                <div className="space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-                    <p className="text-footnote text-label-2 tabular-nums">
-                      {pausedCount > 0
-                        ? t("admin.integrationDiag.summaryOnlineWithPaused", {
-                            online: onlineCount,
-                            configured: activeConfiguredCount,
-                            paused: pausedCount,
-                          })
-                        : t("admin.integrationDiag.summaryOnline", {
-                            online: onlineCount,
-                            configured: activeConfiguredCount,
-                          })}
-                    </p>
-                    <button
-                      type="button"
-                      disabled={forceRefreshingIntegrations}
-                      onClick={() => void handleForceRefreshIntegrations()}
-                      className="btn btn-sm btn-gray inline-flex min-h-[40px] items-center gap-2"
-                    >
-                      <RefreshIcon
-                        className={`h-4 w-4 ${forceRefreshingIntegrations ? "animate-spin text-accent-text" : ""}`}
-                      />
-                      <span>
-                        {forceRefreshingIntegrations
-                          ? t("admin.integrationDiag.refreshingAll")
-                          : t("admin.integrationDiag.forceRefresh")}
-                      </span>
-                    </button>
-                  </div>
-
-                  <ul className="group-list">
-                    {entries.map(([name, state]) => {
-                      const displayName = formatIntegrationName(name);
-                      const inMaintenance = state.configured && Boolean(state.maintenance);
-                      const breaker = state.circuit_breaker;
-                      const breakerTripped = Boolean(breaker && breaker.state !== "closed");
-                      const isTesting = testingService === name;
-                      const isToggling = togglingMaintenance === name;
-                      const isResetting = resettingBreaker === name;
-                      const dotClass = !state.configured
-                        ? "bg-label-3"
-                        : inMaintenance
-                          ? "bg-warning"
-                          : state.reachable
-                            ? "bg-positive"
-                            : "bg-danger";
-
-                      return (
-                        <li
-                          key={name}
-                          className={
-                            state.configured
-                              ? "flex flex-col gap-3 px-4 py-3.5"
-                              : "flex flex-col gap-1.5 px-4 py-3.5"
-                          }
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex min-w-0 items-center gap-2.5">
-                              <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${dotClass}`} />
-                              <p className="truncate text-body font-medium text-label">
-                                {displayName}
-                              </p>
-                            </div>
-
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className={`tag ${state.configured ? "tag-gray" : "tag-amber"}`}>
-                                {state.configured ? t("admin.configured") : t("admin.notConfigured")}
-                              </span>
-
-                              {inMaintenance ? (
-                                <span className="tag tag-amber">
-                                  {t("admin.integrationDiag.maintenanceActive")}
-                                </span>
-                              ) : state.configured ? (
-                                <span className={`tag ${state.reachable ? "tag-green" : "tag-red"}`}>
-                                  {state.reachable ? (
-                                    <CheckIcon className="h-3.5 w-3.5 [stroke-width:2.6]" />
-                                  ) : (
-                                    <XIcon className="h-3.5 w-3.5 [stroke-width:2.6]" />
-                                  )}
-                                  {state.reachable ? t("admin.reachable") : t("admin.unreachable")}
-                                </span>
-                              ) : null}
-
-                              {state.latency_ms != null && state.configured && !inMaintenance && (
-                                <span className="tag tag-gray tabular-nums">
-                                  {t("admin.integrationDiag.latency", { ms: state.latency_ms })}
-                                </span>
-                              )}
-
-                              {state.status_code != null && state.configured && !state.reachable && !inMaintenance && (
-                                <span className="tag tag-red tabular-nums">
-                                  {t("admin.integrationDiag.httpStatus", { code: state.status_code })}
-                                </span>
-                              )}
-
-                              {state.configured && breaker && breaker.state !== "closed" && (
-                                <span
-                                  className={`tag tabular-nums ${
-                                    breaker.state === "open" ? "tag-red" : "tag-amber"
-                                  }`}
-                                >
-                                  {breaker.state === "half_open"
-                                    ? t("admin.integrationDiag.breakerHalfOpen", {
-                                        failures: breaker.failures,
-                                        threshold: breaker.threshold,
-                                      })
-                                    : breaker.retry_after_seconds > 0
-                                      ? t("admin.integrationDiag.breakerOpenRetry", {
-                                          failures: breaker.failures,
-                                          threshold: breaker.threshold,
-                                          seconds: breaker.retry_after_seconds,
-                                        })
-                                      : t("admin.integrationDiag.breakerOpen", {
-                                          failures: breaker.failures,
-                                          threshold: breaker.threshold,
-                                        })}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-
-                          {state.configured ? (
-                            <>
-                              {(inMaintenance || state.error_code || state.error) && (() => {
-                                const probeErr = resolveProbeError(state, t);
-                                return (
-                                  <div
-                                    className={`rounded-[10px] border px-3 py-2 text-footnote break-words ${
-                                      inMaintenance
-                                        ? "border-warning/25 bg-warning/[0.09] text-warning"
-                                        : "border-danger/25 bg-danger/[0.09] text-danger-text"
-                                    }`}
-                                  >
-                                    <p>{probeErr.message}</p>
-                                    {probeErr.diagnostic?.detail && (
-                                      <p className="mt-1 break-words font-mono text-caption text-label-2">
-                                        {probeErr.diagnostic.detail}
-                                      </p>
-                                    )}
-                                  </div>
-                                );
-                              })()}
-
-                              <div className="flex flex-wrap items-center justify-between gap-3">
-                                <span className="text-caption text-label-3 tabular-nums">
-                                  {t("admin.integrationDiag.lastChecked")}:{" "}
-                                  {formatDateTime(state.checked_at, lang)}
-                                </span>
-
-                                <div className="flex flex-wrap items-center gap-3">
-                                  {breakerTripped && (
-                                    <button
-                                      type="button"
-                                      disabled={isResetting || isTesting || isToggling}
-                                      onClick={() => void handleResetBreaker(name)}
-                                      className="btn btn-sm btn-tinted inline-flex min-h-[38px] items-center gap-1.5"
-                                    >
-                                      {isResetting ? (
-                                        <Spinner className="h-3.5 w-3.5" />
-                                      ) : (
-                                        <RefreshIcon className="h-3.5 w-3.5" />
-                                      )}
-                                      <span>
-                                        {isResetting
-                                          ? t("admin.integrationDiag.resettingBreaker")
-                                          : t("admin.integrationDiag.resetBreaker")}
-                                      </span>
-                                    </button>
-                                  )}
-
-                                  <button
-                                    type="button"
-                                    disabled={
-                                      inMaintenance ||
-                                      isTesting ||
-                                      isToggling ||
-                                      isResetting
-                                    }
-                                    onClick={() => void handleTestIntegration(name)}
-                                    className="btn btn-sm btn-gray inline-flex min-h-[38px] items-center gap-1.5"
-                                  >
-                                    {isTesting ? (
-                                      <Spinner className="h-3.5 w-3.5" />
-                                    ) : (
-                                      <RefreshIcon className="h-3.5 w-3.5" />
-                                    )}
-                                    <span>
-                                      {isTesting
-                                        ? t("admin.integrationDiag.testing")
-                                        : t("admin.integrationDiag.testNow")}
-                                    </span>
-                                  </button>
-
-                                  <div className="flex items-center gap-2">
-                                    <span className="text-footnote text-label-2">
-                                      {t("admin.integrationDiag.maintenance")}
-                                    </span>
-                                    <Switch
-                                      checked={inMaintenance}
-                                      disabled={isToggling || isTesting || isResetting}
-                                      onChange={(next) => void handleToggleMaintenance(name, next)}
-                                      label={`${t("admin.integrationDiag.maintenance")} — ${displayName}`}
-                                    />
-                                  </div>
-                                </div>
-                              </div>
-                            </>
-                          ) : (
-                            <p className="pl-5 text-caption text-label-3">
-                              {t("admin.integrationDiag.configuredViaEnv")}
-                            </p>
-                          )}
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </div>
-              );
-            })()}
           </div>
         )}
       </AdminPanelContainer>
@@ -2667,15 +1413,7 @@ export default function AdminPage() {
               : t("admin.ops.confirmRevertAction")
         }
         cancelLabel={t("common.cancel")}
-        busy={
-          pendingConfirm?.kind === "reject_approval"
-            ? decidingApprovalId === pendingConfirm.item.id
-            : pendingConfirm?.kind === "blocklist_download"
-              ? isDownloadActionBusy(pendingConfirm.item, "blocklist_and_research")
-              : pendingConfirm?.kind === "revert_mutation"
-                ? revertingId === pendingConfirm.item.id
-                : false
-        }
+        busy={confirmBusy}
         destructive
         error={confirmError}
         onConfirm={() => void handleConfirmAdminAction()}
@@ -2684,46 +1422,6 @@ export default function AdminPage() {
       <Toast toast={toast} showDiagnostics onClose={() => setToast(null)} />
     </div>
   );
-}
-
-function ServerStatCard({
-  label,
-  value,
-  unit,
-  tone,
-  subtext,
-}: {
-  label: string;
-  value: string;
-  unit?: string;
-  tone?: string;
-  subtext?: string;
-}) {
-  return (
-    <div className="min-w-0 rounded-card bg-surface p-4">
-      <p className="break-words text-footnote font-medium text-label-2">{label}</p>
-      <p className={`mt-1 break-words text-title1 font-bold tabular-nums ${tone ?? "text-label"}`}>
-        {value}
-        {unit && <span className="ml-1 text-subhead font-medium text-label-2">{unit}</span>}
-      </p>
-      {subtext && (
-        <p className="mt-0.5 line-clamp-2 break-words text-footnote text-label-3">{subtext}</p>
-      )}
-    </div>
-  );
-}
-
-function extractFallbackMeter(
-  rawQuota: unknown,
-  mediaType: "movie" | "show",
-): QuotaMeter | null {
-  if (!rawQuota || typeof rawQuota !== "object") return null;
-  const q = rawQuota as Record<string, unknown>;
-  const nested = q[mediaType];
-  if (nested && typeof nested === "object") {
-    return nested as QuotaMeter;
-  }
-  return null;
 }
 
 const EscalationCard = memo(function EscalationCard({
@@ -2840,406 +1538,5 @@ const EscalationCard = memo(function EscalationCard({
         </div>
       )}
     </article>
-  );
-});
-
-const ApprovalCard = memo(function ApprovalCard({
-  item,
-  lang,
-  busy,
-  onApprove,
-  onRequestReject,
-}: {
-  item: AdminApprovalItem;
-  lang: "el" | "en";
-  busy: boolean;
-  onApprove: (item: AdminApprovalItem, note: string) => void;
-  onRequestReject: (item: AdminApprovalItem, note: string) => void;
-}) {
-  const { t } = useTranslation();
-  const [note, setNote] = useState("");
-  const requester = item.username || item.requester || item.user_id || "—";
-
-  return (
-    <article className="rounded-card bg-surface p-4 sm:p-5">
-      <div className="flex gap-3.5">
-        {item.thumb ? (
-          <img
-            src={item.thumb}
-            alt={item.title}
-            className="h-20 w-14 shrink-0 rounded-lg object-cover ring-1 ring-white/10"
-          />
-        ) : (
-          <span className="flex h-20 w-14 shrink-0 items-center justify-center rounded-lg bg-fill-2 text-label-3">
-            <FilmIcon className="h-6 w-6" />
-          </span>
-        )}
-        <div className="min-w-0 flex-1">
-          <h2 className="text-body font-semibold text-label">{item.title}</h2>
-          <p className="mt-0.5 text-subhead text-label-2">
-            {requester} ·{" "}
-            {item.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show")}
-          </p>
-          {item.created_at && (
-            <p className="mt-0.5 text-footnote text-label-3">
-              {formatDateTime(item.created_at, lang)}
-            </p>
-          )}
-          {item.reason && (
-            <p className="mt-2 rounded-[10px] bg-warning/[0.1] px-2.5 py-1.5 text-footnote text-label-2">
-              {item.reason}
-            </p>
-          )}
-        </div>
-      </div>
-
-      <div className="mt-3 space-y-2.5 border-t border-sep pt-3">
-        <input
-          type="text"
-          maxLength={500}
-          value={note}
-          onChange={(e) => setNote(e.target.value)}
-          placeholder={t("admin.ops.approvalNotesPlaceholder")}
-          aria-label={t("admin.ops.approvalNotesPlaceholder")}
-          className="field"
-        />
-        <div className="flex flex-wrap gap-2">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => onApprove(item, note)}
-            aria-label={`${t("admin.ops.approve")} — ${item.title}`}
-            className="btn btn-sm btn-filled gap-1.5"
-          >
-            {busy ? <Spinner className="h-4 w-4" /> : <CheckIcon className="h-4 w-4" />}
-            <span>{t("admin.ops.approve")}</span>
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => onRequestReject(item, note)}
-            aria-label={`${t("admin.ops.reject")} — ${item.title}`}
-            className="btn btn-sm btn-destructive gap-1.5"
-          >
-            <XIcon className="h-4 w-4" />
-            <span>{t("admin.ops.reject")}</span>
-          </button>
-        </div>
-      </div>
-    </article>
-  );
-});
-
-const UserInviteForm = memo(function UserInviteForm({
-  libraries,
-  selectedLibs,
-  emailConfigured,
-  lang,
-  onToggleLibrary,
-}: {
-  libraries: PlexLibrarySection[];
-  selectedLibs: Set<number>;
-  emailConfigured: boolean;
-  lang: "el" | "en";
-  onToggleLibrary: (id: number) => void;
-}) {
-  const { t } = useTranslation();
-  const [inviteIdentifier, setInviteIdentifier] = useState("");
-  const [inviteEmail, setInviteEmail] = useState("");
-  const [sendWelcome, setSendWelcome] = useState(true);
-  const [inviteLocale, setInviteLocale] = useState<"el" | "en">(lang);
-  const [inviteLocaleTouched, setInviteLocaleTouched] = useState(false);
-  const [inviting, setInviting] = useState(false);
-  const [inviteFeedback, setInviteFeedback] = useState<{
-    tone: "success" | "warn" | "error";
-    text: string;
-    diagnostic?: string;
-  } | null>(null);
-
-  useEffect(() => {
-    if (!inviteLocaleTouched) {
-      setInviteLocale(lang);
-    }
-  }, [lang, inviteLocaleTouched]);
-
-  const submitInvite = async (mode: "full" | "emailOnly") => {
-    const cleanId = inviteIdentifier.trim();
-    const cleanEmail = inviteEmail.trim();
-    if (mode === "full" && !cleanId) return;
-    const effectiveEmail = cleanEmail || (cleanId.includes("@") ? cleanId : "");
-    if (mode === "emailOnly" && !effectiveEmail) return;
-
-    setInviting(true);
-    setInviteFeedback(null);
-    try {
-      const res = await api.inviteUser({
-        identifier: cleanId,
-        email: cleanEmail || null,
-        library_section_ids: selectedLibs.size > 0 ? [...selectedLibs] : null,
-        send_plex_invite: mode === "full",
-        send_welcome_email: mode === "emailOnly" ? true : sendWelcome && emailConfigured,
-        locale: inviteLocale,
-      });
-
-      const target = res.resolved_username || res.resolved_email || cleanId;
-      if (mode === "emailOnly") {
-        setInviteFeedback({
-          tone: "success",
-          text: t("admin.invite.successEmailOnly", { email: res.resolved_email || effectiveEmail }),
-        });
-      } else if (res.email_sent && res.resolved_email) {
-        setInviteFeedback({
-          tone: "success",
-          text:
-            res.plex_status === "already_shared"
-              ? t("admin.invite.successAlreadyBoth", { email: res.resolved_email })
-              : t("admin.invite.successBoth", { email: res.resolved_email }),
-        });
-        setInviteIdentifier("");
-        setInviteEmail("");
-      } else if (res.email_reason === "missing_email") {
-        setInviteFeedback({
-          tone: "warn",
-          text: t("admin.invite.successPlexMissingEmail", { target }),
-        });
-      } else if (res.email_reason === "send_failed") {
-        setInviteFeedback({
-          tone: "warn",
-          text: t("admin.invite.successPlexEmailFailed", { target }),
-        });
-      } else {
-        setInviteFeedback({
-          tone: "success",
-          text: t("admin.invite.successPlexOnly", { target }),
-        });
-        setInviteIdentifier("");
-        setInviteEmail("");
-      }
-    } catch (err) {
-      const resolved = resolveAdminError(err, t, t("admin.invite.errorGeneric"));
-      setInviteFeedback({
-        tone: "error",
-        text: resolved.message,
-        diagnostic: resolved.diagnostic?.detail,
-      });
-    } finally {
-      setInviting(false);
-    }
-  };
-
-  return (
-    <section className="rounded-card bg-surface p-4 sm:p-5">
-      <h2 className="text-body font-semibold text-label">{t("admin.invite.title")}</h2>
-      <p className="mt-0.5 text-footnote text-label-2">{t("admin.invite.subtitle")}</p>
-
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          void submitInvite("full");
-        }}
-        className="mt-4 space-y-3"
-      >
-        <input
-          type="text"
-          value={inviteIdentifier}
-          onChange={(e) => setInviteIdentifier(e.target.value)}
-          placeholder={t("admin.invite.identifierPlaceholder")}
-          aria-label={t("admin.invite.identifierPlaceholder")}
-          className="field"
-        />
-        <input
-          type="email"
-          value={inviteEmail}
-          onChange={(e) => setInviteEmail(e.target.value)}
-          placeholder={t("admin.invite.emailPlaceholder")}
-          aria-label={t("admin.invite.emailPlaceholder")}
-          className="field"
-        />
-
-        {libraries.length > 0 && (
-          <div>
-            <p className="mb-2 text-footnote font-medium text-label-2">
-              {t("admin.invite.librariesLabel")}
-            </p>
-            <div className="flex flex-wrap gap-2">
-              {libraries.map((lib) => {
-                const active = selectedLibs.has(lib.id);
-                return (
-                  <button
-                    key={lib.id}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => onToggleLibrary(lib.id)}
-                    className="pill"
-                  >
-                    {lib.title}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {emailConfigured && (
-          <div className="space-y-2.5">
-            <label className="flex min-h-[44px] cursor-pointer items-center gap-2.5 py-2 text-subhead text-label-2">
-              <input
-                type="checkbox"
-                checked={sendWelcome}
-                onChange={(e) => setSendWelcome(e.target.checked)}
-                className="hit-44 h-4 w-4 shrink-0 accent-accent"
-              />
-              <span>{t("admin.invite.sendWelcomeToggle")}</span>
-            </label>
-
-            <div>
-              <p className="mb-2 text-footnote font-medium text-label-2">
-                {t("admin.invite.localeLabel")}
-              </p>
-              <div className="flex flex-wrap gap-2">
-                {(["el", "en"] as const).map((loc) => {
-                  const active = inviteLocale === loc;
-                  return (
-                    <button
-                      key={loc}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => {
-                        setInviteLocale(loc);
-                        setInviteLocaleTouched(true);
-                      }}
-                      className="pill"
-                    >
-                      {t(`admin.invite.localeOption.${loc}`)}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {inviteFeedback && (
-          <div
-            role={inviteFeedback.tone === "error" ? "alert" : "status"}
-            className={`rounded-[12px] px-3.5 py-2.5 text-footnote ${
-              inviteFeedback.tone === "success"
-                ? "bg-positive/[0.12] text-positive"
-                : inviteFeedback.tone === "warn"
-                  ? "bg-warning/[0.12] text-warning"
-                  : "bg-danger/[0.12] text-danger-text"
-            }`}
-          >
-            <p>{inviteFeedback.text}</p>
-            {inviteFeedback.diagnostic && (
-              <p className="mt-1.5 break-words font-mono text-caption text-label-2">
-                {t("requests.diagnosticLabel")}: {inviteFeedback.diagnostic}
-              </p>
-            )}
-          </div>
-        )}
-
-        <div className="flex flex-wrap items-center gap-2 pt-1">
-          <button
-            type="submit"
-            disabled={inviting || !inviteIdentifier.trim()}
-            className="btn btn-sm btn-filled gap-1.5"
-          >
-            {inviting ? (
-              <Spinner className="h-4 w-4" />
-            ) : (
-              <SendIcon className="h-4 w-4" />
-            )}
-            <span>
-              {inviting ? t("admin.invite.sendingBtn") : t("admin.invite.submitBtn")}
-            </span>
-          </button>
-
-          {emailConfigured &&
-            (inviteEmail.trim().includes("@") ||
-              inviteIdentifier.trim().includes("@")) && (
-              <button
-                type="button"
-                disabled={inviting}
-                onClick={() => void submitInvite("emailOnly")}
-                className="btn btn-sm btn-gray"
-              >
-                {t("admin.invite.emailOnlyBtn")}
-              </button>
-            )}
-        </div>
-      </form>
-    </section>
-  );
-});
-
-const UserRow = memo(function UserRow({
-  item,
-  lang,
-  updating,
-  onToggleCanRequest,
-}: {
-  item: AdminUser;
-  lang: "el" | "en";
-  updating: boolean;
-  onToggleCanRequest: (target: AdminUser, next: boolean) => void;
-}) {
-  const { t } = useTranslation();
-
-  return (
-    <li className="row flex-col items-stretch justify-between gap-3 py-3 sm:flex-row sm:items-center">
-      <div className="min-w-0 flex-1">
-        <p className="flex min-w-0 flex-wrap items-center gap-2 text-body text-label">
-          <span className="min-w-0 whitespace-normal break-words font-medium">{item.username}</span>
-          {item.role === "admin" && (
-            <span className="tag tag-orange">{t("account.owner")}</span>
-          )}
-        </p>
-        <p className="min-w-0 whitespace-normal break-words text-footnote text-label-2">
-          {t("admin.lastSeen")}: {formatDateOnly(item.last_seen_at, lang)}
-        </p>
-        <div className="mt-2 flex flex-wrap gap-1">
-          {(
-            [
-              { key: "tautulli", label: "Tautulli" },
-              { key: "pulsarr", label: "Pulsarr" },
-              { key: "plex_token", label: "Plex" },
-            ] as const
-          ).map(({ key, label }) => {
-            const isLinked = Boolean(item.linked[key]);
-            const linkedStatus = isLinked
-              ? t("admin.linkedState.linked")
-              : t("admin.linkedState.unlinked");
-            return (
-              <span
-                key={key}
-                title={`${label} — ${linkedStatus}`}
-                className={`tag px-2 ${isLinked ? "tag-green" : "tag-gray"}`}
-              >
-                {isLinked ? (
-                  <CheckIcon className="h-3 w-3 shrink-0 [stroke-width:2.6]" />
-                ) : (
-                  <XIcon className="h-3 w-3 shrink-0 opacity-70 [stroke-width:2.2]" />
-                )}
-                <span>{label}</span>
-                <span className="sr-only"> — {linkedStatus}</span>
-              </span>
-            );
-          })}
-        </div>
-      </div>
-
-      <div className="flex shrink-0 items-center gap-2.5">
-        <span className="text-footnote text-label-2">
-          {t("admin.ops.canRequestLabel")}
-        </span>
-        <Switch
-          checked={item.can_request}
-          disabled={updating || item.role === "admin"}
-          onChange={(next) => void onToggleCanRequest(item, next)}
-          label={`${t("admin.ops.canRequestLabel")} — ${item.username}`}
-        />
-      </div>
-    </li>
   );
 });

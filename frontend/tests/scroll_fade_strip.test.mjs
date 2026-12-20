@@ -62,16 +62,16 @@ test("Mobile horizontal pill strips use ScrollFadeStrip instead of raw overflow-
 });
 
 test("Admin stuck downloads use break-words and Greek approval placeholder is concise", () => {
-  const admin = readSrc("pages/Admin.tsx");
+  const downloadsTab = readSrc("pages/admin/DownloadsTab.tsx");
   assert.doesNotMatch(
-    admin,
+    downloadsTab,
     /break-all/,
-    "Admin.tsx stuck download errors must not use break-all",
+    "DownloadsTab.tsx stuck download errors must not use break-all",
   );
   assert.match(
-    admin,
+    downloadsTab,
     /break-words font-mono text-caption text-label-3/,
-    "Admin.tsx stuck download errors must use break-words",
+    "DownloadsTab.tsx stuck download errors must use break-words",
   );
 
   const i18n = readSrc("i18n.ts");

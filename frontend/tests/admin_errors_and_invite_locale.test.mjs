@@ -99,8 +99,10 @@ test("resolveConfirmationErrorText translates structured error_code in Greek and
 
 test("Admin.tsx has zero raw err.detail overrides and sends locale in inviteUser", () => {
   const adminSrc = fs.readFileSync(path.join(FRONTEND_ROOT, "src/pages/Admin.tsx"), "utf8");
+  const usersSrc = fs.readFileSync(path.join(FRONTEND_ROOT, "src/pages/admin/UsersTab.tsx"), "utf8");
   assert.doesNotMatch(adminSrc, /err\.detail/, "Admin.tsx must not surface raw err.detail");
-  assert.match(adminSrc, /locale:\s*inviteLocale/, "submitInvite must pass locale to api.inviteUser");
+  assert.doesNotMatch(usersSrc, /err\.detail/, "UsersTab.tsx must not surface raw err.detail");
+  assert.match(usersSrc, /locale:\s*inviteLocale/, "submitInvite must pass locale to api.inviteUser");
 });
 
 test("admin.invite.subtitle reflects bilingual welcome emails and locale keys exist in en & el", async () => {

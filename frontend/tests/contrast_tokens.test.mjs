@@ -94,7 +94,17 @@ test("label3, pill counts, and service status tags meet WCAG 2.1 AA (>= 4.5:1)",
 });
 
 test("pill counts and service status subtext do not apply compounding text opacity", () => {
-  const adminSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Admin.tsx"), "utf8");
+  const adminFiles = [
+    "src/pages/Admin.tsx",
+    "src/pages/admin/ApprovalsTab.tsx",
+    "src/pages/admin/DownloadsTab.tsx",
+    "src/pages/admin/StreamsTab.tsx",
+    "src/pages/admin/QuotasTab.tsx",
+    "src/pages/admin/UsersTab.tsx",
+    "src/pages/admin/MutationsTab.tsx",
+    "src/pages/admin/RequestsTab.tsx",
+    "src/pages/admin/IntegrationsTab.tsx",
+  ];
   const requestsSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Requests.tsx"), "utf8");
   const subtitlesSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Subtitles.tsx"), "utf8");
   const chatWidgetsSrc = fs.readFileSync(
@@ -102,7 +112,10 @@ test("pill counts and service status subtext do not apply compounding text opaci
     "utf8",
   );
 
-  assert.doesNotMatch(adminSrc, /tabular-nums\s+opacity-(?:60|75)/);
+  for (const rel of adminFiles) {
+    const src = fs.readFileSync(path.join(frontendDir, rel), "utf8");
+    assert.doesNotMatch(src, /tabular-nums\s+opacity-(?:60|75)/, `${rel} must not compound opacity`);
+  }
   assert.doesNotMatch(requestsSrc, /tabular-nums\s+opacity-(?:60|75)/);
   assert.doesNotMatch(subtitlesSrc, /tabular-nums\s+opacity-(?:60|75)/);
   assert.doesNotMatch(chatWidgetsSrc, /<span className="opacity-85">· \{label\}<\/span>/);

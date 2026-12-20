@@ -33,7 +33,7 @@ const {
 } = await server.ssrLoadModule("./src/utils/adminLocalization.ts");
 const { DeviceFramePlaceholder } = await server.ssrLoadModule("./src/pages/Guides.tsx");
 const { MockupFallback } = await server.ssrLoadModule("./src/components/PlexMockups.tsx");
-const { getAdminDownloadDisplay } = await server.ssrLoadModule("./src/pages/Admin.tsx");
+const { getAdminDownloadDisplay } = await server.ssrLoadModule("./src/pages/admin/downloadDisplay.ts");
 
 test.after(async () => {
   await server.close();
@@ -166,18 +166,28 @@ test("integration_maintenance mutation badge and title localize cleanly in EN an
 
 test("Admin.tsx uses useStuckCopy, resolveAdminError, resolveProbeError, and formatMutationTitle", () => {
   const adminSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Admin.tsx"), "utf8");
+  const downloadsSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/admin/DownloadsTab.tsx"), "utf8");
+  const integrationsSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/admin/IntegrationsTab.tsx"), "utf8");
+  const mutationsSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/admin/MutationsTab.tsx"), "utf8");
 
-  assert.match(adminSrc, /import\s+\{\s*useStuckCopy\s*\}\s+from\s+"\.\.\/components\/StuckNotice"/);
-  assert.match(adminSrc, /const\s+getStuckCopy\s*=\s*useStuckCopy\(\)/);
-  assert.match(adminSrc, /getStuckCopy\(item\.stuck_reason,\s*item\.stuck_message\)/);
+  assert.match(downloadsSrc, /import\s+\{\s*useStuckCopy\s*\}\s+from\s+"\.\.\/\.\.\/components\/StuckNotice"/);
+  assert.match(downloadsSrc, /const\s+getStuckCopy\s*=\s*useStuckCopy\(\)/);
+  assert.match(downloadsSrc, /getStuckCopy\(item\.stuck_reason,\s*item\.stuck_message\)/);
   assert.match(adminSrc, /resolveAdminError\(/);
-  assert.match(adminSrc, /resolveProbeError\(/);
-  assert.match(adminSrc, /formatMutationTitle\(item,\s*t\)/);
-  assert.equal(
-    adminSrc.includes("function errorMessage("),
-    false,
-    "Legacy raw-detail errorMessage helper must be removed from Admin.tsx",
-  );
+  assert.match(integrationsSrc, /resolveProbeError\(/);
+  assert.match(mutationsSrc, /formatMutationTitle\(item,\s*t\)/);
+  for (const [label, src] of [
+    ["Admin.tsx", adminSrc],
+    ["DownloadsTab.tsx", downloadsSrc],
+    ["IntegrationsTab.tsx", integrationsSrc],
+    ["MutationsTab.tsx", mutationsSrc],
+  ]) {
+    assert.equal(
+      src.includes("function errorMessage("),
+      false,
+      `Legacy raw-detail errorMessage helper must be removed from ${label}`,
+    );
+  }
 });
 
 test("DeviceFramePlaceholder and MockupFallback render localized aria-label in Greek and English", async () => {
@@ -317,11 +327,12 @@ test("getAdminDownloadDisplay formats active, idle, stuck, and missing-metadata 
 });
 
 test("Admin.tsx wires shared download helpers and guards empty download action footers", () => {
-  const adminSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Admin.tsx"), "utf8");
-  assert.match(adminSrc, /getActiveDownloadSpeed/);
-  assert.match(adminSrc, /humanEtaLabel/);
-  assert.match(adminSrc, /isIdleDownloadState/);
-  assert.match(adminSrc, /localizeDownloadState/);
-  assert.match(adminSrc, /const hasDownloadActions =\s*canBlocklistDownload\(item\) \|\| canResumeDownload\(item\);/);
-  assert.match(adminSrc, /\{hasDownloadActions && \(\s*<div className="mt-3 flex flex-col gap-2 border-t border-sep pt-3 sm:flex-row sm:flex-wrap">/);
+  const displaySrc = fs.readFileSync(path.join(frontendRoot, "src/pages/admin/downloadDisplay.ts"), "utf8");
+  const downloadsSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/admin/DownloadsTab.tsx"), "utf8");
+  assert.match(displaySrc, /getActiveDownloadSpeed/);
+  assert.match(displaySrc, /humanEtaLabel/);
+  assert.match(displaySrc, /isIdleDownloadState/);
+  assert.match(displaySrc, /localizeDownloadState/);
+  assert.match(downloadsSrc, /const hasDownloadActions =\s*canBlocklistDownload\(item\) \|\| canResumeDownload\(item\);/);
+  assert.match(downloadsSrc, /\{hasDownloadActions && \(\s*<div className="mt-3 flex flex-col gap-2 border-t border-sep pt-3 sm:flex-row sm:flex-wrap">/);
 });
