@@ -477,3 +477,51 @@ test("QuotaWatchlistWidget resolves on-server items to available and localizes r
   assert.match(elHtml, /Stuck On Server[\s\S]*?tag tag-wrap tag-amber[^>]*>Κόλλησε</);
   assert.doesNotMatch(elHtml, />watchlist<|>synced<|>unknown_future_token</);
 });
+
+test("MediaStatusWidget and DownloadsWidget render tag-blue Importing badge without pulsing dot in EN and EL", async () => {
+  const mediaWidget = {
+    kind: "media_status",
+    title: "Dune: Part Two",
+    year: 2024,
+    media_type: "movie",
+    on_server: false,
+    in_library: true,
+    downloading: {
+      status: "importing",
+      progress_percent: 100,
+      speed: "0 B/s",
+      eta: null,
+      stuck: false,
+    },
+  };
+  const downloadsWidget = {
+    kind: "downloads",
+    items: [
+      {
+        title: "Dune: Part Two",
+        progress_percent: 100,
+        speed: "0 B/s",
+        eta: null,
+        state: "importing",
+        stuck: false,
+      },
+    ],
+  };
+
+  const enMedia = await renderInLang("en", React.createElement(ChatWidgets, { widgets: [mediaWidget] }));
+  assert.match(enMedia, /class="tag tag-blue">Importing<\/span>/);
+  assert.ok(!enMedia.includes("dot-live"), "MediaStatusWidget must not show pulsing dot when importing");
+  assert.ok(enMedia.includes("Importing into library…"));
+  assert.ok(enMedia.includes("hub-progress-info"));
+
+  const elMedia = await renderInLang("el", React.createElement(ChatWidgets, { widgets: [mediaWidget] }));
+  assert.match(elMedia, /class="tag tag-blue">Εισαγωγή<\/span>/);
+  assert.ok(elMedia.includes("Εισαγωγή στη βιβλιοθήκη…"));
+
+  const enDownloads = await renderInLang("en", React.createElement(ChatWidgets, { widgets: [downloadsWidget] }));
+  assert.match(enDownloads, /Dune: Part Two[\s\S]*?tag shrink-0 tag-blue[^>]*>Importing</);
+  assert.ok(enDownloads.includes("hub-progress-info"));
+
+  const elDownloads = await renderInLang("el", React.createElement(ChatWidgets, { widgets: [downloadsWidget] }));
+  assert.match(elDownloads, /Dune: Part Two[\s\S]*?tag shrink-0 tag-blue[^>]*>Εισαγωγή</);
+});

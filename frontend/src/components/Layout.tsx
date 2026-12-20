@@ -31,6 +31,7 @@ import { Avatar } from "./Avatar";
 import { BookIcon, BookmarkIcon, ChatIcon, ShieldIcon, SubtitlesIcon } from "./Icons";
 import { SidebarSlotProvider } from "./SidebarSlot";
 import { SkipToContentLink } from "./SkipToContentLink";
+import { StatusBannerSlot, useActiveStatusBanner } from "./StatusBannerSlot";
 
 type Tab = {
   to: string;
@@ -42,6 +43,7 @@ type Tab = {
 export default function Layout({ children }: { children: ReactNode }) {
   const { t } = useTranslation();
   const { user, sessionExpired } = useAuth();
+  const hasStatusBanner = useActiveStatusBanner() !== null;
   const { owner_name: ownerName } = useAppConfig();
   useEffect(() => {
     setOwnerNameVariable(ownerName);
@@ -278,7 +280,11 @@ export default function Layout({ children }: { children: ReactNode }) {
         </div>
       </aside>
 
-      <div className="relative z-[1] flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <div
+        data-status-banner={hasStatusBanner ? "active" : undefined}
+        className="relative z-[1] flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+      >
+        <StatusBannerSlot />
         <main
           id="main-content"
           ref={mainRef}
