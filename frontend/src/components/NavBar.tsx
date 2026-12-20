@@ -76,10 +76,16 @@ export function NavBar({
     };
 
     measure();
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && barRef.current) {
+      resizeObserver = new ResizeObserver(onResize);
+      resizeObserver.observe(barRef.current);
+    }
     window.addEventListener("orientationchange", onResize);
     window.addEventListener("resize", onResize);
     return () => {
       if (rafId) cancelAnimationFrame(rafId);
+      resizeObserver?.disconnect();
       window.removeEventListener("orientationchange", onResize);
       window.removeEventListener("resize", onResize);
     };
@@ -113,7 +119,7 @@ export function NavBar({
       <header
         ref={barRef}
         data-scrolled={isScrolled}
-        className="nav-bar sticky top-0 z-30 shrink-0 pt-safe"
+        className="nav-bar sticky top-0 z-30 shrink-0 pt-nav-safe"
       >
         <div className="pt-2">
           <div

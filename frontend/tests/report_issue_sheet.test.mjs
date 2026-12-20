@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import test, { after, before, beforeEach, describe, it } from "node:test";
+import test from "node:test";
 import { fileURLToPath } from "node:url";
 import React from "react";
+import { I18nextProvider } from "react-i18next";
 import { createServer } from "vite";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -11,6 +12,7 @@ const frontendDir = path.resolve(__dirname, "..");
 
 const chatSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Chat.tsx"), "utf8");
 const sheetSrc = fs.readFileSync(path.join(frontendDir, "src/components/ReportIssueSheet.tsx"), "utf8");
+const baseSheetSrc = fs.readFileSync(path.join(frontendDir, "src/components/Sheet.tsx"), "utf8");
 const cardsSrc = fs.readFileSync(path.join(frontendDir, "src/components/ChatConfirmationCards.tsx"), "utf8");
 const apiSrc = fs.readFileSync(path.join(frontendDir, "src/api.ts"), "utf8");
 const i18nSrc = fs.readFileSync(path.join(frontendDir, "src/i18n.ts"), "utf8");
@@ -29,6 +31,7 @@ test("ReportIssueSheet uses Sheet, read-only preview, editable textarea, and dis
   assert.match(sheetSrc, /<textarea[\s\S]*value=\{summary\}/);
   assert.match(sheetSrc, /const canSubmit = trimmedSummary\.length > 0 && !submitting;/);
   assert.match(sheetSrc, /disabled=\{!canSubmit\}/);
+  assert.match(sheetSrc, /\},\s*\[open\]\);/, "setup useEffect must depend strictly on [open]");
 });
 
 test("api.ts exposes read-only escalationPreview and direct submitEscalation endpoints", () => {
@@ -57,410 +60,740 @@ test("bilingual i18n keys for ReportIssueSheet exist in both en and el", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Behavioral tests for ReportIssueSheet draft preservation & lifecycle
+// Runtime React 18 lifecycle & submission lock regression tests
 // ---------------------------------------------------------------------------
-const ReactInternals = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED;
-
-function depsChanged(prev, next) {
-  if (!prev || !next) return true;
-  if (prev.length !== next.length) return true;
-  for (let i = 0; i < prev.length; i++) {
-    if (!Object.is(prev[i], next[i])) return true;
-  }
-  return false;
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
 
-function renderComponent(Component, initialProps) {
-  const states = [];
-  const effects = [];
-  let cursor = 0;
-  let idSeq = 0;
-  let currentProps = initialProps;
-  let elementTree;
-  let pendingRerender = false;
-  let unmounted = false;
+function createStubDom() {
+  const windowListeners = new Map();
+  const rootEl = { id: "root", inert: false };
+  const mainEl = { id: "main-content", focused: false, focus() { this.focused = true; } };
+  let activeElement = null;
 
-  const scheduleRerender = () => {
-    if (unmounted || pendingRerender) return;
-    pendingRerender = true;
-    queueMicrotask(() => {
-      pendingRerender = false;
-      if (!unmounted) render();
-    });
-  };
+  class StubText {
+    constructor(text) {
+      this.nodeType = 3;
+      this.nodeValue = String(text);
+      this.parentNode = null;
+      this.ownerDocument = null;
+    }
+    get textContent() {
+      return this.nodeValue;
+    }
+    set textContent(v) {
+      this.nodeValue = String(v);
+    }
+  }
 
-  const dispatcher = {
-    useState(initial) {
-      const idx = cursor++;
-      if (!(idx in states)) {
-        states[idx] = typeof initial === "function" ? initial() : initial;
-      }
-      const setState = (next) => {
-        const value = typeof next === "function" ? next(states[idx]) : next;
-        if (!Object.is(value, states[idx])) {
-          states[idx] = value;
-          scheduleRerender();
-        }
+  class StubNode {
+    constructor(tag = "div") {
+      this.tagName = tag.toUpperCase();
+      this.nodeName = this.tagName;
+      this.nodeType = 1;
+      this.children = [];
+      this.childNodes = this.children;
+      this.parentNode = null;
+      this.ownerDocument = null;
+      this.isConnected = true;
+      this.attributes = new Map();
+      this.style = {
+        setProperty() {},
+        removeProperty() {},
       };
-      return [states[idx], setState];
-    },
-    useRef(initial) {
-      const idx = cursor++;
-      if (!(idx in states)) {
-        states[idx] = { current: initial };
+      this.disabled = false;
+      this.value = "";
+      this.defaultValue = "";
+    }
+    get firstChild() {
+      return this.children[0] ?? null;
+    }
+    get lastChild() {
+      return this.children[this.children.length - 1] ?? null;
+    }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.children.indexOf(this);
+      return idx >= 0 ? (this.parentNode.children[idx + 1] ?? null) : null;
+    }
+    get textContent() {
+      return this.children.map((c) => c.textContent ?? "").join("");
+    }
+    set textContent(v) {
+      this.children.length = 0;
+      if (v !== "" && v != null) {
+        const t = new StubText(v);
+        t.parentNode = this;
+        t.ownerDocument = this.ownerDocument;
+        this.children.push(t);
       }
-      return states[idx];
-    },
-    useCallback(fn, deps) {
-      const idx = cursor++;
-      const prev = states[idx];
-      if (!prev || depsChanged(prev.deps, deps)) {
-        states[idx] = { fn, deps };
+    }
+    setAttribute(name, value) {
+      this.attributes.set(name, String(value));
+      if (name === "disabled") this.disabled = true;
+    }
+    removeAttribute(name) {
+      this.attributes.delete(name);
+      if (name === "disabled") this.disabled = false;
+    }
+    getAttribute(name) {
+      return this.attributes.has(name) ? this.attributes.get(name) : null;
+    }
+    hasAttribute(name) {
+      return this.attributes.has(name);
+    }
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    }
+    insertBefore(child, before) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      const idx = before ? this.children.indexOf(before) : -1;
+      if (idx === -1) {
+        this.children.push(child);
+      } else {
+        this.children.splice(idx, 0, child);
       }
-      return states[idx].fn;
+      return child;
+    }
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx !== -1) this.children.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    }
+    contains(target) {
+      if (!target) return false;
+      if (target === this) return true;
+      return this.children.some((c) => c.contains?.(target));
+    }
+    focus() {
+      activeElement = this;
+    }
+    blur() {
+      if (activeElement === this) activeElement = null;
+    }
+    getClientRects() {
+      return [{ width: 40, height: 40 }];
+    }
+    querySelectorAll() {
+      return [];
+    }
+    addEventListener() {}
+    removeEventListener() {}
+  }
+
+  const stubWindow = {
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
     },
-    useMemo(factory, deps) {
-      const idx = cursor++;
-      const prev = states[idx];
-      if (!prev || depsChanged(prev.deps, deps)) {
-        states[idx] = { value: factory(), deps };
+    removeEventListener(type, fn) {
+      windowListeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(event) {
+      for (const fn of [...(windowListeners.get(event.type) ?? [])]) {
+        fn(event);
       }
-      return states[idx].value;
+      return true;
     },
-    useEffect(create, deps) {
-      const idx = cursor++;
-      effects.push({ idx, create, deps });
+    matchMedia() {
+      return { matches: false, addEventListener() {}, removeEventListener() {} };
     },
-    useId() {
-      const idx = cursor++;
-      if (!(idx in states)) {
-        states[idx] = `:r${idSeq++}:`;
-      }
-      return states[idx];
+    requestAnimationFrame(cb) {
+      return setTimeout(cb, 0);
     },
-    useContext(context) {
-      return context?._currentValue;
+    cancelAnimationFrame(id) {
+      clearTimeout(id);
     },
-    useSyncExternalStore(_subscribe, getSnapshot) {
-      return getSnapshot();
-    },
+    setTimeout,
+    clearTimeout,
+    HTMLElement: StubNode,
+    HTMLIFrameElement: class extends StubNode {},
   };
 
-  const effectSlots = new Map();
+  const body = new StubNode("body");
+  const stubDocument = {
+    nodeType: 9,
+    documentElement: { lang: "en" },
+    createElement(tag) {
+      const node = new StubNode(tag);
+      node.ownerDocument = stubDocument;
+      return node;
+    },
+    createElementNS(_ns, tag) {
+      const node = new StubNode(tag);
+      node.ownerDocument = stubDocument;
+      return node;
+    },
+    createTextNode(text) {
+      const node = new StubText(text);
+      node.ownerDocument = stubDocument;
+      return node;
+    },
+    getElementById(id) {
+      if (id === "root") return rootEl;
+      if (id === "main-content") return mainEl;
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+    get activeElement() {
+      return activeElement;
+    },
+    set activeElement(val) {
+      activeElement = val;
+    },
+    body,
+    defaultView: stubWindow,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  body.ownerDocument = stubDocument;
 
-  function render() {
-    cursor = 0;
-    effects.length = 0;
-    const prevDispatcher = ReactInternals.ReactCurrentDispatcher.current;
-    ReactInternals.ReactCurrentDispatcher.current = dispatcher;
-    try {
-      elementTree = Component(currentProps);
-    } finally {
-      ReactInternals.ReactCurrentDispatcher.current = prevDispatcher;
-    }
+  return { StubNode, stubWindow, stubDocument };
+}
 
-    for (const eff of effects) {
-      const prev = effectSlots.get(eff.idx);
-      if (!prev || depsChanged(prev.deps, eff.deps)) {
-        if (prev?.cleanup) prev.cleanup();
-        const cleanup = eff.create();
-        effectSlots.set(eff.idx, {
-          deps: eff.deps,
-          cleanup: typeof cleanup === "function" ? cleanup : undefined,
+function findAll(node, predicate, out = []) {
+  if (!node || node.nodeType !== 1) return out;
+  if (predicate(node)) out.push(node);
+  for (const child of node.children ?? []) {
+    findAll(child, predicate, out);
+  }
+  return out;
+}
+
+function getReactProps(node) {
+  const key = Object.keys(node).find((k) => k.startsWith("__reactProps$"));
+  return key ? node[key] : {};
+}
+
+async function withStubDom(fn) {
+  const dom = createStubDom();
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLIFrameElement: globalThis.HTMLIFrameElement,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+  };
+  globalThis.window = dom.stubWindow;
+  globalThis.document = dom.stubDocument;
+  globalThis.HTMLElement = dom.StubNode;
+  globalThis.HTMLIFrameElement = dom.stubWindow.HTMLIFrameElement;
+  globalThis.requestAnimationFrame = dom.stubWindow.requestAnimationFrame;
+  globalThis.cancelAnimationFrame = dom.stubWindow.cancelAnimationFrame;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  try {
+    await fn(dom);
+  } finally {
+    globalThis.window = prev.window;
+    globalThis.document = prev.document;
+    globalThis.HTMLElement = prev.HTMLElement;
+    globalThis.HTMLIFrameElement = prev.HTMLIFrameElement;
+    globalThis.requestAnimationFrame = prev.requestAnimationFrame;
+    globalThis.cancelAnimationFrame = prev.cancelAnimationFrame;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prev.IS_REACT_ACT_ENVIRONMENT;
+  }
+}
+
+const server = await createServer({
+  server: { middlewareMode: true, hmr: false },
+  appType: "custom",
+  logLevel: "silent",
+});
+
+test.after(async () => {
+  await server.close();
+});
+
+async function loadModules() {
+  const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
+  const apiMod = await server.ssrLoadModule("./src/api.ts");
+  const sheetMod = await server.ssrLoadModule("./src/components/ReportIssueSheet.tsx");
+  const { createRoot } = await import("react-dom/client");
+  await i18nMod.default.changeLanguage("en");
+  return {
+    i18n: i18nMod.default,
+    api: apiMod.api,
+    ApiError: apiMod.ApiError,
+    ReportIssueSheet: sheetMod.default,
+    createRoot,
+  };
+}
+
+function makeSession(title, player, extra = {}) {
+  return {
+    session_key: "sess-1",
+    title,
+    player,
+    state: "playing",
+    ...extra,
+  };
+}
+
+test("ReportIssueSheet preserves draft, preview, and single escalationPreview call across fallbackSession and initialSummary updates while open", async () => {
+  const { i18n, api, ReportIssueSheet, createRoot } = await loadModules();
+  const { act } = React;
+  const origPreview = api.escalationPreview;
+  const origSubmit = api.submitEscalation;
+
+  try {
+    await withStubDom(async (dom) => {
+      const previewCalls = [];
+      api.escalationPreview = (signal) => {
+        const d = createDeferred();
+        previewCalls.push({ signal, deferred: d });
+        return d.promise;
+      };
+      api.submitEscalation = async () => ({ ok: true, message: "sent", conversation_id: 1 });
+
+      const container = dom.stubDocument.createElement("div");
+      const root = createRoot(container);
+
+      const baseProps = {
+        open: true,
+        onClose: () => {},
+        onSubmitted: () => {},
+        username: "alex",
+        ownerName: "Owner",
+        discordConfigured: true,
+        conversationId: 42,
+        initialSummary: "Initial auto summary",
+        fallbackSession: makeSession("Dune", "Apple TV"),
+      };
+
+      const renderSheet = async (overrides = {}) => {
+        await act(async () => {
+          root.render(
+            React.createElement(
+              I18nextProvider,
+              { i18n },
+              React.createElement(ReportIssueSheet, { ...baseProps, ...overrides }),
+            ),
+          );
         });
-      }
-    }
-  }
+      };
 
-  render();
+      await renderSheet();
+      assert.equal(previewCalls.length, 1, "opening sheet must call escalationPreview once");
+      assert.equal(previewCalls[0].signal.aborted, false);
 
-  return {
-    get tree() {
-      return elementTree;
-    },
-    rerender(nextProps) {
-      currentProps = nextProps;
-      render();
-    },
-    unmount() {
-      unmounted = true;
-      for (const slot of effectSlots.values()) {
-        if (slot.cleanup) slot.cleanup();
-      }
-      effectSlots.clear();
-    },
-  };
-}
-
-function findElement(node, predicate) {
-  if (!node || typeof node !== "object") return null;
-  if (Array.isArray(node)) {
-    for (const child of node) {
-      const found = findElement(child, predicate);
-      if (found) return found;
-    }
-    return null;
-  }
-  if (predicate(node)) return node;
-  if (node.props) {
-    if (node.props.footer) {
-      const foundFooter = findElement(node.props.footer, predicate);
-      if (foundFooter) return foundFooter;
-    }
-    if (node.props.children) {
-      return findElement(node.props.children, predicate);
-    }
-  }
-  return null;
-}
-
-function collectText(node) {
-  if (node == null || typeof node === "boolean") return "";
-  if (typeof node === "string" || typeof node === "number") return String(node);
-  if (Array.isArray(node)) return node.map(collectText).join(" ");
-  if (typeof node === "object" && node.props) {
-    return [collectText(node.props.children), collectText(node.props.footer)].filter(Boolean).join(" ");
-  }
-  return "";
-}
-
-const flushMicrotasks = async (rounds = 8) => {
-  for (let i = 0; i < rounds; i++) {
-    await new Promise((r) => queueMicrotask(r));
-  }
-};
-
-function jsonResponse(body, status = 200) {
-  return {
-    ok: status >= 200 && status < 300,
-    status,
-    statusText: status === 200 ? "OK" : "Error",
-    async json() {
-      return body;
-    },
-  };
-}
-
-describe("ReportIssueSheet behavioral tests", () => {
-  let server;
-  let ReportIssueSheet;
-  let apiMod;
-  let origFetch;
-
-  before(async () => {
-    origFetch = globalThis.fetch;
-    globalThis.window = globalThis;
-    globalThis.document = globalThis.document ?? {
-      hidden: false,
-      visibilityState: "visible",
-      documentElement: { lang: "en" },
-      addEventListener() {},
-      removeEventListener() {},
-    };
-    server = await createServer({
-      root: frontendDir,
-      server: { middlewareMode: true, hmr: false },
-      appType: "custom",
-      logLevel: "error",
-    });
-    apiMod = await server.ssrLoadModule("./src/api.ts");
-    const sheetMod = await server.ssrLoadModule("./src/components/ReportIssueSheet.tsx");
-    ReportIssueSheet = sheetMod.default;
-  });
-
-  beforeEach(() => {
-    apiMod.clearApiCache();
-  });
-
-  after(async () => {
-    globalThis.fetch = origFetch;
-    await server?.close();
-  });
-
-  const baseProps = (overrides = {}) => ({
-    open: true,
-    onClose: () => {},
-    onSubmitted: () => {},
-    username: "alex",
-    ownerName: "Thanos",
-    discordConfigured: true,
-    conversationId: 12,
-    initialSummary: "Initial summary",
-    fallbackSession: {
-      session_key: "s1",
-      title: "Dune: Part Two",
-      player: "Apple TV",
-      state: "playing",
-      is_transcoding: false,
-    },
-    ...overrides,
-  });
-
-  it("preserves typed summary and avoids re-fetching preview when fallbackSession or initialSummary updates while open", async () => {
-    let previewCalls = 0;
-    globalThis.fetch = async (url) => {
-      if (url.endsWith("/chat/escalation-preview")) {
-        previewCalls += 1;
-        return jsonResponse({
+      // Resolve initial preview
+      await act(async () => {
+        previewCalls[0].deferred.resolve({
+          severity: "warning",
           session_count: 1,
-          active_stream: { title: "Dune: Part Two", player: "Apple TV" },
+          active_stream: { title: "Dune", player: "Apple TV", is_transcoding: true },
         });
-      }
-      return jsonResponse({ ok: true });
-    };
+      });
 
-    const view = renderComponent(ReportIssueSheet, baseProps());
-    await flushMicrotasks();
+      const getTextarea = () => findAll(dom.stubDocument.body, (n) => n.tagName === "TEXTAREA")[0];
+      assert.equal(getReactProps(getTextarea()).value, "Initial auto summary");
+      assert.ok(dom.stubDocument.body.textContent.includes("Dune · Apple TV"));
 
-    assert.equal(previewCalls, 1, "opening the sheet should fetch escalation preview once");
-    let textarea = findElement(view.tree, (el) => el.type === "textarea");
-    assert.ok(textarea, "ReportIssueSheet must render a textarea");
-    assert.equal(textarea.props.value, "Initial summary");
-
-    // User types a detailed issue draft
-    textarea.props.onChange({ target: { value: "Playback buffers every 30 seconds in 4K" } });
-    await flushMicrotasks();
-
-    textarea = findElement(view.tree, (el) => el.type === "textarea");
-    assert.equal(textarea.props.value, "Playback buffers every 30 seconds in 4K");
-
-    // Simulate 12-second background telemetry poll replacing activeSession with a new object reference
-    view.rerender(
-      baseProps({
-        initialSummary: "Different summary prop",
-        fallbackSession: {
-          session_key: "s1",
-          title: "Dune: Part Two",
-          player: "Apple TV",
-          state: "buffering",
-          is_transcoding: true,
-        },
-      }),
-    );
-    await flushMicrotasks();
-
-    textarea = findElement(view.tree, (el) => el.type === "textarea");
-    assert.equal(
-      textarea.props.value,
-      "Playback buffers every 30 seconds in 4K",
-      "typed draft must remain intact across fallbackSession and initialSummary updates while open",
-    );
-    assert.equal(
-      previewCalls,
-      1,
-      "fallbackSession updates while open must not re-fetch escalation preview",
-    );
-
-    view.unmount();
-  });
-
-  it("reads the latest fallbackSessionRef in the preview catch fallback without clearing user input", async () => {
-    let resolvePreview;
-    globalThis.fetch = (url) => {
-      if (url.endsWith("/chat/escalation-preview")) {
-        return new Promise((resolve) => {
-          resolvePreview = resolve;
+      // User types a custom draft
+      await act(async () => {
+        getReactProps(getTextarea()).onChange({
+          target: { value: "Video buffers every 10 seconds on 4K HDR" },
         });
-      }
-      return Promise.resolve(jsonResponse({ ok: true }));
-    };
+      });
+      assert.equal(
+        getReactProps(getTextarea()).value,
+        "Video buffers every 10 seconds on 4K HDR",
+      );
 
-    const view = renderComponent(
-      ReportIssueSheet,
-      baseProps({
+      // Simulate multiple 12s telemetry polls creating new fallbackSession objects and updating initialSummary
+      await renderSheet({
+        fallbackSession: makeSession("Dune", "Apple TV", { progress_percent: 35 }),
+        initialSummary: "Updated auto summary 1",
+      });
+      await renderSheet({
+        fallbackSession: makeSession("Dune", "Apple TV", { progress_percent: 42 }),
+        initialSummary: "Updated auto summary 2",
+      });
+
+      assert.equal(previewCalls.length, 1, "prop updates while open must not re-fire escalationPreview");
+      assert.equal(previewCalls[0].signal.aborted, false, "in-flight/completed preview must not abort");
+      assert.equal(
+        getReactProps(getTextarea()).value,
+        "Video buffers every 10 seconds on 4K HDR",
+        "typed draft must survive fallbackSession and initialSummary prop updates",
+      );
+      assert.ok(
+        !dom.stubDocument.body.textContent.includes(i18n.t("triage.reportDiagnosticsLoading")),
+        "diagnostics loading state must not flash on prop updates",
+      );
+      assert.ok(dom.stubDocument.body.textContent.includes("Dune · Apple TV"));
+
+      // Closing and reopening seeds fresh initialSummary and triggers a fresh preview
+      await renderSheet({
+        open: false,
+        initialSummary: "Fresh issue summary",
+      });
+      await renderSheet({
+        open: true,
+        initialSummary: "Fresh issue summary",
+      });
+
+      assert.equal(previewCalls.length, 2, "reopening sheet must trigger a fresh escalationPreview");
+      assert.equal(
+        getReactProps(getTextarea()).value,
+        "Fresh issue summary",
+        "reopening sheet must seed summary from latest initialSummary",
+      );
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  } finally {
+    api.escalationPreview = origPreview;
+    api.submitEscalation = origSubmit;
+  }
+});
+
+test("ReportIssueSheet reads latest fallbackSession via ref when escalationPreview fails without clearing draft", async () => {
+  const { i18n, api, ReportIssueSheet, createRoot } = await loadModules();
+  const { act } = React;
+  const origPreview = api.escalationPreview;
+
+  try {
+    await withStubDom(async (dom) => {
+      const previewDeferred = createDeferred();
+      let previewCount = 0;
+      api.escalationPreview = () => {
+        previewCount += 1;
+        return previewDeferred.promise;
+      };
+
+      const container = dom.stubDocument.createElement("div");
+      const root = createRoot(container);
+
+      const baseProps = {
+        open: true,
+        onClose: () => {},
+        onSubmitted: () => {},
+        username: "alex",
+        ownerName: "Owner",
+        discordConfigured: false,
+        conversationId: null,
         initialSummary: "",
-        fallbackSession: {
-          session_key: "s1",
-          title: "Old Movie",
-          player: "Chrome",
-          state: "playing",
-          is_transcoding: false,
-        },
-      }),
-    );
-    await flushMicrotasks();
+        fallbackSession: makeSession("Old Stream", "Old Player"),
+      };
 
-    // User types while escalationPreview is still in flight
-    let textarea = findElement(view.tree, (el) => el.type === "textarea");
-    textarea.props.onChange({ target: { value: "Audio is out of sync" } });
-    await flushMicrotasks();
-
-    // Background telemetry updates fallbackSession before escalationPreview fails
-    view.rerender(
-      baseProps({
-        initialSummary: "",
-        fallbackSession: {
-          session_key: "s2",
-          title: "Updated Show",
-          player: "Shield TV",
-          state: "playing",
-          is_transcoding: false,
-        },
-      }),
-    );
-    await flushMicrotasks();
-
-    // Now fail escalationPreview
-    resolvePreview(jsonResponse({ detail: "upstream down" }, 502));
-    await flushMicrotasks();
-
-    textarea = findElement(view.tree, (el) => el.type === "textarea");
-    assert.equal(
-      textarea.props.value,
-      "Audio is out of sync",
-      "preview failure fallback must not wipe user input",
-    );
-    const text = collectText(view.tree);
-    assert.match(
-      text,
-      /Updated Show · Shield TV/,
-      "preview failure fallback must use the latest fallbackSessionRef value",
-    );
-
-    view.unmount();
-  });
-
-  it("aborts in-flight preview on close and resets summary to latest initialSummary on reopen", async () => {
-    const signals = [];
-    const resolvers = [];
-    globalThis.fetch = (url, init) => {
-      if (url.endsWith("/chat/escalation-preview")) {
-        signals.push(init?.signal);
-        return new Promise((resolve) => {
-          resolvers.push(resolve);
+      const renderSheet = async (overrides = {}) => {
+        await act(async () => {
+          root.render(
+            React.createElement(
+              I18nextProvider,
+              { i18n },
+              React.createElement(ReportIssueSheet, { ...baseProps, ...overrides }),
+            ),
+          );
         });
-      }
-      return Promise.resolve(jsonResponse({ ok: true }));
-    };
+      };
 
-    const view = renderComponent(ReportIssueSheet, baseProps({ initialSummary: "First draft" }));
-    await flushMicrotasks();
-    assert.equal(signals.length, 1);
-    assert.equal(signals[0]?.aborted, false);
+      await renderSheet();
+      const getTextarea = () => findAll(dom.stubDocument.body, (n) => n.tagName === "TEXTAREA")[0];
 
-    // User edits draft, then closes the sheet before preview resolves
-    let textarea = findElement(view.tree, (el) => el.type === "textarea");
-    textarea.props.onChange({ target: { value: "Unsaved edit" } });
-    await flushMicrotasks();
+      // User starts typing while preview is still pending
+      await act(async () => {
+        getReactProps(getTextarea()).onChange({ target: { value: "Audio out of sync" } });
+      });
 
-    view.rerender(baseProps({ open: false, initialSummary: "First draft" }));
-    await flushMicrotasks();
-    assert.equal(signals[0]?.aborted, true, "closing sheet must abort in-flight preview request");
+      // Telemetry poll updates fallbackSession before preview rejects
+      await renderSheet({
+        fallbackSession: makeSession("Severance S02E01", "LG WebOS"),
+      });
+      assert.equal(previewCount, 1, "fallbackSession update must not re-fire escalationPreview");
 
-    // Reopen with a new initialSummary
-    view.rerender(baseProps({ open: true, initialSummary: "Fresh prompt" }));
-    await flushMicrotasks();
-    assert.equal(signals.length, 2, "reopening sheet must trigger a fresh preview request");
+      // Preview now fails -> catch handler should read latest fallbackSessionRef.current
+      await act(async () => {
+        previewDeferred.reject(new Error("timeout"));
+      });
 
-    textarea = findElement(view.tree, (el) => el.type === "textarea");
-    assert.equal(
-      textarea.props.value,
-      "Fresh prompt",
-      "reopening sheet must reset summary to the latest initialSummary",
-    );
+      assert.equal(
+        getReactProps(getTextarea()).value,
+        "Audio out of sync",
+        "draft must remain intact when preview falls back",
+      );
+      assert.ok(
+        dom.stubDocument.body.textContent.includes("Severance S02E01 · LG WebOS"),
+        "failed preview must fall back to latest fallbackSession title and player",
+      );
 
-    resolvers[1](jsonResponse({ session_count: 0, active_stream: null }));
-    await flushMicrotasks();
-    view.unmount();
-  });
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  } finally {
+    api.escalationPreview = origPreview;
+  }
+});
+
+test("ReportIssueSheet locks submission, textarea, and close controls across mid-flight fallbackSession polls and rapid clicks", async () => {
+  const { i18n, api, ApiError, ReportIssueSheet, createRoot } = await loadModules();
+  const { act } = React;
+  const origPreview = api.escalationPreview;
+  const origSubmit = api.submitEscalation;
+
+  try {
+    await withStubDom(async (dom) => {
+      api.escalationPreview = async () => ({
+        severity: "ok",
+        session_count: 1,
+        active_stream: { title: "Andor", player: "Chrome", is_transcoding: false },
+      });
+
+      const submitCalls = [];
+      api.submitEscalation = (summary, conversationId) => {
+        const d = createDeferred();
+        submitCalls.push({ summary, conversationId, deferred: d });
+        return d.promise;
+      };
+
+      let closeCount = 0;
+      const submittedResults = [];
+      const container = dom.stubDocument.createElement("div");
+      const root = createRoot(container);
+
+      const baseProps = {
+        open: true,
+        onClose: () => {
+          closeCount += 1;
+        },
+        onSubmitted: (res) => {
+          submittedResults.push(res);
+        },
+        username: "alex",
+        ownerName: "Owner",
+        discordConfigured: true,
+        conversationId: 7,
+        initialSummary: "Subtitles missing on episode 3",
+        fallbackSession: makeSession("Andor", "Chrome"),
+      };
+
+      const renderSheet = async (overrides = {}) => {
+        await act(async () => {
+          root.render(
+            React.createElement(
+              I18nextProvider,
+              { i18n },
+              React.createElement(ReportIssueSheet, { ...baseProps, ...overrides }),
+            ),
+          );
+        });
+      };
+
+      await renderSheet();
+
+      const getButtons = () => findAll(dom.stubDocument.body, (n) => n.tagName === "BUTTON");
+      const getTextarea = () => findAll(dom.stubDocument.body, (n) => n.tagName === "TEXTAREA")[0];
+      const getSubmitButton = () =>
+        getButtons().find((b) =>
+          b.textContent.includes(i18n.t("triage.discordSendBtn", { owner: "Owner" })) ||
+          b.textContent.includes(i18n.t("triage.discordSendingBtn", { owner: "Owner" })),
+        );
+      const getCancelButton = () =>
+        getButtons().find((b) => b.textContent.includes(i18n.t("common.cancel")));
+      const getCloseIconButton = () =>
+        getButtons().find((b) => b.getAttribute("aria-label") === i18n.t("common.close"));
+
+      // Trigger rapid double-click before state even settles
+      await act(async () => {
+        const submitBtn = getSubmitButton();
+        getReactProps(submitBtn).onClick();
+        getReactProps(submitBtn).onClick();
+      });
+
+      assert.equal(submitCalls.length, 1, "rapid double-click must only fire one submitEscalation");
+      assert.equal(getReactProps(getSubmitButton()).disabled, true, "submit button must be disabled while submitting");
+      assert.equal(getReactProps(getTextarea()).disabled, true, "textarea must be disabled while submitting");
+      assert.equal(getReactProps(getCancelButton()).disabled, true, "cancel button must be disabled while submitting");
+      assert.equal(getReactProps(getCloseIconButton()).disabled, true, "close button must be disabled while submitting");
+
+      // Simulate telemetry poll arriving mid-request with a new fallbackSession reference
+      await renderSheet({
+        fallbackSession: makeSession("Andor", "Chrome", { progress_percent: 55 }),
+      });
+
+      // Controls must remain locked and Escape/close must be blocked
+      assert.equal(getReactProps(getSubmitButton()).disabled, true, "submit button must stay disabled after mid-flight poll");
+      assert.equal(getReactProps(getTextarea()).disabled, true, "textarea must stay disabled after mid-flight poll");
+      assert.equal(getReactProps(getCancelButton()).disabled, true, "cancel button must stay disabled after mid-flight poll");
+      assert.equal(getReactProps(getCloseIconButton()).disabled, true, "close button must stay disabled after mid-flight poll");
+
+      await act(async () => {
+        getReactProps(getCancelButton()).onClick();
+        getReactProps(getCloseIconButton()).onClick();
+        getReactProps(getSubmitButton()).onClick();
+      });
+      assert.equal(closeCount, 0, "close must remain blocked while submitEscalation is in flight");
+      assert.equal(submitCalls.length, 1, "extra submit click after poll must not send duplicate escalation");
+
+      // Reject first request -> error renders, controls unlock, error persists across another poll
+      await act(async () => {
+        submitCalls[0].deferred.reject(new ApiError(502, "Webhook unavailable"));
+      });
+
+      assert.equal(getReactProps(getSubmitButton()).disabled, false, "submit button unlocks after rejection");
+      assert.equal(getReactProps(getTextarea()).disabled, false, "textarea unlocks after rejection");
+      assert.ok(dom.stubDocument.body.textContent.includes("Webhook unavailable"));
+
+      await renderSheet({
+        fallbackSession: makeSession("Andor", "Chrome", { progress_percent: 60 }),
+      });
+      assert.ok(
+        dom.stubDocument.body.textContent.includes("Webhook unavailable"),
+        "error message must not be cleared by subsequent fallbackSession polls",
+      );
+
+      // Retry submission and resolve cleanly
+      await act(async () => {
+        getReactProps(getSubmitButton()).onClick();
+      });
+      assert.equal(submitCalls.length, 2);
+      await act(async () => {
+        submitCalls[1].deferred.resolve({ ok: true, message: "Reported", conversation_id: 7 });
+      });
+      assert.equal(submittedResults.length, 1);
+      assert.equal(submittedResults[0].ok, true);
+      assert.equal(getReactProps(getSubmitButton()).disabled, false);
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  } finally {
+    api.escalationPreview = origPreview;
+    api.submitEscalation = origSubmit;
+  }
+});
+
+
+test("ReportIssueSheet stacks mobile footer buttons with btn-wrap and shrink-0 icons", () => {
+  assert.match(sheetSrc, /flex flex-col-reverse gap-2 sm:flex-row sm:items-stretch/);
+  assert.match(sheetSrc, /btn btn-gray btn-wrap w-full sm:w-auto/);
+  assert.match(sheetSrc, /btn btn-filled btn-wrap w-full sm:min-w-0 sm:flex-1/);
+  assert.doesNotMatch(sheetSrc, /\bbtn-md\b/);
+  assert.match(sheetSrc, /<Spinner className="h-\[18px\] w-\[18px\] shrink-0" \/>/);
+  assert.match(sheetSrc, /<DiscordIcon className="h-\[18px\] w-\[18px\] shrink-0" \/>/);
+  assert.match(sheetSrc, /<SendIcon className="h-\[18px\] w-\[18px\] shrink-0" \/>/);
+});
+
+test("Sheet exposes draggable header slot with 44px fallback grabber and wraps custom headers", () => {
+  assert.match(baseSheetSrc, /header\?: ReactNode;/);
+  assert.match(
+    baseSheetSrc,
+    /onPointerDown=\{onPointerDown\}[\s\S]*?\{header \?[\s\S]*?\{header\}/,
+    "Sheet must render custom header inside the pointer-drag container",
+  );
+  assert.match(
+    baseSheetSrc,
+    /min-h-\[44px\][\s\S]*?sm:hidden/,
+    "Sheet must provide a 44px minimum touch hit area around the mobile grabber when no header is rendered",
+  );
+  assert.match(
+    sheetSrc,
+    /<Sheet[\s\S]*?header=\{[\s\S]*?<h2 id=\{titleId\}/,
+    "ReportIssueSheet must pass its custom header through Sheet's header prop",
+  );
+  assert.match(
+    baseSheetSrc,
+    /export function ConfirmSheet[\s\S]*?<Sheet[\s\S]*?header=\{[\s\S]*?<h2 id=\{titleId\}/,
+    "ConfirmSheet must pass its title block through Sheet's header prop",
+  );
+});
+
+test("ReportIssueSheet aborts in-flight escalationPreview on close and seeds latest initialSummary on reopen", async () => {
+  const { i18n, api, ReportIssueSheet, createRoot } = await loadModules();
+  const { act } = React;
+  const origPreview = api.escalationPreview;
+
+  try {
+    await withStubDom(async (dom) => {
+      const previewCalls = [];
+      api.escalationPreview = (signal) => {
+        const d = createDeferred();
+        previewCalls.push({ signal, deferred: d });
+        return d.promise;
+      };
+
+      const container = dom.stubDocument.createElement("div");
+      const root = createRoot(container);
+
+      const baseProps = {
+        open: true,
+        onClose: () => {},
+        onSubmitted: () => {},
+        username: "alex",
+        ownerName: "Owner",
+        discordConfigured: true,
+        conversationId: 12,
+        initialSummary: "First draft",
+        fallbackSession: makeSession("Dune", "Apple TV"),
+      };
+
+      const renderSheet = async (overrides = {}) => {
+        await act(async () => {
+          root.render(
+            React.createElement(
+              I18nextProvider,
+              { i18n },
+              React.createElement(ReportIssueSheet, { ...baseProps, ...overrides }),
+            ),
+          );
+        });
+      };
+
+      await renderSheet();
+      assert.equal(previewCalls.length, 1);
+      assert.equal(previewCalls[0].signal.aborted, false);
+
+      const getTextarea = () => findAll(dom.stubDocument.body, (n) => n.tagName === "TEXTAREA")[0];
+      await act(async () => {
+        getReactProps(getTextarea()).onChange({ target: { value: "Unsaved edit" } });
+      });
+
+      // Closing while preview is still pending must abort the request
+      await renderSheet({ open: false });
+      assert.equal(
+        previewCalls[0].signal.aborted,
+        true,
+        "closing sheet must abort in-flight preview request",
+      );
+
+      // Reopening seeds the latest initialSummary and starts a fresh preview request
+      await renderSheet({ open: true, initialSummary: "Fresh prompt" });
+      assert.equal(previewCalls.length, 2, "reopening sheet must trigger a fresh preview request");
+      assert.equal(
+        getReactProps(getTextarea()).value,
+        "Fresh prompt",
+        "reopening sheet must reset summary to the latest initialSummary",
+      );
+
+      await act(async () => {
+        previewCalls[1].deferred.resolve({ session_count: 0, active_stream: null });
+      });
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  } finally {
+    api.escalationPreview = origPreview;
+  }
 });
