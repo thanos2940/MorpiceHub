@@ -19,7 +19,7 @@ from app.integrations.base import (
     _build_public_message,
 )
 from app.integrations.omnisub import OmnisubClient, OmnisubError
-from app.integrations.qbittorrent import QBittorrentClient
+from app.integrations.qbittorrent import AUTH_FAILURE_THRESHOLD, QBittorrentClient
 
 
 class DummyService(ServiceClient):
@@ -192,7 +192,7 @@ async def test_service_client_does_not_trip_on_4xx_or_qbit_403():
 
     assert qbit.breaker.state == "closed"
     assert qbit.breaker.failures == 0
-    assert login_route.call_count == 5
+    assert login_route.call_count == AUTH_FAILURE_THRESHOLD
 
 
 @respx.mock
