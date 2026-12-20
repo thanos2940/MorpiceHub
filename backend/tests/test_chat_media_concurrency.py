@@ -61,7 +61,7 @@ async def test_check_media_runs_radarr_sonarr_plex_concurrently(
     db: Session, owner: User, monkeypatch
 ):
     """Radarr, Sonarr, and Plex lookups overlap in wall-clock time (~1x delay vs 3x serial)."""
-    delay = 0.08
+    delay = 0.15
     in_flight = 0
     max_in_flight = 0
     started: list[str] = []
@@ -113,6 +113,9 @@ async def test_check_media_runs_radarr_sonarr_plex_concurrently(
         finally:
             in_flight -= 1
 
+    async def fake_find_user_download(user: User, title: str) -> None:
+        return None
+
     monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
     monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
     monkeypatch.setattr(type(plex), "configured", property(lambda self: True))
@@ -120,6 +123,7 @@ async def test_check_media_runs_radarr_sonarr_plex_concurrently(
     monkeypatch.setattr(radarr, "describe", fake_radarr_describe)
     monkeypatch.setattr(sonarr, "describe", fake_sonarr_describe)
     monkeypatch.setattr(plex, "search", fake_plex_search)
+    monkeypatch.setattr("app.integrations.downloads.find_user_download", fake_find_user_download)
 
     ctx = _ctx(db, owner)
 
@@ -845,7 +849,7 @@ async def test_prepare_request_media_runs_discover_and_quota_concurrently(
     db: Session, viewer: User, monkeypatch
 ):
     """Plex Discover search and Pulsarr quota check overlap (~1x delay vs 2x serial)."""
-    delay = 0.08
+    delay = 0.15
     in_flight = 0
     max_in_flight = 0
     started: list[str] = []
