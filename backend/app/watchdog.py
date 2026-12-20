@@ -324,16 +324,62 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
 
         with Session(engine) as session:
             regular_users = session.exec(select(User).where(User.role != Role.ADMIN)).all()
-        active_user_stuck: set[str] = set()
-        for u in regular_users:
-            if u.id is None:
-                continue
+        eligible_users = [u for u in regular_users if u.id is not None]
+        arr_configured = radarr.configured or sonarr.configured
+        if arr_configured:
+            candidate_downloads: list[tuple[dict[str, Any], set[int] | None]] = []
             for dl in stuck_downloads:
+                raw_tags = dl.get("_tags")
+                if not raw_tags:
+                    continue
+                tag_set = set(raw_tags)
+                if tag_set:
+                    candidate_downloads.append((dl, tag_set))
+        else:
+            candidate_downloads = [(dl, dl.get("_tags")) for dl in stuck_downloads]
+
+        radarr_tags_by_user: dict[str, set[int]] = {}
+        sonarr_tags_by_user: dict[str, set[int]] = {}
+        if arr_configured and eligible_users and candidate_downloads:
+            usernames = [u.username for u in eligible_users if (u.username or "").strip()]
+            need_radarr = (
+                radarr.configured
+                and not is_service_in_maintenance("radarr")
+                and any(dl.get("media_type") in {"movie", None} for dl, _ in candidate_downloads)
+            )
+            need_sonarr = (
+                sonarr.configured
+                and not is_service_in_maintenance("sonarr")
+                and any(dl.get("media_type") in {"show", None} for dl, _ in candidate_downloads)
+            )
+            if need_radarr and usernames:
+                try:
+                    radarr_tags_by_user = await radarr.get_user_tag_ids_map(usernames)
+                except ServiceMaintenanceError:
+                    log.debug("Watchdog Radarr tag lookup skipped (maintenance mode)")
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("Watchdog Radarr tag lookup failed: %s", exc)
+            if need_sonarr and usernames:
+                try:
+                    sonarr_tags_by_user = await sonarr.get_user_tag_ids_map(usernames)
+                except ServiceMaintenanceError:
+                    log.debug("Watchdog Sonarr tag lookup skipped (maintenance mode)")
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("Watchdog Sonarr tag lookup failed: %s", exc)
+
+        active_user_stuck: set[str] = set()
+        for u in eligible_users:
+            uname = (u.username or "").strip().lower()
+            user_radarr_tags = radarr_tags_by_user.get(uname, set()) if arr_configured else None
+            user_sonarr_tags = sonarr_tags_by_user.get(uname, set()) if arr_configured else None
+            for dl, dl_tags in candidate_downloads:
                 try:
                     can_see = await user_can_see_media_download(
                         u,
                         dl.get("media_type"),
-                        dl.get("_tags"),
+                        dl_tags,
+                        radarr_user_tags=user_radarr_tags,
+                        sonarr_user_tags=user_sonarr_tags,
                     )
                 except Exception as exc:  # noqa: BLE001
                     log.debug("Watchdog user download check skipped for %s: %s", u.username, exc)
