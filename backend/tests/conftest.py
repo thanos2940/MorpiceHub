@@ -178,6 +178,7 @@ def fresh_upstream_caches():
     ]
 
     def clear() -> None:
+        from app import media_requests, push, subtitles, watchdog
         from app.agent.gemini import breaker as gemini_breaker
 
         for entry in cached:
@@ -186,7 +187,14 @@ def fresh_upstream_caches():
         pulsarr.list_users.cache_clear()
         for svc in clients:
             svc.breaker.reset()
+            svc._probe_outages.clear()
         qbittorrent.reset_auth_backoff()
+        watchdog._arr_tag_outages.clear()
+        media_requests._availability_outages.clear()
+        subtitles._subtitle_outages.clear()
+        subtitles._last_refresh_degraded = False
+        push._ready_outages.clear()
+        push._last_ready_check_degraded = False
         gemini_client.clear_google_search_capability_cache()
         gemini_breaker.reset()
         _tracker.reset()

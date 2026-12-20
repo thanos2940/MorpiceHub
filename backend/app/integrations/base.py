@@ -31,6 +31,7 @@ from sqlmodel import Session, select
 from app.config import settings
 from app.redaction import redact_secrets
 from app.redaction import sanitize_error_message as _sanitize_text
+from app.resilience import OutageTracker
 
 log = logging.getLogger(__name__)
 
@@ -585,6 +586,7 @@ class ServiceClient:
             settings.lan_circuit_breaker_cooldown,
             name=self.name,
         )
+        self._probe_outages = OutageTracker()
 
     @property
     def configured(self) -> bool:
@@ -750,6 +752,7 @@ class ServiceClient:
             }
 
         if maintenance:
+            self._probe_outages.clear(self.name)
             return {
                 "configured": True,
                 "reachable": False,
@@ -766,6 +769,13 @@ class ServiceClient:
         try:
             await self.healthcheck()
             latency_ms = max(0, round((time.perf_counter() - started) * 1000))
+            self._probe_outages.record_recovery(
+                self.name,
+                log,
+                "%s health probe recovered (latency_ms=%s)",
+                self.name,
+                latency_ms,
+            )
             return {
                 "configured": True,
                 "reachable": True,
@@ -786,18 +796,24 @@ class ServiceClient:
             )
             if in_maintenance:
                 error_code = "maintenance_mode"
-            elif status_code is not None:
-                error_code = "http_error"
+                self._probe_outages.clear(self.name)
+                log.debug("%s health probe skipped (maintenance mode)", self.name)
             else:
-                error_code = "unreachable"
-            log.warning(
-                "%s health probe failed (status=%s, error_code=%s, latency_ms=%s): %s",
-                self.name,
-                status_code,
-                error_code,
-                latency_ms,
-                sanitized,
-            )
+                if status_code is not None:
+                    error_code = "http_error"
+                else:
+                    error_code = "unreachable"
+                self._probe_outages.record_failure(
+                    self.name,
+                    log,
+                    "%s health probe failed (status=%s, error_code=%s, latency_ms=%s): %s",
+                    self.name,
+                    status_code,
+                    error_code,
+                    latency_ms,
+                    sanitized,
+                    repeat_message="%s health probe still failing (status=%s, error_code=%s, latency_ms=%s): %s",
+                )
             return {
                 "configured": True,
                 "reachable": False,
