@@ -348,9 +348,12 @@ describe("api.ts AbortSignal composition and error classification", () => {
     assert.equal(removeCount, 1, "abort listener must be removed in finally");
   });
 
-  it("still rejects with NetworkError and clears timer when request times out without caller abort", async () => {
+  it("rejects with RequestTimeoutError without emitting offline and clears timer when request times out without caller abort", async () => {
     const harness = createAbortAwareFetchHarness();
     globalThis.fetch = harness.fetchMock;
+
+    const transportEvents = [];
+    const unsubscribe = apiMod.subscribeApiTransport((ev) => transportEvents.push(ev));
 
     const scheduledTimers = [];
     const clearedTimers = [];
@@ -372,26 +375,39 @@ describe("api.ts AbortSignal composition and error classification", () => {
       return origRemove(...args);
     };
 
-    const promise = apiMod.api.searchSubtitleTitles("Andor", controller.signal);
-    assert.equal(scheduledTimers.length, 1);
-    assert.equal(harness.calls[0].signal.aborted, false);
+    try {
+      const promise = apiMod.api.searchSubtitleTitles("Andor", controller.signal);
+      assert.equal(scheduledTimers.length, 1);
+      assert.equal(harness.calls[0].signal.aborted, false);
 
-    // Trigger the internal timeout callback without aborting the caller controller
-    scheduledTimers[0].fn();
+      // Trigger the internal timeout callback without aborting the caller controller
+      scheduledTimers[0].fn();
 
-    await assert.rejects(
-      () => promise,
-      (err) => {
-        assert.ok(err instanceof apiMod.NetworkError, "timeout must still reject with NetworkError");
-        assert.equal(err instanceof apiMod.RequestAbortedError, false);
-        return true;
-      },
-    );
+      await assert.rejects(
+        () => promise,
+        (err) => {
+          assert.ok(
+            err instanceof apiMod.RequestTimeoutError,
+            "timeout must reject with RequestTimeoutError",
+          );
+          assert.equal(err instanceof apiMod.NetworkError, false);
+          assert.equal(err instanceof apiMod.RequestAbortedError, false);
+          return true;
+        },
+      );
 
-    assert.equal(controller.signal.aborted, false);
-    assert.equal(harness.calls[0].signal.aborted, true);
-    assert.ok(clearedTimers.includes(scheduledTimers[0].id), "timer must be cleared cleanly");
-    assert.equal(removeCount, 1, "caller abort listener must be cleaned up on timeout");
+      assert.equal(
+        transportEvents.some((e) => e.type === "offline"),
+        false,
+        "client-side timeout must NOT emit an offline transport event",
+      );
+      assert.equal(controller.signal.aborted, false);
+      assert.equal(harness.calls[0].signal.aborted, true);
+      assert.ok(clearedTimers.includes(scheduledTimers[0].id), "timer must be cleared cleanly");
+      assert.equal(removeCount, 1, "caller abort listener must be cleaned up on timeout");
+    } finally {
+      unsubscribe();
+    }
   });
 
   it("cancels underlying GET fetch when sole caller aborts, but preserves shared GET fetch when another caller stays active", async () => {

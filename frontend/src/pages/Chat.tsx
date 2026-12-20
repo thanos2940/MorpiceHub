@@ -23,6 +23,7 @@ import {
   api,
   ApiError,
   isAbortError,
+  RequestTimeoutError,
   streamChat,
   subscribeApiTransport,
   type ChatEvent,
@@ -136,6 +137,10 @@ import {
   buildResolvedEscalationsMap,
   type ResolvedEscalationState,
 } from "../utils/chatWidgets";
+import {
+  isUncertainConfirmationError,
+  reconcileConfirmationMessages,
+} from "../utils/chatConfirmation";
 
 export function resolveConfirmationErrorText(
   result: {
@@ -1730,7 +1735,93 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     });
   }, [abortRequest, flushPendingText, patchLast]);
 
+  const reconcilingConfirmationsRef = useRef<
+    Map<
+      string,
+      { conversationId: number; messageId: string; timerId: number | null; attempts: number }
+    >
+  >(new Map());
+
+  const clearReconcilingConfirmations = useCallback(() => {
+    for (const entry of reconcilingConfirmationsRef.current.values()) {
+      if (entry.timerId !== null) {
+        window.clearTimeout(entry.timerId);
+      }
+    }
+    reconcilingConfirmationsRef.current.clear();
+  }, []);
+
+  const stopReconcilingToken = useCallback((token: string) => {
+    const existing = reconcilingConfirmationsRef.current.get(token);
+    if (existing?.timerId !== null && existing?.timerId !== undefined) {
+      window.clearTimeout(existing.timerId);
+    }
+    reconcilingConfirmationsRef.current.delete(token);
+  }, []);
+
+  const reconcileConfirmation = useCallback(
+    async (conversationId: number, messageId: string, token: string) => {
+      if (conversationIdRef.current !== conversationId) {
+        stopReconcilingToken(token);
+        return;
+      }
+      const existing = reconcilingConfirmationsRef.current.get(token);
+      if (existing?.timerId !== null && existing?.timerId !== undefined) {
+        window.clearTimeout(existing.timerId);
+        existing.timerId = null;
+      }
+      const nextAttempts = (existing?.attempts ?? 0) + 1;
+      reconcilingConfirmationsRef.current.set(token, {
+        conversationId,
+        messageId,
+        timerId: null,
+        attempts: nextAttempts,
+      });
+
+      try {
+        const conversation = await api.conversation(conversationId);
+        if (conversationIdRef.current !== conversationId) {
+          stopReconcilingToken(token);
+          return;
+        }
+        const reconciled = reconcileConfirmationMessages(
+          messagesRef.current,
+          token,
+          conversation.messages,
+        );
+        if (reconciled.reconciled) {
+          stopReconcilingToken(token);
+          setMessages((current) => {
+            const res = reconcileConfirmationMessages(current, token, conversation.messages);
+            return res.reconciled ? res.messages : current;
+          });
+          return;
+        }
+      } catch {
+        // Still offline or transiently unreachable — fall through to bounded retry / reconnect.
+      }
+
+      if (
+        conversationIdRef.current !== conversationId ||
+        !reconcilingConfirmationsRef.current.has(token)
+      ) {
+        return;
+      }
+      if (nextAttempts < 15) {
+        const timerId = window.setTimeout(() => {
+          void reconcileConfirmation(conversationId, messageId, token);
+        }, 4_000);
+        const currentEntry = reconcilingConfirmationsRef.current.get(token);
+        if (currentEntry) {
+          currentEntry.timerId = timerId;
+        }
+      }
+    },
+    [stopReconcilingToken],
+  );
+
   const openConversation = useCallback(async (id: number) => {
+    clearReconcilingConfirmations();
     const { epoch } = beginRequest({ busy: false });
     cancelScheduledTextFlush();
     cancelPendingScrollUi();
@@ -1800,13 +1891,20 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         setLoadingConversation(false);
       }
     }
-  }, [beginRequest, isCurrentRequest, cancelScheduledTextFlush, cancelPendingScrollUi, syncChatUrl]);
+  }, [beginRequest, isCurrentRequest, cancelScheduledTextFlush, cancelPendingScrollUi, syncChatUrl, clearReconcilingConfirmations]);
+
+  useEffect(() => {
+    if (conversationId === null) {
+      clearReconcilingConfirmations();
+    }
+  }, [conversationId, clearReconcilingConfirmations]);
 
   useEffect(
     () => () => {
       loadingConversationIdRef.current = null;
+      clearReconcilingConfirmations();
     },
-    [],
+    [clearReconcilingConfirmations],
   );
 
   // Re-fetch failed non-polling loaders after OfflineBanner Retry without
@@ -1828,8 +1926,13 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       if (retryId != null && !loadingConversationRef.current) {
         void openConversation(retryId);
       }
+      for (const [token, entry] of reconcilingConfirmationsRef.current.entries()) {
+        if (entry.conversationId === conversationIdRef.current) {
+          void reconcileConfirmation(entry.conversationId, entry.messageId, token);
+        }
+      }
     });
-  }, [loadHistory, loadAlerts, openConversation]);
+  }, [loadHistory, loadAlerts, openConversation, reconcileConfirmation]);
 
   // Synchronize URL `?chat=<id>` with active thread state across mount hydration,
   // browser Back/Forward (`POP`), PUSH deep-links (e.g. notification taps),
@@ -2093,8 +2196,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       );
 
       try {
-        const result = await api.confirm(token, ratingKey);
+        const result = await api.confirm(token, ratingKey, targetConfirm.kind);
         if (result.ok) {
+          stopReconcilingToken(token);
           setMessages((current) =>
             current.map((m) =>
               m.id === messageId
@@ -2116,6 +2220,28 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                 : m,
             ),
           );
+        } else if (result.in_progress) {
+          const outcome = result.message || t("chat.confirm.reconcilingInProgress");
+          setMessages((current) =>
+            current.map((m) =>
+              m.id === messageId
+                ? {
+                    ...m,
+                    error: undefined,
+                    errorText: undefined,
+                    confirmations: (m.confirmations ?? []).map((c) =>
+                      c.token === token
+                        ? { ...c, state: "reconciling" as const, outcome }
+                        : c,
+                    ),
+                  }
+                : m,
+            ),
+          );
+          const convId = conversationIdRef.current;
+          if (convId != null) {
+            void reconcileConfirmation(convId, messageId, token);
+          }
         } else {
           const retryable = result.retryable !== false;
           const errorText = resolveConfirmationErrorText(result, t);
@@ -2142,7 +2268,45 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
             ),
           );
         }
-      } catch {
+      } catch (err) {
+        if (isAbortError(err)) return;
+        if (isUncertainConfirmationError(err)) {
+          const outcome =
+            err instanceof RequestTimeoutError
+              ? t("chat.confirm.reconcilingTimeout")
+              : t("chat.confirm.reconcilingOffline");
+          setMessages((current) =>
+            current.map((m) =>
+              m.id === messageId
+                ? {
+                    ...m,
+                    error: undefined,
+                    errorText: undefined,
+                    confirmations: (m.confirmations ?? []).map((c) =>
+                      c.token === token
+                        ? { ...c, state: "reconciling" as const, outcome }
+                        : c,
+                    ),
+                  }
+                : m,
+            ),
+          );
+          const convId = conversationIdRef.current;
+          if (convId != null) {
+            void reconcileConfirmation(convId, messageId, token);
+          }
+          return;
+        }
+        const errorText =
+          err instanceof ApiError
+            ? resolveConfirmationErrorText(
+                {
+                  error_code: err.errorCode,
+                  message: typeof err.detail === "string" ? err.detail : undefined,
+                },
+                t,
+              )
+            : t("common.error");
         setMessages((current) =>
           current.map((m) =>
             m.id === messageId
@@ -2152,14 +2316,24 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                     c.token === token ? { ...c, state: "pending" as const } : c,
                   ),
                   error: undefined,
-                  errorText: t("common.error"),
+                  errorText,
                 }
               : m,
           ),
         );
       }
     },
-    [isBusy, t],
+    [isBusy, reconcileConfirmation, stopReconcilingToken, t],
+  );
+
+  const checkConfirmationStatus = useCallback(
+    (messageId: string, token: string) => {
+      const convId = conversationIdRef.current;
+      if (convId != null) {
+        void reconcileConfirmation(convId, messageId, token);
+      }
+    },
+    [reconcileConfirmation],
   );
 
   const cancelConfirmation = useCallback(
@@ -2915,6 +3089,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   isLatestAssistant={idx === lastAssistantIdx}
                   onConfirm={resolveConfirmation}
                   onCancel={cancelConfirmation}
+                  onCheckConfirmationStatus={checkConfirmationStatus}
                   onSelectOption={handleSelectOption}
                   onActionPrompt={handleWidgetActionPrompt}
                   onEscalate={handleWidgetEscalate}
@@ -3613,6 +3788,7 @@ export const MessageBubble = memo(function MessageBubble({
   isLatestAssistant = false,
   onConfirm,
   onCancel,
+  onCheckConfirmationStatus,
   onSelectOption,
   onActionPrompt,
   onEscalate,
@@ -3629,6 +3805,7 @@ export const MessageBubble = memo(function MessageBubble({
   isLatestAssistant?: boolean;
   onConfirm: (id: string, token: string, ratingKey?: string) => void;
   onCancel: (id: string, token: string) => void;
+  onCheckConfirmationStatus?: (id: string, token: string) => void;
   onSelectOption?: (option: ChatOption, resolvedIntent: ResolvedChipIntent) => void;
   onActionPrompt?: (prompt: string) => void;
   onEscalate?: (summary: string) => void;
@@ -3909,6 +4086,11 @@ export const MessageBubble = memo(function MessageBubble({
             isBusy={Boolean(isBusy)}
             onConfirm={(ratingKey) => onConfirm(message.id, confirmation.token, ratingKey)}
             onCancel={() => onCancel(message.id, confirmation.token)}
+            onCheckStatus={
+              onCheckConfirmationStatus
+                ? () => onCheckConfirmationStatus(message.id, confirmation.token)
+                : undefined
+            }
           />
         </Suspense>
       ))}

@@ -876,3 +876,142 @@ async def test_execute_confirmation_early_terminal_failures_include_confirmation
     assert "_confirmation_kind" not in empty_res
 
 
+def test_pending_claim_with_status_distinguishes_in_progress_and_preserves_user_binding():
+    """claim_with_status reports in_progress for the owning user and expired for other users."""
+    token = pending.add(user_id=101, conversation_id=55, payload={"kind": "request_subtitles"})
+
+    # Different user cannot claim or discover an in-progress token
+    assert pending.claim_with_status(token, user_id=202) == ("expired", None)
+
+    # First claim by owner succeeds
+    status, entry = pending.claim_with_status(token, user_id=101)
+    assert status == "claimed"
+    assert entry is not None
+
+    # Duplicate claim while running reports in_progress for owner, still expired for others
+    dup_status, dup_entry = pending.claim_with_status(token, user_id=101)
+    assert dup_status == "in_progress"
+    assert dup_entry is entry
+    assert pending.claim(token, user_id=101) is None
+    assert pending.claim_with_status(token, user_id=202) == ("expired", None)
+
+    # Release allows re-claiming; consume expires it
+    pending.release(token)
+    re_status, re_entry = pending.claim_with_status(token, user_id=101)
+    assert re_status == "claimed"
+    assert re_entry is entry
+
+    pending.consume(token)
+    assert pending.claim_with_status(token, user_id=101) == ("expired", None)
+
+
+@pytest.mark.parametrize(
+    ("locale", "expected_substr"),
+    [
+        ("en", "already in progress"),
+        ("el", "εκτελείται ήδη"),
+    ],
+)
+async def test_duplicate_execute_confirmation_while_running_reports_in_progress(
+    linked_viewer, db, monkeypatch, locale, expected_substr
+):
+    """A duplicate execute_confirmation call while the first is in flight returns in_progress without double-executing."""
+    linked_viewer.locale = locale
+    db.add(linked_viewer)
+    db.commit()
+
+    started = asyncio.Event()
+    release_handler = asyncio.Event()
+    call_count = 0
+
+    async def slow_handler(_ctx, _arg):
+        nonlocal call_count
+        call_count += 1
+        started.set()
+        await release_handler.wait()
+        return {"ok": True, "message": "Done"}
+
+    monkeypatch.setitem(loop_module.EXECUTE_HANDLERS, "request_subtitles", slow_handler)
+
+    token = pending.add(
+        linked_viewer.id or 0,
+        conversation_id=42,
+        payload={"kind": "request_subtitles", "title": "Andor"},
+    )
+    ctx = ToolContext(user=linked_viewer, session=db)
+
+    first_task = asyncio.create_task(execute_confirmation(ctx, token, None))
+    await started.wait()
+
+    # Second call while first is still running
+    dup = await execute_confirmation(ctx, token, None)
+    assert dup["ok"] is False
+    assert dup["in_progress"] is True
+    assert dup["retryable"] is True
+    assert dup["conversation_id"] is None
+    assert expected_substr in dup["message"]
+
+    # Finish first call and verify handler ran exactly once
+    release_handler.set()
+    first = await first_task
+    assert first["ok"] is True
+    assert first["message"] == "Done"
+    assert call_count == 1
+
+
+def test_confirm_endpoint_duplicate_while_running_returns_in_progress_without_closing_card(
+    as_viewer, viewer, db
+):
+    """POST /api/chat/confirm returns in_progress=True and leaves persisted card intact when token is running."""
+    from app.models import Conversation, Message, MessageRole
+
+    viewer.locale = "en"
+    db.add(viewer)
+    db.commit()
+
+    conv = Conversation(user_id=viewer.id or 0, title="Slow subtitles")
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+
+    token = pending.add(
+        viewer.id or 0,
+        conv.id or 0,
+        {"kind": "request_subtitles", "title": "Andor"},
+    )
+    # Simulate an already in-flight execution holding the claim
+    assert pending.claim(token, viewer.id or 0) is not None
+
+    msg = Message(
+        conversation_id=conv.id or 0,
+        role=MessageRole.ASSISTANT,
+        content="Ready to request subtitles.",
+        confirmations_json=json.dumps(
+            [{"token": token, "kind": "request_subtitles", "payload": {}, "state": "pending"}]
+        ),
+    )
+    db.add(msg)
+    db.commit()
+
+    try:
+        res = as_viewer.post("/api/chat/confirm", json={"token": token})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["ok"] is False
+        assert body["in_progress"] is True
+        assert body["retryable"] is True
+        assert "already in progress" in body["message"]
+
+        # Persisted card must NOT be marked cancelled, and no duplicate assistant message added
+        db.expire_all()
+        msgs = db.exec(
+            select(Message).where(Message.conversation_id == conv.id)
+        ).all()
+        assert len(msgs) == 1
+        persisted = json.loads(msgs[0].confirmations_json or "[]")
+        assert persisted[0]["state"] == "pending"
+    finally:
+        pending.consume(token)
+
+
+

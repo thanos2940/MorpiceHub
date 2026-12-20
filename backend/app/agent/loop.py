@@ -119,6 +119,27 @@ class PendingConfirmations:
         }
         return token
 
+    def claim_with_status(
+        self, token: str, user_id: int
+    ) -> tuple[str, dict | None]:
+        """Reserve an entry for execution, distinguishing running vs expired tokens.
+
+        Returns one of:
+        - ``("claimed", entry)``: token reserved for this call.
+        - ``("in_progress", entry)``: token belongs to this user and is already
+          executing in another in-flight request.
+        - ``("expired", None)``: token is missing, expired, or belongs to a
+          different user.
+        """
+        self._prune()
+        entry = self._store.get(token)
+        if entry is None or entry["user_id"] != user_id:
+            return ("expired", None)
+        if entry.get("running"):
+            return ("in_progress", entry)
+        entry["running"] = True
+        return ("claimed", entry)
+
     def claim(self, token: str, user_id: int) -> dict | None:
         """Reserve an entry for execution without retiring it yet.
 
@@ -131,12 +152,8 @@ class PendingConfirmations:
         `running` guards the other direction: a double-tap must not run the
         side effect twice while the first click is still in flight.
         """
-        self._prune()
-        entry = self._store.get(token)
-        if entry is None or entry["user_id"] != user_id or entry.get("running"):
-            return None
-        entry["running"] = True
-        return entry
+        status, entry = self.claim_with_status(token, user_id)
+        return entry if status == "claimed" else None
 
     def cancel(self, token: str, user_id: int) -> dict | None:
         """Retire a pending confirmation when the user explicitly cancels it."""
@@ -172,7 +189,7 @@ class PendingConfirmations:
         now = time.monotonic()
         expired = [
             key for key, entry in self._store.items()
-            if now - entry["created"] > CONFIRMATION_TTL
+            if not entry.get("running") and now - entry["created"] > CONFIRMATION_TTL
         ]
         for key in expired:
             self._store.pop(key, None)
@@ -1425,7 +1442,19 @@ async def execute_confirmation(
     conversation happens to be the most recently touched.
     """
     el = ctx.locale == "el"
-    entry = pending.claim(token, ctx.user.id or 0)
+    claim_status, entry = pending.claim_with_status(token, ctx.user.id or 0)
+    if claim_status == "in_progress":
+        return {
+            "ok": False,
+            "in_progress": True,
+            "retryable": True,
+            "conversation_id": None,
+            "message": (
+                "Αυτή η ενέργεια εκτελείται ήδη. Περίμενε λίγο για το αποτέλεσμα."
+                if el
+                else "This action is already in progress. Please wait a moment for the result."
+            ),
+        }
     if entry is None:
         return {
             "ok": False,
