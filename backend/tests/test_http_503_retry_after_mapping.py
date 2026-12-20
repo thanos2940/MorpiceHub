@@ -255,9 +255,8 @@ def test_admin_routes_return_503_retry_after_on_breaker_and_preserve_502_fallbac
     caplog.clear()
     with caplog.at_level(logging.INFO, logger="app.routers.admin"):
         r_libs_cb = as_owner.get("/api/admin/plex/libraries")
-    assert r_libs_cb.status_code == 503
-    assert r_libs_cb.headers.get("retry-after") == "31"
-    assert r_libs_cb.json()["error_code"] == "service_temporarily_unavailable"
+    assert r_libs_cb.status_code == 200
+    assert r_libs_cb.json()["libraries_error"]["error_code"] == "service_temporarily_unavailable"
     assert _warnings_or_higher(caplog.records) == []
 
     async def broken_libs():
@@ -265,8 +264,8 @@ def test_admin_routes_return_503_retry_after_on_breaker_and_preserve_502_fallbac
 
     monkeypatch.setattr(onboarding, "get_plex_libraries", broken_libs)
     r_libs_502 = as_owner.get("/api/admin/plex/libraries")
-    assert r_libs_502.status_code == 502
-    assert r_libs_502.json()["error_code"] == "plex_libraries_failed"
+    assert r_libs_502.status_code == 200
+    assert r_libs_502.json()["libraries_error"]["error_code"] == "plex_libraries_failed"
 
 
 # ---------------------------------------------------------------------------

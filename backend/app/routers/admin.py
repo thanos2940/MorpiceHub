@@ -307,13 +307,18 @@ async def plex_libraries(_: User = Depends(require_admin)) -> dict:
             },
         }
     except IntegrationError as exc:
-        log.warning("Plex library listing failed: %s", exc)
+        mapped = map_integration_error(
+            exc,
+            fallback_error_code="plex_libraries_failed",
+            logger=log,
+            log_context="Plex library listing failed",
+        )
         return {
             "libraries": [],
             "email_configured": email_configured,
             "libraries_error": {
-                "error_code": _upstream_error_code(exc, "plex_libraries_failed"),
-                "detail": exc.public_message,
+                "error_code": mapped.error_code,
+                "detail": str(mapped.detail),
             },
         }
     return {
