@@ -348,6 +348,46 @@ describe("Session-expired recovery & badge polling pause", () => {
     assert.match(loginSrc, /t\("login\.sessionExpired"\)/);
   });
 
+  it("SessionExpiredBanner wraps labels cleanly on mobile without truncate and enforces 44px touch targets", () => {
+    const bannerSrc = fs.readFileSync("./src/components/SessionExpiredBanner.tsx", "utf-8");
+
+    assert.doesNotMatch(
+      bannerSrc,
+      /\btruncate\b/,
+      "SessionExpiredBanner must not truncate recovery messages on narrow mobile viewports",
+    );
+    assert.match(
+      bannerSrc,
+      /rounded-2xl[\s\S]*?sm:rounded-full/,
+      "SessionExpiredBanner must use a responsive rounded-2xl card on mobile and rounded-full pill on sm+",
+    );
+    assert.match(
+      bannerSrc,
+      /whitespace-normal break-words[\s\S]*?t\("login\.connecting"\)/,
+      "SessionExpiredBanner waiting message must wrap with whitespace-normal break-words",
+    );
+    assert.match(
+      bannerSrc,
+      /whitespace-normal break-words[\s\S]*?\{message\}/,
+      "SessionExpiredBanner alert message must wrap with whitespace-normal break-words",
+    );
+    assert.match(
+      bannerSrc,
+      /hidden h-3\.5 w-px shrink-0 bg-white\/15 sm:block/,
+      "SessionExpiredBanner vertical divider must hide on stacked mobile widths",
+    );
+    assert.match(
+      bannerSrc,
+      /<a[\s\S]*?min-h-\[44px\][\s\S]*?t\("login\.openPlexAgain"\)/,
+      "SessionExpiredBanner fallback link must enforce a 44px minimum height",
+    );
+    assert.match(
+      bannerSrc,
+      /<button[\s\S]*?min-h-\[44px\][\s\S]*?t\("login\.signIn"\)/,
+      "SessionExpiredBanner sign-in button must enforce a 44px minimum height",
+    );
+  });
+
   it("i18n.ts provides English and Greek copy for session-expired banner and login notice", () => {
     assert.equal(
       i18nMod.en.common.sessionExpiredBanner,

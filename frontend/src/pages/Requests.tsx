@@ -2956,12 +2956,12 @@ export function MobileRequestsAlertStrip({
               <span className="flex min-w-0 flex-1 items-start gap-2">
                 <span
                   aria-hidden="true"
-                  className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${
+                  className={`mt-[0.45em] h-1.5 w-1.5 shrink-0 rounded-full ${
                     quota?.any_exceeded ? "bg-warning" : "bg-accent"
                   }`}
                 />
                 <span className="min-w-0 flex-1">
-                  <span className="block text-caption font-medium leading-snug text-label">
+                  <span className="block whitespace-normal break-words text-caption font-medium leading-snug text-label">
                     {disclosureLabel}
                   </span>
                   {hasQuota && quotaCompact && (
@@ -3027,11 +3027,11 @@ export function MobileRequestsAlertStrip({
             </span>
           )}
           <span className="min-w-0 flex-1">
-            <span className="block truncate text-subhead font-semibold text-label">
+            <span className="block whitespace-normal break-words text-subhead font-semibold leading-snug text-label">
               {quotaTitle}
             </span>
             {compactCounts && (
-              <span className="block truncate text-caption text-label-2 tabular-nums">
+              <span className="block whitespace-normal break-words text-caption leading-snug text-label-2 tabular-nums">
                 {compactCounts}
               </span>
             )}

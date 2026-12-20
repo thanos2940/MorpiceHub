@@ -257,14 +257,14 @@ export function MobileChatNoticeSlot({
             }}
             className="flex min-h-[44px] w-full items-center justify-between gap-2 px-3.5 py-2 text-left transition-colors hover:bg-fill focus-visible:outline-offset-[-2px]"
           >
-            <span className="flex min-w-0 items-center gap-2">
+            <span className="flex min-w-0 flex-1 items-start gap-2">
               <span
                 aria-hidden="true"
-                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                className={`mt-[0.45em] h-1.5 w-1.5 shrink-0 rounded-full ${
                   active === "ownerReply" ? "bg-warning" : "bg-accent"
                 }`}
               />
-              <span className="truncate text-caption font-medium text-label-2">
+              <span className="min-w-0 whitespace-normal break-words text-caption font-medium leading-snug text-label-2">
                 {t("home.mobileNotice.nextNotice", {
                   title:
                     active === "ownerReply"
