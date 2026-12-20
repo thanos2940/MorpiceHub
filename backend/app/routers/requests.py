@@ -36,7 +36,6 @@ from app.integrations.download_health import (
     diagnose_arr_record,
     queue_record_identity,
     reason_severity,
-    select_worst_arr_record,
 )
 from app.integrations.maintainerr import maintainerr
 from app.integrations.plex import plex
@@ -1195,11 +1194,14 @@ async def get_my_requests(
             tmdb_id=parsed_tmdb_id,
             tvdb_id=parsed_tvdb_id,
         )
-        item_rk = (
-            wl_match.get("rating_key")
-            if wl_match
-            else (audit.external_id if audit.backend == "pulsarr" else None)
+        raw_rk = (
+            audit.external_id
+            if audit.backend == "pulsarr" and audit.external_id
+            else (wl_match.get("rating_key") if wl_match else None)
         )
+        item_rk = str(raw_rk).strip() if raw_rk is not None else None
+        if not item_rk:
+            item_rk = None
         held_reason = _resolve_held_reason(
             status_val=status_val,
             in_library=item_in_library,
@@ -1215,6 +1217,7 @@ async def get_my_requests(
             {
                 "id": str(audit.id),
                 "audit_id": audit.id,
+                "rating_key": item_rk,
                 "title": audit.title,
                 "year": parsed_year,
                 "media_type": req_media_type,
@@ -1443,6 +1446,7 @@ async def get_my_requests(
                 {
                     "id": f"wl-{wl.get('rating_key')}",
                     "audit_id": None,
+                    "rating_key": wl_rk or None,
                     "title": wl_title,
                     "year": wl_year,
                     "media_type": wl_type,

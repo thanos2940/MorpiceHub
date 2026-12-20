@@ -208,6 +208,7 @@ export interface MediaCandidate {
 export interface UserRequestItem {
   id: string;
   audit_id?: number | null;
+  rating_key?: string | null;
   title: string;
   year: number | null;
   media_type: string;
@@ -255,6 +256,7 @@ export interface UserQuotaSummary {
   pending_items?: {
     title: string;
     media_type: string;
+    year?: number | null;
     rating_key?: string | null;
     status: string;
     thumb?: string | null;
@@ -262,6 +264,7 @@ export interface UserQuotaSummary {
   watchlist_items?: {
     title: string;
     media_type: string;
+    year?: number | null;
     rating_key?: string | null;
     status: string;
     thumb?: string | null;
