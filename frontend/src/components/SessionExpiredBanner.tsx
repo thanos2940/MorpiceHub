@@ -7,6 +7,7 @@ import { useAuth } from "../auth";
 import { isStandalone } from "../utils/platform";
 import { saveReturnPath } from "../utils/returnPath";
 import { AlertIcon, Spinner } from "./Icons";
+import { StatusBannerCard } from "./StatusBannerSlot";
 
 type Phase = "idle" | "waiting" | "denied" | "failed" | "unavailable";
 
@@ -34,9 +35,9 @@ function isServerErrorStatus(status: number): boolean {
 }
 
 /**
- * Root-level floating frosted-glass session-expired banner.
+ * In-flow frosted-glass session-expired recovery card.
  *
- * Mounts above authenticated routes whenever a mid-session 401 arrives so the
+ * Mounts inside `StatusBannerSlot` whenever a mid-session 401 arrives so the
  * active view (and any unsaved chat draft) stays mounted while the user signs
  * back in with Plex in place.
  */
@@ -194,53 +195,44 @@ export function SessionExpiredBanner() {
           ? t("login.serverUnavailable")
           : t("common.sessionExpiredBanner");
 
+  const actionClass =
+    "hit-44 inline-flex min-h-[44px] w-full items-center justify-center whitespace-normal rounded-full border border-accent/30 bg-accent/[0.15] px-5 py-2.5 text-center text-subhead font-semibold leading-snug text-accent-text transition-[transform,background-color,color,opacity] hover:bg-accent/[0.24] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:scale-[0.98] active:bg-accent/[0.3] sm:w-auto";
+
   return (
-    <div className="pointer-events-none fixed inset-x-0 top-[calc(var(--safe-top)+68px)] z-50 flex justify-center px-5 sm:px-6 lg:left-[272px] lg:px-8">
-      <div
-        role="alert"
-        className="glass pointer-events-auto flex w-full max-w-full flex-col gap-2 rounded-2xl border border-white/10 px-3.5 py-2.5 text-footnote font-medium text-label shadow-[0_8px_24px_rgba(0,0,0,0.35)] animate-banner-in sm:inline-flex sm:w-auto sm:flex-row sm:items-center sm:gap-2.5 sm:rounded-full sm:py-1.5 sm:pl-3.5 sm:pr-2"
-      >
-        {phase === "waiting" ? (
-          <>
-            <div className="flex min-w-0 items-start gap-2.5 sm:items-center">
-              <Spinner className="mt-0.5 h-4 w-4 shrink-0 text-accent-text sm:mt-0" />
-              <span className="min-w-0 whitespace-normal break-words leading-snug">
-                {t("login.connecting")}
-              </span>
-            </div>
-            {authUrl && (
-              <>
-                <span aria-hidden="true" className="hidden h-3.5 w-px shrink-0 bg-white/15 sm:block" />
-                <a
-                  href={authUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex min-h-[44px] w-full shrink-0 items-center justify-center whitespace-normal break-words rounded-xl bg-fill px-3 py-2 text-center text-footnote font-semibold text-accent-text transition-colors hover:text-warning focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:opacity-80 sm:w-auto sm:whitespace-nowrap sm:rounded-full sm:bg-transparent sm:px-2 sm:py-1"
-                >
-                  {t("login.openPlexAgain")}
-                </a>
-              </>
-            )}
-          </>
+    <StatusBannerCard
+      role="alert"
+      icon={
+        phase === "waiting" ? (
+          <Spinner className="h-5 w-5 text-accent-text" />
         ) : (
-          <>
-            <div className="flex min-w-0 items-start gap-2.5 sm:items-center">
-              <AlertIcon
-                className={`mt-0.5 h-4 w-4 shrink-0 sm:mt-0 ${phase === "denied" ? "text-danger" : "text-warning"}`}
-              />
-              <span className="min-w-0 whitespace-normal break-words leading-snug">{message}</span>
-            </div>
-            <span aria-hidden="true" className="hidden h-3.5 w-px shrink-0 bg-white/15 sm:block" />
-            <button
-              type="button"
-              onClick={() => void signIn()}
-              className="inline-flex min-h-[44px] w-full shrink-0 items-center justify-center whitespace-normal break-words rounded-xl bg-fill px-3 py-2 text-center text-footnote font-semibold text-accent-text transition-colors hover:text-warning focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:opacity-80 sm:w-auto sm:whitespace-nowrap sm:rounded-full sm:bg-transparent sm:px-2 sm:py-1"
+          <AlertIcon
+            className={`h-5 w-5 ${phase === "denied" ? "text-danger" : "text-warning"}`}
+          />
+        )
+      }
+      message={phase === "waiting" ? t("login.connecting") : message}
+      action={
+        phase === "waiting" ? (
+          authUrl ? (
+            <a
+              href={authUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={actionClass}
             >
-              {phase === "idle" ? t("login.signIn") : t("login.retry")}
-            </button>
-          </>
-        )}
-      </div>
-    </div>
+              {t("login.openPlexAgain")}
+            </a>
+          ) : undefined
+        ) : (
+          <button
+            type="button"
+            onClick={() => void signIn()}
+            className={actionClass}
+          >
+            {phase === "idle" ? t("login.signIn") : t("login.retry")}
+          </button>
+        )
+      }
+    />
   );
 }

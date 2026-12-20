@@ -332,9 +332,13 @@ describe("Session-expired recovery & badge polling pause", () => {
     assert.match(bannerSrc, /t\("common\.sessionExpiredBanner"\)/);
     assert.match(bannerSrc, /t\("login\.signIn"\)/);
 
-    // Mounted at root level in App.tsx above authenticated routes
-    assert.match(appSrc, /import\s+\{\s*SessionExpiredBanner\s*\}\s+from\s+"\.\/components\/SessionExpiredBanner"/);
-    assert.match(appSrc, /<SessionExpiredBanner\s*\/>\s*<Layout>/);
+    const slotSrc = fs.readFileSync("./src/components/StatusBannerSlot.tsx", "utf-8");
+
+    // Mounted in-flow via StatusBannerSlot inside Layout above <main> and in App shells
+    assert.match(slotSrc, /import\s+\{\s*SessionExpiredBanner\s*\}\s+from\s+"\.\/SessionExpiredBanner"/);
+    assert.match(slotSrc, /<SessionExpiredBanner\s*\/>/);
+    assert.match(layoutSrc, /<StatusBannerSlot\s*\/>\s*<main\b/);
+    assert.match(appSrc, /<StatusBannerSlot\s*\/>/);
 
     // Layout passes sessionExpired into badge hooks
     assert.match(layoutSrc, /useUnseenSubtitles\(Boolean\(user\?\.id\),\s*section,\s*sessionExpired\)/);
