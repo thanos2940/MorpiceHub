@@ -38,6 +38,7 @@ export function ScrollFadeStrip({
   const { i18n } = useTranslation();
   const lang = i18n.language;
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const rafRef = useRef<number | null>(null);
   const [scrollCue, setScrollCue] = useState({ left: false, right: false });
 
   const updateScrollCue = useCallback(() => {
@@ -50,24 +51,45 @@ export function ScrollFadeStrip({
     );
   }, []);
 
+  const scheduleScrollCueUpdate = useCallback(() => {
+    if (rafRef.current !== null) return;
+    if (typeof requestAnimationFrame === "undefined") {
+      updateScrollCue();
+      return;
+    }
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      updateScrollCue();
+    });
+  }, [updateScrollCue]);
+
+  const cancelScheduledUpdate = useCallback(() => {
+    if (rafRef.current !== null) {
+      if (typeof cancelAnimationFrame !== "undefined") {
+        cancelAnimationFrame(rafRef.current);
+      }
+      rafRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
-    updateScrollCue();
+    scheduleScrollCueUpdate();
     const el = scrollRef.current;
-    if (!el) return;
+    if (!el) return cancelScheduledUpdate;
 
     const cleanups: Array<() => void> = [];
 
     if (typeof ResizeObserver === "undefined") {
-      window.addEventListener("resize", updateScrollCue);
-      cleanups.push(() => window.removeEventListener("resize", updateScrollCue));
+      window.addEventListener("resize", scheduleScrollCueUpdate);
+      cleanups.push(() => window.removeEventListener("resize", scheduleScrollCueUpdate));
     } else {
-      const ro = new ResizeObserver(() => updateScrollCue());
+      const ro = new ResizeObserver(() => scheduleScrollCueUpdate());
       ro.observe(el);
       cleanups.push(() => ro.disconnect());
     }
 
     if (typeof MutationObserver !== "undefined") {
-      const mo = new MutationObserver(() => updateScrollCue());
+      const mo = new MutationObserver(() => scheduleScrollCueUpdate());
       mo.observe(el, { childList: true, subtree: true, characterData: true });
       cleanups.push(() => mo.disconnect());
     }
@@ -75,23 +97,24 @@ export function ScrollFadeStrip({
     let cancelled = false;
     if (typeof document !== "undefined" && document.fonts?.ready) {
       void document.fonts.ready.then(() => {
-        if (!cancelled) updateScrollCue();
+        if (!cancelled) scheduleScrollCueUpdate();
       });
     }
 
     return () => {
       cancelled = true;
+      cancelScheduledUpdate();
       for (const cleanup of cleanups) cleanup();
     };
-  }, [updateScrollCue]);
+  }, [scheduleScrollCueUpdate, cancelScheduledUpdate]);
 
-  // Recompute whenever children or the active language changes (labels can grow/shrink).
+  // Recompute whenever the active language changes (labels can grow/shrink).
   useEffect(() => {
-    updateScrollCue();
-  }, [updateScrollCue, children, lang]);
+    scheduleScrollCueUpdate();
+  }, [scheduleScrollCueUpdate, lang]);
 
   const handleScroll: UIEventHandler<HTMLDivElement> = (event) => {
-    updateScrollCue();
+    scheduleScrollCueUpdate();
     onScroll?.(event);
   };
 
