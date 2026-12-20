@@ -329,13 +329,24 @@ def test_greek_i18n_disambiguates_queued_held_stalled_and_has_new_item_statuses(
     assert stalled_match and held_match and queued_match
     assert len({stalled_match.group(1), held_match.group(1), queued_match.group(1)}) == 3
 
-    # Both EN and EL must include stuck and watchlist_cap in chat.widgets.itemStatus
+    # Both EN and EL must include canonical and Pulsarr-alias keys in chat.widgets.itemStatus
+    required_item_statuses = (
+        "stuck",
+        "watchlist_cap",
+        "watchlist",
+        "synced",
+        "completed",
+        "approved",
+        "rejected",
+    )
     for section_name, section in (("en", en_part), ("el", el_part)):
         m = re.search(r"itemStatus:\s*\{([^}]+)\}", section)
         assert m, f"Missing itemStatus block in {section_name}"
         block = m.group(1)
-        assert "stuck:" in block, f"Missing stuck in {section_name}.chat.widgets.itemStatus"
-        assert "watchlist_cap:" in block, f"Missing watchlist_cap in {section_name}.chat.widgets.itemStatus"
+        for key in required_item_statuses:
+            assert f"{key}:" in block, f"Missing {key} in {section_name}.chat.widgets.itemStatus"
+        if section_name == "el":
+            assert "Σε αναμονή" not in block
 
 
 def test_admin_routes_return_structured_error_codes_and_preserve_detail(
