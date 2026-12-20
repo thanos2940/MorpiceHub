@@ -19,7 +19,7 @@ from app.security import COOKIE_NAME, encrypt_token, issue_session
 
 @pytest.fixture(autouse=True)
 def hermetic_downloads(monkeypatch):
-    async def fake_dl(user):
+    async def fake_dl(user, **_kwargs):
         return {"available": True, "downloads": []}
 
     monkeypatch.setattr("app.routers.requests.get_filtered_download_telemetry", fake_dl)
@@ -1174,7 +1174,7 @@ def test_get_my_requests_non_pending_queued_item_not_held_when_quota_limited(
     )
 
     # End-to-end check on /api/requests/me
-    async def fake_resolve_pid(_user):
+    async def fake_resolve_pid(_user, **_kwargs):
         return "pul-42"
 
     async def fake_limit_summary(_pid):
@@ -1740,3 +1740,827 @@ def test_cancel_dl_hash_uses_single_hash_lookup_for_403_and_404(
 
     assert unfiltered_spy.await_count == 0
     assert seen_params == [{"hashes": "otherhash123"}, {"hashes": "missinghash999"}]
+
+
+def test_cancelled_and_rejected_audits_on_page_one_prioritize_live_watchlist_and_held_reason(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch
+):
+    """Cancelled/rejected audits on page 1 resolve live watchlist status, held_reason, and plex_url without DB writes."""
+    from app.config import settings
+    from app.integrations.pulsarr import pulsarr
+    from app.routers import requests as requests_router
+
+    requests_router.build_availability_index.cache_clear()
+    requests_router._resolve_plex_url.cache_clear()
+
+    held_audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Held Revival",
+        external_id="rk-held-revival",
+        backend="pulsarr",
+        result="cancelled",
+    )
+    ready_audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Ready Revival",
+        external_id="rk-ready-revival",
+        backend="pulsarr",
+        result="rejected",
+    )
+    inactive_audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Truly Cancelled",
+        external_id="rk-truly-cancelled",
+        backend="pulsarr",
+        result="cancelled",
+    )
+    db.add_all([held_audit, ready_audit, inactive_audit])
+    db.commit()
+    for row in (held_audit, ready_audit, inactive_audit):
+        db.refresh(row)
+
+    async def fake_watchlist(_token, *, limit=50):
+        return [
+            {
+                "title": "Held Revival",
+                "year": 2025,
+                "media_type": "movie",
+                "rating_key": "rk-held-revival",
+                "thumb": "https://img.example/held.jpg",
+            },
+            {
+                "title": "Ready Revival",
+                "year": 2024,
+                "media_type": "movie",
+                "rating_key": "rk-ready-revival",
+                "thumb": "https://img.example/ready.jpg",
+            },
+        ]
+
+    async def fake_limit_summary(_pid):
+        return {
+            "movie": {"used": 3, "limit": 3, "exceeded": True, "watchlist_cap_exceeded": False},
+            "pending_items": [
+                {"rating_key": "rk-held-revival", "title": "Held Revival", "status": "quota_exceeded"}
+            ],
+        }
+
+    async def fake_available(title, year=None, media_type=None, index=None, tmdb_id=None, tvdb_id=None):
+        return title == "Ready Revival"
+
+    async def fake_resolve_plex_url(title, year=None, media_type=None):
+        if title == "Ready Revival":
+            return "https://app.plex.tv/desktop/#!/server/mach-1/details?key=%2Flibrary%2Fmetadata%2F999"
+        return None
+
+    fake_resolve_plex_url.cache_has = lambda *_a, **_kw: True
+
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr:3003")
+    monkeypatch.setattr(pulsarr, "api_key", "key")
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", fake_limit_summary)
+    monkeypatch.setattr(requests_router, "is_media_available_on_server", fake_available)
+    monkeypatch.setattr(requests_router, "_resolve_plex_url", fake_resolve_plex_url)
+    monkeypatch.setattr(plex, "base_url", "http://plex:32400")
+    monkeypatch.setattr(plex, "token", "plex-token")
+    monkeypatch.setattr(settings, "plex_machine_id", "mach-1")
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.get("/api/requests/me")
+    assert resp.status_code == 200
+    by_title = {r["title"]: r for r in resp.json()["requests"]}
+
+    # Live watchlist + Pulsarr hold overrides cancelled audit
+    held = by_title["Held Revival"]
+    assert held["id"] == str(held_audit.id)
+    assert held["status"] == "queued"
+    assert held["held_reason"] == "quota_exceeded"
+    assert held["year"] == 2025
+    assert held["thumb"] == "https://img.example/held.jpg"
+
+    # Live watchlist + available file overrides rejected audit and resolves plex_url
+    ready = by_title["Ready Revival"]
+    assert ready["id"] == str(ready_audit.id)
+    assert ready["status"] == "completed"
+    assert ready["progress"] == 100.0
+    assert ready["has_file"] is True
+    assert ready["plex_url"] == (
+        "https://app.plex.tv/desktop/#!/server/mach-1/details?key=%2Flibrary%2Fmetadata%2F999"
+    )
+
+    # Inactive cancelled audit stays cancelled
+    inactive = by_title["Truly Cancelled"]
+    assert inactive["status"] == "cancelled"
+    assert inactive["held_reason"] is None
+
+    # No duplicate wl-* entries emitted for page-1 audits
+    assert not any(str(r["id"]).startswith("wl-") for r in resp.json()["requests"])
+
+    # No DB write side effects on cancelled/rejected audit rows during GET /me
+    db.expire_all()
+    assert db.get(RequestAudit, held_audit.id).result == "cancelled"
+    assert db.get(RequestAudit, ready_audit.id).result == "rejected"
+
+
+def test_cancelled_audit_on_page_one_prioritizes_active_download_and_arr_queue(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch
+):
+    """Cancelled/rejected audits on page 1 reflect live active downloads and user-owned Arr queue records."""
+    from app.routers import requests as requests_router
+
+    requests_router.build_availability_index.cache_clear()
+
+    dl_audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Stuck Revival",
+        external_id="rk-stuck-revival",
+        backend="pulsarr",
+        result="cancelled",
+    )
+    queue_audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Queued Revival",
+        external_id="rk-queued-revival",
+        backend="pulsarr",
+        result="rejected",
+    )
+    db.add_all([dl_audit, queue_audit])
+    db.commit()
+    db.refresh(dl_audit)
+    db.refresh(queue_audit)
+
+    async def fake_watchlist(_token, *, limit=50):
+        return []
+
+    async def fake_dl(_user):
+        return {
+            "available": True,
+            "downloads": [
+                {
+                    "hash": "hash-stuck-revival",
+                    "title": "Stuck Revival",
+                    "clean_title": "Stuck Revival",
+                    "base_title": "Stuck Revival",
+                    "media_type": "movie",
+                    "progress": 42.5,
+                    "download_speed_human": "0 B/s",
+                    "eta_human": "unknown",
+                    "stuck": True,
+                    "stuck_reason": "no_seeds",
+                    "stuck_message": "No peers available.",
+                }
+            ],
+        }
+
+    async def fake_radarr_tags(_username):
+        return {10}
+
+    async def fake_radarr_queue():
+        return [
+            {
+                "id": 701,
+                "title": "Queued Revival 2025",
+                "status": "downloading",
+                "trackedDownloadState": "downloading",
+                "size": 1000,
+                "sizeleft": 450,
+                "timeleft": "00:12:00",
+                "movie": {"title": "Queued Revival", "tags": [10]},
+            }
+        ]
+
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+    monkeypatch.setattr(requests_router, "get_filtered_download_telemetry", fake_dl)
+    monkeypatch.setattr(radarr, "base_url", "http://radarr:7878")
+    monkeypatch.setattr(radarr, "api_key", "key")
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(sonarr, "base_url", None)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.get("/api/requests/me")
+    assert resp.status_code == 200
+    rows = resp.json()["requests"]
+    by_title = {r["title"]: r for r in rows}
+
+    stuck_item = by_title["Stuck Revival"]
+    assert stuck_item["id"] == str(dl_audit.id)
+    assert stuck_item["status"] == "stuck"
+    assert stuck_item["progress"] == 42.5
+    assert stuck_item["download_speed"] == "0 B/s"
+    assert stuck_item["stuck_reason"] == "no_seeds"
+
+    queue_item = by_title["Queued Revival"]
+    assert queue_item["id"] == str(queue_audit.id)
+    assert queue_item["status"] == "downloading"
+    assert queue_item["progress"] == 55.0
+    assert queue_item["eta"] == "00:12:00"
+
+    # Active download consumed by page-1 audit is not duplicated as synthetic dl-*
+    assert not any(str(r["id"]).startswith("dl-") for r in rows)
+
+
+def test_older_page_cancelled_audit_does_not_drop_live_page_one_items_or_skip_plex_warming(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch
+):
+    """Cancelled/rejected audits on page 2+ do not suppress page-1 live watchlist/download items or Plex warming."""
+    from datetime import UTC, datetime, timedelta
+
+    from app.routers import requests as requests_router
+
+    requests_router.build_availability_index.cache_clear()
+    base_time = datetime(2026, 3, 1, tzinfo=UTC)
+
+    # Older cancelled/rejected audits that sit on page 2 (offset=50)
+    db.add(
+        RequestAudit(
+            user_id=linked_viewer.id,
+            media_type="movie",
+            title="Re-Watchlisted Classic",
+            external_id="rk-classic",
+            backend="pulsarr",
+            result="cancelled",
+            created_at=base_time,
+        )
+    )
+    db.add(
+        RequestAudit(
+            user_id=linked_viewer.id,
+            media_type="movie",
+            title="Re-Downloading Classic",
+            external_id="rk-redl",
+            backend="pulsarr",
+            result="rejected",
+            created_at=base_time + timedelta(minutes=1),
+        )
+    )
+    # 50 newer completed audits occupying page 1
+    for idx in range(50):
+        db.add(
+            RequestAudit(
+                user_id=linked_viewer.id,
+                media_type="movie",
+                title=f"Newer Film {idx:02d}",
+                external_id=f"rk-new-{idx}",
+                backend="pulsarr",
+                result="completed",
+                created_at=base_time + timedelta(hours=1, minutes=idx),
+            )
+        )
+    db.commit()
+
+    warmed_titles: list[str] = []
+
+    async def spy_warm(titles, gate=None):
+        warmed_titles.extend(titles)
+
+    async def fake_watchlist(_token, *, limit=50):
+        return [
+            {
+                "title": "Re-Watchlisted Classic",
+                "year": 1999,
+                "media_type": "movie",
+                "rating_key": "rk-classic",
+            }
+        ]
+
+    async def fake_dl(_user):
+        return {
+            "available": True,
+            "downloads": [
+                {
+                    "hash": "hash-redl",
+                    "title": "Re-Downloading Classic",
+                    "clean_title": "Re-Downloading Classic",
+                    "base_title": "Re-Downloading Classic",
+                    "media_type": "movie",
+                    "progress": 33.0,
+                    "stuck": False,
+                }
+            ],
+        }
+
+    monkeypatch.setattr(requests_router, "warm_plex_lookups", spy_warm)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+    monkeypatch.setattr(requests_router, "get_filtered_download_telemetry", fake_dl)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.get("/api/requests/me?limit=50&offset=0")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["has_more"] is True
+
+    by_id = {r["id"]: r for r in body["requests"]}
+    assert "wl-rk-classic" in by_id
+    assert by_id["wl-rk-classic"]["status"] == "queued"
+    assert "dl-hash-redl" in by_id
+    assert by_id["dl-hash-redl"]["status"] == "downloading"
+    assert by_id["dl-hash-redl"]["progress"] == 33.0
+
+    assert "Re-Watchlisted Classic" in warmed_titles
+    assert "Re-Downloading Classic" in warmed_titles
+
+
+def test_cancel_shadowed_cancelled_audit_cleans_up_live_watchlist_and_arr_queue(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch
+):
+    """Cancelling a shadowed cancelled/rejected audit removes live watchlist + Arr queue items; inactive returns alreadyCancelled."""
+    shadowed_movie = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Re-Added Movie",
+        external_id="rk-readded-movie",
+        backend="pulsarr",
+        result="cancelled",
+    )
+    shadowed_show = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="show",
+        title="Re-Added Show",
+        external_id="rk-readded-show",
+        backend="pulsarr",
+        result="rejected",
+    )
+    inactive_movie = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Long Gone Movie",
+        external_id="rk-long-gone",
+        backend="pulsarr",
+        result="cancelled",
+    )
+    db.add_all([shadowed_movie, shadowed_show, inactive_movie])
+    db.commit()
+    for row in (shadowed_movie, shadowed_show, inactive_movie):
+        db.refresh(row)
+
+    removed_watchlist: list[str] = []
+    deleted_radarr_ids: list[int] = []
+    deleted_sonarr_ids: list[int] = []
+
+    async def fake_watchlist(_token, *, limit=50):
+        return [
+            {
+                "title": "Re-Added Movie",
+                "year": 2025,
+                "media_type": "movie",
+                "rating_key": "rk-readded-movie",
+            }
+        ]
+
+    async def fake_remove_watchlist(rating_key, _token):
+        removed_watchlist.append(rating_key)
+        return True
+
+    async def fake_radarr_tags(_username):
+        return {5}
+
+    async def fake_radarr_queue():
+        return [
+            {
+                "id": 901,
+                "title": "Re-Added Movie 2025",
+                "movie": {"title": "Re-Added Movie", "tags": [5]},
+            }
+        ]
+
+    async def fake_radarr_delete(queue_id, **_kwargs):
+        deleted_radarr_ids.append(queue_id)
+        return True
+
+    async def fake_sonarr_tags(_username):
+        return {8}
+
+    async def fake_sonarr_queue():
+        return [
+            {
+                "id": 902,
+                "title": "Re-Added Show S01E01",
+                "series": {"title": "Re-Added Show", "tags": [8]},
+            }
+        ]
+
+    async def fake_sonarr_delete(queue_id, **_kwargs):
+        deleted_sonarr_ids.append(queue_id)
+        return True
+
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+    monkeypatch.setattr(plex_discover, "remove_from_watchlist", fake_remove_watchlist)
+    monkeypatch.setattr(radarr, "base_url", "http://radarr:7878")
+    monkeypatch.setattr(radarr, "api_key", "key")
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "delete_queue_item", fake_radarr_delete)
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr:8989")
+    monkeypatch.setattr(sonarr, "api_key", "key")
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_sonarr_tags)
+    monkeypatch.setattr(sonarr, "get_queue", fake_sonarr_queue)
+    monkeypatch.setattr(sonarr, "delete_queue_item", fake_sonarr_delete)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+
+    # 1. Shadowed cancelled movie -> removes watchlist + deletes Radarr queue item
+    resp1 = client.post(f"/api/requests/{shadowed_movie.id}/cancel")
+    assert resp1.status_code == 200
+    body1 = resp1.json()
+    assert body1["ok"] is True
+    assert body1["status"] == "cancelled"
+    assert body1["message_key"] == "requests.cancelSuccess"
+    assert removed_watchlist == ["rk-readded-movie"]
+    assert deleted_radarr_ids == [901]
+
+    # 2. Shadowed rejected show with Sonarr queue only -> deletes Sonarr queue item, skips watchlist remove
+    resp2 = client.post(f"/api/requests/{shadowed_show.id}/cancel")
+    assert resp2.status_code == 200
+    body2 = resp2.json()
+    assert body2["ok"] is True
+    assert body2["status"] == "cancelled"
+    assert body2["message_key"] == "requests.cancelSuccess"
+    assert removed_watchlist == ["rk-readded-movie"]
+    assert deleted_sonarr_ids == [902]
+    db.refresh(shadowed_show)
+    assert shadowed_show.result == "cancelled"
+
+    # 3. Truly inactive cancelled movie -> idempotent alreadyCancelled, no upstream deletes
+    resp3 = client.post(f"/api/requests/{inactive_movie.id}/cancel")
+    assert resp3.status_code == 200
+    body3 = resp3.json()
+    assert body3["ok"] is True
+    assert body3["status"] == "cancelled"
+    assert body3["message_key"] == "requests.alreadyCancelled"
+    assert removed_watchlist == ["rk-readded-movie"]
+    assert deleted_radarr_ids == [901]
+    assert deleted_sonarr_ids == [902]
+
+
+def test_cancel_synthetic_radarr_movie_download_deletes_queue_and_cancels_audit(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch
+):
+    """Canceling a hashless Radarr movie via dl-synth-* deletes its queue record and cancels audits."""
+    from app.integrations.downloads import get_filtered_download_telemetry
+    from app.integrations.qbittorrent import qbittorrent
+
+    monkeypatch.setattr(
+        "app.routers.requests.get_filtered_download_telemetry",
+        get_filtered_download_telemetry,
+    )
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "test-key")
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+
+    record = {
+        "id": 401,
+        "downloadId": "",
+        "title": "Dune.Part.Two.2024.2160p",
+        "status": "downloading",
+        "trackedDownloadStatus": "ok",
+        "trackedDownloadState": "downloading",
+        "size": 1000,
+        "sizeleft": 400,
+        "movie": {"id": 12, "title": "Dune: Part Two", "year": 2024, "tags": [10]},
+    }
+    delete_calls: list[tuple[int, bool, bool]] = []
+
+    async def fake_radarr_queue():
+        return [record]
+
+    async def fake_radarr_tags(username: str):
+        return {10} if username == linked_viewer.username.lower() else set()
+
+    async def fake_delete(queue_id: int, remove_from_client: bool = True, blocklist: bool = False):
+        delete_calls.append((queue_id, remove_from_client, blocklist))
+        return True
+
+    async def empty_watchlist(_token, *, limit=50):
+        return []
+
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+    monkeypatch.setattr(radarr, "delete_queue_item", fake_delete)
+    monkeypatch.setattr(plex_discover, "get_watchlist", empty_watchlist)
+
+    # Default telemetry must not expose _arr_records; include_queue_records=True must attach them.
+    public_telemetry = asyncio.run(get_filtered_download_telemetry(linked_viewer))
+    assert len(public_telemetry["downloads"]) == 1
+    assert "_arr_records" not in public_telemetry["downloads"][0]
+
+    internal_telemetry = asyncio.run(
+        get_filtered_download_telemetry(linked_viewer, include_queue_records=True)
+    )
+    assert internal_telemetry["downloads"][0]["_arr_records"] == [record]
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    me_resp = client.get("/api/requests/me")
+    assert me_resp.status_code == 200
+    rows = me_resp.json()["requests"]
+    assert len(rows) == 1
+    synth_id = rows[0]["id"]
+    assert synth_id.startswith("dl-synth-")
+
+    # Create a matching RequestAudit to verify _cancel_matching_audits marks it cancelled.
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Dune: Part Two",
+        external_id="rk-dune-synth",
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    cancel_resp = client.post(f"/api/requests/{synth_id}/cancel")
+    assert cancel_resp.status_code == 200
+    body = cancel_resp.json()
+    assert body["ok"] is True
+    assert body["id"] == synth_id
+    assert body["status"] == "cancelled"
+    assert body["message_key"] == "requests.cancelSuccess"
+
+    assert delete_calls == [(401, True, False)]
+    db.refresh(audit)
+    assert audit.result == "cancelled"
+
+
+def test_cancel_synthetic_sonarr_season_pack_deletes_all_episode_records(
+    client: TestClient, linked_viewer: User, monkeypatch
+):
+    """Canceling a multi-episode hashless Sonarr season pack deletes every backing queue record."""
+    records = [
+        {
+            "id": 500 + ep,
+            "downloadId": "",
+            "title": "Severance.S02.1080p.WEB-DL",
+            "status": "downloading",
+            "trackedDownloadStatus": "ok",
+            "trackedDownloadState": "downloading",
+            "size": 2000,
+            "sizeleft": 1000,
+            "series": {"id": 8, "title": "Severance", "year": 2022, "tags": [15]},
+            "episode": {"seasonNumber": 2, "episodeNumber": ep},
+        }
+        for ep in (1, 2, 3)
+    ]
+    deleted_ids: list[int] = []
+    seen_include_queue_records: list[bool] = []
+
+    async def fake_telemetry(_user, *, include_queue_records: bool = False):
+        seen_include_queue_records.append(include_queue_records)
+        item = {
+            "hash": "",
+            "title": "Severance - S02 (3 episodes)",
+            "name": "Severance - S02 (3 episodes)",
+            "clean_title": "Severance - S02 (3 episodes)",
+            "base_title": "Severance",
+            "media_type": "show",
+            "season": 2,
+            "progress": 50.0,
+            "stuck": False,
+        }
+        if include_queue_records:
+            item["_arr_records"] = list(records)
+        return {"available": True, "downloads": [item]}
+
+    async def fake_delete(queue_id: int, remove_from_client: bool = True, blocklist: bool = False):
+        deleted_ids.append(queue_id)
+        return True
+
+    async def empty_watchlist(_token, *, limit=50):
+        return []
+
+    monkeypatch.setattr("app.routers.requests.get_filtered_download_telemetry", fake_telemetry)
+    monkeypatch.setattr(sonarr, "delete_queue_item", fake_delete)
+    monkeypatch.setattr(plex_discover, "get_watchlist", empty_watchlist)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    me_resp = client.get("/api/requests/me")
+    assert me_resp.status_code == 200
+    rows = me_resp.json()["requests"]
+    assert len(rows) == 1
+    synth_id = rows[0]["id"]
+    assert synth_id.startswith("dl-synth-")
+    assert "3 episodes" in rows[0]["title"]
+
+    cancel_resp = client.post(f"/api/requests/{synth_id}/cancel")
+    assert cancel_resp.status_code == 200
+    assert cancel_resp.json()["message_key"] == "requests.cancelSuccess"
+    assert deleted_ids == [501, 502, 503]
+    assert seen_include_queue_records == [False, True]
+
+
+def test_cancel_synthetic_stuck_record_blocklists_on_delete(
+    client: TestClient, linked_viewer: User, monkeypatch
+):
+    """Canceling a stuck hashless record passes blocklist=True to delete_queue_item."""
+    from app.integrations.downloads import get_filtered_download_telemetry
+    from app.integrations.qbittorrent import qbittorrent
+
+    monkeypatch.setattr(
+        "app.routers.requests.get_filtered_download_telemetry",
+        get_filtered_download_telemetry,
+    )
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "test-key")
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+
+    stuck_record = {
+        "id": 601,
+        "downloadId": "",
+        "title": "Oppenheimer.2023.1080p",
+        "status": "completed",
+        "trackedDownloadStatus": "warning",
+        "trackedDownloadState": "importFailed",
+        "statusMessages": [{"title": "Import", "messages": ["No files found are eligible for import"]}],
+        "size": 1000,
+        "sizeleft": 0,
+        "movie": {"id": 22, "title": "Oppenheimer", "year": 2023, "tags": [10]},
+    }
+    delete_calls: list[tuple[int, bool, bool]] = []
+
+    async def fake_radarr_queue():
+        return [stuck_record]
+
+    async def fake_radarr_tags(username: str):
+        return {10} if username == linked_viewer.username.lower() else set()
+
+    async def fake_delete(queue_id: int, remove_from_client: bool = True, blocklist: bool = False):
+        delete_calls.append((queue_id, remove_from_client, blocklist))
+        return True
+
+    async def empty_watchlist(_token, *, limit=50):
+        return []
+
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+    monkeypatch.setattr(radarr, "delete_queue_item", fake_delete)
+    monkeypatch.setattr(plex_discover, "get_watchlist", empty_watchlist)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    me_resp = client.get("/api/requests/me")
+    assert me_resp.status_code == 200
+    rows = me_resp.json()["requests"]
+    assert len(rows) == 1
+    assert rows[0]["status"] == "stuck"
+    synth_id = rows[0]["id"]
+    assert synth_id.startswith("dl-synth-")
+
+    cancel_resp = client.post(f"/api/requests/{synth_id}/cancel")
+    assert cancel_resp.status_code == 200
+    assert delete_calls == [(601, True, True)]
+
+
+def test_cancel_synthetic_download_cross_user_isolation_returns_404(
+    client: TestClient, linked_viewer: User, other_user: User, monkeypatch
+):
+    """Another user cannot cancel a hashless download and receives HTTP 404 without leaking existence."""
+    from app.integrations.downloads import get_filtered_download_telemetry
+    from app.integrations.qbittorrent import qbittorrent
+
+    monkeypatch.setattr(
+        "app.routers.requests.get_filtered_download_telemetry",
+        get_filtered_download_telemetry,
+    )
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "test-key")
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+
+    record = {
+        "id": 701,
+        "downloadId": "",
+        "title": "Arrival.2016.1080p",
+        "status": "downloading",
+        "trackedDownloadStatus": "ok",
+        "trackedDownloadState": "downloading",
+        "size": 1000,
+        "sizeleft": 500,
+        "movie": {"id": 31, "title": "Arrival", "year": 2016, "tags": [10]},
+    }
+    delete_calls: list[int] = []
+
+    async def fake_radarr_queue():
+        return [record]
+
+    async def fake_radarr_tags(username: str):
+        if username == linked_viewer.username.lower():
+            return {10}
+        return {20}
+
+    async def fake_delete(queue_id: int, remove_from_client: bool = True, blocklist: bool = False):
+        delete_calls.append(queue_id)
+        return True
+
+    async def empty_watchlist(_token, *, limit=50):
+        return []
+
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+    monkeypatch.setattr(radarr, "delete_queue_item", fake_delete)
+    monkeypatch.setattr(plex_discover, "get_watchlist", empty_watchlist)
+
+    # Owner discovers the synthetic ID
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    me_resp = client.get("/api/requests/me")
+    assert me_resp.status_code == 200
+    synth_id = me_resp.json()["requests"][0]["id"]
+    assert synth_id.startswith("dl-synth-")
+
+    # Other user attempts to cancel it -> 404 and nothing deleted
+    client.cookies.set(COOKIE_NAME, issue_session(other_user.id))
+    resp = client.post(f"/api/requests/{synth_id}/cancel")
+    assert resp.status_code == 404
+    assert delete_calls == []
+
+
+def test_cancel_synthetic_missing_id_returns_404_without_raw_hash_fallback(
+    client: TestClient, linked_viewer: User, monkeypatch
+):
+    """A missing dl-synth-* ID returns HTTP 404 and never falls through to raw-hash lookups."""
+    from unittest.mock import AsyncMock
+
+    from app.integrations.qbittorrent import qbittorrent
+
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "test-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr-test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "test-key")
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb-test:8080")
+
+    radarr_queue_spy = AsyncMock(side_effect=AssertionError("radarr.get_queue must not be called"))
+    sonarr_queue_spy = AsyncMock(side_effect=AssertionError("sonarr.get_queue must not be called"))
+    qb_torrents_spy = AsyncMock(side_effect=AssertionError("qbittorrent.get_torrents must not be called"))
+
+    monkeypatch.setattr(radarr, "get_queue", radarr_queue_spy)
+    monkeypatch.setattr(sonarr, "get_queue", sonarr_queue_spy)
+    monkeypatch.setattr(qbittorrent, "get_torrents", qb_torrents_spy)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post("/api/requests/dl-synth-deadbeef1234/cancel")
+    assert resp.status_code == 404
+    assert radarr_queue_spy.await_count == 0
+    assert sonarr_queue_spy.await_count == 0
+    assert qb_torrents_spy.await_count == 0
+
+
+def test_cancel_synthetic_delete_failure_returns_502(
+    client: TestClient, linked_viewer: User, monkeypatch
+):
+    """If deleting all backing queue records fails, cancel_request returns HTTP 502."""
+    from app.integrations.downloads import get_filtered_download_telemetry
+    from app.integrations.qbittorrent import qbittorrent
+
+    monkeypatch.setattr(
+        "app.routers.requests.get_filtered_download_telemetry",
+        get_filtered_download_telemetry,
+    )
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "test-key")
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+
+    record = {
+        "id": 801,
+        "downloadId": "",
+        "title": "Blade.Runner.2049.2017.1080p",
+        "status": "downloading",
+        "trackedDownloadStatus": "ok",
+        "trackedDownloadState": "downloading",
+        "size": 1000,
+        "sizeleft": 500,
+        "movie": {"id": 41, "title": "Blade Runner 2049", "year": 2017, "tags": [10]},
+    }
+
+    async def fake_radarr_queue():
+        return [record]
+
+    async def fake_radarr_tags(username: str):
+        return {10} if username == linked_viewer.username.lower() else set()
+
+    async def failing_delete(queue_id: int, remove_from_client: bool = True, blocklist: bool = False):
+        return False
+
+    async def empty_watchlist(_token, *, limit=50):
+        return []
+
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+    monkeypatch.setattr(radarr, "delete_queue_item", failing_delete)
+    monkeypatch.setattr(plex_discover, "get_watchlist", empty_watchlist)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    me_resp = client.get("/api/requests/me")
+    assert me_resp.status_code == 200
+    synth_id = me_resp.json()["requests"][0]["id"]
+    assert synth_id.startswith("dl-synth-")
+
+    resp = client.post(f"/api/requests/{synth_id}/cancel")
+    assert resp.status_code == 502
+

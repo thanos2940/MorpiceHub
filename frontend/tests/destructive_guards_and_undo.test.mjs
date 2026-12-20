@@ -91,6 +91,69 @@ test("Toast renders interactive Undo pill button when undoLabel and onUndo are p
   assert.doesNotMatch(withoutUndoHtml, />Undo<\/button>/, "Plain toast must not render Undo button");
 });
 
+test("Toast stacks Undo action onto a dedicated row below sm and clamps only undo messages to 2 lines", async () => {
+  const { Toast } = await server.ssrLoadModule("./src/components/Toast.tsx");
+
+  const withUndoHtml = renderToStaticMarkup(
+    React.createElement(Toast, {
+      toast: {
+        id: "undo-layout-1",
+        type: "info",
+        title: "Η συζήτηση διαγράφηκε",
+        message: "Γιατί κάνει transcoding το Dune Part Two στο σαλόνι;",
+        undoLabel: "Αναίρεση",
+        onUndo: () => {},
+      },
+      onClose: () => {},
+    }),
+  );
+
+  const undoButtonMatches = withUndoHtml.match(/<button\b[^>]*>Αναίρεση<\/button>/g) ?? [];
+  assert.equal(undoButtonMatches.length, 1, "Undo toast must render exactly one interactive Undo button");
+
+  assert.match(
+    withUndoHtml,
+    /<div class="[^"]*\bflex\b[^"]*\bmin-w-0\b[^"]*\bflex-1\b[^"]*\bflex-col\b[^"]*\bsm:flex-row\b[^"]*">[\s\S]*?<button\b[^>]*>Αναίρεση<\/button><\/div>/,
+    "Undo button must live inside the responsive flex-col sm:flex-row container alongside the text column",
+  );
+
+  const closeContainerMatch = withUndoHtml.match(
+    /<div class="-mr-1\.5 -mt-1\.5 flex shrink-0 items-center">([\s\S]*?)<\/div>/,
+  );
+  assert.ok(closeContainerMatch, "Close button must stay in its dedicated top-right container");
+  assert.match(closeContainerMatch[1], /aria-label="Close"/);
+  assert.doesNotMatch(
+    closeContainerMatch[1],
+    /Αναίρεση/,
+    "Undo button must be rendered outside the close-button container",
+  );
+
+  assert.match(
+    withUndoHtml,
+    /<p class="[^"]*\bbreak-words\b[^"]*\bline-clamp-2\b[^"]*">Γιατί κάνει transcoding το Dune Part Two στο σαλόνι;<\/p>/,
+    "Undo toast message must apply break-words and line-clamp-2",
+  );
+
+  const errorToastHtml = renderToStaticMarkup(
+    React.createElement(Toast, {
+      toast: {
+        id: "err-layout-1",
+        type: "error",
+        title: "Error",
+        message: "A detailed error message that must stay readable in full without clamping.",
+        diagnostic: { code: 502, detail: "Upstream timeout" },
+      },
+      onClose: () => {},
+      showDiagnostics: true,
+    }),
+  );
+  assert.doesNotMatch(
+    errorToastHtml,
+    /\bline-clamp-2\b/,
+    "Non-undo toasts must not apply line-clamp-2 so error messages remain readable in full",
+  );
+});
+
 test("Toast preserves hover/focus pause synced with countdown timer and wires Ctrl+Z/Meta+Z + Escape shortcuts", () => {
   const toastSrc = readSrc("components/Toast.tsx");
   assert.match(toastSrc, /undoLabel\?: string/);

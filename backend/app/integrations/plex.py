@@ -200,7 +200,9 @@ class PlexClient(ServiceClient):
         return headers
 
     async def healthcheck(self) -> Any:
-        return await self.get("/identity")
+        # Unlike /identity, the root endpoint requires X-Plex-Token, so a pass
+        # also proves the configured token is valid.
+        return await self.get("/")
 
     @async_ttl_cache(ttl=TTL_QUERY)
     async def search(self, query: str, limit: int = 8) -> list[dict]:
