@@ -1590,7 +1590,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   plexLibraries: (options?: GetRequestOptions) =>
-    request<{ libraries: PlexLibrarySection[]; email_configured: boolean }>(
+    request<PlexLibrariesResponse>(
       "/admin/plex/libraries",
       undefined,
       DEFAULT_TIMEOUT_MS,
@@ -1765,6 +1765,17 @@ export interface PlexLibrarySection {
   title: string;
   type: string;
   default_selected: boolean;
+}
+
+export interface PlexLibrariesError {
+  error_code: string;
+  detail?: string | null;
+}
+
+export interface PlexLibrariesResponse {
+  libraries: PlexLibrarySection[];
+  email_configured: boolean;
+  libraries_error?: PlexLibrariesError | null;
 }
 
 export interface InviteUserPayload {

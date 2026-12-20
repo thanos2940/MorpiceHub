@@ -759,10 +759,16 @@ def test_admin_endpoints_return_503_service_in_maintenance_without_warnings(
         r_reject = as_owner.post("/api/admin/approvals/req-1/reject", json={})
         r_approvals = as_owner.get("/api/admin/approvals")
 
-    for resp in (r_spec, r_libs, r_approve, r_reject, r_approvals):
+    for resp in (r_spec, r_approve, r_reject, r_approvals):
         assert resp.status_code == 503
         body = resp.json()
         assert body["error_code"] == "service_in_maintenance"
+
+    assert r_libs.status_code == 200
+    libs_body = r_libs.json()
+    assert libs_body["libraries"] == []
+    assert isinstance(libs_body["email_configured"], bool)
+    assert libs_body["libraries_error"]["error_code"] == "service_in_maintenance"
 
     assert _warnings_only(caplog.records) == []
 
