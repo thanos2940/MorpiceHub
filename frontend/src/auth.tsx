@@ -72,19 +72,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const activeRouteRef = useRef(`${location.pathname}${location.search}`);
   activeRouteRef.current = `${location.pathname}${location.search}`;
   const offlineRef = useRef(offline);
+  const sessionExpiredRef = useRef(sessionExpired);
   const userRef = useRef<User | null>(user);
   userRef.current = user;
 
   const refresh = useCallback(async () => {
     const recoveringFromOffline = offlineRef.current;
+    const recoveringFromSessionExpiry = sessionExpiredRef.current;
     try {
       const me = await api.me();
       setUser(me);
       setSignedInHint(true);
+      sessionExpiredRef.current = false;
       setSessionExpired(false);
       offlineRef.current = false;
       setOffline(false);
-      if (recoveringFromOffline) {
+      if (recoveringFromOffline || recoveringFromSessionExpiry) {
         emitConnectivityRecovery();
       }
       // The account's saved language wins over the browser default.
@@ -108,6 +111,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setOffline(false);
         if (userRef.current) {
           saveReturnPath(activeRouteRef.current);
+          sessionExpiredRef.current = true;
           setSessionExpired(true);
         } else {
           setUser(null);
@@ -154,6 +158,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (userRef.current) {
           saveReturnPath(activeRouteRef.current);
           setSignedInHint(false);
+          sessionExpiredRef.current = true;
           setSessionExpired(true);
           setOffline(false);
         } else {
@@ -173,6 +178,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     saveReturnPath(activeRouteRef.current);
     clearApiCache();
     setSignedInHint(false);
+    sessionExpiredRef.current = true;
     setSessionExpired(true);
     setUser(null);
     offlineRef.current = false;
@@ -189,6 +195,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } finally {
       clearApiCache();
       setSignedInHint(false);
+      sessionExpiredRef.current = false;
       setSessionExpired(false);
       clearReturnPath();
       setUser(null);

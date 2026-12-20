@@ -2,12 +2,25 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 
-import { api, ApiError, NetworkError, PIN_PENDING } from "../api";
+import { api, ApiError, PIN_PENDING } from "../api";
 import { useAuth } from "../auth";
 import { AlertIcon, BookIcon, CheckIcon, Spinner } from "../components/Icons";
 import { BrandMark } from "../components/Layout";
 import { Segmented } from "../components/Segmented";
+import {
+  classifyLoginError,
+  isServerErrorStatus,
+  isUnavailableLoginError,
+  MAX_CONSECUTIVE_SERVER_ERRORS,
+} from "../utils/loginErrors";
 import { isStandalone } from "../utils/platform";
+
+export {
+  classifyLoginError,
+  isServerErrorStatus,
+  isUnavailableLoginError,
+  MAX_CONSECUTIVE_SERVER_ERRORS,
+};
 
 // "handoff": Plex approved the sign-in in a browser that did not start it —
 // typically Safari, when the sign-in began in the home-screen app. The app
@@ -16,22 +29,6 @@ type Phase = "idle" | "waiting" | "denied" | "failed" | "unavailable" | "handoff
 
 const POLL_INTERVAL = 2000;
 const POLL_TIMEOUT = 5 * 60 * 1000;
-export const MAX_CONSECUTIVE_SERVER_ERRORS = 3;
-
-export function isServerErrorStatus(status: number): boolean {
-  return status >= 500 && status < 600;
-}
-
-export function isUnavailableLoginError(error: unknown): boolean {
-  return (
-    error instanceof NetworkError ||
-    (error instanceof ApiError && isServerErrorStatus(error.status))
-  );
-}
-
-export function classifyLoginError(error: unknown): "unavailable" | "failed" {
-  return isUnavailableLoginError(error) ? "unavailable" : "failed";
-}
 
 export default function LoginPage() {
   const { t, i18n } = useTranslation();

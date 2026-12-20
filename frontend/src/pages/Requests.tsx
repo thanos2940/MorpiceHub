@@ -390,7 +390,7 @@ export function formatDegradedServices(
 
 export default function RequestsPage() {
   const { t, i18n } = useTranslation();
-  const { user } = useAuth();
+  const { user, sessionExpired } = useAuth();
   const isAdmin = user?.role === "admin";
   const navigate = useNavigate();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
@@ -748,6 +748,7 @@ export default function RequestsPage() {
     activeMs: POLL_INTERVAL,
     idleMs: IDLE_POLL_INTERVAL,
     isActive: hasMovingRequest || postKickstartFastPoll,
+    enabled: !sessionExpired,
   });
 
   // Load supplementary subtitle badges and Leaving Soon items once on mount

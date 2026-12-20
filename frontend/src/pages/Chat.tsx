@@ -660,7 +660,7 @@ export function reconcileAttachedStream(
 
 const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean }) {
   const { t, i18n } = useTranslation();
-  const { user, refresh } = useAuth();
+  const { user, refresh, sessionExpired } = useAuth();
   const { owner_name: ownerName, discord_configured: discordConfigured } = useAppConfig();
   const location = useLocation();
   const navigate = useNavigate();
@@ -886,7 +886,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     activeMs: 12_000,
     idleMs: 45_000,
     isActive: Boolean(activeSession) || activeDownloads.length > 0,
-    enabled: active,
+    enabled: active && !sessionExpired,
   });
 
   const historyLoadedOkRef = useRef(false);

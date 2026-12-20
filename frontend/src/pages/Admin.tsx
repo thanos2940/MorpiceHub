@@ -28,6 +28,7 @@ import {
   type ServerLoad,
   type SharedMutationItem,
 } from "../api";
+import { useAuth } from "../auth";
 import {
   AlertIcon,
   BookmarkIcon,
@@ -281,6 +282,7 @@ export function resolveAdminErrorMessage(
 
 export default function AdminPage() {
   const { t, i18n } = useTranslation();
+  const { sessionExpired } = useAuth();
   const getStuckCopy = useStuckCopy();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -597,6 +599,7 @@ export default function AdminPage() {
 
   usePolling(pollOverview, {
     activeMs: OVERVIEW_POLL_MS,
+    enabled: !sessionExpired,
   });
 
   const prevTabRef = useRef<Tab | null>(null);
@@ -638,7 +641,7 @@ export default function AdminPage() {
     activeMs: LIVE_ACTIVE_POLL_MS,
     idleMs: LIVE_IDLE_POLL_MS,
     isActive: isLiveActive,
-    enabled: isLiveTab,
+    enabled: isLiveTab && !sessionExpired,
   });
 
   const refreshActiveTab = useCallback(async () => {

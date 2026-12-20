@@ -180,8 +180,8 @@ test("Admin.tsx merges server health & load metrics and gates usePolling to live
   );
   assert.match(
     admin,
-    /usePolling\(pollOverview,\s*\{\s*activeMs:\s*OVERVIEW_POLL_MS,\s*\}\)/,
-    "Admin.tsx must poll overview via usePolling on a 60-second cadence",
+    /usePolling\(pollOverview,\s*\{\s*activeMs:\s*OVERVIEW_POLL_MS,\s*enabled:\s*!sessionExpired,\s*\}\)/,
+    "Admin.tsx must poll overview via usePolling on a 60-second cadence and pause on sessionExpired",
   );
 
   // Extract downloads and streams branches inside loadTab and verify neither calls api.adminOverview.

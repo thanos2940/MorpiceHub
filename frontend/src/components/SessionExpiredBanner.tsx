@@ -4,6 +4,11 @@ import { useLocation } from "react-router-dom";
 
 import { api, ApiError, PIN_PENDING } from "../api";
 import { useAuth } from "../auth";
+import {
+  classifyLoginError,
+  isUnavailableLoginError,
+  MAX_CONSECUTIVE_SERVER_ERRORS,
+} from "../utils/loginErrors";
 import { isStandalone } from "../utils/platform";
 import { saveReturnPath } from "../utils/returnPath";
 import { AlertIcon, Spinner } from "./Icons";
@@ -12,11 +17,6 @@ type Phase = "idle" | "waiting" | "denied" | "failed" | "unavailable";
 
 const POLL_INTERVAL = 2000;
 const POLL_TIMEOUT = 5 * 60 * 1000;
-const MAX_CONSECUTIVE_SERVER_ERRORS = 3;
-
-function isServerErrorStatus(status: number): boolean {
-  return status >= 500 && status < 600;
-}
 
 /**
  * Root-level floating frosted-glass session-expired banner.
@@ -27,10 +27,11 @@ function isServerErrorStatus(status: number): boolean {
  */
 export function SessionExpiredBanner() {
   const { t } = useTranslation();
-  const { user, sessionExpired, refresh } = useAuth();
+  const { user, offline, sessionExpired, refresh } = useAuth();
   const location = useLocation();
   const [phase, setPhase] = useState<Phase>("idle");
   const [authUrl, setAuthUrl] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState(false);
   const timer = useRef<number | null>(null);
   const cancelled = useRef(false);
   const inFlight = useRef(false);
@@ -94,13 +95,13 @@ export function SessionExpiredBanner() {
             setPhase("failed");
             return;
           }
-          if (isServerErrorStatus(error.status)) {
-            consecutiveServerErrors += 1;
-            if (consecutiveServerErrors >= MAX_CONSECUTIVE_SERVER_ERRORS) {
-              stopPolling();
-              setPhase("unavailable");
-              return;
-            }
+        }
+        if (isUnavailableLoginError(error)) {
+          consecutiveServerErrors += 1;
+          if (consecutiveServerErrors >= MAX_CONSECUTIVE_SERVER_ERRORS) {
+            stopPolling();
+            setPhase("unavailable");
+            return;
           }
         }
         shouldScheduleNext = true;
@@ -147,62 +148,98 @@ export function SessionExpiredBanner() {
       }
       opened.opener = null;
       startPolling();
-    } catch {
-      setPhase("failed");
+    } catch (error) {
+      setPhase(classifyLoginError(error));
     }
   }, [location.pathname, location.search, startPolling]);
 
+  const cancelWaiting = useCallback(() => {
+    stopPolling();
+    setPhase("idle");
+    setAuthUrl(null);
+  }, [stopPolling]);
+
+  const handleRetry = useCallback(async () => {
+    if (retrying) return;
+    setRetrying(true);
+    try {
+      await refresh();
+    } finally {
+      setRetrying(false);
+    }
+  }, [refresh, retrying]);
+
   if (!user || !sessionExpired) return null;
 
-  const message =
-    phase === "denied"
-      ? t("login.denied")
-      : phase === "failed"
-        ? t("login.failed")
-        : phase === "unavailable"
-          ? t("login.serverUnavailable")
-          : t("common.sessionExpiredBanner");
+  const message = offline
+    ? t("common.offlineBanner")
+    : phase === "waiting"
+      ? t("login.connecting")
+      : phase === "denied"
+        ? t("login.denied")
+        : phase === "failed"
+          ? t("login.failed")
+          : phase === "unavailable"
+            ? t("login.serverUnavailable")
+            : t("common.sessionExpiredBanner");
 
   return (
-    <div className="pointer-events-none fixed inset-x-0 top-[calc(var(--safe-top)+68px)] z-50 flex justify-center px-5 sm:px-6 lg:left-[272px] lg:px-8">
+    <div className="pointer-events-none fixed inset-x-0 top-[calc(var(--safe-top)+68px)] z-50 flex justify-center px-4 sm:px-6 lg:left-[272px] lg:px-8">
       <div
         role="alert"
-        className="glass pointer-events-auto inline-flex max-w-full items-center gap-2.5 rounded-full border border-white/10 py-1.5 pl-3.5 pr-2 text-footnote font-medium text-label shadow-[0_8px_24px_rgba(0,0,0,0.35)] animate-banner-in"
+        className="glass pointer-events-auto w-full max-w-md rounded-2xl border border-white/10 text-footnote font-medium text-label shadow-[0_8px_24px_rgba(0,0,0,0.35)] animate-banner-in"
       >
-        {phase === "waiting" ? (
-          <>
-            <Spinner className="h-4 w-4 shrink-0 text-accent-text" />
-            <span className="truncate">{t("login.connecting")}</span>
-            {authUrl && (
-              <>
-                <span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-white/15" />
+        <div className="flex items-start gap-2.5 px-4 py-3">
+          {!offline && phase === "waiting" ? (
+            <Spinner className="mt-0.5 h-4 w-4 shrink-0 text-accent-text" />
+          ) : (
+            <AlertIcon
+              className={`mt-0.5 h-4 w-4 shrink-0 ${!offline && phase === "denied" ? "text-danger" : "text-warning"}`}
+            />
+          )}
+          <p className="min-w-0 flex-1 break-words leading-relaxed text-label">{message}</p>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-end gap-2 border-t border-white/10 px-3 py-1">
+          {offline ? (
+            <button
+              type="button"
+              onClick={() => void handleRetry()}
+              disabled={retrying}
+              className="hit-44 inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl px-3 text-footnote font-semibold text-warning transition-colors hover:bg-white/[0.06] hover:text-accent-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:opacity-80 disabled:opacity-60"
+            >
+              {t("common.retry")}
+            </button>
+          ) : phase === "waiting" ? (
+            <>
+              <button
+                type="button"
+                onClick={cancelWaiting}
+                className="hit-44 inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl px-3 text-footnote font-semibold text-label-2 transition-colors hover:bg-white/[0.06] hover:text-label focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:opacity-80"
+              >
+                {t("common.cancel")}
+              </button>
+              {authUrl && (
                 <a
                   href={authUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="shrink-0 whitespace-nowrap rounded-full px-2 py-1 text-footnote font-semibold text-accent-text transition-colors hover:text-warning focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:opacity-80"
+                  className="hit-44 inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl px-3 text-footnote font-semibold text-accent-text transition-colors hover:bg-white/[0.06] hover:text-warning focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:opacity-80"
                 >
                   {t("login.openPlexAgain")}
                 </a>
-              </>
-            )}
-          </>
-        ) : (
-          <>
-            <AlertIcon
-              className={`h-4 w-4 shrink-0 ${phase === "denied" ? "text-danger" : "text-warning"}`}
-            />
-            <span className="truncate">{message}</span>
-            <span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-white/15" />
+              )}
+            </>
+          ) : (
             <button
               type="button"
               onClick={() => void signIn()}
-              className="shrink-0 whitespace-nowrap rounded-full px-2 py-1 text-footnote font-semibold text-accent-text transition-colors hover:text-warning focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:opacity-80"
+              className="hit-44 inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl px-3 text-footnote font-semibold text-accent-text transition-colors hover:bg-white/[0.06] hover:text-warning focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:opacity-80"
             >
               {phase === "idle" ? t("login.signIn") : t("login.retry")}
             </button>
-          </>
-        )}
+          )}
+        </div>
       </div>
     </div>
   );
