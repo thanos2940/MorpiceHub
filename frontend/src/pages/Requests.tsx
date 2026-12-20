@@ -163,6 +163,21 @@ export function resolveRequestMutationError(
   };
 }
 
+export async function fetchOlderRequestsPage(
+  currentOffset: number,
+  fetchPage: (
+    opts?: {
+      limit?: number;
+      offset?: number;
+    },
+  ) => Promise<MyRequestsPageResponse>,
+): Promise<MyRequestsPageResponse> {
+  return fetchPage({
+    limit: REQUESTS_PAGE_SIZE,
+    offset: Math.max(REQUESTS_PAGE_SIZE, currentOffset),
+  });
+}
+
 export async function fetchRequestsWindow(
   targetLimit: number,
   options:
@@ -537,6 +552,7 @@ export default function RequestsPage() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState(false);
   const loadedLimitRef = useRef<number>(REQUESTS_PAGE_SIZE);
+  const retainedOlderRequestsRef = useRef<UserRequestItem[]>([]);
   const requestsSeqRef = useRef<number>(0);
   const [loading, setLoading] = useState(() => !cachedRequests);
   const [refreshing, setRefreshing] = useState(false);
@@ -669,6 +685,8 @@ export default function RequestsPage() {
       if (loadedLimitRef.current <= REQUESTS_PAGE_SIZE) {
         setRequests(data.requests);
         setHasMore(Boolean(data.has_more));
+      } else {
+        setRequests(mergeRequestPages(data.requests, retainedOlderRequestsRef.current));
       }
       setLoadFailed(false);
       setLoading(false);
@@ -741,9 +759,10 @@ export default function RequestsPage() {
     const force = forceOrSignal === true;
     const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
     const seq = ++requestsSeqRef.current;
+    const targetLimit = force ? loadedLimitRef.current : REQUESTS_PAGE_SIZE;
     try {
       const res = await fetchRequestsWindow(
-        loadedLimitRef.current,
+        targetLimit,
         force
           ? { force: true }
           : signal
@@ -754,10 +773,21 @@ export default function RequestsPage() {
       if (signal?.aborted || seq !== requestsSeqRef.current) return;
       if (lastRequestsPayloadRef.current === res) return;
       lastRequestsPayloadRef.current = res;
-      setRequests(res.requests);
+      if (force) {
+        retainedOlderRequestsRef.current =
+          loadedLimitRef.current > REQUESTS_PAGE_SIZE
+            ? res.requests.slice(REQUESTS_PAGE_SIZE)
+            : [];
+        setRequests(res.requests);
+        setHasMore(Boolean(res.has_more));
+      } else if (loadedLimitRef.current > REQUESTS_PAGE_SIZE) {
+        setRequests(mergeRequestPages(res.requests, retainedOlderRequestsRef.current));
+      } else {
+        setRequests(res.requests);
+        setHasMore(Boolean(res.has_more));
+      }
       setQuota(res.quota ?? null);
       setRequestsDegraded(res.degraded ?? {});
-      setHasMore(Boolean(res.has_more));
       setLoadFailed(false);
     } catch (err) {
       if (isAbortError(err) || seq !== requestsSeqRef.current) return;
@@ -774,20 +804,29 @@ export default function RequestsPage() {
     if (loadingMore || !hasMore) return;
     setLoadingMore(true);
     setLoadMoreError(false);
-    const nextLimit = loadedLimitRef.current + REQUESTS_PAGE_SIZE;
+    const currentOffset = loadedLimitRef.current;
+    const nextLimit = currentOffset + REQUESTS_PAGE_SIZE;
     const seq = ++requestsSeqRef.current;
     try {
-      const res = await fetchRequestsWindow(nextLimit, undefined, (opts) =>
+      const res = await fetchOlderRequestsPage(currentOffset, (opts) =>
         api.myRequests(opts),
       );
       if (seq !== requestsSeqRef.current) return;
       loadedLimitRef.current = nextLimit;
-      setRequests(res.requests);
-      setQuota(res.quota ?? null);
-      setRequestsDegraded(res.degraded ?? {});
+      retainedOlderRequestsRef.current = mergeRequestPages(
+        retainedOlderRequestsRef.current,
+        res.requests,
+      );
+      setRequests((prev) => mergeRequestPages(prev, res.requests));
+      if (res.quota != null) {
+        setQuota(res.quota);
+      }
+      if (res.degraded && Object.keys(res.degraded).length > 0) {
+        setRequestsDegraded((prev) => ({ ...prev, ...res.degraded }));
+      }
       setHasMore(Boolean(res.has_more));
     } catch (err) {
-      if (isAbortError(err)) return;
+      if (isAbortError(err) || seq !== requestsSeqRef.current) return;
       console.warn("Could not load older user requests:", err);
       setLoadMoreError(true);
     } finally {
@@ -1167,13 +1206,18 @@ export default function RequestsPage() {
   const handleConfirmCancel = async () => {
     if (!itemToCancel) return;
     const cancelledItem = itemToCancel;
+    const cancelledId = cancelledItem.id;
     const cancelledTitle = cancelledItem.title;
     setCancelling(true);
     setCancelError(null);
     try {
-      const res = await api.cancelRequest(cancelledItem.id);
+      const res = await api.cancelRequest(cancelledId);
       setItemToCancel(null);
       setRequestedKeys((prev) => clearMatchingRequestedKeys(prev, cancelledItem));
+      retainedOlderRequestsRef.current = retainedOlderRequestsRef.current.filter(
+        (r) => r.id !== cancelledId,
+      );
+      setRequests((prev) => prev.filter((r) => r.id !== cancelledId));
       setToast({
         id: `cancel-${Date.now()}`,
         type: "success",
@@ -1210,6 +1254,9 @@ export default function RequestsPage() {
         setQuota(res.quota ?? null);
       }
       const wlId = `wl-${payload.ratingKey}`;
+      retainedOlderRequestsRef.current = retainedOlderRequestsRef.current.filter(
+        (r) => r.id !== wlId,
+      );
       setRequests((prev) => prev.filter((r) => r.id !== wlId));
       setRequestedKeys((prev) => {
         if (!(payload.ratingKey in prev)) return prev;
