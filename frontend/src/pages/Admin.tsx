@@ -1343,7 +1343,7 @@ export default function AdminPage() {
             <button
               type="button"
               onClick={() => selectTab("integrations")}
-              className="hit-44 shrink-0 rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-colors hover:bg-warning/30"
+              className="hit-44 shrink-0 rounded-full bg-warning/15 px-2.5 py-1 text-caption font-semibold text-warning transition-colors hover:bg-warning/25"
             >
               {t("admin.degradedBannerAction")}
             </button>
@@ -2115,14 +2115,14 @@ export default function AdminPage() {
                       <button
                         type="button"
                         onClick={() => void loadTab("quotas", true)}
-                        className="hit-44 rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/30 active:scale-[0.98]"
+                        className="hit-44 rounded-full bg-warning/15 px-2.5 py-1 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/25 active:scale-[0.98]"
                       >
                         {t("common.retry")}
                       </button>
                       <button
                         type="button"
                         onClick={() => selectTab("integrations")}
-                        className="hit-44 rounded-full bg-warning/20 px-2.5 py-1 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/30 active:scale-[0.98]"
+                        className="hit-44 rounded-full bg-warning/15 px-2.5 py-1 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/25 active:scale-[0.98]"
                       >
                         {t("admin.degradedBannerAction")}
                       </button>
