@@ -153,13 +153,43 @@ export default function ReportIssueSheet({
       hideClose
       ariaLabelledBy={titleId}
       ariaDescribedBy={descId}
-      footer={
-        <div className="flex items-center gap-2.5">
+      header={
+        <div className="flex items-start gap-3 pt-3 sm:pt-4">
+          <span className="icon-tile tile-violet h-10 w-10 rounded-[11px]">
+            {discordConfigured ? (
+              <DiscordIcon className="h-5 w-5" />
+            ) : (
+              <SendIcon className="h-5 w-5" />
+            )}
+          </span>
+          <div className="min-w-0 flex-1 pt-0.5">
+            <h2 id={titleId} className="text-title3 font-bold text-label">
+              {titleText}
+            </h2>
+            <p id={descId} className="mt-0.5 text-subhead text-label-2">
+              {blurbText}
+            </p>
+          </div>
           <button
             type="button"
             disabled={submitting}
             onClick={handleClose}
-            className="btn btn-md btn-gray shrink-0"
+            aria-label={t("common.close")}
+            className="-mr-1 -mt-1 flex h-11 w-11 shrink-0 items-center justify-center rounded-full active:scale-90 disabled:opacity-40"
+          >
+            <span className="flex h-8 w-8 items-center justify-center rounded-full bg-fill-2 text-label-2">
+              <XIcon className="h-4 w-4 [stroke-width:2.4]" />
+            </span>
+          </button>
+        </div>
+      }
+      footer={
+        <div className="flex flex-col-reverse gap-2 sm:flex-row sm:items-stretch">
+          <button
+            type="button"
+            disabled={submitting}
+            onClick={handleClose}
+            className="btn btn-gray btn-wrap w-full sm:w-auto"
           >
             {t("common.cancel")}
           </button>
@@ -167,19 +197,19 @@ export default function ReportIssueSheet({
             type="button"
             disabled={!canSubmit}
             onClick={() => void handleSubmit()}
-            className="btn btn-md btn-filled flex-1"
+            className="btn btn-filled btn-wrap w-full sm:min-w-0 sm:flex-1"
           >
             {submitting ? (
               <>
-                <Spinner className="h-[18px] w-[18px]" />
+                <Spinner className="h-[18px] w-[18px] shrink-0" />
                 <span>{t("triage.discordSendingBtn", { owner: ownerName })}</span>
               </>
             ) : (
               <>
                 {discordConfigured ? (
-                  <DiscordIcon className="h-[18px] w-[18px]" />
+                  <DiscordIcon className="h-[18px] w-[18px] shrink-0" />
                 ) : (
-                  <SendIcon className="h-[18px] w-[18px]" />
+                  <SendIcon className="h-[18px] w-[18px] shrink-0" />
                 )}
                 <span>{t("triage.discordSendBtn", { owner: ownerName })}</span>
               </>
@@ -188,35 +218,6 @@ export default function ReportIssueSheet({
         </div>
       }
     >
-      <div className="flex items-start gap-3 pt-3 sm:pt-4">
-        <span className="icon-tile tile-violet h-10 w-10 rounded-[11px]">
-          {discordConfigured ? (
-            <DiscordIcon className="h-5 w-5" />
-          ) : (
-            <SendIcon className="h-5 w-5" />
-          )}
-        </span>
-        <div className="min-w-0 flex-1 pt-0.5">
-          <h2 id={titleId} className="text-title3 font-bold text-label">
-            {titleText}
-          </h2>
-          <p id={descId} className="mt-0.5 text-subhead text-label-2">
-            {blurbText}
-          </p>
-        </div>
-        <button
-          type="button"
-          disabled={submitting}
-          onClick={handleClose}
-          aria-label={t("common.close")}
-          className="-mr-1 -mt-1 flex h-11 w-11 shrink-0 items-center justify-center rounded-full active:scale-90 disabled:opacity-40"
-        >
-          <span className="flex h-8 w-8 items-center justify-center rounded-full bg-fill-2 text-label-2">
-            <XIcon className="h-4 w-4 [stroke-width:2.4]" />
-          </span>
-        </button>
-      </div>
-
       <div className="mt-4 space-y-3.5">
         <div>
           <label

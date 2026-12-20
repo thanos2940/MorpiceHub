@@ -13,6 +13,7 @@ const DISMISS_VELOCITY = 0.55; // px per ms
 
 interface SheetSurfaceSnapshot {
   title?: ReactNode;
+  header?: ReactNode;
   children: ReactNode;
   footer?: ReactNode;
   closeLabel?: string;
@@ -48,6 +49,8 @@ export function Sheet(props: {
   open: boolean;
   onClose: () => void;
   title?: ReactNode;
+  /** Custom header rendered inside the swipe-to-dismiss drag handle. */
+  header?: ReactNode;
   children: ReactNode;
   /** Pinned under the scrolling body — primary actions go here. */
   footer?: ReactNode;
@@ -71,6 +74,7 @@ export function Sheet(props: {
 
   const liveSurface: SheetSurfaceSnapshot = {
     title: props.title,
+    header: props.header,
     children: props.children,
     footer: props.footer,
     closeLabel: props.closeLabel,
@@ -118,6 +122,7 @@ export function Sheet(props: {
   const closing = !open;
   const {
     title,
+    header,
     children,
     footer,
     closeLabel,
@@ -210,6 +215,7 @@ export function Sheet(props: {
 
   const resolvedLabelledBy = ariaLabelledBy ?? (title ? titleId : undefined);
   const resolvedLabel = resolvedLabelledBy ? undefined : (ariaLabel ?? t("common.dialog", { defaultValue: "Dialog" }));
+  const hasHeader = Boolean(header || title || !hideClose);
 
   return createPortal(
     <div
@@ -241,8 +247,16 @@ export function Sheet(props: {
           onPointerCancel={onPointerUp}
           className="shrink-0 touch-none select-none"
         >
-          <div className="mx-auto mt-2 h-[5px] w-9 rounded-full bg-fill-3 sm:hidden" />
-          {(title || !hideClose) && (
+          {hasHeader ? (
+            <div className="mx-auto mt-2 h-[5px] w-9 rounded-full bg-fill-3 sm:hidden" />
+          ) : (
+            <div className="flex min-h-[44px] items-start justify-center pt-2 sm:hidden">
+              <div className="h-[5px] w-9 rounded-full bg-fill-3" />
+            </div>
+          )}
+          {header ? (
+            <div className="px-4">{header}</div>
+          ) : (title || !hideClose) ? (
             <div className="flex min-h-[52px] items-center gap-3 px-4 pb-1 pt-2 sm:pt-4">
               {title ? (
                 <h2 id={titleId} className="min-w-0 flex-1 text-title3 font-bold text-label">
@@ -264,7 +278,7 @@ export function Sheet(props: {
                 </button>
               )}
             </div>
-          )}
+          ) : null}
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-4">
@@ -338,17 +352,19 @@ export function ConfirmSheet(props: {
       role="alertdialog"
       ariaLabelledBy={titleId}
       ariaDescribedBy={message ? descId : undefined}
+      header={
+        <div className="px-2 pb-2 pt-3 text-center">
+          <h2 id={titleId} className="text-title3 font-bold text-label">
+            {title}
+          </h2>
+          {message && (
+            <p id={descId} className="mt-2 text-subhead text-label-2">
+              {message}
+            </p>
+          )}
+        </div>
+      }
     >
-      <div className="px-2 pb-2 pt-3 text-center">
-        <h2 id={titleId} className="text-title3 font-bold text-label">
-          {title}
-        </h2>
-        {message && (
-          <p id={descId} className="mt-2 text-subhead text-label-2">
-            {message}
-          </p>
-        )}
-      </div>
 
       {error && (
         <div
