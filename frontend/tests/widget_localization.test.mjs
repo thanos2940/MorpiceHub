@@ -23,6 +23,7 @@ const { ConfirmationCard } = await server.ssrLoadModule(
   "./src/components/ChatConfirmationCards.tsx",
 );
 const { ChatWidgets } = await server.ssrLoadModule("./src/components/ChatWidgets.tsx");
+const { AdminChatWidget } = await server.ssrLoadModule("./src/components/AdminChatWidgets.tsx");
 const {
   localizeEscalationStatus,
   localizePlaybackReason,
@@ -259,7 +260,7 @@ test("PlaybackWidget and AdminSessionsWidget localize state and structured reaso
 
   const adminEl = await renderInLang(
     "el",
-    React.createElement(ChatWidgets, { widgets: [adminSessions] }),
+    React.createElement(AdminChatWidget, { widget: adminSessions }),
   );
   assert.match(adminEl, /Παύση/);
   assert.match(adminEl, /0\.65x/);
@@ -398,4 +399,29 @@ test("DownloadsWidget renders tag-gray for idle 0% downloads, tag-orange for act
   assert.match(elHtml, /Active Show[\s\S]*?tag shrink-0 tag-orange[^>]*>Λήψη</);
   assert.match(elHtml, /15 λεπτά/);
   assert.match(elHtml, /Stuck Movie[\s\S]*?tag shrink-0 tag-amber/);
+});
+
+test("ChatWidgets renders user widgets immediately while admin widgets use height-reserved fallback", async () => {
+  const userWidget = {
+    kind: "playback",
+    title: "Arrival",
+    player: "Apple TV",
+    state: "playing",
+    is_transcoding: false,
+    severity: "ok",
+    reasons: [],
+  };
+  const adminWidget = {
+    kind: "admin_health",
+    title: "Server health",
+    services: { plex: { configured: true, reachable: true, maintenance: false } },
+  };
+
+  const html = await renderInLang(
+    "en",
+    React.createElement(ChatWidgets, { widgets: [userWidget, adminWidget] }),
+  );
+  assert.match(html, /Arrival/);
+  assert.match(html, /role="status"/);
+  assert.match(html, /min-h-\[128px\]/);
 });

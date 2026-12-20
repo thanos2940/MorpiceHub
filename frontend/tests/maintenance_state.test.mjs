@@ -25,7 +25,7 @@ const server = await createServer({
 
 const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
 const i18n = i18nMod.default;
-const { ChatWidgets } = await server.ssrLoadModule("./src/components/ChatWidgets.tsx");
+const { AdminChatWidget } = await server.ssrLoadModule("./src/components/AdminChatWidgets.tsx");
 
 test.after(() => server.close());
 
@@ -54,7 +54,7 @@ test("AdminHealthWidget renders tag-amber maintenance pill in EN and EL while ke
 
   const enHtml = await renderInLang(
     "en",
-    React.createElement(ChatWidgets, { widgets: [widget] }),
+    React.createElement(AdminChatWidget, { widget }),
   );
   assert.match(enHtml, /tag tag-green"><span class="capitalize">plex<\/span><span class="font-normal">· Online<\/span>/);
   assert.match(enHtml, /tag tag-amber"><span class="capitalize">radarr<\/span><span class="font-normal">· Maintenance<\/span>/);
@@ -63,7 +63,7 @@ test("AdminHealthWidget renders tag-amber maintenance pill in EN and EL while ke
 
   const elHtml = await renderInLang(
     "el",
-    React.createElement(ChatWidgets, { widgets: [widget] }),
+    React.createElement(AdminChatWidget, { widget }),
   );
   assert.match(elHtml, /tag tag-amber"><span class="capitalize">radarr<\/span><span class="font-normal">· Σε συντήρηση<\/span>/);
   assert.match(elHtml, /tag tag-red"><span class="capitalize">sonarr<\/span><span class="font-normal">· Μη προσβάσιμη<\/span>/);

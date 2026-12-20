@@ -20,9 +20,9 @@ const {
 } = await server.ssrLoadModule("./src/utils/media.ts");
 const { classifyOptionIntent, isOtherOption, matchesOwnerOption, resolveEscalationPrompt } =
   await server.ssrLoadModule("./src/utils/chatOptions.ts");
+const { buildResolvedEscalationsMap } = await server.ssrLoadModule("./src/utils/chatEscalations.ts");
 const {
   WIDGET_LIST_PREVIEW_LIMIT,
-  buildResolvedEscalationsMap,
   mergeEscalationState,
   sliceWidgetItems,
 } = await server.ssrLoadModule("./src/utils/chatWidgets.ts");

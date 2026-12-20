@@ -87,6 +87,7 @@ const ChatWidgets = lazy(() =>
   import("../components/ChatWidgets").then((m) => ({ default: m.ChatWidgets })),
 );
 const warmChatWidgets = () => void import("../components/ChatWidgets");
+const warmAdminChatWidgets = () => void import("../components/AdminChatWidgets");
 const ConfirmationCard = lazy(() => import("../components/ChatConfirmationCards"));
 const warmConfirmationCards = () => void import("../components/ChatConfirmationCards");
 const LazyToast = lazy(() =>
@@ -135,7 +136,7 @@ import {
 import {
   buildResolvedEscalationsMap,
   type ResolvedEscalationState,
-} from "../utils/chatWidgets";
+} from "../utils/chatEscalations";
 
 export function resolveConfirmationErrorText(
   result: {
@@ -661,6 +662,8 @@ export function reconcileAttachedStream(
 const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean }) {
   const { t, i18n } = useTranslation();
   const { user, refresh } = useAuth();
+  const isAdminRef = useRef(user?.role === "admin");
+  isAdminRef.current = user?.role === "admin";
   const { owner_name: ownerName, discord_configured: discordConfigured } = useAppConfig();
   const location = useLocation();
   const navigate = useNavigate();
@@ -1620,6 +1623,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       scrollFollowRef.current = requestFollowState(scrollFollowRef.current);
       warmMarkdown();
       warmChatWidgets();
+      if (isAdminRef.current) warmAdminChatWidgets();
       warmConfirmationCards();
       warmChatThreadSkeleton();
       void loadMediaHelpers();
@@ -1753,6 +1757,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     syncChatUrl(id);
     warmMarkdown();
     warmChatWidgets();
+    if (isAdminRef.current) warmAdminChatWidgets();
     warmConfirmationCards();
     warmChatThreadSkeleton();
     void loadMediaHelpers();

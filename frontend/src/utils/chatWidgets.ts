@@ -1,19 +1,8 @@
+import type { ResolvedEscalationState } from "./chatEscalations";
+
+export type { ResolvedEscalationState };
+
 export const WIDGET_LIST_PREVIEW_LIMIT = 8;
-
-export interface ResolvedEscalationState {
-  status: string;
-  reply?: string | null;
-}
-
-export interface EscalationConfirmationLike {
-  kind: string;
-  state: string;
-  escalation?: {
-    escalation_id: number;
-    status: string;
-    reply?: string | null;
-  } | null;
-}
 
 export interface EscalationItemLike {
   id: number | string;
@@ -21,32 +10,14 @@ export interface EscalationItemLike {
   admin_reply?: string | null;
 }
 
-/**
- * Collects the latest resolved `admin_reply_escalation` confirmation state per
- * escalation ID in chronological message order.
- */
-export function buildResolvedEscalationsMap(
-  messages: ReadonlyArray<{ confirmations?: ReadonlyArray<EscalationConfirmationLike> }>,
-): Map<string, ResolvedEscalationState> {
-  const map = new Map<string, ResolvedEscalationState>();
-  for (const msg of messages) {
-    for (const conf of msg.confirmations ?? []) {
-      if (
-        conf.kind === "admin_reply_escalation" &&
-        conf.state === "resolved" &&
-        conf.escalation?.escalation_id != null
-      ) {
-        const id = String(conf.escalation.escalation_id);
-        const prev = map.get(id);
-        const nextReply = conf.escalation.reply?.trim() ? conf.escalation.reply : null;
-        map.set(id, {
-          status: conf.escalation.status || prev?.status || "open",
-          reply: nextReply ?? prev?.reply ?? null,
-        });
-      }
-    }
-  }
-  return map;
+export function formatShortDate(raw: string | null | undefined, lang: "el" | "en"): string | null {
+  if (!raw) return null;
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return raw;
+  return parsed.toLocaleDateString(lang === "el" ? "el-GR" : "en-US", {
+    month: "short",
+    day: "numeric",
+  });
 }
 
 /**

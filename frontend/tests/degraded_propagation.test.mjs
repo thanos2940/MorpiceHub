@@ -35,7 +35,7 @@ test("frontend pages and types propagate degraded state consistently", () => {
   // The former Status page now lives in Admin › Server & Streams / Downloads.
   const statusSrc = adminSrc;
   const requestsSrc = readFileSync(path.join(SRC_DIR, "pages/Requests.tsx"), "utf8");
-  const widgetsSrc = readFileSync(path.join(SRC_DIR, "components/ChatWidgets.tsx"), "utf8");
+  const widgetsSrc = readFileSync(path.join(SRC_DIR, "components/AdminChatWidgets.tsx"), "utf8");
 
   // API contracts include optional degraded map
   assert.match(apiSrc, /export interface DownloadTelemetry[\s\S]*?degraded\?: Record<string, string>;/);
