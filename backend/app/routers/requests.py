@@ -36,7 +36,6 @@ from app.integrations.download_health import (
     diagnose_arr_record,
     queue_record_identity,
     reason_severity,
-    select_worst_arr_record,
 )
 from app.integrations.maintainerr import maintainerr
 from app.integrations.plex import plex
@@ -723,12 +722,6 @@ def _deduplicate_audit_rows(
         ext_id = str(audit.external_id).strip() if audit.external_id else ""
         dedup_key = ext_id or norm_title
 
-        if collect_all_keys:
-            if norm_title:
-                all_audit_titles.add(norm_title)
-            if ext_id:
-                all_audit_external_ids.add(ext_id)
-
         if (dedup_key and dedup_key in seen_audit_keys) or (
             norm_title and norm_title in seen_norm_titles
         ):
@@ -738,6 +731,14 @@ def _deduplicate_audit_rows(
             seen_audit_keys.add(dedup_key)
         if norm_title:
             seen_norm_titles.add(norm_title)
+
+        if collect_all_keys:
+            result = (audit.result or "").strip().lower()
+            if result not in {"cancelled", "rejected"}:
+                if norm_title:
+                    all_audit_titles.add(norm_title)
+                if ext_id:
+                    all_audit_external_ids.add(ext_id)
 
         if max_unique is None or len(deduped) < max_unique:
             deduped.append(audit)
@@ -1018,6 +1019,8 @@ async def get_my_requests(
 
     items: list[dict[str, Any]] = []
     processed_titles: set[str] = set()
+    processed_audit_titles: set[str] = set()
+    processed_external_ids: set[str] = set()
     seen_audit_keys: set[str] = set()
 
     # Index user-owned queue records
@@ -1046,11 +1049,16 @@ async def get_my_requests(
     completed_audit_ids: list[int] = []
     for audit in audit_records:
         norm_title = _normalize_title(audit.title)
-        dedup_key = str(audit.external_id) if audit.external_id else norm_title
+        ext_id = str(audit.external_id).strip() if audit.external_id else ""
+        dedup_key = ext_id or norm_title
         if dedup_key in seen_audit_keys or norm_title in processed_titles:
             continue
         seen_audit_keys.add(dedup_key)
-        processed_titles.add(norm_title)
+        if norm_title:
+            processed_titles.add(norm_title)
+            processed_audit_titles.add(norm_title)
+        if ext_id:
+            processed_external_ids.add(ext_id)
 
         parsed_year: int | None = None
         parsed_thumb: str | None = None
@@ -1081,6 +1089,9 @@ async def get_my_requests(
         if wl_match:
             parsed_thumb = parsed_thumb or wl_match.get("thumb")
             parsed_year = parsed_year or wl_match.get("year")
+            wl_match_rk = str(wl_match.get("rating_key") or "").strip()
+            if wl_match_rk:
+                processed_external_ids.add(wl_match_rk)
 
         status_val = "queued"
         progress_val = 0.0
@@ -1091,9 +1102,28 @@ async def get_my_requests(
         is_available = False
         is_show = (audit.media_type or "").strip().lower() in {"show", "series"}
 
-        if audit.result == "cancelled":
-            status_val = "cancelled"
-        elif audit.result == "rejected":
+        is_cancelled_audit = (audit.result or "").strip().lower() in {"cancelled", "rejected"}
+        prematched_dl: dict[str, Any] | None = None
+        prematched_queue: dict[str, Any] | None = None
+        has_live_signal = False
+        if is_cancelled_audit and effective_offset == 0:
+            if wl_match:
+                has_live_signal = True
+            else:
+                prematched_dl = download_index.pop_match(audit.title)
+                if prematched_dl:
+                    has_live_signal = True
+                else:
+                    prematched_queue = _match_queue_record(
+                        audit.title,
+                        audit.media_type,
+                        user_radarr_queue,
+                        user_sonarr_queue,
+                        queue_index=queue_index,
+                    )
+                    has_live_signal = bool(prematched_queue)
+
+        if is_cancelled_audit and not has_live_signal:
             status_val = "cancelled"
         else:
             # Check if already available/downloaded on server (playable file)
@@ -1121,13 +1151,13 @@ async def get_my_requests(
             if not is_show and (is_complete or audit.result == "completed"):
                 status_val = "completed"
                 progress_val = 100.0
-                if audit.result != "completed":
+                if not is_cancelled_audit and audit.result != "completed":
                     audit.result = "completed"
                     if audit.id is not None:
                         completed_audit_ids.append(audit.id)
             else:
                 # Check active downloads first (especially for partial TV shows)
-                matched_dl = download_index.pop_match(audit.title)
+                matched_dl = prematched_dl or download_index.pop_match(audit.title)
 
                 if matched_dl:
                     status_val = "stuck" if matched_dl.get("stuck") else "downloading"
@@ -1137,7 +1167,7 @@ async def get_my_requests(
                     stuck_source = matched_dl
                 else:
                     # Check Radarr / Sonarr queue
-                    matched_queue = _match_queue_record(
+                    matched_queue = prematched_queue or _match_queue_record(
                         audit.title,
                         audit.media_type,
                         user_radarr_queue,
@@ -1161,7 +1191,7 @@ async def get_my_requests(
                     elif is_complete or audit.result == "completed":
                         status_val = "completed"
                         progress_val = 100.0
-                        if audit.result != "completed":
+                        if not is_cancelled_audit and audit.result != "completed":
                             audit.result = "completed"
                             if audit.id is not None:
                                 completed_audit_ids.append(audit.id)
@@ -1278,7 +1308,8 @@ async def get_my_requests(
             norm = _normalize_title(dl_name)
             norm_lookup = _normalize_title(dl_lookup_title)
             if (norm and norm in processed_titles) or (
-                norm_lookup and norm_lookup in all_audit_titles
+                norm_lookup
+                and (norm_lookup in all_audit_titles or norm_lookup in processed_audit_titles)
             ):
                 continue
             if norm:
@@ -1359,7 +1390,7 @@ async def get_my_requests(
             wl_rk = str(wl.get("rating_key") or "").strip()
             norm = _normalize_title(wl_title)
             if (norm and norm in processed_titles) or (
-                wl_rk and wl_rk in all_audit_external_ids
+                wl_rk and (wl_rk in all_audit_external_ids or wl_rk in processed_external_ids)
             ):
                 continue
             if norm:
@@ -1937,13 +1968,16 @@ async def cancel_request(
                 detail="You cannot cancel another user's request.",
             )
 
-        if audit.result == "cancelled":
-            return {
-                "ok": True,
-                "status": "cancelled",
-                "message_key": "requests.alreadyCancelled",
-                "message": "Already cancelled",
-            }
+        is_cancelled_audit = (audit.result or "").strip().lower() in {"cancelled", "rejected"}
+        wl_match: dict[str, Any] | None = None
+        watchlist_checked = False
+        if is_cancelled_audit and plex_token:
+            try:
+                wl_items = await plex_discover.get_watchlist(plex_token)
+                watchlist_checked = True
+                wl_match = _WatchlistIndex(wl_items).find(audit.external_id, audit.title)
+            except Exception as exc:
+                log.warning("Could not inspect Plex watchlist during cancel: %s", exc)
 
         # Parse optional metadata (season, year, external IDs) from audit.detail
         parsed_year: int | None = None
@@ -1993,6 +2027,14 @@ async def cancel_request(
 
         has_active_queue = bool(matching_radarr_queue or matching_sonarr_queue)
 
+        if is_cancelled_audit and not wl_match and not has_active_queue:
+            return {
+                "ok": True,
+                "status": "cancelled",
+                "message_key": "requests.alreadyCancelled",
+                "message": "Already cancelled",
+            }
+
         # Reject only when no active queue download exists and the item/season is complete
         if not has_active_queue:
             if audit.result in {"approved", "completed"}:
@@ -2022,12 +2064,20 @@ async def cancel_request(
                     detail="Cannot cancel an already completed request.",
                 )
 
-        # 1. Remove from Plex Watchlist if external_id is available
-        if audit.external_id and plex_token:
+        # 1. Remove from Plex Watchlist if rating_key/external_id is available
+        watchlist_rk = (
+            str(wl_match.get("rating_key")).strip()
+            if wl_match and wl_match.get("rating_key")
+            else (str(audit.external_id).strip() if audit.external_id else "")
+        )
+        should_remove_watchlist = bool(watchlist_rk and plex_token) and (
+            not is_cancelled_audit or wl_match is not None or not watchlist_checked
+        )
+        if should_remove_watchlist:
             try:
-                await plex_discover.remove_from_watchlist(audit.external_id, plex_token)
+                await plex_discover.remove_from_watchlist(watchlist_rk, plex_token)
             except Exception as exc:
-                log.warning("Could not remove %s from watchlist: %s", audit.external_id, exc)
+                log.warning("Could not remove %s from watchlist: %s", watchlist_rk, exc)
 
         # 2. Remove matching Radarr queue items
         for r in matching_radarr_queue:
