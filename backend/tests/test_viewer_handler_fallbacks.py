@@ -30,7 +30,7 @@ from app.agent.handlers import (
 from app.config import settings
 from app.guides import get_guide
 from app.integrations.arr import radarr, sonarr
-from app.integrations.base import IntegrationError
+from app.integrations.base import IntegrationError, ServiceMaintenanceError
 from app.integrations.discord import discord
 from app.integrations.omnisub import omnisub
 from app.integrations.plex import plex
@@ -139,7 +139,7 @@ async def test_get_my_requests_unlinked_plex_watchlist_fallback(db: Session, mon
     _enable_pulsarr(monkeypatch)
     ctx = _make_ctx(db, locale="en", pulsarr_user_id=None, with_plex_token=True)
 
-    async def _no_pid(_user, _session):
+    async def _no_pid(_user, _session, **_kwargs):
         return None
 
     watchlist_items = [
@@ -182,7 +182,7 @@ async def test_get_my_requests_unlinked_plex_watchlist_error_falls_back_to_note(
     _enable_pulsarr(monkeypatch)
     ctx = _make_ctx(db, locale="en", pulsarr_user_id=None, with_plex_token=True)
 
-    async def _no_pid(_user, _session):
+    async def _no_pid(_user, _session, **_kwargs):
         return None
 
     async def _boom(_token: str):
@@ -204,7 +204,7 @@ async def test_get_my_requests_pulsarr_requests_error(db: Session, monkeypatch, 
     _enable_pulsarr(monkeypatch)
     ctx = _make_ctx(db, locale="en", pulsarr_user_id="7")
 
-    async def _get_pid(_user, _session):
+    async def _get_pid(_user, _session, **_kwargs):
         return "7"
 
     async def _fail_requests(_pid):
@@ -227,7 +227,7 @@ async def test_get_my_requests_limit_error_uses_plex_watchlist_fallback_and_hand
     _enable_pulsarr(monkeypatch)
     ctx = _make_ctx(db, locale="en", pulsarr_user_id="7", with_plex_token=True)
 
-    async def _get_pid(_user, _session):
+    async def _get_pid(_user, _session, **_kwargs):
         return "7"
 
     async def _ok_requests(_pid):
@@ -277,7 +277,7 @@ async def test_get_my_requests_any_exceeded_bilingual_chips(
     _enable_pulsarr(monkeypatch)
     ctx = _make_ctx(db, locale=locale, pulsarr_user_id="7", with_plex_token=True)
 
-    async def _get_pid(_user, _session):
+    async def _get_pid(_user, _session, **_kwargs):
         return "7"
 
     async def _ok_requests(_pid):
@@ -325,6 +325,158 @@ async def test_get_my_requests_any_exceeded_bilingual_chips(
     assert expected_remove_label in labels
     assert expected_guide_label in labels
     assert any(expected_escalate_substr in p for p in prompts)
+
+
+async def test_get_my_requests_unlinked_lookup_outage_with_watchlist_fallback(
+    db: Session, monkeypatch
+):
+    """Unlinked user lookup outage returns Plex watchlist + degraded['pulsarr'] without unlinked-user note."""
+    _enable_pulsarr(monkeypatch)
+    ctx = _make_ctx(db, locale="en", pulsarr_user_id=None, with_plex_token=True)
+
+    async def _fail_find_user(_username, _plex_uuid=None):
+        raise IntegrationError("pulsarr", "HTTP 503: service unavailable", status_code=503)
+
+    async def _get_wl(_token: str):
+        return [{"rating_key": "rk-1", "title": "Dune", "year": 2021, "media_type": "movie"}]
+
+    async def _enrich(items):
+        return [
+            {
+                "title": it["title"],
+                "year": it["year"],
+                "media_type": it["media_type"],
+                "rating_key": it["rating_key"],
+                "on_server": False,
+                "status": "watchlisted",
+            }
+            for it in items
+        ]
+
+    monkeypatch.setattr(pulsarr, "find_user", _fail_find_user)
+    monkeypatch.setattr(plex_discover, "get_watchlist", _get_wl)
+    monkeypatch.setattr(handlers, "_enrich_watchlist_items", _enrich)
+
+    res = await get_my_requests(ctx)
+    assert res["requests"] == []
+    assert len(res["watchlist"]) == 1
+    assert "pulsarr" in res["degraded"]
+    assert "503" in res["degraded"]["pulsarr"]
+    assert "not yet linked" not in res["note"].lower()
+    assert "not yet known" not in res["note"].lower()
+    assert "temporarily unavailable" in res["note"].lower()
+
+
+async def test_get_my_requests_unlinked_lookup_outage_without_watchlist(
+    db: Session, monkeypatch
+):
+    """Unlinked user lookup outage without watchlist returns error + degraded['pulsarr'] without unlinked note."""
+    _enable_pulsarr(monkeypatch)
+    ctx = _make_ctx(db, locale="en", pulsarr_user_id=None, with_plex_token=False)
+
+    async def _fail_find_user(_username, _plex_uuid=None):
+        raise IntegrationError("pulsarr", "HTTP 503: service unavailable", status_code=503)
+
+    monkeypatch.setattr(pulsarr, "find_user", _fail_find_user)
+
+    res = await get_my_requests(ctx)
+    assert "error" in res
+    assert "pulsarr" in res["degraded"]
+    assert "503" in res["degraded"]["pulsarr"]
+    assert "not yet linked" not in res.get("note", "").lower()
+    assert "not yet known" not in res.get("note", "").lower()
+
+
+async def test_get_my_requests_unlinked_lookup_maintenance_propagates(
+    db: Session, monkeypatch
+):
+    """Unlinked user lookup during Pulsarr maintenance propagates ServiceMaintenanceError to _dispatch."""
+    _enable_pulsarr(monkeypatch)
+    ctx = _make_ctx(db, locale="en", pulsarr_user_id=None, with_plex_token=True)
+
+    async def _maint_find_user(_username, _plex_uuid=None):
+        raise ServiceMaintenanceError("pulsarr")
+
+    monkeypatch.setattr(pulsarr, "find_user", _maint_find_user)
+
+    with pytest.raises(ServiceMaintenanceError):
+        await get_my_requests(ctx)
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        IntegrationError("pulsarr", "HTTP 503: limit endpoint down", status_code=503),
+        ServiceMaintenanceError("pulsarr"),
+    ],
+)
+async def test_get_my_requests_limit_summary_exception_sets_degraded_and_note(
+    db: Session, monkeypatch, exc
+):
+    """Linked user gets requests + degraded['pulsarr'] + degraded note when get_user_limit_summary raises."""
+    _enable_pulsarr(monkeypatch)
+    ctx = _make_ctx(db, locale="en", pulsarr_user_id="7", with_plex_token=True)
+
+    async def _ok_requests(_pid):
+        return [{"title": "Dune", "media_type": "movie", "status": "approved"}]
+
+    async def _fail_limits(_pid):
+        raise exc
+
+    async def _ok_wl(_token):
+        return [{"rating_key": "rk-1", "title": "Dune", "year": 2021, "media_type": "movie"}]
+
+    async def _enrich(items):
+        return items
+
+    monkeypatch.setattr(pulsarr, "get_user_requests", _ok_requests)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", _fail_limits)
+    monkeypatch.setattr(plex_discover, "get_watchlist", _ok_wl)
+    monkeypatch.setattr(handlers, "_enrich_watchlist_items", _enrich)
+
+    res = await get_my_requests(ctx)
+    assert res["requests"] == [{"title": "Dune", "media_type": "movie", "status": "approved"}]
+    assert "pulsarr" in res["degraded"]
+    assert "unavailable" in res["note"].lower()
+    assert res["quota"] == {"note": "Quota details are temporarily unavailable."}
+
+
+async def test_get_my_requests_partial_limit_summary_preserves_quota_and_sets_degraded(
+    db: Session, monkeypatch
+):
+    """Linked user with partial limit_summary failure keeps surviving quota meters and sets degraded['pulsarr']."""
+    _enable_pulsarr(monkeypatch)
+    ctx = _make_ctx(db, locale="en", pulsarr_user_id="7", with_plex_token=False)
+
+    async def _ok_requests(_pid):
+        return [{"title": "Dune", "media_type": "movie", "status": "approved"}]
+
+    async def _partial_limits(_pid):
+        return {
+            "movie": {"used": 2, "limit": 5, "remaining": 3, "exceeded": False, "watchlist_cap_exceeded": False},
+            "show": None,
+            "any_exceeded": False,
+            "movie_exceeded": False,
+            "show_exceeded": False,
+            "pending_items": [],
+            "watchlist_items": [],
+            "degraded": True,
+            "degraded_reason": "HTTP 503: show quota unavailable",
+            "failed_subcalls": ["show_quota"],
+        }
+
+    async def _enrich(items):
+        return items
+
+    monkeypatch.setattr(pulsarr, "get_user_requests", _ok_requests)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", _partial_limits)
+    monkeypatch.setattr(handlers, "_enrich_watchlist_items", _enrich)
+
+    res = await get_my_requests(ctx)
+    assert res["quota"]["movie"]["used"] == 2
+    assert "pulsarr" in res["degraded"]
+    assert "503" in res["degraded"]["pulsarr"]
+    assert "incomplete" in res["note"].lower() or "degraded" in res["note"].lower()
 
 
 # ---------------------------------------------------------------------------

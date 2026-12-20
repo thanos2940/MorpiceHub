@@ -2358,15 +2358,58 @@ async def get_my_requests(ctx: ToolContext) -> dict:
     if not pulsarr.configured:
         return {"error": "The request system is not configured on this server."}
 
-    if ctx.session is None and ctx.session_factory is not None:
-        pid = await ensure_pulsarr_user_id(
-            ctx.user,
-            None,
-            session_factory=ctx.db_session,
-        )
-    else:
-        pid = await ensure_pulsarr_user_id(ctx.user, ctx.session)
     token = ctx.plex_token()
+    try:
+        if ctx.session is None and ctx.session_factory is not None:
+            pid = await ensure_pulsarr_user_id(
+                ctx.user,
+                None,
+                session_factory=ctx.db_session,
+                raise_on_error=True,
+            )
+        else:
+            pid = await ensure_pulsarr_user_id(
+                ctx.user,
+                ctx.session,
+                raise_on_error=True,
+            )
+    except ServiceMaintenanceError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        sanitized_lookup_err = sanitize_error_message(exc)
+        log.warning("Pulsarr user lookup failed for %s: %s", ctx.user.username, sanitized_lookup_err)
+        watchlist_fallback: list[dict] = []
+        if token:
+            try:
+                watchlist_fallback = await plex_discover.get_watchlist(token)
+            except IntegrationError:
+                watchlist_fallback = []
+        if watchlist_fallback:
+            enriched = await _enrich_watchlist_items(watchlist_fallback)
+            out_outage_fb: dict[str, Any] = {
+                "requests": [],
+                "watchlist": _compact_watchlist_for_model(enriched),
+                "_widgets": [_build_quota_watchlist_widget(None, enriched)],
+                "degraded": {"pulsarr": sanitized_lookup_err},
+                "note": (
+                    "The request system is temporarily unavailable, so request status "
+                    "and quota details could not be loaded. Their Plex watchlist items "
+                    "are shown in the interactive card below; inform the user that the "
+                    "request system is temporarily unavailable."
+                ),
+            }
+            if len(enriched) > 15:
+                out_outage_fb["watchlist_total"] = len(enriched)
+            return out_outage_fb
+        return {
+            "error": "The request system is not responding right now.",
+            "degraded": {"pulsarr": sanitized_lookup_err},
+            "note": (
+                "The request system is temporarily unavailable, so request status "
+                "and quota details could not be loaded. Inform the user that the "
+                "request system is temporarily unavailable."
+            ),
+        }
 
     if not pid:
         watchlist_fallback: list[dict] = []
@@ -2415,10 +2458,22 @@ async def get_my_requests(ctx: ToolContext) -> dict:
     limit_summary: dict[str, Any] | None = (
         limit_res if isinstance(limit_res, dict) else None
     )
+    degraded: dict[str, str] = {}
+    limit_maintenance = False
     if isinstance(limit_res, ServiceMaintenanceError):
+        limit_maintenance = True
+        degraded["pulsarr"] = sanitize_error_message(limit_res)
         log.info("Pulsarr limit summary skipped for %s: service in maintenance mode", pid)
     elif isinstance(limit_res, Exception):
-        log.warning("Pulsarr limit summary failed for %s: %s", pid, limit_res)
+        sanitized_limit_err = sanitize_error_message(limit_res)
+        degraded["pulsarr"] = sanitized_limit_err
+        log.warning("Pulsarr limit summary failed for %s: %s", pid, sanitized_limit_err)
+    elif isinstance(limit_summary, dict) and limit_summary.get("degraded"):
+        sanitized_partial_err = sanitize_error_message(
+            limit_summary.get("degraded_reason") or "Pulsarr quota data is partially unavailable"
+        )
+        degraded["pulsarr"] = sanitized_partial_err
+        log.warning("Partial Pulsarr limit summary failure for %s: %s", pid, sanitized_partial_err)
 
     raw_watchlist = list((limit_summary or {}).get("watchlist_items") or [])
     if not raw_watchlist and token:
@@ -2444,6 +2499,26 @@ async def get_my_requests(ctx: ToolContext) -> dict:
             "status concisely in 1-2 short sentences without repeating every item."
         )
 
+    if degraded:
+        if limit_summary is None:
+            if limit_maintenance:
+                note = (
+                    "Quota details are temporarily unavailable due to planned maintenance. "
+                    "Summarize their requests and watchlist concisely, mention this plainly as "
+                    "planned maintenance (not an outage), and do NOT offer to notify the server owner."
+                )
+            else:
+                note = (
+                    "Quota details are currently unavailable because the request system is "
+                    "degraded. Summarize their requests and watchlist concisely and let them "
+                    "know quota details could not be loaded right now."
+                )
+        else:
+            note = (
+                f"{note} Quota or held status may be incomplete because part of the request "
+                "system is currently degraded; warn the user that some quota details could not be loaded."
+            )
+
     compact_requests = [
         {
             k: v
@@ -2460,7 +2535,11 @@ async def get_my_requests(ctx: ToolContext) -> dict:
         for r in (req_res or [])[:20]
         if isinstance(r, dict)
     ]
-    compact_quota = _compact_quota(limit_summary)
+    compact_quota = (
+        {"note": "Quota details are temporarily unavailable."}
+        if limit_summary is None and degraded
+        else _compact_quota(limit_summary)
+    )
 
     out_req: dict[str, Any] = {
         "requests": compact_requests,
@@ -2469,6 +2548,8 @@ async def get_my_requests(ctx: ToolContext) -> dict:
         "_widgets": [widget],
         "note": note,
     }
+    if degraded:
+        out_req["degraded"] = degraded
     if len(enriched_items) > 15:
         out_req["watchlist_total"] = len(enriched_items)
 
