@@ -324,7 +324,7 @@ test("Requests.tsx clears requestedKeys on cancel and watchlist removal and rend
   // Discover rows use matchDiscoverCandidateStatus instead of title-only requestStatusByNorm
   assert.ok(!src.includes("requestStatusByNorm"), "title-only requestStatusByNorm must be removed");
   assert.ok(
-    src.includes("matchDiscoverCandidateStatus(c, discoverRequestIndex)"),
+    src.includes("matchDiscoverCandidateStatus(c, discoverStatusIndex)"),
     "Discover rows must match via matchDiscoverCandidateStatus",
   );
   // Distinct year and media type badges

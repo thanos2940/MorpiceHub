@@ -1,0 +1,288 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import test from "node:test";
+import { createServer } from "vite";
+
+// Regression suite for disambiguated Discover search status indexing,
+// requestedKeys cleanup on removal/cancellation, and status-accurate Discover badges.
+
+globalThis.window = globalThis;
+if (!globalThis.document) {
+  globalThis.document = { documentElement: { lang: "en" } };
+}
+
+const server = await createServer({
+  server: { middlewareMode: true, hmr: false },
+  appType: "custom",
+});
+
+const requestsMod = await server.ssrLoadModule("./src/pages/Requests.tsx");
+const {
+  buildDiscoverStatusIndex,
+  matchDiscoverCandidateStatus,
+  clearMatchingRequestedKeys,
+} = requestsMod;
+
+test.after(async () => {
+  await server.close();
+});
+
+test("buildDiscoverStatusIndex + matchDiscoverCandidateStatus disambiguates remakes by year within +/-1", () => {
+  const requests = [
+    { id: "r-dune-2021", title: "Dune (2021)", year: 2021, media_type: "movie", status: "completed" },
+    { id: "r-suspiria-1977", title: "Suspiria", year: 1977, media_type: "movie", status: "downloading" },
+  ];
+  const index = buildDiscoverStatusIndex(requests);
+
+  // Exact remake year match
+  assert.strictEqual(
+    matchDiscoverCandidateStatus(
+      { rating_key: "rk-dune-2021", title: "Dune", year: 2021, media_type: "movie" },
+      index,
+    ),
+    "completed",
+  );
+  // Within +/-1 year tolerance (e.g. regional release offset)
+  assert.strictEqual(
+    matchDiscoverCandidateStatus(
+      { rating_key: "rk-dune-2022", title: "Dune", year: 2022, media_type: "movie" },
+      index,
+    ),
+    "completed",
+  );
+  // Different remake year (1984 vs 2021) must NOT collide
+  assert.strictEqual(
+    matchDiscoverCandidateStatus(
+      { rating_key: "rk-dune-1984", title: "Dune", year: 1984, media_type: "movie" },
+      index,
+    ),
+    null,
+  );
+  // 2018 Suspiria remake must NOT collide with 1977 original
+  assert.strictEqual(
+    matchDiscoverCandidateStatus(
+      { rating_key: "rk-suspiria-2018", title: "Suspiria", year: 2018, media_type: "movie" },
+      index,
+    ),
+    null,
+  );
+});
+
+test("matchDiscoverCandidateStatus separates movie vs show collisions and normalizes series/tv kinds", () => {
+  const requests = [
+    { id: "r-fargo-movie", title: "Fargo", year: 1996, media_type: "movie", status: "completed" },
+    { id: "r-fargo-show", title: "Fargo", year: 2014, media_type: "series", status: "downloading" },
+    { id: "r-shadow-show", title: "What We Do in the Shadows", year: 2019, media_type: "tv", status: "queued" },
+  ];
+  const index = buildDiscoverStatusIndex(requests);
+
+  // Same-year movie vs show collision must not cross-match
+  assert.strictEqual(
+    matchDiscoverCandidateStatus(
+      { rating_key: "rk-fargo-show-1996", title: "Fargo", year: 1996, media_type: "show" },
+      index,
+    ),
+    null,
+  );
+  assert.strictEqual(
+    matchDiscoverCandidateStatus(
+      { rating_key: "rk-fargo-movie-2014", title: "Fargo", year: 2014, media_type: "movie" },
+      index,
+    ),
+    null,
+  );
+  // Normalized series/tv -> show matches Discover show candidates
+  assert.strictEqual(
+    matchDiscoverCandidateStatus(
+      { rating_key: "rk-fargo-show-2014", title: "Fargo", year: 2014, media_type: "show" },
+      index,
+    ),
+    "downloading",
+  );
+  assert.strictEqual(
+    matchDiscoverCandidateStatus(
+      { rating_key: "rk-shadow-show-2019", title: "What We Do in the Shadows", year: 2019, media_type: "show" },
+      index,
+    ),
+    "queued",
+  );
+});
+
+test("matchDiscoverCandidateStatus matches wl- rating_key first even when title or year differs", () => {
+  const requests = [
+    { id: "wl-abc123", title: "Localized Title", year: 2020, media_type: "movie", status: "queued" },
+    { id: "r-other", title: "Original Title", year: 2024, media_type: "movie", status: "completed" },
+  ];
+  const index = buildDiscoverStatusIndex(requests);
+
+  assert.strictEqual(
+    matchDiscoverCandidateStatus(
+      { rating_key: "abc123", title: "Original Title", year: 2024, media_type: "movie" },
+      index,
+    ),
+    "queued",
+  );
+});
+
+test("matchDiscoverCandidateStatus allows media_type + title match when either side lacks year", () => {
+  const requests = [
+    { id: "r-no-year", title: "Arcane", year: null, media_type: "show", status: "downloading" },
+    { id: "r-with-year", title: "Severance", year: 2022, media_type: "show", status: "queued" },
+  ];
+  const index = buildDiscoverStatusIndex(requests);
+
+  // Request lacks year, candidate has year
+  assert.strictEqual(
+    matchDiscoverCandidateStatus(
+      { rating_key: "rk-arcane", title: "Arcane", year: 2021, media_type: "show" },
+      index,
+    ),
+    "downloading",
+  );
+  // Candidate lacks year, request has year
+  assert.strictEqual(
+    matchDiscoverCandidateStatus(
+      { rating_key: "rk-sev", title: "Severance", year: null, media_type: "show" },
+      index,
+    ),
+    "queued",
+  );
+  // Missing year still respects media_type
+  assert.strictEqual(
+    matchDiscoverCandidateStatus(
+      { rating_key: "rk-arcane-movie", title: "Arcane", year: 2021, media_type: "movie" },
+      index,
+    ),
+    null,
+  );
+});
+
+test("buildDiscoverStatusIndex excludes cancelled items and hidden watchlist items filtered in visibleRequests", () => {
+  const allRequests = [
+    { id: "wl-hidden-1", title: "Dune", year: 2021, media_type: "movie", status: "queued" },
+    { id: "r-cancelled", title: "Arrival", year: 2016, media_type: "movie", status: "cancelled" },
+    { id: "wl-visible-2", title: "Blade Runner 2049", year: 2017, media_type: "movie", status: "queued" },
+  ];
+  const hiddenWatchlistKeys = new Set(["hidden-1"]);
+  const visibleRequests = allRequests.filter(
+    (r) => !(r.id.startsWith("wl-") && hiddenWatchlistKeys.has(r.id.replace(/^wl-/, "").trim())),
+  );
+
+  const index = buildDiscoverStatusIndex(visibleRequests);
+
+  assert.strictEqual(
+    matchDiscoverCandidateStatus(
+      { rating_key: "hidden-1", title: "Dune", year: 2021, media_type: "movie" },
+      index,
+    ),
+    null,
+  );
+  assert.strictEqual(
+    matchDiscoverCandidateStatus(
+      { rating_key: "rk-arrival", title: "Arrival", year: 2016, media_type: "movie" },
+      index,
+    ),
+    null,
+  );
+  assert.strictEqual(
+    matchDiscoverCandidateStatus(
+      { rating_key: "visible-2", title: "Blade Runner 2049", year: 2017, media_type: "movie" },
+      index,
+    ),
+    "queued",
+  );
+});
+
+test("matchDiscoverCandidateStatus enforces stuck > downloading > queued > completed precedence", () => {
+  const requests = [
+    { id: "r1", title: "Andor", year: 2022, media_type: "show", status: "completed" },
+    { id: "r2", title: "Andor", year: 2022, media_type: "show", status: "queued" },
+    { id: "r3", title: "Andor", year: 2022, media_type: "show", status: "downloading" },
+    { id: "r4", title: "Andor", year: 2022, media_type: "show", status: "stuck" },
+    { id: "r5", title: "The Bear", year: 2022, media_type: "show", status: "completed" },
+    { id: "r6", title: "The Bear", year: 2022, media_type: "show", status: "downloading" },
+    { id: "r7", title: "The Bear", year: 2022, media_type: "show", status: "queued" },
+    { id: "r8", title: "Shogun", year: 2024, media_type: "show", status: "completed" },
+    { id: "r9", title: "Shogun", year: 2024, media_type: "show", status: "queued" },
+  ];
+  const index = buildDiscoverStatusIndex(requests);
+
+  assert.strictEqual(
+    matchDiscoverCandidateStatus(
+      { rating_key: "rk-andor", title: "Andor", year: 2022, media_type: "show" },
+      index,
+    ),
+    "stuck",
+  );
+  assert.strictEqual(
+    matchDiscoverCandidateStatus(
+      { rating_key: "rk-bear", title: "The Bear", year: 2022, media_type: "show" },
+      index,
+    ),
+    "downloading",
+  );
+  assert.strictEqual(
+    matchDiscoverCandidateStatus(
+      { rating_key: "rk-shogun", title: "Shogun", year: 2024, media_type: "show" },
+      index,
+    ),
+    "queued",
+  );
+});
+
+test("clearMatchingRequestedKeys removes cancelled entries without touching unrelated remakes or media types", () => {
+  const prev = {
+    "rk-dune-2021": { title: "Dune", media_type: "movie", year: 2021 },
+    "rk-dune-1984": { title: "Dune", media_type: "movie", year: 1984 },
+    "rk-fargo-show": { title: "Fargo", media_type: "show", year: 2014 },
+  };
+
+  // Non-watchlist cancel (no rating_key) clears only matching remake
+  const afterDuneCancel = clearMatchingRequestedKeys(prev, {
+    id: "radarr-42",
+    title: "Dune (2021)",
+    media_type: "movie",
+    year: 2021,
+  });
+  assert.deepStrictEqual(Object.keys(afterDuneCancel), ["rk-dune-1984", "rk-fargo-show"]);
+
+  // Watchlist cancel by wl- id clears by exact key
+  const afterWlCancel = clearMatchingRequestedKeys(afterDuneCancel, {
+    id: "wl-rk-fargo-show",
+    title: "Different Localized Title",
+    media_type: "series",
+    year: 2014,
+  });
+  assert.deepStrictEqual(Object.keys(afterWlCancel), ["rk-dune-1984"]);
+
+  // Unrelated cancel preserves object identity
+  const unchanged = clearMatchingRequestedKeys(afterWlCancel, {
+    id: "sonarr-99",
+    title: "Dune",
+    media_type: "show",
+    year: 1984,
+  });
+  assert.strictEqual(unchanged, afterWlCancel);
+});
+
+test("Requests.tsx wires discoverStatusIndex to visibleRequests, syncs requestedKeys, and renders status-specific badges", () => {
+  const src = fs.readFileSync("./src/pages/Requests.tsx", "utf-8");
+
+  assert.match(src, /const discoverStatusIndex = useMemo\(\s*\(\) => buildDiscoverStatusIndex\(visibleRequests\),\s*\[visibleRequests\],?\s*\)/);
+  assert.ok(!src.includes("requestStatusByNorm"), "Old title-only requestStatusByNorm map must be removed");
+  assert.match(src, /!hiddenWatchlistKeys\.has\(c\.rating_key\)/);
+  assert.match(src, /clearMatchingRequestedKeys\(prev,\s*cancelledItem\)/);
+  assert.match(src, /delete next\[payload\.ratingKey\]/);
+
+  // Status-specific semantic badge classes & localized labels
+  assert.ok(src.includes('bg-positive/[0.14] text-positive'), "completed/requested badge must use positive token");
+  assert.ok(src.includes('bg-accent/[0.15] text-accent-text'), "downloading badge must use accent token");
+  assert.ok(src.includes('bg-fill-2 text-label-2'), "queued badge must use neutral fill-2/label-2 token");
+  assert.ok(src.includes('bg-warning/[0.14] text-warning'), "stuck badge must use warning token");
+  assert.ok(src.includes('t("requests.status.completed")'));
+  assert.ok(src.includes('t("requests.status.downloading")'));
+  assert.ok(src.includes('t("requests.status.queued")'));
+  assert.ok(src.includes('t("requests.status.stuck")'));
+  assert.ok(src.includes('t("requests.requested")'));
+  assert.ok(src.includes('btn btn-sm shrink-0 disabled:opacity-100'));
+});
