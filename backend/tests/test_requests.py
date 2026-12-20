@@ -1170,7 +1170,7 @@ def test_get_my_requests_non_pending_queued_item_not_held_when_quota_limited(
     )
 
     # End-to-end check on /api/requests/me
-    async def fake_resolve_pid(_user):
+    async def fake_resolve_pid(_user, **_kwargs):
         return "pul-42"
 
     async def fake_limit_summary(_pid):

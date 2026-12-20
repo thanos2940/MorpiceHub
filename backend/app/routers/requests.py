@@ -36,7 +36,6 @@ from app.integrations.download_health import (
     diagnose_arr_record,
     queue_record_identity,
     reason_severity,
-    select_worst_arr_record,
 )
 from app.integrations.maintainerr import maintainerr
 from app.integrations.plex import plex
@@ -848,7 +847,12 @@ async def get_my_requests(
     async def _fetch_pulsarr_quota() -> tuple[str | None, dict[str, Any] | None, str | None]:
         # Session-free lookup: this runs inside the gather below, so the
         # discovered id is persisted on `session` only after the gather.
-        pid = existing_pulsarr_uid or await resolve_pulsarr_user_id(user)
+        try:
+            pid = existing_pulsarr_uid or await resolve_pulsarr_user_id(user, raise_on_error=True)
+        except Exception as exc:  # noqa: BLE001
+            sanitized = sanitize_error_message(exc)
+            log.warning("Failed to resolve Pulsarr user id for %s: %s", user.username, sanitized)
+            return None, None, sanitized
         discovered_pid = pid if pid and not existing_pulsarr_uid else None
         if not pid:
             return None, None, None
@@ -858,7 +862,13 @@ async def get_my_requests(
             sanitized = sanitize_error_message(exc)
             log.warning("Failed to fetch quota for %s: %s", user.username, sanitized)
             return discovered_pid, None, sanitized
-        return discovered_pid, summary, None
+        partial_err: str | None = None
+        if isinstance(summary, dict) and summary.get("degraded"):
+            partial_err = sanitize_error_message(
+                summary.get("degraded_reason") or "Pulsarr quota data is partially unavailable"
+            )
+            log.warning("Partial Pulsarr quota failure for %s: %s", user.username, partial_err)
+        return discovered_pid, summary, partial_err
 
     if effective_offset == 0:
         fetch_downloads = True
