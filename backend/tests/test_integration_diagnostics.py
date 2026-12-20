@@ -299,6 +299,34 @@ async def test_maintenance_mode_persists_audits_and_short_circuits_clients(
     assert is_service_in_maintenance("omnisub") is False
 
 
+@pytest.mark.asyncio
+async def test_unconfigured_integration_probe_omits_checked_at_and_rejects_maintenance_patch(
+    as_owner: TestClient,
+    db: Session,
+    monkeypatch,
+):
+    monkeypatch.setattr(omnisub, "base_url", "")
+    monkeypatch.setattr(omnisub, "api_key", "")
+    assert omnisub.configured is False
+
+    probe_result = await omnisub.probe()
+    assert probe_result["configured"] is False
+    assert probe_result["reachable"] is False
+    assert probe_result["checked_at"] is None
+
+    resp = as_owner.patch("/api/admin/integrations/omnisub", json={"maintenance": True})
+    assert resp.status_code == 409
+    body = resp.json()
+    assert body["error_code"] == "integration_not_configured"
+
+    assert db.get(IntegrationStateEntry, "omnisub") is None
+    audits = db.exec(
+        select(SharedMutationAudit).where(SharedMutationAudit.kind == "integration_maintenance")
+    ).all()
+    assert audits == []
+    assert is_service_in_maintenance("omnisub") is False
+
+
 @respx.mock
 def test_integrations_status_exposes_circuit_breaker_for_all_eight_services(
     as_owner: TestClient,

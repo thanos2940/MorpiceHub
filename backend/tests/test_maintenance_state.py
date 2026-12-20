@@ -10,7 +10,8 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi.testclient import TestClient
 
-from app import push
+from app import push, subtitles
+from app.integrations import onboarding
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
     IntegrationError,
@@ -18,14 +19,17 @@ from app.integrations.base import (
     set_service_maintenance,
 )
 from app.integrations.discord import discord
-from app.integrations.downloads import get_filtered_download_telemetry
+from app.integrations.downloads import (
+    get_admin_stuck_downloads_summary,
+    get_filtered_download_telemetry,
+)
 from app.integrations.maintainerr import maintainerr
 from app.integrations.omnisub import OmnisubMaintenanceError, omnisub
 from app.integrations.plex import plex
 from app.integrations.pulsarr import pulsarr
 from app.integrations.qbittorrent import qbittorrent
 from app.integrations.tautulli import tautulli
-from app.models import Role, SubtitleRequest, User
+from app.models import PushSubscription, ReadyWatch, RequestAudit, Role, SubtitleRequest, User, utcnow
 from app.routers.status import get_arr_health_summary
 from app.watchdog import (
     WatchdogState,
@@ -316,9 +320,37 @@ async def test_arr_health_summary_skips_paused_and_still_reports_genuine_outage(
 
     assert "radarr" not in summary["degraded"]
     assert "sonarr" in summary["degraded"]
+    assert summary["status"]["radarr"] == "maintenance"
+    assert summary["status"]["sonarr"] == "error"
     warning_msgs = [r.message for r in _warnings_only(caplog.records)]
     assert all("radarr" not in m.lower() for m in warning_msgs)
     assert any("sonarr" in m.lower() for m in warning_msgs)
+
+
+@pytest.mark.asyncio
+async def test_arr_health_summary_race_maintenance_error_reports_maintenance(
+    monkeypatch,
+    caplog,
+):
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "sonarr-key")
+
+    monkeypatch.setattr(
+        radarr,
+        "get_health",
+        AsyncMock(side_effect=ServiceMaintenanceError("radarr")),
+    )
+    monkeypatch.setattr(sonarr, "get_health", AsyncMock(return_value=[]))
+
+    with caplog.at_level(logging.WARNING, logger="app.routers.status"):
+        summary = await get_arr_health_summary()
+
+    assert summary["degraded"] == {}
+    assert summary["status"]["radarr"] == "maintenance"
+    assert summary["status"]["sonarr"] == "healthy"
+    assert _warnings_only(caplog.records) == []
 
 
 def test_admin_overview_excludes_paused_services_from_degraded_and_logs(
@@ -371,6 +403,8 @@ def test_status_endpoints_report_maintenance_without_warnings(
     st = r_status.json()
     assert st["available"] is False
     assert st["maintenance"] is True
+    assert st["telemetry_state"] == "maintenance"
+    assert st["arr_health"]["status"]["radarr"] == "maintenance"
     assert "maintenance" in st["reason"].lower()
     assert "not responding" not in st["reason"].lower()
 
@@ -416,3 +450,477 @@ async def test_download_telemetry_partial_maintenance_keeps_paused_out_of_degrad
     assert "Radarr is in maintenance mode" in (res.get("reason") or "")
     assert "not responding" not in (res.get("reason") or "").lower()
     assert _warnings_only(caplog.records) == []
+
+
+@pytest.mark.asyncio
+async def test_download_telemetry_keeps_active_arr_items_visible_when_qbittorrent_paused(
+    monkeypatch,
+    caplog,
+):
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "sonarr-key")
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb.test:8080")
+
+    set_service_maintenance("qbittorrent", True)
+    qb_summary_mock = AsyncMock(side_effect=AssertionError("should not call paused qBittorrent"))
+    monkeypatch.setattr(qbittorrent, "get_transfer_info", qb_summary_mock)
+    monkeypatch.setattr(qbittorrent, "get_torrents_summary", qb_summary_mock)
+    monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", qb_summary_mock)
+
+    radarr_record = {
+        "id": 101,
+        "downloadId": "abc123",
+        "title": "Dune.Part.Two.2024.1080p",
+        "status": "downloading",
+        "trackedDownloadState": "downloading",
+        "size": 1000,
+        "sizeleft": 400,
+        "movie": {"title": "Dune: Part Two", "year": 2024, "tmdbId": 693134, "tags": []},
+    }
+    monkeypatch.setattr(radarr, "get_queue", AsyncMock(return_value=[radarr_record]))
+    monkeypatch.setattr(radarr, "get_user_tag_ids", AsyncMock(return_value=set()))
+    monkeypatch.setattr(sonarr, "get_queue", AsyncMock(return_value=[]))
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", AsyncMock(return_value=set()))
+
+    admin_user = User(
+        id=1,
+        plex_uuid="u-1",
+        plex_user_id="1",
+        username="owner",
+        role=Role.ADMIN,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.integrations.downloads"):
+        res = await get_filtered_download_telemetry(admin_user)
+
+    assert res["available"] is True
+    assert res.get("degraded", {}) == {}
+    assert len(res["downloads"]) == 1
+    assert res["downloads"][0]["title"] == "Dune: Part Two (2024)"
+    assert "qBittorrent is in maintenance mode" in (res.get("reason") or "")
+    assert _warnings_only(caplog.records) == []
+
+
+@pytest.mark.asyncio
+async def test_download_telemetry_late_qbittorrent_maintenance_error_keeps_active_items(
+    monkeypatch,
+    caplog,
+):
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb.test:8080")
+
+    monkeypatch.setattr(
+        qbittorrent,
+        "get_transfer_info",
+        AsyncMock(return_value={"connection_status": "connected"}),
+    )
+    monkeypatch.setattr(
+        qbittorrent,
+        "get_torrents_summary",
+        AsyncMock(side_effect=ServiceMaintenanceError("qbittorrent")),
+    )
+    radarr_record = {
+        "id": 102,
+        "downloadId": "def456",
+        "title": "Arrival.2016.1080p",
+        "status": "downloading",
+        "trackedDownloadState": "downloading",
+        "size": 1000,
+        "sizeleft": 250,
+        "movie": {"title": "Arrival", "year": 2016, "tmdbId": 329865, "tags": []},
+    }
+    monkeypatch.setattr(radarr, "get_queue", AsyncMock(return_value=[radarr_record]))
+    monkeypatch.setattr(radarr, "get_user_tag_ids", AsyncMock(return_value=set()))
+
+    admin_user = User(
+        id=1,
+        plex_uuid="u-1",
+        plex_user_id="1",
+        username="owner",
+        role=Role.ADMIN,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.integrations.downloads"):
+        res = await get_filtered_download_telemetry(admin_user)
+
+    assert res["available"] is True
+    assert res.get("degraded", {}) == {}
+    assert len(res["downloads"]) == 1
+    assert res["downloads"][0]["title"] == "Arrival (2016)"
+    assert _warnings_only(caplog.records) == []
+
+
+def test_admin_overview_partial_download_maintenance_returns_empty_degraded_and_no_warnings(
+    as_owner: TestClient,
+    monkeypatch,
+    caplog,
+):
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "sonarr-key")
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb.test:8080")
+
+    # Partial maintenance: qBittorrent and Radarr paused, Sonarr active.
+    set_service_maintenance("qbittorrent", True)
+    set_service_maintenance("radarr", True)
+
+    monkeypatch.setattr(sonarr, "get_queue", AsyncMock(return_value=[]))
+    monkeypatch.setattr(sonarr, "get_health", AsyncMock(return_value=[]))
+    probe_mock = AsyncMock(
+        return_value={
+            "qbittorrent": {"configured": True, "reachable": False, "maintenance": True},
+            "radarr": {"configured": True, "reachable": False, "maintenance": True},
+            "sonarr": {"configured": True, "reachable": True, "maintenance": False},
+        }
+    )
+    monkeypatch.setattr("app.routers.status._probe_integrations", probe_mock)
+    monkeypatch.setattr("app.routers.admin._probe_integrations", probe_mock)
+
+    with caplog.at_level(logging.WARNING):
+        resp = as_owner.get("/api/admin/overview")
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["degraded"] == {}
+    assert data["arr_health"]["status"]["radarr"] == "maintenance"
+    assert data["arr_health"]["status"]["sonarr"] == "healthy"
+    assert _warnings_only(caplog.records) == []
+
+
+@pytest.mark.asyncio
+async def test_stuck_downloads_summary_handles_maintenance_race_without_degraded_or_warnings(
+    monkeypatch,
+    caplog,
+):
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "sonarr-key")
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb.test:8080")
+
+    monkeypatch.setattr(
+        qbittorrent,
+        "get_transfer_info",
+        AsyncMock(side_effect=ServiceMaintenanceError("qbittorrent")),
+    )
+    monkeypatch.setattr(
+        radarr,
+        "get_queue",
+        AsyncMock(side_effect=ServiceMaintenanceError("radarr")),
+    )
+    monkeypatch.setattr(sonarr, "get_queue", AsyncMock(return_value=[]))
+
+    with caplog.at_level(logging.WARNING, logger="app.integrations.downloads"):
+        summary = await get_admin_stuck_downloads_summary()
+
+    assert summary == {"stuck_count": 0, "needs_owner_count": 0, "degraded": {}}
+    assert _warnings_only(caplog.records) == []
+
+
+def test_admin_quotas_short_circuits_when_pulsarr_paused(
+    as_owner: TestClient,
+    monkeypatch,
+    caplog,
+):
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test:3003")
+    monkeypatch.setattr(pulsarr, "api_key", "pulsarr-key")
+    set_service_maintenance("pulsarr", True)
+
+    fail_mock = AsyncMock(side_effect=AssertionError("should not call paused Pulsarr"))
+    monkeypatch.setattr(pulsarr, "list_users", fail_mock)
+    monkeypatch.setattr(pulsarr, "get_bulk_quota_status", fail_mock)
+    monkeypatch.setattr(pulsarr, "get_pending_held_count", fail_mock)
+
+    with caplog.at_level(logging.WARNING, logger="app.services.admin_ops"):
+        resp = as_owner.get("/api/admin/quotas")
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["configured"] is True
+    assert data["maintenance"] is True
+    assert data["degraded"] == {}
+    assert len(data["users"]) >= 1
+    assert all(u["quota"] is None for u in data["users"])
+    assert _warnings_only(caplog.records) == []
+
+
+@pytest.mark.asyncio
+async def test_subtitles_and_push_watchers_skip_paused_omnisub(
+    db,
+    viewer: User,
+    monkeypatch,
+    caplog,
+):
+    monkeypatch.setattr(omnisub, "base_url", "http://omnisub.test:9000")
+    monkeypatch.setattr(omnisub, "api_key", "omni-key")
+    set_service_maintenance("omnisub", True)
+
+    get_req_mock = AsyncMock(side_effect=AssertionError("should not call paused Omnisub"))
+    monkeypatch.setattr(omnisub, "get_request", get_req_mock)
+    monkeypatch.setattr(omnisub, "lookup", get_req_mock)
+
+    sub_row = SubtitleRequest(
+        user_id=viewer.id or 1,
+        omnisub_id="omni-paused-1",
+        media_type="movie",
+        title="Arrival",
+        year=2016,
+        tmdb_id=329865,
+        status="queued",
+        episodes_json="[]",
+    )
+    db.add(sub_row)
+    db.commit()
+    db.refresh(sub_row)
+
+    with caplog.at_level(logging.INFO, logger="app.subtitles"):
+        assert await subtitles.poll_once() == 0
+        refreshed = await subtitles.refresh_many(db, [sub_row])
+        assert refreshed == [sub_row]
+    assert get_req_mock.await_count == 0
+    assert caplog.records == []
+
+    # Ready watcher should also make zero Omnisub calls when Omnisub is paused.
+    monkeypatch.setattr(plex, "base_url", "http://plex.test:32400")
+    monkeypatch.setattr(plex, "token", "plex-token")
+    monkeypatch.setattr(
+        "app.routers.requests.build_availability_index",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        "app.routers.requests.is_media_available_on_server",
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(push, "notify_user", AsyncMock(return_value=1))
+    has_subs_mock = AsyncMock(side_effect=AssertionError("should not check Omnisub when paused"))
+    monkeypatch.setattr(push, "_has_greek_subtitles", has_subs_mock)
+
+    sub = PushSubscription(
+        user_id=viewer.id or 1,
+        endpoint="https://push.test/sub-1",
+        p256dh="p256dh-key",
+        auth="auth-secret",
+    )
+    db.add(sub)
+    audit = RequestAudit(
+        user_id=viewer.id or 1,
+        username=viewer.username,
+        media_type="movie",
+        title="Arrival",
+        tmdb_id=329865,
+        result="completed",
+        created_at=utcnow(),
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+    watch = ReadyWatch(
+        audit_id=audit.id or 1,
+        state="waiting",
+    )
+    db.add(watch)
+    db.commit()
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="app.push"):
+        sent = await push.check_ready_once()
+    assert sent == 1
+    assert has_subs_mock.await_count == 0
+    assert all("subtitle check failed" not in r.message.lower() for r in caplog.records)
+
+
+def test_admin_endpoints_return_503_service_in_maintenance_without_warnings(
+    as_owner: TestClient,
+    monkeypatch,
+    caplog,
+):
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test:3003")
+    monkeypatch.setattr(pulsarr, "api_key", "pulsarr-key")
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli.test:8181")
+    monkeypatch.setattr(tautulli, "api_key", "tautulli-key")
+
+    set_service_maintenance("pulsarr", True)
+    set_service_maintenance("tautulli", True)
+    monkeypatch.setattr(
+        onboarding,
+        "get_plex_libraries",
+        AsyncMock(side_effect=ServiceMaintenanceError("plex")),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.routers.admin"):
+        r_spec = as_owner.get("/api/admin/pulsarr/spec")
+        r_libs = as_owner.get("/api/admin/plex/libraries")
+        r_approve = as_owner.post("/api/admin/approvals/req-1/approve", json={})
+        r_reject = as_owner.post("/api/admin/approvals/req-1/reject", json={})
+        r_approvals = as_owner.get("/api/admin/approvals")
+
+    for resp in (r_spec, r_approve, r_reject, r_approvals):
+        assert resp.status_code == 503
+        body = resp.json()
+        assert body["error_code"] == "service_in_maintenance"
+
+    assert r_libs.status_code == 200
+    libs_body = r_libs.json()
+    assert libs_body["libraries"] == []
+    assert isinstance(libs_body["email_configured"], bool)
+    assert libs_body["libraries_error"]["error_code"] == "service_in_maintenance"
+
+    assert _warnings_only(caplog.records) == []
+
+    # Genuine upstream IntegrationError still maps to HTTP 502 with warning logs.
+    set_service_maintenance("pulsarr", False)
+    monkeypatch.setattr(
+        pulsarr,
+        "approve_request",
+        AsyncMock(side_effect=IntegrationError("pulsarr", "HTTP 502: bad gateway", status_code=502)),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="app.routers.admin"):
+        r_bad = as_owner.post("/api/admin/approvals/req-2/approve", json={})
+    assert r_bad.status_code == 502
+    assert r_bad.json()["error_code"] == "approval_action_failed"
+    assert len(_warnings_only(caplog.records)) == 1
+
+
+@pytest.mark.asyncio
+async def test_live_sessions_returns_maintenance_state_for_paused_tautulli(
+    as_owner: TestClient,
+    owner: User,
+    monkeypatch,
+    caplog,
+):
+    from app.agent import handlers
+    from app.services import admin_ops
+
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli.test:8181")
+    monkeypatch.setattr(tautulli, "api_key", "tautulli-key")
+    set_service_maintenance("tautulli", True)
+
+    fail_mock = AsyncMock(side_effect=AssertionError("should not call paused Tautulli"))
+    monkeypatch.setattr(tautulli, "get_activity", fail_mock)
+    monkeypatch.setattr(tautulli, "get_server_load", fail_mock)
+
+    with caplog.at_level(logging.WARNING):
+        res = await admin_ops.get_live_sessions()
+        resp = as_owner.get("/api/admin/sessions")
+        ctx = handlers.ToolContext(user=owner)
+        agent_res = await handlers.admin_get_live_sessions(ctx)
+
+    expected = {
+        "available": False,
+        "maintenance": True,
+        "sessions": [],
+        "server_load": None,
+    }
+    assert res == expected
+    assert resp.status_code == 200
+    assert resp.json() == expected
+    assert agent_res == expected
+    assert "error" not in agent_res
+    assert _warnings_only(caplog.records) == []
+
+    # Race condition: Tautulli enters maintenance mid-flight and raises ServiceMaintenanceError.
+    set_service_maintenance("tautulli", False)
+    monkeypatch.setattr(
+        tautulli,
+        "get_activity",
+        AsyncMock(side_effect=ServiceMaintenanceError("tautulli")),
+    )
+    monkeypatch.setattr(tautulli, "get_server_load", AsyncMock(return_value={}))
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        race_resp = as_owner.get("/api/admin/sessions")
+    assert race_resp.status_code == 200
+    assert race_resp.json() == expected
+    assert _warnings_only(caplog.records) == []
+
+    # Genuine upstream IntegrationError still returns HTTP 502 with sessions_load_failed.
+    monkeypatch.setattr(
+        tautulli,
+        "get_activity",
+        AsyncMock(side_effect=IntegrationError("tautulli", "HTTP 502: bad gateway", status_code=502)),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="app.routers.admin"):
+        err_resp = as_owner.get("/api/admin/sessions")
+    assert err_resp.status_code == 502
+    assert err_resp.json()["error_code"] == "sessions_load_failed"
+    assert len(_warnings_only(caplog.records)) == 1
+
+
+@pytest.mark.asyncio
+async def test_get_server_health_skips_composite_downloads_degraded_when_in_maintenance(
+    db,
+    monkeypatch,
+):
+    from app.integrations import downloads as downloads_mod
+    from app.services import admin_ops
+
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb.test:8080")
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    monkeypatch.setattr(sonarr, "base_url", None)
+
+    probe_mock = AsyncMock(
+        return_value={
+            "qbittorrent": {"configured": True, "reachable": False, "maintenance": True},
+            "radarr": {"configured": True, "reachable": False, "maintenance": True},
+        }
+    )
+    arr_mock = AsyncMock(
+        return_value={
+            "radarr": [],
+            "sonarr": [],
+            "degraded": {},
+            "status": {"radarr": "maintenance", "sonarr": "unconfigured"},
+        }
+    )
+
+    # Maintenance download telemetry must not emit composite "downloads" degraded key.
+    monkeypatch.setattr(
+        downloads_mod,
+        "get_admin_stuck_downloads_summary",
+        AsyncMock(
+            return_value={
+                "available": False,
+                "maintenance": True,
+                "reason": "qBittorrent is in maintenance mode; Radarr is in maintenance mode",
+                "stuck_count": 0,
+                "needs_owner_count": 0,
+            }
+        ),
+    )
+    health_maint = await admin_ops.get_server_health(
+        db,
+        include_activity=False,
+        probe_integrations_fn=probe_mock,
+        arr_health_fn=arr_mock,
+    )
+    assert "downloads" not in health_maint["degraded"]
+
+    # Genuine unavailable download telemetry (without maintenance=True) must still emit "downloads".
+    monkeypatch.setattr(
+        downloads_mod,
+        "get_admin_stuck_downloads_summary",
+        AsyncMock(
+            return_value={
+                "available": False,
+                "reason": "Upstream timeout",
+                "stuck_count": 0,
+                "needs_owner_count": 0,
+            }
+        ),
+    )
+    health_outage = await admin_ops.get_server_health(
+        db,
+        include_activity=False,
+        probe_integrations_fn=probe_mock,
+        arr_health_fn=arr_mock,
+    )
+    assert "downloads" in health_outage["degraded"]
+

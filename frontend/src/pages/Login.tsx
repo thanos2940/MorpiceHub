@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Link } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 
-import { api, ApiError, NetworkError, PIN_PENDING } from "../api";
+import { api, ApiError, NetworkError, PIN_PENDING, RequestTimeoutError } from "../api";
 import { useAuth } from "../auth";
 import { AlertIcon, BookIcon, CheckIcon, Spinner } from "../components/Icons";
 import { BrandMark } from "../components/Layout";
@@ -25,6 +25,7 @@ export function isServerErrorStatus(status: number): boolean {
 export function isUnavailableLoginError(error: unknown): boolean {
   return (
     error instanceof NetworkError ||
+    error instanceof RequestTimeoutError ||
     (error instanceof ApiError && isServerErrorStatus(error.status))
   );
 }
@@ -33,16 +34,35 @@ export function classifyLoginError(error: unknown): "unavailable" | "failed" {
   return isUnavailableLoginError(error) ? "unavailable" : "failed";
 }
 
+export function isAuthCallbackPath(pathname: string): boolean {
+  return pathname.endsWith("/auth/callback");
+}
+
+export function classifyBadRequestPhase(allowHandoff: boolean): "handoff" | "failed" {
+  return allowHandoff ? "handoff" : "failed";
+}
+
+export function getWaitingMessageKey(
+  onCallback: boolean,
+  authUrl: string | null,
+): "login.completingCallback" | "login.openedTab" {
+  return onCallback || !authUrl ? "login.completingCallback" : "login.openedTab";
+}
+
 export default function LoginPage() {
   const { t, i18n } = useTranslation();
-  const { refresh } = useAuth();
+  const { refresh, sessionExpired } = useAuth();
+  const location = useLocation();
+  const navigate = useNavigate();
   const [phase, setPhase] = useState<Phase>("idle");
   const [authUrl, setAuthUrl] = useState<string | null>(null);
+  const [onCallback, setOnCallback] = useState(() =>
+    isAuthCallbackPath(location.pathname),
+  );
   const timer = useRef<number | null>(null);
   const cancelled = useRef(false);
   const inFlight = useRef(false);
   const tickNow = useRef<(() => void) | null>(null);
-  const onCallback = window.location.pathname.endsWith("/auth/callback");
 
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
 
@@ -64,78 +84,81 @@ export default function LoginPage() {
    * top means one of the two loses the race and reports "sign-in didn't
    * complete" over a login that actually succeeded.
    */
-  const startPolling = useCallback(() => {
-    stopPolling();
-    cancelled.current = false;
-    const startedAt = Date.now();
-    let consecutiveServerErrors = 0;
+  const startPolling = useCallback(
+    (allowHandoff = false) => {
+      stopPolling();
+      cancelled.current = false;
+      const startedAt = Date.now();
+      let consecutiveServerErrors = 0;
 
-    const tick = async () => {
-      if (cancelled.current || inFlight.current) return;
+      const tick = async () => {
+        if (cancelled.current || inFlight.current) return;
 
-      if (Date.now() - startedAt > POLL_TIMEOUT) {
-        stopPolling();
-        setPhase("failed");
-        return;
-      }
-
-      inFlight.current = true;
-      let shouldScheduleNext = false;
-      try {
-        const result = await api.claimLogin();
-        if (cancelled.current) return;
-        consecutiveServerErrors = 0;
-        if (result !== PIN_PENDING) {
+        if (Date.now() - startedAt > POLL_TIMEOUT) {
           stopPolling();
-          await refresh();
+          setPhase("failed");
           return;
         }
-        // PIN_PENDING: the user has not approved in Plex yet. Keep waiting.
-        shouldScheduleNext = true;
-      } catch (error) {
-        if (cancelled.current) return;
-        if (error instanceof ApiError) {
-          if (error.status === 403) {
-            stopPolling();
-            setPhase("denied");
-            return;
-          }
-          if (error.status === 400) {
-            // No sign-in in progress *here*. Landing on the callback like
-            // that means another window (the installed app) started it.
-            stopPolling();
-            setPhase(onCallback ? "handoff" : "failed");
-            return;
-          }
-        }
-        if (isUnavailableLoginError(error)) {
-          consecutiveServerErrors += 1;
-          if (consecutiveServerErrors >= MAX_CONSECUTIVE_SERVER_ERRORS) {
-            stopPolling();
-            setPhase("unavailable");
-            return;
-          }
-        }
-        shouldScheduleNext = true;
-      } finally {
-        inFlight.current = false;
-      }
 
-      if (cancelled.current || !shouldScheduleNext) return;
-      timer.current = window.setTimeout(() => void tick(), POLL_INTERVAL);
-    };
+        inFlight.current = true;
+        let shouldScheduleNext = false;
+        try {
+          const result = await api.claimLogin();
+          if (cancelled.current) return;
+          consecutiveServerErrors = 0;
+          if (result !== PIN_PENDING) {
+            stopPolling();
+            await refresh();
+            return;
+          }
+          // PIN_PENDING: the user has not approved in Plex yet. Keep waiting.
+          shouldScheduleNext = true;
+        } catch (error) {
+          if (cancelled.current) return;
+          if (error instanceof ApiError) {
+            if (error.status === 403) {
+              stopPolling();
+              setPhase("denied");
+              return;
+            }
+            if (error.status === 400) {
+              // No sign-in in progress *here*. Landing on the callback like
+              // that means another window (the installed app) started it.
+              stopPolling();
+              setPhase(classifyBadRequestPhase(allowHandoff));
+              return;
+            }
+          }
+          if (isUnavailableLoginError(error)) {
+            consecutiveServerErrors += 1;
+            if (consecutiveServerErrors >= MAX_CONSECUTIVE_SERVER_ERRORS) {
+              stopPolling();
+              setPhase("unavailable");
+              return;
+            }
+          }
+          shouldScheduleNext = true;
+        } finally {
+          inFlight.current = false;
+        }
 
-    // First attempt runs straight away: on the same-tab return from Plex the
-    // PIN is usually already approved, and waiting 2s to find that out reads
-    // as the app being slow.
-    tickNow.current = () => {
-      if (cancelled.current || inFlight.current) return;
-      if (timer.current !== null) window.clearTimeout(timer.current);
-      timer.current = null;
+        if (cancelled.current || !shouldScheduleNext) return;
+        timer.current = window.setTimeout(() => void tick(), POLL_INTERVAL);
+      };
+
+      // First attempt runs straight away: on the same-tab return from Plex the
+      // PIN is usually already approved, and waiting 2s to find that out reads
+      // as the app being slow.
+      tickNow.current = () => {
+        if (cancelled.current || inFlight.current) return;
+        if (timer.current !== null) window.clearTimeout(timer.current);
+        timer.current = null;
+        void tick();
+      };
       void tick();
-    };
-    void tick();
-  }, [refresh, stopPolling, onCallback]);
+    },
+    [refresh, stopPolling],
+  );
 
   // Coming back from the Plex window: check at once rather than on the next
   // two-second beat, so the app is signed in by the time it is on screen.
@@ -147,15 +170,31 @@ export default function LoginPage() {
     return () => document.removeEventListener("visibilitychange", onVisible);
   }, []);
 
+  const resetCallbackState = useCallback(() => {
+    setOnCallback(false);
+    setAuthUrl(null);
+    if (isAuthCallbackPath(location.pathname)) {
+      navigate("/login", { replace: true });
+    }
+  }, [location.pathname, navigate]);
+
+  const cancelSignIn = useCallback(() => {
+    stopPolling();
+    resetCallbackState();
+    setPhase("idle");
+  }, [resetCallbackState, stopPolling]);
+
   // A same-tab return from Plex lands on /auth/callback: claim immediately.
   useEffect(() => {
     if (onCallback) {
       setPhase("waiting");
-      startPolling();
+      startPolling(true);
     }
   }, [startPolling, onCallback]);
 
   const signIn = useCallback(async () => {
+    stopPolling();
+    resetCallbackState();
     setPhase("waiting");
     try {
       const { auth_url } = await api.startLogin();
@@ -178,14 +217,14 @@ export default function LoginPage() {
         return;
       }
       opened.opener = null;
-      startPolling();
+      startPolling(false);
     } catch (error) {
       setPhase(classifyLoginError(error));
     }
-  }, [startPolling]);
+  }, [resetCallbackState, startPolling, stopPolling]);
 
   return (
-    <div className="mx-auto flex min-h-full w-full max-w-md flex-col px-6 pb-[calc(var(--safe-bottom)+24px)] pt-[calc(var(--safe-top)+40px)] sm:justify-center sm:py-12">
+    <div className="mx-auto flex min-h-full w-full max-w-md flex-col px-6 pb-[calc(var(--safe-bottom)+24px)] pt-[calc(var(--nav-safe-top,var(--safe-top))+40px)] sm:justify-center sm:py-12">
       {/* Welcome */}
       <div className="flex flex-1 flex-col items-center justify-center text-center sm:flex-none">
         <BrandMark size={84} />
@@ -198,6 +237,13 @@ export default function LoginPage() {
 
       {/* Actions, within thumb reach */}
       <div className="mt-10 w-full animate-fade-up [animation-delay:80ms]">
+        {sessionExpired && phase === "idle" && (
+          <div role="alert" className="mb-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4 text-left animate-fade-down">
+            <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+            <p className="text-subhead text-label">{t("login.sessionExpired")}</p>
+          </div>
+        )}
+
         {phase === "denied" && (
           <div role="alert" className="mb-4 flex gap-3 rounded-[16px] bg-danger/[0.1] p-4 text-left animate-fade-down">
             <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-danger" />
@@ -240,7 +286,9 @@ export default function LoginPage() {
               <Spinner className="h-5 w-5 text-accent-text" />
               <span>{t("login.connecting")}</span>
             </div>
-            <p className="text-subhead text-label-2">{t("login.openedTab")}</p>
+            <p className="text-subhead text-label-2">
+              {t(getWaitingMessageKey(onCallback, authUrl))}
+            </p>
             {authUrl && (
               <a
                 href={authUrl}
@@ -253,13 +301,10 @@ export default function LoginPage() {
             )}
             <button
               type="button"
-              onClick={() => {
-                stopPolling();
-                setPhase("idle");
-              }}
+              onClick={cancelSignIn}
               className="btn btn-plain"
             >
-              {t("login.retry")}
+              {t("login.cancel")}
             </button>
           </div>
         ) : (

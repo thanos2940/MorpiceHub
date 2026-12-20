@@ -12,6 +12,7 @@ from app.auth.deps import get_current_user
 from app.auth.plex_oauth import authorise, build_auth_url, plex_tv
 from app.config import settings
 from app.db import get_session
+from app.errors import map_integration_error
 from app.integrations.base import IntegrationError
 from app.integrations.pulsarr import pulsarr
 from app.models import Role, User, utcnow
@@ -68,8 +69,12 @@ async def start_login(response: Response) -> dict:
     try:
         pin = await plex_tv.create_pin()
     except IntegrationError as exc:
-        log.warning("Plex PIN creation failed: %s", exc)
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, exc.public_message) from exc
+        raise map_integration_error(
+            exc,
+            fallback_error_code="plex_auth_failed",
+            logger=log,
+            log_context="Plex PIN creation failed",
+        ) from exc
 
     if not pin.get("id") or not pin.get("code"):
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Plex returned an unusable PIN")
@@ -107,8 +112,12 @@ async def claim_login(
     try:
         token = await plex_tv.check_pin(pin_id, code)
     except IntegrationError as exc:
-        log.warning("Plex PIN claim failed: %s", exc)
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, exc.public_message) from exc
+        raise map_integration_error(
+            exc,
+            fallback_error_code="plex_auth_failed",
+            logger=log,
+            log_context="Plex PIN claim failed",
+        ) from exc
 
     if not token:
         # Still waiting on the user to approve in the Plex tab.
@@ -117,8 +126,12 @@ async def claim_login(
     try:
         account = await plex_tv.get_account(token)
     except IntegrationError as exc:
-        log.warning("Plex account lookup failed: %s", exc)
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, exc.public_message) from exc
+        raise map_integration_error(
+            exc,
+            fallback_error_code="plex_auth_failed",
+            logger=log,
+            log_context="Plex account lookup failed",
+        ) from exc
     if not account.get("plex_uuid"):
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Plex returned no account")
 
@@ -206,11 +219,16 @@ async def update_me(
 ) -> PublicUser:
     if payload.locale not in {"el", "en"}:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unsupported locale")
-    user.locale = payload.locale
-    session.add(user)
+    db_user = session.get(User, user.id)
+    if db_user is None:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED, "Session no longer valid"
+        )
+    db_user.locale = payload.locale
+    session.add(db_user)
     session.commit()
-    session.refresh(user)
-    return PublicUser.of(user)
+    session.refresh(db_user)
+    return PublicUser.of(db_user)
 
 
 @router.post("/logout")

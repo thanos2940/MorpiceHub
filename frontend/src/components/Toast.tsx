@@ -39,14 +39,36 @@ interface ToastProps {
   toast: ToastData | null;
   onClose: () => void;
   showDiagnostics?: boolean;
+  onPauseChange?: (paused: boolean, toastId: string | null) => void;
 }
 
 const EXIT_MS = 240;
 const SNAP_BACK_FALLBACK_MS = 400;
 const DISMISS_OFFSET = -36;
 const DISMISS_VELOCITY = -0.3; // px per ms (-300 px/s)
+const UNDO_MIN_DURATION_MS = 10_000;
 
-export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
+function isEditableElement(el: Element | null): boolean {
+  if (!el) return false;
+  const tag = el.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if ((el as HTMLElement).isContentEditable) return true;
+  const contentEditable = el.getAttribute?.("contenteditable");
+  if (
+    contentEditable === "" ||
+    contentEditable === "true" ||
+    contentEditable === "plaintext-only"
+  ) {
+    return true;
+  }
+  return Boolean(
+    el.closest?.(
+      '[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]',
+    ),
+  );
+}
+
+export function Toast({ toast, onClose, showDiagnostics = false, onPauseChange }: ToastProps) {
   const { t, i18n } = useTranslation();
   const canPortal = typeof document !== "undefined";
   const [renderedToast, setRenderedToast] = useState<ToastData | null>(toast);
@@ -57,6 +79,8 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
   const hapticFiredRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onPauseChangeRef = useRef(onPauseChange);
+  onPauseChangeRef.current = onPauseChange;
   const dragRef = useRef<{
     pointerId: number;
     startY: number;
@@ -125,9 +149,18 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
           activeToast.type === "error" &&
           Boolean(diagnosticText))),
   );
+  const rawDurationMs =
+    activeToast?.durationMs ??
+    (activeToast?.type === "error"
+      ? 12_000
+      : activeToast?.onUndo
+        ? UNDO_MIN_DURATION_MS
+        : 5000);
   const durationMs = isPersistent
     ? 0
-    : (activeToast?.durationMs ?? (activeToast?.type === "error" ? 12_000 : 5000));
+    : activeToast?.onUndo
+      ? Math.max(rawDurationMs, UNDO_MIN_DURATION_MS)
+      : rawDurationMs;
   const remainingRef = useRef(durationMs);
   const startedAtRef = useRef(0);
   const lastToastIdRef = useRef<string | null>(null);
@@ -160,6 +193,16 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
   }, [toast?.id, durationMs]);
 
   useEffect(() => {
+    onPauseChangeRef.current?.(isPaused, toast?.id ?? null);
+  }, [isPaused, toast?.id]);
+
+  useEffect(() => {
+    return () => {
+      onPauseChangeRef.current?.(false, null);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!toast || isPersistent) return;
     if (isPaused) return;
 
@@ -190,6 +233,33 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
       }
     };
   }, [toast, isPaused, durationMs, isPersistent]);
+
+  useEffect(() => {
+    const onUndo = toast?.onUndo;
+    if (!onUndo) return;
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.repeat) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === "z"
+      ) {
+        if (isEditableElement(document.activeElement)) return;
+        event.preventDefault();
+        onUndo();
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [toast]);
 
   const tone =
     activeToast?.type === "success"
@@ -323,56 +393,66 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
           <tone.Icon className="h-5 w-5 [stroke-width:2]" />
         </span>
 
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <p className="text-subhead font-semibold text-label">{item.title}</p>
-            {item.badge && (
-              <span
-                className={`tag h-5 px-2 ${
-                  item.createdNew
-                    ? "bg-accent/[0.16] text-accent-text ring-1 ring-inset ring-accent/30"
-                    : tone.badge
-                }`}
-              >
-                {item.badge}
-              </span>
-            )}
-            {resolveActionLabel(item) && (
-              <span className="tag tag-gray h-5 px-2">{resolveActionLabel(item)}</span>
+        <div className="flex min-w-0 flex-1 flex-col gap-2.5 sm:flex-row sm:items-start sm:gap-3">
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <p className="text-subhead font-semibold text-label">{item.title}</p>
+              {item.badge && (
+                <span
+                  className={`tag h-5 px-2 ${
+                    item.createdNew
+                      ? "bg-accent/[0.16] text-accent-text ring-1 ring-inset ring-accent/30"
+                      : tone.badge
+                  }`}
+                >
+                  {item.badge}
+                </span>
+              )}
+              {resolveActionLabel(item) && (
+                <span className="tag tag-gray h-5 px-2">{resolveActionLabel(item)}</span>
+              )}
+            </div>
+
+            <p
+              className={`mt-0.5 break-words text-subhead text-label-2${
+                item.onUndo ? " line-clamp-2" : ""
+              }`}
+            >
+              {item.message}
+            </p>
+
+            {showDiagnostics && diagnosticText && (
+              <div className="mt-2.5 rounded-[12px] bg-danger/[0.1] px-3 py-2">
+                <div className="flex items-center justify-between gap-2 text-caption font-semibold text-danger-text">
+                  <span>{tr("requests.diagnosticLabel", "Diagnostics")}</span>
+                  {typeof item.diagnostic === "object" && item.diagnostic?.code && (
+                    <span className="font-mono">{item.diagnostic.code}</span>
+                  )}
+                </div>
+                <p className="mt-0.5 break-words font-mono text-footnote text-label-2">
+                  {diagnosticText}
+                </p>
+              </div>
             )}
           </div>
 
-          <p className="mt-0.5 break-words text-subhead text-label-2">{item.message}</p>
-
-          {showDiagnostics && diagnosticText && (
-            <div className="mt-2.5 rounded-[12px] bg-danger/[0.1] px-3 py-2">
-              <div className="flex items-center justify-between gap-2 text-caption font-semibold text-danger-text">
-                <span>{tr("requests.diagnosticLabel", "Diagnostics")}</span>
-                {typeof item.diagnostic === "object" && item.diagnostic?.code && (
-                  <span className="font-mono">{item.diagnostic.code}</span>
-                )}
-              </div>
-              <p className="mt-0.5 break-words font-mono text-footnote text-label-2">
-                {diagnosticText}
-              </p>
-            </div>
-          )}
-        </div>
-
-        <div className="-mr-1.5 -mt-1.5 flex shrink-0 items-center gap-1">
           {item.onUndo && item.undoLabel && (
             <button
               type="button"
+              aria-keyshortcuts="Control+Z Meta+Z"
               onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation();
                 item.onUndo?.();
               }}
-              className="flex min-h-[44px] shrink-0 items-center justify-center rounded-full bg-accent/[0.18] px-3.5 py-1.5 text-footnote font-semibold text-accent-text ring-1 ring-inset ring-accent/35 transition-transform hover:bg-accent/[0.26] active:scale-95"
+              className="flex min-h-[44px] shrink-0 self-start items-center justify-center rounded-full bg-accent/[0.18] px-3.5 py-1.5 text-footnote font-semibold text-accent-text ring-1 ring-inset ring-accent/35 sm:-mt-1.5 transition-transform hover:bg-accent/[0.26] active:scale-95"
             >
               {item.undoLabel}
             </button>
           )}
+        </div>
+
+        <div className="-mr-1.5 -mt-1.5 flex shrink-0 items-center">
           <button
             type="button"
             onPointerDown={(e) => e.stopPropagation()}
@@ -406,6 +486,7 @@ export function Toast({ toast, onClose, showDiagnostics = false }: ToastProps) {
       className="pointer-events-none fixed inset-x-0 top-0 z-[70] flex justify-center px-3 pt-[calc(var(--safe-top)+8px)]"
       role="region"
       aria-label={tr("common.notifications", "Notifications")}
+      data-toast-region="true"
     >
       {canPortal
         ? activeToast && (

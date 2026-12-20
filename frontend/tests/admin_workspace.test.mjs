@@ -44,8 +44,13 @@ test("Owner navigation consolidates to one Admin entry and redirects /status to 
   );
   assert.match(
     account,
-    /to="\/admin"/,
-    "Account.tsx Owner tools must render the single Admin row",
+    /<LinkRow[\s\S]*?to=\{adminRowTarget\}/,
+    "Account.tsx Owner tools must render the single Admin row targeting adminRowTarget",
+  );
+  assert.match(
+    account,
+    /getAdminRowTarget\([\s\S]*?"\/admin\?tab=approvals"\s*:\s*"\/admin"/,
+    "Account.tsx getAdminRowTarget must route to /admin or /admin?tab=approvals",
   );
 });
 
@@ -91,18 +96,17 @@ test("Admin.tsx renders grouped SidebarSlot navigation, compact mobile picker, a
     assert.ok(admin.includes(groupKey), `Admin.tsx must render localized group header ${groupKey}`);
   }
 
-  // Below lg the section switcher is one compact control: the current section's
-  // title doubles as a native <select> grouped by <optgroup>, so the picker never
-  // pushes the section's content below the first phone screen.
-  assert.match(
-    admin,
-    /has-\[:focus-visible\]:ring-2 has-\[:focus-visible\]:ring-focus-ring lg:hidden/,
-    "Mobile picker wrapper must use the WCAG focus-ring token on keyboard focus",
-  );
+  // Below lg the section switcher is a tactile bordered pill trigger that opens
+  // a grouped Sheet modal with per-section badges and degraded indicators.
   assert.doesNotMatch(
     admin,
-    /has-\[:focus-visible\]:ring-accent/,
-    "Mobile picker wrapper must not use ring-accent for its focus ring",
+    /<select\s+aria-label=\{t\("admin\.tabsAria"\)\}/,
+    "Mobile picker must replace the invisible native <select> overlay",
+  );
+  assert.match(
+    admin,
+    /aria-haspopup="dialog"[\s\S]*?aria-expanded=\{sectionSheetOpen\}[\s\S]*?border-control-border bg-surface[\s\S]*?focus-visible:ring-focus-ring/,
+    "Mobile picker trigger must be a tactile pill button with dialog ARIA attributes and focus-ring",
   );
   assert.match(
     admin,
@@ -111,13 +115,23 @@ test("Admin.tsx renders grouped SidebarSlot navigation, compact mobile picker, a
   );
   assert.match(
     admin,
-    /\{attentionElsewhere > 0 && \(\s*<span id="admin-mobile-attention" className="sr-only">\s*\{t\("admin\.attentionElsewhere", \{ count: attentionElsewhere \}\)\}\s*<\/span>\s*\)\}/,
-    "Mobile picker must expose attentionElsewhere to screen readers via .sr-only when > 0",
+    /admin\.attentionElsewhere/,
+    "Mobile picker trigger must include localized sr-only text for attentionElsewhere",
+  );
+  assert.doesNotMatch(
+    admin,
+    /className="block truncate text-title3 font-semibold text-label">\s*\{activeSectionLabel\}/,
+    "Mobile picker active section title must not truncate beside the attentionElsewhere badge",
   );
   assert.match(
     admin,
-    /<select\s+aria-label=\{t\("admin\.tabsAria"\)\}\s+aria-describedby=\{attentionElsewhere > 0 \? "admin-mobile-attention" : undefined\}\s+value=\{tab\}/,
-    "Mobile picker must be a labelled native select bound to the active tab and attention description",
+    /className="block whitespace-normal break-words text-title3 font-semibold leading-snug text-label">\s*\{activeSectionLabel\}/,
+    "Mobile picker active section title must wrap cleanly with leading-snug",
+  );
+  assert.match(
+    admin,
+    /<Sheet\s+open=\{sectionSheetOpen\}\s+onClose=\{\(\) => setSectionSheetOpen\(false\)\}\s+title=\{t\("admin\.tabsAria"\)\}/,
+    "Mobile section picker must render a Sheet modal titled with admin.tabsAria",
   );
   assert.match(
     admin,
@@ -134,10 +148,25 @@ test("Admin.tsx renders grouped SidebarSlot navigation, compact mobile picker, a
     /<section\s+id=\{`admin-panel-\$\{tab\}`\}\s+aria-labelledby=\{`admin-tab-\$\{tab\}`\}/,
     "Mobile Admin content must render a named <section> without role=tabpanel",
   );
+  assert.doesNotMatch(
+    admin,
+    /className="truncate font-medium">\s*\{t\("admin\.degradedBannerTitle"/,
+    "Degraded service banner title must not truncate on narrow viewports",
+  );
   assert.match(
     admin,
-    /<optgroup key=\{group\.id\} label=\{group\.label\}>/,
-    "Mobile picker options must be grouped by section group",
+    /<ScrollFadeStrip scrollClassName="pb-1">/,
+    "Escalations filter chips must be wrapped in ScrollFadeStrip",
+  );
+  assert.match(
+    admin,
+    /flex flex-col gap-2 border-t border-sep pt-3 sm:flex-row sm:flex-wrap/,
+    "Downloads remediation action container must stack full-width on narrow mobile viewports",
+  );
+  assert.doesNotMatch(
+    admin,
+    /\btext-\[(?:10|11|13)px\]/,
+    "Admin navigation must use Dynamic Type utilities instead of hardcoded px text sizes",
   );
   assert.doesNotMatch(
     admin,
@@ -194,7 +223,7 @@ test("Admin.tsx merges server health & load metrics and gates usePolling to live
   const layout = readSrc("components/Layout.tsx");
   assert.match(
     layout,
-    /useAdminAttentionCount\(Boolean\(user\?\.id\) && isAdmin,\s*section\)/,
+    /useAdminAttentionCount\(\s*Boolean\(user\?\.id\) && isAdmin,\s*section(?:,\s*sessionExpired)?,?\s*\)/,
     "Layout.tsx must pass section to useAdminAttentionCount",
   );
   assert.match(
@@ -224,6 +253,8 @@ test("i18n.ts includes EN and EL labels for all admin groups and Server & Stream
     'liveServer: "Ζωντανός server"',
     'governance: "Διακυβέρνηση"',
     'serverStreamsTab: "Server & Προβολές"',
+    'configuredViaEnv: "Configured via server environment"',
+    'configuredViaEnv: "Ρυθμίζεται από το περιβάλλον του server"',
     'attentionElsewhere: "{{count}} item needs attention in other sections"',
     'attentionElsewhere_other: "{{count}} items need attention in other sections"',
     'attentionElsewhere: "{{count}} εκκρεμότητα σε άλλες ενότητες"',
@@ -231,6 +262,35 @@ test("i18n.ts includes EN and EL labels for all admin groups and Server & Stream
   ]) {
     assert.ok(i18n.includes(token), `i18n.ts must contain ${token}`);
   }
+});
+
+test("Admin.tsx Integrations tab uses formatIntegrationName and suppresses controls on unconfigured rows", () => {
+  const admin = readSrc("pages/Admin.tsx");
+  const start = admin.indexOf('{tab === "integrations" && (() => {');
+  const end = admin.indexOf("<ConfirmSheet", start);
+  assert.ok(start !== -1 && end !== -1, "Admin.tsx must contain the integrations tab renderer");
+  const section = admin.slice(start, end);
+
+  assert.match(
+    section,
+    /const displayName = formatIntegrationName\(name\);/,
+    "Integrations tab must format integration keys with formatIntegrationName",
+  );
+  assert.doesNotMatch(
+    section,
+    /\bcapitalize\b/,
+    "Integrations tab must not rely on CSS capitalize for service names",
+  );
+  assert.match(
+    section,
+    /label=\{`\$\{t\("admin\.integrationDiag\.maintenance"\)\} — \$\{displayName\}`\}/,
+    "Maintenance switch accessible label must use canonical displayName",
+  );
+  assert.match(
+    section,
+    /\{state\.configured \? \([\s\S]*?admin\.integrationDiag\.lastChecked[\s\S]*?admin\.integrationDiag\.testNow[\s\S]*?<Switch[\s\S]*?\) : \(\s*<p[^>]*>\s*\{t\("admin\.integrationDiag\.configuredViaEnv"\)\}\s*<\/p>\s*\)\}/,
+    "Unconfigured integration rows must hide Last checked, Test now, and Maintenance controls and show configuredViaEnv",
+  );
 });
 
 test("Admin.tsx stacks Users and Requests rows on mobile and wraps metadata lines without truncating", () => {

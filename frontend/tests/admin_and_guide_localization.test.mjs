@@ -33,6 +33,7 @@ const {
 } = await server.ssrLoadModule("./src/utils/adminLocalization.ts");
 const { DeviceFramePlaceholder } = await server.ssrLoadModule("./src/pages/Guides.tsx");
 const { MockupFallback } = await server.ssrLoadModule("./src/components/PlexMockups.tsx");
+const { getAdminDownloadDisplay } = await server.ssrLoadModule("./src/pages/Admin.tsx");
 
 test.after(async () => {
   await server.close();
@@ -219,4 +220,143 @@ test("DeviceFramePlaceholder and MockupFallback render localized aria-label in G
   assert.match(mobileEn, /aria-label="Loading preview"/);
   assert.match(desktopEn, /aria-label="Loading preview"/);
   assert.match(mockupEn, /aria-label="Loading preview"/);
+});
+
+test("getAdminDownloadDisplay formats active, idle, stuck, and missing-metadata downloads in EN and EL", () => {
+  const tEn = i18n.getFixedT("en");
+  const tEl = i18n.getFixedT("el");
+
+  // Idle 0% download with zero speed and unknown ETA
+  const idleEn = getAdminDownloadDisplay(
+    {
+      progress: 0,
+      download_speed_human: "0 B/s",
+      eta_human: "unknown",
+      size_human: "4.2 GB",
+      state: "queued",
+      stuck: false,
+    },
+    "en",
+    tEn,
+  );
+  assert.equal(idleEn.isIdle, true);
+  assert.equal(idleEn.badgeClass, "tag-gray");
+  assert.equal(idleEn.badgeLabel, "Queued");
+  assert.equal(idleEn.metadataLine, "4.2 GB");
+  assert.ok(!idleEn.metadataLine.includes("0 B/s"));
+  assert.ok(!idleEn.metadataLine.includes("unknown"));
+
+  // Idle download with missing size_human, unknown ETA, and zero speed falls back to localized state
+  const emptyMetaEl = getAdminDownloadDisplay(
+    {
+      progress: 0,
+      download_speed_human: "0 B/s",
+      eta_human: "unknown",
+      size_human: "",
+      state: "paused",
+      stuck: false,
+    },
+    "el",
+    tEl,
+  );
+  assert.equal(emptyMetaEl.isIdle, true);
+  assert.equal(emptyMetaEl.badgeClass, "tag-gray");
+  assert.equal(emptyMetaEl.badgeLabel, tEl("status.statePaused"));
+  assert.equal(emptyMetaEl.metadataLine, tEl("status.statePaused"));
+
+  // Active download rounds percentage and localizes ETA in EN and EL
+  const activeEn = getAdminDownloadDisplay(
+    {
+      progress: 42.6,
+      download_speed_human: "12.4 MB/s",
+      eta_human: "15m",
+      size_human: "8.1 GB",
+      state: "downloading",
+      stuck: false,
+    },
+    "en",
+    tEn,
+  );
+  assert.equal(activeEn.isIdle, false);
+  assert.equal(activeEn.badgeClass, "tag-orange");
+  assert.equal(activeEn.badgeLabel, "43%");
+  assert.equal(activeEn.metadataLine, "12.4 MB/s · 15 min · 8.1 GB");
+
+  const activeEl = getAdminDownloadDisplay(
+    {
+      progress: 42.6,
+      download_speed_human: "12.4 MB/s",
+      eta_human: "15m",
+      size_human: "8.1 GB",
+      state: "downloading",
+      stuck: false,
+    },
+    "el",
+    tEl,
+  );
+  assert.equal(activeEl.badgeClass, "tag-orange");
+  assert.equal(activeEl.badgeLabel, "43%");
+  assert.equal(activeEl.metadataLine, "12.4 MB/s · 15 λεπτά · 8.1 GB");
+
+  // Importing download uses tag-blue and localized Importing badge label in EN and EL
+  const importingEn = getAdminDownloadDisplay(
+    {
+      progress: 100,
+      download_speed_human: "0 B/s",
+      eta_human: "unknown",
+      size_human: "14.2 GB",
+      state: "importing",
+      stuck: false,
+    },
+    "en",
+    tEn,
+  );
+  assert.equal(importingEn.isImporting, true);
+  assert.equal(importingEn.isIdle, false);
+  assert.equal(importingEn.badgeClass, "tag-blue");
+  assert.equal(importingEn.badgeLabel, "Importing");
+
+  const importingEl = getAdminDownloadDisplay(
+    {
+      progress: 100,
+      download_speed_human: "0 B/s",
+      eta_human: null,
+      size_human: "",
+      state: "importPending",
+      stuck: false,
+    },
+    "el",
+    tEl,
+  );
+  assert.equal(importingEl.isImporting, true);
+  assert.equal(importingEl.badgeClass, "tag-blue");
+  assert.equal(importingEl.badgeLabel, "Εισαγωγή");
+  assert.equal(importingEl.metadataLine, "Εισαγωγή");
+
+  // Stuck download uses tag-amber and stuck badge
+  const stuckEn = getAdminDownloadDisplay(
+    {
+      progress: 0,
+      download_speed_human: "0 B/s",
+      eta_human: "unknown",
+      size_human: "2.0 GB",
+      state: "stalled",
+      stuck: true,
+    },
+    "en",
+    tEn,
+  );
+  assert.equal(stuckEn.isIdle, false);
+  assert.equal(stuckEn.badgeClass, "tag-amber");
+  assert.equal(stuckEn.badgeLabel, tEn("status.stuck.badge"));
+});
+
+test("Admin.tsx wires shared download helpers and guards empty download action footers", () => {
+  const adminSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Admin.tsx"), "utf8");
+  assert.match(adminSrc, /getActiveDownloadSpeed/);
+  assert.match(adminSrc, /humanEtaLabel/);
+  assert.match(adminSrc, /isIdleDownloadState/);
+  assert.match(adminSrc, /localizeDownloadState/);
+  assert.match(adminSrc, /const hasDownloadActions =\s*canBlocklistDownload\(item\) \|\| canResumeDownload\(item\);/);
+  assert.match(adminSrc, /\{hasDownloadActions && \(\s*<div className="mt-3 flex flex-col gap-2 border-t border-sep pt-3 sm:flex-row sm:flex-wrap">/);
 });

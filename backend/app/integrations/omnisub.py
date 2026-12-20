@@ -23,10 +23,10 @@ import httpx
 
 from app.config import settings
 from app.integrations.base import (
+    CircuitBreakerOpenError,
     IntegrationError,
     ServiceClient,
     ServiceMaintenanceError,
-    _format_breaker_open_public_message,
     build_timeout,
     format_transport_error,
     get_http_client,
@@ -71,6 +71,18 @@ class OmnisubMaintenanceError(OmnisubError, ServiceMaintenanceError):
         OmnisubError.__init__(self, "maintenance", message, status_code=503)
 
 
+class OmnisubCircuitBreakerOpenError(OmnisubError, CircuitBreakerOpenError):
+    """Raised when Omnisub's circuit breaker rejects a call during cooldown."""
+
+    def __init__(self, retry_after: int = 0):
+        retry_s = max(0, int(retry_after))
+        CircuitBreakerOpenError.__init__(self, "omnisub", retry_s)
+        self.status_code = 503
+        self.code = "unreachable"
+        self.detail = f"circuit breaker open (retry in {retry_s}s)"
+        self.extra = {}
+
+
 class OmnisubClient(ServiceClient):
     name = "omnisub"
 
@@ -97,12 +109,7 @@ class OmnisubClient(ServiceClient):
         return await get_http_client()
 
     def _breaker_open_error(self, retry_after: int) -> IntegrationError:
-        retry_s = max(0, int(retry_after))
-        return OmnisubError(
-            "unreachable",
-            f"circuit breaker open (retry in {retry_s}s)",
-            public_message=_format_breaker_open_public_message(self.name, retry_s),
-        )
+        return OmnisubCircuitBreakerOpenError(retry_after)
 
     async def _call(
         self,

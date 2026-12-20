@@ -275,20 +275,66 @@ test("memoization and indexing regressions are guarded in Requests.tsx, Subtitle
   assert.ok(reqSrc.includes("onCancel={handleCardCancel}"), "Must pass stable handleCardCancel");
 
   // Subtitles.tsx guards
+  const subPageStart = subSrc.indexOf("export default function SubtitlesPage()");
+  const subPageEnd = subSrc.indexOf("type SubtitleSearchInputHandle");
+  assert.ok(subPageStart !== -1 && subPageEnd > subPageStart, "SubtitlesPage body boundaries must exist");
+  const subPageBody = subSrc.slice(subPageStart, subPageEnd);
+
   assert.match(subSrc, /const allRequests = useMemo\(\(\) => mine\?\.requests \?\? \[\], \[mine\]\)/);
   assert.match(subSrc, /const \{ countInProgress, countCompleted, countFailed \} = useMemo\(/);
+  assert.match(subSrc, /const hasActive = countInProgress > 0;/);
   assert.match(subSrc, /const filteredRequests = useMemo\(/);
+  assert.match(subSrc, /const requestable = useMemo\(/);
+  assert.match(subSrc, /const redoCandidates = useMemo\(/);
+  assert.match(subSrc, /const \{ missingInShow, greekInShow, downloadedInShow \} = useMemo\(/);
+  assert.match(subSrc, /const selectedSeasonEpisodes = useMemo\(/);
+  assert.match(subSrc, /const downloadedSeasons = useMemo\(/);
+  assert.match(subSrc, /const SubtitleSearchInput = memo\(\s*forwardRef</);
+  assert.match(subSrc, /const DiscordEscalationSheet = memo\(function DiscordEscalationSheet/);
+  assert.match(subSrc, /const SeasonRow = memo\(function SeasonRow/);
   assert.match(subSrc, /const EpisodeRow = memo\(function EpisodeRow/);
   assert.match(subSrc, /const RequestCard = memo\(function RequestCard/);
+  assert.ok(!subPageBody.includes("const [query, setQuery]"), "Live search query state must be isolated inside SubtitleSearchInput");
+  assert.ok(!subPageBody.includes("setDiscordMessage"), "Escalation message state must be isolated inside DiscordEscalationSheet");
+  assert.ok(!subPageBody.includes("setDiscordSending"), "Escalation sending state must be isolated inside DiscordEscalationSheet");
+  assert.ok(!subPageBody.includes("setDiscordError"), "Escalation error state must be isolated inside DiscordEscalationSheet");
+  assert.ok(subSrc.includes("onHasQueryChange={handleHasQueryChange}"), "Must pass stable handleHasQueryChange to SubtitleSearchInput");
+  assert.ok(subSrc.includes("onCommitQuery={handleCommitQuery}"), "Must pass stable handleCommitQuery to SubtitleSearchInput");
+  assert.ok(subSrc.includes("onClear={handleClearSearch}"), "Must pass stable handleClearSearch to SubtitleSearchInput");
+  assert.ok(subSrc.includes("onClose={handleCloseDiscord}"), "Must pass stable handleCloseDiscord to DiscordEscalationSheet");
+  assert.ok(subSrc.includes("onSuccess={handleDiscordSuccess}"), "Must pass stable handleDiscordSuccess to DiscordEscalationSheet");
+  assert.ok(subSrc.includes("onToggle={toggleSeason}"), "Must pass stable toggleSeason to SeasonRow");
+  assert.ok(subSrc.includes("onOpen={pickScope}"), "Must pass stable pickScope to SeasonRow");
+  assert.ok(!subSrc.includes("onToggle={() => toggleSeason("), "Must not allocate inline onToggle arrow function for SeasonRow");
+  assert.ok(!subSrc.includes("onOpen={() => pickScope("), "Must not allocate inline onOpen arrow function for SeasonRow");
   assert.ok(subSrc.includes("onToggle={togglePick}"), "Must pass stable togglePick to EpisodeRow");
   assert.ok(subSrc.includes("onRetry={handleRetryRequest}"), "Must pass stable handleRetryRequest to RequestCard");
   assert.ok(subSrc.includes("onCancel={handleCancelRequest}"), "Must pass stable handleCancelRequest to RequestCard");
 
+  // Motion.tsx & ScrollFadeStrip.tsx guards
+  const motionSrc = fs.readFileSync("./src/components/Motion.tsx", "utf-8");
+  const stripSrc = fs.readFileSync("./src/components/ScrollFadeStrip.tsx", "utf-8");
+  assert.match(motionSrc, /export const StaggerItem = memo\(function StaggerItem/);
+  assert.match(stripSrc, /useEffect\(\(\) => \{\s*scheduleUpdateScrollCue\(\);\s*\}, \[scheduleUpdateScrollCue, lang\]\);/);
+  assert.ok(!stripSrc.includes("[scheduleUpdateScrollCue, children, lang]"), "ScrollFadeStrip must not depend on children in layout effect");
+
   // Admin.tsx guards
+  assert.match(adminSrc, /const \[initialCache\] = useState\(\(\) => \(\{[\s\S]*?peekApiCache/);
+  assert.ok(!adminSrc.includes("const cachedOverview = peekApiCache"), "Must not call peekApiCache unconditionally in AdminPage render body");
+  assert.match(adminSrc, /const \{\s*degradedKeys,\s*degradedNames,\s*approvalsDegraded,\s*downloadsDegraded,\s*streamsDegraded,?\s*\} = useMemo\(/);
+  assert.match(adminSrc, /const \{ sectionGroups, tabs, tabIndexByKey \} = useMemo\(/);
   assert.match(adminSrc, /const \{ openEscalationsCount, resolvedEscalationsCount \} = useMemo\(/);
   assert.match(adminSrc, /const filteredEscalations = useMemo\(/);
   assert.match(adminSrc, /const EscalationCard = memo\(function EscalationCard/);
+  assert.match(adminSrc, /const ApprovalCard = memo\(function ApprovalCard/);
+  assert.match(adminSrc, /const UserInviteForm = memo\(function UserInviteForm/);
+  assert.match(adminSrc, /const UserRow = memo\(function UserRow/);
+  assert.ok(!adminSrc.includes("setApprovalNotes"), "Approval note state must be isolated inside ApprovalCard");
   assert.ok(adminSrc.includes("onReplyChange={handleReplyChange}"), "Must pass stable handleReplyChange to EscalationCard");
   assert.ok(adminSrc.includes("onUpdateStatus={handleUpdateEscalation}"), "Must pass stable handleUpdateEscalation to EscalationCard");
+  assert.ok(adminSrc.includes("onApprove={handleApproveItem}"), "Must pass stable handleApproveItem to ApprovalCard");
+  assert.ok(adminSrc.includes("onRequestReject={handleRequestRejectApproval}"), "Must pass stable handleRequestRejectApproval to ApprovalCard");
+  assert.ok(adminSrc.includes("onToggleLibrary={toggleLibrary}"), "Must pass stable toggleLibrary to UserInviteForm");
+  assert.ok(adminSrc.includes("onToggleCanRequest={handleToggleCanRequest}"), "Must pass stable handleToggleCanRequest to UserRow");
   assert.ok(!adminSrc.includes("[replies, t, loadOverview]"), "updateEscalation must not depend on replies state");
 });

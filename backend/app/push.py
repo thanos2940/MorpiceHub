@@ -43,10 +43,23 @@ from sqlmodel import Session, col, select
 
 from app.config import settings
 from app.db import engine
-from app.integrations.base import build_timeout, get_http_client
+from app.integrations.base import (
+    CircuitBreakerOpenError,
+    ServiceMaintenanceError,
+    build_timeout,
+    get_http_client,
+    is_service_in_maintenance,
+)
 from app.models import PushSubscription, ReadyWatch, RequestAudit, Role, User, ensure_utc, utcnow
+from app.resilience import AdaptiveBackoff, OutageTracker
 
 log = logging.getLogger(__name__)
+
+READY_POLL_MAX_BACKOFF_SECONDS = 600
+_READY_INDEX_OUTAGE_KEY = "ready_library_index"
+_READY_LOOP_OUTAGE_KEY = "ready_poll_loop"
+_ready_outages = OutageTracker()
+_last_ready_check_degraded: bool = False
 
 KEY_FILE = "vapid_private_key.pem"
 RECORD_SIZE = 4096
@@ -759,6 +772,76 @@ async def _has_greek_subtitles(audit: RequestAudit, index: Any) -> bool:
 # --------------------------------------------------------------------------
 
 
+def _parse_audit_detail(
+    detail: str | None,
+) -> tuple[int | None, int | None, int | None, int | None]:
+    """Extract optional (year, season, tmdb_id, tvdb_id) from RequestAudit.detail JSON."""
+    if not detail:
+        return None, None, None, None
+    try:
+        detail_data = json.loads(detail)
+    except (ValueError, TypeError):
+        return None, None, None, None
+    if not isinstance(detail_data, dict):
+        return None, None, None, None
+    return (
+        detail_data.get("year"),
+        detail_data.get("season"),
+        detail_data.get("tmdb_id"),
+        detail_data.get("tvdb_id"),
+    )
+
+
+def _is_answered_by_index(
+    index: Any,
+    audit: RequestAudit,
+    year: int | None,
+    season: int | None,
+    tmdb_id: int | None,
+    tvdb_id: int | None,
+) -> bool:
+    """Return True when the *arr index already answers completeness without needing Plex."""
+    if index is None:
+        return False
+    if hasattr(index, "is_complete"):
+        if index.is_complete(
+            audit.title,
+            year,
+            audit.media_type,
+            season=season,
+            tmdb_id=tmdb_id,
+            tvdb_id=tvdb_id,
+        ):
+            return True
+        is_show = (audit.media_type or "").strip().lower() in {"show", "series"}
+        if (
+            is_show
+            and hasattr(index, "in_library")
+            and index.in_library(
+                audit.title,
+                year,
+                "show",
+                tmdb_id=tmdb_id,
+                tvdb_id=tvdb_id,
+            )
+        ):
+            return True
+        return False
+    if hasattr(index, "has"):
+        if tmdb_id is not None or tvdb_id is not None:
+            return bool(
+                index.has(
+                    audit.title,
+                    year,
+                    audit.media_type,
+                    tmdb_id=tmdb_id,
+                    tvdb_id=tvdb_id,
+                )
+            )
+        return bool(index.has(audit.title, year, audit.media_type))
+    return False
+
+
 async def check_ready_once() -> int:
     """Notify for requests that have become available since the last look.
 
@@ -767,12 +850,15 @@ async def check_ready_once() -> int:
     already is — so switching notifications on never replays old requests.
     Returns how many notifications went out.
     """
+    global _last_ready_check_degraded
+    _last_ready_check_degraded = False
+
     # Imported here: the requests router imports half the app, and this
     # module is imported by some of that half.
     from app.integrations.omnisub import omnisub
     from app.routers.requests import (
         build_availability_index,
-        is_media_available_on_server,
+        is_media_complete_on_server,
         warm_plex_lookups,
     )
 
@@ -830,19 +916,44 @@ async def check_ready_once() -> int:
     # Phase 2: external I/O (zero open SQLite sessions).
     try:
         index = await build_availability_index()
-    except Exception as exc:  # noqa: BLE001 - try again next round
-        log.info("Ready watcher: library index unavailable (%s)", exc)
+    except ServiceMaintenanceError:
+        log.debug("Ready watcher: library index skipped (maintenance mode)")
         return 0
+    except CircuitBreakerOpenError as exc:
+        _last_ready_check_degraded = True
+        log.debug("Ready watcher: library index skipped (circuit breaker open): %s", exc)
+        return 0
+    except Exception as exc:  # noqa: BLE001 - try again next round
+        _last_ready_check_degraded = True
+        _ready_outages.record_failure(
+            _READY_INDEX_OUTAGE_KEY,
+            log,
+            "Ready watcher: library index unavailable (%s)",
+            exc,
+            repeat_message="Ready watcher: library index still unavailable (%s)",
+        )
+        return 0
+    _ready_outages.record_recovery(
+        _READY_INDEX_OUTAGE_KEY,
+        log,
+        "Ready watcher: library index recovered",
+    )
+
+    parsed_meta: dict[int, tuple[int | None, int | None, int | None, int | None]] = {
+        a.id: _parse_audit_detail(a.detail)
+        for a in pending
+        if a.id is not None
+    }
 
     titles_to_warm = [
         a.title
         for a in pending
         if a.result != "completed"
         and a.title
-        and not (
-            index is not None
-            and hasattr(index, "has")
-            and index.has(a.title, None, a.media_type)
+        and not _is_answered_by_index(
+            index,
+            a,
+            *(parsed_meta.get(a.id, (None, None, None, None)) if a.id is not None else (None, None, None, None)),
         )
     ]
     if titles_to_warm:
@@ -856,12 +967,29 @@ async def check_ready_once() -> int:
     async def _check_available(audit: RequestAudit) -> tuple[RequestAudit, bool | None]:
         if audit.result == "completed":
             return audit, True
+        year, season, tmdb_id, tvdb_id = (
+            parsed_meta.get(audit.id, (None, None, None, None))
+            if audit.id is not None
+            else (None, None, None, None)
+        )
         async with check_sem:
             try:
-                avail = await is_media_available_on_server(
-                    audit.title, None, audit.media_type, index=index
+                avail = await is_media_complete_on_server(
+                    audit.title,
+                    year,
+                    audit.media_type,
+                    index=index,
+                    season=season,
+                    tmdb_id=tmdb_id,
+                    tvdb_id=tvdb_id,
                 )
                 return audit, bool(avail)
+            except ServiceMaintenanceError:
+                log.debug("Ready watcher: skipped %r (maintenance mode)", audit.title)
+                return audit, None
+            except CircuitBreakerOpenError as exc:
+                log.debug("Ready watcher: skipped %r (circuit breaker open): %s", audit.title, exc)
+                return audit, None
             except Exception as exc:  # noqa: BLE001
                 log.info("Ready watcher: could not check %r: %s", audit.title, exc)
                 return audit, None
@@ -889,7 +1017,7 @@ async def check_ready_once() -> int:
 
     to_notify: list[tuple[RequestAudit, Any, bool]] = []
     if available_waiting:
-        if omnisub.configured:
+        if omnisub.configured and not is_service_in_maintenance("omnisub"):
             sub_sem = asyncio.Semaphore(_CHECK_CONCURRENCY)
 
             async def _check_subs(
@@ -899,6 +1027,8 @@ async def check_ready_once() -> int:
                     try:
                         has_subs = await _has_greek_subtitles(audit, index)
                         return audit, available_since, bool(has_subs)
+                    except ServiceMaintenanceError:
+                        return audit, available_since, None
                     except Exception as exc:  # noqa: BLE001 - isolate per item
                         log.info(
                             "Ready watcher: subtitle check failed for %r: %s",
@@ -1052,11 +1182,34 @@ async def check_ready_once() -> int:
 
 async def ready_poll_loop() -> None:
     """Background watcher. Idle (one query per interval) until someone subscribes."""
+    backoff = AdaptiveBackoff(
+        base_seconds=max(60, settings.push_ready_poll_interval),
+        max_seconds=READY_POLL_MAX_BACKOFF_SECONDS,
+    )
     while True:
-        await asyncio.sleep(max(60, settings.push_ready_poll_interval))
+        base_interval = max(60, settings.push_ready_poll_interval)
+        await asyncio.sleep(backoff.current_delay(base_seconds=base_interval))
         try:
             await check_ready_once()
         except asyncio.CancelledError:
             raise
-        except Exception:  # a bad round must not end the loop
-            log.exception("Ready-notification poll failed")
+        except Exception as exc:  # a bad round must not end the loop
+            _ready_outages.record_failure(
+                _READY_LOOP_OUTAGE_KEY,
+                log,
+                "Ready-notification poll failed: %s",
+                exc,
+                repeat_message="Ready-notification poll still failing: %s",
+            )
+            backoff.record_failure(base_seconds=base_interval)
+            continue
+
+        _ready_outages.record_recovery(
+            _READY_LOOP_OUTAGE_KEY,
+            log,
+            "Ready-notification poll recovered",
+        )
+        if _last_ready_check_degraded:
+            backoff.record_failure(base_seconds=base_interval)
+        else:
+            backoff.reset()

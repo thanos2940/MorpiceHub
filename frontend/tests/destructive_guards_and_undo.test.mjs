@@ -42,9 +42,39 @@ test("Toast renders interactive Undo pill button when undoLabel and onUndo are p
   );
 
   assert.match(withUndoHtml, />Undo<\/button>/, "Toast must render the interactive Undo button");
+  assert.match(
+    withUndoHtml,
+    /aria-keyshortcuts="Control\+Z Meta\+Z"/,
+    "Undo button must advertise Control+Z Meta+Z via aria-keyshortcuts",
+  );
+  assert.match(withUndoHtml, /(?:\bmin-h-11\b|\bmin-h-\[44px\])/, "Undo button must meet 44px minimum height");
+  assert.match(
+    withUndoHtml,
+    /animation-duration:10000ms/,
+    "Toast must enforce a 10000ms minimum duration for onUndo toasts even when 5000ms is passed",
+  );
   assert.match(withUndoHtml, /Conversation deleted/);
   assert.match(withUndoHtml, /Buffering on Dune Part Two/);
   assert.match(withUndoHtml, /bg-accent\/85/, "Undo toast progress bar should use warm accent tone");
+
+  const defaultUndoHtml = renderToStaticMarkup(
+    React.createElement(Toast, {
+      toast: {
+        id: "undo-default",
+        type: "info",
+        title: "Conversation deleted",
+        message: "Default duration",
+        undoLabel: "Undo",
+        onUndo: () => {},
+      },
+      onClose: () => {},
+    }),
+  );
+  assert.match(
+    defaultUndoHtml,
+    /animation-duration:10000ms/,
+    "Toast must default to 10000ms when durationMs is omitted on an Undo toast",
+  );
 
   const withoutUndoHtml = renderToStaticMarkup(
     React.createElement(Toast, {
@@ -61,13 +91,84 @@ test("Toast renders interactive Undo pill button when undoLabel and onUndo are p
   assert.doesNotMatch(withoutUndoHtml, />Undo<\/button>/, "Plain toast must not render Undo button");
 });
 
-test("Toast preserves hover/focus pause synced with countdown timer", () => {
+test("Toast stacks Undo action onto a dedicated row below sm and clamps only undo messages to 2 lines", async () => {
+  const { Toast } = await server.ssrLoadModule("./src/components/Toast.tsx");
+
+  const withUndoHtml = renderToStaticMarkup(
+    React.createElement(Toast, {
+      toast: {
+        id: "undo-layout-1",
+        type: "info",
+        title: "Η συζήτηση διαγράφηκε",
+        message: "Γιατί κάνει transcoding το Dune Part Two στο σαλόνι;",
+        undoLabel: "Αναίρεση",
+        onUndo: () => {},
+      },
+      onClose: () => {},
+    }),
+  );
+
+  const undoButtonMatches = withUndoHtml.match(/<button\b[^>]*>Αναίρεση<\/button>/g) ?? [];
+  assert.equal(undoButtonMatches.length, 1, "Undo toast must render exactly one interactive Undo button");
+
+  assert.match(
+    withUndoHtml,
+    /<div class="[^"]*\bflex\b[^"]*\bmin-w-0\b[^"]*\bflex-1\b[^"]*\bflex-col\b[^"]*\bsm:flex-row\b[^"]*">[\s\S]*?<button\b[^>]*>Αναίρεση<\/button><\/div>/,
+    "Undo button must live inside the responsive flex-col sm:flex-row container alongside the text column",
+  );
+
+  const closeContainerMatch = withUndoHtml.match(
+    /<div class="-mr-1\.5 -mt-1\.5 flex shrink-0 items-center">([\s\S]*?)<\/div>/,
+  );
+  assert.ok(closeContainerMatch, "Close button must stay in its dedicated top-right container");
+  assert.match(closeContainerMatch[1], /aria-label="Close"/);
+  assert.doesNotMatch(
+    closeContainerMatch[1],
+    /Αναίρεση/,
+    "Undo button must be rendered outside the close-button container",
+  );
+
+  assert.match(
+    withUndoHtml,
+    /<p class="[^"]*\bbreak-words\b[^"]*\bline-clamp-2\b[^"]*">Γιατί κάνει transcoding το Dune Part Two στο σαλόνι;<\/p>/,
+    "Undo toast message must apply break-words and line-clamp-2",
+  );
+
+  const errorToastHtml = renderToStaticMarkup(
+    React.createElement(Toast, {
+      toast: {
+        id: "err-layout-1",
+        type: "error",
+        title: "Error",
+        message: "A detailed error message that must stay readable in full without clamping.",
+        diagnostic: { code: 502, detail: "Upstream timeout" },
+      },
+      onClose: () => {},
+      showDiagnostics: true,
+    }),
+  );
+  assert.doesNotMatch(
+    errorToastHtml,
+    /\bline-clamp-2\b/,
+    "Non-undo toasts must not apply line-clamp-2 so error messages remain readable in full",
+  );
+});
+
+test("Toast preserves hover/focus pause synced with countdown timer and wires Ctrl+Z/Meta+Z + Escape shortcuts", () => {
   const toastSrc = readSrc("components/Toast.tsx");
   assert.match(toastSrc, /undoLabel\?: string/);
   assert.match(toastSrc, /onUndo\?: \(\) => void/);
   assert.match(toastSrc, /onMouseEnter=\{\(\) => setIsPaused\(true\)\}/);
   assert.match(toastSrc, /onFocus=\{\(\) => setIsPaused\(true\)\}/);
   assert.match(toastSrc, /e\.currentTarget\.contains\(e\.relatedTarget as Node \| null\)/);
+  assert.match(toastSrc, /window\.addEventListener\("keydown", handleKeyDown\)/);
+  assert.match(toastSrc, /event\.key === "Escape"[\s\S]*?onCloseRef\.current\(\)/);
+  assert.match(
+    toastSrc,
+    /\(event\.ctrlKey \|\| event\.metaKey\)[\s\S]*?event\.key\.toLowerCase\(\) === "z"[\s\S]*?isEditableElement\(document\.activeElement\)[\s\S]*?onUndo\(\)/,
+  );
+  assert.match(toastSrc, /tag === "INPUT" \|\| tag === "TEXTAREA"/);
+  assert.match(toastSrc, /isContentEditable/);
 });
 
 test("SwipeRow removes full-swipe auto-trigger and preserves a11y attributes", () => {
@@ -118,7 +219,7 @@ test("Admin.tsx guards reject, blocklist_and_research, and revert_mutation with 
 
   assert.match(adminSrc, /import \{ ConfirmSheet \} from "\.\.\/components\/Sheet"/);
   assert.match(adminSrc, /<ConfirmSheet\b/);
-  assert.match(adminSrc, /setPendingConfirm\(\{ kind: "reject_approval", item \}\)/);
+  assert.match(adminSrc, /setPendingConfirm\(\{ kind: "reject_approval", item, note \}\)/);
   assert.match(adminSrc, /setPendingConfirm\(\{ kind: "blocklist_download", item, cleanTitle \}\)/);
   assert.match(adminSrc, /setPendingConfirm\(\{ kind: "revert_mutation", item \}\)/);
 
@@ -131,20 +232,20 @@ test("Admin.tsx guards reject, blocklist_and_research, and revert_mutation with 
   assert.doesNotMatch(blocklistBtn[1], /\bbtn-filled\b/);
 });
 
-test("Chat.tsx and Requests.tsx implement delayed commit with 5s undo, flush on dismiss/leave/unmount, and error restoration", () => {
+test("Chat.tsx and Requests.tsx implement delayed commit with 10s undo, flush on dismiss/leave/unmount, and error restoration", () => {
   const chatSrc = readSrc("pages/Chat.tsx");
-  assert.match(chatSrc, /pendingDeleteRef/);
+  assert.match(chatSrc, /useUndoableDelete/);
   assert.match(chatSrc, /undoConversationDelete/);
-  assert.match(chatSrc, /flushPendingDelete/);
-  assert.match(chatSrc, /durationMs:\s*5000/);
+  assert.match(chatSrc, /flushConversationDeleteIfToast/);
+  assert.match(chatSrc, /durationMs:\s*10000/);
   assert.match(chatSrc, /undoLabel:\s*t\("common\.undo"\)/);
   assert.match(chatSrc, /onClose=\{handleToastClose\}/);
 
   const reqSrc = readSrc("pages/Requests.tsx");
-  assert.match(reqSrc, /pendingWatchlistDeleteRef/);
+  assert.match(reqSrc, /useUndoableDelete/);
   assert.match(reqSrc, /undoWatchlistRemove/);
-  assert.match(reqSrc, /flushPendingWatchlistDelete/);
-  assert.match(reqSrc, /durationMs:\s*5000/);
+  assert.match(reqSrc, /flushWatchlistDeleteIfToast/);
+  assert.match(reqSrc, /durationMs:\s*10000/);
   assert.match(reqSrc, /undoLabel:\s*t\("common\.undo"\)/);
   assert.match(reqSrc, /onClose=\{handleToastClose\}/);
 });
@@ -174,3 +275,57 @@ test("i18n.ts defines EN and EL translations for all new admin confirm and undo 
     assert.equal(typeof el.admin.ops[key], "string", `Missing el.admin.ops.${key}`);
   }
 });
+
+test("Requests.tsx maps NetworkError and ApiError.errorCode in handleConfirmCancel", async () => {
+  const reqSrc = readSrc("pages/Requests.tsx");
+  const cancelMatch = reqSrc.match(
+    /const handleConfirmCancel = async \(\) => \{[\s\S]*?finally \{\s*setCancelling\(false\);\s*\}\s*\};/,
+  );
+  assert.ok(cancelMatch, "handleConfirmCancel handler must exist");
+  const block = cancelMatch[0];
+  assert.match(
+    block,
+    /resolveRequestMutationError\(err,\s*t,\s*t\("requests\.failedToCancel"\)\)/,
+  );
+  assert.match(block, /setCancelError\(message\)/);
+  assert.match(
+    block,
+    /catch\s*\(err:\s*unknown\)\s*\{[\s\S]*?err instanceof ApiError[\s\S]*?request_already_completed[\s\S]*?request_not_found[\s\S]*?void fetchMyRequests\(/,
+    "handleConfirmCancel catch block must refresh requests on request_already_completed or request_not_found",
+  );
+
+  const { en, el } = await server.ssrLoadModule("./src/i18n.ts");
+  for (const code of [
+    "plex_token_missing",
+    "watchlist_remove_failed",
+    "cancel_forbidden",
+    "request_already_completed",
+    "download_cancel_failed",
+    "request_not_found",
+  ]) {
+    assert.equal(typeof en.requests.errors[code], "string", `Missing en.requests.errors.${code}`);
+    assert.equal(typeof el.requests.errors[code], "string", `Missing el.requests.errors.${code}`);
+    assert.doesNotMatch(
+      en.requests.errors[code],
+      /qBittorrent|Radarr|Sonarr|Pulsarr|Maintainerr/i,
+      `EN requests.errors.${code} must not leak internal service names`,
+    );
+    assert.doesNotMatch(
+      el.requests.errors[code],
+      /qBittorrent|Radarr|Sonarr|Pulsarr|Maintainerr/i,
+      `EL requests.errors.${code} must not leak internal service names`,
+    );
+  }
+});
+
+test("Requests.tsx excludes hiddenWatchlistKeys from tab counts and filteredRequests via visibleRequests", () => {
+  const reqSrc = readSrc("pages/Requests.tsx");
+  assert.match(
+    reqSrc,
+    /const visibleRequests = useMemo\(\s*\(\) =>\s*requests\.filter\([\s\S]*?hiddenWatchlistKeys\.has\(/,
+  );
+  assert.match(reqSrc, /for \(const r of visibleRequests\)/);
+  assert.match(reqSrc, /if \(activeTab === "all"\) return visibleRequests;/);
+  assert.match(reqSrc, /key: "all", label: t\("requests\.tabs\.all"\), count: visibleRequests\.length/);
+});
+

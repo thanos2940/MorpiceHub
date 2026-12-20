@@ -222,8 +222,10 @@ async def get_server_health(
         if isinstance(downloads_res.get("degraded"), dict):
             for src, err_msg in downloads_res["degraded"].items():
                 degraded.setdefault(str(src), sanitize_error_message(err_msg))
-        elif downloads_res.get("available") is False and (
-            qbittorrent.configured or radarr.configured or sonarr.configured
+        elif (
+            downloads_res.get("available") is False
+            and not downloads_res.get("maintenance")
+            and (qbittorrent.configured or radarr.configured or sonarr.configured)
         ):
             degraded.setdefault(
                 "downloads",
@@ -311,11 +313,26 @@ async def get_live_sessions() -> dict[str, Any]:
     if not tautulli.configured:
         return {"available": False, "sessions": [], "server_load": None}
 
+    if is_service_in_maintenance("tautulli"):
+        return {
+            "available": False,
+            "maintenance": True,
+            "sessions": [],
+            "server_load": None,
+        }
+
     try:
         activity, load = await asyncio.gather(
             tautulli.get_activity(),
             tautulli.get_server_load(),
         )
+    except ServiceMaintenanceError:
+        return {
+            "available": False,
+            "maintenance": True,
+            "sessions": [],
+            "server_load": None,
+        }
     except IntegrationError as exc:
         raise AdminOpsError(
             "upstream",
@@ -1077,7 +1094,27 @@ async def get_quotas() -> dict[str, Any]:
             "degraded": {},
         }
 
+    if is_service_in_maintenance("pulsarr"):
+        return {
+            "configured": True,
+            "maintenance": True,
+            "users": [
+                {
+                    "user_id": u["id"],
+                    "username": u["username"],
+                    "role": u["role"],
+                    "pulsarr_user_id": str(u["pulsarr_user_id"]) if u["pulsarr_user_id"] else None,
+                    "can_request": u["can_request"],
+                    "quota": None,
+                    "pending_held": {"movie": 0, "show": 0},
+                }
+                for u in user_snapshots
+            ],
+            "degraded": {},
+        }
+
     degraded: dict[str, str] = {}
+    pulsarr_in_maintenance = False
 
     # Lazily map any unmapped Hub users in a single list_users() call.
     unmapped = [u for u in user_snapshots if not u["pulsarr_user_id"]]
@@ -1114,6 +1151,9 @@ async def get_quotas() -> dict[str, Any]:
                             db_user.pulsarr_user_id = matched_id
                             db.add(db_user)
                     db.commit()
+        except ServiceMaintenanceError:
+            pulsarr_in_maintenance = True
+            log.debug("Admin quotas skipped Pulsarr user mapping (maintenance mode)")
         except Exception as exc:  # noqa: BLE001
             sanitized = sanitize_error_message(exc)
             log.warning("Could not refresh Pulsarr user mappings: %s", sanitized)
@@ -1122,9 +1162,13 @@ async def get_quotas() -> dict[str, Any]:
     pids = [str(u["pulsarr_user_id"]) for u in user_snapshots if u["pulsarr_user_id"]]
     bulk_map: dict[str, dict[str, Any]] = {}
     bulk_failed = False
-    if pids:
+    if pids and not pulsarr_in_maintenance:
         try:
             bulk_map = await pulsarr.get_bulk_quota_status(pids)
+        except ServiceMaintenanceError:
+            pulsarr_in_maintenance = True
+            bulk_failed = True
+            log.debug("Admin quotas skipped bulk quota fetch (Pulsarr in maintenance mode)")
         except Exception as exc:  # noqa: BLE001
             bulk_failed = True
             sanitized = sanitize_error_message(exc)
@@ -1134,7 +1178,7 @@ async def get_quotas() -> dict[str, Any]:
     # Ensure pending_held counts exist even when the bulk endpoint returned raw status only,
     # but short-circuit per-user fallback calls if the bulk Pulsarr fetch already failed.
     held_by_pid: dict[str, dict[str, int]] = {}
-    if not bulk_failed:
+    if not bulk_failed and not pulsarr_in_maintenance:
         missing_held_pids = [
             pid
             for pid in pids
@@ -1164,6 +1208,12 @@ async def get_quotas() -> dict[str, Any]:
                         "movie": int(hres.get("movie") or 0),
                         "show": int(hres.get("show") or 0),
                     }
+                elif isinstance(hres, ServiceMaintenanceError):
+                    pulsarr_in_maintenance = True
+                    log.debug(
+                        "Pending held count skipped for Pulsarr user %s (maintenance mode)",
+                        pid,
+                    )
                 elif isinstance(hres, Exception):
                     sanitized = sanitize_error_message(hres)
                     log.warning("Pending held count failed for Pulsarr user %s: %s", pid, sanitized)
@@ -1198,7 +1248,10 @@ async def get_quotas() -> dict[str, Any]:
                 "pending_held": held,
             }
         )
-    return {"configured": True, "users": items, "degraded": degraded}
+    response: dict[str, Any] = {"configured": True, "users": items, "degraded": degraded}
+    if pulsarr_in_maintenance:
+        response["maintenance"] = True
+    return response
 
 
 # ---------------------------------------------------------------------------

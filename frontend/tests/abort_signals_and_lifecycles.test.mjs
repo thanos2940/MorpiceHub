@@ -348,9 +348,12 @@ describe("api.ts AbortSignal composition and error classification", () => {
     assert.equal(removeCount, 1, "abort listener must be removed in finally");
   });
 
-  it("still rejects with NetworkError and clears timer when request times out without caller abort", async () => {
+  it("rejects with RequestTimeoutError without emitting offline and clears timer when request times out without caller abort", async () => {
     const harness = createAbortAwareFetchHarness();
     globalThis.fetch = harness.fetchMock;
+
+    const transportEvents = [];
+    const unsubscribe = apiMod.subscribeApiTransport((event) => transportEvents.push(event));
 
     const scheduledTimers = [];
     const clearedTimers = [];
@@ -372,26 +375,40 @@ describe("api.ts AbortSignal composition and error classification", () => {
       return origRemove(...args);
     };
 
-    const promise = apiMod.api.searchSubtitleTitles("Andor", controller.signal);
-    assert.equal(scheduledTimers.length, 1);
-    assert.equal(harness.calls[0].signal.aborted, false);
+    try {
+      const promise = apiMod.api.searchSubtitleTitles("Andor", controller.signal);
+      assert.equal(scheduledTimers.length, 1);
+      assert.equal(harness.calls[0].signal.aborted, false);
 
-    // Trigger the internal timeout callback without aborting the caller controller
-    scheduledTimers[0].fn();
+      // Trigger the internal timeout callback without aborting the caller controller
+      scheduledTimers[0].fn();
 
-    await assert.rejects(
-      () => promise,
-      (err) => {
-        assert.ok(err instanceof apiMod.NetworkError, "timeout must still reject with NetworkError");
-        assert.equal(err instanceof apiMod.RequestAbortedError, false);
-        return true;
-      },
-    );
+      await assert.rejects(
+        () => promise,
+        (err) => {
+          assert.ok(
+            err instanceof apiMod.RequestTimeoutError,
+            "timeout must reject with RequestTimeoutError",
+          );
+          assert.equal(err instanceof apiMod.NetworkError, false);
+          assert.equal(err instanceof apiMod.RequestAbortedError, false);
+          assert.equal(apiMod.isAbortError(err), false);
+          return true;
+        },
+      );
 
-    assert.equal(controller.signal.aborted, false);
-    assert.equal(harness.calls[0].signal.aborted, true);
-    assert.ok(clearedTimers.includes(scheduledTimers[0].id), "timer must be cleared cleanly");
-    assert.equal(removeCount, 1, "caller abort listener must be cleaned up on timeout");
+      assert.deepEqual(
+        transportEvents,
+        [],
+        "timeout abort must not emit offline or reconnect transport events",
+      );
+      assert.equal(controller.signal.aborted, false);
+      assert.equal(harness.calls[0].signal.aborted, true);
+      assert.ok(clearedTimers.includes(scheduledTimers[0].id), "timer must be cleared cleanly");
+      assert.equal(removeCount, 1, "caller abort listener must be cleaned up on timeout");
+    } finally {
+      unsubscribe();
+    }
   });
 
   it("cancels underlying GET fetch when sole caller aborts, but preserves shared GET fetch when another caller stays active", async () => {
@@ -435,6 +452,72 @@ describe("api.ts AbortSignal composition and error classification", () => {
     harness.calls[1].resolve(payload);
     const resB = await pB;
     assert.deepEqual(resB, payload);
+
+    // 3. Two concurrent forced GET callers share one fetch with independent AbortSignal ref-counting
+    const forceCtrlA = new AbortController();
+    const forceCtrlB = new AbortController();
+    const fpA = apiMod.api.adminOverview({ force: true, signal: forceCtrlA.signal });
+    const fpB = apiMod.api.adminOverview({ force: true, signal: forceCtrlB.signal });
+    assert.equal(harness.calls.length, 3, "concurrent forced GETs must coalesce into one fetch");
+    assert.equal(harness.active.size, 1);
+
+    forceCtrlA.abort();
+    await assert.rejects(() => fpA, apiMod.RequestAbortedError);
+    assert.equal(harness.calls[2].signal.aborted, false, "aborting one forced caller must leave fetch alive for the other");
+    assert.equal(harness.active.size, 1);
+
+    harness.calls[2].resolve(payload);
+    const forceResB = await fpB;
+    assert.deepEqual(forceResB, payload);
+  });
+
+  it("propagates callerSignal and coalesces in-flight fetches during stale-window revalidate: 'await'", async () => {
+    const harness = createAbortAwareFetchHarness();
+    globalThis.fetch = harness.fetchMock;
+    const realDateNow = Date.now;
+    let now = 1_700_000_000_000;
+    Date.now = () => now;
+
+    try {
+      // Seed cache at t = 0
+      const seedPromise = apiMod.api.adminSessions();
+      assert.equal(harness.calls.length, 1);
+      harness.calls[0].resolve({ sessions: [{ session_key: "old" }] });
+      await seedPromise;
+
+      // Advance into LIVE stale window (10s > 4s ttlMs, < 120s staleMs)
+      now += 10_000;
+
+      // 1. Sole caller with revalidate: "await" aborts -> underlying fetch is aborted
+      const soleCtrl = new AbortController();
+      const staleSole = apiMod.api.adminSessions({ signal: soleCtrl.signal, revalidate: "await" });
+      assert.equal(harness.calls.length, 2, "stale revalidate: 'await' must start a network fetch");
+      assert.equal(harness.active.size, 1);
+
+      soleCtrl.abort();
+      await assert.rejects(() => staleSole, apiMod.RequestAbortedError);
+      assert.equal(harness.calls[1].signal.aborted, true, "sole caller abort must cancel stale revalidation fetch");
+      assert.equal(harness.active.size, 0);
+
+      // 2. Two coalesced stale revalidate: "await" callers: aborting one preserves fetch for the other
+      const ctrlA = new AbortController();
+      const ctrlB = new AbortController();
+      const pA = apiMod.api.adminSessions({ signal: ctrlA.signal, revalidate: "await" });
+      const pB = apiMod.api.adminSessions({ signal: ctrlB.signal, revalidate: "await" });
+      assert.equal(harness.calls.length, 3, "concurrent stale revalidate: 'await' calls must coalesce");
+      assert.equal(harness.active.size, 1);
+
+      ctrlA.abort();
+      await assert.rejects(() => pA, apiMod.RequestAbortedError);
+      assert.equal(harness.calls[2].signal.aborted, false, "shared fetch must stay alive for caller B");
+      assert.equal(harness.active.size, 1);
+
+      harness.calls[2].resolve({ sessions: [{ session_key: "fresh" }] });
+      const resB = await pB;
+      assert.equal(resB.sessions[0].session_key, "fresh");
+    } finally {
+      Date.now = realDateNow;
+    }
   });
 });
 
@@ -508,6 +591,82 @@ describe("usePolling per-tick AbortController lifecycle", () => {
     assert.equal(harness.active.size, 0, "disabling usePolling must abort all in-flight poll requests");
     assert.ok(harness.calls.every((c) => c.signal.aborted));
     hook.unmount();
+  });
+
+  it("waits for stale-window revalidate: 'await' HTTP completion before scheduling the next timer and aborts on unmount", async () => {
+    const harness = createAbortAwareFetchHarness();
+    globalThis.fetch = harness.fetchMock;
+    const realDateNow = Date.now;
+    let now = 1_700_000_000_000;
+    Date.now = () => now;
+
+    const scheduledTimers = [];
+    let nextTimerId = 1;
+    globalThis.setTimeout = (fn, ms) => {
+      const id = nextTimerId++;
+      scheduledTimers.push({ id, fn, ms, cleared: false });
+      return id;
+    };
+    globalThis.clearTimeout = (id) => {
+      const t = scheduledTimers.find((item) => item.id === id);
+      if (t) t.cleared = true;
+    };
+
+    try {
+      // Seed /status/me cache at t = 0
+      const seed = apiMod.api.myStatus();
+      harness.calls[0].resolve({ available: true, sessions: [{ session_key: "tick-0" }] });
+      await seed;
+
+      // Advance 12s into stale window
+      now += 12_000;
+
+      const received = [];
+      const poll = async (signal) => {
+        const res = await apiMod.api.myStatus({ signal, revalidate: "await" });
+        if (!signal.aborted) received.push(res.sessions[0].session_key);
+      };
+
+      const hook = renderHook(
+        ({ enabled }) => pollingMod.usePolling(poll, { activeMs: 12_000, enabled }),
+        { enabled: true },
+      );
+
+      await flushMicrotasks();
+      assert.equal(harness.calls.length, 2, "stale poll must issue network fetch");
+      assert.equal(harness.active.size, 1);
+      // No 12_000ms poll timer should be scheduled yet while HTTP request is in flight (backpressure!)
+      assert.equal(
+        scheduledTimers.filter((t) => !t.cleared && t.ms === 12_000).length,
+        0,
+        "usePolling must wait for HTTP completion before scheduling the next poll timer",
+      );
+
+      // Resolve tick 1
+      harness.calls[1].resolve({ available: true, sessions: [{ session_key: "tick-1" }] });
+      await flushMicrotasks();
+      assert.deepEqual(received, ["tick-1"], "tick 1 must render fresh tick-1 payload");
+
+      const pollTimers = scheduledTimers.filter((t) => !t.cleared && t.ms === 12_000);
+      assert.equal(pollTimers.length, 1, "next poll timer must be scheduled once HTTP completes");
+
+      // Advance another 12s and trigger tick 2, then unmount mid-flight
+      now += 12_000;
+      pollTimers[0].cleared = true;
+      pollTimers[0].fn();
+      await flushMicrotasks();
+      assert.equal(harness.calls.length, 3);
+      assert.equal(harness.active.size, 1);
+
+      hook.unmount();
+      await flushMicrotasks();
+      assert.equal(harness.calls[2].signal.aborted, true, "unmount must abort stale-window poll request");
+      assert.equal(harness.active.size, 0);
+    } finally {
+      Date.now = realDateNow;
+      globalThis.setTimeout = REAL_SET_TIMEOUT;
+      globalThis.clearTimeout = REAL_CLEAR_TIMEOUT;
+    }
   });
 });
 
@@ -834,13 +993,28 @@ describe("Search, subtitle lookup, closeSelection, and page polling abort lifecy
     const requestsSrc = fs.readFileSync("./src/pages/Requests.tsx", "utf-8");
     const subtitlesSrc = fs.readFileSync("./src/pages/Subtitles.tsx", "utf-8");
     const chatSrc = fs.readFileSync("./src/pages/Chat.tsx", "utf-8");
+    const layoutSrc = fs.readFileSync("./src/components/Layout.tsx", "utf-8");
 
     // Admin.tsx
     assert.ok(adminSrc.includes("isAbortError"), "Admin.tsx must import/use isAbortError");
     assert.ok(adminSrc.includes("GetRequestOptions"), "Admin.tsx must import/use GetRequestOptions");
     assert.match(adminSrc, /new AbortController\(\)/, "Admin.tsx must instantiate AbortController in loadTab");
     assert.match(adminSrc, /tabAbortRef\.current\?\.abort\(\)/, "Admin.tsx must abort prior tab request via tabAbortRef");
-    assert.match(adminSrc, /api\.integrations\(force,\s*controller\.signal\)/, "Admin.tsx must forward controller.signal to api.integrations");
+    assert.match(
+      adminSrc,
+      /api\.integrations\(force,\s*\{\s*signal:\s*controller\.signal/,
+      "Admin.tsx must forward controller.signal and revalidate to api.integrations",
+    );
+    assert.match(
+      adminSrc,
+      /await loadOverview\(false,\s*signal,\s*"await"\)/,
+      "Admin.tsx pollOverview must pass revalidate: 'await' with force=false",
+    );
+    assert.match(
+      adminSrc,
+      /await loadTab\(current,\s*false,\s*signal,\s*loadedTabsRef\.current\.has\(current\),\s*"await"\)/,
+      "Admin.tsx pollLiveTab must pass revalidate: 'await' with force=false",
+    );
     assert.match(
       adminSrc,
       /if \(reqId === tabReqIdRef\.current && !controller\.signal\.aborted\)\s*\{\s*setTabLoading\(false\);/,
@@ -851,24 +1025,54 @@ describe("Search, subtitle lookup, closeSelection, and page polling abort lifecy
       /void loadTab\(tab\);\s*return \(\) => \{[\s\S]*?tabReqIdRef\.current \+= 1;[\s\S]*?tabAbortRef\.current\?\.abort\(\);/,
       "Admin.tsx tab-loading useEffect must increment tabReqIdRef and abort on cleanup",
     );
+    assert.match(
+      adminSrc,
+      /const refreshActiveTab = useCallback\(async \(\) => \{[\s\S]*?await Promise\.all\(\[loadOverview\(true\), loadTab\(tab, true\)\]\);/,
+      "Admin.tsx must share refreshActiveTab to refresh overview and active tab",
+    );
+    assert.match(
+      adminSrc,
+      /<PullToRefresh onRefresh=\{refreshActiveTab\} \/>/,
+      "Admin.tsx PullToRefresh must reuse refreshActiveTab",
+    );
 
     // Requests.tsx
     assert.ok(requestsSrc.includes("isAbortError"), "Requests.tsx must import/use isAbortError");
     assert.match(requestsSrc, /api\.searchMedia\([\s\S]*?controller\.signal/, "Requests.tsx must pass controller.signal to api.searchMedia");
     assert.match(requestsSrc, /window\.clearTimeout\(timer\);\s*controller\.abort\(\);/, "Requests.tsx search cleanup must abort controller");
-    assert.match(requestsSrc, /api\.myRequests\([\s\S]*?signal/, "Requests.tsx polling must forward signal to api.myRequests");
+    assert.match(
+      requestsSrc,
+      /fetchRequestsWindow\([\s\S]*?\{\s*signal,\s*revalidate:\s*"await"\s*\}[\s\S]*?api\.myRequests\(opts\)/,
+      "Requests.tsx polling must forward signal with revalidate: 'await' to api.myRequests",
+    );
 
     // Subtitles.tsx
     assert.ok(subtitlesSrc.includes("isAbortError"), "Subtitles.tsx must import/use isAbortError");
     assert.match(subtitlesSrc, /api\s*\.searchSubtitleTitles\([\s\S]*?controller\.signal/, "Subtitles.tsx must pass controller.signal to api.searchSubtitleTitles");
     assert.match(subtitlesSrc, /api\s*\.lookupSubtitles\([\s\S]*?controller\.signal/, "Subtitles.tsx must pass controller.signal to api.lookupSubtitles");
     assert.match(subtitlesSrc, /const closeSelection = \(\) => \{\s*lookupAbortRef\.current\?\.abort\(\);/, "closeSelection must abort lookupAbortRef");
-    assert.match(subtitlesSrc, /api\.mySubtitles\([\s\S]*?signal/, "Subtitles.tsx polling must forward signal to api.mySubtitles");
-
+    assert.match(
+      subtitlesSrc,
+      /api\.mySubtitles\([\s\S]*?\{\s*signal,\s*revalidate:\s*"await"\s*\}/,
+      "Subtitles.tsx polling must forward signal with revalidate: 'await' to api.mySubtitles",
+    );
 
     // Chat.tsx
     assert.ok(chatSrc.includes("isAbortError"), "Chat.tsx must import/use isAbortError");
+    assert.match(chatSrc, /revalidate:\s*"await"/, "Chat.tsx checkTelemetry must pass revalidate: 'await'");
     assert.match(chatSrc, /api\.myStatus\(opts\)[\s\S]*?api\.downloads\(opts\)/, "Chat.tsx checkTelemetry must forward opts with signal");
     assert.ok(chatSrc.includes("if (signal?.aborted) return;"), "Chat.tsx must skip state updates when aborted");
+
+    // Layout.tsx
+    assert.match(
+      layoutSrc,
+      /api\.unseenSubtitles\(\{\s*signal,\s*revalidate:\s*"await"\s*\}\)/,
+      "Layout.tsx useUnseenSubtitles must poll with revalidate: 'await'",
+    );
+    assert.match(
+      layoutSrc,
+      /api\.adminOverview\(\{\s*signal,\s*revalidate:\s*"await"\s*\}\)/,
+      "Layout.tsx useAdminAttentionCount must poll with revalidate: 'await'",
+    );
   });
 });

@@ -54,7 +54,7 @@ test("Admin.tsx keeps background polls toast-free and clears tabErrors on succes
 
   assert.match(
     admin,
-    /const pollLiveTab = useCallback\([\s\S]*?await loadTab\(current, false, signal, loadedTabsRef\.current\.has\(current\)\);/,
+    /const pollLiveTab = useCallback\([\s\S]*?await loadTab\(current, false, signal, loadedTabsRef\.current\.has\(current\)(?:,\s*"await")?\);/,
     "pollLiveTab must call loadTab with force=false and silent=loadedTabsRef.current.has(current)",
   );
 

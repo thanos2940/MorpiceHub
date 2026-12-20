@@ -108,7 +108,9 @@ async def test_ready_watcher_waits_briefly_for_greek_subs(
     async def fake_index():
         return None
 
-    async def fake_available(title, year=None, media_type=None, index=None):
+    async def fake_available(
+        title, year=None, media_type=None, index=None, *, season=None, tmdb_id=None, tvdb_id=None
+    ):
         return title in on_server
 
     async def fake_lookup(query):
@@ -121,7 +123,7 @@ async def test_ready_watcher_waits_briefly_for_greek_subs(
     import app.routers.requests as requests_router
 
     monkeypatch.setattr(requests_router, "build_availability_index", fake_index)
-    monkeypatch.setattr(requests_router, "is_media_available_on_server", fake_available)
+    monkeypatch.setattr(requests_router, "is_media_complete_on_server", fake_available)
     monkeypatch.setattr(type(omnisub), "configured", property(lambda self: True))
     monkeypatch.setattr(omnisub, "lookup", fake_lookup)
     monkeypatch.setattr(push, "notify_user", fake_notify)
@@ -177,7 +179,9 @@ async def test_ready_watcher_falls_back_after_grace_period(
     async def fake_index():
         return None
 
-    async def fake_available(title, year=None, media_type=None, index=None):
+    async def fake_available(
+        title, year=None, media_type=None, index=None, *, season=None, tmdb_id=None, tvdb_id=None
+    ):
         return True
 
     async def fake_lookup(query):
@@ -190,7 +194,7 @@ async def test_ready_watcher_falls_back_after_grace_period(
     import app.routers.requests as requests_router
 
     monkeypatch.setattr(requests_router, "build_availability_index", fake_index)
-    monkeypatch.setattr(requests_router, "is_media_available_on_server", fake_available)
+    monkeypatch.setattr(requests_router, "is_media_complete_on_server", fake_available)
     monkeypatch.setattr(type(omnisub), "configured", property(lambda self: True))
     monkeypatch.setattr(omnisub, "lookup", fake_lookup)
     monkeypatch.setattr(push, "notify_user", fake_notify)
@@ -373,6 +377,46 @@ def test_admin_invite_user_plex_and_welcome_email(
     assert only_mail.json()["plex_invited"] is False
     assert only_mail.json()["email_sent"] is True
     assert sent_emails == ["newfriend@example.com", "existing@example.com"]
+
+
+def test_plex_libraries_returns_partial_status_on_plex_errors(client: TestClient, owner, monkeypatch):
+    """GET /api/admin/plex/libraries returns HTTP 200 with accurate email_configured even when Plex fails."""
+    from unittest.mock import AsyncMock
+
+    from app.integrations import onboarding
+    from app.integrations.base import IntegrationError, ServiceMaintenanceError
+
+    client.cookies.set(COOKIE_NAME, issue_session(owner.id))
+
+    # Plex unreachable/unconfigured + SMTP unconfigured
+    monkeypatch.setattr(onboarding, "welcome_email_configured", lambda: False)
+    monkeypatch.setattr(
+        onboarding,
+        "get_plex_libraries",
+        AsyncMock(side_effect=IntegrationError("plex", "Plex token is not configured")),
+    )
+    resp = client.get("/api/admin/plex/libraries")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["libraries"] == []
+    assert data["email_configured"] is False
+    assert data["libraries_error"]["error_code"] == "plex_libraries_failed"
+    assert data["libraries_error"]["detail"]
+
+    # Plex paused in maintenance mode + SMTP configured
+    monkeypatch.setattr(onboarding, "welcome_email_configured", lambda: True)
+    monkeypatch.setattr(
+        onboarding,
+        "get_plex_libraries",
+        AsyncMock(side_effect=ServiceMaintenanceError("plex")),
+    )
+    maint_resp = client.get("/api/admin/plex/libraries")
+    assert maint_resp.status_code == 200
+    maint_data = maint_resp.json()
+    assert maint_data["libraries"] == []
+    assert maint_data["email_configured"] is True
+    assert maint_data["libraries_error"]["error_code"] == "service_in_maintenance"
+    assert maint_data["libraries_error"]["detail"]
 
 
 def test_playback_checkup_tv_audio_transcode(as_viewer, monkeypatch: pytest.MonkeyPatch):

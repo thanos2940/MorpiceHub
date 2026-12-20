@@ -219,7 +219,8 @@ try {
   // 5. Shared mutation error toast helper (resolveRequestMutationError)
   const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
   const i18n = i18nMod.default;
-  const { ApiError, NetworkError } = await server.ssrLoadModule("./src/api.ts");
+  const apiMod = await server.ssrLoadModule("./src/api.ts");
+  const { ApiError, NetworkError } = apiMod;
   const { resolveRequestMutationError } = requestsMod;
   assert.strictEqual(
     typeof resolveRequestMutationError,
@@ -250,6 +251,40 @@ try {
     },
     "Known ApiError errorCode must localize in EL with code diagnostic",
   );
+
+  // 5a-2. Cancel error codes resolve to localized EN/EL strings (never generic failedToCancel or raw detail)
+  const cancelFallbackEn = tEn("requests.failedToCancel");
+  const cancelFallbackEl = tEl("requests.failedToCancel");
+  for (const [statusCode, code] of [
+    [403, "cancel_forbidden"],
+    [400, "request_already_completed"],
+    [502, "download_cancel_failed"],
+    [404, "request_not_found"],
+  ]) {
+    const cancelErr = new ApiError(statusCode, "Failed to delete torrent from qBittorrent.", code);
+    const resolvedEn = resolveRequestMutationError(cancelErr, tEn, cancelFallbackEn);
+    const resolvedEl = resolveRequestMutationError(cancelErr, tEl, cancelFallbackEl);
+    assert.deepStrictEqual(
+      resolvedEn,
+      {
+        message: tEn(`requests.errors.${code}`),
+        diagnostic: { code },
+      },
+      `Cancel error code ${code} must localize in EN`,
+    );
+    assert.deepStrictEqual(
+      resolvedEl,
+      {
+        message: tEl(`requests.errors.${code}`),
+        diagnostic: { code },
+      },
+      `Cancel error code ${code} must localize in EL`,
+    );
+    assert.notStrictEqual(resolvedEn.message, cancelFallbackEn, `${code} must not fall back to generic EN copy`);
+    assert.notStrictEqual(resolvedEl.message, cancelFallbackEl, `${code} must not fall back to generic EL copy`);
+    assert(!/qBittorrent/i.test(resolvedEn.message), `${code} EN copy must not leak qBittorrent`);
+    assert(!/qBittorrent/i.test(resolvedEl.message), `${code} EL copy must not leak qBittorrent`);
+  }
 
   // 5b. ApiError with unknown errorCode -> fallback message, errorCode diagnostic
   const unknownApiErr = new ApiError(502, "Raw upstream failure", "unmapped_request_error");
@@ -309,6 +344,76 @@ try {
     "Non-Error thrown value must return fallback message with undefined diagnostic",
   );
   console.log("✓ resolveRequestMutationError unit tests passed");
+
+  // 6. Network-first revalidate: "await" + single state update per stale-window poll tick
+  assert(
+    fetchMyReqBody.includes('revalidate: "await"'),
+    "fetchMyRequests must pass revalidate: 'await' when called with a poll AbortSignal",
+  );
+  assert(
+    fetchMyReqBody.includes("lastRequestsPayloadRef.current === res"),
+    "fetchMyRequests must skip duplicate state updates already applied by subscribeApiCache",
+  );
+
+  apiMod.clearApiCache();
+  const realDateNow = Date.now;
+  const realFetch = globalThis.fetch;
+  let now = 1_700_000_000_000;
+  Date.now = () => now;
+  let tickVersion = 0;
+  globalThis.fetch = async () => {
+    tickVersion += 1;
+    return {
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      async json() {
+        return { requests: [{ id: String(tickVersion), status: "downloading" }] };
+      },
+    };
+  };
+
+  try {
+    let stateUpdateCount = 0;
+    let lastPayload = null;
+    let latestRequests = [];
+    const applyRequests = (data) => {
+      if (lastPayload === data) return;
+      lastPayload = data;
+      stateUpdateCount += 1;
+      latestRequests = data.requests;
+    };
+
+    const unsub = apiMod.subscribeApiCache("/requests/me", (data) => {
+      if (!data) {
+        lastPayload = null;
+        return;
+      }
+      applyRequests(data);
+    });
+
+    // Tick 1 (cold)
+    const c1 = new AbortController();
+    const r1 = await apiMod.api.myRequests({ signal: c1.signal, revalidate: "await" });
+    if (!c1.signal.aborted) applyRequests(r1);
+    assert.strictEqual(stateUpdateCount, 1, "cold poll tick must trigger exactly 1 state update");
+    assert.strictEqual(latestRequests[0].id, "1");
+
+    // Tick 2 (10s later -> stale window > 4s TTL, < 120s staleMs)
+    now += 10_000;
+    const c2 = new AbortController();
+    const r2 = await apiMod.api.myRequests({ signal: c2.signal, revalidate: "await" });
+    if (!c2.signal.aborted) applyRequests(r2);
+    assert.strictEqual(stateUpdateCount, 2, "stale-window poll tick must trigger exactly 1 state update (not 2)");
+    assert.strictEqual(latestRequests[0].id, "2", "stale-window poll tick must apply tick 2 payload immediately");
+
+    unsub();
+  } finally {
+    Date.now = realDateNow;
+    globalThis.fetch = realFetch;
+    apiMod.clearApiCache();
+  }
+  console.log("✓ Stale-window revalidate: 'await' and single-render deduplication passed");
 
   console.log("\nALL REGRESSION CHECKS PASSED!");
 } finally {

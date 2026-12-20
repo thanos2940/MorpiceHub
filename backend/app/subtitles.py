@@ -40,12 +40,32 @@ from sqlmodel import Session, col, select
 from app.config import settings
 from app.db import engine
 from app.integrations.arr import radarr, sonarr
-from app.integrations.base import IntegrationError
+from app.integrations.base import (
+    CircuitBreakerOpenError,
+    IntegrationError,
+    ServiceMaintenanceError,
+    is_service_in_maintenance,
+)
 from app.integrations.omnisub import OmnisubError, omnisub
 from app.integrations.plex import plex
 from app.models import Role, SubtitleRequest, User, ensure_utc, utcnow
+from app.resilience import AdaptiveBackoff, OutageTracker
 
 log = logging.getLogger(__name__)
+
+SUBTITLE_POLL_MAX_BACKOFF_SECONDS = 300
+_SUBTITLE_REFRESH_OUTAGE_KEY = "omnisub_refresh"
+_SUBTITLE_POLL_OUTAGE_KEY = "omnisub_poll"
+_subtitle_outages = OutageTracker()
+_last_refresh_degraded: bool = False
+
+
+def _is_breaker_open_error(exc: BaseException) -> bool:
+    if isinstance(exc, CircuitBreakerOpenError):
+        return True
+    if isinstance(exc, OmnisubError):
+        return "circuit breaker open" in str(exc).lower()
+    return False
 
 # Omnisub's per-episode states that mean work is still happening.
 ACTIVE_STATES = {"queued", "extracting", "translating", "paused"}
@@ -621,8 +641,21 @@ async def refresh_many(session: Session | None, rows: list[SubtitleRequest]) -> 
     """Pull the latest state from Omnisub for a batch of rows concurrently,
     applying all row updates in one transaction before refreshing Plex and notifying.
     """
+    global _last_refresh_degraded
     if not rows:
         return []
+    if is_service_in_maintenance("omnisub"):
+        _last_refresh_degraded = False
+        _subtitle_outages.clear(_SUBTITLE_REFRESH_OUTAGE_KEY)
+        return rows
+    if omnisub.breaker.is_open:
+        _last_refresh_degraded = True
+        log.debug(
+            "Skipping subtitle refresh for %d request(s) (Omnisub circuit breaker open, retry in %ds)",
+            len(rows),
+            omnisub.breaker.retry_after(),
+        )
+        return rows
 
     read_sem = asyncio.Semaphore(_OMNISUB_READ_CONCURRENCY)
 
@@ -641,6 +674,10 @@ async def refresh_many(session: Session | None, rows: list[SubtitleRequest]) -> 
     notify_pending: list[SubtitleRequest] = []
     progress_pending: list[SubtitleRequest] = []
     updated_rows: list[SubtitleRequest] = []
+    succeeded_count = 0
+    maintenance_count = 0
+    breaker_open_error: BaseException | None = None
+    outage_errors: list[OmnisubError] = []
 
     row_ids = [row.id for row in rows if row.id is not None]
     with _session_scope(session) as db:
@@ -656,6 +693,15 @@ async def refresh_many(session: Session | None, rows: list[SubtitleRequest]) -> 
             if target is None:
                 continue
 
+            if isinstance(result, ServiceMaintenanceError):
+                maintenance_count += 1
+                updated_rows.append(target)
+                continue
+            if isinstance(result, CircuitBreakerOpenError):
+                if breaker_open_error is None:
+                    breaker_open_error = result
+                updated_rows.append(target)
+                continue
             if isinstance(result, OmnisubError):
                 if result.status_code == 404:
                     # Omnisub no longer knows it (its database was reset). Nothing will
@@ -667,16 +713,21 @@ async def refresh_many(session: Session | None, rows: list[SubtitleRequest]) -> 
                     target.updated_at = utcnow()
                     db.add(target)
                     dirty = True
+                    succeeded_count += 1
                     if was in ACTIVE_REQUEST_STATUSES:
                         notify_pending.append(target)
+                elif _is_breaker_open_error(result):
+                    if breaker_open_error is None:
+                        breaker_open_error = result
                 else:
-                    log.info("Could not refresh subtitle request %s: %s", target.id, result)
+                    outage_errors.append(result)
                 updated_rows.append(target)
                 continue
             if isinstance(result, BaseException):
                 raise result
 
             data = result
+            succeeded_count += 1
             previous = {
                 e.get("episode_name"): e.get("state") for e in json.loads(target.episodes_json or "[]")
             }
@@ -709,6 +760,42 @@ async def refresh_many(session: Session | None, rows: list[SubtitleRequest]) -> 
 
         if dirty:
             db.commit()
+
+    if outage_errors and succeeded_count == 0:
+        _last_refresh_degraded = True
+        _subtitle_outages.record_failure(
+            _SUBTITLE_REFRESH_OUTAGE_KEY,
+            log,
+            "Could not refresh %d subtitle request(s) from Omnisub: %s",
+            len(outage_errors),
+            outage_errors[0],
+            repeat_message="Still unable to refresh %d subtitle request(s) from Omnisub: %s",
+        )
+    elif breaker_open_error is not None and succeeded_count == 0:
+        _last_refresh_degraded = True
+        log.debug(
+            "Skipping subtitle refresh for %d request(s) (Omnisub circuit breaker open): %s",
+            len(rows),
+            breaker_open_error,
+        )
+    elif outage_errors:
+        _last_refresh_degraded = False
+        log.debug(
+            "Could not refresh %d/%d subtitle request(s) from Omnisub: %s",
+            len(outage_errors),
+            len(rows),
+            outage_errors[0],
+        )
+    elif succeeded_count > 0:
+        _last_refresh_degraded = False
+        _subtitle_outages.record_recovery(
+            _SUBTITLE_REFRESH_OUTAGE_KEY,
+            log,
+            "Omnisub subtitle refresh recovered",
+        )
+    elif maintenance_count > 0:
+        _last_refresh_degraded = False
+        _subtitle_outages.clear(_SUBTITLE_REFRESH_OUTAGE_KEY)
 
     if plex_pending:
         await _refresh_plex_many(session, plex_pending)
@@ -1009,13 +1096,24 @@ async def cancel_request(session: Session | None, row: SubtitleRequest) -> list[
 
 async def poll_once() -> int:
     """Refresh every request still in progress. Returns how many were checked."""
-    if not omnisub.configured:
+    global _last_refresh_degraded
+    if not omnisub.configured or is_service_in_maintenance("omnisub"):
+        _last_refresh_degraded = False
+        _subtitle_outages.clear(_SUBTITLE_REFRESH_OUTAGE_KEY)
+        return 0
+    if omnisub.breaker.is_open:
+        _last_refresh_degraded = True
+        log.debug(
+            "Subtitle poll skipped (Omnisub circuit breaker open, retry in %ds)",
+            omnisub.breaker.retry_after(),
+        )
         return 0
     with Session(engine, expire_on_commit=False) as session:
         rows = list(session.exec(
             select(SubtitleRequest).where(col(SubtitleRequest.status).in_(ACTIVE_REQUEST_STATUSES))
         ).all())
     if not rows:
+        _last_refresh_degraded = False
         return 0
     await refresh_many(None, rows)
     return len(rows)
@@ -1023,14 +1121,37 @@ async def poll_once() -> int:
 
 async def poll_loop() -> None:
     """Background watcher: keeps statuses current and refreshes Plex as episodes land."""
+    backoff = AdaptiveBackoff(
+        base_seconds=max(15, settings.subtitle_poll_interval),
+        max_seconds=SUBTITLE_POLL_MAX_BACKOFF_SECONDS,
+    )
     while True:
-        await asyncio.sleep(max(15, settings.subtitle_poll_interval))
+        base_interval = max(15, settings.subtitle_poll_interval)
+        await asyncio.sleep(backoff.current_delay(base_seconds=base_interval))
         try:
             await poll_once()
         except asyncio.CancelledError:
             raise
-        except Exception:  # a bad poll must not end the loop
-            log.exception("Subtitle request poll failed")
+        except Exception as exc:  # a bad poll must not end the loop
+            _subtitle_outages.record_failure(
+                _SUBTITLE_POLL_OUTAGE_KEY,
+                log,
+                "Subtitle request poll failed: %s",
+                exc,
+                repeat_message="Subtitle request poll still failing: %s",
+            )
+            backoff.record_failure(base_seconds=base_interval)
+            continue
+
+        _subtitle_outages.record_recovery(
+            _SUBTITLE_POLL_OUTAGE_KEY,
+            log,
+            "Subtitle request poll recovered",
+        )
+        if _last_refresh_degraded:
+            backoff.record_failure(base_seconds=base_interval)
+        else:
+            backoff.reset()
 
 
 # --------------------------------------------------------------------------

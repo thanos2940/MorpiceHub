@@ -141,6 +141,16 @@ def prune_old_rate_limit_events(days: int = 7) -> int:
     return deleted
 
 
+def open_session() -> Session:
+    """Return a short-lived SQLModel Session bound to the global engine.
+
+    Callers should use this as a context manager (``with open_session() as s:``)
+    so the SQLite QueuePool connection is released immediately instead of being
+    pinned across upstream network awaits.
+    """
+    return Session(engine, expire_on_commit=False)
+
+
 def get_session() -> Iterator[Session]:
-    with Session(engine, expire_on_commit=False) as session:
+    with open_session() as session:
         yield session

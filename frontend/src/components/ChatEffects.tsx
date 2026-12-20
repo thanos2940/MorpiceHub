@@ -82,14 +82,15 @@ export function ThinkingPill({
     <div
       role={leaving ? undefined : "status"}
       aria-live={leaving ? undefined : "polite"}
-      aria-label={leaving ? undefined : label}
       aria-hidden={leaving || undefined}
       data-leaving={leaving || undefined}
       className="chat-thinking-pill inline-flex min-h-[32px] items-center gap-2.5"
     >
       <AssistantSparkle size={18} />
-      {showLabel && (
+      {showLabel ? (
         <span className="chat-thinking-label text-subhead font-medium">{label}</span>
+      ) : (
+        !leaving && <span className="sr-only">{label}</span>
       )}
     </div>
   );

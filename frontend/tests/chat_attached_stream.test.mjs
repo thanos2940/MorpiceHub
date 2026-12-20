@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -32,6 +34,10 @@ globalThis.document = globalThis.document ?? {
 
 let viteServer;
 let reconcileAttachedStream;
+let resolveQuickAskStream;
+let resolveStatusCardAskStream;
+let ChatComposer;
+let i18n;
 
 before(async () => {
   viteServer = await createServer({
@@ -39,8 +45,15 @@ before(async () => {
     appType: "custom",
     logLevel: "error",
   });
-  const chatMod = await viteServer.ssrLoadModule("/src/pages/Chat.tsx");
+  const [chatMod, i18nMod] = await Promise.all([
+    viteServer.ssrLoadModule("/src/pages/Chat.tsx"),
+    viteServer.ssrLoadModule("/src/i18n.ts"),
+  ]);
   reconcileAttachedStream = chatMod.reconcileAttachedStream;
+  resolveQuickAskStream = chatMod.resolveQuickAskStream;
+  resolveStatusCardAskStream = chatMod.resolveStatusCardAskStream;
+  ChatComposer = chatMod.ChatComposer;
+  i18n = i18nMod.default;
 });
 
 after(async () => {
@@ -227,5 +240,125 @@ describe("Chat.tsx attached stream contracts and localized composer fallbacks", 
     assert.match(chatSrc, /isAbortError\(mineRes\.reason\)/);
     assert.match(chatSrc, /externalStreamHandoffRef\.current\s*=\s*true/);
     assert.match(chatSrc, /externalStreamHandoffRef\.current\s*=\s*false/);
+  });
+
+  it("passes attachedStream, activeSession, and onToggleStream to landing ChatComposer and renders a 44px Detach button", () => {
+    const landingComposerMatch = chatSrc.match(/<ChatComposer[\s\S]*?variant="landing"[\s\S]*?\/>/);
+    assert.ok(landingComposerMatch, "Landing ChatComposer JSX should exist");
+    assert.match(landingComposerMatch[0], /attachedStream=\{attachedStream\}/);
+    assert.match(landingComposerMatch[0], /activeSession=\{activeSession\}/);
+    assert.match(landingComposerMatch[0], /onToggleStream=\{handleToggleStream\}/);
+
+    const landingBannerStart = chatSrc.indexOf("{attachedStream && (");
+    const landingComposerIdx = chatSrc.indexOf('variant="landing"');
+    assert.ok(
+      landingBannerStart !== -1 && landingBannerStart < landingComposerIdx,
+      "Landing should render the attached stream indicator row above the landing ChatComposer",
+    );
+    const landingBannerSrc = chatSrc.slice(landingBannerStart, landingComposerIdx);
+    assert.match(landingBannerSrc, /t\("now\.askingAbout"\)/);
+    assert.match(landingBannerSrc, /onClick=\{handleDetachStream\}/);
+    assert.match(landingBannerSrc, /t\("chat\.attachedStream\.detach"\)/);
+    assert.match(landingBannerSrc, /min-h-\[44px\] min-w-\[44px\]/);
+  });
+
+  it("routes non-stream quick-asks and StatusCard downloads through explicit null stream resolvers", () => {
+    assert.match(chatSrc, /resolveQuickAskStream\(stream,\s*activeSession\)/);
+    assert.match(chatSrc, /resolveStatusCardAskStream\(stream\)/);
+    assert.doesNotMatch(chatSrc, /void send\(prompt,\s*stream \?\? undefined\)/);
+    assert.doesNotMatch(
+      chatSrc,
+      /void send\(prompt,\s*stream \? \(activeSession \?\? undefined\) : undefined\)/,
+    );
+  });
+});
+
+describe("non-stream landing action overrides", () => {
+  it("resolveQuickAskStream returns explicit null when wantsStream is false even with active playback", () => {
+    const active = makeSession({ session_key: "sess-1", title: "Dune: Part Two" });
+
+    assert.equal(resolveQuickAskStream(false, active), null);
+    assert.equal(resolveQuickAskStream(false, null), null);
+    assert.equal(resolveQuickAskStream(true, active), active);
+    assert.equal(resolveQuickAskStream(true, null), undefined);
+  });
+
+  it("resolveStatusCardAskStream returns explicit null when stream is omitted (e.g. Downloads row)", () => {
+    const active = makeSession({ session_key: "sess-1", title: "Dune: Part Two" });
+
+    assert.equal(resolveStatusCardAskStream(undefined), null);
+    assert.equal(resolveStatusCardAskStream(null), null);
+    assert.equal(resolveStatusCardAskStream(active), active);
+  });
+});
+
+describe("ChatComposer landing stream toggle rendering", () => {
+  const baseProps = {
+    variant: "landing",
+    hasPendingImage: false,
+    onToggleStream: () => {},
+    onAttachImageClick: () => {},
+    onPaste: () => {},
+    onSubmit: () => {},
+    lang: "en",
+  };
+
+  it("renders highlighted 44px film toggle with aria-pressed=true when attachedStream is active on landing", async () => {
+    await i18n.changeLanguage("en");
+    const session = makeSession({ title: "Dune: Part Two" });
+    const html = renderToStaticMarkup(
+      React.createElement(ChatComposer, {
+        ...baseProps,
+        attachedStream: session,
+        activeSession: session,
+      }),
+    );
+
+    assert.match(html, /aria-pressed="true"/);
+    assert.match(html, /aria-label="Detach: Dune: Part Two"/);
+    assert.match(html, /title="Asking about Dune: Part Two"/);
+    assert.match(html, /h-11 w-11/);
+    assert.match(html, /bg-warning\/\[0\.14\]/);
+  });
+
+  it("renders unpressed film toggle with aria-pressed=false when detached while activeSession exists", async () => {
+    await i18n.changeLanguage("en");
+    const session = makeSession({ title: "Dune: Part Two" });
+    const html = renderToStaticMarkup(
+      React.createElement(ChatComposer, {
+        ...baseProps,
+        attachedStream: null,
+        activeSession: session,
+      }),
+    );
+
+    assert.match(html, /aria-pressed="false"/);
+    assert.match(html, /aria-label="Attach active stream"/);
+    assert.doesNotMatch(html, /bg-warning\/\[0\.14\]/);
+  });
+
+  it("localizes landing film toggle labels in Greek and omits toggle when no stream is active", async () => {
+    await i18n.changeLanguage("el");
+    const session = makeSession({ title: "Dune: Part Two" });
+    const attachedHtml = renderToStaticMarkup(
+      React.createElement(ChatComposer, {
+        ...baseProps,
+        lang: "el",
+        attachedStream: session,
+        activeSession: session,
+      }),
+    );
+    assert.match(attachedHtml, /aria-label="Αφαίρεση: Dune: Part Two"/);
+    assert.match(attachedHtml, /title="Ρωτάς για Dune: Part Two"/);
+
+    const idleHtml = renderToStaticMarkup(
+      React.createElement(ChatComposer, {
+        ...baseProps,
+        lang: "el",
+        attachedStream: null,
+        activeSession: null,
+      }),
+    );
+    assert.doesNotMatch(idleHtml, /aria-pressed=/);
   });
 });
