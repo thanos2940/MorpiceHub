@@ -10,6 +10,21 @@ import { AlertIcon, Spinner } from "./Icons";
 
 type Phase = "idle" | "waiting" | "denied" | "failed" | "unavailable";
 
+type InPlaceSignInListener = () => void;
+const inPlaceSignInListeners = new Set<InPlaceSignInListener>();
+
+/**
+ * Trigger the mounted SessionExpiredBanner's in-place Plex PIN sign-in flow
+ * without unmounting the active page.
+ */
+export function triggerInPlaceSignIn(): boolean {
+  if (inPlaceSignInListeners.size === 0) return false;
+  for (const listener of inPlaceSignInListeners) {
+    listener();
+  }
+  return true;
+}
+
 const POLL_INTERVAL = 2000;
 const POLL_TIMEOUT = 5 * 60 * 1000;
 const MAX_CONSECUTIVE_SERVER_ERRORS = 3;
@@ -30,6 +45,8 @@ export function SessionExpiredBanner() {
   const { user, sessionExpired, refresh } = useAuth();
   const location = useLocation();
   const [phase, setPhase] = useState<Phase>("idle");
+  const phaseRef = useRef<Phase>(phase);
+  phaseRef.current = phase;
   const [authUrl, setAuthUrl] = useState<string | null>(null);
   const timer = useRef<number | null>(null);
   const cancelled = useRef(false);
@@ -151,6 +168,20 @@ export function SessionExpiredBanner() {
       setPhase("failed");
     }
   }, [location.pathname, location.search, startPolling]);
+
+  const signInRef = useRef(signIn);
+  signInRef.current = signIn;
+
+  useEffect(() => {
+    const onTrigger = () => {
+      if (phaseRef.current === "waiting") return;
+      void signInRef.current();
+    };
+    inPlaceSignInListeners.add(onTrigger);
+    return () => {
+      inPlaceSignInListeners.delete(onTrigger);
+    };
+  }, []);
 
   if (!user || !sessionExpired) return null;
 
