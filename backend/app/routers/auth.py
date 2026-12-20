@@ -11,7 +11,7 @@ from sqlmodel import Session, select
 from app.auth.deps import get_current_user
 from app.auth.plex_oauth import authorise, build_auth_url, plex_tv
 from app.config import settings
-from app.db import get_session
+from app.db import get_session, open_session
 from app.integrations.base import IntegrationError
 from app.integrations.pulsarr import pulsarr
 from app.models import Role, User, utcnow
@@ -93,7 +93,6 @@ async def start_login(response: Response) -> dict:
 async def claim_login(
     request: Request,
     response: Response,
-    session: Session = Depends(get_session),
 ) -> PublicUser:
     """Exchange an approved PIN for a hub session.
 
@@ -142,55 +141,74 @@ async def claim_login(
             "Ask the owner for an invite first.",
         )
 
-    user = session.exec(
-        select(User).where(User.plex_uuid == account["plex_uuid"])
-    ).first()
-
-    if user is None:
-        user = User(
-            plex_uuid=account["plex_uuid"],
-            plex_user_id=account["plex_user_id"],
-            username=account["username"] or "Unknown",
-            locale=settings.default_locale,
+    with open_session() as session:
+        existing_user = session.exec(
+            select(User).where(User.plex_uuid == account["plex_uuid"])
+        ).first()
+        existing_pulsarr_user_id = existing_user.pulsarr_user_id if existing_user else None
+        lookup_username = account["username"] or (
+            existing_user.username if existing_user else "Unknown"
         )
-        session.add(user)
 
-    # Refresh identity on every login; usernames and avatars change.
-    user.username = account["username"] or user.username
-    user.email = account.get("email") or user.email
-    user.avatar_url = account.get("avatar_url") or user.avatar_url
-    user.plex_user_id = account["plex_user_id"]
-    user.role = Role.ADMIN if decision["is_admin"] else Role.USER
-    user.last_seen_at = utcnow()
-    if decision["tautulli_user_id"]:
-        user.tautulli_user_id = decision["tautulli_user_id"]
-
-    # Needed to add items to this user's own watchlist, which is Pulsarr's
-    # only input. Encrypted at rest; never returned by any endpoint.
-    user.plex_token_encrypted = encrypt_token(token)
-
-    if pulsarr.configured and not user.pulsarr_user_id:
+    resolved_pulsarr_user_id: str | None = existing_pulsarr_user_id
+    if pulsarr.configured and not resolved_pulsarr_user_id:
         try:
-            if (record := await pulsarr.find_user(user.username, user.plex_uuid)) and record.get("id") is not None:
-                user.pulsarr_user_id = str(record["id"])
+            if (
+                record := await pulsarr.find_user(lookup_username, account["plex_uuid"])
+            ) and record.get("id") is not None:
+                resolved_pulsarr_user_id = str(record["id"])
         except Exception as exc:  # noqa: BLE001 - non-fatal mapping
-            log.warning("Could not map %s onto a Pulsarr user: %s", user.username, exc)
+            log.warning("Could not map %s onto a Pulsarr user: %s", lookup_username, exc)
 
-    session.add(user)
-    session.commit()
-    session.refresh(user)
+    with open_session() as session:
+        user = session.exec(
+            select(User).where(User.plex_uuid == account["plex_uuid"])
+        ).first()
+
+        if user is None:
+            user = User(
+                plex_uuid=account["plex_uuid"],
+                plex_user_id=account["plex_user_id"],
+                username=account["username"] or "Unknown",
+                locale=settings.default_locale,
+            )
+            session.add(user)
+
+        # Refresh identity on every login; usernames and avatars change.
+        user.username = account["username"] or user.username
+        user.email = account.get("email") or user.email
+        user.avatar_url = account.get("avatar_url") or user.avatar_url
+        user.plex_user_id = account["plex_user_id"]
+        user.role = Role.ADMIN if decision["is_admin"] else Role.USER
+        user.last_seen_at = utcnow()
+        if decision["tautulli_user_id"]:
+            user.tautulli_user_id = decision["tautulli_user_id"]
+
+        # Needed to add items to this user's own watchlist, which is Pulsarr's
+        # only input. Encrypted at rest; never returned by any endpoint.
+        user.plex_token_encrypted = encrypt_token(token)
+
+        if resolved_pulsarr_user_id and not user.pulsarr_user_id:
+            user.pulsarr_user_id = resolved_pulsarr_user_id
+
+        session.add(user)
+        session.commit()
+        session.refresh(user)
+        user_id = user.id
+        user_username = user.username
+        public_user = PublicUser.of(user)
 
     response.delete_cookie(PIN_COOKIE_NAME)
     response.set_cookie(
         COOKIE_NAME,
-        issue_session(user.id),  # type: ignore[arg-type]
+        issue_session(user_id),  # type: ignore[arg-type]
         max_age=SESSION_MAX_AGE,
         httponly=True,
         secure=settings.cookie_secure,
         samesite="lax",
     )
-    log.info("Signed in %s (%s)", user.username, decision["reason"])
-    return PublicUser.of(user)
+    log.info("Signed in %s (%s)", user_username, decision["reason"])
+    return public_user
 
 
 @router.get("/me", response_model=PublicUser)

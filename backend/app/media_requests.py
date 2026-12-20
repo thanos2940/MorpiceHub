@@ -15,6 +15,7 @@ import logging
 import re
 import time
 from collections.abc import Awaitable, Callable, Iterator
+from contextlib import nullcontext
 from functools import lru_cache
 from typing import Any
 
@@ -22,6 +23,7 @@ from sqlmodel import Session, select
 
 from app.async_utils import empty_list
 from app.config import settings
+from app.db import open_session
 from app.integrations.arr import arr_poster as _arr_poster
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
@@ -972,7 +974,7 @@ async def is_library_item_research_allowed(
 
 async def check_auto_search_ownership(
     user: User,
-    session: Session,
+    session: Session | None = None,
     *,
     client: Any,
     resolved_type: str,
@@ -1050,7 +1052,9 @@ def resolve_arr_command_name(
     return "SeriesSearch"
 
 
-async def _fetch_pulsarr_limit_summary(user: User, session: Session) -> dict[str, Any] | None:
+async def _fetch_pulsarr_limit_summary(
+    user: User, session: Session | None = None
+) -> dict[str, Any] | None:
     if not pulsarr.configured:
         return None
     try:
@@ -1063,7 +1067,7 @@ async def _fetch_pulsarr_limit_summary(user: User, session: Session) -> dict[str
 
 async def dispatch_arr_auto_search(
     user: User,
-    session: Session,
+    session: Session | None = None,
     *,
     title: str,
     resolved_type: str,
@@ -1189,51 +1193,52 @@ async def dispatch_arr_auto_search(
             if episode is not None:
                 detail_obj["episode"] = episode
 
-        audit = None
-        if request_id:
-            audit = session.get(RequestAudit, request_id)
-            if audit and audit.user_id != user.id:
-                audit = None
+        with (nullcontext(session) if session is not None else open_session()) as db_session:
+            audit = None
+            if request_id:
+                audit = db_session.get(RequestAudit, request_id)
+                if audit and audit.user_id != user.id:
+                    audit = None
 
-        if audit:
-            merged_detail: dict[str, Any] = {}
-            if audit.detail:
+            if audit:
+                merged_detail: dict[str, Any] = {}
+                if audit.detail:
+                    try:
+                        existing_detail = json.loads(audit.detail)
+                        if isinstance(existing_detail, dict):
+                            merged_detail.update(existing_detail)
+                    except (ValueError, TypeError):
+                        pass
+                merged_detail.update(detail_obj)
+                audit.result = audit_result
+                if audit.backend != "pulsarr":
+                    audit.backend = effective_backend
+                    audit.external_id = audit_ext_id
+                elif not audit.external_id and rating_key:
+                    audit.external_id = str(rating_key)
+                audit.detail = json.dumps(merged_detail)
+                db_session.add(audit)
+            else:
+                audit = RequestAudit(
+                    user_id=user.id if user.id is not None else 0,
+                    media_type=media_kind,
+                    title=str(res.get("title") or title),
+                    external_id=audit_ext_id,
+                    backend=effective_backend,
+                    result=audit_result,
+                    detail=json.dumps(detail_obj),
+                )
+                db_session.add(audit)
+
+            if catch_commit_errors:
                 try:
-                    existing_detail = json.loads(audit.detail)
-                    if isinstance(existing_detail, dict):
-                        merged_detail.update(existing_detail)
-                except (ValueError, TypeError):
-                    pass
-            merged_detail.update(detail_obj)
-            audit.result = audit_result
-            if audit.backend != "pulsarr":
-                audit.backend = effective_backend
-                audit.external_id = audit_ext_id
-            elif not audit.external_id and rating_key:
-                audit.external_id = str(rating_key)
-            audit.detail = json.dumps(merged_detail)
-            session.add(audit)
-        else:
-            audit = RequestAudit(
-                user_id=user.id if user.id is not None else 0,
-                media_type=media_kind,
-                title=str(res.get("title") or title),
-                external_id=audit_ext_id,
-                backend=effective_backend,
-                result=audit_result,
-                detail=json.dumps(detail_obj),
-            )
-            session.add(audit)
-
-        if catch_commit_errors:
-            try:
-                session.commit()
-            except Exception as db_exc:  # noqa: BLE001
-                session.rollback()
-                log.error("Failed to commit RequestAudit during auto-search: %s", db_exc)
-                return {"blocked_reason": "audit_save_failed", "error": db_exc}
-        else:
-            session.commit()
+                    db_session.commit()
+                except Exception as db_exc:  # noqa: BLE001
+                    db_session.rollback()
+                    log.error("Failed to commit RequestAudit during auto-search: %s", db_exc)
+                    return {"blocked_reason": "audit_save_failed", "error": db_exc}
+            else:
+                db_session.commit()
 
     cmd_name = resolve_arr_command_name(
         res, is_movie=is_movie, season=season, episode=episode
@@ -1268,7 +1273,7 @@ async def dispatch_arr_auto_search(
 
 async def submit_watchlist_request(
     user: User,
-    session: Session,
+    session: Session | None = None,
     *,
     rating_key: str,
     title: str,
@@ -1333,15 +1338,17 @@ async def submit_watchlist_request(
         result=result,
         detail=audit_detail,
     )
-    session.add(audit)
-    session.commit()
-    if refresh_audit:
-        session.refresh(audit)
-        # Release the read transaction opened by refresh() immediately so
-        # concurrent async requests do not pin QueuePool connections across
-        # the subsequent await or FastAPI's threadpool dependency teardown.
-        session.expunge(audit)
-        session.rollback()
+    with (nullcontext(session) if session is not None else open_session()) as db_session:
+        db_session.add(audit)
+        db_session.commit()
+        if refresh_audit:
+            db_session.refresh(audit)
+            if session is not None:
+                # Release the read transaction opened by refresh() immediately so
+                # concurrent async requests do not pin QueuePool connections across
+                # the subsequent await or FastAPI's threadpool dependency teardown.
+                db_session.expunge(audit)
+                db_session.rollback()
 
     if result == "error":
         return {
@@ -1373,7 +1380,7 @@ async def submit_watchlist_request(
 
 async def remove_watchlist_request(
     user: User,
-    session: Session,
+    session: Session | None = None,
     *,
     rating_key: str,
     plex_token: str,
@@ -1389,33 +1396,34 @@ async def remove_watchlist_request(
     """Remove a title from the user's Plex Watchlist, cancel audits, and clear Pulsarr caches."""
     await plex_discover.remove_from_watchlist(rating_key, plex_token)
 
-    audits = list(
-        session.exec(
-            select(RequestAudit)
-            .where(RequestAudit.user_id == user.id)
-            .where(RequestAudit.external_id == rating_key)
-        ).all()
-    )
-    matched_by_external_id = bool(audits)
-    if not audits and title:
-        for candidate in session.exec(
-            select(RequestAudit).where(RequestAudit.user_id == user.id)
-        ).all():
-            if _matches_title(candidate.title, title):
-                audits.append(candidate)
+    with (nullcontext(session) if session is not None else open_session()) as db_session:
+        audits = list(
+            db_session.exec(
+                select(RequestAudit)
+                .where(RequestAudit.user_id == user.id)
+                .where(RequestAudit.external_id == rating_key)
+            ).all()
+        )
+        matched_by_external_id = bool(audits)
+        if not audits and title:
+            for candidate in db_session.exec(
+                select(RequestAudit).where(RequestAudit.user_id == user.id)
+            ).all():
+                if _matches_title(candidate.title, title):
+                    audits.append(candidate)
 
-    terminal_states = {"completed", "cancelled", "rejected"}
-    updated_audits = 0
-    for audit in audits:
-        skip_terminal = preserve_terminal_external_id_audits or not matched_by_external_id
-        if skip_terminal and audit.result in terminal_states:
-            continue
-        audit.result = "cancelled"
-        session.add(audit)
-        updated_audits += 1
+        terminal_states = {"completed", "cancelled", "rejected"}
+        updated_audits = 0
+        for audit in audits:
+            skip_terminal = preserve_terminal_external_id_audits or not matched_by_external_id
+            if skip_terminal and audit.result in terminal_states:
+                continue
+            audit.result = "cancelled"
+            db_session.add(audit)
+            updated_audits += 1
 
-    if updated_audits or not preserve_terminal_external_id_audits:
-        session.commit()
+        if updated_audits or not preserve_terminal_external_id_audits:
+            db_session.commit()
 
     for attr in cache_targets:
         fn = getattr(pulsarr, attr, None)

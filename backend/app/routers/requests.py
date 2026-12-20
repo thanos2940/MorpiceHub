@@ -22,7 +22,7 @@ from sqlmodel import Session, col, desc, select
 
 from app.auth.deps import get_current_user
 from app.config import settings
-from app.db import engine, get_session
+from app.db import engine, get_session, open_session
 from app.errors import StructuredHTTPException
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import IntegrationError, NotConfigured, sanitize_error_message
@@ -582,7 +582,6 @@ async def upcoming_and_recent(
 async def remove_watchlist_item(
     payload: WatchlistRemoveRequest,
     user: User = Depends(get_current_user),
-    session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """Remove an item from the caller's Plex Watchlist (including completed items) to free slots."""
     rk = (payload.rating_key or "").strip()
@@ -603,7 +602,7 @@ async def remove_watchlist_item(
     try:
         return await remove_watchlist_request(
             user,
-            session,
+            None,
             rating_key=rk,
             plex_token=plex_token,
             title=payload.title,
@@ -1673,7 +1672,6 @@ async def _delete_arr_queue_item(client: Any, queue_id: int, record: dict) -> bo
 async def trigger_auto_search(
     payload: AutoSearchRequest,
     user: User = Depends(get_current_user),
-    session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """Trigger auto-search in Radarr/Sonarr for items already in the library."""
     resolved_type = payload.media_type
@@ -1690,7 +1688,7 @@ async def trigger_auto_search(
     try:
         outcome = await dispatch_arr_auto_search(
             user,
-            session,
+            None,
             title=payload.title,
             resolved_type=resolved_type,
             year=payload.year,
@@ -1909,7 +1907,6 @@ async def trigger_auto_search(
 async def cancel_request(
     request_id: str,
     user: User = Depends(get_current_user),
-    session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """Cancel an uncompleted media request.
 
@@ -1922,37 +1919,52 @@ async def cancel_request(
     is_admin = getattr(user, "role", None) in {Role.ADMIN, "admin"}
     username = (user.username or "").strip().lower()
 
-    audit: RequestAudit | None = None
+    audit_lookup_id: int | None = None
     if request_id.isdigit():
-        audit = session.get(RequestAudit, int(request_id))
+        audit_lookup_id = int(request_id)
     elif request_id.startswith("audit-"):
         num_str = request_id.removeprefix("audit-")
         if num_str.isdigit():
-            audit = session.get(RequestAudit, int(num_str))
+            audit_lookup_id = int(num_str)
 
-    if audit is not None:
-        if audit.user_id != user.id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="You cannot cancel another user's request.",
-            )
+    audit_id: int | None = None
+    audit_title = ""
+    audit_media_type: str | None = None
+    audit_result: str | None = None
+    audit_external_id: str | None = None
+    audit_detail: str | None = None
+    if audit_lookup_id is not None:
+        with open_session() as session:
+            audit = session.get(RequestAudit, audit_lookup_id)
+            if audit is not None:
+                if audit.user_id != user.id:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="You cannot cancel another user's request.",
+                    )
+                if audit.result == "cancelled":
+                    return {
+                        "ok": True,
+                        "status": "cancelled",
+                        "message_key": "requests.alreadyCancelled",
+                        "message": "Already cancelled",
+                    }
+                audit_id = audit.id
+                audit_title = audit.title
+                audit_media_type = audit.media_type
+                audit_result = audit.result
+                audit_external_id = audit.external_id
+                audit_detail = audit.detail
 
-        if audit.result == "cancelled":
-            return {
-                "ok": True,
-                "status": "cancelled",
-                "message_key": "requests.alreadyCancelled",
-                "message": "Already cancelled",
-            }
-
+    if audit_id is not None:
         # Parse optional metadata (season, year, external IDs) from audit.detail
         parsed_year: int | None = None
         parsed_season: int | None = None
         parsed_tmdb_id: int | None = None
         parsed_tvdb_id: int | None = None
-        if audit.detail:
+        if audit_detail:
             try:
-                detail_data = json.loads(audit.detail)
+                detail_data = json.loads(audit_detail)
                 if isinstance(detail_data, dict):
                     parsed_year = detail_data.get("year")
                     parsed_season = detail_data.get("season")
@@ -1964,7 +1976,7 @@ async def cancel_request(
         # Inspect active Radarr / Sonarr queues BEFORE rejecting cancellation
         # so partial TV shows with active downloads can always be cancelled.
         matching_radarr_queue: list[dict[str, Any]] = []
-        if radarr.configured and audit.media_type in {"movie", None}:
+        if radarr.configured and audit_media_type in {"movie", None}:
             try:
                 user_tags = await radarr.get_user_tag_ids(username)
                 queue = await radarr.get_queue()
@@ -1972,13 +1984,13 @@ async def cancel_request(
                     movie = r.get("movie") or {}
                     tags = set(movie.get("tags") or [])
                     if is_admin or bool(user_tags & tags):
-                        if _matches_title(audit.title, movie.get("title") or ""):
+                        if _matches_title(audit_title, movie.get("title") or ""):
                             matching_radarr_queue.append(r)
             except Exception as exc:
                 log.warning("Could not inspect Radarr queue: %s", exc)
 
         matching_sonarr_queue: list[dict[str, Any]] = []
-        if sonarr.configured and audit.media_type in {"show", "series", None}:
+        if sonarr.configured and audit_media_type in {"show", "series", None}:
             try:
                 user_tags = await sonarr.get_user_tag_ids(username)
                 queue = await sonarr.get_queue()
@@ -1986,7 +1998,7 @@ async def cancel_request(
                     series = s.get("series") or {}
                     tags = set(series.get("tags") or [])
                     if is_admin or bool(user_tags & tags):
-                        if _matches_title(audit.title, series.get("title") or ""):
+                        if _matches_title(audit_title, series.get("title") or ""):
                             matching_sonarr_queue.append(s)
             except Exception as exc:
                 log.warning("Could not inspect Sonarr queue: %s", exc)
@@ -1995,39 +2007,45 @@ async def cancel_request(
 
         # Reject only when no active queue download exists and the item/season is complete
         if not has_active_queue:
-            if audit.result in {"approved", "completed"}:
-                if audit.result != "completed":
-                    audit.result = "completed"
-                    session.add(audit)
-                    session.commit()
+            if audit_result in {"approved", "completed"}:
+                if audit_result != "completed":
+                    with open_session() as session:
+                        db_audit = session.get(RequestAudit, audit_id)
+                        if db_audit is not None:
+                            db_audit.result = "completed"
+                            session.add(db_audit)
+                            session.commit()
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Cannot cancel an already completed request.",
                 )
             is_complete = await is_media_complete_on_server(
-                title=audit.title,
+                title=audit_title,
                 year=parsed_year,
-                media_type=audit.media_type,
+                media_type=audit_media_type,
                 season=parsed_season,
                 tmdb_id=parsed_tmdb_id,
                 tvdb_id=parsed_tvdb_id,
             )
             if is_complete:
-                if audit.result != "completed":
-                    audit.result = "completed"
-                    session.add(audit)
-                    session.commit()
+                if audit_result != "completed":
+                    with open_session() as session:
+                        db_audit = session.get(RequestAudit, audit_id)
+                        if db_audit is not None:
+                            db_audit.result = "completed"
+                            session.add(db_audit)
+                            session.commit()
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Cannot cancel an already completed request.",
                 )
 
         # 1. Remove from Plex Watchlist if external_id is available
-        if audit.external_id and plex_token:
+        if audit_external_id and plex_token:
             try:
-                await plex_discover.remove_from_watchlist(audit.external_id, plex_token)
+                await plex_discover.remove_from_watchlist(audit_external_id, plex_token)
             except Exception as exc:
-                log.warning("Could not remove %s from watchlist: %s", audit.external_id, exc)
+                log.warning("Could not remove %s from watchlist: %s", audit_external_id, exc)
 
         # 2. Remove matching Radarr queue items
         for r in matching_radarr_queue:
@@ -2045,13 +2063,16 @@ async def cancel_request(
             except Exception as exc:
                 log.warning("Could not remove from Sonarr queue: %s", exc)
 
-        audit.result = "cancelled"
-        session.add(audit)
-        session.commit()
+        with open_session() as session:
+            db_audit = session.get(RequestAudit, audit_id)
+            if db_audit is not None:
+                db_audit.result = "cancelled"
+                session.add(db_audit)
+                session.commit()
 
         return {
             "ok": True,
-            "id": str(audit.id),
+            "id": str(audit_id),
             "status": "cancelled",
             "message_key": "requests.cancelSuccess",
             "message": "Request cancelled.",
@@ -2061,6 +2082,7 @@ async def cancel_request(
     if request_id.startswith("dl-"):
         dl_hash = request_id.removeprefix("dl-").strip().lower()
         cancelled_something = False
+        titles_to_cancel: list[str] = []
 
         # 1. Check Radarr queue
         if radarr.configured:
@@ -2080,7 +2102,8 @@ async def cancel_request(
                             await _delete_arr_queue_item(radarr, queue_id, r)
                             cancelled_something = True
                             m_title = movie.get("title") or r.get("title") or ""
-                            _cancel_matching_audits(session, user.id, m_title)
+                            if m_title:
+                                titles_to_cancel.append(m_title)
             except HTTPException:
                 raise
             except Exception as exc:
@@ -2104,7 +2127,8 @@ async def cancel_request(
                             await _delete_arr_queue_item(sonarr, queue_id, s)
                             cancelled_something = True
                             s_title = series.get("title") or s.get("title") or ""
-                            _cancel_matching_audits(session, user.id, s_title)
+                            if s_title:
+                                titles_to_cancel.append(s_title)
             except HTTPException:
                 raise
             except Exception as exc:
@@ -2125,7 +2149,8 @@ async def cancel_request(
                         )
                     cancelled_something = True
                     t_name = matching_dl.get("clean_title") or matching_dl.get("name") or ""
-                    _cancel_matching_audits(session, user.id, t_name)
+                    if t_name:
+                        titles_to_cancel.append(t_name)
                 else:
                     matching_torrents = await qbittorrent.get_torrents(hashes=[dl_hash])
                     if any(str(t.get("hash", "")).strip().lower() == dl_hash for t in matching_torrents):
@@ -2139,7 +2164,11 @@ async def cancel_request(
                 log.warning("Failed to cancel qBittorrent download %s: %s", dl_hash, exc)
 
         if cancelled_something:
-            session.commit()
+            if titles_to_cancel and user.id is not None:
+                with open_session() as session:
+                    for title_to_cancel in titles_to_cancel:
+                        _cancel_matching_audits(session, user.id, title_to_cancel)
+                    session.commit()
             return {
                 "ok": True,
                 "id": request_id,
@@ -2162,15 +2191,16 @@ async def cancel_request(
         try:
             await plex_discover.remove_from_watchlist(rating_key, plex_token)
             # Also cancel any audit record matching external_id
-            audits = session.exec(
-                select(RequestAudit)
-                .where(RequestAudit.user_id == user.id)
-                .where(RequestAudit.external_id == rating_key)
-            ).all()
-            for a in audits:
-                a.result = "cancelled"
-                session.add(a)
-            session.commit()
+            with open_session() as session:
+                audits = session.exec(
+                    select(RequestAudit)
+                    .where(RequestAudit.user_id == user.id)
+                    .where(RequestAudit.external_id == rating_key)
+                ).all()
+                for a in audits:
+                    a.result = "cancelled"
+                    session.add(a)
+                session.commit()
             return {
                 "ok": True,
                 "id": request_id,
