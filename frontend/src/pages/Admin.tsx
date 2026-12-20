@@ -23,6 +23,7 @@ import {
   type GetRequestOptions,
   type IntegrationDiagnostic,
   type PlaybackSession,
+  type PlexLibrariesResponse,
   type PlexLibrarySection,
   type QuotaMeter,
   type ServerLoad,
@@ -69,6 +70,7 @@ import { usePolling } from "../hooks/usePolling";
 import {
   formatMutationTitle,
   resolveAdminError,
+  resolvePlexLibrariesError,
   resolveProbeError,
   type ResolvedAdminError,
 } from "../utils/adminLocalization";
@@ -303,10 +305,7 @@ export default function AdminPage() {
     mutations: peekApiCache<{ mutations: SharedMutationItem[] }>("/admin/shared-mutations"),
     requests: peekApiCache<{ requests: AdminRequest[] }>("/admin/requests"),
     users: peekApiCache<{ users: AdminUser[] }>("/admin/users"),
-    libraries: peekApiCache<{
-      libraries: PlexLibrarySection[];
-      email_configured: boolean;
-    }>("/admin/plex/libraries"),
+    libraries: peekApiCache<PlexLibrariesResponse>("/admin/plex/libraries"),
     integrations: peekApiCache<Record<string, IntegrationDiagnostic>>("/status/integrations"),
   }));
 
@@ -440,7 +439,34 @@ export default function AdminPage() {
       ),
   );
   const [emailConfigured, setEmailConfigured] = useState(
-    () => initialCache.libraries?.email_configured ?? true,
+    () => initialCache.libraries?.email_configured ?? false,
+  );
+  const [librariesError, setLibrariesError] = useState<ResolvedAdminError | null>(() =>
+    initialCache.libraries?.libraries_error
+      ? resolvePlexLibrariesError(initialCache.libraries.libraries_error, t)
+      : null,
+  );
+  const [retryingLibraries, setRetryingLibraries] = useState(false);
+  const librariesReqIdRef = useRef(0);
+
+  const applyLibrariesResponse = useCallback(
+    (res: PlexLibrariesResponse) => {
+      setLibraries(res.libraries);
+      setEmailConfigured(res.email_configured);
+      setLibrariesError(
+        res.libraries_error ? resolvePlexLibrariesError(res.libraries_error, t) : null,
+      );
+      setSelectedLibs((prev) =>
+        prev.size > 0
+          ? prev
+          : new Set(
+              res.libraries
+                .filter((lib) => lib.default_selected)
+                .map((lib) => lib.id),
+            ),
+      );
+    },
+    [t],
   );
 
   useEffect(() => {
@@ -549,6 +575,7 @@ export default function AdminPage() {
           if (isStale()) return;
           setRequests(r.requests);
         } else if (targetTab === "users") {
+          const libReqId = ++librariesReqIdRef.current;
           const [uRes, lRes] = await Promise.allSettled([
             api.adminUsers(opts),
             api.plexLibraries(opts),
@@ -559,18 +586,14 @@ export default function AdminPage() {
           } else {
             throw uRes.reason;
           }
-          if (lRes.status === "fulfilled") {
-            setLibraries(lRes.value.libraries);
-            setEmailConfigured(lRes.value.email_configured);
-            setSelectedLibs((prev) =>
-              prev.size > 0
-                ? prev
-                : new Set(
-                    lRes.value.libraries
-                      .filter((lib) => lib.default_selected)
-                      .map((lib) => lib.id),
-                  ),
-            );
+          if (libReqId === librariesReqIdRef.current) {
+            if (lRes.status === "fulfilled") {
+              applyLibrariesResponse(lRes.value);
+            } else if (!isAbortError(lRes.reason)) {
+              setLibrariesError(
+                resolveAdminError(lRes.reason, t, t("admin.errors.plex_libraries_failed")),
+              );
+            }
           }
         } else if (targetTab === "integrations") {
           const i = await api.integrations(force, {
@@ -613,7 +636,7 @@ export default function AdminPage() {
         }
       }
     },
-    [t],
+    [applyLibrariesResponse, t],
   );
 
   const downloadsDegradedServices = Object.keys(downloads?.degraded ?? {})
@@ -1086,6 +1109,23 @@ export default function AdminPage() {
       return next;
     });
   }, []);
+
+  const handleRetryLibraries = useCallback(async () => {
+    const libReqId = ++librariesReqIdRef.current;
+    setRetryingLibraries(true);
+    try {
+      const res = await api.plexLibraries({ force: true });
+      if (libReqId !== librariesReqIdRef.current) return;
+      applyLibrariesResponse(res);
+    } catch (err) {
+      if (isAbortError(err) || libReqId !== librariesReqIdRef.current) return;
+      setLibrariesError(resolveAdminError(err, t, t("admin.errors.plex_libraries_failed")));
+    } finally {
+      if (libReqId === librariesReqIdRef.current) {
+        setRetryingLibraries(false);
+      }
+    }
+  }, [applyLibrariesResponse, t]);
 
   const { openEscalationsCount, resolvedEscalationsCount } = useMemo(() => {
     let open = 0;
@@ -2363,9 +2403,12 @@ export default function AdminPage() {
                 <UserInviteForm
                   libraries={libraries}
                   selectedLibs={selectedLibs}
+                  librariesError={librariesError}
+                  retryingLibraries={retryingLibraries}
                   emailConfigured={emailConfigured}
                   lang={lang}
                   onToggleLibrary={toggleLibrary}
+                  onRetryLibraries={handleRetryLibraries}
                 />
 
                 <ul className="group-list">
@@ -2968,15 +3011,21 @@ const ApprovalCard = memo(function ApprovalCard({
 const UserInviteForm = memo(function UserInviteForm({
   libraries,
   selectedLibs,
+  librariesError,
+  retryingLibraries,
   emailConfigured,
   lang,
   onToggleLibrary,
+  onRetryLibraries,
 }: {
   libraries: PlexLibrarySection[];
   selectedLibs: Set<number>;
+  librariesError: ResolvedAdminError | null;
+  retryingLibraries: boolean;
   emailConfigured: boolean;
   lang: "el" | "en";
   onToggleLibrary: (id: number) => void;
+  onRetryLibraries: () => void;
 }) {
   const { t } = useTranslation();
   const [inviteIdentifier, setInviteIdentifier] = useState("");
@@ -3091,27 +3140,47 @@ const UserInviteForm = memo(function UserInviteForm({
           className="field"
         />
 
-        {libraries.length > 0 && (
+        {(libraries.length > 0 || librariesError) && (
           <div>
             <p className="mb-2 text-footnote font-medium text-label-2">
               {t("admin.invite.librariesLabel")}
             </p>
-            <div className="flex flex-wrap gap-2">
-              {libraries.map((lib) => {
-                const active = selectedLibs.has(lib.id);
-                return (
-                  <button
-                    key={lib.id}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => onToggleLibrary(lib.id)}
-                    className="pill"
-                  >
-                    {lib.title}
-                  </button>
-                );
-              })}
-            </div>
+            {librariesError && (
+              <div
+                role="alert"
+                className="flex items-center justify-between gap-2.5 rounded-[12px] border border-warning/25 bg-warning/[0.1] px-3 py-2"
+              >
+                <span className="min-w-0 break-words text-footnote text-warning">
+                  {librariesError.message}
+                </span>
+                <button
+                  type="button"
+                  disabled={retryingLibraries}
+                  onClick={onRetryLibraries}
+                  className="hit-44 inline-flex shrink-0 items-center justify-center rounded-[8px] border border-warning/45 px-2.5 py-1 text-caption font-medium text-warning transition-colors hover:bg-warning/15 disabled:pointer-events-none disabled:opacity-50"
+                >
+                  {retryingLibraries ? <Spinner className="h-3.5 w-3.5" /> : t("common.retry")}
+                </button>
+              </div>
+            )}
+            {libraries.length > 0 && (
+              <div className={`flex flex-wrap gap-2${librariesError ? " mt-2" : ""}`}>
+                {libraries.map((lib) => {
+                  const active = selectedLibs.has(lib.id);
+                  return (
+                    <button
+                      key={lib.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => onToggleLibrary(lib.id)}
+                      className="pill"
+                    >
+                      {lib.title}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 

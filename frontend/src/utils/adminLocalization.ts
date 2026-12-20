@@ -4,6 +4,7 @@ import {
   ApiError,
   NetworkError,
   type IntegrationDiagnostic,
+  type PlexLibrariesError,
   type SharedMutationItem,
 } from "../api";
 import type { ToastDiagnostic } from "../components/Toast";
@@ -50,6 +51,27 @@ export function resolveAdminError(
   }
 
   return { message: fallback };
+}
+
+/**
+ * Resolve a partial `libraries_error` payload returned by `GET /api/admin/plex/libraries`
+ * into a localized primary message, keeping raw backend detail inside `diagnostic`.
+ */
+export function resolvePlexLibrariesError(
+  error: PlexLibrariesError,
+  t: TFunction,
+): ResolvedAdminError {
+  const fallback = t("admin.errors.plex_libraries_failed");
+  const errorCode = error.error_code?.trim() || undefined;
+  const rawDetail =
+    typeof error.detail === "string" && error.detail.trim() ? error.detail.trim() : undefined;
+  const message = errorCode
+    ? t(`admin.errors.${errorCode}`, { defaultValue: fallback })
+    : fallback;
+  return {
+    message,
+    diagnostic: errorCode || rawDetail ? { code: errorCode, detail: rawDetail } : undefined,
+  };
 }
 
 /**

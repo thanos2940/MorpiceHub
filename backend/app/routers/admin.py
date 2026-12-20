@@ -294,25 +294,32 @@ async def pulsarr_spec(_: User = Depends(require_admin)) -> dict:
 @router.get("/plex/libraries")
 async def plex_libraries(_: User = Depends(require_admin)) -> dict:
     """List Plex cloud library sections for the admin invite form."""
+    email_configured = onboarding.welcome_email_configured()
     try:
         libraries = await onboarding.get_plex_libraries()
     except ServiceMaintenanceError as exc:
         log.info("Plex library listing skipped (maintenance mode): %s", exc)
-        raise StructuredHTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            error_code="service_in_maintenance",
-            detail=exc.public_message,
-        ) from exc
+        return {
+            "libraries": [],
+            "email_configured": email_configured,
+            "libraries_error": {
+                "error_code": "service_in_maintenance",
+                "detail": exc.public_message,
+            },
+        }
     except IntegrationError as exc:
         log.warning("Plex library listing failed: %s", exc)
-        raise StructuredHTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            error_code=_upstream_error_code(exc, "plex_libraries_failed"),
-            detail=exc.public_message,
-        ) from exc
+        return {
+            "libraries": [],
+            "email_configured": email_configured,
+            "libraries_error": {
+                "error_code": _upstream_error_code(exc, "plex_libraries_failed"),
+                "detail": exc.public_message,
+            },
+        }
     return {
         "libraries": libraries,
-        "email_configured": onboarding.welcome_email_configured(),
+        "email_configured": email_configured,
     }
 
 
