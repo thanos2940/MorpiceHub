@@ -38,6 +38,7 @@ export function ScrollFadeStrip({
   const { i18n } = useTranslation();
   const lang = i18n.language;
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const rafIdRef = useRef<number | null>(null);
   const [scrollCue, setScrollCue] = useState({ left: false, right: false });
 
   const updateScrollCue = useCallback(() => {
@@ -50,24 +51,37 @@ export function ScrollFadeStrip({
     );
   }, []);
 
+  const scheduleUpdateScrollCue = useCallback(() => {
+    if (typeof requestAnimationFrame === "undefined") {
+      updateScrollCue();
+      return;
+    }
+    if (rafIdRef.current !== null) return;
+    rafIdRef.current = requestAnimationFrame(() => {
+      rafIdRef.current = null;
+      updateScrollCue();
+    });
+  }, [updateScrollCue]);
+
   useEffect(() => {
-    updateScrollCue();
     const el = scrollRef.current;
     if (!el) return;
+
+    scheduleUpdateScrollCue();
 
     const cleanups: Array<() => void> = [];
 
     if (typeof ResizeObserver === "undefined") {
-      window.addEventListener("resize", updateScrollCue);
-      cleanups.push(() => window.removeEventListener("resize", updateScrollCue));
+      window.addEventListener("resize", scheduleUpdateScrollCue);
+      cleanups.push(() => window.removeEventListener("resize", scheduleUpdateScrollCue));
     } else {
-      const ro = new ResizeObserver(() => updateScrollCue());
+      const ro = new ResizeObserver(() => scheduleUpdateScrollCue());
       ro.observe(el);
       cleanups.push(() => ro.disconnect());
     }
 
     if (typeof MutationObserver !== "undefined") {
-      const mo = new MutationObserver(() => updateScrollCue());
+      const mo = new MutationObserver(() => scheduleUpdateScrollCue());
       mo.observe(el, { childList: true, subtree: true, characterData: true });
       cleanups.push(() => mo.disconnect());
     }
@@ -75,23 +89,29 @@ export function ScrollFadeStrip({
     let cancelled = false;
     if (typeof document !== "undefined" && document.fonts?.ready) {
       void document.fonts.ready.then(() => {
-        if (!cancelled) updateScrollCue();
+        if (!cancelled) scheduleUpdateScrollCue();
       });
     }
 
     return () => {
       cancelled = true;
+      if (rafIdRef.current !== null) {
+        if (typeof cancelAnimationFrame !== "undefined") {
+          cancelAnimationFrame(rafIdRef.current);
+        }
+        rafIdRef.current = null;
+      }
       for (const cleanup of cleanups) cleanup();
     };
-  }, [updateScrollCue]);
+  }, [scheduleUpdateScrollCue]);
 
-  // Recompute whenever children or the active language changes (labels can grow/shrink).
+  // Recompute whenever the active language changes (labels can grow/shrink).
   useEffect(() => {
-    updateScrollCue();
-  }, [updateScrollCue, children, lang]);
+    scheduleUpdateScrollCue();
+  }, [scheduleUpdateScrollCue, lang]);
 
   const handleScroll: UIEventHandler<HTMLDivElement> = (event) => {
-    updateScrollCue();
+    scheduleUpdateScrollCue();
     onScroll?.(event);
   };
 

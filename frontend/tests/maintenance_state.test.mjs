@@ -26,6 +26,10 @@ const server = await createServer({
 const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
 const i18n = i18nMod.default;
 const { ChatWidgets } = await server.ssrLoadModule("./src/components/ChatWidgets.tsx");
+const {
+  filterDegradedForMaintenance,
+  isCompositeDegradedKeyInMaintenance,
+} = await server.ssrLoadModule("./src/utils/statusMappers.ts");
 
 test.after(() => server.close());
 
@@ -177,4 +181,147 @@ test("Admin.tsx excludes paused services from degraded banner and online failure
   assert.match(adminSrc, /const pausedCount = configuredEntries\.filter\(\(\[, s\]\) => Boolean\(s\.maintenance\)\)\.length/);
   assert.match(adminSrc, /const activeConfiguredCount = configuredEntries\.length - pausedCount/);
   assert.match(adminSrc, /admin\.integrationDiag\.summaryOnlineWithPaused/);
+  assert.match(adminSrc, /isCompositeDegradedKeyInMaintenance\(key,\s*overview\.services\)/);
 });
+
+test("filterDegradedForMaintenance excludes paused services and paused composite groups while preserving active outages", () => {
+  // All configured download & arr services paused; unconfigured sonarr must not count as active.
+  const allPausedServices = {
+    qbittorrent: { configured: true, reachable: false, maintenance: true },
+    radarr: { configured: true, reachable: false, maintenance: true },
+    sonarr: { configured: false, reachable: false, maintenance: false },
+    tautulli: { configured: true, reachable: true, maintenance: false },
+  };
+  assert.equal(isCompositeDegradedKeyInMaintenance("downloads", allPausedServices), true);
+  assert.equal(isCompositeDegradedKeyInMaintenance("arr_health", allPausedServices), true);
+  assert.deepEqual(
+    filterDegradedForMaintenance(
+      {
+        radarr: "paused",
+        downloads: "Download telemetry unavailable",
+        arr_health: "Arr health unavailable",
+      },
+      allPausedServices,
+    ),
+    {},
+  );
+
+  // Partial maintenance: radarr paused, sonarr configured and NOT paused -> composite keys & sonarr stay degraded.
+  const partialServices = {
+    qbittorrent: { configured: true, reachable: false, maintenance: true },
+    radarr: { configured: true, reachable: false, maintenance: true },
+    sonarr: { configured: true, reachable: false, maintenance: false },
+  };
+  assert.equal(isCompositeDegradedKeyInMaintenance("downloads", partialServices), false);
+  assert.equal(isCompositeDegradedKeyInMaintenance("arr_health", partialServices), false);
+  assert.deepEqual(
+    filterDegradedForMaintenance(
+      {
+        radarr: "paused",
+        sonarr: "HTTP 502",
+        downloads: "Partial failure",
+        arr_health: "Sonarr unreachable",
+      },
+      partialServices,
+    ),
+    {
+      sonarr: "HTTP 502",
+      downloads: "Partial failure",
+      arr_health: "Sonarr unreachable",
+    },
+  );
+
+  // When no constituent services are configured, composite keys are not falsely suppressed.
+  const noneConfigured = {
+    qbittorrent: { configured: false, reachable: false, maintenance: false },
+    radarr: { configured: false, reachable: false, maintenance: false },
+    sonarr: { configured: false, reachable: false, maintenance: false },
+  };
+  assert.equal(isCompositeDegradedKeyInMaintenance("downloads", noneConfigured), false);
+  assert.equal(isCompositeDegradedKeyInMaintenance("arr_health", noneConfigured), false);
+});
+
+test("AdminHealthWidget suppresses degraded alert banner for paused services and paused composite groups", async () => {
+  const pausedWidget = {
+    kind: "admin_health",
+    title: "Server health",
+    services: {
+      plex: { configured: true, reachable: true, maintenance: false },
+      radarr: { configured: true, reachable: false, maintenance: true },
+      qbittorrent: { configured: true, reachable: false, maintenance: true },
+      sonarr: { configured: false, reachable: false, maintenance: false },
+    },
+    arr_health: {
+      radarr: [],
+      sonarr: [],
+      degraded: { radarr: "in maintenance" },
+    },
+    degraded: {
+      radarr: "in maintenance",
+      downloads: "Download telemetry unavailable",
+      arr_health: "Arr health unavailable",
+    },
+  };
+
+  const pausedHtml = await renderInLang(
+    "en",
+    React.createElement(ChatWidgets, { widgets: [pausedWidget] }),
+  );
+  assert.doesNotMatch(pausedHtml, /role="alert"/);
+  assert.doesNotMatch(pausedHtml, /Partial outage/);
+
+  // Genuine outage on non-paused Sonarr alongside paused Radarr still shows alert for Sonarr only.
+  const mixedWidget = {
+    kind: "admin_health",
+    title: "Server health",
+    services: {
+      plex: { configured: true, reachable: true, maintenance: false },
+      radarr: { configured: true, reachable: false, maintenance: true },
+      sonarr: { configured: true, reachable: false, maintenance: false },
+    },
+    arr_health: {
+      radarr: [],
+      sonarr: [],
+      degraded: { radarr: "in maintenance", sonarr: "HTTP 502" },
+    },
+    degraded: {
+      radarr: "in maintenance",
+      sonarr: "HTTP 502",
+    },
+  };
+
+  const mixedHtml = await renderInLang(
+    "en",
+    React.createElement(ChatWidgets, { widgets: [mixedWidget] }),
+  );
+  assert.match(mixedHtml, /role="alert"/);
+  assert.match(mixedHtml, /Partial outage: Sonarr/);
+  assert.doesNotMatch(mixedHtml, /Partial outage:[^<]*Radarr/);
+});
+
+test("Admin Downloads and Streams tabs check maintenance before unavailable with EN and EL copy", () => {
+  const adminSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Admin.tsx"), "utf8");
+  const apiSrc = fs.readFileSync(path.join(frontendRoot, "src/api.ts"), "utf8");
+
+  assert.match(apiSrc, /export interface AdminSessionsResponse[\s\S]*?maintenance\?: boolean;/);
+  assert.match(
+    adminSrc,
+    /\{downloads\?\.maintenance \? \([\s\S]*?role="status"[\s\S]*?status\.downloadsMaintenance[\s\S]*?\) : downloads && !downloads\.available \? \(/,
+  );
+  assert.match(
+    adminSrc,
+    /const telemetryState = sessionsData\?\.maintenance\s*\?\s*"maintenance"\s*:\s*resolveTelemetryState\(serverLoad, streamsUnreachable\)/,
+  );
+  assert.match(
+    adminSrc,
+    /\{sessionsData\?\.maintenance \? \([\s\S]*?<EmptyState[\s\S]*?admin\.ops\.streamsMaintenanceTitle[\s\S]*?admin\.ops\.streamsMaintenanceBlurb[\s\S]*?\) : !sessionsData\?\.available \? \(/,
+  );
+
+  for (const lang of ["en", "el"]) {
+    const tFixed = i18n.getFixedT(lang);
+    assert.ok(tFixed("status.downloadsMaintenance") !== "status.downloadsMaintenance");
+    assert.ok(tFixed("admin.ops.streamsMaintenanceTitle") !== "admin.ops.streamsMaintenanceTitle");
+    assert.ok(tFixed("admin.ops.streamsMaintenanceBlurb") !== "admin.ops.streamsMaintenanceBlurb");
+  }
+});
+

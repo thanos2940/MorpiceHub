@@ -87,6 +87,40 @@ def test_is_newer_release_logic():
         is False
     )
 
+    # Non-semver release tags (e.g. "Public") are ignored when running a semver build
+    assert updater.is_newer_release(latest_tag="Public", current_version="0.2.0") is False
+    assert (
+        updater.is_newer_release(
+            latest_tag="Public",
+            current_version="0.2.0",
+            head_commit="aaa",
+            tag_commit="bbb",
+        )
+        is False
+    )
+
+
+def test_stop_process_windows_does_not_pass_tree_flag():
+    mod = _load_apply_update_module()
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    with (
+        patch.object(mod.os, "name", "nt"),
+        patch.object(mod, "_is_pid_alive", return_value=True),
+        patch.object(mod.subprocess, "run", side_effect=fake_run),
+        patch.object(mod.time, "sleep"),
+    ):
+        mod._stop_process(12345, timeout_seconds=0.0)
+
+    assert calls == [
+        ["taskkill", "/PID", "12345"],
+        ["taskkill", "/F", "/PID", "12345"],
+    ]
+
 
 # --- GitHub API polling -----------------------------------------------------
 

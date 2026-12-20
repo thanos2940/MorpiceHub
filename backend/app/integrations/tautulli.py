@@ -12,22 +12,103 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import SplitResult, urljoin, urlsplit, urlunsplit
+
+import httpx
 
 from app.config import settings
 from app.integrations.base import (
     TTL_LIVE,
     TTL_METADATA,
+    CircuitBreakerOpenError,
     IntegrationError,
+    NotConfigured,
     ServiceClient,
+    ServiceMaintenanceError,
     async_ttl_cache,
-    build_timeout,
-    get_http_client,
 )
 from app.redaction import redact_secrets
 
 log = logging.getLogger(__name__)
+
+ROOT_DISCOVERY_NEGATIVE_TTL = 300.0
+_MAX_FAILED_ROOT_LOOKUPS = 32
+_DISALLOWED_ROOT_SEGMENTS = frozenset(
+    {"auth", "login", "logout", "home", "welcome", "settings", "wizard"}
+)
+
+
+def _effective_port(parts: SplitResult) -> int | None:
+    if parts.port is not None:
+        return parts.port
+    scheme = parts.scheme.lower()
+    if scheme == "http":
+        return 80
+    if scheme == "https":
+        return 443
+    return None
+
+
+def _validate_root_redirect(base_url: str, raw_location: str) -> tuple[str | None, str | None]:
+    """Validate a 3xx Location header as a safe same-origin Tautulli HTTP root.
+
+    Returns ``(candidate_url, None)`` when valid, or ``(None, reason)`` when rejected.
+    """
+    location = (raw_location or "").strip()
+    if not location:
+        return None, "empty location header"
+    if "\r" in location or "\n" in location:
+        return None, "invalid control characters in location"
+    if "?" in location or "#" in location:
+        return None, "redirect contains query or fragment"
+
+    normalized_base = base_url.rstrip("/")
+    base_parts = urlsplit(normalized_base)
+    base_scheme = base_parts.scheme.lower()
+    base_host = (base_parts.hostname or "").lower()
+    try:
+        base_port = _effective_port(base_parts)
+    except ValueError:
+        return None, "invalid configured base_url port"
+    if base_scheme not in {"http", "https"} or not base_host or base_port is None:
+        return None, "unsupported configured base_url origin"
+
+    resolved = urljoin(f"{normalized_base}/", location)
+    target_parts = urlsplit(resolved)
+    if target_parts.query or target_parts.fragment:
+        return None, "redirect contains query or fragment"
+
+    target_scheme = target_parts.scheme.lower()
+    target_host = (target_parts.hostname or "").lower()
+    try:
+        target_port = _effective_port(target_parts)
+    except ValueError:
+        return None, "invalid redirect port"
+
+    if (
+        target_scheme != base_scheme
+        or target_host != base_host
+        or target_port != base_port
+        or target_parts.username != base_parts.username
+        or target_parts.password != base_parts.password
+    ):
+        return None, "cross-origin redirect"
+
+    base_path = base_parts.path.rstrip("/")
+    target_path = target_parts.path.rstrip("/")
+    if target_path == base_path:
+        return None, "redirect points to same URL"
+
+    segments = [seg.lower() for seg in target_path.split("/") if seg]
+    if any(seg in _DISALLOWED_ROOT_SEGMENTS for seg in segments):
+        return None, "redirect points to Web UI route"
+
+    candidate = urlunsplit((base_parts.scheme, base_parts.netloc, target_path, "", "")).rstrip("/")
+    if not candidate or candidate == normalized_base:
+        return None, "redirect points to same URL"
+    return candidate, None
 
 
 def _to_int(value: Any, default: int = 0) -> int:
@@ -207,49 +288,158 @@ class TautulliClient(ServiceClient):
         super().__init__(settings.tautulli_url)
         self.api_key = settings.tautulli_api_key
         self._root_lock = asyncio.Lock()
+        self._failed_root_lookups: dict[str, float] = {}
+        self._root_discovery_negative_ttl: float = ROOT_DISCOVERY_NEGATIVE_TTL
 
     @property
     def configured(self) -> bool:
         return bool(self.base_url and self.api_key)
 
-    async def _try_discover_http_root(self, failed_base_url: str | None = None) -> bool:
-        """If Tautulli has an HTTP Root (e.g. /tautulli) omitted from TAUTULLI_URL,
-        a GET to the base URL will redirect to it."""
-        async with self._root_lock:
-            if not self.base_url:
-                return False
-            if failed_base_url is not None and self.base_url != failed_base_url:
-                return True
-            client = await get_http_client()
-            try:
-                resp = await client.get(
-                    self.base_url,
-                    timeout=build_timeout(self.timeout),
-                    follow_redirects=False,
-                )
-                if resp.status_code in (301, 302, 303, 307, 308) and "location" in resp.headers:
-                    target = urljoin(f"{self.base_url}/", resp.headers["location"]).rstrip("/")
-                    if target and target != self.base_url:
-                        log.info("Discovered Tautulli HTTP root: %s -> %s", self.base_url, target)
-                        self.base_url = target
-                        return True
-            except Exception as exc:
-                log.debug("HTTP root discovery for Tautulli failed: %s", redact_secrets(str(exc)))
+    def _is_root_discovery_negatively_cached(self, base_url: str) -> bool:
+        failed_at = self._failed_root_lookups.get(base_url)
+        if failed_at is None:
             return False
+        if time.monotonic() - failed_at < self._root_discovery_negative_ttl:
+            return True
+        self._failed_root_lookups.pop(base_url, None)
+        return False
+
+    def _record_failed_root_discovery(self, base_url: str) -> None:
+        now = time.monotonic()
+        self._failed_root_lookups[base_url] = now
+        if len(self._failed_root_lookups) > _MAX_FAILED_ROOT_LOOKUPS:
+            expired = [
+                key
+                for key, ts in self._failed_root_lookups.items()
+                if now - ts >= self._root_discovery_negative_ttl
+            ]
+            for key in expired:
+                self._failed_root_lookups.pop(key, None)
+            if len(self._failed_root_lookups) > _MAX_FAILED_ROOT_LOOKUPS:
+                oldest = min(self._failed_root_lookups, key=self._failed_root_lookups.__getitem__)
+                self._failed_root_lookups.pop(oldest, None)
+
+    async def _discover_http_root_locked(self, failed_base_url: str | None = None) -> str | None:
+        try:
+            base = self._require().rstrip("/")
+        except (NotConfigured, ServiceMaintenanceError):
+            return None
+
+        normalized_failed = failed_base_url.rstrip("/") if failed_base_url is not None else None
+        if normalized_failed is not None and base != normalized_failed:
+            return base
+
+        if self._is_root_discovery_negatively_cached(base):
+            return None
+
+        try:
+            resp = await self._send("GET", base, follow_redirects=False)
+        except (CircuitBreakerOpenError, ServiceMaintenanceError) as exc:
+            log.debug(
+                "HTTP root discovery for Tautulli skipped: %s",
+                redact_secrets(str(exc)),
+            )
+            return None
+        except (httpx.HTTPError, IntegrationError) as exc:
+            log.debug(
+                "HTTP root discovery for Tautulli failed: %s",
+                redact_secrets(str(exc)),
+            )
+            self._record_failed_root_discovery(base)
+            return None
+
+        if resp.status_code in (301, 302, 303, 307, 308) and "location" in resp.headers:
+            raw_location = resp.headers["location"]
+            candidate, reason = _validate_root_redirect(base, raw_location)
+            if candidate:
+                return candidate
+            log.warning(
+                "Rejected Tautulli HTTP root redirect from %s to %s (%s)",
+                redact_secrets(base),
+                redact_secrets(raw_location),
+                reason,
+            )
+
+        self._record_failed_root_discovery(base)
+        return None
+
+    async def _try_discover_http_root(self, failed_base_url: str | None = None) -> str | None:
+        """Probe the configured base URL for a same-origin HTTP root redirect.
+
+        Returns a validated candidate base URL without mutating ``self.base_url``
+        so callers can verify ``/api/v2`` before committing the new root.
+        """
+        async with self._root_lock:
+            return await self._discover_http_root_locked(failed_base_url)
+
+    async def _retry_command_after_root_discovery(
+        self,
+        failed_base_url: str | None,
+        query_params: dict[str, Any],
+        original_exc: IntegrationError,
+    ) -> Any:
+        async with self._root_lock:
+            current_base = self.base_url.rstrip("/") if self.base_url else None
+            if not current_base:
+                raise original_exc
+
+            normalized_failed = failed_base_url.rstrip("/") if failed_base_url is not None else None
+            if normalized_failed is not None and current_base != normalized_failed:
+                already_updated = True
+                candidate = current_base
+            else:
+                already_updated = False
+                candidate = await self._discover_http_root_locked(normalized_failed)
+                if not candidate:
+                    raise original_exc
+
+            if not already_updated:
+                try:
+                    payload = await self.get(
+                        "/api/v2",
+                        params=query_params,
+                        base_url=candidate,
+                    )
+                except (ServiceMaintenanceError, CircuitBreakerOpenError):
+                    raise
+                except IntegrationError as verify_exc:
+                    self._record_failed_root_discovery(current_base)
+                    log.warning(
+                        "Rejected Tautulli HTTP root candidate %s after /api/v2 verification failed: %s",
+                        redact_secrets(candidate),
+                        redact_secrets(str(verify_exc)),
+                    )
+                    raise original_exc from verify_exc
+
+                if not (isinstance(payload, dict) and isinstance(payload.get("response"), dict)):
+                    self._record_failed_root_discovery(current_base)
+                    log.warning(
+                        "Rejected Tautulli HTTP root candidate %s: /api/v2 did not return a Tautulli response",
+                        redact_secrets(candidate),
+                    )
+                    raise original_exc
+
+                log.info(
+                    "Discovered Tautulli HTTP root: %s -> %s",
+                    redact_secrets(current_base),
+                    redact_secrets(candidate),
+                )
+                self.base_url = candidate
+                self._failed_root_lookups.pop(candidate, None)
+                return payload
+
+        return await self.get("/api/v2", params=query_params)
 
     async def command(self, cmd: str, **params: Any) -> Any:
         """Call a Tautulli API v2 command and unwrap its envelope."""
+        query_params = {"apikey": self.api_key, "cmd": cmd, **params}
         failed_base_url = self.base_url
         try:
-            payload = await self.get(
-                "/api/v2",
-                params={"apikey": self.api_key, "cmd": cmd, **params},
-            )
+            payload = await self.get("/api/v2", params=query_params)
         except IntegrationError as exc:
-            if exc.status_code == 404 and await self._try_discover_http_root(failed_base_url):
-                payload = await self.get(
-                    "/api/v2",
-                    params={"apikey": self.api_key, "cmd": cmd, **params},
+            if exc.status_code == 404:
+                payload = await self._retry_command_after_root_discovery(
+                    failed_base_url, query_params, exc
                 )
             else:
                 raise
