@@ -658,6 +658,19 @@ export function reconcileAttachedStream(
   };
 }
 
+export function resolveQuickAskStream(
+  wantsStream: boolean,
+  activeSession: PlaybackSession | null,
+): PlaybackSession | null | undefined {
+  return wantsStream ? (activeSession ?? undefined) : null;
+}
+
+export function resolveStatusCardAskStream(
+  stream?: PlaybackSession | null,
+): PlaybackSession | null {
+  return stream ?? null;
+}
+
 const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean }) {
   const { t, i18n } = useTranslation();
   const { user, refresh } = useAuth();
@@ -2475,14 +2488,22 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const handleAttachImageClick = useCallback(() => {
     fileInputRef.current?.click();
   }, []);
+  const handleDetachStream = useCallback(() => {
+    externalStreamHandoffRef.current = false;
+    userDetachedRef.current = true;
+    attachedStreamRef.current = null;
+    setAttachedStream(null);
+  }, []);
   const handleToggleStream = useCallback(() => {
     if (attachedStreamRef.current) {
       externalStreamHandoffRef.current = false;
       userDetachedRef.current = true;
+      attachedStreamRef.current = null;
       setAttachedStream(null);
     } else if (activeSessionRef.current) {
       externalStreamHandoffRef.current = false;
       userDetachedRef.current = false;
+      attachedStreamRef.current = activeSessionRef.current;
       setAttachedStream(activeSessionRef.current);
     }
   }, []);
@@ -2715,12 +2736,14 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                       downloads={activeDownloads}
                       lang={lang}
                       onAsk={(prompt, stream) => {
-                        if (stream) {
+                        const streamOverride = resolveStatusCardAskStream(stream);
+                        if (streamOverride) {
                           externalStreamHandoffRef.current = false;
                           userDetachedRef.current = false;
-                          setAttachedStream(stream);
+                          attachedStreamRef.current = streamOverride;
+                          setAttachedStream(streamOverride);
                         }
-                        void send(prompt, stream ?? undefined);
+                        void send(prompt, streamOverride);
                       }}
                     />
                   ) : (
@@ -2865,23 +2888,61 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                     onDismissError={handleDismissImageError}
                     lang={lang}
                   />
-                  <ChatComposer
-                    ref={landingComposerRef}
-                    variant="landing"
-                    hasPendingImage={Boolean(pendingImage)}
-                    onAttachImageClick={handleAttachImageClick}
-                    onPaste={handlePaste}
-                    onSubmit={handleComposerSubmit}
-                    onBlur={handleLandingBlur}
-                    lang={lang}
-                  />
+                  <div className="flex flex-col gap-2">
+                    {attachedStream && (
+                      <div className="flex items-center justify-between gap-2 px-2 text-footnote text-label-3 animate-fade-in">
+                        <p className="flex min-w-0 items-center gap-1.5">
+                          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
+                          <span className="min-w-0 truncate">
+                            {t("now.askingAbout")}{" "}
+                            <span className="font-medium text-label">
+                              {attachedStream.title?.trim() || t("chat.attachedStream.defaultTitle")}
+                            </span>
+                          </span>
+                        </p>
+                        <button
+                          type="button"
+                          onClick={handleDetachStream}
+                          aria-label={`${t("chat.attachedStream.detach")}: ${attachedStream.title?.trim() || t("chat.attachedStream.defaultTitle")}`}
+                          className="group -my-2 -mr-1 inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-end px-1 text-caption1 font-medium text-label-2 transition-[transform,color] active:scale-95"
+                        >
+                          <span className="inline-flex items-center gap-1 rounded-full bg-surface-2 px-2.5 py-1 ring-1 ring-inset ring-sep transition-colors group-hover:bg-surface-3 group-hover:text-label">
+                            <XIcon className="h-3 w-3 shrink-0" />
+                            <span>{t("chat.attachedStream.detach")}</span>
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                    <ChatComposer
+                      ref={landingComposerRef}
+                      variant="landing"
+                      hasPendingImage={Boolean(pendingImage)}
+                      attachedStream={attachedStream}
+                      activeSession={activeSession}
+                      onToggleStream={handleToggleStream}
+                      onAttachImageClick={handleAttachImageClick}
+                      onPaste={handlePaste}
+                      onSubmit={handleComposerSubmit}
+                      onBlur={handleLandingBlur}
+                      lang={lang}
+                    />
+                  </div>
 
                   <div className="flex flex-wrap items-center justify-center gap-2 sm:justify-start sm:gap-2.5">
                     {quickAsks.map(({ key, label, prompt, stream }) => (
                       <button
                         key={key}
                         type="button"
-                        onClick={() => void send(prompt, stream ? (activeSession ?? undefined) : undefined)}
+                        onClick={() => {
+                          const streamOverride = resolveQuickAskStream(stream, activeSession);
+                          if (streamOverride) {
+                            externalStreamHandoffRef.current = false;
+                            userDetachedRef.current = false;
+                            attachedStreamRef.current = streamOverride;
+                            setAttachedStream(streamOverride);
+                          }
+                          void send(prompt, streamOverride);
+                        }}
                         className="min-h-[44px] min-w-[44px] whitespace-nowrap rounded-full bg-surface-2 px-3.5 py-2 text-footnote font-medium text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.12),inset_0_0_0_1px_rgb(255_255_255/0.08)] transition-[transform,background-color] duration-500 ease-spring hover:bg-surface-3 active:scale-95 sm:px-4 sm:py-2.5 sm:text-subhead"
                       >
                         {label}
@@ -3186,7 +3247,7 @@ export const ChatComposer = memo(
               : "bg-surface-composer/[0.94] p-1.5"
           }`}
         >
-          {!isLanding && (attachedStream || activeSession) && (
+          {(attachedStream || activeSession) && (
             <button
               type="button"
               onClick={onToggleStream}
@@ -3202,10 +3263,12 @@ export const ChatComposer = memo(
                   : t("chat.attachedStream.attachActive")
               }
               className={`relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-colors duration-300 active:scale-90 ${
-                attachedStream ? "bg-warning/[0.14] text-warning" : "text-label-3 active:bg-fill-2"
+                attachedStream
+                  ? "bg-warning/[0.14] text-warning hover:bg-warning/[0.2]"
+                  : "text-label-3 hover:text-label active:bg-fill-2"
               }`}
             >
-              <FilmIcon className="h-[19px] w-[19px]" />
+              <FilmIcon className={iconSizeClass} />
               {attachedStream && (
                 <span className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-warning ring-2 ring-surface-solid" />
               )}
