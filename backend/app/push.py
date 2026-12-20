@@ -44,14 +44,22 @@ from sqlmodel import Session, col, select
 from app.config import settings
 from app.db import engine
 from app.integrations.base import (
+    CircuitBreakerOpenError,
     ServiceMaintenanceError,
     build_timeout,
     get_http_client,
     is_service_in_maintenance,
 )
 from app.models import PushSubscription, ReadyWatch, RequestAudit, Role, User, ensure_utc, utcnow
+from app.resilience import AdaptiveBackoff, OutageTracker
 
 log = logging.getLogger(__name__)
+
+READY_POLL_MAX_BACKOFF_SECONDS = 600
+_READY_INDEX_OUTAGE_KEY = "ready_library_index"
+_READY_LOOP_OUTAGE_KEY = "ready_poll_loop"
+_ready_outages = OutageTracker()
+_last_ready_check_degraded: bool = False
 
 KEY_FILE = "vapid_private_key.pem"
 RECORD_SIZE = 4096
@@ -842,6 +850,9 @@ async def check_ready_once() -> int:
     already is — so switching notifications on never replays old requests.
     Returns how many notifications went out.
     """
+    global _last_ready_check_degraded
+    _last_ready_check_degraded = False
+
     # Imported here: the requests router imports half the app, and this
     # module is imported by some of that half.
     from app.integrations.omnisub import omnisub
@@ -905,9 +916,28 @@ async def check_ready_once() -> int:
     # Phase 2: external I/O (zero open SQLite sessions).
     try:
         index = await build_availability_index()
-    except Exception as exc:  # noqa: BLE001 - try again next round
-        log.info("Ready watcher: library index unavailable (%s)", exc)
+    except ServiceMaintenanceError:
+        log.debug("Ready watcher: library index skipped (maintenance mode)")
         return 0
+    except CircuitBreakerOpenError as exc:
+        _last_ready_check_degraded = True
+        log.debug("Ready watcher: library index skipped (circuit breaker open): %s", exc)
+        return 0
+    except Exception as exc:  # noqa: BLE001 - try again next round
+        _last_ready_check_degraded = True
+        _ready_outages.record_failure(
+            _READY_INDEX_OUTAGE_KEY,
+            log,
+            "Ready watcher: library index unavailable (%s)",
+            exc,
+            repeat_message="Ready watcher: library index still unavailable (%s)",
+        )
+        return 0
+    _ready_outages.record_recovery(
+        _READY_INDEX_OUTAGE_KEY,
+        log,
+        "Ready watcher: library index recovered",
+    )
 
     parsed_meta: dict[int, tuple[int | None, int | None, int | None, int | None]] = {
         a.id: _parse_audit_detail(a.detail)
@@ -954,6 +984,12 @@ async def check_ready_once() -> int:
                     tvdb_id=tvdb_id,
                 )
                 return audit, bool(avail)
+            except ServiceMaintenanceError:
+                log.debug("Ready watcher: skipped %r (maintenance mode)", audit.title)
+                return audit, None
+            except CircuitBreakerOpenError as exc:
+                log.debug("Ready watcher: skipped %r (circuit breaker open): %s", audit.title, exc)
+                return audit, None
             except Exception as exc:  # noqa: BLE001
                 log.info("Ready watcher: could not check %r: %s", audit.title, exc)
                 return audit, None
@@ -1146,11 +1182,34 @@ async def check_ready_once() -> int:
 
 async def ready_poll_loop() -> None:
     """Background watcher. Idle (one query per interval) until someone subscribes."""
+    backoff = AdaptiveBackoff(
+        base_seconds=max(60, settings.push_ready_poll_interval),
+        max_seconds=READY_POLL_MAX_BACKOFF_SECONDS,
+    )
     while True:
-        await asyncio.sleep(max(60, settings.push_ready_poll_interval))
+        base_interval = max(60, settings.push_ready_poll_interval)
+        await asyncio.sleep(backoff.current_delay(base_seconds=base_interval))
         try:
             await check_ready_once()
         except asyncio.CancelledError:
             raise
-        except Exception:  # a bad round must not end the loop
-            log.exception("Ready-notification poll failed")
+        except Exception as exc:  # a bad round must not end the loop
+            _ready_outages.record_failure(
+                _READY_LOOP_OUTAGE_KEY,
+                log,
+                "Ready-notification poll failed: %s",
+                exc,
+                repeat_message="Ready-notification poll still failing: %s",
+            )
+            backoff.record_failure(base_seconds=base_interval)
+            continue
+
+        _ready_outages.record_recovery(
+            _READY_LOOP_OUTAGE_KEY,
+            log,
+            "Ready-notification poll recovered",
+        )
+        if _last_ready_check_degraded:
+            backoff.record_failure(base_seconds=base_interval)
+        else:
+            backoff.reset()

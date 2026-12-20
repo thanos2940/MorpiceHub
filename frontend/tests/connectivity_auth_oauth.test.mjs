@@ -456,3 +456,229 @@ test("cold-start offline guard uses hasSignedInHint to hold authenticated routes
   assert.match(authSrc, /if\s*\(!userRef\.current\s*&&\s*hasSignedInHint\(\)\)/);
   assert.match(appSrc, /shouldHoldOfflineSession\(user,\s*offline,\s*location\.pathname\)/);
 });
+
+test("rawRequest and claimLogin reject with RequestTimeoutError on internal timeout without emitting offline or reconnect events", async () => {
+  const {
+    api,
+    NetworkError,
+    RequestAbortedError,
+    RequestTimeoutError,
+    subscribeApiTransport,
+    clearApiCache,
+  } = apiMod;
+  clearApiCache();
+
+  const events = [];
+  const unsubscribe = subscribeApiTransport((e) => events.push(e));
+  const originalFetch = globalThis.fetch;
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+
+  const scheduledTimers = [];
+  const clearedTimers = [];
+  let nextTimerId = 900;
+
+  try {
+    globalThis.setTimeout = (fn, ms) => {
+      const id = nextTimerId++;
+      scheduledTimers.push({ id, fn, ms });
+      return id;
+    };
+    globalThis.clearTimeout = (id) => {
+      clearedTimers.push(id);
+    };
+    globalThis.fetch = (_url, init) =>
+      new Promise((_resolve, reject) => {
+        const signal = init?.signal;
+        const onAbort = () => {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        };
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+
+    // 1. rawRequest timeout rejects with RequestTimeoutError and emits no offline/reconnect event.
+    const rawPromise = api.searchMedia("Dune");
+    assert.equal(scheduledTimers.length, 1);
+    scheduledTimers[0].fn();
+
+    await assert.rejects(
+      () => rawPromise,
+      (err) => {
+        assert.ok(err instanceof RequestTimeoutError, "rawRequest timeout must throw RequestTimeoutError");
+        assert.equal(err instanceof NetworkError, false);
+        assert.equal(err instanceof RequestAbortedError, false);
+        return true;
+      },
+    );
+    assert.deepEqual(events, [], "rawRequest timeout must not emit offline or reconnect");
+    assert.ok(clearedTimers.includes(scheduledTimers[0].id));
+
+    // 2. claimLogin timeout rejects with RequestTimeoutError and emits no offline/reconnect event.
+    const claimPromise = api.claimLogin();
+    assert.equal(scheduledTimers.length, 2);
+    scheduledTimers[1].fn();
+
+    await assert.rejects(
+      () => claimPromise,
+      (err) => {
+        assert.ok(err instanceof RequestTimeoutError, "claimLogin timeout must throw RequestTimeoutError");
+        assert.equal(err instanceof NetworkError, false);
+        assert.equal(err instanceof RequestAbortedError, false);
+        return true;
+      },
+    );
+    assert.deepEqual(events, [], "claimLogin timeout must not emit offline or reconnect");
+    assert.ok(clearedTimers.includes(scheduledTimers[1].id));
+
+    // 3. Subsequent healthy api.me() succeeds with online only — no reconnect burst since offline was never set.
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          id: 1,
+          username: "alice",
+          email: null,
+          avatar_url: null,
+          role: "user",
+          locale: "en",
+          can_request: true,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    const me = await api.me();
+    assert.equal(me.username, "alice");
+    assert.deepEqual(events, [{ type: "online" }]);
+    assert.equal(
+      events.some((e) => e.type === "offline" || e.type === "reconnect"),
+      false,
+      "single timeout followed by healthy api.me() must not trigger offline or reconnect fan-out",
+    );
+  } finally {
+    unsubscribe();
+    globalThis.fetch = originalFetch;
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+    clearApiCache();
+  }
+});
+
+test("AuthProvider and localized error resolvers classify RequestTimeoutError as slow-response/temporary failure instead of offline", async () => {
+  const { RequestTimeoutError, NetworkError } = apiMod;
+  const { isUnavailableLoginError, classifyLoginError } = loginMod;
+  const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
+  const adminLocMod = await server.ssrLoadModule("./src/utils/adminLocalization.ts");
+  const requestsMod = await server.ssrLoadModule("./src/pages/Requests.tsx");
+
+  const tEn = i18nMod.default.getFixedT("en");
+  const tEl = i18nMod.default.getFixedT("el");
+
+  // 1. AuthProvider explicitly handles RequestTimeoutError without flipping offline or signing out.
+  const authSrc = fs.readFileSync("./src/auth.tsx", "utf-8");
+  assert.match(authSrc, /else\s+if\s*\(error\s+instanceof\s+RequestTimeoutError\)/);
+
+  // 2. Admin error resolver maps RequestTimeoutError to common.requestTimeout, not common.offline.
+  const adminEn = adminLocMod.resolveAdminError(
+    new RequestTimeoutError(),
+    tEn,
+    tEn("admin.loadError"),
+  );
+  assert.equal(adminEn.message, tEn("common.requestTimeout"));
+  assert.notEqual(adminEn.message, tEn("common.offline"));
+  assert.equal(adminEn.diagnostic, undefined);
+
+  const adminEl = adminLocMod.resolveAdminError(
+    new RequestTimeoutError(),
+    tEl,
+    tEl("admin.loadError"),
+  );
+  assert.equal(adminEl.message, tEl("common.requestTimeout"));
+  assert.notEqual(adminEl.message, tEl("common.offline"));
+
+  // 3. Requests mutation error resolver maps RequestTimeoutError to common.requestTimeout.
+  const reqEn = requestsMod.resolveRequestMutationError(
+    new RequestTimeoutError(),
+    tEn,
+    tEn("requests.failedToCancel"),
+  );
+  assert.deepEqual(reqEn, {
+    message: tEn("common.requestTimeout"),
+    diagnostic: { detail: tEn("common.requestTimeout") },
+  });
+  assert.notEqual(reqEn.message, tEn("common.offline"));
+
+  const reqEl = requestsMod.resolveRequestMutationError(
+    new RequestTimeoutError(),
+    tEl,
+    tEl("requests.failedToCancel"),
+  );
+  assert.deepEqual(reqEl, {
+    message: tEl("common.requestTimeout"),
+    diagnostic: { detail: tEl("common.requestTimeout") },
+  });
+
+  // 4. Login classifies RequestTimeoutError as temporary unavailability (same as 5xx/NetworkError).
+  assert.equal(isUnavailableLoginError(new RequestTimeoutError()), true);
+  assert.equal(classifyLoginError(new RequestTimeoutError()), "unavailable");
+  assert.equal(isUnavailableLoginError(new NetworkError()), true);
+
+  // 5. ChatWidgets maps RequestTimeoutError to common.requestTimeout before NetworkError.
+  const chatWidgetsSrc = fs.readFileSync("./src/components/ChatWidgets.tsx", "utf-8");
+  assert.match(
+    chatWidgetsSrc,
+    /else\s+if\s*\(err\s+instanceof\s+RequestTimeoutError\)\s*\{\s*msg\s*=\s*t\("common\.requestTimeout"\);/,
+  );
+});
+
+test("Login.tsx separates callback waiting copy, cancel reset, and HTTP 400 retry transitions", async () => {
+  const {
+    isAuthCallbackPath,
+    getWaitingMessageKey,
+    classifyBadRequestPhase,
+  } = loginMod;
+
+  // Callback route matching works at root and under subpath deployments.
+  assert.equal(isAuthCallbackPath("/auth/callback"), true);
+  assert.equal(isAuthCallbackPath("/hub/auth/callback"), true);
+  assert.equal(isAuthCallbackPath("/login"), false);
+  assert.equal(isAuthCallbackPath("/"), false);
+
+  // Waiting copy shows same-tab callback text on callback or while startLogin is pending (authUrl === null).
+  assert.equal(getWaitingMessageKey(true, null), "login.completingCallback");
+  assert.equal(getWaitingMessageKey(true, "https://app.plex.tv/auth"), "login.completingCallback");
+  assert.equal(getWaitingMessageKey(false, null), "login.completingCallback");
+  // Separate-window copy renders only when not in callback mode and a Plex popup URL exists.
+  assert.equal(getWaitingMessageKey(false, "https://app.plex.tv/auth"), "login.openedTab");
+
+  // HTTP 400 maps to handoff only on initial callback claim, and to failed on retries.
+  assert.equal(classifyBadRequestPhase(true), "handoff");
+  assert.equal(classifyBadRequestPhase(false), "failed");
+
+  // Source wiring checks for state reset, URL replacement, and Cancel label.
+  const loginSrc = fs.readFileSync("./src/pages/Login.tsx", "utf-8");
+  assert.doesNotMatch(loginSrc, /window\.location\.pathname\.endsWith\("\/auth\/callback"\)/);
+  assert.match(loginSrc, /useState\(\(\)\s*=>\s*\n?\s*isAuthCallbackPath\(location\.pathname\)/);
+  assert.match(loginSrc, /navigate\("\/login",\s*\{\s*replace:\s*true\s*\}\)/);
+  assert.match(loginSrc, /startPolling\(true\)/);
+  assert.match(loginSrc, /startPolling\(false\)/);
+  assert.match(loginSrc, /setPhase\(classifyBadRequestPhase\(allowHandoff\)\)/);
+  assert.match(loginSrc, /t\(getWaitingMessageKey\(onCallback,\s*authUrl\)\)/);
+  assert.match(loginSrc, /t\("login\.cancel"\)/);
+
+  // Translations define completingCallback and cancel in both EN and EL while keeping retry for SessionExpiredBanner.
+  const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
+  const resources = i18nMod.default.options.resources;
+  for (const lang of ["en", "el"]) {
+    const login = resources[lang].translation.login;
+    assert.equal(typeof login.completingCallback, "string");
+    assert.ok(login.completingCallback.length > 0);
+    assert.equal(typeof login.cancel, "string");
+    assert.ok(login.cancel.length > 0);
+    assert.equal(typeof login.retry, "string");
+    assert.ok(login.retry.length > 0);
+  }
+});
