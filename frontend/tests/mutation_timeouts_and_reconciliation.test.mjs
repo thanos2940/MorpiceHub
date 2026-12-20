@@ -368,11 +368,11 @@ describe("mutation timeout budgets, RequestTimeoutError, and confirmation reconc
     const tEl = i18n.getFixedT("el");
     assert.deepEqual(
       adminLocMod.resolveAdminError(new apiMod.RequestTimeoutError(75_000), tEn, "fallback"),
-      { message: tEn("common.timeout") },
+      { message: tEn("common.requestTimeout") },
     );
     assert.deepEqual(
       adminLocMod.resolveAdminError(new apiMod.RequestTimeoutError(75_000), tEl, "fallback"),
-      { message: tEl("common.timeout") },
+      { message: tEl("common.requestTimeout") },
     );
   });
 });

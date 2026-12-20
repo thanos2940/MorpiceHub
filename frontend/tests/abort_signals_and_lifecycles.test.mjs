@@ -353,7 +353,7 @@ describe("api.ts AbortSignal composition and error classification", () => {
     globalThis.fetch = harness.fetchMock;
 
     const transportEvents = [];
-    const unsubscribe = apiMod.subscribeApiTransport((ev) => transportEvents.push(ev));
+    const unsubscribe = apiMod.subscribeApiTransport((event) => transportEvents.push(event));
 
     const scheduledTimers = [];
     const clearedTimers = [];
@@ -392,14 +392,15 @@ describe("api.ts AbortSignal composition and error classification", () => {
           );
           assert.equal(err instanceof apiMod.NetworkError, false);
           assert.equal(err instanceof apiMod.RequestAbortedError, false);
+          assert.equal(apiMod.isAbortError(err), false);
           return true;
         },
       );
 
-      assert.equal(
-        transportEvents.some((e) => e.type === "offline"),
-        false,
-        "client-side timeout must NOT emit an offline transport event",
+      assert.deepEqual(
+        transportEvents,
+        [],
+        "timeout abort must not emit offline or reconnect transport events",
       );
       assert.equal(controller.signal.aborted, false);
       assert.equal(harness.calls[0].signal.aborted, true);

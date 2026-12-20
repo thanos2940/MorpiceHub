@@ -9,8 +9,20 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlmodel import Session
 
-from app.agent.handlers import ToolContext, _confirm_note, check_subtitles, get_server_load
-from app.agent.prompt import _ADMIN_SECTION, _BASE, build_system_instruction
+from app.agent.handlers import (
+    ToolContext,
+    _confirm_note,
+    check_media,
+    check_subtitles,
+    get_download_status,
+    get_server_load,
+)
+from app.agent.prompt import (
+    _ADMIN_SECTION,
+    _BASE,
+    build_shared_prompt_prefix,
+    build_system_instruction,
+)
 from app.agent.tools import (
     ADMIN_TOOL_DECLARATIONS,
     ADMIN_WRITE_TOOLS,
@@ -19,9 +31,9 @@ from app.agent.tools import (
     VIEWER_WRITE_TOOLS,
     WRITE_TOOLS,
     get_tools_for_user,
+    tool_names,
 )
 from app.config import settings
-from app.guides import guide_index_for_prompt
 from app.integrations.arr import radarr, sonarr
 from app.integrations.maintainerr import maintainerr
 from app.integrations.omnisub import omnisub
@@ -156,16 +168,13 @@ def test_tool_counts_names_and_role_gating_preserved(monkeypatch):
 
 
 @pytest.mark.parametrize("locale", ["el", "en"])
-def test_viewer_prompt_prefix_identical_across_users(locale: str):
+def test_viewer_prompt_prefix_identical_across_users(monkeypatch, locale: str):
+    _configure_all_integrations(monkeypatch)
     u1 = User(username="nikos", role=Role.USER, locale=locale, can_request=True)
     u2 = User(username="maria_long_name", role=Role.USER, locale=locale, can_request=True)
     u3 = User(username="restricted_user", role=Role.USER, locale=locale, can_request=False)
 
-    expected_prefix = _BASE.format(
-        app_name=settings.app_name,
-        owner_name=settings.owner_display_name,
-        guide_index=guide_index_for_prompt(locale),
-    )
+    expected_prefix = build_shared_prompt_prefix(locale, tool_names(u1))
 
     p1 = build_system_instruction(u1)
     p2 = build_system_instruction(u2)
@@ -182,34 +191,38 @@ def test_viewer_prompt_prefix_identical_across_users(locale: str):
     assert "nikos" in tail1 and "nikos" not in expected_prefix
     assert "maria_long_name" in tail2 and "maria_long_name" not in expected_prefix
     assert "restricted_user" in tail3
+    assert "Watchlist-Only Requests & Limits Policy" in tail1
+    assert "Watchlist-Only Requests & Limits Policy" in tail2
+    assert "Watchlist-Only Requests & Limits Policy" not in tail3
+    assert "request_media" not in p3
+    assert "download_media" not in p3
     assert "disabled" not in tail1.lower()
     assert "disabled" in tail3.lower()
 
 
 @pytest.mark.parametrize("locale", ["el", "en"])
-def test_admin_prompt_prefix_identical_across_users(locale: str):
+def test_admin_prompt_prefix_identical_across_users(monkeypatch, locale: str):
+    _configure_all_integrations(monkeypatch)
     a1 = User(username="thanos", role=Role.ADMIN, locale=locale)
     a2 = User(username="co_owner", role=Role.ADMIN, locale=locale)
-
-    expected_prefix = (
-        _BASE.format(
-            app_name=settings.app_name,
-            owner_name=settings.owner_display_name,
-            guide_index=guide_index_for_prompt(locale),
-        )
-        + _ADMIN_SECTION
-    )
 
     p1 = build_system_instruction(a1)
     p2 = build_system_instruction(a2)
 
-    assert p1.startswith(expected_prefix)
-    assert p2.startswith(expected_prefix)
-    assert p1[: len(expected_prefix)] == p2[: len(expected_prefix)]
-    assert "thanos" not in expected_prefix
-    assert "co_owner" not in expected_prefix
-    assert "thanos" in p1[len(expected_prefix) :]
-    assert "co_owner" in p2[len(expected_prefix) :]
+    shared_prefix = build_shared_prompt_prefix(locale, tool_names(a1))
+    assert p1.startswith(shared_prefix)
+    assert p2.startswith(shared_prefix)
+
+    marker = "\n## Current User\n"
+    head1, tail1 = p1.split(marker, 1)
+    head2, tail2 = p2.split(marker, 1)
+    assert head1 == head2
+    assert "Owner & Server Administration" in head1
+    assert _ADMIN_SECTION.strip() in head1
+    assert "thanos" not in head1
+    assert "co_owner" not in head2
+    assert "thanos" in tail1
+    assert "co_owner" in tail2
 
 
 def test_tool_serialization_deterministic_for_identical_profiles(monkeypatch):
@@ -383,7 +396,8 @@ def test_shared_parameter_schemas_unchanged():
 
 
 @pytest.mark.parametrize("locale", ["el", "en"])
-def test_all_required_behavioral_rules_present_in_prompt(locale: str):
+def test_all_required_behavioral_rules_present_in_prompt(monkeypatch, locale: str):
+    _configure_all_integrations(monkeypatch)
     viewer = User(username="nikos", role=Role.USER, locale=locale)
     prompt = build_system_instruction(viewer)
     lower = prompt.lower()
@@ -436,7 +450,8 @@ def test_all_required_behavioral_rules_present_in_prompt(locale: str):
     assert "[Title](/guides/<id>)" in prompt
 
 
-def test_admin_section_rules_present_for_admin_only():
+def test_admin_section_rules_present_for_admin_only(monkeypatch):
+    _configure_all_integrations(monkeypatch)
     viewer = User(username="nikos", role=Role.USER, locale="el")
     admin = User(username="thanos", role=Role.ADMIN, locale="el")
 
@@ -447,6 +462,196 @@ def test_admin_section_rules_present_for_admin_only():
     assert "Owner & Server Administration" in admin_prompt
     for tool in ADMIN_TOOL_DECLARATIONS:
         assert tool["name"] in admin_prompt
+
+
+# ---------------------------------------------------------------------------
+# 4b. Modular active-tool prompt omission & handler chip guards
+# ---------------------------------------------------------------------------
+
+
+def _unconfigure_optional_integrations(monkeypatch) -> None:
+    monkeypatch.setattr(omnisub, "base_url", "")
+    monkeypatch.setattr(omnisub, "api_key", "")
+    monkeypatch.setattr(maintainerr, "base_url", "")
+    monkeypatch.setattr(plex, "base_url", "")
+    monkeypatch.setattr(plex, "token", "")
+    monkeypatch.setattr(pulsarr, "base_url", "")
+    monkeypatch.setattr(pulsarr, "api_key", "")
+    monkeypatch.setattr(qbittorrent, "base_url", "")
+    monkeypatch.setattr(radarr, "base_url", "")
+    monkeypatch.setattr(radarr, "api_key", "")
+    monkeypatch.setattr(sonarr, "base_url", "")
+    monkeypatch.setattr(sonarr, "api_key", "")
+    monkeypatch.setattr(tautulli, "base_url", "")
+    monkeypatch.setattr(tautulli, "api_key", "")
+
+
+@pytest.mark.parametrize("locale", ["el", "en"])
+def test_unconfigured_integrations_omit_hidden_tools_and_reduce_prompt_length(
+    monkeypatch, locale: str
+):
+    viewer = User(username="nikos", role=Role.USER, locale=locale, can_request=True)
+    restricted = User(username="nikos", role=Role.USER, locale=locale, can_request=False)
+    admin = User(username="thanos", role=Role.ADMIN, locale=locale, can_request=True)
+
+    _configure_all_integrations(monkeypatch)
+    full_viewer_prompt = build_system_instruction(viewer)
+    full_admin_prompt = build_system_instruction(admin)
+
+    _unconfigure_optional_integrations(monkeypatch)
+    minimal_viewer_prompt = build_system_instruction(viewer)
+    minimal_restricted_prompt = build_system_instruction(restricted)
+    minimal_admin_prompt = build_system_instruction(admin)
+
+    all_tool_names = {t["name"] for t in ALL_TOOL_DECLARATIONS}
+    for user, prompt in (
+        (viewer, minimal_viewer_prompt),
+        (restricted, minimal_restricted_prompt),
+        (admin, minimal_admin_prompt),
+    ):
+        active = tool_names(user)
+        hidden = all_tool_names - active
+        for hidden_name in hidden:
+            assert hidden_name not in prompt, (
+                f"Hidden tool {hidden_name!r} leaked into prompt for {user.role}/{locale}"
+            )
+
+    # Optional sections omitted: >= 2,200 chars saved; combined with can_request=False: >= 2,850 chars saved.
+    assert len(full_viewer_prompt) - len(minimal_viewer_prompt) >= 2200
+    assert len(full_viewer_prompt) - len(minimal_restricted_prompt) >= 2850
+    assert len(full_admin_prompt) - len(minimal_admin_prompt) >= 2200
+
+    # Specific optional headings must be absent when their integrations are off.
+    for heading in (
+        "## Greek Subtitles",
+        "## Playback Diagnostics & Privacy",
+        "## Downloads",
+        "## Leaving Soon / Rescue",
+    ):
+        assert heading not in minimal_viewer_prompt
+        assert heading not in minimal_admin_prompt
+
+
+def test_partial_integration_gating_never_names_hidden_tools(monkeypatch):
+    viewer = User(username="nikos", role=Role.USER, locale="en", can_request=True)
+
+    # Tautulli only (no Plex): playback logs & media tracks must not appear.
+    _unconfigure_optional_integrations(monkeypatch)
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli.test")
+    monkeypatch.setattr(tautulli, "api_key", "key")
+    tautulli_only = build_system_instruction(viewer)
+    assert "## Playback Diagnostics & Privacy" in tautulli_only
+    assert "get_my_playback" in tautulli_only
+    assert "get_server_load" in tautulli_only
+    assert "get_playback_logs" not in tautulli_only
+    assert "get_media_tracks" not in tautulli_only
+
+    # Plex only (no Tautulli): get_playback_logs & get_media_tracks appear, Tautulli tools do not.
+    _unconfigure_optional_integrations(monkeypatch)
+    monkeypatch.setattr(plex, "base_url", "http://plex.test")
+    monkeypatch.setattr(plex, "token", "token")
+    plex_only = build_system_instruction(viewer)
+    assert "## Playback Diagnostics & Privacy" in plex_only
+    assert "get_playback_logs" in plex_only
+    assert "get_media_tracks" in plex_only
+    assert "get_my_playback" not in plex_only
+    assert "get_my_playback_history" not in plex_only
+    assert "get_server_load" not in plex_only
+
+    # Watchlist requests active without Radarr/Sonarr: request_media present, download_media absent.
+    assert "## Watchlist-Only Requests & Limits Policy" in plex_only
+    assert "request_media" in plex_only
+    assert "download_media" not in plex_only
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("locale", "expected_request_label", "expected_new_label", "expected_owner_label"),
+    [
+        ("en", "Request Missing Movie", "What's new on Plex", "Notify Thanos"),
+        ("el", "Αίτημα «Missing Movie»", "Τι προστέθηκε πρόσφατα", "Ειδοποίησε τον Thanos"),
+    ],
+)
+async def test_check_media_guards_request_chip_and_hint_on_can_request(
+    db: Session,
+    monkeypatch,
+    locale: str,
+    expected_request_label: str,
+    expected_new_label: str,
+    expected_owner_label: str,
+):
+    _unconfigure_optional_integrations(monkeypatch)
+    monkeypatch.setattr(settings, "owner_display_name", "Thanos")
+
+    restricted = User(id=61, username="restricted", role=Role.USER, locale=locale, can_request=False)
+    res_restricted = await check_media(ToolContext(user=restricted, session=db), "Missing Movie")
+    assert res_restricted["found"] is False
+    labels_restricted = [opt["label"] for opt in res_restricted["_options"]]
+    assert expected_request_label not in labels_restricted
+    assert expected_new_label in labels_restricted
+    assert expected_owner_label in labels_restricted
+    assert "offer to request" not in res_restricted["note"].lower()
+
+    allowed = User(id=62, username="allowed", role=Role.USER, locale=locale, can_request=True)
+    res_allowed = await check_media(ToolContext(user=allowed, session=db), "Missing Movie")
+    labels_allowed = [opt["label"] for opt in res_allowed["_options"]]
+    assert expected_request_label in labels_allowed
+    assert expected_new_label in labels_allowed
+    assert "offer to request" in res_allowed["note"].lower()
+
+    admin = User(id=63, username="admin", role=Role.ADMIN, locale=locale, can_request=False)
+    res_admin = await check_media(ToolContext(user=admin, session=db), "Missing Movie")
+    labels_admin = [opt["label"] for opt in res_admin["_options"]]
+    assert expected_request_label in labels_admin
+    assert "offer to request" in res_admin["note"].lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("locale", "expected_check_label", "expected_requests_label"),
+    [
+        ("en", "Check Dune", "My requests"),
+        ("el", "Έλεγχος «Dune»", "Τα αιτήματά μου"),
+    ],
+)
+async def test_get_download_status_guards_my_requests_chip_on_pulsarr(
+    db: Session,
+    monkeypatch,
+    locale: str,
+    expected_check_label: str,
+    expected_requests_label: str,
+):
+    _unconfigure_optional_integrations(monkeypatch)
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qbit.test")
+    monkeypatch.setattr(
+        "app.integrations.downloads.get_filtered_download_telemetry",
+        AsyncMock(
+            return_value={
+                "available": True,
+                "downloads": [],
+                "degraded": [],
+                "total_download_speed": "0 B/s",
+                "has_live_speed": True,
+            }
+        ),
+    )
+
+    user = User(id=64, username="nikos", role=Role.USER, locale=locale)
+
+    # Pulsarr unconfigured -> omit My requests chip
+    res_off = await get_download_status(ToolContext(user=user, session=db), query="Dune")
+    assert res_off["found"] is False
+    labels_off = [opt["label"] for opt in res_off["_options"]]
+    assert labels_off == [expected_check_label]
+    assert expected_requests_label not in labels_off
+
+    # Pulsarr configured -> include both Check and My requests chips
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test")
+    monkeypatch.setattr(pulsarr, "api_key", "key")
+    res_on = await get_download_status(ToolContext(user=user, session=db), query="Dune")
+    assert res_on["found"] is False
+    labels_on = [opt["label"] for opt in res_on["_options"]]
+    assert labels_on == [expected_check_label, expected_requests_label]
 
 
 # ---------------------------------------------------------------------------

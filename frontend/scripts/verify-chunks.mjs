@@ -190,23 +190,25 @@ if (!fs.existsSync(assetsDir)) {
     failures.push("Missing main entry chunk (index-*.js) in dist/assets");
   }
 
-  const requiredAsyncChunks = [
+  const lazyRouteChunks = [
     "Chat",
     "Login",
+    "Requests",
+    "Admin",
+    "Subtitles",
+    "Account",
+    "Guides",
+  ];
+
+  const requiredAsyncChunks = [
+    ...lazyRouteChunks,
     "Markdown",
     "ChatWidgets",
     "ChatConfirmationCards",
     "ChatHistorySheet",
     "ChatThreadSkeleton",
-    "Sheet",
-    "useModalDialog",
-    "Skeleton",
-    "Toast",
-    "PWAInstallPrompt",
-    "PWAInstallModal",
-    "media",
-    "statusMappers",
-    "Guides",
+    "ui-shared",
+    "media-shared",
     "DeviceFrame",
     ...guideSceneChunks,
     ...guideLocaleChunks,
@@ -237,14 +239,8 @@ if (!fs.existsSync(assetsDir)) {
       "ChatConfirmationCards",
       "ChatHistorySheet",
       "ChatThreadSkeleton",
-      "Sheet",
-      "useModalDialog",
-      "Skeleton",
-      "Toast",
-      "PWAInstallPrompt",
-      "PWAInstallModal",
-      "media",
-      "statusMappers",
+      "ui-shared",
+      "media-shared",
     ]) {
       checkNoStaticChunkEdge(`Chat chunk ${foundChunks.Chat}`, chatCode, name, foundChunks[name]);
     }
@@ -278,6 +274,50 @@ if (!fs.existsSync(assetsDir)) {
       );
     }
   }
+
+  // 3. Verify every lazy route's transitive static import closure stays at <= 6
+  // non-vendor chunks (excluding the already-loaded entry chunk) so transitions
+  // fit in a single HTTP/1.1 6-connection wave.
+  const MAX_ROUTE_NON_VENDOR_CHUNKS = 6;
+  const jsFiles = files.filter((f) => f.endsWith(".js"));
+  const staticImportsByFile = new Map();
+  const staticImportRe = /(?:from\s*|\bimport\s*)["']\.\/([^"']+\.js)["']/g;
+  for (const file of jsFiles) {
+    const code = fs.readFileSync(path.join(assetsDir, file), "utf8");
+    const deps = [];
+    let match;
+    while ((match = staticImportRe.exec(code)) !== null) {
+      deps.push(match[1]);
+    }
+    staticImportsByFile.set(file, deps);
+  }
+
+  function getStaticClosure(startFile) {
+    const visited = new Set();
+    const stack = [startFile];
+    while (stack.length > 0) {
+      const current = stack.pop();
+      if (visited.has(current)) continue;
+      visited.add(current);
+      for (const dep of staticImportsByFile.get(current) ?? []) {
+        if (!visited.has(dep)) stack.push(dep);
+      }
+    }
+    return [...visited];
+  }
+
+  for (const routeName of lazyRouteChunks) {
+    const routeFile = foundChunks[routeName];
+    if (!routeFile) continue;
+    const nonVendorClosure = getStaticClosure(routeFile).filter(
+      (f) => !/^vendor-[^.]+\.js$/.test(f) && f !== entryChunk,
+    );
+    if (nonVendorClosure.length > MAX_ROUTE_NON_VENDOR_CHUNKS) {
+      failures.push(
+        `Lazy route ${routeName} (${routeFile}) static import closure has ${nonVendorClosure.length} non-vendor chunks (max ${MAX_ROUTE_NON_VENDOR_CHUNKS}): ${nonVendorClosure.join(", ")}`,
+      );
+    }
+  }
 }
 
 if (failures.length > 0) {
@@ -289,5 +329,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  "Chunk split verification passed: Chat, Login, Markdown (<=60 kB raw), ChatWidgets, ChatConfirmationCards, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks.",
+  "Chunk split verification passed: Chat, Login, Markdown (<=60 kB raw), ChatWidgets, ChatConfirmationCards, ui-shared, media-shared, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks, and all lazy routes stay within 6 non-vendor chunks.",
 );
