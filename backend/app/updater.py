@@ -80,7 +80,11 @@ def is_newer_release(
         # Equal numeric version: only update if the tag points to a different commit.
         return bool(tag_commit and head_commit and tag_commit != head_commit)
 
-    # Non-semver tag fallback: compare commits if available, else tag string.
+    # Ignore non-semver release tags (e.g. "Public") when running a semver build.
+    if current_ver is not None and latest_ver is None:
+        return False
+
+    # Non-semver fallback when current_version itself is not semver.
     if tag_commit and head_commit:
         return tag_commit != head_commit
     return tag.lstrip("vV") != (current_version or "").lstrip("vV")
@@ -99,7 +103,7 @@ def _load_persisted_state() -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}

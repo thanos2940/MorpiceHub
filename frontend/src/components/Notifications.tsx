@@ -3,11 +3,16 @@ import { useTranslation } from "react-i18next";
 
 import { api } from "../api";
 import { useAppConfig } from "../appConfig";
+import { isIOS, isTouchDevice } from "../utils/platform";
 import { disablePush, enablePush, getPushState, syncPush, type PushState } from "../utils/push";
-import { BellIcon, ChevronRight, PhoneIcon, SendIcon, Spinner } from "./Icons";
+import { AlertIcon, BellIcon, ChevronRight, PhoneIcon, SendIcon, Spinner } from "./Icons";
 import { Switch } from "./Switch";
 
 const PROMPT_DISMISSED_KEY = "morpice_push_prompt_dismissed";
+
+export function getDeniedCopyKey(): "push.denied" | "push.deniedDesktop" {
+  return isIOS() || isTouchDevice() ? "push.denied" : "push.deniedDesktop";
+}
 
 /** Profile → Notifications: the switch, what it gets you, and a test. */
 export function NotificationSettings({
@@ -66,7 +71,7 @@ export function NotificationSettings({
     state === "needs-install"
       ? t("push.needsInstall")
       : state === "denied"
-        ? t("push.denied")
+        ? t(getDeniedCopyKey())
         : state === "unsupported"
           ? t("push.unsupported")
           : t("push.about", { owner });
@@ -149,12 +154,53 @@ export function NotifyPrompt({
   const [state, setState] = useState<PushState | null>(null);
   const [dismissed, setDismissed] = useState(readDismissed);
   const [busy, setBusy] = useState(false);
+  const [hasError, setHasError] = useState(false);
+  const [failedAttempt, setFailedAttempt] = useState(false);
+  const [deniedFromPrompt, setDeniedFromPrompt] = useState(false);
 
   useEffect(() => {
-    if (show && !dismissed) void getPushState().then(setState);
+    if (!show || dismissed) return;
+    let active = true;
+    void getPushState().then((next) => {
+      if (!active) return;
+      setState(next);
+      if (next === "on") {
+        setHasError(false);
+        setFailedAttempt(false);
+        setDeniedFromPrompt(false);
+      }
+    });
+    return () => {
+      active = false;
+    };
   }, [show, dismissed]);
 
-  if (!show || dismissed || state !== "off") return null;
+  useEffect(() => {
+    if (!show || dismissed || !deniedFromPrompt || state !== "denied") return;
+    let active = true;
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      void getPushState({ heal: true }).then((next) => {
+        if (!active) return;
+        setState(next);
+        if (next !== "denied") {
+          setDeniedFromPrompt(false);
+          setHasError(false);
+          setFailedAttempt(false);
+        }
+      });
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      active = false;
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [show, dismissed, deniedFromPrompt, state]);
+
+  const showDenied = state === "denied" && deniedFromPrompt;
+  const showPrompt = state === "off" || (hasError && state !== "on" && state !== "denied");
+
+  if (!show || dismissed || (!showPrompt && !showDenied)) return null;
 
   const dismiss = () => {
     try {
@@ -165,39 +211,87 @@ export function NotifyPrompt({
     setDismissed(true);
   };
 
+  const dismissDenied = () => {
+    setDeniedFromPrompt(false);
+  };
+
+  const handleEnable = async () => {
+    setBusy(true);
+    setHasError(false);
+    try {
+      const next = await enablePush();
+      setState(next);
+      if (next === "denied") {
+        setDeniedFromPrompt(true);
+        setFailedAttempt(false);
+      } else {
+        setDeniedFromPrompt(false);
+        setFailedAttempt(false);
+      }
+    } catch {
+      const next = await getPushState();
+      setState(next);
+      if (next === "denied") {
+        setDeniedFromPrompt(true);
+        setHasError(false);
+        setFailedAttempt(false);
+      } else {
+        setHasError(true);
+        setFailedAttempt(true);
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="mb-4 flex items-start gap-3 rounded-card bg-surface p-4 animate-fade-up">
-      <span className="icon-tile tile-orange mt-0.5">
+      <span className={`icon-tile mt-0.5 ${showDenied ? "tile-gray" : "tile-orange"}`}>
         <BellIcon className="h-[18px] w-[18px] [stroke-width:2]" />
       </span>
       <div className="min-w-0 flex-1">
-        <p className="text-body font-medium text-label">{t("push.promptTitle")}</p>
-        <p className="mt-0.5 text-subhead text-label-2">
-          {variant === "subtitles" ? t("push.promptSubsBody") : t("push.promptBody")}
-        </p>
-        <div className="mt-3 flex flex-wrap items-center gap-1">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={async () => {
-              setBusy(true);
-              try {
-                setState(await enablePush());
-              } catch {
-                setState(await getPushState());
-              } finally {
-                setBusy(false);
-              }
-            }}
-            className="btn btn-sm btn-filled"
-          >
-            {busy && <Spinner className="h-4 w-4" />}
-            <span>{t("push.enable")}</span>
-          </button>
-          <button type="button" onClick={dismiss} className="btn btn-sm btn-plain text-label-2">
-            {t("push.later")}
-          </button>
-        </div>
+        {showDenied ? (
+          <>
+            <p className="text-body font-medium text-label">{t("push.deniedTitle")}</p>
+            <p className="mt-0.5 text-subhead text-label-2" role="status" aria-live="polite">
+              {t(getDeniedCopyKey())}
+            </p>
+            <div className="mt-3 flex flex-wrap items-center gap-1">
+              <button type="button" onClick={dismissDenied} className="btn btn-sm btn-gray">
+                {t("push.dismiss")}
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <p className="text-body font-medium text-label">{t("push.promptTitle")}</p>
+            <p className="mt-0.5 text-subhead text-label-2">
+              {variant === "subtitles" ? t("push.promptSubsBody") : t("push.promptBody")}
+            </p>
+            <div role="status" aria-live="polite">
+              {hasError && (
+                <p className="mt-2 flex items-start gap-1.5 text-footnote font-medium text-danger-text">
+                  <AlertIcon className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>{t("push.failed")}</span>
+                </p>
+              )}
+            </div>
+            <div className="mt-3 flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleEnable()}
+                className="btn btn-sm btn-filled"
+              >
+                {busy && <Spinner className="h-4 w-4" />}
+                <span>{failedAttempt ? t("push.retry") : t("push.enable")}</span>
+              </button>
+              <button type="button" onClick={dismiss} className="btn btn-sm btn-plain text-label-2">
+                {t("push.later")}
+              </button>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );

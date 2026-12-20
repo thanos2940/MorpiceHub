@@ -759,10 +759,16 @@ def test_admin_endpoints_return_503_service_in_maintenance_without_warnings(
         r_reject = as_owner.post("/api/admin/approvals/req-1/reject", json={})
         r_approvals = as_owner.get("/api/admin/approvals")
 
-    for resp in (r_spec, r_libs, r_approve, r_reject, r_approvals):
+    for resp in (r_spec, r_approve, r_reject, r_approvals):
         assert resp.status_code == 503
         body = resp.json()
         assert body["error_code"] == "service_in_maintenance"
+
+    assert r_libs.status_code == 200
+    libs_body = r_libs.json()
+    assert libs_body["libraries"] == []
+    assert isinstance(libs_body["email_configured"], bool)
+    assert libs_body["libraries_error"]["error_code"] == "service_in_maintenance"
 
     assert _warnings_only(caplog.records) == []
 
@@ -779,3 +785,142 @@ def test_admin_endpoints_return_503_service_in_maintenance_without_warnings(
     assert r_bad.status_code == 502
     assert r_bad.json()["error_code"] == "approval_action_failed"
     assert len(_warnings_only(caplog.records)) == 1
+
+
+@pytest.mark.asyncio
+async def test_live_sessions_returns_maintenance_state_for_paused_tautulli(
+    as_owner: TestClient,
+    owner: User,
+    monkeypatch,
+    caplog,
+):
+    from app.agent import handlers
+    from app.services import admin_ops
+
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli.test:8181")
+    monkeypatch.setattr(tautulli, "api_key", "tautulli-key")
+    set_service_maintenance("tautulli", True)
+
+    fail_mock = AsyncMock(side_effect=AssertionError("should not call paused Tautulli"))
+    monkeypatch.setattr(tautulli, "get_activity", fail_mock)
+    monkeypatch.setattr(tautulli, "get_server_load", fail_mock)
+
+    with caplog.at_level(logging.WARNING):
+        res = await admin_ops.get_live_sessions()
+        resp = as_owner.get("/api/admin/sessions")
+        ctx = handlers.ToolContext(user=owner)
+        agent_res = await handlers.admin_get_live_sessions(ctx)
+
+    expected = {
+        "available": False,
+        "maintenance": True,
+        "sessions": [],
+        "server_load": None,
+    }
+    assert res == expected
+    assert resp.status_code == 200
+    assert resp.json() == expected
+    assert agent_res == expected
+    assert "error" not in agent_res
+    assert _warnings_only(caplog.records) == []
+
+    # Race condition: Tautulli enters maintenance mid-flight and raises ServiceMaintenanceError.
+    set_service_maintenance("tautulli", False)
+    monkeypatch.setattr(
+        tautulli,
+        "get_activity",
+        AsyncMock(side_effect=ServiceMaintenanceError("tautulli")),
+    )
+    monkeypatch.setattr(tautulli, "get_server_load", AsyncMock(return_value={}))
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        race_resp = as_owner.get("/api/admin/sessions")
+    assert race_resp.status_code == 200
+    assert race_resp.json() == expected
+    assert _warnings_only(caplog.records) == []
+
+    # Genuine upstream IntegrationError still returns HTTP 502 with sessions_load_failed.
+    monkeypatch.setattr(
+        tautulli,
+        "get_activity",
+        AsyncMock(side_effect=IntegrationError("tautulli", "HTTP 502: bad gateway", status_code=502)),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="app.routers.admin"):
+        err_resp = as_owner.get("/api/admin/sessions")
+    assert err_resp.status_code == 502
+    assert err_resp.json()["error_code"] == "sessions_load_failed"
+    assert len(_warnings_only(caplog.records)) == 1
+
+
+@pytest.mark.asyncio
+async def test_get_server_health_skips_composite_downloads_degraded_when_in_maintenance(
+    db,
+    monkeypatch,
+):
+    from app.integrations import downloads as downloads_mod
+    from app.services import admin_ops
+
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb.test:8080")
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    monkeypatch.setattr(sonarr, "base_url", None)
+
+    probe_mock = AsyncMock(
+        return_value={
+            "qbittorrent": {"configured": True, "reachable": False, "maintenance": True},
+            "radarr": {"configured": True, "reachable": False, "maintenance": True},
+        }
+    )
+    arr_mock = AsyncMock(
+        return_value={
+            "radarr": [],
+            "sonarr": [],
+            "degraded": {},
+            "status": {"radarr": "maintenance", "sonarr": "unconfigured"},
+        }
+    )
+
+    # Maintenance download telemetry must not emit composite "downloads" degraded key.
+    monkeypatch.setattr(
+        downloads_mod,
+        "get_admin_stuck_downloads_summary",
+        AsyncMock(
+            return_value={
+                "available": False,
+                "maintenance": True,
+                "reason": "qBittorrent is in maintenance mode; Radarr is in maintenance mode",
+                "stuck_count": 0,
+                "needs_owner_count": 0,
+            }
+        ),
+    )
+    health_maint = await admin_ops.get_server_health(
+        db,
+        include_activity=False,
+        probe_integrations_fn=probe_mock,
+        arr_health_fn=arr_mock,
+    )
+    assert "downloads" not in health_maint["degraded"]
+
+    # Genuine unavailable download telemetry (without maintenance=True) must still emit "downloads".
+    monkeypatch.setattr(
+        downloads_mod,
+        "get_admin_stuck_downloads_summary",
+        AsyncMock(
+            return_value={
+                "available": False,
+                "reason": "Upstream timeout",
+                "stuck_count": 0,
+                "needs_owner_count": 0,
+            }
+        ),
+    )
+    health_outage = await admin_ops.get_server_health(
+        db,
+        include_activity=False,
+        probe_integrations_fn=probe_mock,
+        arr_health_fn=arr_mock,
+    )
+    assert "downloads" in health_outage["degraded"]
+
