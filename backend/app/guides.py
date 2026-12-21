@@ -57,8 +57,8 @@ class GuideSection:
     content: str
 
 
-def _parse_sections(body: str) -> tuple[str, list[GuideSection]]:
-    """Split a markdown guide body into preamble and ordered `##` sections.
+def _parse_sections(body: str) -> list[GuideSection]:
+    """Split a markdown guide body into ordered `##` sections.
 
     Preserves the exact verbatim markdown of every section (including its `##`
     heading line) without dropping any text.
@@ -77,9 +77,8 @@ def _parse_sections(body: str) -> tuple[str, list[GuideSection]]:
             starts.append((idx, match.group(1).strip()))
 
     if not starts:
-        return body.strip(), []
+        return []
 
-    preamble = "\n".join(lines[: starts[0][0]]).strip()
     sections: list[GuideSection] = []
     seen_slugs: dict[str, int] = {}
 
@@ -92,7 +91,7 @@ def _parse_sections(body: str) -> tuple[str, list[GuideSection]]:
         slug = base_slug if count == 1 else f"{base_slug}-{count}"
         sections.append(GuideSection(heading=heading, slug=slug, content=chunk))
 
-    return preamble, sections
+    return sections
 
 
 @dataclass
@@ -105,7 +104,6 @@ class Guide:
     tags: list[str] = field(default_factory=list)
     icon: str = "book"
     order: int = 100
-    preamble: str = ""
     sections: list[GuideSection] = field(default_factory=list)
 
     def as_index_entry(self) -> dict:
@@ -191,7 +189,7 @@ def load_guides(force: bool = False) -> dict[str, Guide]:
 
             meta = post.metadata
             body = post.content.strip()
-            preamble, sections = _parse_sections(body)
+            sections = _parse_sections(body)
             guide = Guide(
                 id=guide_id,
                 locale=locale,
@@ -201,7 +199,6 @@ def load_guides(force: bool = False) -> dict[str, Guide]:
                 tags=[str(t) for t in (meta.get("tags") or [])],
                 icon=str(meta.get("icon", "book")),
                 order=int(meta.get("order", 100)),
-                preamble=preamble,
                 sections=sections,
             )
             _cache[_key(guide_id, locale)] = guide

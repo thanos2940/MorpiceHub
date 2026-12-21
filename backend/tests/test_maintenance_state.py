@@ -288,7 +288,7 @@ async def test_watchdog_periodic_tasks_skip_paused_services_with_zero_warnings(
         assert (await sync_plex_qbit_throttle(state))["skipped"] is True
         assert (await sync_qbit_vpn_interface())["skipped"] is True
         assert await ensure_arr_searchable_tags_once() == {"radarr": 0, "sonarr": 0}
-        assert await check_quality_coach_once(state) == 0
+        assert await check_quality_coach_once() == 0
 
     assert _warnings_only(caplog.records) == []
 

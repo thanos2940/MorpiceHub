@@ -1192,7 +1192,6 @@ async def dispatch_arr_auto_search(
             term=title,
             tmdb_id=tmdb_id,
             year=year,
-            username=user.username,
             search_now=search_now,
         )
         audit_ext_id = str(res.get("movie_id") or rating_key or "")
@@ -1203,7 +1202,6 @@ async def dispatch_arr_auto_search(
             year=year,
             season=season,
             episode=episode,
-            username=user.username,
             search_now=search_now,
         )
         audit_ext_id = str(res.get("series_id") or rating_key or "")

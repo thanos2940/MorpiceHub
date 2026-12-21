@@ -186,7 +186,7 @@ async def test_sonarr_episode_put_failure_reports_monitored_false(mock_sonarr):
     )
 
     res = await mock_sonarr.add_or_search_series(
-        term="Fallout", season=1, episode=4, username="viewer", search_now=True
+        term="Fallout", season=1, episode=4, search_now=True
     )
     assert res["monitored"] is False
     assert res["is_complete"] is False

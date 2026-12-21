@@ -155,7 +155,7 @@ async def _fetch_limit_summary(ctx: ToolContext) -> dict[str, Any] | None:
         return None
 
 
-async def _enrich_watchlist_items(raw_items: list[dict], *, limit: int = 25) -> list[dict]:
+async def _enrich_watchlist_items(raw_items: list[dict]) -> list[dict]:
     """Attach best-effort library availability (`on_server`) and `plex_url` to watchlist items."""
     if not raw_items:
         return []
