@@ -1,16 +1,7 @@
 import { useTranslation } from "react-i18next";
 
 import type { QuotaMeter } from "../api";
-
-function formatResetDate(raw: string | null | undefined, lang: "el" | "en"): string | null {
-  if (!raw) return null;
-  const parsed = new Date(raw);
-  if (Number.isNaN(parsed.getTime())) return raw;
-  return parsed.toLocaleDateString(lang === "el" ? "el-GR" : "en-US", {
-    month: "short",
-    day: "numeric",
-  });
-}
+import { formatShortDate } from "../utils/dateFormat";
 
 export function progressToneClass(used: number, limit: number, exceeded: boolean): string {
   if (exceeded || used >= limit) return "hub-progress-danger";
@@ -43,7 +34,7 @@ export function QuotaMeterRow({
   }
 
   const resolvedLang = lang ?? (i18n.language === "el" ? "el" : "en");
-  const resetText = variant === "inline" ? formatResetDate(meter.reset_date, resolvedLang) : null;
+  const resetText = variant === "inline" ? formatShortDate(meter.reset_date, resolvedLang) : null;
   const hasLimit = meter.limit != null && meter.limit > 0;
   const hasCap = meter.watchlist_cap != null && meter.watchlist_cap > 0;
 

@@ -12,6 +12,7 @@ import {
   type StuckReason,
 } from "../api";
 import { useAppConfig } from "../appConfig";
+import { formatShortDate } from "../utils/dateFormat";
 import {
   getActiveDownloadSpeed,
   humanEtaLabel,
@@ -1697,16 +1698,6 @@ function AdminApprovalsWidget({
       )}
     </section>
   );
-}
-
-function formatShortDate(raw: string | null | undefined, lang: "el" | "en"): string | null {
-  if (!raw) return null;
-  const parsed = new Date(raw);
-  if (Number.isNaN(parsed.getTime())) return raw;
-  return parsed.toLocaleDateString(lang === "el" ? "el-GR" : "en-US", {
-    month: "short",
-    day: "numeric",
-  });
 }
 
 function WhatsNewWidget({
