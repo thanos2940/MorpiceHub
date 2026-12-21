@@ -3,10 +3,98 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { I18nextProvider } from "react-i18next";
+import { createServer } from "vite";
 
 const frontendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const chatSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Chat.tsx"), "utf8");
 const i18nSrc = fs.readFileSync(path.join(frontendRoot, "src/i18n.ts"), "utf8");
+
+if (!globalThis.window) globalThis.window = globalThis;
+globalThis.window.addEventListener = globalThis.window.addEventListener ?? (() => {});
+globalThis.window.removeEventListener = globalThis.window.removeEventListener ?? (() => {});
+globalThis.window.matchMedia =
+  globalThis.window.matchMedia ??
+  (() => ({
+    matches: false,
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+globalThis.document = globalThis.document ?? {
+  hidden: false,
+  visibilityState: "visible",
+  documentElement: { lang: "en" },
+  querySelector() {
+    return null;
+  },
+  addEventListener() {},
+  removeEventListener() {},
+};
+
+let viteServer;
+let StatusCard;
+let resolveStatusCardDownloadPromptKey;
+let i18n;
+
+test.before(async () => {
+  viteServer = await createServer({
+    root: frontendRoot,
+    server: { middlewareMode: true },
+    appType: "custom",
+    logLevel: "error",
+  });
+  const [chatMod, i18nMod] = await Promise.all([
+    viteServer.ssrLoadModule("/src/pages/Chat.tsx"),
+    viteServer.ssrLoadModule("/src/i18n.ts"),
+  ]);
+  StatusCard = chatMod.StatusCard;
+  resolveStatusCardDownloadPromptKey = chatMod.resolveStatusCardDownloadPromptKey;
+  i18n = i18nMod.default;
+});
+
+test.after(async () => {
+  await viteServer?.close();
+});
+
+function makeDownload(overrides = {}) {
+  return {
+    hash: "dl-1",
+    name: "Dune.Part.Two.2024.2160p",
+    title: "Dune: Part Two",
+    clean_title: "Dune: Part Two",
+    progress: 100,
+    download_speed: 0,
+    download_speed_human: "0 B/s",
+    upload_speed: 0,
+    upload_speed_human: "0 B/s",
+    eta: null,
+    eta_human: "",
+    state: "importing",
+    raw_state: "importing",
+    size: 1000,
+    size_human: "1 GB",
+    stuck: false,
+    ...overrides,
+  };
+}
+
+async function renderStatusCard(lang, downloads) {
+  await i18n.changeLanguage(lang);
+  return renderToStaticMarkup(
+    React.createElement(
+      I18nextProvider,
+      { i18n },
+      React.createElement(StatusCard, {
+        session: null,
+        downloads,
+        lang,
+        onAsk: () => {},
+      }),
+    ),
+  );
+}
 
 test("empty-conversation landing layout docks composer and quick prompts above --tabbar-space on mobile and centers on sm+", () => {
   assert.match(
@@ -123,4 +211,79 @@ test("landing card dismiss buttons provide active:scale-90 press feedback with t
     );
     assert.match(btn, /\bactive:scale-90\b/, "Dismiss button must provide active:scale-90 press feedback");
   }
+});
+
+test("StatusCard renders importing copy with text-info and bg-info for importing and importpending items in EN and EL", async () => {
+  for (const state of ["importing", "importpending"]) {
+    const enHtml = await renderStatusCard("en", [makeDownload({ state, stuck: false, progress: 100 })]);
+    assert.match(enHtml, /text-info[^>]*>Importing into library…<\/span>/);
+    assert.match(enHtml, /\bbg-info\b/);
+    assert.doesNotMatch(enHtml, /from-accent to-accent-glow/);
+    assert.doesNotMatch(enHtml, />100%<\/span>/);
+
+    const elHtml = await renderStatusCard("el", [makeDownload({ state, stuck: false, progress: 100 })]);
+    assert.match(elHtml, /text-info[^>]*>Εισαγωγή στη βιβλιοθήκη…<\/span>/);
+    assert.match(elHtml, /\bbg-info\b/);
+    assert.doesNotMatch(elHtml, /from-accent to-accent-glow/);
+  }
+});
+
+test("StatusCard preserves stuck-priority precedence over importing items and keeps downloading styling for active downloads", async () => {
+  const mixedStuckFirst = await renderStatusCard("en", [
+    makeDownload({ hash: "dl-stuck", state: "stalled", stuck: true, progress: 40 }),
+    makeDownload({ hash: "dl-imp", state: "importing", stuck: false, progress: 100 }),
+  ]);
+  assert.match(mixedStuckFirst, /text-warning[^>]*>1 of these is stuck<\/span>/);
+  assert.match(mixedStuckFirst, /bg-warning\/70/);
+  assert.doesNotMatch(mixedStuckFirst, /\btext-info\b/);
+  assert.doesNotMatch(mixedStuckFirst, /\bbg-info\b/);
+
+  const mixedImportingFirst = await renderStatusCard("en", [
+    makeDownload({ hash: "dl-imp", state: "importing", stuck: false, progress: 100 }),
+    makeDownload({ hash: "dl-stuck", state: "stalled", stuck: true, progress: 40 }),
+  ]);
+  assert.match(mixedImportingFirst, /text-warning[^>]*>1 of these is stuck<\/span>/);
+  assert.match(mixedImportingFirst, /bg-warning\/70/);
+  assert.doesNotMatch(mixedImportingFirst, /\btext-info\b/);
+  assert.doesNotMatch(mixedImportingFirst, /\bbg-info\b/);
+
+  const activeDownloading = await renderStatusCard("en", [
+    makeDownload({ hash: "dl-active", state: "downloading", stuck: false, progress: 62 }),
+  ]);
+  assert.match(activeDownloading, /text-label-2[^>]*>62%<\/span>/);
+  assert.match(activeDownloading, /from-accent to-accent-glow/);
+  assert.doesNotMatch(activeDownloading, /\btext-info\b/);
+  assert.doesNotMatch(activeDownloading, /\bbg-info\b/);
+});
+
+test("resolveStatusCardDownloadPromptKey selects importing prompt only when all active items are importing and none are stuck", () => {
+  assert.equal(
+    resolveStatusCardDownloadPromptKey([makeDownload({ state: "importing", stuck: false })]),
+    "chat.downloadsImportingPrompt",
+  );
+  assert.equal(
+    resolveStatusCardDownloadPromptKey([
+      makeDownload({ state: "importing", stuck: false }),
+      makeDownload({ state: "importpending", stuck: false }),
+    ]),
+    "chat.downloadsImportingPrompt",
+  );
+  assert.equal(
+    resolveStatusCardDownloadPromptKey([
+      makeDownload({ state: "importing", stuck: false }),
+      makeDownload({ state: "downloading", stuck: false }),
+    ]),
+    "chat.downloadsEtaPrompt",
+  );
+  assert.equal(
+    resolveStatusCardDownloadPromptKey([
+      makeDownload({ state: "importing", stuck: false }),
+      makeDownload({ state: "stalled", stuck: true }),
+    ]),
+    "chat.downloadsStuckPrompt",
+  );
+  assert.equal(
+    resolveStatusCardDownloadPromptKey([makeDownload({ state: "importing", stuck: true })]),
+    "chat.downloadsStuckPrompt",
+  );
 });

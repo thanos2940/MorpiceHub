@@ -582,20 +582,26 @@ function QuotaWatchlistWidget({
               normalizedStatus === "quota_exceeded" ||
               normalizedStatus === "watchlist_cap";
             const isStuckStatus = normalizedStatus === "stuck";
+            const isImportingStatus =
+              normalizedStatus === "importing" || normalizedStatus === "importpending";
             const resolvedStatus =
               !isHeldStatus &&
               !isStuckStatus &&
               (item.on_server || normalizedStatus === "completed")
                 ? "available"
-                : normalizedStatus || "watchlisted";
+                : isImportingStatus
+                  ? "importing"
+                  : normalizedStatus || "watchlisted";
             const statusTone =
               isHeldStatus || isStuckStatus
                 ? "tag-amber"
                 : resolvedStatus === "available"
                   ? "tag-green"
-                  : resolvedStatus === "downloading"
-                    ? "tag-orange"
-                    : "tag-gray";
+                  : resolvedStatus === "importing"
+                    ? "tag-blue"
+                    : resolvedStatus === "downloading"
+                      ? "tag-orange"
+                      : "tag-gray";
 
             return (
               <li key={itemKey} className="px-3.5 py-2.5">
