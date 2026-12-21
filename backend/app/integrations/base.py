@@ -494,6 +494,19 @@ def format_service_unavailable_reason(service_label: str, exc: IntegrationError)
 T = TypeVar("T")
 
 
+class _InflightEntry:
+    __slots__ = ("task", "waiters")
+
+    def __init__(self, task: asyncio.Task[Any]) -> None:
+        self.task = task
+        self.waiters = 0
+
+
+def _consume_task_exception(task: asyncio.Task[Any]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
 def async_ttl_cache(
     ttl: int,
     maxsize: int = 256,
@@ -504,11 +517,13 @@ def async_ttl_cache(
 
     Concurrent callers with the same key share a single in-flight request, so a
     burst of identical questions produces one upstream call rather than N.
+    Every caller is shielded from sibling cancellations; the shared upstream
+    task is only cancelled once all active waiters disconnect.
     """
 
     def decorator(func: Callable[..., Awaitable[T]]) -> Callable[..., Awaitable[T]]:
         entries: dict[str, tuple[float, Any]] = {}
-        inflight: dict[str, asyncio.Task] = {}
+        inflight: dict[str, _InflightEntry] = {}
 
         def make_key(args: tuple, kwargs: dict) -> str:
             # Include client name/type for bound ServiceClient methods (e.g. radarr vs sonarr)
@@ -530,23 +545,40 @@ def async_ttl_cache(
             if hit is not None and now - hit[0] < ttl:
                 return hit[1]
 
-            existing = inflight.get(key)
-            if existing is not None:
-                return await asyncio.shield(existing)
+            entry = inflight.get(key)
+            if entry is None:
+                new_entry: _InflightEntry | None = None
 
-            task = asyncio.create_task(func(*args, **kwargs))
-            inflight[key] = task
+                async def _fetch() -> T:
+                    try:
+                        result = await func(*args, **kwargs)
+                        if cache_none or result is not None:
+                            entries[key] = (time.monotonic(), result)
+                            if len(entries) > maxsize:
+                                oldest = min(entries, key=lambda k: entries[k][0])
+                                entries.pop(oldest, None)
+                        return result
+                    finally:
+                        if new_entry is not None and inflight.get(key) is new_entry:
+                            inflight.pop(key, None)
+
+                task: asyncio.Task[T] = asyncio.create_task(_fetch())
+                task.add_done_callback(_consume_task_exception)
+                if task.done():
+                    return task.result()
+                new_entry = _InflightEntry(task)
+                inflight[key] = new_entry
+                entry = new_entry
+
+            entry.waiters += 1
             try:
-                result = await task
+                return await asyncio.shield(entry.task)
             finally:
-                inflight.pop(key, None)
-
-            if cache_none or result is not None:
-                entries[key] = (time.monotonic(), result)
-                if len(entries) > maxsize:
-                    oldest = min(entries, key=lambda k: entries[k][0])
-                    entries.pop(oldest, None)
-            return result
+                entry.waiters -= 1
+                if entry.waiters == 0 and not entry.task.done():
+                    if inflight.get(key) is entry:
+                        inflight.pop(key, None)
+                    entry.task.cancel()
 
         def cache_get(*args, **kwargs) -> Any:
             key = make_key(args, kwargs)
