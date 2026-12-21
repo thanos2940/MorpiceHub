@@ -794,6 +794,16 @@ export function peekApiCache<T>(path: string): T | undefined {
   return entry.data as T;
 }
 
+function isDegradedErrorPayload(path: string, data: unknown): boolean {
+  if (!data || typeof data !== "object") return false;
+  const queryIndex = path.indexOf("?");
+  const pathname = queryIndex === -1 ? path : path.slice(0, queryIndex);
+  if (pathname === "/admin/plex/libraries") {
+    return Boolean((data as Record<string, unknown>).libraries_error);
+  }
+  return false;
+}
+
 /**
  * Directly update a cached GET entry and notify subscribers.
  * Used e.g. to clear `/subtitles/unseen` to `{ unseen: 0 }` when visiting `/subtitles`.
@@ -801,6 +811,10 @@ export function peekApiCache<T>(path: string): T | undefined {
 export function setApiCache<T>(path: string, data: T): void {
   const policy = getCachePolicy(path);
   if (!policy) return;
+  if (isDegradedErrorPayload(path, data)) {
+    responseCache.delete(path);
+    return;
+  }
   writeCacheEntry(path, data, policy);
 }
 
@@ -894,6 +908,95 @@ export function clearApiCache(): void {
   for (const key of previouslyCached) {
     notifyCacheListeners(key, undefined);
   }
+}
+
+const INTEGRATION_SHARED_INVALIDATION_TARGETS: readonly string[] = [
+  "/status/integrations",
+  "/admin/overview",
+  "/admin/shared-mutations",
+  "/status",
+];
+
+const INTEGRATION_SERVICE_INVALIDATION_TARGETS: Record<string, readonly string[]> = {
+  plex: [
+    "/admin/plex/libraries",
+    "/requests/me",
+    "/requests/upcoming",
+    "/requests/leaving-soon",
+  ],
+  tautulli: [
+    "/admin/sessions",
+    "/status/me",
+    "/status/playback-checkup",
+    "/subtitles/recent",
+  ],
+  radarr: [
+    "/admin/downloads",
+    "/status/downloads",
+    "/requests/me",
+    "/requests/upcoming",
+  ],
+  sonarr: [
+    "/admin/downloads",
+    "/status/downloads",
+    "/requests/me",
+    "/requests/upcoming",
+  ],
+  pulsarr: [
+    "/admin/approvals",
+    "/admin/quotas",
+    "/requests/me",
+  ],
+  qbittorrent: [
+    "/admin/downloads",
+    "/status/downloads",
+    "/requests/me",
+  ],
+  omnisub: [
+    "/subtitles/me",
+    "/subtitles/recent",
+    "/subtitles/unseen",
+  ],
+  maintainerr: [
+    "/requests/leaving-soon",
+  ],
+};
+
+function parseIntegrationServiceFromMutationPath(path: string): string | null {
+  const prefix = "/admin/integrations/";
+  if (!path.startsWith(prefix)) return null;
+  const rest = path.slice(prefix.length);
+  const slashIdx = rest.indexOf("/");
+  const queryIdx = rest.indexOf("?");
+  let end = rest.length;
+  if (slashIdx !== -1) end = Math.min(end, slashIdx);
+  if (queryIdx !== -1) end = Math.min(end, queryIdx);
+  const raw = rest.slice(0, end);
+  if (!raw) return null;
+  try {
+    return decodeURIComponent(raw).trim().toLowerCase() || null;
+  } catch {
+    return raw.trim().toLowerCase() || null;
+  }
+}
+
+function invalidationTargetsForIntegration(service: string | null): string[] {
+  const targets = new Set<string>(INTEGRATION_SHARED_INVALIDATION_TARGETS);
+  if (
+    service &&
+    Object.prototype.hasOwnProperty.call(INTEGRATION_SERVICE_INVALIDATION_TARGETS, service)
+  ) {
+    for (const target of INTEGRATION_SERVICE_INVALIDATION_TARGETS[service]) {
+      targets.add(target);
+    }
+  } else {
+    for (const list of Object.values(INTEGRATION_SERVICE_INVALIDATION_TARGETS)) {
+      for (const target of list) {
+        targets.add(target);
+      }
+    }
+  }
+  return Array.from(targets);
 }
 
 /** Determine which GET cache keys/prefixes to invalidate after a successful mutation. */
@@ -990,7 +1093,7 @@ function invalidationTargetsForMutation(path: string, method: string): string[] 
     return ["/admin/escalations", "/admin/overview", "/status/escalations/mine"];
   }
   if (path.startsWith("/admin/integrations/")) {
-    return ["/status/integrations", "/admin/overview"];
+    return invalidationTargetsForIntegration(parseIntegrationServiceFromMutationPath(path));
   }
   if (path.startsWith("/admin/users")) {
     return ["/admin/users", "/admin/quotas"];
@@ -1169,7 +1272,11 @@ function fetchAndCacheGet<T>(
   entry.promise = rawRequest<T>(path, fetchInit, timeoutMs)
     .then((data) => {
       if (policy && startedEpoch === cacheEpoch && inFlight.get(path) === entry) {
-        return writeCacheEntry(path, data, policy);
+        if (isDegradedErrorPayload(path, data)) {
+          responseCache.delete(path);
+        } else {
+          return writeCacheEntry(path, data, policy);
+        }
       }
       return data;
     })

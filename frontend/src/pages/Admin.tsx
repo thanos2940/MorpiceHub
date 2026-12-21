@@ -191,6 +191,14 @@ const CARD_TABS = new Set<Tab>([
 ]);
 
 const LIVE_TABS = new Set<Tab>(["streams", "downloads", "integrations"]);
+const INTEGRATION_DEPENDENT_TABS: Record<string, readonly Tab[]> = {
+  plex: ["users"],
+  tautulli: ["streams"],
+  radarr: ["downloads"],
+  sonarr: ["downloads"],
+  pulsarr: ["approvals", "quotas"],
+  qbittorrent: ["downloads"],
+};
 const LIVE_ACTIVE_POLL_MS = 10_000;
 const LIVE_IDLE_POLL_MS = 45_000;
 const OVERVIEW_POLL_MS = 60_000;
@@ -760,6 +768,32 @@ export default function AdminPage() {
     }
   };
 
+  const onIntegrationActionComplete = useCallback(
+    (service: string) => {
+      const normalized = service.trim().toLowerCase();
+      const affectedTabs: Tab[] = [
+        "mutations",
+        ...(INTEGRATION_DEPENDENT_TABS[normalized] ?? []),
+      ];
+      setTabErrors((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const affected of affectedTabs) {
+          if (affected in next) {
+            delete next[affected];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      if (normalized === "plex") {
+        setLibrariesError(null);
+      }
+      void loadOverview(true);
+    },
+    [loadOverview],
+  );
+
   const handleTestIntegration = async (service: string) => {
     if (testingService) return;
     setTestingService(service);
@@ -798,7 +832,7 @@ export default function AdminPage() {
           diagnostic: probeErr.diagnostic,
         });
       }
-      void loadOverview();
+      onIntegrationActionComplete(service);
     } catch (err) {
       const resolved = resolveAdminError(err, t, t("admin.loadError"));
       setToast({
@@ -828,7 +862,7 @@ export default function AdminPage() {
           ? t("admin.integrationDiag.maintenanceEnabled", { service: label })
           : t("admin.integrationDiag.maintenanceDisabled", { service: label }),
       });
-      void loadOverview();
+      onIntegrationActionComplete(service);
     } catch (err) {
       const label = formatIntegrationName(service);
       const resolved = resolveAdminError(err, t, t("admin.loadError"));
@@ -875,7 +909,7 @@ export default function AdminPage() {
           diagnostic: probeErr.diagnostic,
         });
       }
-      void loadOverview();
+      onIntegrationActionComplete(service);
     } catch (err) {
       const label = formatIntegrationName(service);
       const resolved = resolveAdminError(err, t, t("admin.loadError"));
