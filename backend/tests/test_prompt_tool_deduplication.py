@@ -654,6 +654,116 @@ async def test_get_download_status_guards_my_requests_chip_on_pulsarr(
     assert labels_on == [expected_check_label, expected_requests_label]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("locale", "expected_search_label", "expected_requests_label", "expected_owner_label"),
+    [
+        ("en", "Search again", "My requests", "Notify Thanos"),
+        ("el", "Ψάξε ξανά", "Τα αιτήματά μου", "Ειδοποίησε τον Thanos"),
+    ],
+)
+@pytest.mark.parametrize("query", ["Dune", None])
+async def test_get_download_status_stuck_chips_respect_integrations_and_permissions(
+    db: Session,
+    monkeypatch,
+    locale: str,
+    expected_search_label: str,
+    expected_requests_label: str,
+    expected_owner_label: str,
+    query: str | None,
+):
+    _unconfigure_optional_integrations(monkeypatch)
+    monkeypatch.setattr(settings, "owner_display_name", "Thanos")
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qbit.test")
+
+    def _make_stuck_item(*, needs_owner: bool = False) -> dict:
+        return {
+            "title": "Dune",
+            "name": "Dune",
+            "progress": 42.0,
+            "download_speed_human": "0 B/s",
+            "eta_human": "unknown",
+            "state": "stalledDL",
+            "stuck": True,
+            "stuck_reason": "stalled",
+            "stuck_message": "Stalled with no seeds.",
+            "needs_owner": needs_owner,
+        }
+
+    def _mock_telemetry(item: dict) -> None:
+        monkeypatch.setattr(
+            "app.integrations.downloads.get_filtered_download_telemetry",
+            AsyncMock(
+                return_value={
+                    "available": True,
+                    "downloads": [item],
+                    "degraded": {},
+                    "total_download_speed_human": "0 B/s",
+                }
+            ),
+        )
+        monkeypatch.setattr(
+            "app.integrations.downloads.find_user_download",
+            AsyncMock(return_value=item),
+        )
+
+    _mock_telemetry(_make_stuck_item(needs_owner=False))
+
+    normal_user = User(id=70, username="nikos", role=Role.USER, locale=locale, can_request=True)
+    restricted_user = User(id=71, username="restricted", role=Role.USER, locale=locale, can_request=False)
+    admin_user = User(id=72, username="admin", role=Role.ADMIN, locale=locale, can_request=False)
+
+    # 1. Missing Radarr, Sonarr, and Pulsarr -> omit _options completely
+    res_none = await get_download_status(ToolContext(user=normal_user, session=db), query=query)
+    assert "_options" not in res_none
+
+    # 2. Missing Radarr & Sonarr, Pulsarr configured -> only My requests
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test")
+    monkeypatch.setattr(pulsarr, "api_key", "key")
+    res_pulsarr_only = await get_download_status(ToolContext(user=normal_user, session=db), query=query)
+    assert [opt["label"] for opt in res_pulsarr_only["_options"]] == [expected_requests_label]
+
+    # 3. Radarr configured, Pulsarr unconfigured -> Search again for allowed user & admin, omitted for restricted user
+    monkeypatch.setattr(pulsarr, "base_url", "")
+    monkeypatch.setattr(pulsarr, "api_key", "")
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test")
+    monkeypatch.setattr(radarr, "api_key", "key")
+
+    res_allowed = await get_download_status(ToolContext(user=normal_user, session=db), query=query)
+    assert [opt["label"] for opt in res_allowed["_options"]] == [expected_search_label]
+
+    res_restricted = await get_download_status(ToolContext(user=restricted_user, session=db), query=query)
+    assert "_options" not in res_restricted
+
+    res_admin = await get_download_status(ToolContext(user=admin_user, session=db), query=query)
+    assert [opt["label"] for opt in res_admin["_options"]] == [expected_search_label]
+
+    # 4. Radarr + Pulsarr configured -> restricted user sees only My requests; admin sees both
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test")
+    monkeypatch.setattr(pulsarr, "api_key", "key")
+
+    res_restricted_pulsarr = await get_download_status(
+        ToolContext(user=restricted_user, session=db), query=query
+    )
+    assert [opt["label"] for opt in res_restricted_pulsarr["_options"]] == [expected_requests_label]
+
+    res_admin_full = await get_download_status(ToolContext(user=admin_user, session=db), query=query)
+    assert [opt["label"] for opt in res_admin_full["_options"]] == [
+        expected_search_label,
+        expected_requests_label,
+    ]
+
+    # 5. needs_owner=True -> owner escalation chip shown even without Radarr/Sonarr/Pulsarr
+    _unconfigure_optional_integrations(monkeypatch)
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qbit.test")
+    _mock_telemetry(_make_stuck_item(needs_owner=True))
+
+    res_owner_only = await get_download_status(
+        ToolContext(user=restricted_user, session=db), query=query
+    )
+    assert [opt["label"] for opt in res_owner_only["_options"]] == [expected_owner_label]
+
+
 # ---------------------------------------------------------------------------
 # 5. Golden bilingual (EL & EN) accuracy regression checks
 # ---------------------------------------------------------------------------

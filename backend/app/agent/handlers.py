@@ -2160,7 +2160,9 @@ def _download_widget_item(item: dict, *, has_live_speed: bool | None = None) -> 
     }
 
 
-def _stuck_download_options(locale: str, stuck: list[dict]) -> list[dict[str, str]]:
+def _stuck_download_options(
+    locale: str, stuck: list[dict], user: User | None = None
+) -> list[dict[str, str]]:
     el = locale == "el"
     first_title = str(stuck[0].get("title") or stuck[0].get("name") or "?")
     needs_owner = any(d.get("needs_owner") for d in stuck)
@@ -2177,24 +2179,28 @@ def _stuck_download_options(locale: str, stuck: list[dict]) -> list[dict[str, st
             )
         )
     else:
+        is_admin = user is not None and getattr(user, "role", None) == Role.ADMIN
+        can_request = True if user is None else bool(getattr(user, "can_request", True))
+        if (radarr.configured or sonarr.configured) and (is_admin or can_request):
+            opts.append(
+                _opt(
+                    "Ψάξε ξανά" if el else "Search again",
+                    prompt=(
+                        f"Ψάξε ξανά το «{first_title}»."
+                        if el
+                        else f"Search again for {first_title}."
+                    ),
+                    intent="prompt",
+                )
+            )
+    if pulsarr.configured:
         opts.append(
             _opt(
-                "Ψάξε ξανά" if el else "Search again",
-                prompt=(
-                    f"Ψάξε ξανά το «{first_title}»."
-                    if el
-                    else f"Search again for {first_title}."
-                ),
+                "Τα αιτήματά μου" if el else "My requests",
+                prompt="Δείξε μου τα αιτήματά μου." if el else "Show my requests.",
                 intent="prompt",
             )
         )
-    opts.append(
-        _opt(
-            "Τα αιτήματά μου" if el else "My requests",
-            prompt="Δείξε μου τα αιτήματά μου." if el else "Show my requests.",
-            intent="prompt",
-        )
-    )
     return opts
 
 
@@ -2296,7 +2302,9 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
                 out["degraded"] = degraded
             if stuck_info.get("stuck"):
                 out["note"] = _stuck_note([match])
-                out["_options"] = _stuck_download_options(ctx.locale, [match])
+                stuck_options = _stuck_download_options(ctx.locale, [match], ctx.user)
+                if stuck_options:
+                    out["_options"] = stuck_options
             return out
         clean_missing_q = query.strip()
         missing_note = (
@@ -2411,7 +2419,9 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         payload["omitted_active_count"] = len(downloads) - len(llm_downloads)
     if stuck:
         payload["note"] = _stuck_note(stuck)
-        payload["_options"] = _stuck_download_options(ctx.locale, stuck)
+        stuck_options = _stuck_download_options(ctx.locale, stuck, ctx.user)
+        if stuck_options:
+            payload["_options"] = stuck_options
     return payload
 
 
@@ -3901,7 +3911,7 @@ async def prepare_request_media(
 
     Read-only. Nothing reaches the watchlist until the user clicks confirm.
     """
-    if not getattr(ctx.user, "can_request", True):
+    if ctx.user.role != Role.ADMIN and not getattr(ctx.user, "can_request", True):
         el = ctx.locale == "el"
         owner = settings.owner_display_name
         return {
@@ -4483,7 +4493,7 @@ async def execute_request_media(ctx: ToolContext, choice: dict) -> dict:
     and approval workflow — none of which is duplicated here.
     """
     el = ctx.locale == "el"
-    if not getattr(ctx.user, "can_request", True):
+    if ctx.user.role != Role.ADMIN and not getattr(ctx.user, "can_request", True):
         owner = settings.owner_display_name
         return {
             "ok": False,

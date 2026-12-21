@@ -32,6 +32,7 @@ from app.agent import handlers
 from app.agent.handlers import (
     ToolContext,
     check_media,
+    execute_request_media,
     prepare_download_media,
     prepare_request_media,
 )
@@ -1170,6 +1171,90 @@ async def test_prepare_request_media_guards_skip_upstream_calls(
     assert "no longer linked" in res_no_token["error"]
     assert discover_calls == 0
     assert quota_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_request_media_admin_bypasses_can_request_false(
+    db: Session, owner: User, viewer: User, monkeypatch
+):
+    """Role.ADMIN with can_request=False is allowed in prepare/execute_request_media, while Role.USER is blocked."""
+    discover_calls = 0
+    watchlist_calls = 0
+
+    async def fake_discover(query: str, token: str, *, media_type: str | None = None):
+        nonlocal discover_calls
+        discover_calls += 1
+        return [
+            {
+                "rating_key": "rk-dune",
+                "title": "Dune",
+                "year": 2021,
+                "media_type": "movie",
+                "thumb": None,
+            }
+        ]
+
+    async def fake_quota(_ctx: ToolContext):
+        return None
+
+    async def fake_submit_watchlist(*args, **kwargs):
+        nonlocal watchlist_calls
+        watchlist_calls += 1
+        return {
+            "ok": True,
+            "result": "submitted",
+            "error": None,
+            "limit_summary": None,
+            "quota_exceeded": False,
+        }
+
+    monkeypatch.setattr(plex_discover, "search", fake_discover)
+    monkeypatch.setattr(handlers, "_fetch_limit_summary", fake_quota)
+    monkeypatch.setattr(handlers, "submit_watchlist_request", fake_submit_watchlist)
+
+    # Admin with can_request=False and valid token -> prepare succeeds
+    admin_ctx = _linked_ctx(db, owner, locale="en", can_request=False, token="admin-tok")
+    prep_admin = await prepare_request_media(admin_ctx, title="Dune", media_type="movie")
+    assert "error" not in prep_admin
+    assert prep_admin["confirmation"]["kind"] == "request_media"
+    assert discover_calls == 1
+
+    # Admin with can_request=False and valid token -> execute succeeds
+    exec_admin = await execute_request_media(
+        admin_ctx,
+        {"rating_key": "rk-dune", "title": "Dune", "media_type": "movie", "year": 2021},
+    )
+    assert exec_admin["ok"] is True
+    assert watchlist_calls == 1
+
+    # Admin with can_request=False and missing Plex token -> still requires linked Plex account
+    admin_no_tok = _linked_ctx(db, owner, locale="en", can_request=False, token=None)
+    prep_no_tok = await prepare_request_media(admin_no_tok, title="Dune", media_type="movie")
+    assert "no longer linked" in prep_no_tok["error"]
+    assert discover_calls == 1
+
+    exec_no_tok = await execute_request_media(
+        admin_no_tok,
+        {"rating_key": "rk-dune", "title": "Dune", "media_type": "movie", "year": 2021},
+    )
+    assert exec_no_tok["ok"] is False
+    assert "no longer linked" in exec_no_tok["message"]
+    assert watchlist_calls == 1
+
+    # Non-admin with can_request=False -> still blocked in both prepare and execute
+    viewer_ctx = _linked_ctx(db, viewer, locale="en", can_request=False, token="viewer-tok")
+    prep_viewer = await prepare_request_media(viewer_ctx, title="Dune", media_type="movie")
+    assert "disabled on your account" in prep_viewer["error"]
+    assert prep_viewer.get("_options")
+    assert discover_calls == 1
+
+    exec_viewer = await execute_request_media(
+        viewer_ctx,
+        {"rating_key": "rk-dune", "title": "Dune", "media_type": "movie", "year": 2021},
+    )
+    assert exec_viewer["ok"] is False
+    assert "disabled on your account" in exec_viewer["message"]
+    assert watchlist_calls == 1
 
 
 # ---------------------------------------------------------------------------
