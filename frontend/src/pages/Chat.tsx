@@ -1408,6 +1408,21 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     });
   }, [scheduleScrollUiSync]);
 
+  const resetPaginationState = useCallback(() => {
+    paginationEpochRef.current += 1;
+    earlierAbortRef.current?.abort();
+    earlierAbortRef.current = null;
+    loadingEarlierRef.current = false;
+    pendingPrependAnchorRef.current = null;
+    skipAutoScrollAfterPrependRef.current = false;
+    hasMoreMessagesRef.current = false;
+    nextBeforeIdRef.current = null;
+    setHasMoreMessages(false);
+    setNextBeforeId(null);
+    setLoadingEarlier(false);
+    setLoadEarlierError(false);
+  }, []);
+
   const resetChatLocal = useCallback(() => {
     abortRequest();
     cancelScheduledTextFlush();
@@ -1418,21 +1433,12 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     conversationIdRef.current = null;
     loadingConversationIdRef.current = null;
     loadingConversationRef.current = false;
-    paginationEpochRef.current += 1;
-    earlierAbortRef.current?.abort();
-    earlierAbortRef.current = null;
-    loadingEarlierRef.current = false;
-    pendingPrependAnchorRef.current = null;
-    skipAutoScrollAfterPrependRef.current = false;
+    resetPaginationState();
     threadLoadErrorRef.current = null;
     pushedChatEntryRef.current = false;
     messagesRef.current = [];
     setLiveAnnouncement("");
     setLoadingConversation(false);
-    setHasMoreMessages(false);
-    setNextBeforeId(null);
-    setLoadingEarlier(false);
-    setLoadEarlierError(false);
     setThreadLoadError(null);
     setMessages([]);
     setConversationId(null);
@@ -1444,7 +1450,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     scrollRef.current?.scrollTo({ top: 0 });
     landingScrollRef.current?.scrollTo({ top: 0 });
     setAtTop(true);
-  }, [abortRequest, cancelPendingScrollUi, cancelScheduledTextFlush]);
+  }, [abortRequest, cancelPendingScrollUi, cancelScheduledTextFlush, resetPaginationState]);
 
   const syncChatUrl = useCallback(
     (target: number | "new", options?: { replace?: boolean }) => {
@@ -1697,6 +1703,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       setThreadLoadError(null);
 
       if (forceNew) {
+        resetPaginationState();
         cancelScheduledTextFlush();
         pendingTextRef.current = null;
         conversationIdRef.current = null;
@@ -1826,6 +1833,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       syncChatUrl,
       flushPendingText,
       cancelScheduledTextFlush,
+      resetPaginationState,
     ],
   );
 
@@ -1940,12 +1948,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const openConversation = useCallback(async (id: number) => {
     clearReconcilingConfirmations();
     const { epoch } = beginRequest({ busy: false });
-    paginationEpochRef.current += 1;
-    earlierAbortRef.current?.abort();
-    earlierAbortRef.current = null;
-    loadingEarlierRef.current = false;
-    pendingPrependAnchorRef.current = null;
-    skipAutoScrollAfterPrependRef.current = false;
+    resetPaginationState();
     cancelScheduledTextFlush();
     cancelPendingScrollUi();
     smoothScrollingRef.current = false;
@@ -1962,10 +1965,6 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     setShowJumpToLatest(false);
     setPendingImage(null);
     setImageError(null);
-    setHasMoreMessages(false);
-    setNextBeforeId(null);
-    setLoadingEarlier(false);
-    setLoadEarlierError(false);
     setLoadingConversation(true);
     scrollFollowRef.current = openConversationScrollState();
     syncChatUrl(id);
@@ -2006,7 +2005,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         setLoadingConversation(false);
       }
     }
-  }, [beginRequest, isCurrentRequest, cancelScheduledTextFlush, cancelPendingScrollUi, syncChatUrl, clearReconcilingConfirmations]);
+  }, [beginRequest, isCurrentRequest, cancelScheduledTextFlush, cancelPendingScrollUi, syncChatUrl, clearReconcilingConfirmations, resetPaginationState]);
 
   useEffect(() => {
     if (conversationId === null) {

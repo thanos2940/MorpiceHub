@@ -145,4 +145,67 @@ describe("Chat.tsx pagination and load-earlier wiring", () => {
     assert.match(src, /t\("chat\.retryLoadEarlier"\)/);
     assert.match(src, /disabled=\{loadingEarlier\}/);
   });
+
+  it("resets pagination state via resetPaginationState on resetChatLocal, openConversation, and forceNew sends", () => {
+    const src = fs.readFileSync(new URL("../src/pages/Chat.tsx", import.meta.url), "utf-8");
+
+    const helperMatch = src.match(
+      /const resetPaginationState = useCallback\(\(\) => \{([\s\S]*?)\n  \}, \[\]\);/,
+    );
+    assert.ok(helperMatch, "Chat.tsx must define a resetPaginationState useCallback helper");
+    const helperBody = helperMatch[1];
+    assert.match(helperBody, /paginationEpochRef\.current \+= 1;/);
+    assert.match(helperBody, /earlierAbortRef\.current\?\.abort\(\);/);
+    assert.match(helperBody, /earlierAbortRef\.current = null;/);
+    assert.match(helperBody, /loadingEarlierRef\.current = false;/);
+    assert.match(helperBody, /pendingPrependAnchorRef\.current = null;/);
+    assert.match(helperBody, /skipAutoScrollAfterPrependRef\.current = false;/);
+    assert.match(helperBody, /hasMoreMessagesRef\.current = false;/);
+    assert.match(helperBody, /nextBeforeIdRef\.current = null;/);
+    assert.match(helperBody, /setHasMoreMessages\(false\);/);
+    assert.match(helperBody, /setNextBeforeId\(null\);/);
+    assert.match(helperBody, /setLoadingEarlier\(false\);/);
+    assert.match(helperBody, /setLoadEarlierError\(false\);/);
+
+    const resetChatLocalMatch = src.match(
+      /const resetChatLocal = useCallback\(\(\) => \{([\s\S]*?)\n  \}, \[[^\]]*\]\);/,
+    );
+    assert.ok(resetChatLocalMatch, "resetChatLocal must be defined");
+    assert.match(
+      resetChatLocalMatch[1],
+      /\bresetPaginationState\(\);/,
+      "resetChatLocal must invoke resetPaginationState()",
+    );
+
+    const openConversationMatch = src.match(
+      /const openConversation = useCallback\(async \(id: number\) => \{([\s\S]*?)\n  \}, \[[^\]]*\]\);/,
+    );
+    assert.ok(openConversationMatch, "openConversation must be defined");
+    assert.match(
+      openConversationMatch[1],
+      /\bresetPaginationState\(\);/,
+      "openConversation must invoke resetPaginationState()",
+    );
+
+    const sendForceNewMatch = src.match(
+      /const forceNew = Boolean\(extra\?\.forceNewConversation\);[\s\S]*?if \(forceNew\) \{([\s\S]*?)\n      \}/,
+    );
+    assert.ok(sendForceNewMatch, "send must handle if (forceNew)");
+    assert.match(
+      sendForceNewMatch[1],
+      /\bresetPaginationState\(\);/,
+      "send must invoke resetPaginationState() when forceNew is true",
+    );
+
+    // Ensure send() only calls resetPaginationState() inside the forceNew branch
+    // so normal sends within an existing thread preserve pagination state.
+    const sendMatch = src.match(/const send = useCallback\(([\s\S]*?)\n  const stopGenerating =/);
+    assert.ok(sendMatch, "send callback must be present");
+    const sendResetCalls = sendMatch[1].match(/\bresetPaginationState\(\)/g) ?? [];
+    assert.equal(
+      sendResetCalls.length,
+      1,
+      "send() must only call resetPaginationState() inside the forceNew branch",
+    );
+  });
 });
