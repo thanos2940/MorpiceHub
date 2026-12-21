@@ -807,7 +807,7 @@ async def test_prepare_download_media_handles_inference_integration_errors(
     assert sonarr_calls == 1
     assert res_fail["ok"] is False
     assert res_fail["service"] == "radarr"
-    assert "Radarr lookup timeout" in res_fail["error"]
+    assert res_fail["error"] == "[radarr] timed out"
 
     # Case 3: Unexpected non-IntegrationError propagates
     async def radarr_boom(title: str):

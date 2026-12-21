@@ -220,6 +220,9 @@ class TestDownloadMediaEdgeCases:
         assert res["title"] == "Interstellar"
         assert "Service error (Radarr)" in res["error_diagnosis"]
         assert "timed out" in res["error_diagnosis"]
+        assert "192.168.1.50" not in res["error_diagnosis"]
+        assert "192.168.1.50" not in res["error"]
+        assert "192.168.1.50" not in res["message"]
         assert res["created_new"] is False
         assert res["already_present"] is False
         assert res["search_fired"] is False
@@ -241,7 +244,8 @@ class TestDownloadMediaEdgeCases:
         assert res["service"] == "sonarr"
         assert res["title"] == "Fallout"
         assert "Service error (Sonarr)" in res["error_diagnosis"]
-        assert "Connection refused" in res["error_diagnosis"]
+        assert "[sonarr] unreachable" in res["error_diagnosis"]
+        assert "8989" not in res["error_diagnosis"]
         assert res["created_new"] is False
         assert res["already_present"] is False
         assert res["search_fired"] is False
@@ -261,7 +265,8 @@ class TestDownloadMediaEdgeCases:
 
         assert res["ok"] is False
         assert res["service"] == "radarr"
-        assert "Movie not found on Radarr lookup" in res["error_diagnosis"]
+        assert "[radarr] request failed" in res["error_diagnosis"]
+        assert "CompletelyFakeMovieName999" not in res["error"]
         assert res["created_new"] is False
         assert res["already_present"] is False
         assert res["search_fired"] is False
@@ -280,7 +285,8 @@ class TestDownloadMediaEdgeCases:
 
         assert res["ok"] is False
         assert res["service"] == "sonarr"
-        assert "Series not found on Sonarr lookup" in res["error_diagnosis"]
+        assert "[sonarr] request failed" in res["error_diagnosis"]
+        assert "TotallyImaginaryShowXYZ" not in res["error"]
         assert res["created_new"] is False
         assert res["already_present"] is False
         assert res["search_fired"] is False

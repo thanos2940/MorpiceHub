@@ -1759,6 +1759,7 @@ export interface AdminQuotaUser {
 
 export interface AdminQuotasResponse {
   configured: boolean;
+  maintenance?: boolean;
   users: AdminQuotaUser[];
   degraded?: Record<string, string>;
 }
