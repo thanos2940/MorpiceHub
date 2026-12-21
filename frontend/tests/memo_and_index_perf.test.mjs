@@ -476,6 +476,12 @@ function getReactProps(node) {
 
 test("EscalationCard isolates reply typing from parent renders while preserving drafts across filter switches and failed submits", async () => {
   const { createRoot } = await import("react-dom/client");
+  // Other suites in this file can load the real i18n instance; pin English and
+  // accept either the raw key or its English label.
+  const { default: i18nInstance } = await server.ssrLoadModule("./src/i18n.ts");
+  if (i18nInstance?.changeLanguage) await i18nInstance.changeLanguage("en");
+  const hasLabel = (text, key) =>
+    text.includes(key) || Boolean(i18nInstance?.t && text.includes(i18nInstance.t(key)));
   const { act, useCallback, useMemo, useRef, useState } = React;
   const dom = createMinimalDom();
 
@@ -583,7 +589,7 @@ test("EscalationCard isolates reply typing from parent renders while preserving 
 
     assert.strictEqual(getTextareas().length, 2, "Both open escalation cards render textareas");
     assert.ok(
-      getText(getButtons()[0]).includes("admin.markResolved"),
+      hasLabel(getText(getButtons()[0]), "admin.markResolved"),
       "Resolve button shows markResolved when reply is empty",
     );
 
@@ -605,7 +611,7 @@ test("EscalationCard isolates reply typing from parent renders while preserving 
 
     // Verify resolve button switches label when reply is non-empty
     assert.ok(
-      getText(getButtons()[0]).includes("admin.sendReplyAndResolve"),
+      hasLabel(getText(getButtons()[0]), "admin.sendReplyAndResolve"),
       "Resolve button switches to sendReplyAndResolve when reply is non-empty",
     );
 

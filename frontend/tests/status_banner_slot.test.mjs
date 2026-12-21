@@ -69,9 +69,11 @@ test("SessionExpiredBanner and OfflineBanner use wrapped frosted-glass cards wit
     assert.match(src, /focus-visible:ring-2\s+focus-visible:ring-focus-ring/, `${name} controls must have focus rings`);
   }
 
-  // SessionExpiredBanner preserves all 5 phases, role="alert", and both action controls
+  // SessionExpiredBanner preserves all 5 phases (via usePlexSignIn), role="alert", and both action controls
+  const plexSignInSrc = readSrc("hooks/usePlexSignIn.ts");
   assert.match(sessionSrc, /role="alert"/);
-  assert.match(sessionSrc, /"idle"\s*\|\s*"waiting"\s*\|\s*"denied"\s*\|\s*"failed"\s*\|\s*"unavailable"/);
+  assert.match(sessionSrc, /usePlexSignIn\(/);
+  assert.match(plexSignInSrc, /"idle"\s*\|\s*"waiting"\s*\|\s*"denied"\s*\|\s*"failed"\s*\|\s*"unavailable"/);
   assert.match(sessionSrc, /<a[\s\S]*?href=\{authUrl\}[\s\S]*?className=\{actionClass\}/);
   assert.match(sessionSrc, /<button[\s\S]*?onClick=\{\(\) => void signIn\(\)\}[\s\S]*?className=\{actionClass\}/);
 
