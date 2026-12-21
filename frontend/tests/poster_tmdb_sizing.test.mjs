@@ -419,11 +419,12 @@ test("Poster falls back to FilmIcon placeholder after TMDB primary and original 
 });
 
 test("Admin ApprovalCard renders via Poster with h-20 w-14 rounded-lg instead of raw img", () => {
-  const adminSrc = fs.readFileSync(path.join(srcDir, "pages/Admin.tsx"), "utf8");
-  assert.match(adminSrc, /import\s+\{\s*Poster\s*\}\s+from\s+"\.\.\/components\/Poster"/);
+  // ApprovalCard lives in the lazily loaded Approvals tab.
+  const adminSrc = fs.readFileSync(path.join(srcDir, "pages/admin/ApprovalsTab.tsx"), "utf8");
+  assert.match(adminSrc, /import\s+\{\s*Poster\s*\}\s+from\s+"\.\.\/\.\.\/components\/Poster"/);
 
   const approvalIdx = adminSrc.indexOf("const ApprovalCard = memo(function ApprovalCard");
-  assert.ok(approvalIdx !== -1, "ApprovalCard must exist in Admin.tsx");
+  assert.ok(approvalIdx !== -1, "ApprovalCard must exist in ApprovalsTab.tsx");
   const approvalSnippet = adminSrc.slice(approvalIdx, approvalIdx + 1200);
 
   assert.match(

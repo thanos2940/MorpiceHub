@@ -129,7 +129,7 @@ test("All 13 error and loading banners across 8 files expose role=alert or role=
   assert.match(inlineErr, /role="alert"/);
 
   // Admin › Server & Streams (the former Status page) announces an outage as an alert.
-  const serverHero = readSrc("pages/Admin.tsx");
+  const serverHero = readSrc("pages/admin/StreamsTab.tsx");
   assert.match(serverHero, /role=\{heroIsAlert \? "alert" : "status"\}/);
 
   const requests = readSrc("pages/Requests.tsx");

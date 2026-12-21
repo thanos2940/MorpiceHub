@@ -112,15 +112,22 @@ test("check-tokens scanner catches non-exempt hex literals, legacy color scales,
 
 test("tinted danger surfaces across Admin, Chat, Guides, and Toast use text-danger-text", () => {
   const adminSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Admin.tsx"), "utf8");
+  const usersSrc = fs.readFileSync(path.join(frontendDir, "src/pages/admin/UsersTab.tsx"), "utf8");
+  const integrationsSrc = fs.readFileSync(
+    path.join(frontendDir, "src/pages/admin/IntegrationsTab.tsx"),
+    "utf8",
+  );
   const chatSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Chat.tsx"), "utf8");
   const guidesSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Guides.tsx"), "utf8");
   const toastSrc = fs.readFileSync(path.join(frontendDir, "src/components/Toast.tsx"), "utf8");
 
-  // Admin.tsx: sidebar danger badge, invite error feedback, integration probe error
+  // Admin shell + extracted tabs: sidebar danger badge, invite error feedback, integration probe error
   assert.match(adminSrc, /"bg-danger\/\[0\.15\] text-danger-text"/);
-  assert.match(adminSrc, /"bg-danger\/\[0\.12\] text-danger-text"/);
-  assert.match(adminSrc, /"border-danger\/25 bg-danger\/\[0\.09\] text-danger-text"/);
-  assert.doesNotMatch(adminSrc, /bg-danger\/\[0\.(?:09|12|15)\][^"]*text-danger(?!-text)\b/);
+  assert.match(usersSrc, /"bg-danger\/\[0\.12\] text-danger-text"/);
+  assert.match(integrationsSrc, /"border-danger\/25 bg-danger\/\[0\.09\] text-danger-text"/);
+  for (const src of [adminSrc, usersSrc, integrationsSrc]) {
+    assert.doesNotMatch(src, /bg-danger\/\[0\.(?:09|12|15)\][^"]*text-danger(?!-text)\b/);
+  }
 
   // Chat.tsx: image attachment error banner and its close button
   assert.match(chatSrc, /bg-danger\/\[0\.12\] px-3\.5 py-2 text-footnote text-danger-text/);
@@ -141,16 +148,22 @@ test("tinted danger surfaces across Admin, Chat, Guides, and Toast use text-dang
 
 test("Admin Quotas degraded banner and Toast Undo buttons enforce 44px tap targets and press feedback", () => {
   const adminSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Admin.tsx"), "utf8");
+  const quotasSrc = fs.readFileSync(path.join(frontendDir, "src/pages/admin/QuotasTab.tsx"), "utf8");
   const toastSrc = fs.readFileSync(path.join(frontendDir, "src/components/Toast.tsx"), "utf8");
 
   assert.match(
     adminSrc,
-    /onClick=\{\(\) => void loadTab\("quotas", true\)\}\s+className="[^"]*\bhit-44\b[^"]*transition-\[transform,background-color\][^"]*active:scale-\[0\.98\]"/,
+    /const handleRetryQuotas = useCallback\(\(\) => \{\s*void loadTab\("quotas", true\);\s*\}, \[loadTab\]\);/,
+    "Admin.tsx must wire handleRetryQuotas to loadTab('quotas', true)",
+  );
+  assert.match(
+    quotasSrc,
+    /onClick=\{onRetry\}\s+className="[^"]*\bhit-44\b[^"]*transition-\[transform,background-color\][^"]*active:scale-\[0\.98\]"/,
     "Admin Quotas Retry button must include hit-44, transform transition, and active:scale-[0.98]",
   );
   assert.match(
-    adminSrc,
-    /onClick=\{\(\) => selectTab\("integrations"\)\}\s+className="[^"]*\bhit-44\b[^"]*transition-\[transform,background-color\][^"]*active:scale-\[0\.98\]"\s*>\s*\{t\("admin\.degradedBannerAction"\)\}/,
+    quotasSrc,
+    /onClick=\{\(\) => onSelectTab\("integrations"\)\}\s+className="[^"]*\bhit-44\b[^"]*transition-\[transform,background-color\][^"]*active:scale-\[0\.98\]"\s*>\s*\{t\("admin\.degradedBannerAction"\)\}/,
     "Admin Quotas Inspect integrations button must include hit-44, transform transition, and active:scale-[0.98]",
   );
 

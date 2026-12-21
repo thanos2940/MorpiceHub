@@ -940,16 +940,20 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     assert.equal(overviewCalls, 2);
   });
 
-  it("Admin.tsx handleForceRefreshIntegrations calls loadOverview(true) after api.integrations(true)", () => {
+  it("IntegrationsTab handleForceRefreshIntegrations forces overview reload after api.integrations(true)", () => {
     const __dirname = path.dirname(fileURLToPath(import.meta.url));
+    const integrationsSource = fs.readFileSync(
+      path.resolve(__dirname, "../src/pages/admin/IntegrationsTab.tsx"),
+      "utf8",
+    );
     const adminSource = fs.readFileSync(
       path.resolve(__dirname, "../src/pages/Admin.tsx"),
       "utf8",
     );
-    const handlerMatch = adminSource.match(
+    const handlerMatch = integrationsSource.match(
       /const handleForceRefreshIntegrations = async \(\) => \{([\s\S]*?)^\s*\};/m,
     );
-    assert.ok(handlerMatch, "handleForceRefreshIntegrations must exist in Admin.tsx");
+    assert.ok(handlerMatch, "handleForceRefreshIntegrations must exist in IntegrationsTab.tsx");
     assert.match(
       handlerMatch[1],
       /await api\.integrations\(true\)/,
@@ -957,8 +961,13 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     );
     assert.match(
       handlerMatch[1],
-      /loadOverview\(true\)/,
-      "handleForceRefreshIntegrations must force-reload overview with loadOverview(true)",
+      /onReloadOverview\(true\)/,
+      "handleForceRefreshIntegrations must force-reload overview with onReloadOverview(true)",
+    );
+    assert.match(
+      adminSource,
+      /const handleReloadOverview = useCallback\(\s*\(force = false\) => \{\s*void loadOverview\(force\);/,
+      "Admin.tsx handleReloadOverview must forward force flag to loadOverview(force)",
     );
   });
 
@@ -1342,21 +1351,29 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
       /const onIntegrationActionComplete = useCallback\([\s\S]*?setLibrariesError\(null\)[\s\S]*?loadOverview\(true\)/,
       "onIntegrationActionComplete must clear stale librariesError for Plex and call loadOverview(true)",
     );
+    // The handlers live in the lazily loaded IntegrationsTab, which routes every
+    // action through the page's onIntegrationActionComplete callback.
+    assert.match(adminSource, /onIntegrationActionComplete=\{onIntegrationActionComplete\}/);
+    const tabSource = fs.readFileSync(
+      path.resolve(__dirname, "../src/pages/admin/IntegrationsTab.tsx"),
+      "utf8",
+    );
     for (const handlerName of [
       "handleTestIntegration",
       "handleToggleMaintenance",
       "handleResetBreaker",
     ]) {
-      const match = adminSource.match(
+      const match = tabSource.match(
         new RegExp(`const ${handlerName} = async \\([^)]*\\) => \\{([\\s\\S]*?)^  \\};`, "m"),
       );
-      assert.ok(match, `${handlerName} must exist in Admin.tsx`);
+      assert.ok(match, `${handlerName} must exist in IntegrationsTab.tsx`);
       assert.match(
         match[1],
-        /onIntegrationActionComplete\(service\)/,
-        `${handlerName} must call onIntegrationActionComplete(service)`,
+        /completeIntegrationAction\(service\)/,
+        `${handlerName} must call completeIntegrationAction(service)`,
       );
     }
+    assert.match(tabSource, /onIntegrationActionComplete\(service\)/);
   });
 });
 

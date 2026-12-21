@@ -32,8 +32,9 @@ test.after(async () => {
 test("frontend pages and types propagate degraded state consistently", () => {
   const apiSrc = readFileSync(path.join(SRC_DIR, "api.ts"), "utf8");
   const adminSrc = readFileSync(path.join(SRC_DIR, "pages/Admin.tsx"), "utf8");
-  // The former Status page now lives in Admin › Server & Streams / Downloads.
-  const statusSrc = adminSrc;
+  const quotasSrc = readFileSync(path.join(SRC_DIR, "pages/admin/QuotasTab.tsx"), "utf8");
+  const streamsSrc = readFileSync(path.join(SRC_DIR, "pages/admin/StreamsTab.tsx"), "utf8");
+  const downloadsSrc = readFileSync(path.join(SRC_DIR, "pages/admin/DownloadsTab.tsx"), "utf8");
   const requestsSrc = readFileSync(path.join(SRC_DIR, "pages/Requests.tsx"), "utf8");
   const widgetsSrc = readFileSync(path.join(SRC_DIR, "components/AdminChatWidgets.tsx"), "utf8");
 
@@ -44,13 +45,13 @@ test("frontend pages and types propagate degraded state consistently", () => {
 
   // Admin quotas tab stores and displays degraded banner
   assert.match(adminSrc, /quotasDegraded/);
-  assert.match(adminSrc, /admin\.quotasDegradedBanner/);
+  assert.match(quotasSrc, /admin\.quotasDegradedBanner/);
 
   // Server & Streams maps arrHealth.degraded to an explicit per-service error state and separates !downloads.available / downloads.degraded
-  assert.match(statusSrc, /arrHealth\.degraded\?\.\[key\]/);
-  assert.match(statusSrc, /status\.arrHealthErrorFallback/);
-  assert.match(statusSrc, /status\.downloadsUnavailable/);
-  assert.match(statusSrc, /status\.downloadsPartialWarning/);
+  assert.match(streamsSrc, /arrHealth\.degraded\?\.\[key\]/);
+  assert.match(streamsSrc, /status\.arrHealthErrorFallback/);
+  assert.match(downloadsSrc, /status\.downloadsUnavailable/);
+  assert.match(downloadsSrc, /status\.downloadsPartialWarning/);
 
   // Requests page tracks degraded state for /me, /leaving-soon, and /search
   assert.match(requestsSrc, /requestsDegraded/);

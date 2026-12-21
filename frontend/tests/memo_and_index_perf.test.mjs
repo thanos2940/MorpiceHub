@@ -339,7 +339,9 @@ test("memoization and indexing regressions are guarded in Requests.tsx, Subtitle
   assert.match(stripSrc, /useEffect\(\(\) => \{\s*scheduleUpdateScrollCue\(\);\s*\}, \[scheduleUpdateScrollCue, lang\]\);/);
   assert.ok(!stripSrc.includes("[scheduleUpdateScrollCue, children, lang]"), "ScrollFadeStrip must not depend on children in layout effect");
 
-  // Admin.tsx guards
+  // Admin.tsx + extracted tab guards
+  const approvalsSrc = fs.readFileSync("./src/pages/admin/ApprovalsTab.tsx", "utf-8");
+  const usersSrc = fs.readFileSync("./src/pages/admin/UsersTab.tsx", "utf-8");
   assert.match(adminSrc, /const \[initialCache\] = useState\(\(\) => \(\{[\s\S]*?peekApiCache/);
   assert.ok(!adminSrc.includes("const cachedOverview = peekApiCache"), "Must not call peekApiCache unconditionally in AdminPage render body");
   assert.match(adminSrc, /const \{\s*degradedKeys,\s*degradedNames,\s*approvalsDegraded,\s*downloadsDegraded,\s*streamsDegraded,?\s*\} = useMemo\(/);
@@ -347,18 +349,19 @@ test("memoization and indexing regressions are guarded in Requests.tsx, Subtitle
   assert.match(adminSrc, /const \{ openEscalationsCount, resolvedEscalationsCount \} = useMemo\(/);
   assert.match(adminSrc, /const filteredEscalations = useMemo\(/);
   assert.match(adminSrc, /const EscalationCard = memo\(function EscalationCard/);
-  assert.match(adminSrc, /const ApprovalCard = memo\(function ApprovalCard/);
-  assert.match(adminSrc, /const UserInviteForm = memo\(function UserInviteForm/);
-  assert.match(adminSrc, /const UserRow = memo\(function UserRow/);
-  assert.ok(!adminSrc.includes("setApprovalNotes"), "Approval note state must be isolated inside ApprovalCard");
+  assert.match(approvalsSrc, /const ApprovalCard = memo\(function ApprovalCard/);
+  assert.match(usersSrc, /const UserInviteForm = memo\(function UserInviteForm/);
+  assert.match(usersSrc, /const UserRow = memo\(function UserRow/);
+  assert.ok(!adminSrc.includes("setApprovalNotes") && !approvalsSrc.includes("setApprovalNotes"), "Approval note state must be isolated inside ApprovalCard");
   assert.ok(!adminSrc.includes("setReplies"), "Escalation reply state must be isolated inside EscalationCard");
   assert.ok(!adminSrc.includes("onReplyChange={handleReplyChange}"), "AdminPage must not pass parent onReplyChange to EscalationCard");
   assert.ok(adminSrc.includes("draftsRef={replyDraftsRef}"), "AdminPage must pass stable replyDraftsRef to EscalationCard");
   assert.ok(adminSrc.includes("onUpdateStatus={handleUpdateEscalation}"), "Must pass stable handleUpdateEscalation to EscalationCard");
-  assert.ok(adminSrc.includes("onApprove={handleApproveItem}"), "Must pass stable handleApproveItem to ApprovalCard");
-  assert.ok(adminSrc.includes("onRequestReject={handleRequestRejectApproval}"), "Must pass stable handleRequestRejectApproval to ApprovalCard");
-  assert.ok(adminSrc.includes("onToggleLibrary={toggleLibrary}"), "Must pass stable toggleLibrary to UserInviteForm");
-  assert.ok(adminSrc.includes("onToggleCanRequest={handleToggleCanRequest}"), "Must pass stable handleToggleCanRequest to UserRow");
+  assert.ok(approvalsSrc.includes("onApprove={handleApproveItem}"), "Must pass stable handleApproveItem to ApprovalCard");
+  assert.ok(approvalsSrc.includes("onRequestReject={handleRequestRejectApproval}"), "Must pass stable handleRequestRejectApproval to ApprovalCard");
+  assert.ok(adminSrc.includes("onToggleLibrary={toggleLibrary}"), "Must pass stable toggleLibrary to UsersTab");
+  assert.ok(usersSrc.includes("onToggleLibrary={onToggleLibrary}"), "Must pass stable onToggleLibrary to UserInviteForm");
+  assert.ok(usersSrc.includes("onToggleCanRequest={handleToggleCanRequest}"), "Must pass stable handleToggleCanRequest to UserRow");
   assert.ok(!adminSrc.includes("[replies, t, loadOverview]"), "updateEscalation must not depend on replies state");
 });
 

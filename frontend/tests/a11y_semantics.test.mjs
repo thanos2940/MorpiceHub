@@ -97,19 +97,31 @@ test("Heading levels are normalized with no skipped ranks and no headings in Toa
 
   const admin = readSrc("pages/Admin.tsx");
   assert.doesNotMatch(admin, /<h[3-6]\b/, "Admin.tsx tab panels must not skip from h1 to h3");
+  for (const tabFile of [
+    "pages/admin/ApprovalsTab.tsx",
+    "pages/admin/DownloadsTab.tsx",
+    "pages/admin/StreamsTab.tsx",
+    "pages/admin/QuotasTab.tsx",
+    "pages/admin/UsersTab.tsx",
+    "pages/admin/MutationsTab.tsx",
+    "pages/admin/RequestsTab.tsx",
+    "pages/admin/IntegrationsTab.tsx",
+  ]) {
+    assert.doesNotMatch(readSrc(tabFile), /<h[3-6]\b/, `${tabFile} must not skip from h1 to h3`);
+  }
 
   const requests = readSrc("pages/Requests.tsx");
   assert.doesNotMatch(requests, /<h[3-6]\b/, "Requests.tsx cards must not skip from h1 to h3");
 });
 
 test("Status indicators pair non-color icons with localized screen-reader text in EN and EL", () => {
-  const status = readSrc("pages/Admin.tsx");
-  assert.match(status, /status\.integrationState\./, "Admin.tsx Server & Streams must use localized integrationState text");
-  assert.match(status, /<span className="sr-only"> — \{statusText\}<\/span>/, "Admin.tsx Server & Streams must expose sr-only integration state");
+  const status = readSrc("pages/admin/StreamsTab.tsx");
+  assert.match(status, /status\.integrationState\./, "StreamsTab.tsx Server & Streams must use localized integrationState text");
+  assert.match(status, /<span className="sr-only"> — \{statusText\}<\/span>/, "StreamsTab.tsx Server & Streams must expose sr-only integration state");
 
-  const admin = readSrc("pages/Admin.tsx");
-  assert.match(admin, /admin\.linkedState\.linked/, "Admin.tsx must use localized linkedState text");
-  assert.match(admin, /<span className="sr-only"> — \{linkedStatus\}<\/span>/, "Admin.tsx must expose sr-only linked status");
+  const usersTab = readSrc("pages/admin/UsersTab.tsx");
+  assert.match(usersTab, /admin\.linkedState\.linked/, "UsersTab.tsx must use localized linkedState text");
+  assert.match(usersTab, /<span className="sr-only"> — \{linkedStatus\}<\/span>/, "UsersTab.tsx must expose sr-only linked status");
 
   const subtitles = readSrc("pages/Subtitles.tsx");
   assert.match(subtitles, /<span className="sr-only"> — \{stateSummary\}<\/span>/, "Subtitles.tsx episode chips must expose sr-only state summary");
@@ -230,10 +242,11 @@ test("Admin degraded-service banner button meets 44px touch target floor", () =>
   );
 
   // Quotas degraded banner Retry and Check Services buttons must both meet the 44px floor
-  const quotasBannerMatch = admin.match(
+  const quotasTab = readSrc("pages/admin/QuotasTab.tsx");
+  const quotasBannerMatch = quotasTab.match(
     /\{quotasConfigured && Object\.keys\(quotasDegraded\)\.length > 0 && \([\s\S]*?<\/div>\s*\)\}/,
   );
-  assert.ok(quotasBannerMatch, "Admin.tsx must render the Quotas degraded banner");
+  assert.ok(quotasBannerMatch, "QuotasTab.tsx must render the Quotas degraded banner");
   const quotasButtons = [...quotasBannerMatch[0].matchAll(/<button\b[\s\S]*?<\/button>/g)].map(
     (m) => m[0],
   );

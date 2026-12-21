@@ -110,9 +110,11 @@ test("QuotaMeterRow and progressToneClass are consolidated into standalone compo
   assert.match(quotaRow, /aria-label=\{`\$\{label\}: \$\{meter\.used\} \/ \$\{meter\.limit\}`\}/, "QuotaMeterRow progress bar must include usage in aria-label");
 
   const adminSrc = readSrc("pages/Admin.tsx");
+  const quotasSrc = readSrc("pages/admin/QuotasTab.tsx");
   assert.doesNotMatch(adminSrc, /function QuotaMeterRow\b/, "Admin.tsx must not define local QuotaMeterRow");
-  assert.match(adminSrc, /from "\.\.\/components\/QuotaMeterRow"/, "Admin.tsx must import QuotaMeterRow from standalone module");
-  assert.match(adminSrc, /variant="card"/, "Admin.tsx must use variant='card'");
+  assert.doesNotMatch(quotasSrc, /function QuotaMeterRow\b/, "QuotasTab.tsx must not define local QuotaMeterRow");
+  assert.match(quotasSrc, /from "\.\.\/\.\.\/components\/QuotaMeterRow"/, "QuotasTab.tsx must import QuotaMeterRow from standalone module");
+  assert.match(quotasSrc, /variant="card"/, "QuotasTab.tsx must use variant='card'");
 
   const chatWidgets = readSrc("components/ChatWidgets.tsx");
   assert.doesNotMatch(chatWidgets, /function QuotaMeterRow\b/, "ChatWidgets.tsx must not define local QuotaMeterRow");

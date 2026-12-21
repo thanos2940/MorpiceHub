@@ -47,6 +47,7 @@ const MEDIA_SHARED_MODULES = new Set([
   "src/utils/media.ts",
   "src/utils/statusMappers.ts",
   "src/utils/tmdbImage.ts",
+  "src/utils/maintenanceDegraded.ts",
 ]);
 
 // Tiny dependency-free helpers shared by several lazy routes. Grouped so they

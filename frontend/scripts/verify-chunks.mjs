@@ -7,6 +7,7 @@ const appSrc = fs.readFileSync(path.join(root, "src/App.tsx"), "utf8");
 const chatSrc = fs.readFileSync(path.join(root, "src/pages/Chat.tsx"), "utf8");
 const chatWidgetsSrc = fs.readFileSync(path.join(root, "src/components/ChatWidgets.tsx"), "utf8");
 const guidesSrc = fs.readFileSync(path.join(root, "src/pages/Guides.tsx"), "utf8");
+const adminSrc = fs.readFileSync(path.join(root, "src/pages/Admin.tsx"), "utf8");
 const assetsDir = path.join(root, "dist/assets");
 
 const failures = [];
@@ -185,6 +186,75 @@ checkHasLazyImport(
   "DeviceFrame (../components/DeviceFrame)",
 );
 
+// Guard Admin.tsx against static imports of non-default tab dependencies and tab modules.
+const adminTabModules = [
+  "ApprovalsTab",
+  "DownloadsTab",
+  "StreamsTab",
+  "QuotasTab",
+  "UsersTab",
+  "MutationsTab",
+  "RequestsTab",
+  "IntegrationsTab",
+];
+
+checkNoStaticImport(
+  adminSrc,
+  "src/pages/Admin.tsx",
+  "\\.\\./components/StuckNotice",
+  "StuckNotice (../components/StuckNotice)",
+);
+checkNoStaticImport(
+  adminSrc,
+  "src/pages/Admin.tsx",
+  "\\.\\./utils/media",
+  "media helpers (../utils/media)",
+);
+checkNoStaticImport(
+  adminSrc,
+  "src/pages/Admin.tsx",
+  "\\.\\./components/QuotaMeterRow",
+  "QuotaMeterRow (../components/QuotaMeterRow)",
+);
+checkNoStaticImport(
+  adminSrc,
+  "src/pages/Admin.tsx",
+  "\\.\\./utils/statusMappers",
+  "statusMappers (../utils/statusMappers)",
+);
+checkNoStaticImport(
+  adminSrc,
+  "src/pages/Admin.tsx",
+  "\\.\\./components/Switch",
+  "Switch (../components/Switch)",
+);
+checkNoStaticImport(
+  adminSrc,
+  "src/pages/Admin.tsx",
+  "\\.\\./hooks/useDownloadRemediation",
+  "useDownloadRemediation (../hooks/useDownloadRemediation)",
+);
+checkNoStaticImport(
+  adminSrc,
+  "src/pages/Admin.tsx",
+  "\\./admin/downloadDisplay",
+  "downloadDisplay (./admin/downloadDisplay)",
+);
+for (const tabModule of adminTabModules) {
+  checkNoStaticImport(
+    adminSrc,
+    "src/pages/Admin.tsx",
+    `\\./admin/${tabModule}`,
+    `${tabModule} (./admin/${tabModule})`,
+  );
+  checkHasLazyImport(
+    adminSrc,
+    "src/pages/Admin.tsx",
+    `\\./admin/${tabModule}`,
+    `${tabModule} (./admin/${tabModule})`,
+  );
+}
+
 // 2. Verify emitted Vite build chunks.
 const guideSceneChunks = [
   "playbackQualityScenes",
@@ -236,6 +306,7 @@ if (!fs.existsSync(assetsDir)) {
     "ChatThreadSkeleton",
     "ui-shared",
     "media-shared",
+    ...adminTabModules,
     "DeviceFrame",
     ...guideSceneChunks,
     ...guideLocaleChunks,
@@ -334,6 +405,13 @@ if (!fs.existsSync(assetsDir)) {
     }
   }
 
+  if (foundChunks.Admin) {
+    const adminCode = fs.readFileSync(path.join(assetsDir, foundChunks.Admin), "utf8");
+    for (const name of adminTabModules) {
+      checkNoStaticChunkEdge(`Admin chunk ${foundChunks.Admin}`, adminCode, name, foundChunks[name]);
+    }
+  }
+
   if (foundChunks.DeviceFrame) {
     const deviceFrameCode = fs.readFileSync(path.join(assetsDir, foundChunks.DeviceFrame), "utf8");
     for (const name of guideSceneChunks) {
@@ -400,5 +478,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  "Chunk split verification passed: Chat, Login, Markdown (<=25 kB raw), ChatWidgets (<=38 kB raw), AdminChatWidgets, ChatConfirmationCards, ui-shared, media-shared, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks, and all lazy routes stay within 6 non-vendor chunks.",
+  "Chunk split verification passed: Chat, Login, Markdown (<=25 kB raw), ChatWidgets (<=38 kB raw), AdminChatWidgets, ChatConfirmationCards, ui-shared, media-shared, Admin + 8 lazy tabs, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks, and all lazy routes stay within 6 non-vendor chunks.",
 );

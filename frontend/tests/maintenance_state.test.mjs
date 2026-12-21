@@ -163,7 +163,7 @@ test("AdminHealthWidget derives header tile tone and EN/EL footer summary across
 });
 
 test("Admin Server & Streams renders tag-amber maintenance pills and localized maintenance status copy", () => {
-  const statusSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Admin.tsx"), "utf8");
+  const statusSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/admin/StreamsTab.tsx"), "utf8");
   const apiSrc = fs.readFileSync(path.join(frontendRoot, "src/api.ts"), "utf8");
   assert.match(apiSrc, /maintenance\?: boolean/);
   assert.match(statusSrc, /state\.maintenance\s*\?\s*"maintenance"/);
@@ -177,10 +177,14 @@ test("Admin Server & Streams renders tag-amber maintenance pills and localized m
 
 test("Admin.tsx excludes paused services from degraded banner and online failure counter", () => {
   const adminSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Admin.tsx"), "utf8");
+  const integrationsSrc = fs.readFileSync(
+    path.join(frontendRoot, "src/pages/admin/IntegrationsTab.tsx"),
+    "utf8",
+  );
   assert.match(adminSrc, /!overview\.services\?\.\[key\]\?\.maintenance/);
-  assert.match(adminSrc, /const pausedCount = configuredEntries\.filter\(\(\[, s\]\) => Boolean\(s\.maintenance\)\)\.length/);
-  assert.match(adminSrc, /const activeConfiguredCount = configuredEntries\.length - pausedCount/);
-  assert.match(adminSrc, /admin\.integrationDiag\.summaryOnlineWithPaused/);
+  assert.match(integrationsSrc, /const pausedCount = configuredEntries\.filter\(\(\[, s\]\) => Boolean\(s\.maintenance\)\)\.length/);
+  assert.match(integrationsSrc, /const activeConfiguredCount = configuredEntries\.length - pausedCount/);
+  assert.match(integrationsSrc, /admin\.integrationDiag\.summaryOnlineWithPaused/);
   assert.match(adminSrc, /isCompositeDegradedKeyInMaintenance\(key,\s*overview\.services\)/);
 });
 
@@ -300,20 +304,27 @@ test("AdminHealthWidget suppresses degraded alert banner for paused services and
 });
 
 test("Admin Downloads and Streams tabs check maintenance before unavailable with EN and EL copy", () => {
-  const adminSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Admin.tsx"), "utf8");
+  const downloadsSrc = fs.readFileSync(
+    path.join(frontendRoot, "src/pages/admin/DownloadsTab.tsx"),
+    "utf8",
+  );
+  const streamsSrc = fs.readFileSync(
+    path.join(frontendRoot, "src/pages/admin/StreamsTab.tsx"),
+    "utf8",
+  );
   const apiSrc = fs.readFileSync(path.join(frontendRoot, "src/api.ts"), "utf8");
 
   assert.match(apiSrc, /export interface AdminSessionsResponse[\s\S]*?maintenance\?: boolean;/);
   assert.match(
-    adminSrc,
+    downloadsSrc,
     /\{downloads\?\.maintenance \? \([\s\S]*?role="status"[\s\S]*?status\.downloadsMaintenance[\s\S]*?\) : downloads && !downloads\.available \? \(/,
   );
   assert.match(
-    adminSrc,
+    streamsSrc,
     /const telemetryState = sessionsData\?\.maintenance\s*\?\s*"maintenance"\s*:\s*resolveTelemetryState\(serverLoad, streamsUnreachable\)/,
   );
   assert.match(
-    adminSrc,
+    streamsSrc,
     /\{sessionsData\?\.maintenance \? \([\s\S]*?<EmptyState[\s\S]*?admin\.ops\.streamsMaintenanceTitle[\s\S]*?admin\.ops\.streamsMaintenanceBlurb[\s\S]*?\) : !sessionsData\?\.available \? \(/,
   );
 
@@ -335,8 +346,10 @@ test("Admin Quotas tab tracks maintenance flag and renders amber maintenance Emp
     /const \[quotasMaintenance, setQuotasMaintenance\] = useState\(\s*\(\) => Boolean\(initialCache\.quotas\?\.maintenance\),?\s*\);/,
   );
   assert.match(adminSrc, /setQuotasMaintenance\(Boolean\(q\.maintenance\)\);/);
+  assert.match(adminSrc, /quotasMaintenance=\{quotasMaintenance\}/);
+  const quotasTabSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/admin/QuotasTab.tsx"), "utf8");
   assert.match(
-    adminSrc,
+    quotasTabSrc,
     /\) : quotasMaintenance \? \([\s\S]*?<EmptyState[\s\S]*?tone="amber"[\s\S]*?admin\.ops\.quotasMaintenanceTitle[\s\S]*?admin\.ops\.quotasMaintenanceBlurb[\s\S]*?\) : quotas\.length === 0 \? \(/,
   );
 
