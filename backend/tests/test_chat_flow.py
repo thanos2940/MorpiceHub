@@ -1928,8 +1928,8 @@ async def test_check_media_arr_only_multi_episode_show_attaches_per_episode_stuc
     assert ep2["needs_owner"] is True
 
     assert ep1["episode"] == 1
-    assert ep1["stuck"] is False
-    assert ep1["needs_owner"] is False
+    assert "stuck" not in ep1
+    assert "needs_owner" not in ep1
 
     widget = payload["_widgets"][0]
     assert widget["kind"] == "media_status"

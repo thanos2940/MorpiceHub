@@ -551,6 +551,10 @@ def _is_tool_available(name: str, *, is_admin: bool, can_request: bool) -> bool:
         return False
     if name in _PLEX_TOOLS and not plex.configured:
         return False
+    if name == "get_whats_new_and_upcoming" and not (
+        plex.configured or radarr.configured or sonarr.configured
+    ):
+        return False
     if name == "download_media" and not (radarr.configured or sonarr.configured):
         return False
     if name in _REQUEST_TOOLS and not is_admin and not can_request:

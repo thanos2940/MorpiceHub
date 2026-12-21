@@ -414,6 +414,13 @@ class GeminiClient:
         with self._search_incompat_lock:
             self._search_incompat_until[model] = expires_at
 
+    def is_google_search_enabled(self, model: str | None = None) -> bool:
+        """Report whether ``google_search`` is active for ``model``."""
+        if not settings.gemini_enable_google_search:
+            return False
+        target_model = model or (self.models[0] if self.models else "")
+        return not self._is_google_search_incompatible(target_model)
+
     def clear_google_search_capability_cache(self) -> None:
         with self._search_incompat_lock:
             self._search_incompat_until.clear()
@@ -618,9 +625,7 @@ class GeminiClient:
             tools and any(isinstance(t, dict) and t.get("type") == "function" for t in tools)
         )
         should_combine_search = bool(
-            has_custom_functions
-            and settings.gemini_enable_google_search
-            and not self._is_google_search_incompatible(model)
+            has_custom_functions and self.is_google_search_enabled(model)
         )
         search_attempts = (True, False) if should_combine_search else (False,)
 

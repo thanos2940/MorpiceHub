@@ -1194,17 +1194,19 @@ async def check_media(
 
                     clean_match_title = qb_match.get("title") or qb_match["name"]
                     stuck_info = _stuck_fields(qb_match)
-                    dl_info = {
-                        "status": qb_match["state"],
-                        "progress_percent": qb_match["progress"],
-                        "download_speed": _display_speed(
-                            qb_match.get("download_speed_human"),
-                            has_live_speed=qbittorrent.configured,
-                        ),
-                        "eta": _clean_eta(qb_match.get("eta_human")),
-                        "name": clean_match_title,
-                        **stuck_info,
-                    }
+                    dl_info = _compact_check_media_download_entry(
+                        {
+                            "status": qb_match["state"],
+                            "progress_percent": qb_match["progress"],
+                            "download_speed": _display_speed(
+                                qb_match.get("download_speed_human"),
+                                has_live_speed=qbittorrent.configured,
+                            ),
+                            "eta": _clean_eta(qb_match.get("eta_human")),
+                            "name": clean_match_title,
+                            **stuck_info,
+                        }
+                    )
                     fallback_payload: dict[str, Any] = {
                         "found": True,
                         "title": clean_match_title,
@@ -1620,6 +1622,12 @@ async def check_media(
                 "needs_owner": bool(primary_dl.get("needs_owner")),
             }
 
+    if raw_dl is not None:
+        compacted_dl, total_dl_count = _compact_check_media_downloads(raw_dl)
+        payload["downloading"] = compacted_dl
+        if total_dl_count is not None:
+            payload["downloading_count"] = total_dl_count
+
     resolved_title = str(payload.get("title") or title)
     if held_by_limit:
         payload["_options"] = [
@@ -1690,6 +1698,51 @@ async def check_media(
     payload["_widgets"] = [widget]
 
     return payload
+
+
+_CHECK_MEDIA_MAX_NON_STUCK_DOWNLOADS = 5
+
+
+def _compact_check_media_download_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    """Compact a single ``check_media`` download dict for the LLM payload.
+
+    Drops internal keys, keys with ``None`` values, and false health flags
+    (``stuck: False``, ``needs_owner: False``) on healthy items.
+    """
+    is_stuck = bool(entry.get("stuck"))
+    compact: dict[str, Any] = {}
+    for k, v in entry.items():
+        if k.startswith("_") or v is None:
+            continue
+        if not is_stuck and k in {"stuck", "needs_owner"} and v is False:
+            continue
+        compact[k] = v
+    return compact
+
+
+def _compact_check_media_downloads(raw_dl: Any) -> tuple[Any, int | None]:
+    """Compact ``check_media`` download entries and cap healthy list items at 5.
+
+    Returns ``(compacted_value, total_count_if_truncated)``.
+    """
+    if isinstance(raw_dl, dict):
+        return _compact_check_media_download_entry(raw_dl), None
+    if isinstance(raw_dl, list):
+        kept: list[Any] = []
+        non_stuck_included = 0
+        for item in raw_dl:
+            if isinstance(item, dict):
+                if item.get("stuck"):
+                    kept.append(_compact_check_media_download_entry(item))
+                elif non_stuck_included < _CHECK_MEDIA_MAX_NON_STUCK_DOWNLOADS:
+                    kept.append(_compact_check_media_download_entry(item))
+                    non_stuck_included += 1
+            elif non_stuck_included < _CHECK_MEDIA_MAX_NON_STUCK_DOWNLOADS:
+                kept.append(item)
+                non_stuck_included += 1
+        truncated_total = len(raw_dl) if len(raw_dl) > len(kept) else None
+        return kept, truncated_total
+    return raw_dl, None
 
 
 _MEDIA_YEAR_RE = re.compile(r"\s*[\(\[]\s*((?:19|20)\d{2})\s*[\)\]]\s*")

@@ -638,9 +638,13 @@ async def run_turn(
     if conversation is None:
         conversation = Conversation(user_id=ctx.user.id or 0)
     tools = get_tools_for_user(ctx.user)
+    active_model = conversation.gemini_interaction_model or (
+        gemini.models[0] if gemini.models else None
+    )
     system_instruction = build_system_instruction(
         ctx.user,
         active_tools={tool["name"] for tool in tools},
+        google_search_enabled=gemini.is_google_search_enabled(active_model),
     )
 
     clean_user_text = (user_input or "").strip()
