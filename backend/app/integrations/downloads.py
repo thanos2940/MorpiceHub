@@ -566,13 +566,17 @@ async def get_filtered_download_telemetry(
         if is_service_in_maintenance("qbittorrent"):
             result = _telemetry([], available=False, reason="qBittorrent is in maintenance mode")
             result["maintenance"] = True
+            if include_queue_records:
+                result["_integration_errors"] = [ServiceMaintenanceError("qbittorrent")]
             return result
 
         try:
             telemetry = await qbittorrent.get_download_telemetry()
-        except ServiceMaintenanceError:
+        except ServiceMaintenanceError as exc:
             result = _telemetry([], available=False, reason="qBittorrent is in maintenance mode")
             result["maintenance"] = True
+            if include_queue_records:
+                result["_integration_errors"] = [exc]
             return result
         visible = []
         for raw in telemetry.get("downloads", []):
@@ -597,6 +601,7 @@ async def get_filtered_download_telemetry(
     degraded_reasons: list[str] = []
     maintenance_reasons: list[str] = []
     degraded: dict[str, str] = {}
+    integration_errors: list[IntegrationError] = []
     configured_services = 0
     failed_services = 0
     paused_services = 0
@@ -636,10 +641,16 @@ async def get_filtered_download_telemetry(
             qb_paused = True
             maintenance_reasons.append("qBittorrent is in maintenance mode")
             paused_services += 1
+            integration_errors.append(
+                transfer_res
+                if isinstance(transfer_res, ServiceMaintenanceError)
+                else ServiceMaintenanceError("qbittorrent")
+            )
         elif isinstance(transfer_res, IntegrationError):
             log.warning("qBittorrent unavailable, falling back to *arr queues only: %s", transfer_res)
             degraded_reasons.append(format_service_unavailable_reason("qBittorrent", transfer_res))
             degraded["qbittorrent"] = sanitize_error_message(transfer_res)
+            integration_errors.append(transfer_res)
             failed_services += 1
         elif isinstance(transfer_res, Exception):
             raise transfer_res
@@ -651,10 +662,16 @@ async def get_filtered_download_telemetry(
     if radarr_paused or isinstance(radarr_res, ServiceMaintenanceError):
         maintenance_reasons.append("Radarr is in maintenance mode")
         paused_services += 1
+        integration_errors.append(
+            radarr_res
+            if isinstance(radarr_res, ServiceMaintenanceError)
+            else ServiceMaintenanceError("radarr")
+        )
     elif isinstance(radarr_res, IntegrationError):
         log.warning("Radarr unavailable during download telemetry: %s", radarr_res)
         degraded_reasons.append(format_service_unavailable_reason("Radarr", radarr_res))
         degraded["radarr"] = sanitize_error_message(radarr_res)
+        integration_errors.append(radarr_res)
         failed_services += 1
     elif isinstance(radarr_res, Exception):
         raise radarr_res
@@ -666,10 +683,16 @@ async def get_filtered_download_telemetry(
     if sonarr_paused or isinstance(sonarr_res, ServiceMaintenanceError):
         maintenance_reasons.append("Sonarr is in maintenance mode")
         paused_services += 1
+        integration_errors.append(
+            sonarr_res
+            if isinstance(sonarr_res, ServiceMaintenanceError)
+            else ServiceMaintenanceError("sonarr")
+        )
     elif isinstance(sonarr_res, IntegrationError):
         log.warning("Sonarr unavailable during download telemetry: %s", sonarr_res)
         degraded_reasons.append(format_service_unavailable_reason("Sonarr", sonarr_res))
         degraded["sonarr"] = sanitize_error_message(sonarr_res)
+        integration_errors.append(sonarr_res)
         failed_services += 1
     elif isinstance(sonarr_res, Exception):
         raise sonarr_res
@@ -686,6 +709,8 @@ async def get_filtered_download_telemetry(
             reason=combined_reason,
         )
         result["maintenance"] = True
+        if include_queue_records and integration_errors:
+            result["_integration_errors"] = integration_errors
         return result
 
     if configured_services > 0 and (failed_services + paused_services) == configured_services:
@@ -696,6 +721,8 @@ async def get_filtered_download_telemetry(
             reason=combined_reason,
         )
         result["degraded"] = degraded
+        if include_queue_records and integration_errors:
+            result["_integration_errors"] = integration_errors
         return result
 
     # --- Filter authorized queue records before touching qBittorrent torrents
@@ -715,6 +742,8 @@ async def get_filtered_download_telemetry(
         result = _telemetry([], connection_status=connection_status, reason=combined_reason)
         if degraded:
             result["degraded"] = degraded
+        if include_queue_records and integration_errors:
+            result["_integration_errors"] = integration_errors
         return result
 
     # --- Torrent client: best effort ----------------------------------------
@@ -745,16 +774,18 @@ async def get_filtered_download_telemetry(
                     torrents = _merge_torrents_by_hash(torrents, fallback_torrents)
             else:
                 torrents = await qbittorrent.get_all_torrents_summary()
-        except ServiceMaintenanceError:
+        except ServiceMaintenanceError as exc:
             qb_paused = True
             maintenance_reasons.append("qBittorrent is in maintenance mode")
             paused_services += 1
+            integration_errors.append(exc)
             all_reasons = [*degraded_reasons, *maintenance_reasons]
             combined_reason = "; ".join(all_reasons) if all_reasons else None
         except IntegrationError as exc:
             log.warning("qBittorrent unavailable, falling back to *arr queues only: %s", exc)
             degraded_reasons.append(format_service_unavailable_reason("qBittorrent", exc))
             degraded["qbittorrent"] = sanitize_error_message(exc)
+            integration_errors.append(exc)
             failed_services += 1
             all_reasons = [*degraded_reasons, *maintenance_reasons]
             combined_reason = "; ".join(all_reasons) if all_reasons else None
@@ -766,6 +797,8 @@ async def get_filtered_download_telemetry(
                     reason=combined_reason,
                 )
                 result["degraded"] = degraded
+                if include_queue_records and integration_errors:
+                    result["_integration_errors"] = integration_errors
                 return result
 
     qb_unavailable = (not qb_configured) or qb_paused or ("qbittorrent" in degraded)
@@ -862,6 +895,8 @@ async def get_filtered_download_telemetry(
     result = _telemetry(visible, connection_status=connection_status, reason=combined_reason)
     if degraded:
         result["degraded"] = degraded
+    if include_queue_records and integration_errors:
+        result["_integration_errors"] = integration_errors
     return result
 
 

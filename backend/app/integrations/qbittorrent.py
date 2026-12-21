@@ -849,6 +849,8 @@ class QBittorrentClient(ServiceClient):
             await self.request_qb("POST", "/api/v2/torrents/delete", data=data)
             self._clear_torrent_caches()
             return True
+        except IntegrationError:
+            raise
         except Exception as exc:
             log.warning(
                 "[%s] Failed to delete torrent %s: %s",

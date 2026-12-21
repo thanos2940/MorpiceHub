@@ -408,6 +408,8 @@ class ArrClient(ServiceClient):
             if hasattr(self.get_queue, "cache_clear"):
                 self.get_queue.cache_clear()
             return True
+        except IntegrationError:
+            raise
         except Exception as exc:
             log.warning("[%s] Failed to delete queue item %s: %s", self.name, queue_id, exc)
             return False

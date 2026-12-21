@@ -777,15 +777,16 @@ async def test_delete_torrent_empty_hash_returns_false_without_request():
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_delete_torrent_http_error_returns_false():
+async def test_delete_torrent_http_error_raises_integration_error():
     qbittorrent._sid = "valid-sid"
     delete_route = respx.post(f"{MOCK_QB_URL}/api/v2/torrents/delete").respond(
         status_code=500,
         text="Internal Server Error",
     )
 
-    ok = await qbittorrent.delete_torrent("hash-dune-2", delete_files=True)
-    assert ok is False
+    with pytest.raises(IntegrationError) as exc_info:
+        await qbittorrent.delete_torrent("hash-dune-2", delete_files=True)
+    assert exc_info.value.status_code == 500
     assert delete_route.call_count == 1
 
 
