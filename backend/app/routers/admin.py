@@ -670,11 +670,10 @@ async def admin_shared_mutations(
 async def admin_revert_shared_mutation(
     audit_id: int,
     admin: User = Depends(require_admin),
-    session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """Revert an audited shared-state mutation (e.g. negate a subtitle timing shift)."""
     try:
-        res = await admin_ops.revert_subtitle_timing(session, admin, audit_id)
+        res = await admin_ops.revert_subtitle_timing(None, admin, audit_id)
     except AdminOpsError as exc:
         _raise_http_error(exc, f"Admin revert shared mutation {audit_id} failed")
 
