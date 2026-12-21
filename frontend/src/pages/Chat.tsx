@@ -11,6 +11,7 @@ import {
   useRef,
   useState,
   type ClipboardEvent,
+  type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
@@ -113,6 +114,7 @@ const PWAInstallBanner = lazy(() =>
 );
 import type { Confirmation } from "../components/ChatConfirmationCards";
 import type { ChatHistoryItem } from "../components/ChatHistorySheet";
+import type { DrawerHandle } from "../components/Drawer";
 import type { ReportIssueResult } from "../components/ReportIssueSheet";
 import {
   ChatStage,
@@ -121,7 +123,7 @@ import {
   ThinkingPill,
   type ChatComposerState,
 } from "../components/ChatEffects";
-import { BarButton, NavBar } from "../components/NavBar";
+import { NavBar } from "../components/NavBar";
 import { useReportIssue } from "../components/Layout";
 import { SidebarSlot } from "../components/SidebarSlot";
 import { useChatRequestLifecycle } from "../hooks/useChatRequestLifecycle";
@@ -130,6 +132,7 @@ import { useSmoothReveal } from "../hooks/useSmoothReveal";
 import { usePresence } from "../hooks/usePresence";
 import { usePolling } from "../hooks/usePolling";
 import { useTabReselect } from "../hooks/useTabReselect";
+import { useTabSwipeLeading, type TabSwipeLeadingHandler } from "../hooks/useTabSwipe";
 import { evaluatePWAInstallBanner } from "../utils/pwaInstall";
 import {
   classifyOptionIntent,
@@ -824,6 +827,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const hasPendingConversationDeleteRef = useRef<() => boolean>(() => false);
   const [showHistory, setShowHistory] = useState(false);
   const [hasOpenedHistory, setHasOpenedHistory] = useState(false);
+  // Mounted closed while a swipe right on the chat decides whether to open it.
+  const [historyPeeking, setHistoryPeeking] = useState(false);
+  const historyDrawerRef = useRef<DrawerHandle>(null);
   const { openReportIssue } = useReportIssue();
   const [showPWABanner, setShowPWABanner] = useState(false);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
@@ -2722,10 +2728,25 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     setShowHistory(true);
   }, []);
 
-  const openReportSheet = useCallback(() => {
-    openChatReportSheet();
-  }, [openChatReportSheet]);
   const closeHistory = useCallback(() => setShowHistory(false), []);
+
+  // Swiping right on the chat pulls History out from the left: the chat is
+  // the first tab, so there is no tab to its left to move to instead.
+  const historySwipe = useMemo<TabSwipeLeadingHandler>(
+    () => ({
+      start: () => {
+        setHasOpenedHistory(true);
+        setHistoryPeeking(true);
+      },
+      move: (dx) => historyDrawerRef.current?.dragTo(dx),
+      end: (commit) => {
+        if (commit) setShowHistory(true);
+        setHistoryPeeking(false);
+      },
+    }),
+    [],
+  );
+  useTabSwipeLeading(active ? historySwipe : null);
   const handleAttachImageClick = useCallback(() => {
     fileInputRef.current?.click();
   }, []);
@@ -2807,7 +2828,14 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     { key: "stuck", label: t("home.chipStuck"), prompt: t("triage.bufferingPrompt"), stream: true },
     { key: "subs", label: t("home.chipSubs"), prompt: t("triage.subtitlesPrompt"), stream: true },
     { key: "request", label: t("home.chipRequest"), prompt: t("triage.requestPrompt"), stream: false },
+    {
+      key: "owner",
+      label: t("home.chipMessageOwner", { owner: ownerName }),
+      prompt: t("triage.messageOwnerPrompt", { owner: ownerName }),
+      stream: false,
+    },
   ];
+  const canStartNewChat = messages.length > 0 || loadingConversation || threadLoadError !== null;
 
   const hour = new Date().getHours();
   const greeting = t(hour < 12 ? "home.morning" : hour < 18 ? "home.afternoon" : "home.evening", {
@@ -2818,46 +2846,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   return (
     <div className="relative isolate flex h-full min-h-0 flex-1 flex-col overflow-hidden">
       <ChatStage phase={stagePhase} invokeKey={stageInvokeKey} active={active} />
-      <NavBar
-        title={t("chat.title")}
-        scrolled={!atTop}
-        leading={
-          <BarButton
-            label={t("chat.history")}
-            onClick={openHistory}
-            className="lg:hidden"
-          >
-            <HistoryIcon className="h-[22px] w-[22px]" />
-          </BarButton>
-        }
-        trailing={
-          <>
-            <BarButton
-              label={
-                discordConfigured
-                  ? t("triage.discordEscalate")
-                  : t("triage.reportEscalate", { owner: ownerName })
-              }
-              onClick={openReportSheet}
-            >
-              {discordConfigured ? (
-                <DiscordIcon className="h-[21px] w-[21px]" />
-              ) : (
-                <SendIcon className="h-[21px] w-[21px]" />
-              )}
-            </BarButton>
-            {(messages.length > 0 || loadingConversation || threadLoadError !== null) && (
-              <BarButton
-                label={t("chat.newChat")}
-                onClick={startNewChat}
-                className="animate-scale-in lg:hidden"
-              >
-                <ComposeIcon className="h-[21px] w-[21px]" />
-              </BarButton>
-            )}
-          </>
-        }
-      />
+      {/* Only the title up here: History and New chat sit beside the
+          composer, where a thumb reaches them, and the owner is one message
+          to the Assistant away rather than a Discord button in the corner. */}
+      <NavBar title={t("chat.title")} scrolled={!atTop} />
 
       {/* Conversation history lives in the desktop sidebar rather than behind
           a button — on a wide screen there is room for it to simply be there. */}
@@ -2876,7 +2868,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       {hasOpenedHistory && (
         <Suspense fallback={null}>
           <ChatHistorySheet
+            ref={historyDrawerRef}
             open={showHistory}
+            peeking={historyPeeking}
             onClose={closeHistory}
             history={history}
             conversationId={conversationId}
@@ -3138,19 +3132,31 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                         </button>
                       </div>
                     )}
-                    <ChatComposer
-                      ref={landingComposerRef}
-                      variant="landing"
-                      hasPendingImage={Boolean(pendingImage)}
-                      attachedStream={attachedStream}
-                      activeSession={activeSession}
-                      onToggleStream={handleToggleStream}
-                      onAttachImageClick={handleAttachImageClick}
-                      onPaste={handlePaste}
-                      onSubmit={handleComposerSubmit}
-                      onBlur={handleLandingBlur}
-                      lang={lang}
-                    />
+                    <div className="flex items-end gap-2">
+                      <ComposerSideButton label={t("chat.history")} onClick={openHistory}>
+                        <HistoryIcon className="h-[22px] w-[22px]" />
+                      </ComposerSideButton>
+                      <div className="min-w-0 flex-1">
+                        <ChatComposer
+                          ref={landingComposerRef}
+                          variant="landing"
+                          hasPendingImage={Boolean(pendingImage)}
+                          attachedStream={attachedStream}
+                          activeSession={activeSession}
+                          onToggleStream={handleToggleStream}
+                          onAttachImageClick={handleAttachImageClick}
+                          onPaste={handlePaste}
+                          onSubmit={handleComposerSubmit}
+                          onBlur={handleLandingBlur}
+                          lang={lang}
+                        />
+                      </div>
+                      {canStartNewChat && (
+                        <ComposerSideButton label={t("chat.newChat")} onClick={startNewChat}>
+                          <ComposeIcon className="h-[21px] w-[21px]" />
+                        </ComposerSideButton>
+                      )}
+                    </div>
                   </div>
 
                   <div className="flex flex-wrap items-center justify-center gap-2 sm:justify-start sm:gap-2.5">
@@ -3168,8 +3174,13 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                           }
                           void send(prompt, streamOverride);
                         }}
-                        className="min-h-[44px] min-w-[44px] whitespace-nowrap rounded-full bg-surface-2 px-3.5 py-2 text-footnote font-medium text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.12),inset_0_0_0_1px_rgb(255_255_255/0.08)] transition-[transform,background-color] duration-500 ease-spring hover:bg-surface-3 active:scale-95 sm:px-4 sm:py-2.5 sm:text-subhead"
+                        className={`inline-flex min-h-[44px] min-w-[44px] items-center gap-1.5 whitespace-nowrap rounded-full px-3.5 py-2 text-footnote font-medium transition-[transform,background-color] duration-500 ease-spring active:scale-95 sm:px-4 sm:py-2.5 sm:text-subhead ${
+                          key === "owner"
+                            ? "bg-accent/[0.14] text-accent-text shadow-[inset_0_0_0_1px_rgb(235_166_118/0.28)] hover:bg-accent/[0.2]"
+                            : "bg-surface-2 text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.12),inset_0_0_0_1px_rgb(255_255_255/0.08)] hover:bg-surface-3"
+                        }`}
                       >
+                        {key === "owner" && <SendIcon className="h-4 w-4 shrink-0" />}
                         {label}
                       </button>
                     ))}
@@ -3320,20 +3331,32 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
             </span>
           </p>
         )}
-        <ChatComposer
-          ref={threadComposerRef}
-          variant="thread"
-          busy={busy}
-          hasPendingImage={Boolean(pendingImage)}
-          attachedStream={attachedStream}
-          activeSession={activeSession}
-          onToggleStream={handleToggleStream}
-          onAttachImageClick={handleAttachImageClick}
-          onPaste={handlePaste}
-          onSubmit={handleComposerSubmit}
-          onStop={stopGenerating}
-          lang={lang}
-        />
+        <div className="mx-auto flex w-full max-w-3xl items-end gap-2">
+          <ComposerSideButton label={t("chat.history")} onClick={openHistory}>
+            <HistoryIcon className="h-[22px] w-[22px]" />
+          </ComposerSideButton>
+          <div className="min-w-0 flex-1">
+            <ChatComposer
+              ref={threadComposerRef}
+              variant="thread"
+              busy={busy}
+              hasPendingImage={Boolean(pendingImage)}
+              attachedStream={attachedStream}
+              activeSession={activeSession}
+              onToggleStream={handleToggleStream}
+              onAttachImageClick={handleAttachImageClick}
+              onPaste={handlePaste}
+              onSubmit={handleComposerSubmit}
+              onStop={stopGenerating}
+              lang={lang}
+            />
+          </div>
+          {canStartNewChat && (
+            <ComposerSideButton label={t("chat.newChat")} onClick={startNewChat}>
+              <ComposeIcon className="h-[21px] w-[21px]" />
+            </ComposerSideButton>
+          )}
+        </div>
       </div>
       {hasShownToast && (
         <Suspense fallback={null}>
@@ -3349,6 +3372,32 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 });
 
 export default ChatPage;
+
+/**
+ * A round button beside the composer, in the thumb's reach. Phones and
+ * tablets only: on a desktop the sidebar holds History and New chat.
+ */
+function ComposerSideButton({
+  label,
+  onClick,
+  children,
+}: {
+  label: string;
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      onClick={onClick}
+      className="glass mb-1 flex h-12 w-12 shrink-0 items-center justify-center rounded-full text-label transition-transform duration-200 ease-spring animate-scale-in active:scale-90 lg:hidden"
+    >
+      {children}
+    </button>
+  );
+}
 
 interface ChatComposerProps {
   variant: "landing" | "thread";

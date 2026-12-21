@@ -53,6 +53,7 @@ import {
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { BarButton, NavBar } from "../components/NavBar";
 import { PullToRefresh } from "../components/PullToRefresh";
+import { isTouchDevice } from "../utils/platform";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { ConfirmSheet, Sheet } from "../components/Sheet";
 import { SidebarSlot } from "../components/SidebarSlot";
@@ -1184,9 +1185,12 @@ export default function AdminPage() {
         large
         back={{ label: t("nav.account"), onClick: () => navigate("/account"), desktop: false }}
         trailing={
-          <BarButton label={t("requests.refresh")} onClick={() => void handleManualRefresh()}>
-            <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
-          </BarButton>
+          // Touch screens pull the list down to refresh instead.
+          isTouchDevice() ? undefined : (
+            <BarButton label={t("requests.refresh")} onClick={() => void handleManualRefresh()}>
+              <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
+            </BarButton>
+          )
         }
       >
         {isDesktop ? (

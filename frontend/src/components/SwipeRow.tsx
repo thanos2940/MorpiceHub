@@ -19,12 +19,15 @@ export function SwipeRow({
   actionLabel,
   onAction,
   contentClassName = "",
+  className = "",
 }: {
   children: ReactNode;
   actionLabel: string;
   onAction: () => void;
   /** Must include an opaque background, so the action hides underneath. */
   contentClassName?: string;
+  /** On the clipping frame, e.g. a card's corner radius. */
+  className?: string;
 }) {
   const contentRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
@@ -115,7 +118,7 @@ export function SwipeRow({
   const showAction = open || actionVisible;
 
   return (
-    <div className="relative overflow-hidden">
+    <div data-swipe-row={open ? "open" : "closed"} className={`relative overflow-hidden ${className}`}>
       <button
         type="button"
         onClick={() => {

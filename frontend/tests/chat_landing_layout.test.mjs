@@ -62,7 +62,7 @@ test("playback checkup card and quick-prompt chips preserve 44px minimum tap tar
   );
   assert.match(
     chatSrc,
-    /min-h-\[44px\] min-w-\[44px\] whitespace-nowrap rounded-full bg-surface-2/,
+    /min-h-\[44px\] min-w-\[44px\][^"`]*whitespace-nowrap rounded-full/,
     "Quick-prompt chips should preserve 44x44px minimum tap targets",
   );
 });

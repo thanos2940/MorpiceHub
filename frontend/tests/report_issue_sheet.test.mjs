@@ -30,9 +30,10 @@ test("Layout.tsx provides global useReportIssue hook with lazy-loaded ReportIssu
   assert.match(layoutSrc, /<LazyToast toast=\{reportToast\}/);
 });
 
-test("Chat.tsx routes header button, escalation chips, and widgets to global report sheet without prepareEscalation or location.state.escalate", () => {
+test("Chat.tsx routes escalation chips and widgets to global report sheet without prepareEscalation or location.state.escalate", () => {
   assert.match(chatSrc, /const \{ openReportIssue \} = useReportIssue\(\)/);
-  assert.match(chatSrc, /onClick=\{openReportSheet\}/);
+  // The header no longer carries a report button; the Assistant escalates.
+  assert.doesNotMatch(chatSrc, /onClick=\{openReportSheet\}/);
   assert.match(chatSrc, /else if \(resolvedIntent === "escalate"\)[\s\S]*openChatReportSheet\(issueSummary\)/);
   assert.match(chatSrc, /const handleWidgetEscalate = useCallback\([\s\S]*openChatReportSheet\(summary\)/);
   assert.doesNotMatch(chatSrc, /api\.prepareEscalation/);

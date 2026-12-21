@@ -35,7 +35,11 @@ test("Chat.tsx and ChatConfirmationCards.tsx adapt escalation icons and copy to 
   const chatTsx = readSrc("pages/Chat.tsx");
   const cardsTsx = readSrc("components/ChatConfirmationCards.tsx");
   assert.match(chatTsx, /discord_configured:\s*discordConfigured/);
-  assert.match(chatTsx, /t\("triage\.reportEscalate", \{ owner: ownerName \}\)/);
+  // No Discord or report button in the chat header: the owner is reached by
+  // asking the Assistant, starting from the "Message <owner>" chip.
+  assert.doesNotMatch(chatTsx, /<BarButton[\s\S]{0,400}<DiscordIcon/);
+  assert.match(chatTsx, /t\("home\.chipMessageOwner", \{ owner: ownerName \}\)/);
+  assert.match(chatTsx, /t\("triage\.messageOwnerPrompt", \{ owner: ownerName \}\)/);
   assert.match(cardsTsx, /discord_configured:\s*discordConfigured/);
   assert.match(cardsTsx, /t\("triage\.reportCardTitle"\)/);
   assert.match(cardsTsx, /t\("triage\.reportCardBlurb"\)/);

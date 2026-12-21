@@ -86,6 +86,10 @@ export function prefetchRouteChunk(
   return loader().catch(() => undefined);
 }
 
+function prefetchTabRoute(pathname: string): void {
+  void prefetchRouteChunk(pathname);
+}
+
 export function shouldHoldOfflineSession(
   user: unknown,
   offline: boolean,
@@ -221,7 +225,7 @@ export default function App() {
   const section = location.pathname.split("/")[1] ?? "";
 
   return (
-    <Layout>
+    <Layout prefetchRoute={prefetchTabRoute}>
       {shouldMountChat && (
         <div className={onChat ? "flex h-full min-h-0 flex-1 flex-col overflow-hidden" : "hidden"}>
           <ErrorBoundary resetKey={location.pathname}>

@@ -1,9 +1,8 @@
-import { memo } from "react";
+import { forwardRef, memo } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ComposeIcon, TrashIcon } from "./Icons";
-import { Sheet } from "./Sheet";
-import { SwipeRow } from "./SwipeRow";
+import { Drawer, type DrawerHandle } from "./Drawer";
 
 export interface ChatHistoryItem {
   id: number;
@@ -20,113 +19,123 @@ function formatWhen(iso: string, lang: "el" | "en"): string {
   });
 }
 
-export const ChatHistorySheet = memo(function ChatHistorySheet({
-  open,
-  onClose,
-  history,
-  conversationId,
-  lang,
-  onNewChat,
-  onOpenConversation,
-  onRemoveConversation,
-}: {
-  open: boolean;
-  onClose: () => void;
-  history: ChatHistoryItem[];
-  conversationId: number | null;
-  lang: "el" | "en";
-  onNewChat: () => void;
-  onOpenConversation: (id: number) => void;
-  onRemoveConversation: (id: number) => void;
-}) {
-  const { t } = useTranslation();
+/**
+ * Chat history on phones and tablets: a drawer from the left. It opens from
+ * the History button by the composer, or by swiping right on the chat, and
+ * swiping it left puts it away (see the gesture design). Rows keep a visible
+ * delete button rather than swipe-to-delete, so a swipe left on the list
+ * always means "close".
+ */
+export const ChatHistorySheet = memo(
+  forwardRef<
+    DrawerHandle,
+    {
+      open: boolean;
+      /** Mounted closed while a swipe on the chat decides whether to open it. */
+      peeking?: boolean;
+      onClose: () => void;
+      history: ChatHistoryItem[];
+      conversationId: number | null;
+      lang: "el" | "en";
+      onNewChat: () => void;
+      onOpenConversation: (id: number) => void;
+      onRemoveConversation: (id: number) => void;
+    }
+  >(function ChatHistorySheet(
+    {
+      open,
+      peeking = false,
+      onClose,
+      history,
+      conversationId,
+      lang,
+      onNewChat,
+      onOpenConversation,
+      onRemoveConversation,
+    },
+    ref,
+  ) {
+    const { t } = useTranslation();
 
-  return (
-    <Sheet open={open} onClose={onClose} title={t("chat.history")}>
-      {open ? (
-        <>
-          <div className="group-list">
-            <button
-              type="button"
-              onClick={() => {
-                onClose();
-                onNewChat();
-              }}
-              className="row row-press text-accent-text"
-            >
-              <ComposeIcon className="h-[22px] w-[22px] shrink-0" />
-              <span className="text-body font-medium">{t("chat.newChat")}</span>
-            </button>
-          </div>
+    return (
+      <Drawer
+        ref={ref}
+        open={open}
+        peeking={peeking}
+        onClose={onClose}
+        title={t("chat.history")}
+        footer={
+          <p className="pb-1 text-center text-footnote text-label-3 [@media(hover:hover)]:hidden">
+            {t("chat.historySwipeClose")}
+          </p>
+        }
+      >
+        <button
+          type="button"
+          onClick={() => {
+            onClose();
+            onNewChat();
+          }}
+          className="btn btn-filled flex h-12 w-full items-center justify-center gap-2 text-body font-semibold"
+        >
+          <ComposeIcon className="h-5 w-5 shrink-0" />
+          <span>{t("chat.newChat")}</span>
+        </button>
 
-          {history.length === 0 ? (
-            <p className="px-4 py-10 text-center text-subhead text-label-2">
-              {t("chat.historyEmptySheet", {
-                defaultValue:
-                  lang === "el"
-                    ? "Δεν υπάρχουν προηγούμενες συνομιλίες"
-                    : "No previous conversations",
-              })}
-            </p>
-          ) : (
-            <div className="group-list mt-5">
-              {history.map((conversation) => {
-                const current = conversationId === conversation.id;
-                return (
-                  <SwipeRow
-                    key={conversation.id}
-                    actionLabel={t("chat.delete", {
-                      defaultValue: lang === "el" ? "Διαγραφή" : "Delete",
-                    })}
-                    onAction={() => onRemoveConversation(conversation.id)}
-                    contentClassName="flex items-center bg-surface-solid-2"
+        {history.length === 0 ? (
+          <p className="px-4 py-10 text-center text-subhead text-label-2">
+            {t("chat.historyEmptySheet", {
+              defaultValue:
+                lang === "el" ? "Δεν υπάρχουν προηγούμενες συνομιλίες" : "No previous conversations",
+            })}
+          </p>
+        ) : (
+          <ul className="mt-4 space-y-0.5">
+            {history.map((conversation) => {
+              const current = conversationId === conversation.id;
+              return (
+                <li
+                  key={conversation.id}
+                  className={`flex items-center rounded-[14px] ${current ? "bg-fill-2" : ""}`}
+                >
+                  <button
+                    type="button"
+                    aria-current={current ? "true" : undefined}
+                    onClick={() => {
+                      onClose();
+                      onOpenConversation(conversation.id);
+                    }}
+                    className="flex min-h-[52px] min-w-0 flex-1 items-center rounded-[14px] px-3 py-2 text-left transition-colors active:bg-fill"
                   >
-                    <button
-                      type="button"
-                      aria-current={current ? "true" : undefined}
-                      onClick={() => {
-                        onClose();
-                        onOpenConversation(conversation.id);
-                      }}
-                      className="row row-press min-w-0 flex-1 pr-1"
-                    >
-                      <span className="min-w-0 flex-1">
-                        <span
-                          className={`block truncate text-body ${current ? "font-semibold text-accent-text" : "text-label"}`}
-                        >
-                          {conversation.title}
-                        </span>
-                        <span className="block text-footnote text-label-2">
-                          {formatWhen(conversation.updated_at, lang)}
-                        </span>
+                    <span className="min-w-0 flex-1">
+                      <span
+                        className={`block truncate text-body ${current ? "font-semibold text-accent-text" : "text-label"}`}
+                      >
+                        {conversation.title}
                       </span>
-                    </button>
-                    {/* Always visible so keyboard and screen reader users on touch devices can delete rows without swiping. */}
-                    <button
-                      type="button"
-                      onClick={() => onRemoveConversation(conversation.id)}
-                      className="flex h-12 w-12 shrink-0 items-center justify-center text-label-3 transition-colors hover:text-danger"
-                      aria-label={`${t("chat.delete", { defaultValue: lang === "el" ? "Διαγραφή" : "Delete" })} ${conversation.title}`}
-                    >
-                      <TrashIcon className="h-[18px] w-[18px]" />
-                    </button>
-                  </SwipeRow>
-                );
-              })}
-            </div>
-          )}
-          {history.length > 0 && (
-            <p className="group-footer [@media(hover:hover)]:hidden">
-              {t("chat.historySwipeHint", {
-                defaultValue:
-                  lang === "el"
-                    ? "Πάτησε το κουμπί διαγραφής ή σύρε αριστερά για εμφάνιση της Διαγραφής. Μπορείς να αναιρέσεις μέσα σε 5 δευτερόλεπτα."
-                    : "Tap the delete button or swipe left to reveal Delete. You can undo within 5 seconds.",
-              })}
-            </p>
-          )}
-        </>
-      ) : null}
-    </Sheet>
-  );
-});
+                      <span className="block text-footnote text-label-2">
+                        {formatWhen(conversation.updated_at, lang)}
+                      </span>
+                    </span>
+                  </button>
+                  {/* Always visible: the only way to delete here, for touch, keyboard and screen readers alike. */}
+                  <button
+                    type="button"
+                    onClick={() => onRemoveConversation(conversation.id)}
+                    className="flex h-12 w-12 shrink-0 items-center justify-center text-label-3 transition-colors hover:text-danger"
+                    aria-label={`${t("chat.delete", { defaultValue: lang === "el" ? "Διαγραφή" : "Delete" })} ${conversation.title}`}
+                  >
+                    <TrashIcon className="h-[18px] w-[18px]" />
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        {history.length > 0 && (
+          <p className="mt-3 px-3 text-footnote text-label-3">{t("chat.historyDeleteHint")}</p>
+        )}
+      </Drawer>
+    );
+  }),
+);

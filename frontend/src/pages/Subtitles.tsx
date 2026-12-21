@@ -56,6 +56,7 @@ import {
   SearchRowsSkeleton,
 } from "../components/Skeleton";
 import { PullToRefresh } from "../components/PullToRefresh";
+import { isTouchDevice } from "../utils/platform";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { ConfirmSheet, Sheet } from "../components/Sheet";
 import { Toast, type ToastData, type ToastDiagnostic } from "../components/Toast";
@@ -965,9 +966,12 @@ export default function SubtitlesPage() {
         back={selected ? { label: t("subtitles.back"), onClick: closeSelection } : undefined}
         backButtonRef={backButtonRef}
         trailing={
-          <BarButton label={t("requests.refresh")} onClick={() => void handleManualRefresh()}>
-            <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
-          </BarButton>
+          // Touch screens pull the list down to refresh instead.
+          isTouchDevice() ? undefined : (
+            <BarButton label={t("requests.refresh")} onClick={() => void handleManualRefresh()}>
+              <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
+            </BarButton>
+          )
         }
       >
         {!selected && (

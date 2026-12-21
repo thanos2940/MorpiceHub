@@ -28,6 +28,11 @@ import { useAppConfig } from "../appConfig";
 import { useAuth } from "../auth";
 import { usePolling } from "../hooks/usePolling";
 import { announceTabReselect } from "../hooks/useTabReselect";
+import {
+  TabSwipeLeadingContext,
+  useTabSwipe,
+  type TabSwipeLeadingHandler,
+} from "../hooks/useTabSwipe";
 import { setOwnerNameVariable } from "../i18n";
 import { isIOS } from "../utils/platform";
 import { syncPush } from "../utils/push";
@@ -77,7 +82,14 @@ type Tab = {
   icon: (props: { className?: string }) => JSX.Element;
 };
 
-export default function Layout({ children }: { children: ReactNode }) {
+export default function Layout({
+  children,
+  prefetchRoute,
+}: {
+  children: ReactNode;
+  /** Warms a tab's code before a swipe lands on it. */
+  prefetchRoute?: (path: string) => void;
+}) {
   const { t } = useTranslation();
   const { user, sessionExpired } = useAuth();
   const hasStatusBanner = useActiveStatusBanner() !== null;
@@ -245,6 +257,25 @@ export default function Layout({ children }: { children: ReactNode }) {
   }
   const mobileTabCount = tabs.length + 1;
 
+  // Swiping between tabs follows the tab bar's order, Profile last. Only on a
+  // tab's own first screen: deeper screens (a guide, Admin) keep their drags.
+  const mobilePillRef = useRef<HTMLSpanElement>(null);
+  const swipeLeadingRef = useRef<TabSwipeLeadingHandler | null>(null);
+  const swipeRoutes = useMemo(
+    () => [...tabs.map((tab) => tab.to), "/account"],
+    // The routes are fixed; only their labels follow the language.
+    [],
+  );
+  useTabSwipe({
+    mainRef,
+    pillRef: mobilePillRef,
+    routes: swipeRoutes,
+    index: swipeRoutes.indexOf(location.pathname),
+    navigate,
+    leading: swipeLeadingRef,
+    prefetch: prefetchRoute,
+  });
+
   // Tapping the tab you are already on goes back to the top of it, as on
   // iOS. From a screen deeper in the section (a guide, Server under Profile)
   // the link's own navigation already returns to the section's first screen.
@@ -375,7 +406,9 @@ export default function Layout({ children }: { children: ReactNode }) {
           }
         >
           <ReportIssueContextValue.Provider value={reportIssueController}>
-            <SidebarSlotProvider value={slotNode}>{children}</SidebarSlotProvider>
+            <TabSwipeLeadingContext.Provider value={swipeLeadingRef}>
+              <SidebarSlotProvider value={slotNode}>{children}</SidebarSlotProvider>
+            </TabSwipeLeadingContext.Provider>
           </ReportIssueContextValue.Provider>
         </main>
 
@@ -395,6 +428,7 @@ export default function Layout({ children }: { children: ReactNode }) {
           >
             <span aria-hidden="true" className="pointer-events-none absolute inset-1">
               <span
+                ref={mobilePillRef}
                 data-mobile-tab-pill=""
                 className={`block h-full rounded-full bg-gradient-to-b from-[rgb(255_246_236/0.2)] to-[rgb(255_246_236/0.09)] shadow-[inset_0_1px_0_rgb(255_255_255/0.14)] transition-[transform,opacity] duration-300 ease-spring ${
                   activeIndex >= 0 ? "opacity-100" : "opacity-0"

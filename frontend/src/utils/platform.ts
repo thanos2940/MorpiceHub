@@ -16,7 +16,11 @@ export function isStandalone(): boolean {
 }
 
 export function isTouchDevice(): boolean {
-  return typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(pointer: coarse)").matches
+  );
 }
 
 const MODAL_SELECTOR = '[role="dialog"], [role="alertdialog"], [aria-modal="true"]';

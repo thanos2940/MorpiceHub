@@ -65,6 +65,7 @@ import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { NotifyPrompt } from "../components/Notifications";
 import { Poster } from "../components/Poster";
 import { PullToRefresh } from "../components/PullToRefresh";
+import { isTouchDevice } from "../utils/platform";
 import { RequestCardSkeleton, SearchRowsSkeleton } from "../components/Skeleton";
 import { ConfirmSheet, Sheet } from "../components/Sheet";
 import { ContactOwnerActions, StuckBadge, StuckBanner, StuckReasonBlock } from "../components/StuckNotice";
@@ -1874,6 +1875,8 @@ export default function RequestsPage() {
     setItemToCancel(item);
   }, []);
 
+  const pullRefreshes = isTouchDevice();
+
   return (
     <div className="pb-tabbar">
       <PullToRefresh onRefresh={() => refreshAll(true)} />
@@ -1881,12 +1884,16 @@ export default function RequestsPage() {
         title={t("requests.title")}
         large
         trailing={
-          <BarButton
-            label={t("requests.refresh")}
-            onClick={() => void handleManualRefresh()}
-          >
-            <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
-          </BarButton>
+          // On touch screens pulling the list down refreshes it, so the
+          // corner keeps no button a thumb would have to stretch for.
+          pullRefreshes ? undefined : (
+            <BarButton
+              label={t("requests.refresh")}
+              onClick={() => void handleManualRefresh()}
+            >
+              <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
+            </BarButton>
+          )
         }
       >
         <RequestsSearchInput
