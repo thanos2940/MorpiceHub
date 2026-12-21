@@ -20,19 +20,18 @@ from typing import Any
 
 from sqlmodel import Session, select
 
-from app.async_utils import empty_list
 from app.config import settings
 from app.integrations.arr import arr_poster as _arr_poster
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
     TTL_METADATA,
     TTL_QUERY,
-    CircuitBreakerOpenError,
+    IntegrationCallResult,
     IntegrationError,
     ServiceMaintenanceError,
     async_ttl_cache,
+    call_integration,
     is_service_in_maintenance,
-    sanitize_error_message,
 )
 from app.integrations.plex import plex
 from app.integrations.plex_discover import plex_discover
@@ -277,6 +276,7 @@ class _AvailabilityIndex:
         "_season_complete",
         "_seasons",
         "degraded",
+        "maintenance",
     )
 
     def __init__(self) -> None:
@@ -289,6 +289,7 @@ class _AvailabilityIndex:
         self._by_tmdb: dict[int, list[int]] = {}
         self._by_tvdb: dict[int, list[int]] = {}
         self.degraded: dict[str, str] = {}
+        self.maintenance: list[str] = []
 
     def add(
         self,
@@ -572,114 +573,80 @@ _availability_index_cache: dict[str, tuple[float, _AvailabilityIndex]] = {}
 _availability_outages = OutageTracker()
 
 
+async def _noop_result(service: str, value: Any) -> IntegrationCallResult[Any]:
+    return IntegrationCallResult(service=service, value=value, status="ok")
+
+
 async def build_availability_index() -> _AvailabilityIndex:
     """Build the index from both *arr libraries.
 
-    Cached across callers when every configured *arr library responds. Services
-    in maintenance mode are skipped cleanly without warnings. When one active
-    library fails, the healthy library's data is preserved and returned without
-    caching the degraded composite result so the failing service is retried on
-    the next call (while the healthy client still hits its own per-method TTL
-    cache). Raises only if every active (configured and non-maintenance) library
-    fails.
+    Cached across callers when every configured *arr library responds. When one
+    configured library fails or is paused in maintenance, healthy data is
+    preserved and returned without caching the partial composite result so the
+    service recovers immediately once healthy or unpaused. Raises only if every
+    active (configured and non-maintenance) library genuinely fails (never when
+    all configured libraries are paused in maintenance).
     """
     radarr_configured = radarr.configured
     sonarr_configured = sonarr.configured
-    radarr_in_maintenance = radarr_configured and is_service_in_maintenance("radarr")
-    sonarr_in_maintenance = sonarr_configured and is_service_in_maintenance("sonarr")
-
-    if not radarr_in_maintenance and not sonarr_in_maintenance:
-        now = time.monotonic()
-        hit = _availability_index_cache.get("index")
-        if hit is not None and now - hit[0] < TTL_QUERY:
-            return hit[1]
-
-    radarr_active = radarr_configured and not radarr_in_maintenance
-    sonarr_active = sonarr_configured and not sonarr_in_maintenance
-    if radarr_in_maintenance:
-        _availability_outages.clear("radarr")
-    if sonarr_in_maintenance:
-        _availability_outages.clear("sonarr")
-
-    movies_res, series_res = await asyncio.gather(
-        radarr.get_library_movies() if radarr_active else empty_list(),
-        sonarr.get_library_series() if sonarr_active else empty_list(),
-        return_exceptions=True,
+    any_paused = (
+        (radarr_configured and is_service_in_maintenance("radarr"))
+        or (sonarr_configured and is_service_in_maintenance("sonarr"))
     )
 
-    degraded = False
-    maintenance_skipped = radarr_in_maintenance or sonarr_in_maintenance
+    now = time.monotonic()
+    hit = _availability_index_cache.get("index")
+    if not any_paused and hit is not None and now - hit[0] < TTL_QUERY:
+        return hit[1]
+
     degraded_sources: dict[str, str] = {}
+    maintenance_sources: list[str] = []
+
+    movies_outcome, series_outcome = await asyncio.gather(
+        call_integration(
+            "radarr",
+            radarr.get_library_movies,
+            default=[],
+            degraded=degraded_sources,
+            maintenance=maintenance_sources,
+            logger=log,
+            context="Radarr library for availability index",
+            outage_tracker=_availability_outages,
+        )
+        if radarr_configured
+        else _noop_result("radarr", []),
+        call_integration(
+            "sonarr",
+            sonarr.get_library_series,
+            default=[],
+            degraded=degraded_sources,
+            maintenance=maintenance_sources,
+            logger=log,
+            context="Sonarr library for availability index",
+            outage_tracker=_availability_outages,
+        )
+        if sonarr_configured
+        else _noop_result("sonarr", []),
+    )
+
     failures: list[Exception] = []
-    movies: list[dict] = []
-    series: list[dict] = []
+    if radarr_configured and movies_outcome.status == "degraded" and movies_outcome.exception is not None:
+        failures.append(movies_outcome.exception)
+    if sonarr_configured and series_outcome.status == "degraded" and series_outcome.exception is not None:
+        failures.append(series_outcome.exception)
 
-    if isinstance(movies_res, ServiceMaintenanceError):
-        radarr_active = False
-        maintenance_skipped = True
-        _availability_outages.clear("radarr")
-        log.debug("Radarr library skipped for availability index (maintenance mode)")
-    elif isinstance(movies_res, Exception):
-        if radarr_active:
-            degraded = True
-            failures.append(movies_res)
-            sanitized = sanitize_error_message(movies_res)
-            degraded_sources["radarr"] = sanitized
-            if isinstance(movies_res, CircuitBreakerOpenError):
-                log.debug("Radarr library skipped for availability index (circuit breaker open): %s", sanitized)
-            else:
-                _availability_outages.record_failure(
-                    "radarr",
-                    log,
-                    "Radarr library unavailable for availability index: %s",
-                    sanitized,
-                    repeat_message="Radarr library still unavailable for availability index: %s",
-                )
-    elif isinstance(movies_res, list):
-        movies = movies_res
-        if radarr_active:
-            _availability_outages.record_recovery(
-                "radarr",
-                log,
-                "Radarr library recovered for availability index",
-            )
+    movies: list[dict] = movies_outcome.value if isinstance(movies_outcome.value, list) else []
+    series: list[dict] = series_outcome.value if isinstance(series_outcome.value, list) else []
 
-    if isinstance(series_res, ServiceMaintenanceError):
-        sonarr_active = False
-        maintenance_skipped = True
-        _availability_outages.clear("sonarr")
-        log.debug("Sonarr library skipped for availability index (maintenance mode)")
-    elif isinstance(series_res, Exception):
-        if sonarr_active:
-            degraded = True
-            failures.append(series_res)
-            sanitized = sanitize_error_message(series_res)
-            degraded_sources["sonarr"] = sanitized
-            if isinstance(series_res, CircuitBreakerOpenError):
-                log.debug("Sonarr library skipped for availability index (circuit breaker open): %s", sanitized)
-            else:
-                _availability_outages.record_failure(
-                    "sonarr",
-                    log,
-                    "Sonarr library unavailable for availability index: %s",
-                    sanitized,
-                    repeat_message="Sonarr library still unavailable for availability index: %s",
-                )
-    elif isinstance(series_res, list):
-        series = series_res
-        if sonarr_active:
-            _availability_outages.record_recovery(
-                "sonarr",
-                log,
-                "Sonarr library recovered for availability index",
-            )
-
+    radarr_active = radarr_configured and movies_outcome.status != "maintenance"
+    sonarr_active = sonarr_configured and series_outcome.status != "maintenance"
     active_count = int(radarr_active) + int(sonarr_active)
     if active_count > 0 and len(failures) == active_count:
         raise failures[0]
 
     index = _AvailabilityIndex()
     index.degraded = degraded_sources
+    index.maintenance = maintenance_sources
 
     for movie in movies:
         index.add(
@@ -708,7 +675,7 @@ async def build_availability_index() -> _AvailabilityIndex:
             is_complete=bool(show_complete),
         )
 
-    if not degraded and not maintenance_skipped:
+    if not degraded_sources and not maintenance_sources:
         _availability_index_cache["index"] = (time.monotonic(), index)
 
     return index
@@ -719,10 +686,13 @@ build_availability_index.cache_clear = _availability_index_cache.clear  # type: 
 
 async def _plex_has_title(title: str, year: int | None, media_type: str | None) -> bool:
     """Last resort for titles no *arr instance manages (e.g. hand-added media)."""
-    if not plex.configured:
+    if not plex.configured or is_service_in_maintenance("plex"):
         return False
     try:
         results = await plex.search(title, limit=5)
+    except ServiceMaintenanceError:
+        log.debug("Skipped Plex library check for %s (maintenance mode)", title)
+        return False
     except Exception as exc:  # noqa: BLE001
         log.warning("Failed to check Plex library for %s: %s", title, exc)
         return False
@@ -749,7 +719,7 @@ async def warm_plex_lookups(
     those searches together up front turns each inline await into a cache hit,
     which is the difference between one round-trip and thirty in series.
     """
-    if not plex.configured:
+    if not plex.configured or is_service_in_maintenance("plex"):
         return
     pending = [t for t in dict.fromkeys(titles) if t]
     if not pending:
@@ -1550,57 +1520,64 @@ async def fetch_upcoming_and_recent(
     missing_title_fallback: str | None = "Unknown",
 ) -> dict[str, Any]:
     """Concurrently fetch Plex recently added items and Radarr/Sonarr calendar releases."""
-    recent_res, radarr_res, sonarr_res = await asyncio.gather(
-        plex.get_recently_added(limit=limit) if (include_recent and plex.configured) else empty_list(),
-        radarr.get_calendar(days=days) if (include_upcoming and radarr.configured) else empty_list(),
-        sonarr.get_calendar(days=days) if (include_upcoming and sonarr.configured) else empty_list(),
-        return_exceptions=True,
-    )
-
     degraded: dict[str, str] = {}
     maintenance: list[str] = []
+
+    recent_outcome, radarr_outcome, sonarr_outcome = await asyncio.gather(
+        call_integration(
+            "plex",
+            lambda: plex.get_recently_added(limit=limit),
+            default=[],
+            degraded=degraded,
+            maintenance=maintenance,
+            logger=log,
+            context="Plex recently added",
+        )
+        if (include_recent and plex.configured)
+        else _noop_result("plex", []),
+        call_integration(
+            "radarr",
+            lambda: radarr.get_calendar(days=days),
+            default=[],
+            degraded=degraded,
+            maintenance=maintenance,
+            logger=log,
+            context="Radarr calendar",
+        )
+        if (include_upcoming and radarr.configured)
+        else _noop_result("radarr", []),
+        call_integration(
+            "sonarr",
+            lambda: sonarr.get_calendar(days=days),
+            default=[],
+            degraded=degraded,
+            maintenance=maintenance,
+            logger=log,
+            context="Sonarr calendar",
+        )
+        if (include_upcoming and sonarr.configured)
+        else _noop_result("sonarr", []),
+    )
+
     recently_added: list[dict[str, Any]] = []
-    if include_recent:
-        if isinstance(recent_res, list):
-            recently_added = recent_res
-        elif isinstance(recent_res, ServiceMaintenanceError):
-            log.info("Plex recently added skipped: service in maintenance mode")
-            maintenance.append("plex")
-        elif isinstance(recent_res, Exception):
-            sanitized = sanitize_error_message(recent_res)
-            log.warning("Plex recently added failed: %s", sanitized)
-            degraded["plex"] = sanitized
+    if include_recent and isinstance(recent_outcome.value, list):
+        recently_added = recent_outcome.value
 
     movies_upcoming: list[dict[str, Any]] = []
     shows_upcoming: list[dict[str, Any]] = []
     if include_upcoming:
-        if isinstance(radarr_res, list):
+        if isinstance(radarr_outcome.value, list):
             movies_upcoming = [
                 _normalize_radarr_calendar_item(item)
-                for item in radarr_res
+                for item in radarr_outcome.value
                 if isinstance(item, dict)
             ]
-        elif isinstance(radarr_res, ServiceMaintenanceError):
-            log.info("Radarr calendar skipped: service in maintenance mode")
-            maintenance.append("radarr")
-        elif isinstance(radarr_res, Exception):
-            sanitized = sanitize_error_message(radarr_res)
-            log.warning("Radarr calendar failed: %s", sanitized)
-            degraded["radarr"] = sanitized
-
-        if isinstance(sonarr_res, list):
+        if isinstance(sonarr_outcome.value, list):
             shows_upcoming = [
                 _normalize_sonarr_calendar_item(item, missing_title_fallback=missing_title_fallback)
-                for item in sonarr_res
+                for item in sonarr_outcome.value
                 if isinstance(item, dict)
             ]
-        elif isinstance(sonarr_res, ServiceMaintenanceError):
-            log.info("Sonarr calendar skipped: service in maintenance mode")
-            maintenance.append("sonarr")
-        elif isinstance(sonarr_res, Exception):
-            sanitized = sanitize_error_message(sonarr_res)
-            log.warning("Sonarr calendar failed: %s", sanitized)
-            degraded["sonarr"] = sanitized
 
     upcoming = sorted([*movies_upcoming, *shows_upcoming], key=_upcoming_sort_key)
     return {

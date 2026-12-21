@@ -500,7 +500,12 @@ def test_status_and_subtitles_logs_are_redacted_and_fallbacks_preserved(
     assert r_status.json()["reason"] == "Tautulli is not responding"
 
     assert r_recent.status_code == 200
-    assert r_recent.json() == {"items": []}
+    recent_body = r_recent.json()
+    assert recent_body["items"] == []
+    assert recent_body["maintenance"] == []
+    assert "tautulli" in recent_body["degraded"]
+    assert "STATUS_TAUT_SECRET" not in recent_body["degraded"]["tautulli"]
+    assert "apikey=[redacted]" in recent_body["degraded"]["tautulli"]
 
     assert "STATUS_TAUT_SECRET" not in caplog.text
     assert "apikey=[redacted]" in caplog.text

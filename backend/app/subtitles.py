@@ -32,6 +32,7 @@ import uuid
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -44,6 +45,7 @@ from app.integrations.base import (
     CircuitBreakerOpenError,
     IntegrationError,
     ServiceMaintenanceError,
+    call_integration,
     is_service_in_maintenance,
 )
 from app.integrations.omnisub import OmnisubError, omnisub
@@ -201,6 +203,81 @@ async def _library_matches(client, id_field: str, build, query: str, limit: int)
     return found
 
 
+@dataclass(slots=True)
+class LibraryTitleSearchResult:
+    """Structured result for subtitle library title lookups."""
+
+    items: list[dict]
+    degraded: dict[str, str]
+    maintenance: list[str]
+
+
+async def find_library_titles_with_status(
+    query: str,
+    media_type: str | None = None,
+    year: int | None = None,
+    limit: int = 4,
+) -> LibraryTitleSearchResult:
+    """Titles matching `query` in the server's library, plus degraded/maintenance status."""
+    if find_library_titles is not _default_find_library_titles:
+        patched_items = await find_library_titles(query, media_type, year=year, limit=limit)
+        return LibraryTitleSearchResult(items=patched_items, degraded={}, maintenance=[])
+
+    if not query or not query.strip():
+        return LibraryTitleSearchResult(items=[], degraded={}, maintenance=[])
+    clean_query = query.strip()
+    if match := _YEAR_IN_QUERY_RE.search(clean_query):
+        if year is None:
+            year = int(match.group(1))
+        stripped = _YEAR_IN_QUERY_RE.sub(" ", clean_query).strip()
+        if stripped:
+            clean_query = stripped
+
+    degraded: dict[str, str] = {}
+    maintenance: list[str] = []
+    lookups = []
+    if media_type in (None, "movie") and radarr.configured:
+        lookups.append(
+            call_integration(
+                "radarr",
+                lambda: _library_matches(radarr, "tmdbId", _movie_item, clean_query, limit),
+                default=[],
+                degraded=degraded,
+                maintenance=maintenance,
+                logger=log,
+                context="Radarr library lookup for subtitles",
+            )
+        )
+    if media_type in (None, "show") and sonarr.configured:
+        lookups.append(
+            call_integration(
+                "sonarr",
+                lambda: _library_matches(sonarr, "tvdbId", _show_item, clean_query, limit),
+                default=[],
+                degraded=degraded,
+                maintenance=maintenance,
+                logger=log,
+                context="Sonarr library lookup for subtitles",
+            )
+        )
+
+    items: list[dict] = []
+    if lookups:
+        for outcome in await asyncio.gather(*lookups):
+            if isinstance(outcome.value, list):
+                items.extend(outcome.value)
+
+    items = [i for i in items if i["has_file"]]
+    wanted_norm = _normalise(clean_query)
+    items.sort(
+        key=lambda i: (
+            _normalise(i.get("title")) != wanted_norm,
+            (i.get("year") != year) if year else False,
+        )
+    )
+    return LibraryTitleSearchResult(items=items, degraded=degraded, maintenance=maintenance)
+
+
 async def find_library_titles(
     query: str,
     media_type: str | None = None,
@@ -213,38 +290,11 @@ async def find_library_titles(
     metadata search knows about but the library lacks are dropped here rather
     than offered and then refused.
     """
-    if not query or not query.strip():
-        return []
-    clean_query = query.strip()
-    if match := _YEAR_IN_QUERY_RE.search(clean_query):
-        if year is None:
-            year = int(match.group(1))
-        stripped = _YEAR_IN_QUERY_RE.sub(" ", clean_query).strip()
-        if stripped:
-            clean_query = stripped
+    result = await find_library_titles_with_status(query, media_type, year=year, limit=limit)
+    return result.items
 
-    lookups = []
-    if media_type in (None, "movie") and radarr.configured:
-        lookups.append(_library_matches(radarr, "tmdbId", _movie_item, clean_query, limit))
-    if media_type in (None, "show") and sonarr.configured:
-        lookups.append(_library_matches(sonarr, "tvdbId", _show_item, clean_query, limit))
 
-    items: list[dict] = []
-    for batch in await asyncio.gather(*lookups, return_exceptions=True):
-        if isinstance(batch, Exception):
-            log.warning("Library lookup for subtitles failed: %s", batch)
-            continue
-        items.extend(batch)
-
-    items = [i for i in items if i["has_file"]]
-    wanted_norm = _normalise(clean_query)
-    items.sort(
-        key=lambda i: (
-            _normalise(i.get("title")) != wanted_norm,
-            (i.get("year") != year) if year else False,
-        )
-    )
-    return items
+_default_find_library_titles = find_library_titles
 
 
 def omnisub_query(item: dict) -> dict:
