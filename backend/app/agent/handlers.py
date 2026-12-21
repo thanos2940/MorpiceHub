@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+import httpx
 from sqlmodel import Session, col, desc, select
 
 from app import subtitles
@@ -31,6 +32,7 @@ from app.config import settings
 from app.guides import search_guides as search_guide_docs
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
+    CircuitBreakerOpenError,
     IntegrationError,
     ServiceMaintenanceError,
     sanitize_error_message,
@@ -564,9 +566,125 @@ def build_maintenance_tool_result(service: str, locale: str = "en") -> dict[str,
     """Structured tool payload for planned maintenance (never attaches escalation chips)."""
     return {
         "maintenance": True,
+        "retryable": True,
         "error": format_maintenance_message(service, locale),
         "note": MAINTENANCE_MODEL_NOTE,
     }
+
+
+CIRCUIT_BREAKER_MODEL_NOTE = (
+    "This service is temporarily cooling down after recent failures (circuit breaker open). "
+    "Explain this plainly in the user's language and ask them to try again shortly."
+)
+
+
+def format_circuit_breaker_message(
+    service: str,
+    retry_after: int = 0,
+    locale: str = "en",
+) -> str:
+    """Return a localized, plain-language circuit-breaker cooldown message."""
+    key = (service or "").strip().lower()
+    retry_s = max(0, int(retry_after))
+    en_label, el_label, is_plural = _MAINTENANCE_SERVICE_LABELS.get(
+        key,
+        ("This service", "Αυτή η υπηρεσία", False),
+    )
+    if locale == "el":
+        verb = "ανταποκρίνονται" if is_plural else "ανταποκρίνεται"
+        if retry_s > 0:
+            return (
+                f"{el_label} δεν {verb} προσωρινά. "
+                f"Δοκίμασε ξανά σε {retry_s} δευτερόλεπτα."
+            )
+        return f"{el_label} δεν {verb} προσωρινά. Δοκίμασε ξανά σε λίγο."
+    verb = "are" if is_plural else "is"
+    if retry_s > 0:
+        return (
+            f"{en_label} {verb} temporarily unavailable while cooling down after recent errors. "
+            f"Please try again in {retry_s}s."
+        )
+    return (
+        f"{en_label} {verb} temporarily unavailable while cooling down after recent errors. "
+        "Please try again shortly."
+    )
+
+
+def build_circuit_breaker_tool_result(
+    service: str,
+    retry_after: int = 0,
+    locale: str = "en",
+) -> dict[str, Any]:
+    """Structured retryable tool payload when a service's circuit breaker is open."""
+    retry_s = max(0, int(retry_after))
+    return {
+        "circuit_breaker_open": True,
+        "retryable": True,
+        "retry_after": retry_s,
+        "error": format_circuit_breaker_message(service, retry_s, locale),
+        "note": CIRCUIT_BREAKER_MODEL_NOTE,
+    }
+
+
+def _unwrap_integration_cause(exc: BaseException) -> BaseException:
+    """Unwrap an AdminOpsError to its underlying IntegrationError cause when present."""
+    if isinstance(exc, AdminOpsError) and exc.cause is not None:
+        return exc.cause
+    return exc
+
+
+def build_integration_tool_error(
+    exc: BaseException,
+    locale: str = "en",
+    *,
+    prefix: str | None = None,
+) -> dict[str, Any]:
+    """Map an AdminOpsError or IntegrationError to a safe, structured tool result."""
+    cause = _unwrap_integration_cause(exc)
+    if isinstance(cause, ServiceMaintenanceError):
+        return build_maintenance_tool_result(cause.service, locale)
+    if isinstance(cause, CircuitBreakerOpenError):
+        return build_circuit_breaker_tool_result(cause.service, cause.retry_after, locale)
+    if isinstance(cause, IntegrationError):
+        safe = cause.public_message
+    elif isinstance(exc, AdminOpsError):
+        safe = exc.public_message
+    else:
+        safe = "Service request failed"
+    return {"error": f"{prefix}: {safe}" if prefix else safe}
+
+
+def build_integration_exec_error(
+    exc: BaseException,
+    locale: str = "en",
+    *,
+    error_code: str | None = None,
+) -> dict[str, Any] | None:
+    """Map maintenance or open-breaker causes to a retryable confirmation error payload."""
+    cause = _unwrap_integration_cause(exc)
+    if isinstance(cause, ServiceMaintenanceError):
+        out: dict[str, Any] = {
+            "ok": False,
+            "retryable": True,
+            "maintenance": True,
+            "message": format_maintenance_message(cause.service, locale),
+        }
+        if error_code:
+            out["error_code"] = error_code
+        return out
+    if isinstance(cause, CircuitBreakerOpenError):
+        retry_s = max(0, int(cause.retry_after))
+        out = {
+            "ok": False,
+            "retryable": True,
+            "circuit_breaker_open": True,
+            "retry_after": retry_s,
+            "message": format_circuit_breaker_message(cause.service, retry_s, locale),
+        }
+        if error_code:
+            out["error_code"] = error_code
+        return out
+    return None
 
 
 def _partial_maintenance_note(labels: list[str], locale: str = "en") -> str:
@@ -3404,9 +3522,50 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
 
     except ServiceMaintenanceError:
         raise
+    except CircuitBreakerOpenError as exc:
+        log.info(
+            "download_media deferred for %s: %s circuit breaker open (retry in %ds)",
+            title,
+            exc.service,
+            exc.retry_after,
+        )
+        breaker = build_integration_exec_error(exc, ctx.locale)
+        assert breaker is not None
+        msg = breaker["message"]
+        return {
+            **_download_failure(service, title, msg),
+            "media_type": resolved_type,
+            **breaker,
+        }
+    except IntegrationError as exc:
+        log.warning("download_media failed for %s: %s", title, sanitize_error_message(exc))
+        err_msg = exc.public_message
+        return {
+            "ok": False,
+            "title": title,
+            "media_type": resolved_type,
+            "service": service,
+            "error": err_msg,
+            "error_diagnosis": f"Service error ({service.title()}): {err_msg}",
+            "message": (
+                f"Δεν μπόρεσα να ξεκινήσω αναζήτηση για το «{title}»: {err_msg}"
+                if el
+                else f"Failed to process search for {title}: {err_msg}"
+            ),
+            "created_new": False,
+            "already_present": False,
+            "search_fired": False,
+            "command_name": None,
+            "monitored": False,
+        }
     except Exception as exc:
-        log.warning("download_media failed for %s: %s", title, exc)
-        err_msg = str(exc)
+        log.warning("download_media failed for %s: %s", title, sanitize_error_message(exc))
+        if isinstance(exc, httpx.TimeoutException):
+            err_msg = f"[{service}] timed out"
+        elif isinstance(exc, httpx.TransportError):
+            err_msg = f"[{service}] unreachable"
+        else:
+            err_msg = f"[{service}] request failed"
         return {
             "ok": False,
             "title": title,
@@ -3444,6 +3603,20 @@ def _download_failure(service: str, title: str, message: str) -> dict:
         "search_fired": False,
         "command_name": None,
         "monitored": False,
+    }
+
+
+def _download_breaker_failure(
+    service: str,
+    title: str,
+    exc: CircuitBreakerOpenError,
+    locale: str,
+) -> dict[str, Any]:
+    """Structured retryable failure shape when Radarr/Sonarr circuit breaker is open."""
+    breaker = build_circuit_breaker_tool_result(exc.service, exc.retry_after, locale)
+    return {
+        **_download_failure(service, title, breaker["error"]),
+        **breaker,
     }
 
 
@@ -3532,16 +3705,20 @@ async def prepare_download_media(
         cached_lookup = inferred_candidates[service]
         if isinstance(cached_lookup, ServiceMaintenanceError):
             raise cached_lookup
+        if isinstance(cached_lookup, CircuitBreakerOpenError):
+            return _download_breaker_failure(service, title, cached_lookup, ctx.locale)
         if isinstance(cached_lookup, IntegrationError):
-            return _download_failure(service, title, str(cached_lookup))
+            return _download_failure(service, title, cached_lookup.public_message)
         candidates = cached_lookup
     else:
         try:
             candidates = await client.lookup(title)
         except ServiceMaintenanceError:
             raise
+        except CircuitBreakerOpenError as exc:
+            return _download_breaker_failure(service, title, exc, ctx.locale)
         except IntegrationError as exc:
-            return _download_failure(service, title, str(exc))
+            return _download_failure(service, title, exc.public_message)
 
     if year:
         exact = [c for c in candidates if c.get("year") == year]
@@ -4875,9 +5052,12 @@ def _admin_exec_error(
 
 def _admin_ops_exec_error(locale: str, exc: AdminOpsError) -> dict[str, Any]:
     """Map an Owner Ops service error to a structured, localized confirmation error."""
+    mapped = build_integration_exec_error(exc, locale, error_code=exc.error_code)
+    if mapped is not None:
+        return mapped
     if exc.error_code:
         return _admin_exec_error(locale, exc.error_code, error_params=exc.error_params or None)
-    return {"ok": False, "message": exc.message}
+    return {"ok": False, "message": exc.public_message}
 
 
 def _admin_denied_execute(locale: str = "en") -> dict[str, Any]:
@@ -4900,7 +5080,7 @@ async def admin_get_live_sessions(ctx: ToolContext) -> dict:
     try:
         res = await admin_ops.get_live_sessions()
     except AdminOpsError as exc:
-        return {"error": f"Stream monitoring failed: {exc.message}"}
+        return build_integration_tool_error(exc, ctx.locale, prefix="Stream monitoring failed")
 
     if not res["available"]:
         return res
@@ -5055,7 +5235,11 @@ async def admin_get_pulsarr_approvals(
     try:
         res = await admin_ops.get_pulsarr_approvals(status=status, include_stats=False)
     except AdminOpsError as exc:
-        return {"error": f"Could not load Pulsarr approvals: {exc.message}"}
+        return build_integration_tool_error(
+            exc,
+            ctx.locale,
+            prefix="Could not load Pulsarr approvals",
+        )
 
     if not res["configured"]:
         return {
@@ -5204,13 +5388,24 @@ async def execute_admin_review_pulsarr_approval(
                 request_id,
                 exc.cause.service,
             )
-            return {
-                "ok": False,
-                "retryable": True,
-                "maintenance": True,
-                "error_code": exc.error_code or "approval_action_failed",
-                "message": format_maintenance_message(exc.cause.service, ctx.locale),
-            }
+            return build_integration_exec_error(
+                exc,
+                ctx.locale,
+                error_code=exc.error_code or "approval_action_failed",
+            ) or _admin_ops_exec_error(ctx.locale, exc)
+        if isinstance(exc.cause, CircuitBreakerOpenError):
+            log.info(
+                "Chat admin %s request %s deferred: %s circuit breaker open (retry in %ds)",
+                decision,
+                request_id,
+                exc.cause.service,
+                exc.cause.retry_after,
+            )
+            return build_integration_exec_error(
+                exc,
+                ctx.locale,
+                error_code=exc.error_code or "approval_action_failed",
+            ) or _admin_ops_exec_error(ctx.locale, exc)
         if exc.cause is not None:
             log.warning(
                 "Chat admin %s request %s failed: %s",
@@ -5247,8 +5442,12 @@ async def admin_get_all_quotas(ctx: ToolContext) -> dict:
         return {"error": "Admin access required."}
 
     res = await admin_ops.get_quotas()
+    if res.get("maintenance"):
+        return build_maintenance_tool_result("pulsarr", ctx.locale)
     configured = bool(res.get("configured"))
     raw_users = list(res.get("users") or [])
+    degraded = res.get("degraded") or {}
+    is_degraded = bool(degraded)
     _max_quota_users = 25
 
     compact_users: list[dict[str, Any]] = []
@@ -5261,7 +5460,8 @@ async def admin_get_all_quotas(ctx: ToolContext) -> dict:
             compact_q and (compact_q.get("movie") is not None or compact_q.get("show") is not None)
         )
         if configured and not has_meter and can_request:
-            unmetered_count += 1
+            if not is_degraded:
+                unmetered_count += 1
             continue
         user_item: dict[str, Any] = {"username": entry.get("username")}
         if not can_request:
@@ -5286,6 +5486,8 @@ async def admin_get_all_quotas(ctx: ToolContext) -> dict:
     }
     if unmetered_count > 0:
         out_quotas["unmetered_users_count"] = unmetered_count
+    if degraded:
+        out_quotas["degraded"] = dict(degraded)
     # The card gets full rows: `_widgets` is popped before the model sees the
     # result, so it does not cost context the way `users` above would.
     widget_keys = ("user_id", "username", "role", "pulsarr_user_id", "can_request", "pending_held", "quota")
@@ -5907,6 +6109,9 @@ async def execute_admin_revert_subtitle_timing(
             override_episode=payload.get("episode"),
         )
     except AdminOpsError as exc:
+        mapped = build_integration_exec_error(exc, ctx.locale, error_code=exc.error_code)
+        if mapped is not None:
+            return mapped
         if exc.code and exc.code != "omnisub_unconfigured":
             return {"ok": False, "message": subtitles.error_message(exc.code, ctx.locale, exc.extra)}
         return _admin_ops_exec_error(ctx.locale, exc)

@@ -389,8 +389,11 @@ export default function AdminPage() {
   const [quotasConfigured, setQuotasConfigured] = useState(
     () => initialCache.quotas?.configured ?? true,
   );
+  const [quotasMaintenance, setQuotasMaintenance] = useState(
+    () => Boolean(initialCache.quotas?.maintenance),
+  );
   const [quotasDegraded, setQuotasDegraded] = useState<Record<string, string>>(
-    () => initialCache.quotas?.degraded ?? {},
+    () => (initialCache.quotas?.maintenance ? {} : (initialCache.quotas?.degraded ?? {})),
   );
 
   const [mutations, setMutations] = useState<SharedMutationItem[]>(
@@ -573,8 +576,9 @@ export default function AdminPage() {
           const q = await api.adminQuotas(opts);
           if (isStale()) return;
           setQuotasConfigured(q.configured);
+          setQuotasMaintenance(Boolean(q.maintenance));
           setQuotas(q.users ?? []);
-          setQuotasDegraded(q.degraded ?? {});
+          setQuotasDegraded(q.maintenance ? {} : (q.degraded ?? {}));
         } else if (targetTab === "mutations") {
           const m = await api.adminSharedMutations(opts);
           if (isStale()) return;
@@ -2244,6 +2248,14 @@ export default function AdminPage() {
                     icon={<AlertIcon className="h-7 w-7" />}
                     title={t("admin.ops.pulsarrNotConfigured")}
                     blurb={t("admin.ops.pulsarrNotConfiguredBlurb")}
+                  />
+                ) : quotasMaintenance ? (
+                  <EmptyState
+                    framed
+                    tone="amber"
+                    icon={<InfoIcon className="h-7 w-7" />}
+                    title={t("admin.ops.quotasMaintenanceTitle")}
+                    blurb={t("admin.ops.quotasMaintenanceBlurb")}
                   />
                 ) : quotas.length === 0 ? (
                   <EmptyState

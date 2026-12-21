@@ -30,13 +30,15 @@ from app.agent.handlers import (
     PREPARE_HANDLERS,
     READ_HANDLERS,
     ToolContext,
+    build_circuit_breaker_tool_result,
     build_maintenance_tool_result,
+    format_circuit_breaker_message,
     format_maintenance_message,
 )
 from app.agent.prompt import build_system_instruction
 from app.agent.tools import WRITE_TOOLS, get_tools_for_user, tool_names
 from app.config import settings
-from app.integrations.base import ServiceMaintenanceError
+from app.integrations.base import CircuitBreakerOpenError, ServiceMaintenanceError
 from app.models import (
     Conversation,
     Message,
@@ -266,6 +268,14 @@ async def _dispatch(ctx: ToolContext, name: str, arguments: dict) -> dict:
     except ServiceMaintenanceError as exc:
         log.info("Tool %s skipped: %s in maintenance mode", name, exc.service)
         return build_maintenance_tool_result(exc.service, ctx.locale)
+    except CircuitBreakerOpenError as exc:
+        log.info(
+            "Tool %s skipped: %s circuit breaker open (retry in %ds)",
+            name,
+            exc.service,
+            exc.retry_after,
+        )
+        return build_circuit_breaker_tool_result(exc.service, exc.retry_after, ctx.locale)
     except Exception:  # a tool must not kill the turn
         log.exception("Tool %s failed", name)
         return {"error": f"{name} failed unexpectedly."}
@@ -1558,6 +1568,27 @@ async def execute_confirmation(
         if isinstance(kind, str) and kind:
             out_maint["_confirmation_kind"] = kind
         return out_maint
+    except CircuitBreakerOpenError as exc:
+        log.info(
+            "Confirmed %s deferred for %s: %s circuit breaker open (retry in %ds)",
+            kind,
+            ctx.user.username,
+            exc.service,
+            exc.retry_after,
+        )
+        pending.release(token)
+        retry_s = max(0, int(exc.retry_after))
+        out_breaker: dict[str, Any] = {
+            "ok": False,
+            "retryable": True,
+            "circuit_breaker_open": True,
+            "retry_after": retry_s,
+            "conversation_id": conversation_id,
+            "message": format_circuit_breaker_message(exc.service, retry_s, ctx.locale),
+        }
+        if isinstance(kind, str) and kind:
+            out_breaker["_confirmation_kind"] = kind
+        return out_breaker
     except Exception:  # a failed action must stay retryable
         log.exception("Confirmed %s failed for %s", kind, ctx.user.username)
         pending.release(token)

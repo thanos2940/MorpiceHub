@@ -325,3 +325,26 @@ test("Admin Downloads and Streams tabs check maintenance before unavailable with
   }
 });
 
+test("Admin Quotas tab tracks maintenance flag and renders amber maintenance EmptyState in EN and EL", () => {
+  const adminSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Admin.tsx"), "utf8");
+  const apiSrc = fs.readFileSync(path.join(frontendRoot, "src/api.ts"), "utf8");
+
+  assert.match(apiSrc, /export interface AdminQuotasResponse[\s\S]*?maintenance\?: boolean;/);
+  assert.match(
+    adminSrc,
+    /const \[quotasMaintenance, setQuotasMaintenance\] = useState\(\s*\(\) => Boolean\(initialCache\.quotas\?\.maintenance\),?\s*\);/,
+  );
+  assert.match(adminSrc, /setQuotasMaintenance\(Boolean\(q\.maintenance\)\);/);
+  assert.match(
+    adminSrc,
+    /\) : quotasMaintenance \? \([\s\S]*?<EmptyState[\s\S]*?tone="amber"[\s\S]*?admin\.ops\.quotasMaintenanceTitle[\s\S]*?admin\.ops\.quotasMaintenanceBlurb[\s\S]*?\) : quotas\.length === 0 \? \(/,
+  );
+
+  for (const lang of ["en", "el"]) {
+    const tFixed = i18n.getFixedT(lang);
+    assert.ok(tFixed("admin.ops.quotasMaintenanceTitle") !== "admin.ops.quotasMaintenanceTitle");
+    assert.ok(tFixed("admin.ops.quotasMaintenanceBlurb") !== "admin.ops.quotasMaintenanceBlurb");
+  }
+});
+
+
