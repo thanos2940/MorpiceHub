@@ -33,7 +33,6 @@ import {
   ChatIcon,
   CheckIcon,
   DownloadIcon,
-  FilmIcon,
   FlameIcon,
   ChevronDown,
   HistoryIcon,
@@ -48,6 +47,7 @@ import {
 import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { BarButton, NavBar } from "../components/NavBar";
+import { Poster } from "../components/Poster";
 import { PullToRefresh } from "../components/PullToRefresh";
 import { QuotaMeterRow } from "../components/QuotaMeterRow";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
@@ -2974,17 +2974,11 @@ const ApprovalCard = memo(function ApprovalCard({
   return (
     <article className="rounded-card bg-surface p-4 sm:p-5">
       <div className="flex gap-3.5">
-        {item.thumb ? (
-          <img
-            src={item.thumb}
-            alt={item.title}
-            className="h-20 w-14 shrink-0 rounded-lg object-cover ring-1 ring-white/10"
-          />
-        ) : (
-          <span className="flex h-20 w-14 shrink-0 items-center justify-center rounded-lg bg-fill-2 text-label-3">
-            <FilmIcon className="h-6 w-6" />
-          </span>
-        )}
+        <Poster
+          src={item.thumb}
+          alt={item.title}
+          className="h-20 w-14 rounded-lg"
+        />
         <div className="min-w-0 flex-1">
           <h2 className="text-body font-semibold text-label">{item.title}</h2>
           <p className="mt-0.5 text-subhead text-label-2">
