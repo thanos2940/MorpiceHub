@@ -328,6 +328,6 @@ test("Requests.tsx clears requestedKeys on cancel and watchlist removal and rend
     "Discover rows must match via matchDiscoverCandidateStatus",
   );
   // Distinct year and media type badges
-  assert.match(src, /\{c\.year != null && \(\s*<span[^>]*>\s*\{c\.year\}/);
+  assert.match(src, /\{(?:c|candidate)\.year != null && \(\s*<span[^>]*>\s*\{(?:c|candidate)\.year\}/);
   assert.match(src, /<span[^>]*>\s*\{mediaTypeLabel\}/);
 });
