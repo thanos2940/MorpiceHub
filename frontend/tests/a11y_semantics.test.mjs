@@ -86,6 +86,9 @@ test("Heading levels are normalized with no skipped ranks and no headings in Toa
   const chatWidgets = readSrc("components/ChatWidgets.tsx");
   assert.doesNotMatch(chatWidgets, /<h[3-6]\b/, "ChatWidgets.tsx must not skip down to h3-h6");
 
+  const adminChatWidgets = readSrc("components/AdminChatWidgets.tsx");
+  assert.doesNotMatch(adminChatWidgets, /<h[3-6]\b/, "AdminChatWidgets.tsx must not skip down to h3-h6");
+
   const stuckNotice = readSrc("components/StuckNotice.tsx");
   assert.doesNotMatch(stuckNotice, /<h[3-6]\b/, "StuckNotice.tsx must use h2 without skipping from h1");
 

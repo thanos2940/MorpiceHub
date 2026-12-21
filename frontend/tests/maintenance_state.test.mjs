@@ -25,7 +25,7 @@ const server = await createServer({
 
 const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
 const i18n = i18nMod.default;
-const { ChatWidgets } = await server.ssrLoadModule("./src/components/ChatWidgets.tsx");
+const { AdminChatWidget } = await server.ssrLoadModule("./src/components/AdminChatWidgets.tsx");
 const {
   filterDegradedForMaintenance,
   isCompositeDegradedKeyInMaintenance,
@@ -58,7 +58,7 @@ test("AdminHealthWidget renders tag-amber maintenance pill in EN and EL while ke
 
   const enHtml = await renderInLang(
     "en",
-    React.createElement(ChatWidgets, { widgets: [widget] }),
+    React.createElement(AdminChatWidget, { widget }),
   );
   assert.match(enHtml, /icon-tile tile-red/);
   assert.match(enHtml, /tag tag-green"><span class="capitalize">plex<\/span><span class="font-normal">· Online<\/span>/);
@@ -70,7 +70,7 @@ test("AdminHealthWidget renders tag-amber maintenance pill in EN and EL while ke
 
   const elHtml = await renderInLang(
     "el",
-    React.createElement(ChatWidgets, { widgets: [widget] }),
+    React.createElement(AdminChatWidget, { widget }),
   );
   assert.match(elHtml, /icon-tile tile-red/);
   assert.match(elHtml, /tag tag-amber"><span class="capitalize">radarr<\/span><span class="font-normal">· Σε συντήρηση<\/span>/);
@@ -90,12 +90,12 @@ test("AdminHealthWidget derives header tile tone and EN/EL footer summary across
       sonarr: { configured: true, reachable: false, maintenance: true },
     },
   };
-  const maintEn = await renderInLang("en", React.createElement(ChatWidgets, { widgets: [maintenanceWidget] }));
+  const maintEn = await renderInLang("en", React.createElement(AdminChatWidget, { widget: maintenanceWidget }));
   assert.match(maintEn, /icon-tile tile-amber/);
   assert.match(maintEn, /text-warning">2 services are in maintenance\.<\/p>/);
   assert.doesNotMatch(maintEn, /All configured services are reachable\./);
 
-  const maintEl = await renderInLang("el", React.createElement(ChatWidgets, { widgets: [maintenanceWidget] }));
+  const maintEl = await renderInLang("el", React.createElement(AdminChatWidget, { widget: maintenanceWidget }));
   assert.match(maintEl, /icon-tile tile-amber/);
   assert.match(maintEl, /text-warning">2 υπηρεσίες βρίσκονται σε συντήρηση\.<\/p>/);
   assert.doesNotMatch(maintEl, /Όλες οι ρυθμισμένες υπηρεσίες είναι προσβάσιμες\./);
@@ -111,12 +111,12 @@ test("AdminHealthWidget derives header tile tone and EN/EL footer summary across
       { path: "/data", total_gb: 1000, used_gb: 960, free_gb: 40, low: true },
     ],
   };
-  const lowDiskEn = await renderInLang("en", React.createElement(ChatWidgets, { widgets: [lowDiskWidget] }));
+  const lowDiskEn = await renderInLang("en", React.createElement(AdminChatWidget, { widget: lowDiskWidget }));
   assert.match(lowDiskEn, /icon-tile tile-red/);
   assert.doesNotMatch(lowDiskEn, /All configured services are reachable\./);
   assert.doesNotMatch(lowDiskEn, /configured service/);
 
-  const lowDiskEl = await renderInLang("el", React.createElement(ChatWidgets, { widgets: [lowDiskWidget] }));
+  const lowDiskEl = await renderInLang("el", React.createElement(AdminChatWidget, { widget: lowDiskWidget }));
   assert.match(lowDiskEl, /icon-tile tile-red/);
   assert.doesNotMatch(lowDiskEl, /Όλες οι ρυθμισμένες υπηρεσίες είναι προσβάσιμες\./);
 
@@ -132,11 +132,11 @@ test("AdminHealthWidget derives header tile tone and EN/EL footer summary across
       { path: "/data", total_gb: 1000, used_gb: 400, free_gb: 600, low: false },
     ],
   };
-  const healthyEn = await renderInLang("en", React.createElement(ChatWidgets, { widgets: [healthyWidget] }));
+  const healthyEn = await renderInLang("en", React.createElement(AdminChatWidget, { widget: healthyWidget }));
   assert.match(healthyEn, /icon-tile tile-green/);
   assert.match(healthyEn, /text-positive">All configured services are reachable\.<\/p>/);
 
-  const healthyEl = await renderInLang("el", React.createElement(ChatWidgets, { widgets: [healthyWidget] }));
+  const healthyEl = await renderInLang("el", React.createElement(AdminChatWidget, { widget: healthyWidget }));
   assert.match(healthyEl, /icon-tile tile-green/);
   assert.match(healthyEl, /text-positive">Όλες οι ρυθμισμένες υπηρεσίες είναι προσβάσιμες\.<\/p>/);
 
@@ -149,13 +149,13 @@ test("AdminHealthWidget derives header tile tone and EN/EL footer summary across
       maintainerr: { configured: false, reachable: false, maintenance: false },
     },
   };
-  const unconfEn = await renderInLang("en", React.createElement(ChatWidgets, { widgets: [unconfiguredWidget] }));
+  const unconfEn = await renderInLang("en", React.createElement(AdminChatWidget, { widget: unconfiguredWidget }));
   assert.match(unconfEn, /icon-tile tile-green/);
   assert.doesNotMatch(unconfEn, /icon-tile tile-red/);
   assert.doesNotMatch(unconfEn, /All configured services are reachable\./);
   assert.doesNotMatch(unconfEn, /unreachable\./);
 
-  const unconfEl = await renderInLang("el", React.createElement(ChatWidgets, { widgets: [unconfiguredWidget] }));
+  const unconfEl = await renderInLang("el", React.createElement(AdminChatWidget, { widget: unconfiguredWidget }));
   assert.match(unconfEl, /icon-tile tile-green/);
   assert.doesNotMatch(unconfEl, /icon-tile tile-red/);
   assert.doesNotMatch(unconfEl, /Όλες οι ρυθμισμένες υπηρεσίες είναι προσβάσιμες\./);
@@ -265,7 +265,7 @@ test("AdminHealthWidget suppresses degraded alert banner for paused services and
 
   const pausedHtml = await renderInLang(
     "en",
-    React.createElement(ChatWidgets, { widgets: [pausedWidget] }),
+    React.createElement(AdminChatWidget, { widget: pausedWidget }),
   );
   assert.doesNotMatch(pausedHtml, /role="alert"/);
   assert.doesNotMatch(pausedHtml, /Partial outage/);
@@ -292,7 +292,7 @@ test("AdminHealthWidget suppresses degraded alert banner for paused services and
 
   const mixedHtml = await renderInLang(
     "en",
-    React.createElement(ChatWidgets, { widgets: [mixedWidget] }),
+    React.createElement(AdminChatWidget, { widget: mixedWidget }),
   );
   assert.match(mixedHtml, /role="alert"/);
   assert.match(mixedHtml, /Partial outage: Sonarr/);

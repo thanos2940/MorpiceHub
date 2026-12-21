@@ -101,11 +101,16 @@ test("pill counts and service status subtext do not apply compounding text opaci
     path.join(frontendDir, "src/components/ChatWidgets.tsx"),
     "utf8",
   );
+  const adminChatWidgetsSrc = fs.readFileSync(
+    path.join(frontendDir, "src/components/AdminChatWidgets.tsx"),
+    "utf8",
+  );
 
   assert.doesNotMatch(adminSrc, /tabular-nums\s+opacity-(?:60|75)/);
   assert.doesNotMatch(requestsSrc, /tabular-nums\s+opacity-(?:60|75)/);
   assert.doesNotMatch(subtitlesSrc, /tabular-nums\s+opacity-(?:60|75)/);
   assert.doesNotMatch(chatWidgetsSrc, /<span className="opacity-85">· \{label\}<\/span>/);
+  assert.doesNotMatch(adminChatWidgetsSrc, /<span className="opacity-85">· \{label\}<\/span>/);
 });
 
 function walkFiles(dir) {

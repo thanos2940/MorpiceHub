@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const appSrc = fs.readFileSync(path.join(root, "src/App.tsx"), "utf8");
 const chatSrc = fs.readFileSync(path.join(root, "src/pages/Chat.tsx"), "utf8");
+const chatWidgetsSrc = fs.readFileSync(path.join(root, "src/components/ChatWidgets.tsx"), "utf8");
 const guidesSrc = fs.readFileSync(path.join(root, "src/pages/Guides.tsx"), "utf8");
 const assetsDir = path.join(root, "dist/assets");
 
@@ -60,6 +61,18 @@ checkNoStaticImport(
   "src/pages/Chat.tsx",
   "\\.\\./components/ChatWidgets",
   "ChatWidgets (../components/ChatWidgets)",
+);
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./components/AdminChatWidgets",
+  "AdminChatWidgets (../components/AdminChatWidgets)",
+);
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./utils/chatWidgets",
+  "chatWidgets helpers (../utils/chatWidgets)",
 );
 checkNoStaticImport(
   chatSrc,
@@ -141,6 +154,19 @@ checkHasLazyImport(
 );
 
 checkNoStaticImport(
+  chatWidgetsSrc,
+  "src/components/ChatWidgets.tsx",
+  "\\./AdminChatWidgets",
+  "AdminChatWidgets (./AdminChatWidgets)",
+);
+checkHasLazyImport(
+  chatWidgetsSrc,
+  "src/components/ChatWidgets.tsx",
+  "\\./AdminChatWidgets",
+  "AdminChatWidgets (./AdminChatWidgets)",
+);
+
+checkNoStaticImport(
   guidesSrc,
   "src/pages/Guides.tsx",
   "\\.\\./components/DeviceFrame",
@@ -204,6 +230,7 @@ if (!fs.existsSync(assetsDir)) {
     ...lazyRouteChunks,
     "Markdown",
     "ChatWidgets",
+    "AdminChatWidgets",
     "ChatConfirmationCards",
     "ChatHistorySheet",
     "ChatThreadSkeleton",
@@ -236,6 +263,7 @@ if (!fs.existsSync(assetsDir)) {
     for (const name of [
       "Markdown",
       "ChatWidgets",
+      "AdminChatWidgets",
       "ChatConfirmationCards",
       "ChatHistorySheet",
       "ChatThreadSkeleton",
@@ -254,6 +282,49 @@ if (!fs.existsSync(assetsDir)) {
         `Markdown chunk ${foundChunks.Markdown} is ${(markdownBytes / 1024).toFixed(2)} kB raw, exceeding ${(MAX_MARKDOWN_CHUNK_BYTES / 1024).toFixed(0)} kB ceiling`,
       );
     }
+  }
+
+  const MAX_CHAT_WIDGETS_CHUNK_BYTES = 38 * 1024;
+  if (foundChunks.ChatWidgets) {
+    const chatWidgetsPath = path.join(assetsDir, foundChunks.ChatWidgets);
+    const chatWidgetsBytes = fs.statSync(chatWidgetsPath).size;
+    if (chatWidgetsBytes > MAX_CHAT_WIDGETS_CHUNK_BYTES) {
+      failures.push(
+        `ChatWidgets chunk ${foundChunks.ChatWidgets} is ${(chatWidgetsBytes / 1024).toFixed(2)} kB raw, exceeding ${(MAX_CHAT_WIDGETS_CHUNK_BYTES / 1024).toFixed(0)} kB ceiling`,
+      );
+    }
+    const chatWidgetsCode = fs.readFileSync(chatWidgetsPath, "utf8");
+    checkNoStaticChunkEdge(
+      `ChatWidgets chunk ${foundChunks.ChatWidgets}`,
+      chatWidgetsCode,
+      "AdminChatWidgets",
+      foundChunks.AdminChatWidgets,
+    );
+    checkNoStaticChunkEdge(
+      `ChatWidgets chunk ${foundChunks.ChatWidgets}`,
+      chatWidgetsCode,
+      "Chat",
+      foundChunks.Chat,
+    );
+  }
+
+  if (foundChunks.AdminChatWidgets) {
+    const adminChatWidgetsCode = fs.readFileSync(
+      path.join(assetsDir, foundChunks.AdminChatWidgets),
+      "utf8",
+    );
+    checkNoStaticChunkEdge(
+      `AdminChatWidgets chunk ${foundChunks.AdminChatWidgets}`,
+      adminChatWidgetsCode,
+      "Chat",
+      foundChunks.Chat,
+    );
+    checkNoStaticChunkEdge(
+      `AdminChatWidgets chunk ${foundChunks.AdminChatWidgets}`,
+      adminChatWidgetsCode,
+      "ChatWidgets",
+      foundChunks.ChatWidgets,
+    );
   }
 
   if (foundChunks.Guides) {
@@ -329,5 +400,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  "Chunk split verification passed: Chat, Login, Markdown (<=60 kB raw), ChatWidgets, ChatConfirmationCards, ui-shared, media-shared, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks, and all lazy routes stay within 6 non-vendor chunks.",
+  "Chunk split verification passed: Chat, Login, Markdown (<=60 kB raw), ChatWidgets (<=38 kB raw), AdminChatWidgets, ChatConfirmationCards, ui-shared, media-shared, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks, and all lazy routes stay within 6 non-vendor chunks.",
 );
