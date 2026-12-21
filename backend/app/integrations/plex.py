@@ -30,6 +30,10 @@ log = logging.getLogger(__name__)
 PLEX_TV = "https://plex.tv"
 PLEX_DISCOVER = "https://discover.provider.plex.tv"
 
+# Diagnostics archive downloads ask Plex to zip up recent server logs on the
+# fly, which can easily exceed the 6s default read timeout on busy servers.
+DIAGNOSTICS_LOG_TIMEOUT = 30.0
+
 
 def client_identifier() -> str:
     """Stable per-install client id, required by Plex for the OAuth PIN flow.
@@ -248,6 +252,9 @@ class PlexClient(ServiceClient):
                 "GET",
                 f"{base}/diagnostics/logs",
                 headers=self._headers(),
+                timeout=DIAGNOSTICS_LOG_TIMEOUT,
+                connect_only_retries=True,
+                record_read_timeout_failure=False,
             )
         except IntegrationError:
             raise

@@ -467,3 +467,116 @@ def test_breaker_open_public_messages_for_service_client_and_omnisub():
     assert "secret.internal" not in msg
     assert "123" not in msg
 
+
+@respx.mock
+async def test_send_record_read_timeout_failure_false_isolates_read_timeouts(monkeypatch):
+    monkeypatch.setattr(asyncio, "sleep", _instant_sleep)
+    svc = DummyService()
+    route = respx.get("http://dummy.lan/slow").mock(
+        side_effect=httpx.ReadTimeout("slow archive")
+    )
+
+    # Repeated ReadTimeouts with record_read_timeout_failure=False and connect_only_retries=True
+    # make only 1 attempt per call and never increment breaker failures or open the breaker.
+    for _ in range(4):
+        with pytest.raises(httpx.ReadTimeout):
+            await svc._send(
+                "GET",
+                "http://dummy.lan/slow",
+                connect_only_retries=True,
+                record_read_timeout_failure=False,
+            )
+
+    assert route.call_count == 4
+    assert svc.breaker.failures == 0
+    assert svc.breaker.state == "closed"
+
+    # ConnectTimeout, ConnectError, and HTTP 500 still record failures and trip the breaker.
+    route.mock(side_effect=httpx.ConnectTimeout("connect timed out"))
+    with pytest.raises(httpx.ConnectTimeout):
+        await svc._send(
+            "GET",
+            "http://dummy.lan/slow",
+            connect_only_retries=True,
+            record_read_timeout_failure=False,
+        )
+    assert svc.breaker.failures == 1
+    assert svc.breaker.state == "closed"
+
+    route.mock(side_effect=httpx.ConnectError("refused"))
+    with pytest.raises(httpx.ConnectError):
+        await svc._send(
+            "GET",
+            "http://dummy.lan/slow",
+            connect_only_retries=True,
+            record_read_timeout_failure=False,
+        )
+    assert svc.breaker.failures == 2
+    assert svc.breaker.state == "closed"
+
+    route.mock(return_value=httpx.Response(500, text="server error"))
+    resp = await svc._send(
+        "GET",
+        "http://dummy.lan/slow",
+        connect_only_retries=True,
+        record_read_timeout_failure=False,
+    )
+    assert resp.status_code == 500
+    assert svc.breaker.failures == 3
+    assert svc.breaker.state == "open"
+
+
+@respx.mock
+async def test_send_record_read_timeout_failure_false_cancels_half_open_probe():
+    svc = DummyService()
+    svc.breaker.threshold = 1
+    svc.breaker.cooldown = 60
+    svc.breaker.record_failure()
+    expired_opened_at = (svc.breaker.opened_at or 0.0) - 61.0
+    svc.breaker.opened_at = expired_opened_at
+    failures_before = svc.breaker.failures
+
+    route = respx.get("http://dummy.lan/slow").mock(
+        side_effect=httpx.ReadTimeout("still slow")
+    )
+
+    with pytest.raises(httpx.ReadTimeout):
+        await svc._send(
+            "GET",
+            "http://dummy.lan/slow",
+            connect_only_retries=True,
+            record_read_timeout_failure=False,
+        )
+
+    # Probe exited without recording a failure -> cancel_probe() returned state to open
+    # without extending opened_at cooldown or incrementing failures.
+    assert route.call_count == 1
+    assert svc.breaker.state == "open"
+    assert svc.breaker.failures == failures_before
+    assert svc.breaker.opened_at == expired_opened_at
+
+    # Because cooldown was not extended, a subsequent probe can immediately run and close it.
+    route.mock(return_value=httpx.Response(200, json={"ok": True}))
+    resp = await svc._send("GET", "http://dummy.lan/slow")
+    assert resp.status_code == 200
+    assert svc.breaker.state == "closed"
+    assert svc.breaker.failures == 0
+
+
+@respx.mock
+async def test_send_default_records_read_timeout_failure(monkeypatch):
+    monkeypatch.setattr(asyncio, "sleep", _instant_sleep)
+    svc = DummyService()
+    route = respx.get("http://dummy.lan/default").mock(
+        side_effect=httpx.ReadTimeout("timed out")
+    )
+
+    for _ in range(3):
+        with pytest.raises(httpx.ReadTimeout):
+            await svc._send("GET", "http://dummy.lan/default")
+
+    assert route.call_count == 6  # 3 calls x 2 safe GET attempts
+    assert svc.breaker.failures == 3
+    assert svc.breaker.state == "open"
+
+
