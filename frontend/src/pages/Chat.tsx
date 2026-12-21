@@ -137,6 +137,7 @@ import {
   type ResolvedChipIntent,
 } from "../utils/chatOptions";
 import {
+  classifyChatActionError,
   formatCooldownDuration,
   isCooldownErrorCode,
   parseCooldownSeconds,
@@ -2494,16 +2495,13 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           }
           return;
         }
-        const errorText =
-          err instanceof ApiError
-            ? resolveConfirmationErrorText(
-                {
-                  error_code: err.errorCode,
-                  message: typeof err.detail === "string" ? err.detail : undefined,
-                },
-                t,
-              )
-            : t("common.error");
+        const classifiedCode = classifyChatActionError(err, {
+          fallbackCode: "assistant_error",
+        });
+        const localizedAdminError =
+          classifiedCode === "assistant_error" && err instanceof ApiError && err.errorCode
+            ? t(`admin.errors.${err.errorCode}`, { defaultValue: "" })
+            : "";
         setMessages((current) =>
           current.map((m) =>
             m.id === messageId
@@ -2512,8 +2510,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   confirmations: (m.confirmations ?? []).map((c) =>
                     c.token === token ? { ...c, state: "pending" as const } : c,
                   ),
-                  error: undefined,
-                  errorText,
+                  error: localizedAdminError ? undefined : classifiedCode,
+                  errorText: localizedAdminError || undefined,
                 }
               : m,
           ),
@@ -4463,6 +4461,10 @@ export function ErrorNotice({
       : t("chat.errors.unauthorized_restored", {
           defaultValue: "You're signed back in. Try again to send your message.",
         });
+  } else if (base === "request_timeout") {
+    text = t("common.requestTimeout");
+  } else if (base === "offline") {
+    text = t("common.offlineBanner");
   } else {
     text = t(`chat.errors.${base}`, { defaultValue: t("chat.errors.assistant_error") });
   }

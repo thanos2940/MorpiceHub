@@ -237,3 +237,7 @@ export function useAuth(): AuthState {
   if (!context) throw new Error("useAuth must be used inside AuthProvider");
   return context;
 }
+
+export function useOptionalAuth(): AuthState | null {
+  return useContext(AuthContext);
+}
