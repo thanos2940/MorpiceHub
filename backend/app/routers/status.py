@@ -150,6 +150,40 @@ async def get_arr_health_summary() -> dict[str, Any]:
     }
 
 
+async def _unavailable_server_status(
+    telemetry_state: str,
+    reason: str,
+    *,
+    is_admin: bool,
+    maintenance: bool = False,
+    arr_health: dict[str, Any] | None = None,
+    disks: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "available": False,
+        "is_online": False,
+        "telemetry_state": telemetry_state,
+        "app_name": settings.app_name,
+        "reason": reason,
+    }
+    if maintenance:
+        payload["maintenance"] = True
+    if is_admin:
+        if arr_health is None and disks is None:
+            arr_health, disks = await asyncio.gather(
+                get_arr_health_summary(),
+                asyncio.to_thread(get_disk_metrics),
+            )
+        elif arr_health is None:
+            arr_health = await get_arr_health_summary()
+        elif disks is None:
+            disks = await asyncio.to_thread(get_disk_metrics)
+        payload["sessions"] = []
+        payload["arr_health"] = arr_health
+        payload["disks"] = disks
+    return payload
+
+
 @router.get("")
 async def server_status(user: User = Depends(get_current_user)) -> dict:
     """Anonymised, server-wide load for viewers; extended ops metrics for Role.ADMIN.
@@ -161,63 +195,37 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
     is_admin = getattr(user, "role", None) in {Role.ADMIN, "admin"}
 
     if not tautulli.configured:
-        payload: dict[str, Any] = {
-            "available": False,
-            "is_online": False,
-            "telemetry_state": "unconfigured",
-            "app_name": settings.app_name,
-            "reason": "Tautulli is not configured",
-        }
-        if is_admin:
-            arr_health, disks = await asyncio.gather(
-                get_arr_health_summary(),
-                asyncio.to_thread(get_disk_metrics),
-            )
-            payload["sessions"] = []
-            payload["arr_health"] = arr_health
-            payload["disks"] = disks
-        return payload
+        return await _unavailable_server_status(
+            "unconfigured",
+            "Tautulli is not configured",
+            is_admin=is_admin,
+        )
 
     if is_service_in_maintenance("tautulli"):
-        payload = {
-            "available": False,
-            "is_online": False,
-            "maintenance": True,
-            "telemetry_state": "maintenance",
-            "app_name": settings.app_name,
-            "reason": "Tautulli is in maintenance mode",
-        }
-        if is_admin:
-            arr_health, disks = await asyncio.gather(
-                get_arr_health_summary(),
-                asyncio.to_thread(get_disk_metrics),
-            )
-            payload["sessions"] = []
-            payload["arr_health"] = arr_health
-            payload["disks"] = disks
-        return payload
+        return await _unavailable_server_status(
+            "maintenance",
+            "Tautulli is in maintenance mode",
+            is_admin=is_admin,
+            maintenance=True,
+        )
 
     if not is_admin:
         try:
             load = await tautulli.get_server_load()
         except ServiceMaintenanceError:
-            return {
-                "available": False,
-                "is_online": False,
-                "maintenance": True,
-                "telemetry_state": "maintenance",
-                "app_name": settings.app_name,
-                "reason": "Tautulli is in maintenance mode",
-            }
+            return await _unavailable_server_status(
+                "maintenance",
+                "Tautulli is in maintenance mode",
+                is_admin=False,
+                maintenance=True,
+            )
         except IntegrationError as exc:
             log.warning("Status unavailable: %s", exc)
-            return {
-                "available": False,
-                "is_online": False,
-                "telemetry_state": "error",
-                "app_name": settings.app_name,
-                "reason": format_service_unavailable_reason("Tautulli", exc),
-            }
+            return await _unavailable_server_status(
+                "error",
+                format_service_unavailable_reason("Tautulli", exc),
+                is_admin=False,
+            )
 
         telemetry_state = "degraded" if load.get("load") == "heavy" else "online"
         return {
@@ -244,29 +252,23 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
         raise disks_res
 
     if isinstance(load_res, ServiceMaintenanceError):
-        return {
-            "available": False,
-            "is_online": False,
-            "maintenance": True,
-            "telemetry_state": "maintenance",
-            "app_name": settings.app_name,
-            "reason": "Tautulli is in maintenance mode",
-            "sessions": [],
-            "arr_health": arr_health_res,
-            "disks": disks_res,
-        }
+        return await _unavailable_server_status(
+            "maintenance",
+            "Tautulli is in maintenance mode",
+            is_admin=True,
+            maintenance=True,
+            arr_health=arr_health_res,
+            disks=disks_res,
+        )
     if isinstance(load_res, IntegrationError):
         log.warning("Status unavailable: %s", load_res)
-        return {
-            "available": False,
-            "is_online": False,
-            "telemetry_state": "error",
-            "app_name": settings.app_name,
-            "reason": format_service_unavailable_reason("Tautulli", load_res),
-            "sessions": [],
-            "arr_health": arr_health_res,
-            "disks": disks_res,
-        }
+        return await _unavailable_server_status(
+            "error",
+            format_service_unavailable_reason("Tautulli", load_res),
+            is_admin=True,
+            arr_health=arr_health_res,
+            disks=disks_res,
+        )
 
     load = load_res
     telemetry_state = "degraded" if load.get("load") == "heavy" else "online"
