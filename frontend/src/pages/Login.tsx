@@ -1,10 +1,11 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 
 import { useAuth } from "../auth";
 import { AlertIcon, BookIcon, CheckIcon, Spinner } from "../components/Icons";
 import { BrandMark } from "../components/Layout";
+import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { Segmented } from "../components/Segmented";
 import { usePlexSignIn } from "../hooks/usePlexSignIn";
 
@@ -30,6 +31,7 @@ export function getWaitingMessageKey(
 export default function LoginPage() {
   const { t, i18n } = useTranslation();
   const { refresh, sessionExpired } = useAuth();
+  const { announce } = useLiveAnnouncer();
   const location = useLocation();
   const navigate = useNavigate();
   const [onCallback, setOnCallback] = useState(() =>
@@ -59,6 +61,32 @@ export default function LoginPage() {
     await startSignIn();
   }, [resetCallbackState, startSignIn]);
 
+  useEffect(() => {
+    if (phase === "waiting") {
+      announce(t("login.connecting"), "polite");
+      return;
+    }
+    if (phase === "denied") {
+      announce(t("login.denied"), "assertive");
+      return;
+    }
+    if (phase === "failed") {
+      announce(t("login.failed"), "assertive");
+      return;
+    }
+    if (phase === "unavailable") {
+      announce(t("login.serverUnavailable"), "assertive");
+      return;
+    }
+    if (phase === "handoff") {
+      announce(`${t("login.handoffTitle")}. ${t("login.handoffBody")}`, "polite");
+      return;
+    }
+    if (sessionExpired && phase === "idle") {
+      announce(t("login.sessionExpired"), "assertive");
+    }
+  }, [phase, sessionExpired, t, announce]);
+
   return (
     <div className="mx-auto flex min-h-full w-full max-w-md flex-col px-6 pb-[calc(var(--safe-bottom)+24px)] pt-[calc(var(--nav-safe-top,var(--safe-top))+40px)] sm:justify-center sm:py-12">
       {/* Welcome */}
@@ -74,28 +102,28 @@ export default function LoginPage() {
       {/* Actions, within thumb reach */}
       <div className="mt-10 w-full animate-fade-up [animation-delay:80ms]">
         {sessionExpired && phase === "idle" && (
-          <div role="alert" className="mb-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4 text-left animate-fade-down">
+          <div className="mb-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4 text-left animate-fade-down">
             <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
             <p className="text-subhead text-label">{t("login.sessionExpired")}</p>
           </div>
         )}
 
         {phase === "denied" && (
-          <div role="alert" className="mb-4 flex gap-3 rounded-[16px] bg-danger/[0.1] p-4 text-left animate-fade-down">
+          <div className="mb-4 flex gap-3 rounded-[16px] bg-danger/[0.1] p-4 text-left animate-fade-down">
             <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-danger" />
             <p className="text-subhead text-label">{t("login.denied")}</p>
           </div>
         )}
 
         {phase === "failed" && (
-          <div role="alert" className="mb-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4 text-left animate-fade-down">
+          <div className="mb-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4 text-left animate-fade-down">
             <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
             <p className="text-subhead text-label">{t("login.failed")}</p>
           </div>
         )}
 
         {phase === "unavailable" && (
-          <div role="alert" className="mb-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4 text-left animate-fade-down">
+          <div className="mb-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4 text-left animate-fade-down">
             <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
             <p className="text-subhead text-label">{t("login.serverUnavailable")}</p>
           </div>
@@ -117,7 +145,7 @@ export default function LoginPage() {
             </button>
           </div>
         ) : phase === "waiting" ? (
-          <div role="status" aria-live="polite" className="flex flex-col items-center gap-3 text-center">
+          <div className="flex flex-col items-center gap-3 text-center">
             <div className="flex items-center gap-2.5 py-2 text-body font-semibold text-label">
               <Spinner className="h-5 w-5 text-accent-text" />
               <span>{t("login.connecting")}</span>

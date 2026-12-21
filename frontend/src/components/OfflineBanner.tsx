@@ -1,8 +1,9 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { useAuth } from "../auth";
 import { AlertIcon } from "./Icons";
+import { useLiveAnnouncer } from "./LiveAnnouncer";
 import { StatusBannerCard } from "./StatusBannerSlot";
 
 /**
@@ -15,7 +16,15 @@ import { StatusBannerCard } from "./StatusBannerSlot";
 export function OfflineBanner() {
   const { t } = useTranslation();
   const { user, offline, sessionExpired, refresh } = useAuth();
+  const { announce } = useLiveAnnouncer();
   const [retrying, setRetrying] = useState(false);
+  const isVisible = offline && !(user && sessionExpired);
+  const message = t("common.offlineBanner");
+
+  useEffect(() => {
+    if (!isVisible) return;
+    announce(message, "polite");
+  }, [isVisible, message, announce]);
 
   const handleRetry = useCallback(async () => {
     if (retrying) return;
@@ -31,10 +40,8 @@ export function OfflineBanner() {
 
   return (
     <StatusBannerCard
-      role="status"
-      ariaLive="polite"
       icon={<AlertIcon className="h-5 w-5 text-warning" />}
-      message={t("common.offlineBanner")}
+      message={message}
       action={
         <button
           type="button"

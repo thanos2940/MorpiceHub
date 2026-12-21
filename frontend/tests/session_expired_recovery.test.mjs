@@ -326,8 +326,10 @@ describe("Session-expired recovery & badge polling pause", () => {
     const layoutSrc = fs.readFileSync("./src/components/Layout.tsx", "utf-8");
     const loginSrc = fs.readFileSync("./src/pages/Login.tsx", "utf-8");
 
-    // SessionExpiredBanner delegates Plex PIN flow to shared usePlexSignIn hook
-    assert.match(bannerSrc, /role="alert"/);
+    // SessionExpiredBanner announces via root LiveAnnouncer and delegates the Plex PIN flow to usePlexSignIn
+    assert.match(bannerSrc, /useLiveAnnouncer/);
+    assert.match(bannerSrc, /announce\(message,\s*!offline && phase === "waiting" \? "polite" : "assertive"\)/);
+    assert.doesNotMatch(bannerSrc, /role="alert"/);
     assert.match(bannerSrc, /usePlexSignIn\(/);
     assert.match(bannerSrc, /saveReturnPath\(/);
     assert.match(bannerSrc, /t\("common\.sessionExpiredBanner"\)/);

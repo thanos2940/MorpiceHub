@@ -6,6 +6,7 @@ import { useAuth } from "../auth";
 import { type PlexSignInPhase, usePlexSignIn } from "../hooks/usePlexSignIn";
 import { saveReturnPath } from "../utils/returnPath";
 import { AlertIcon, Spinner } from "./Icons";
+import { useLiveAnnouncer } from "./LiveAnnouncer";
 import { StatusBannerCard } from "./StatusBannerSlot";
 
 type InPlaceSignInListener = () => void;
@@ -34,6 +35,7 @@ export function SessionExpiredBanner() {
   const { t } = useTranslation();
   const { user, offline, sessionExpired, refresh } = useAuth();
   const [retrying, setRetrying] = useState(false);
+  const { announce } = useLiveAnnouncer();
   const location = useLocation();
 
   const onBeforeRedirect = useCallback(() => {
@@ -78,7 +80,7 @@ export function SessionExpiredBanner() {
     };
   }, []);
 
-  if (!user || !sessionExpired) return null;
+  const isVisible = Boolean(user && sessionExpired);
 
   const message = offline
     ? t("common.offlineBanner")
@@ -92,6 +94,15 @@ export function SessionExpiredBanner() {
             ? t("login.serverUnavailable")
             : t("common.sessionExpiredBanner");
 
+  // Announced through the persistent root live regions so the message is
+  // spoken even though this card mounts and unmounts with the session state.
+  useEffect(() => {
+    if (!isVisible) return;
+    announce(message, !offline && phase === "waiting" ? "polite" : "assertive");
+  }, [isVisible, offline, phase, message, announce]);
+
+  if (!isVisible) return null;
+
   const actionClass =
     "hit-44 inline-flex min-h-[44px] w-full items-center justify-center whitespace-normal rounded-full border border-accent/30 bg-accent/[0.15] px-5 py-2.5 text-center text-subhead font-semibold leading-snug text-accent-text transition-[transform,background-color,color,opacity] hover:bg-accent/[0.24] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:scale-[0.98] active:bg-accent/[0.26] sm:w-auto";
   const secondaryActionClass =
@@ -101,7 +112,6 @@ export function SessionExpiredBanner() {
 
   return (
     <StatusBannerCard
-      role="alert"
       icon={
         !offline && phase === "waiting" ? (
           <Spinner className="h-5 w-5 text-accent-text" />

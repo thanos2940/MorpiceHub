@@ -17,6 +17,7 @@ import type { TFunction } from "i18next";
 import { Link, useLocation, useNavigate, useNavigationType } from "react-router-dom";
 
 import type { ToastData } from "../components/Toast";
+import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { MobileChatNoticeSlot } from "../components/MobileChatNoticeSlot";
 import { triggerInPlaceSignIn } from "../components/SessionExpiredBanner";
 
@@ -778,6 +779,7 @@ export function useChatTelemetry({
 const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean }) {
   const { t, i18n } = useTranslation();
   const { user, sessionExpired } = useAuth();
+  const { announce } = useLiveAnnouncer();
   const { owner_name: ownerName, discord_configured: discordConfigured } = useAppConfig();
   const location = useLocation();
   const navigate = useNavigate();
@@ -2056,6 +2058,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         return;
       }
       setLoadEarlierError(true);
+      announce(t("chat.loadEarlierFailed"), "polite");
     } finally {
       if (paginationEpochRef.current === requestEpoch) {
         if (earlierAbortRef.current === controller) {
@@ -2067,7 +2070,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         }
       }
     }
-  }, []);
+  }, [announce, t]);
 
   useEffect(
     () => () => {
@@ -3169,10 +3172,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
               {hasMoreMessages && (
                 <div className="flex flex-col items-center gap-2 pb-1">
                   {loadEarlierError && (
-                    <p
-                      role="status"
-                      className="text-center text-caption1 text-danger-text"
-                    >
+                    <p className="text-center text-caption1 text-danger-text">
                       {t("chat.loadEarlierFailed")}
                     </p>
                   )}

@@ -264,9 +264,11 @@ test("NotifyPrompt keeps mounted on error and denial with aria-live feedback, re
   // NotificationSettings shares device-aware denied copy.
   assert.match(notifSrc, /state\s*===\s*"denied"\s*\?\s*t\(getDeniedCopyKey\(\)\)/);
 
-  // NotifyPrompt tracks inline error, retry label, and post-interaction denial without nagging on initial mount.
+  // NotifyPrompt tracks inline error, retry label, and post-interaction denial via root LiveAnnouncer without nagging on initial mount.
+  assert.match(notifSrc, /useLiveAnnouncer/);
   assert.match(notifSrc, /const showDenied = state === "denied" && deniedFromPrompt;/);
-  assert.match(notifSrc, /role="status"\s+aria-live="polite"/);
+  assert.match(notifSrc, /announce\(t\(getDeniedCopyKey\(\)\),\s*"polite"\)/);
+  assert.match(notifSrc, /announce\(t\("push\.failed"\),\s*"assertive"\)/);
   assert.match(notifSrc, /t\("push\.failed"\)/);
   assert.match(notifSrc, /failedAttempt \? t\("push\.retry"\) : t\("push\.enable"\)/);
   assert.match(notifSrc, /t\("push\.deniedTitle"\)/);

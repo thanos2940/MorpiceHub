@@ -6,6 +6,7 @@ import { useAppConfig } from "../appConfig";
 import { isIOS, isTouchDevice } from "../utils/platform";
 import { disablePush, enablePush, getPushState, syncPush, type PushState } from "../utils/push";
 import { AlertIcon, BellIcon, ChevronRight, PhoneIcon, SendIcon, Spinner } from "./Icons";
+import { useLiveAnnouncer } from "./LiveAnnouncer";
 import { Switch } from "./Switch";
 
 const PROMPT_DISMISSED_KEY = "morpice_push_prompt_dismissed";
@@ -151,6 +152,7 @@ export function NotifyPrompt({
   variant: "requests" | "subtitles";
 }) {
   const { t } = useTranslation();
+  const { announce } = useLiveAnnouncer();
   const [state, setState] = useState<PushState | null>(null);
   const [dismissed, setDismissed] = useState(readDismissed);
   const [busy, setBusy] = useState(false);
@@ -224,6 +226,7 @@ export function NotifyPrompt({
       if (next === "denied") {
         setDeniedFromPrompt(true);
         setFailedAttempt(false);
+        announce(t(getDeniedCopyKey()), "polite");
       } else {
         setDeniedFromPrompt(false);
         setFailedAttempt(false);
@@ -235,9 +238,11 @@ export function NotifyPrompt({
         setDeniedFromPrompt(true);
         setHasError(false);
         setFailedAttempt(false);
+        announce(t(getDeniedCopyKey()), "polite");
       } else {
         setHasError(true);
         setFailedAttempt(true);
+        announce(t("push.failed"), "assertive");
       }
     } finally {
       setBusy(false);
@@ -253,7 +258,7 @@ export function NotifyPrompt({
         {showDenied ? (
           <>
             <p className="text-body font-medium text-label">{t("push.deniedTitle")}</p>
-            <p className="mt-0.5 text-subhead text-label-2" role="status" aria-live="polite">
+            <p className="mt-0.5 text-subhead text-label-2">
               {t(getDeniedCopyKey())}
             </p>
             <div className="mt-3 flex flex-wrap items-center gap-1">
@@ -268,14 +273,12 @@ export function NotifyPrompt({
             <p className="mt-0.5 text-subhead text-label-2">
               {variant === "subtitles" ? t("push.promptSubsBody") : t("push.promptBody")}
             </p>
-            <div role="status" aria-live="polite">
-              {hasError && (
-                <p className="mt-2 flex items-start gap-1.5 text-footnote font-medium text-danger-text">
-                  <AlertIcon className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  <span>{t("push.failed")}</span>
-                </p>
-              )}
-            </div>
+            {hasError && (
+              <p className="mt-2 flex items-start gap-1.5 text-footnote font-medium text-danger-text">
+                <AlertIcon className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span>{t("push.failed")}</span>
+              </p>
+            )}
             <div className="mt-3 flex flex-wrap items-center gap-1">
               <button
                 type="button"
