@@ -245,6 +245,44 @@ def _is_model_not_found_error(status_code: int, detail: str) -> bool:
     )
 
 
+_STALE_INTERACTION_400_EXACT_KEYWORDS = (
+    "previous_interaction_id",
+    "expired",
+    "requires_action",
+)
+_STALE_INTERACTION_400_PAIRED_KEYWORDS = (
+    "not found",
+    "does not exist",
+    "no longer exist",
+    "cannot be found",
+    "could not be found",
+    "unknown",
+    "missing",
+    "stale",
+    "deleted",
+)
+_GOOGLE_SEARCH_REJECTION_KEYWORDS = (
+    "google_search",
+    "google search",
+    "tool_choice",
+    "allowed_tools",
+    "search grounding",
+    "built-in tool",
+    "builtin tool",
+    "combined tool",
+    "tool combination",
+)
+
+
+def _is_google_search_rejection_error(
+    status_code: int, detail: str, google_search_added: bool
+) -> bool:
+    if status_code != 400 or not google_search_added:
+        return False
+    msg = detail.lower()
+    return any(kw in msg for kw in _GOOGLE_SEARCH_REJECTION_KEYWORDS)
+
+
 def _is_stale_interaction_error(
     status_code: int, detail: str, previous_interaction_id: str | None
 ) -> bool:
@@ -253,15 +291,21 @@ def _is_stale_interaction_error(
     if _is_model_not_found_error(status_code, detail):
         return False
     msg = detail.lower()
-    return any(
-        kw in msg
-        for kw in (
-            "interaction",
-            "previous_interaction_id",
-            "not found",
-            "expired",
-            "requires_action",
+    if status_code == 404:
+        return any(
+            kw in msg
+            for kw in (
+                "interaction",
+                "previous_interaction_id",
+                "not found",
+                "expired",
+                "requires_action",
+            )
         )
+    if any(kw in msg for kw in _STALE_INTERACTION_400_EXACT_KEYWORDS):
+        return True
+    return "interaction" in msg and any(
+        kw in msg for kw in _STALE_INTERACTION_400_PAIRED_KEYWORDS
     )
 
 
@@ -894,6 +938,16 @@ class GeminiClient:
                 if status_code == 429:
                     yield Event(kind="error", text="assistant_rate_limited")
                     return
+
+                if _is_google_search_rejection_error(
+                    status_code, detail, google_search_added
+                ):
+                    self._mark_google_search_incompatible(model)
+                    log.warning(
+                        "Gemini HTTP 400 rejected combined tools/google_search on %s; caching incompatibility and retrying without google_search",
+                        model,
+                    )
+                    continue
 
                 if _is_stale_interaction_error(
                     status_code, detail, previous_interaction_id
