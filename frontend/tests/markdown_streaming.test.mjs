@@ -510,3 +510,146 @@ test("streaming benchmark: block-memoized parsing achieves O(N) scaling and <250
     `Expected flat per-frame parse time (<10 ms) during final 10 chunks at 4,000 chars, got ${results[4000].last10MemoMs.toFixed(2)} ms`,
   );
 });
+
+test("Markdown renders Setext headings, indented code blocks, task list checkboxes, escaped table pipes, and nested emphasis", () => {
+  const doc = [
+    "Setext H1",
+    "=========",
+    "",
+    "Setext H2",
+    "---------",
+    "",
+    "    const x = a < b && c > d;",
+    "    return '&amp;';",
+    "",
+    "- [x] Direct Play enabled",
+    "- [ ] External SRT selected",
+    "- [X] Audio passthrough verified",
+    "",
+    "| Expression | Meaning |",
+    "| :--- | ---: |",
+    "| `a \\| b` | bitwise OR \\| pipe |",
+    "| c \\\\| d | escaped backslash |",
+    "",
+    "Mix ***bold italic***, **bold *italic* bold**, _outer **inner** outer_, ~~strike **bold**~~, and snake_case_name.",
+    "",
+    "Line one  ",
+    "Line two\\",
+    "Line three",
+    "",
+    "> Outer quote",
+    "> > Inner quote",
+    "",
+    '![Poster](/hub/poster.png "Cover") ![Blocked](javascript:alert(1))',
+    "",
+    "See [Plex Wiki](https://en.wikipedia.org/wiki/Plex_(software)) and [Shortcut Ref].",
+    "",
+    "[shortcut ref]: /guides/subtitles",
+  ].join("\n");
+
+  const html = renderMarkdownHtml(doc);
+
+  // Setext headings
+  assert.ok(html.includes("<h1>Setext H1</h1>"), `Missing Setext H1 in: ${html}`);
+  assert.ok(html.includes("<h2>Setext H2</h2>"), `Missing Setext H2 in: ${html}`);
+
+  // Indented code block preserves literal source without entity over-decoding
+  assert.ok(
+    html.includes("<pre><code>const x = a &lt; b &amp;&amp; c &gt; d;\nreturn &#x27;&amp;amp;&#x27;;</code></pre>"),
+    `Unexpected indented code block HTML: ${html}`,
+  );
+
+  // GFM task list checkboxes
+  assert.ok(
+    html.includes('<li><input type="checkbox" disabled="" readonly="" checked=""/>Direct Play enabled</li>'),
+    `Missing checked task item in: ${html}`,
+  );
+  assert.ok(
+    html.includes('<li><input type="checkbox" disabled="" readonly=""/>External SRT selected</li>'),
+    `Missing unchecked task item in: ${html}`,
+  );
+  assert.ok(
+    html.includes('<li><input type="checkbox" disabled="" readonly="" checked=""/>Audio passthrough verified</li>'),
+    `Missing uppercase-X checked task item in: ${html}`,
+  );
+
+  // Escaped table pipes
+  assert.ok(
+    html.includes('<td style="text-align:left"><code>a | b</code></td><td style="text-align:right">bitwise OR | pipe</td>'),
+    `Unexpected escaped pipe table row: ${html}`,
+  );
+
+  // Nested emphasis & intraword underscores
+  assert.ok(
+    html.includes("<em><strong>bold italic</strong></em>") ||
+      html.includes("<strong><em>bold italic</em></strong>"),
+    `Missing nested bold+italic in: ${html}`,
+  );
+  assert.ok(
+    html.includes("<strong>bold <em>italic</em> bold</strong>"),
+    `Missing nested emphasis in: ${html}`,
+  );
+  assert.ok(
+    html.includes("<em>outer <strong>inner</strong> outer</em>"),
+    `Missing underscore+star nested emphasis in: ${html}`,
+  );
+  assert.ok(
+    html.includes("<del>strike <strong>bold</strong></del>"),
+    `Missing strikethrough+bold in: ${html}`,
+  );
+  assert.ok(
+    html.includes("and snake_case_name."),
+    `Intraword underscores should remain literal: ${html}`,
+  );
+
+  // Hard line breaks
+  assert.ok(html.includes("Line one<br/>Line two<br/>Line three"), `Missing hard breaks in: ${html}`);
+
+  // Nested blockquotes
+  assert.ok(
+    html.includes("<blockquote><p>Outer quote</p><blockquote><p>Inner quote</p></blockquote></blockquote>"),
+    `Unexpected nested blockquote HTML: ${html}`,
+  );
+
+  // Safe image rendered, unsafe image dropped
+  assert.ok(
+    html.includes('<img src="/hub/poster.png" alt="Poster" title="Cover"/>'),
+    `Missing safe image in: ${html}`,
+  );
+  assert.ok(!html.includes("Blocked"), "Unsafe image must be dropped");
+
+  // Balanced parentheses in URL and shortcut reference link
+  assert.ok(
+    html.includes('<a href="https://en.wikipedia.org/wiki/Plex_(software)" target="_blank" rel="noopener noreferrer">Plex Wiki</a>'),
+    `Missing balanced-paren URL in: ${html}`,
+  );
+  assert.ok(
+    html.includes('<a href="/guides/subtitles">Shortcut Ref</a>'),
+    `Missing shortcut reference link in: ${html}`,
+  );
+});
+
+test("Markdown lexer handles pathological delimiter and bracket inputs in linear time", () => {
+  const inputs = [
+    "*".repeat(20_000),
+    "*a ".repeat(5_000),
+    "_".repeat(20_000),
+    "_a ".repeat(5_000),
+    "~".repeat(20_000),
+    "~~a ".repeat(5_000),
+    "[".repeat(20_000) + "]",
+    "`".repeat(20_000),
+    "`a ".repeat(5_000),
+  ];
+
+  const t0 = performance.now();
+  for (const input of inputs) {
+    const html = renderMarkdownHtml(input);
+    assert.ok(html.startsWith('<div class="prose-hub prose-chat">'));
+  }
+  const elapsedMs = performance.now() - t0;
+  assert.ok(
+    elapsedMs < 500,
+    `Pathological delimiter inputs took too long (${elapsedMs.toFixed(1)} ms); expected < 500 ms`,
+  );
+});
