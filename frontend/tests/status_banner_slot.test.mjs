@@ -69,14 +69,20 @@ test("SessionExpiredBanner and OfflineBanner use wrapped frosted-glass cards wit
     assert.match(src, /focus-visible:ring-2\s+focus-visible:ring-focus-ring/, `${name} controls must have focus rings`);
   }
 
-  // SessionExpiredBanner preserves all 5 phases, role="alert", and both action controls
-  assert.match(sessionSrc, /role="alert"/);
+  // StatusBannerCard omits live-region attributes so announcements route through the root LiveAnnouncer
+  assert.doesNotMatch(slotSrc, /role=|aria-live=|ariaLive/);
+
+  // SessionExpiredBanner preserves all 5 phases, root LiveAnnouncer calls, and both action controls
+  assert.match(sessionSrc, /useLiveAnnouncer/);
+  assert.match(sessionSrc, /announce\(statusMessage,\s*phase === "waiting" \? "polite" : "assertive"\)/);
+  assert.doesNotMatch(sessionSrc, /role="alert"|ariaLive=/);
   assert.match(sessionSrc, /"idle"\s*\|\s*"waiting"\s*\|\s*"denied"\s*\|\s*"failed"\s*\|\s*"unavailable"/);
   assert.match(sessionSrc, /<a[\s\S]*?href=\{authUrl\}[\s\S]*?className=\{actionClass\}/);
   assert.match(sessionSrc, /<button[\s\S]*?onClick=\{\(\) => void signIn\(\)\}[\s\S]*?className=\{actionClass\}/);
 
-  // OfflineBanner preserves role="status", ariaLive="polite", and sessionExpired suppression
-  assert.match(offlineSrc, /role="status"/);
-  assert.match(offlineSrc, /ariaLive="polite"/);
+  // OfflineBanner preserves root LiveAnnouncer polite call and sessionExpired suppression
+  assert.match(offlineSrc, /useLiveAnnouncer/);
+  assert.match(offlineSrc, /announce\(message,\s*"polite"\)/);
+  assert.doesNotMatch(offlineSrc, /role="status"|ariaLive=/);
   assert.match(offlineSrc, /if\s*\(!offline\s*\|\|\s*\(user\s*&&\s*sessionExpired\)\)\s*return null;/);
 });

@@ -323,8 +323,9 @@ describe("Session-expired recovery & badge polling pause", () => {
     const layoutSrc = fs.readFileSync("./src/components/Layout.tsx", "utf-8");
     const loginSrc = fs.readFileSync("./src/pages/Login.tsx", "utf-8");
 
-    // SessionExpiredBanner uses role="alert", Plex PIN flow, and standalone PWA guard
-    assert.match(bannerSrc, /role="alert"/);
+    // SessionExpiredBanner announces via root LiveAnnouncer, Plex PIN flow, and standalone PWA guard
+    assert.match(bannerSrc, /useLiveAnnouncer/);
+    assert.match(bannerSrc, /announce\(statusMessage,\s*phase === "waiting" \? "polite" : "assertive"\)/);
     assert.match(bannerSrc, /api\.startLogin\(\)/);
     assert.match(bannerSrc, /api\.claimLogin\(\)/);
     assert.match(bannerSrc, /isStandalone\(\)/);

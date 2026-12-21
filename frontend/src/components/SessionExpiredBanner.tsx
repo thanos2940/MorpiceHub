@@ -7,6 +7,7 @@ import { useAuth } from "../auth";
 import { isStandalone } from "../utils/platform";
 import { saveReturnPath } from "../utils/returnPath";
 import { AlertIcon, Spinner } from "./Icons";
+import { useLiveAnnouncer } from "./LiveAnnouncer";
 import { StatusBannerCard } from "./StatusBannerSlot";
 
 type Phase = "idle" | "waiting" | "denied" | "failed" | "unavailable";
@@ -44,6 +45,7 @@ function isServerErrorStatus(status: number): boolean {
 export function SessionExpiredBanner() {
   const { t } = useTranslation();
   const { user, sessionExpired, refresh } = useAuth();
+  const { announce } = useLiveAnnouncer();
   const location = useLocation();
   const [phase, setPhase] = useState<Phase>("idle");
   const phaseRef = useRef<Phase>(phase);
@@ -184,7 +186,7 @@ export function SessionExpiredBanner() {
     };
   }, []);
 
-  if (!user || !sessionExpired) return null;
+  const isVisible = Boolean(user && sessionExpired);
 
   const message =
     phase === "denied"
@@ -195,12 +197,20 @@ export function SessionExpiredBanner() {
           ? t("login.serverUnavailable")
           : t("common.sessionExpiredBanner");
 
+  const statusMessage = phase === "waiting" ? t("login.connecting") : message;
+
+  useEffect(() => {
+    if (!isVisible) return;
+    announce(statusMessage, phase === "waiting" ? "polite" : "assertive");
+  }, [isVisible, phase, statusMessage, announce]);
+
+  if (!user || !sessionExpired) return null;
+
   const actionClass =
     "hit-44 inline-flex min-h-[44px] w-full items-center justify-center whitespace-normal rounded-full border border-accent/30 bg-accent/[0.15] px-5 py-2.5 text-center text-subhead font-semibold leading-snug text-accent-text transition-[transform,background-color,color,opacity] hover:bg-accent/[0.24] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:scale-[0.98] active:bg-accent/[0.3] sm:w-auto";
 
   return (
     <StatusBannerCard
-      role="alert"
       icon={
         phase === "waiting" ? (
           <Spinner className="h-5 w-5 text-accent-text" />
@@ -210,7 +220,7 @@ export function SessionExpiredBanner() {
           />
         )
       }
-      message={phase === "waiting" ? t("login.connecting") : message}
+      message={statusMessage}
       action={
         phase === "waiting" ? (
           authUrl ? (
