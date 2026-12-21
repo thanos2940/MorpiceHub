@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from pathlib import Path
 
@@ -10,7 +11,11 @@ from fastapi.testclient import TestClient
 
 from app.agent.handlers import ToolContext, _download_widget_item, check_media
 from app.integrations.arr import radarr, sonarr
-from app.integrations.base import IntegrationError
+from app.integrations.base import (
+    CircuitBreakerOpenError,
+    IntegrationError,
+    ServiceMaintenanceError,
+)
 from app.integrations.maintainerr import maintainerr
 from app.integrations.plex import plex
 from app.integrations.plex_discover import plex_discover
@@ -589,3 +594,66 @@ def test_admin_routes_return_structured_error_codes_and_preserve_detail(
     assert r_rev.status_code == 404
     assert r_rev.json()["error_code"] == "mutation_not_found"
     assert r_rev.json()["detail"] == "Mutation audit record not found"
+
+
+def test_cancel_direct_qbit_download_maps_maintenance_and_breaker_to_503(
+    client: TestClient,
+    viewer: User,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    client.cookies.set(COOKIE_NAME, issue_session(viewer.id))
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qbit.test:8080")
+    monkeypatch.setattr(qbittorrent, "username", "admin")
+    monkeypatch.setattr(qbittorrent, "password", "secret")
+
+    async def owned_dl_telemetry(_user):
+        return {"downloads": [{"hash": "hash-maint", "clean_title": "Dune"}]}
+
+    monkeypatch.setattr("app.routers.requests.get_filtered_download_telemetry", owned_dl_telemetry)
+
+    maint_err = ServiceMaintenanceError("qbittorrent")
+
+    async def fail_maint(*args, **kwargs):
+        raise maint_err
+
+    monkeypatch.setattr(qbittorrent, "request_qb", fail_maint)
+
+    with caplog.at_level(logging.WARNING):
+        resp_maint = client.post("/api/requests/dl-hash-maint/cancel")
+    assert resp_maint.status_code == 503
+    body_maint = resp_maint.json()
+    assert body_maint["error_code"] == "service_in_maintenance"
+    assert body_maint["detail"] == maint_err.public_message
+    assert "retry-after" not in {k.lower() for k in resp_maint.headers}
+    assert not [
+        r
+        for r in caplog.records
+        if r.levelno >= logging.WARNING
+        and r.name in {"app.integrations.qbittorrent", "app.routers.requests"}
+    ]
+
+    caplog.clear()
+    cb_err = CircuitBreakerOpenError("qbittorrent", retry_after=37)
+
+    async def fail_cb(*args, **kwargs):
+        raise cb_err
+
+    monkeypatch.setattr(qbittorrent, "request_qb", fail_cb)
+
+    with caplog.at_level(logging.WARNING):
+        resp_cb = client.post("/api/requests/dl-hash-maint/cancel")
+    assert resp_cb.status_code == 503
+    body_cb = resp_cb.json()
+    assert body_cb["error_code"] == "service_temporarily_unavailable"
+    assert body_cb["detail"] == cb_err.public_message
+    assert resp_cb.headers.get("Retry-After") == "37"
+    assert not [
+        r
+        for r in caplog.records
+        if r.levelno >= logging.WARNING
+        and r.name in {"app.integrations.qbittorrent", "app.routers.requests"}
+    ]
+

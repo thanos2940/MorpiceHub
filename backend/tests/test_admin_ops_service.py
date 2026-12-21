@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -36,7 +37,11 @@ from app.agent.handlers import (
 )
 from app.integrations import onboarding
 from app.integrations.arr import sonarr
-from app.integrations.base import IntegrationError, ServiceMaintenanceError
+from app.integrations.base import (
+    CircuitBreakerOpenError,
+    IntegrationError,
+    ServiceMaintenanceError,
+)
 from app.integrations.omnisub import OmnisubError, omnisub
 from app.integrations.pulsarr import pulsarr
 from app.integrations.qbittorrent import qbittorrent
@@ -499,4 +504,62 @@ async def test_pulsarr_approval_rest_and_chat_404_and_maintenance_mapping(
     )
     assert chat_maint["ok"] is False
     assert chat_maint["error_code"] == "approval_action_failed"
+
+
+@pytest.mark.parametrize("action", ["resume_torrent", "reannounce_torrent"])
+def test_download_remediation_qbit_maintenance_and_breaker_return_503_with_retry_after(
+    as_owner: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    action: str,
+):
+    monkeypatch.setattr(type(qbittorrent), "configured", property(lambda self: True))
+
+    maint_err = ServiceMaintenanceError("qbittorrent")
+
+    async def fail_maint(*args, **kwargs):
+        raise maint_err
+
+    monkeypatch.setattr(qbittorrent, "request_qb", fail_maint)
+
+    with caplog.at_level(logging.WARNING):
+        resp_maint = as_owner.post(
+            "/api/admin/downloads/remediate",
+            json={"action": action, "torrent_hash": "deadbeef"},
+        )
+    assert resp_maint.status_code == 503
+    assert resp_maint.json()["error_code"] == "service_in_maintenance"
+    assert resp_maint.json()["detail"] == maint_err.public_message
+    assert "retry-after" not in {k.lower() for k in resp_maint.headers}
+    assert not [
+        r
+        for r in caplog.records
+        if r.levelno >= logging.WARNING
+        and r.name in {"app.integrations.qbittorrent", "app.routers.admin"}
+    ]
+
+    caplog.clear()
+    cb_err = CircuitBreakerOpenError("qbittorrent", retry_after=42)
+
+    async def fail_cb(*args, **kwargs):
+        raise cb_err
+
+    monkeypatch.setattr(qbittorrent, "request_qb", fail_cb)
+
+    with caplog.at_level(logging.WARNING):
+        resp_cb = as_owner.post(
+            "/api/admin/downloads/remediate",
+            json={"action": action, "torrent_hash": "deadbeef"},
+        )
+    assert resp_cb.status_code == 503
+    assert resp_cb.json()["error_code"] == "service_temporarily_unavailable"
+    assert resp_cb.json()["detail"] == cb_err.public_message
+    assert resp_cb.headers.get("Retry-After") == "42"
+    assert not [
+        r
+        for r in caplog.records
+        if r.levelno >= logging.WARNING
+        and r.name in {"app.integrations.qbittorrent", "app.routers.admin"}
+    ]
+
 
