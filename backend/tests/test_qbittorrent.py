@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 import httpx
 import pytest
@@ -13,6 +14,7 @@ from sqlmodel import Session
 from app.agent.handlers import ToolContext, get_download_status
 from app.config import settings
 from app.integrations.base import (
+    CircuitBreakerOpenError,
     IntegrationError,
     NotConfigured,
     ServiceMaintenanceError,
@@ -102,10 +104,10 @@ def reset_qb_client(monkeypatch):
     monkeypatch.setattr(settings, "qbittorrent_url", MOCK_QB_URL)
     monkeypatch.setattr(settings, "qbittorrent_username", "admin")
     monkeypatch.setattr(settings, "qbittorrent_password", "adminadmin")
-    qbittorrent.base_url = MOCK_QB_URL
-    qbittorrent.username = "admin"
-    qbittorrent.password = "adminadmin"
-    qbittorrent._sid = None
+    monkeypatch.setattr(qbittorrent, "base_url", MOCK_QB_URL)
+    monkeypatch.setattr(qbittorrent, "username", "admin")
+    monkeypatch.setattr(qbittorrent, "password", "adminadmin")
+    monkeypatch.setattr(qbittorrent, "_sid", None)
     qbittorrent.reset_auth_backoff()
     qbittorrent.get_transfer_info.cache_clear()
     qbittorrent.get_torrents.cache_clear()
@@ -777,15 +779,16 @@ async def test_delete_torrent_empty_hash_returns_false_without_request():
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_delete_torrent_http_error_returns_false():
+async def test_delete_torrent_http_error_raises_integration_error():
     qbittorrent._sid = "valid-sid"
     delete_route = respx.post(f"{MOCK_QB_URL}/api/v2/torrents/delete").respond(
         status_code=500,
         text="Internal Server Error",
     )
 
-    ok = await qbittorrent.delete_torrent("hash-dune-2", delete_files=True)
-    assert ok is False
+    with pytest.raises(IntegrationError) as exc_info:
+        await qbittorrent.delete_torrent("hash-dune-2", delete_files=True)
+    assert exc_info.value.status_code == 500
     assert delete_route.call_count == 1
 
 
@@ -2015,6 +2018,125 @@ async def test_relogin_after_401_403_does_not_send_stale_sid_cookie():
         assert transfer_route.calls[2].request.headers.get("cookie") == "SID=fresh-sid-222"
     finally:
         await close_http_client()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method_name", ["delete_torrent", "resume_torrent", "reannounce_torrent"])
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: ServiceMaintenanceError("qbittorrent"),
+        lambda: CircuitBreakerOpenError("qbittorrent", retry_after=25),
+    ],
+    ids=["maintenance", "circuit_breaker"],
+)
+async def test_torrent_actions_propagate_maintenance_and_breaker_without_warnings(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    method_name: str,
+    exc_factory,
+):
+    client = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="secret")
+    expected = exc_factory()
+
+    async def fail_request_qb(*args, **kwargs):
+        raise expected
+
+    monkeypatch.setattr(client, "request_qb", fail_request_qb)
+
+    with caplog.at_level(logging.WARNING, logger="app.integrations.qbittorrent"):
+        with pytest.raises(type(expected)) as exc_info:
+            await getattr(client, method_name)("hash-abc123")
+
+    assert exc_info.value is expected
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fallback_exc",
+    [
+        None,
+        ServiceMaintenanceError("qbittorrent"),
+        CircuitBreakerOpenError("qbittorrent", retry_after=19),
+    ],
+    ids=["fallback_succeeds", "fallback_maintenance", "fallback_circuit_breaker"],
+)
+async def test_resume_torrent_404_fallback_and_error_propagation(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    fallback_exc,
+):
+    client = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="secret")
+    paths: list[str] = []
+
+    async def fake_request_qb(method: str, path: str, **kwargs):
+        paths.append(path)
+        if path == "/api/v2/torrents/resume":
+            raise IntegrationError("qbittorrent", "Not Found", status_code=404)
+        if fallback_exc is not None:
+            raise fallback_exc
+        return ""
+
+    monkeypatch.setattr(client, "request_qb", fake_request_qb)
+
+    with caplog.at_level(logging.WARNING, logger="app.integrations.qbittorrent"):
+        if fallback_exc is None:
+            assert await client.resume_torrent("hash-v5") is True
+        else:
+            with pytest.raises(type(fallback_exc)) as exc_info:
+                await client.resume_torrent("hash-v5")
+            assert exc_info.value is fallback_exc
+
+    assert paths == ["/api/v2/torrents/resume", "/api/v2/torrents/start"]
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method_name", ["delete_torrent", "resume_torrent", "reannounce_torrent"])
+async def test_torrent_actions_generic_error_returns_false_and_redacts_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    method_name: str,
+):
+    client = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="secret")
+
+    async def fail_with_secret(*args, **kwargs):
+        raise RuntimeError("upstream failed: ?password=super-secret-pw&apikey=my-secret-key")
+
+    monkeypatch.setattr(client, "request_qb", fail_with_secret)
+
+    with caplog.at_level(logging.WARNING, logger="app.integrations.qbittorrent"):
+        result = await getattr(client, method_name)("hash-secret")
+
+    assert result is False
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "super-secret-pw" not in warnings[0]
+    assert "my-secret-key" not in warnings[0]
+    assert "[redacted]" in warnings[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method_name", ["resume_torrent", "reannounce_torrent"])
+async def test_resume_and_reannounce_empty_hash_return_false_without_request(
+    monkeypatch: pytest.MonkeyPatch,
+    method_name: str,
+):
+    client = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="secret")
+    called = False
+
+    async def fail_if_called(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("request_qb should not be called for empty hash")
+
+    monkeypatch.setattr(client, "request_qb", fail_if_called)
+
+    assert await getattr(client, method_name)("") is False
+    assert await getattr(client, method_name)("   ") is False
+    assert called is False
+
 
 
 

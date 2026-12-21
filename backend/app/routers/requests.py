@@ -22,14 +22,19 @@ from sqlmodel import Session, col, desc, select
 
 from app.auth.deps import get_current_user
 from app.config import settings
-from app.db import engine, get_session
+from app.db import engine, get_session, open_session
 from app.errors import StructuredHTTPException, map_integration_error
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
     CircuitBreakerOpenError,
+    IntegrationCallResult,
     IntegrationError,
     NotConfigured,
     ServiceMaintenanceError,
+    call_integration,
+    ensure_maintenance_state_loaded,
+    is_service_in_maintenance,
+    record_maintenance,
     sanitize_error_message,
 )
 from app.integrations.downloads import (
@@ -485,14 +490,24 @@ class _PendingItemIndex:
 async def leaving_soon(_: User = Depends(get_current_user)) -> dict[str, Any]:
     """Items currently scheduled for Maintainerr cleanup."""
     if not maintainerr.configured:
-        return {"configured": False, "items": [], "degraded": {}}
-    try:
-        items = await maintainerr.get_leaving_soon()
-        return {"configured": True, "items": items, "degraded": {}}
-    except IntegrationError as exc:
-        sanitized = sanitize_error_message(exc)
-        log.warning("Maintainerr leaving-soon fetch failed: %s", sanitized)
-        return {"configured": True, "items": [], "degraded": {"maintainerr": sanitized}}
+        return {"configured": False, "items": [], "degraded": {}, "maintenance": []}
+    degraded: dict[str, str] = {}
+    maintenance: list[str] = []
+    outcome = await call_integration(
+        "maintainerr",
+        maintainerr.get_leaving_soon,
+        default=[],
+        degraded=degraded,
+        maintenance=maintenance,
+        logger=log,
+        context="Maintainerr leaving-soon fetch",
+    )
+    return {
+        "configured": True,
+        "items": outcome.value,
+        "degraded": degraded,
+        "maintenance": maintenance,
+    }
 
 
 @router.post("/leaving-soon/rescue")
@@ -585,7 +600,6 @@ async def upcoming_and_recent(
 async def remove_watchlist_item(
     payload: WatchlistRemoveRequest,
     user: User = Depends(get_current_user),
-    session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """Remove an item from the caller's Plex Watchlist (including completed items) to free slots."""
     rk = (payload.rating_key or "").strip()
@@ -606,7 +620,7 @@ async def remove_watchlist_item(
     try:
         return await remove_watchlist_request(
             user,
-            session,
+            None,
             rating_key=rk,
             plex_token=plex_token,
             title=payload.title,
@@ -844,11 +858,13 @@ async def get_my_requests(
     )
     if isinstance(session, Session):
         raw_audit_rows = list(session.exec(audit_stmt).all())
+        ensure_maintenance_state_loaded(session=session)
         session.expunge_all()
         session.close()
     else:
         with Session(engine, expire_on_commit=False) as db_session:
             raw_audit_rows = list(db_session.exec(audit_stmt).all())
+            ensure_maintenance_state_loaded(session=db_session)
 
     deduped_audits, all_audit_titles, all_audit_external_ids = _deduplicate_audit_rows(
         raw_audit_rows,
@@ -860,7 +876,7 @@ async def get_my_requests(
     audit_records = sliced_audits[:effective_limit]
 
     if effective_offset > 0 and not audit_records:
-        return {"requests": [], "quota": None, "has_more": False, "degraded": {}}
+        return {"requests": [], "quota": None, "has_more": False, "degraded": {}, "maintenance": []}
 
     # 2. Fetch downloads, queues, user tags, the shared availability index,
     #    the watchlist, and Pulsarr quota resolution all concurrently in one gather.
@@ -877,32 +893,43 @@ async def get_my_requests(
     resolved_pulsarr_uid: str | None = None
 
     degraded: dict[str, str] = {}
+    maintenance: list[str] = []
 
-    async def _fetch_pulsarr_quota() -> tuple[str | None, dict[str, Any] | None, str | None]:
+    async def _fetch_pulsarr_quota() -> tuple[str | None, dict[str, Any] | None]:
         # Session-free lookup: this runs inside the gather below, so the
         # discovered id is persisted on `session` only after the gather.
-        try:
-            pid = existing_pulsarr_uid or await resolve_pulsarr_user_id(user, raise_on_error=True)
-        except Exception as exc:  # noqa: BLE001
-            sanitized = sanitize_error_message(exc)
-            log.warning("Failed to resolve Pulsarr user id for %s: %s", user.username, sanitized)
-            return None, None, sanitized
+        pid = existing_pulsarr_uid
+        if not pid:
+            pid_outcome = await call_integration(
+                "pulsarr",
+                lambda: resolve_pulsarr_user_id(user, raise_on_error=True),
+                default=None,
+                degraded=degraded,
+                maintenance=maintenance,
+                logger=log,
+                context=f"Pulsarr user id resolution for {user.username}",
+            )
+            pid = pid_outcome.value
         discovered_pid = pid if pid and not existing_pulsarr_uid else None
         if not pid:
-            return None, None, None
-        try:
-            summary = await pulsarr.get_user_limit_summary(pid)
-        except Exception as exc:  # noqa: BLE001
-            sanitized = sanitize_error_message(exc)
-            log.warning("Failed to fetch quota for %s: %s", user.username, sanitized)
-            return discovered_pid, None, sanitized
-        partial_err: str | None = None
+            return None, None
+        summary_outcome = await call_integration(
+            "pulsarr",
+            lambda: pulsarr.get_user_limit_summary(pid),
+            default=None,
+            degraded=degraded,
+            maintenance=maintenance,
+            logger=log,
+            context=f"Quota fetch for {user.username}",
+        )
+        summary = summary_outcome.value
         if isinstance(summary, dict) and summary.get("degraded"):
             partial_err = sanitize_error_message(
                 summary.get("degraded_reason") or "Pulsarr quota data is partially unavailable"
             )
             log.warning("Partial Pulsarr quota failure for %s: %s", user.username, partial_err)
-        return discovered_pid, summary, partial_err
+            degraded.setdefault("pulsarr", partial_err)
+        return discovered_pid, summary
 
     if effective_offset == 0:
         fetch_downloads = True
@@ -928,25 +955,89 @@ async def get_my_requests(
     task_keys: list[str] = []
 
     if fetch_downloads:
+        if qbittorrent.configured and is_service_in_maintenance("qbittorrent"):
+            record_maintenance(maintenance, "qbittorrent")
         tasks.append(get_filtered_download_telemetry(user))
         task_keys.append("downloads")
 
     if fetch_radarr:
-        tasks.extend([radarr.get_queue(), radarr.get_user_tag_ids(username)])
+        tasks.extend(
+            [
+                call_integration(
+                    "radarr",
+                    radarr.get_queue,
+                    default=[],
+                    degraded=degraded,
+                    maintenance=maintenance,
+                    logger=log,
+                    context=f"Radarr queue fetch for {user.username}",
+                ),
+                call_integration(
+                    "radarr",
+                    lambda: radarr.get_user_tag_ids(username),
+                    default=set(),
+                    degraded=degraded,
+                    maintenance=maintenance,
+                    logger=log,
+                    context=f"Radarr user tags fetch for {user.username}",
+                ),
+            ]
+        )
         task_keys.extend(["radarr_queue", "radarr_user_tags"])
     if fetch_sonarr:
-        tasks.extend([sonarr.get_queue(), sonarr.get_user_tag_ids(username)])
+        tasks.extend(
+            [
+                call_integration(
+                    "sonarr",
+                    sonarr.get_queue,
+                    default=[],
+                    degraded=degraded,
+                    maintenance=maintenance,
+                    logger=log,
+                    context=f"Sonarr queue fetch for {user.username}",
+                ),
+                call_integration(
+                    "sonarr",
+                    lambda: sonarr.get_user_tag_ids(username),
+                    default=set(),
+                    degraded=degraded,
+                    maintenance=maintenance,
+                    logger=log,
+                    context=f"Sonarr user tags fetch for {user.username}",
+                ),
+            ]
+        )
         task_keys.extend(["sonarr_queue", "sonarr_user_tags"])
 
     tasks.append(build_availability_index())
     task_keys.append("availability")
 
     if fetch_watchlist:
-        tasks.append(plex_discover.get_watchlist(plex_token))
+        tasks.append(
+            call_integration(
+                "plex_discover",
+                lambda: plex_discover.get_watchlist(plex_token),
+                default=[],
+                degraded=degraded,
+                maintenance=maintenance,
+                logger=log,
+                context=f"Plex watchlist fetch for {user.username}",
+            )
+        )
         task_keys.append("watchlist")
 
     if fetch_quota:
-        tasks.append(_fetch_pulsarr_quota())
+        tasks.append(
+            call_integration(
+                "pulsarr",
+                _fetch_pulsarr_quota,
+                default=(None, None),
+                degraded=degraded,
+                maintenance=maintenance,
+                logger=log,
+                context=f"Pulsarr quota fetch for {user.username}",
+            )
+        )
         task_keys.append("quota")
 
     _task_source_map = {
@@ -960,6 +1051,11 @@ async def get_my_requests(
 
     results = await asyncio.gather(*tasks, return_exceptions=True)
     for key, res in zip(task_keys, results):
+        if isinstance(res, ServiceMaintenanceError):
+            source = (res.service or _task_source_map.get(key, key)).strip().lower()
+            log.debug("Skipped %s for %s (%s in maintenance mode)", key, user.username, source)
+            record_maintenance(maintenance, source)
+            continue
         if isinstance(res, Exception):
             sanitized = sanitize_error_message(res)
             if key == "downloads":
@@ -981,12 +1077,16 @@ async def get_my_requests(
                 source = _task_source_map.get(key, key)
             degraded.setdefault(source, sanitized)
             continue
+        if isinstance(res, IntegrationCallResult):
+            res = res.value
         if key == "downloads" and isinstance(res, dict):
             if isinstance(res.get("degraded"), dict):
                 for src, err_msg in res["degraded"].items():
                     degraded.setdefault(str(src), sanitize_error_message(err_msg))
-            elif res.get("available") is False and (
-                qbittorrent.configured or radarr.configured or sonarr.configured
+            elif (
+                res.get("available") is False
+                and not res.get("maintenance")
+                and (qbittorrent.configured or radarr.configured or sonarr.configured)
             ):
                 degraded.setdefault(
                     "downloads",
@@ -1007,16 +1107,17 @@ async def get_my_requests(
             if availability is not None and isinstance(getattr(availability, "degraded", None), dict):
                 for src, err_msg in availability.degraded.items():
                     degraded.setdefault(str(src), sanitize_error_message(err_msg))
+            if availability is not None and isinstance(getattr(availability, "maintenance", None), list):
+                for svc in availability.maintenance:
+                    record_maintenance(maintenance, str(svc))
         elif key == "watchlist" and isinstance(res, list):
             watchlist_items = res
         elif key == "quota" and isinstance(res, tuple):
-            discovered_pid, summary, quota_err = res
+            discovered_pid, summary = res
             if discovered_pid:
                 resolved_pulsarr_uid = discovered_pid
             if isinstance(summary, dict):
                 limit_summary = summary
-            if quota_err:
-                degraded.setdefault("pulsarr", quota_err)
 
     # If the index could not be built, hand the loops an empty one rather than
     # None: None makes each row try to rebuild it, so one Radarr outage would
@@ -1273,11 +1374,14 @@ async def get_my_requests(
             tmdb_id=parsed_tmdb_id,
             tvdb_id=parsed_tvdb_id,
         )
-        item_rk = (
-            wl_match.get("rating_key")
-            if wl_match
-            else (audit.external_id if audit.backend == "pulsarr" else None)
+        raw_rk = (
+            audit.external_id
+            if audit.backend == "pulsarr" and audit.external_id
+            else (wl_match.get("rating_key") if wl_match else None)
         )
+        item_rk = str(raw_rk).strip() if raw_rk is not None else None
+        if not item_rk:
+            item_rk = None
         held_reason = _resolve_held_reason(
             status_val=status_val,
             in_library=item_in_library,
@@ -1293,6 +1397,7 @@ async def get_my_requests(
             {
                 "id": str(audit.id),
                 "audit_id": audit.id,
+                "rating_key": item_rk,
                 "title": audit.title,
                 "year": parsed_year,
                 "media_type": req_media_type,
@@ -1530,6 +1635,7 @@ async def get_my_requests(
                 {
                     "id": f"wl-{wl.get('rating_key')}",
                     "audit_id": None,
+                    "rating_key": wl_rk or None,
                     "title": wl_title,
                     "year": wl_year,
                     "media_type": wl_type,
@@ -1558,43 +1664,55 @@ async def get_my_requests(
         if (it.get("status") == "completed" or it.get("has_file")) and it.get("title")
     ]
     if completed_items and plex.configured and settings.plex_machine_id:
-        uncached_completed_titles = list(
-            dict.fromkeys(
-                it["title"]
-                for it in completed_items
-                if not _resolve_plex_url.cache_has(
-                    it["title"], it.get("year"), it.get("media_type")
+        if is_service_in_maintenance("plex"):
+            log.debug("Skipped Plex deep-link resolution for %s (maintenance mode)", user.username)
+            record_maintenance(maintenance, "plex")
+            for it in items:
+                it["plex_url"] = None
+        else:
+            uncached_completed_titles = list(
+                dict.fromkeys(
+                    it["title"]
+                    for it in completed_items
+                    if not _resolve_plex_url.cache_has(
+                        it["title"], it.get("year"), it.get("media_type")
+                    )
                 )
             )
-        )
-        plex_gate = asyncio.Semaphore(6)
-        if uncached_completed_titles:
-            await warm_plex_lookups(uncached_completed_titles, gate=plex_gate)
+            plex_gate = asyncio.Semaphore(6)
+            if uncached_completed_titles:
+                await warm_plex_lookups(uncached_completed_titles, gate=plex_gate)
 
-        async def _bounded_resolve_plex_url(
-            title: str, year: int | None, media_type: str | None
-        ) -> str | None:
-            async with plex_gate:
-                try:
-                    return await _resolve_plex_url(title, year, media_type)
-                except Exception:  # noqa: BLE001 - best-effort deep link
-                    return None
+            async def _bounded_resolve_plex_url(
+                title: str, year: int | None, media_type: str | None
+            ) -> str | None:
+                async with plex_gate:
+                    try:
+                        return await _resolve_plex_url(title, year, media_type)
+                    except Exception:  # noqa: BLE001 - best-effort deep link
+                        return None
 
-        urls = await asyncio.gather(
-            *(
-                _bounded_resolve_plex_url(it["title"], it.get("year"), it.get("media_type"))
-                if (it.get("status") == "completed" or it.get("has_file"))
-                else _none()
-                for it in items
+            urls = await asyncio.gather(
+                *(
+                    _bounded_resolve_plex_url(it["title"], it.get("year"), it.get("media_type"))
+                    if (it.get("status") == "completed" or it.get("has_file"))
+                    else _none()
+                    for it in items
+                )
             )
-        )
-        for it, purl in zip(items, urls, strict=True):
-            it["plex_url"] = purl
+            for it, purl in zip(items, urls, strict=True):
+                it["plex_url"] = purl
     else:
         for it in items:
             it["plex_url"] = None
 
-    return {"requests": items, "quota": limit_summary, "has_more": has_more, "degraded": degraded}
+    return {
+        "requests": items,
+        "quota": limit_summary,
+        "has_more": has_more,
+        "degraded": degraded,
+        "maintenance": maintenance,
+    }
 
 
 @router.post("/search")
@@ -1766,8 +1884,9 @@ async def _find_matching_arr_queue_items(
     username: str,
     is_admin: bool,
     title: str,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], bool]:
     matches: list[dict[str, Any]] = []
+    failed = False
     try:
         user_tags = await client.get_user_tag_ids(username)
         queue = await client.get_queue()
@@ -1775,24 +1894,43 @@ async def _find_matching_arr_queue_items(
             entity = item.get(entity_key) or {}
             tags = set(entity.get("tags") or [])
             if is_admin or bool(user_tags & tags):
-                if _matches_title(title, entity.get("title") or ""):
+                candidate_title = entity.get("title") or item.get("title") or ""
+                if _matches_title(title, candidate_title):
                     matches.append(item)
     except Exception as exc:
         log.warning("Could not inspect %s queue: %s", service_name, exc)
-    return matches
+        failed = True
+    return matches, failed
 
 
 async def _delete_arr_queue_items(
     client: Any,
     service_name: str,
     items: list[dict[str, Any]],
-) -> None:
+) -> tuple[int, set[str], bool]:
+    removed_count = 0
+    removed_hashes: set[str] = set()
+    had_failure = False
     for item in items:
-        try:
-            if queue_id := item.get("id"):
-                await _delete_arr_queue_item(client, queue_id, item)
-        except Exception as exc:
-            log.warning("Could not remove from %s queue: %s", service_name, exc)
+        if queue_id := item.get("id"):
+            try:
+                deleted = await _delete_arr_queue_item(client, queue_id, item)
+                if deleted is False:
+                    log.warning(
+                        "%s failed to remove queue item %s during cancel",
+                        service_name,
+                        queue_id,
+                    )
+                    had_failure = True
+                else:
+                    removed_count += 1
+                    dl_id = str(item.get("downloadId") or "").strip().lower()
+                    if dl_id:
+                        removed_hashes.add(dl_id)
+            except Exception as exc:
+                log.warning("Could not remove from %s queue: %s", service_name, exc)
+                had_failure = True
+    return removed_count, removed_hashes, had_failure
 
 
 async def _cancel_arr_download_by_hash(
@@ -1803,10 +1941,11 @@ async def _cancel_arr_download_by_hash(
     dl_hash: str,
     username: str,
     is_admin: bool,
-    session: Session,
-    user_id: int,
-) -> bool:
+    upstream_errors: list[IntegrationError],
+    titles_to_cancel: list[str],
+) -> tuple[bool, bool]:
     cancelled_something = False
+    delete_failed = False
     try:
         user_tags = await client.get_user_tag_ids(username)
         queue = await client.get_queue()
@@ -1821,22 +1960,54 @@ async def _cancel_arr_download_by_hash(
                         detail="You cannot cancel another user's download.",
                     )
                 if queue_id := item.get("id"):
-                    await _delete_arr_queue_item(client, queue_id, item)
+                    try:
+                        deleted = await _delete_arr_queue_item(client, queue_id, item)
+                    except IntegrationError as exc:
+                        raise map_integration_error(
+                            exc,
+                            fallback_error_code="download_cancel_failed",
+                            fallback_detail="Failed to cancel the active download.",
+                            logger=log,
+                            log_context=(
+                                f"Failed to delete {service_name} queue item {queue_id} "
+                                f"for hash {dl_hash}"
+                            ),
+                        ) from exc
+                    if deleted is False:
+                        raise StructuredHTTPException(
+                            status_code=status.HTTP_502_BAD_GATEWAY,
+                            error_code="download_cancel_failed",
+                            detail="Failed to cancel the active download.",
+                        )
                     cancelled_something = True
                     item_title = entity.get("title") or item.get("title") or ""
-                    _cancel_matching_audits(session, user_id, item_title)
+                    if item_title:
+                        titles_to_cancel.append(item_title)
     except HTTPException:
         raise
+    except NotConfigured:
+        pass
+    except IntegrationError as exc:
+        upstream_errors.append(exc)
+        _log_cancel_integration_error(
+            f"Failed to inspect {service_name} queue for hash {dl_hash}",
+            exc,
+        )
     except Exception as exc:
-        log.warning("Failed to cancel %s queue item for hash %s: %s", service_name, dl_hash, exc)
-    return cancelled_something
+        delete_failed = True
+        log.warning(
+            "Failed to cancel %s queue item for hash %s: %s",
+            service_name,
+            dl_hash,
+            redact_secrets(str(exc)),
+        )
+    return cancelled_something, delete_failed
 
 
 @router.post("/auto-search")
 async def trigger_auto_search(
     payload: AutoSearchRequest,
     user: User = Depends(get_current_user),
-    session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """Trigger auto-search in Radarr/Sonarr for items already in the library."""
     resolved_type = payload.media_type
@@ -1853,7 +2024,7 @@ async def trigger_auto_search(
     try:
         outcome = await dispatch_arr_auto_search(
             user,
-            session,
+            None,
             title=payload.title,
             resolved_type=resolved_type,
             year=payload.year,
@@ -2073,11 +2244,34 @@ async def trigger_auto_search(
         ) from exc
 
 
+def _pick_priority_integration_error(errors: list[IntegrationError]) -> IntegrationError:
+    """Select the highest-priority IntegrationError for client reporting.
+
+    Maintenance and open circuit breakers (HTTP 503) take precedence over
+    generic upstream failures (HTTP 502).
+    """
+    for err in errors:
+        if isinstance(err, ServiceMaintenanceError):
+            return err
+    for err in errors:
+        if isinstance(err, CircuitBreakerOpenError):
+            return err
+    return errors[0]
+
+
+def _log_cancel_integration_error(context: str, exc: IntegrationError) -> None:
+    if isinstance(exc, ServiceMaintenanceError):
+        log.info("%s (maintenance mode): %s", context, exc)
+    elif isinstance(exc, CircuitBreakerOpenError):
+        log.info("%s (circuit breaker open): %s", context, exc)
+    else:
+        log.warning("%s: %s", context, exc)
+
+
 @router.post("/{request_id}/cancel")
 async def cancel_request(
     request_id: str,
     user: User = Depends(get_current_user),
-    session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """Cancel an uncompleted media request.
 
@@ -2090,41 +2284,68 @@ async def cancel_request(
     is_admin = getattr(user, "role", None) in {Role.ADMIN, "admin"}
     username = (user.username or "").strip().lower()
 
-    audit: RequestAudit | None = None
+    audit_lookup_id: int | None = None
     if request_id.isdigit():
-        audit = session.get(RequestAudit, int(request_id))
+        audit_lookup_id = int(request_id)
     elif request_id.startswith("audit-"):
         num_str = request_id.removeprefix("audit-")
         if num_str.isdigit():
-            audit = session.get(RequestAudit, int(num_str))
+            audit_lookup_id = int(num_str)
 
-    if audit is not None:
-        if audit.user_id != user.id:
-            raise StructuredHTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                error_code="cancel_forbidden",
-                detail="You cannot cancel another user's request.",
-            )
+    audit_id: int | None = None
+    audit_title = ""
+    audit_media_type: str | None = None
+    audit_result: str | None = None
+    audit_external_id: str | None = None
+    audit_detail: str | None = None
+    if audit_lookup_id is not None:
+        with open_session() as session:
+            audit = session.get(RequestAudit, audit_lookup_id)
+            if audit is not None:
+                if audit.user_id != user.id:
+                    raise StructuredHTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        error_code="cancel_forbidden",
+                        detail="You cannot cancel another user's request.",
+                    )
+                audit_id = audit.id
+                audit_title = audit.title
+                audit_media_type = audit.media_type
+                audit_result = audit.result
+                audit_external_id = audit.external_id
+                audit_detail = audit.detail
 
-        is_cancelled_audit = (audit.result or "").strip().lower() in {"cancelled", "rejected"}
+    if audit_id is not None:
+        is_cancelled_audit = (audit_result or "").strip().lower() in {"cancelled", "rejected"}
         wl_match: dict[str, Any] | None = None
         watchlist_checked = False
         if is_cancelled_audit and plex_token:
             try:
                 wl_items = await plex_discover.get_watchlist(plex_token)
                 watchlist_checked = True
-                wl_match = _WatchlistIndex(wl_items).find(audit.external_id, audit.title)
+                wl_match = _WatchlistIndex(wl_items).find(audit_external_id, audit_title)
+            except (ServiceMaintenanceError, CircuitBreakerOpenError) as exc:
+                raise map_integration_error(
+                    exc,
+                    fallback_error_code="watchlist_remove_failed",
+                    fallback_detail="Failed to inspect watchlist.",
+                    logger=log,
+                    log_context=f"Could not inspect Plex watchlist during cancel for audit {audit_id}",
+                ) from exc
             except Exception as exc:
-                log.warning("Could not inspect Plex watchlist during cancel: %s", exc)
+                log.warning(
+                    "Could not inspect Plex watchlist during cancel: %s",
+                    redact_secrets(str(exc)),
+                )
 
         # Parse optional metadata (season, year, external IDs) from audit.detail
         parsed_year: int | None = None
         parsed_season: int | None = None
         parsed_tmdb_id: int | None = None
         parsed_tvdb_id: int | None = None
-        if audit.detail:
+        if audit_detail:
             try:
-                detail_data = json.loads(audit.detail)
+                detail_data = json.loads(audit_detail)
                 if isinstance(detail_data, dict):
                     parsed_year = detail_data.get("year")
                     parsed_season = detail_data.get("season")
@@ -2135,30 +2356,15 @@ async def cancel_request(
 
         # Inspect active Radarr / Sonarr queues BEFORE rejecting cancellation
         # so partial TV shows with active downloads can always be cancelled.
-        matching_radarr_queue = (
-            await _find_matching_arr_queue_items(
-                radarr,
-                "Radarr",
-                "movie",
-                username=username,
-                is_admin=is_admin,
-                title=audit.title,
-            )
-            if radarr.configured and audit.media_type in {"movie", None}
-            else []
-        )
-
-        matching_sonarr_queue = (
-            await _find_matching_arr_queue_items(
-                sonarr,
-                "Sonarr",
-                "series",
-                username=username,
-                is_admin=is_admin,
-                title=audit.title,
-            )
-            if sonarr.configured and audit.media_type in {"show", "series", None}
-            else []
+        (
+            matching_radarr_queue,
+            matching_sonarr_queue,
+            arr_lookup_failures,
+        ) = await _find_user_arr_queue_matches(
+            username=username,
+            is_admin=is_admin,
+            title=audit_title,
+            media_type=audit_media_type,
         )
 
         has_active_queue = bool(matching_radarr_queue or matching_sonarr_queue)
@@ -2173,29 +2379,35 @@ async def cancel_request(
 
         # Reject only when no active queue download exists and the item/season is complete
         if not has_active_queue:
-            if audit.result in {"approved", "completed"}:
-                if audit.result != "completed":
-                    audit.result = "completed"
-                    session.add(audit)
-                    session.commit()
+            if audit_result in {"approved", "completed"}:
+                if audit_result != "completed":
+                    with open_session() as session:
+                        db_audit = session.get(RequestAudit, audit_id)
+                        if db_audit is not None:
+                            db_audit.result = "completed"
+                            session.add(db_audit)
+                            session.commit()
                 raise StructuredHTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     error_code="request_already_completed",
                     detail="Cannot cancel an already completed request.",
                 )
             is_complete = await is_media_complete_on_server(
-                title=audit.title,
+                title=audit_title,
                 year=parsed_year,
-                media_type=audit.media_type,
+                media_type=audit_media_type,
                 season=parsed_season,
                 tmdb_id=parsed_tmdb_id,
                 tvdb_id=parsed_tvdb_id,
             )
             if is_complete:
-                if audit.result != "completed":
-                    audit.result = "completed"
-                    session.add(audit)
-                    session.commit()
+                if audit_result != "completed":
+                    with open_session() as session:
+                        db_audit = session.get(RequestAudit, audit_id)
+                        if db_audit is not None:
+                            db_audit.result = "completed"
+                            session.add(db_audit)
+                            session.commit()
                 raise StructuredHTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     error_code="request_already_completed",
@@ -2206,7 +2418,7 @@ async def cancel_request(
         watchlist_rk = (
             str(wl_match.get("rating_key")).strip()
             if wl_match and wl_match.get("rating_key")
-            else (str(audit.external_id).strip() if audit.external_id else "")
+            else (str(audit_external_id).strip() if audit_external_id else "")
         )
         should_remove_watchlist = bool(watchlist_rk and plex_token) and (
             not is_cancelled_audit or wl_match is not None or not watchlist_checked
@@ -2214,26 +2426,50 @@ async def cancel_request(
         if should_remove_watchlist:
             try:
                 await plex_discover.remove_from_watchlist(watchlist_rk, plex_token)
+            except IntegrationError as exc:
+                raise map_integration_error(
+                    exc,
+                    fallback_error_code="watchlist_remove_failed",
+                    fallback_detail="Failed to remove from watchlist.",
+                    logger=log,
+                    log_context=(
+                        f"Could not remove {watchlist_rk} from watchlist "
+                        f"during cancel for audit {audit_id}"
+                    ),
+                ) from exc
             except Exception as exc:
-                log.warning("Could not remove %s from watchlist: %s", watchlist_rk, exc)
+                log.warning(
+                    "Could not remove %s from watchlist: %s",
+                    watchlist_rk,
+                    redact_secrets(str(exc)),
+                )
+                raise StructuredHTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    error_code="watchlist_remove_failed",
+                    detail="Failed to remove from watchlist.",
+                ) from exc
 
-        # 2. Remove matching Radarr queue items
-        await _delete_arr_queue_items(radarr, "Radarr", matching_radarr_queue)
+        # 2. Tear down matching Radarr/Sonarr queue items and any lingering qBittorrent torrents
+        teardown = await _teardown_user_downloads(
+            user=user,
+            title=audit_title,
+            media_type=audit_media_type,
+            prematched_radarr=matching_radarr_queue,
+            prematched_sonarr=matching_sonarr_queue,
+            prematched_failures=arr_lookup_failures,
+        )
 
-        # 3. Remove matching Sonarr queue items
-        await _delete_arr_queue_items(sonarr, "Sonarr", matching_sonarr_queue)
+        with open_session() as session:
+            db_audit = session.get(RequestAudit, audit_id)
+            if db_audit is not None:
+                db_audit.result = "cancelled"
+                session.add(db_audit)
+                session.commit()
 
-        audit.result = "cancelled"
-        session.add(audit)
-        session.commit()
-
-        return {
-            "ok": True,
-            "id": str(audit.id),
-            "status": "cancelled",
-            "message_key": "requests.cancelSuccess",
-            "message": "Request cancelled.",
-        }
+        return _build_cancel_response(
+            request_id=str(audit_id),
+            failed_services=teardown["failed_services"],
+        )
 
     # If the request was a synthetic hashless download item (dl-synth-<digest>)
     if request_id.startswith("dl-synth-"):
@@ -2241,10 +2477,23 @@ async def cancel_request(
             dl_telemetry = await get_filtered_download_telemetry(
                 user, include_queue_records=True
             )
+        except IntegrationError as exc:
+            raise map_integration_error(
+                exc,
+                fallback_error_code="download_cancel_failed",
+                fallback_detail="Failed to fetch download telemetry.",
+                logger=log,
+                log_context=f"Failed to fetch download telemetry for {request_id}",
+            ) from exc
         except Exception as exc:
-            log.warning("Failed to fetch download telemetry for %s: %s", request_id, exc)
-            raise HTTPException(
+            log.warning(
+                "Failed to fetch download telemetry for %s: %s",
+                request_id,
+                redact_secrets(str(exc)),
+            )
+            raise StructuredHTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
+                error_code="download_cancel_failed",
                 detail="Failed to fetch download telemetry.",
             ) from exc
 
@@ -2253,13 +2502,43 @@ async def cancel_request(
             dl for dl in user_dls if _synthetic_download_id_for_item(dl) == request_id
         ]
         if not matched_items:
-            raise HTTPException(
+            telemetry_errors = [
+                err
+                for err in (dl_telemetry.get("_integration_errors") or [])
+                if isinstance(err, IntegrationError)
+            ]
+            if telemetry_errors:
+                raise map_integration_error(
+                    _pick_priority_integration_error(telemetry_errors),
+                    fallback_error_code="download_cancel_failed",
+                    fallback_detail="Failed to fetch download telemetry.",
+                    logger=log,
+                    log_context=f"Download telemetry degraded during cancel for {request_id}",
+                )
+            if dl_telemetry.get("maintenance"):
+                raise map_integration_error(
+                    ServiceMaintenanceError("downloads"),
+                    fallback_error_code="download_cancel_failed",
+                    fallback_detail="Failed to fetch download telemetry.",
+                    logger=log,
+                    log_context=f"Download telemetry in maintenance during cancel for {request_id}",
+                )
+            if dl_telemetry.get("degraded"):
+                raise StructuredHTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    error_code="download_cancel_failed",
+                    detail="Failed to fetch download telemetry.",
+                )
+            raise StructuredHTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
+                error_code="request_not_found",
                 detail="Download not found.",
             )
 
         cancelled_something = False
         delete_failed = False
+        delete_integration_errors: list[IntegrationError] = []
+        titles_to_cancel: list[str] = []
         for dl in matched_items:
             _dl_name, dl_media_type, _dl_season = _download_card_identity(dl)
             media_kind = (dl_media_type or "").strip().lower()
@@ -2293,6 +2572,12 @@ async def cancel_request(
                             queue_id,
                             request_id,
                         )
+                except IntegrationError as exc:
+                    delete_integration_errors.append(exc)
+                    _log_cancel_integration_error(
+                        f"Failed to cancel {media_kind} queue item {queue_id} for {request_id}",
+                        exc,
+                    )
                 except Exception as exc:
                     delete_failed = True
                     log.warning(
@@ -2300,7 +2585,7 @@ async def cancel_request(
                         media_kind,
                         queue_id,
                         request_id,
-                        exc,
+                        redact_secrets(str(exc)),
                     )
 
             if item_cancelled:
@@ -2311,10 +2596,15 @@ async def cancel_request(
                     or dl.get("name")
                     or ""
                 )
-                _cancel_matching_audits(session, user.id, audit_title)
+                if audit_title:
+                    titles_to_cancel.append(audit_title)
 
         if cancelled_something:
-            session.commit()
+            if titles_to_cancel and user.id is not None:
+                with open_session() as session:
+                    for title_to_cancel in titles_to_cancel:
+                        _cancel_matching_audits(session, user.id, title_to_cancel)
+                    session.commit()
             return {
                 "ok": True,
                 "id": request_id,
@@ -2323,14 +2613,25 @@ async def cancel_request(
                 "message": "Request cancelled.",
             }
 
+        if delete_integration_errors:
+            raise map_integration_error(
+                _pick_priority_integration_error(delete_integration_errors),
+                fallback_error_code="download_cancel_failed",
+                fallback_detail="Failed to delete download from queue.",
+                logger=log,
+                log_context=f"Failed to cancel synthetic download {request_id}",
+            )
+
         if delete_failed:
-            raise HTTPException(
+            raise StructuredHTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
+                error_code="download_cancel_failed",
                 detail="Failed to delete download from queue.",
             )
 
-        raise HTTPException(
+        raise StructuredHTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
+            error_code="request_not_found",
             detail="Download not found.",
         )
 
@@ -2338,32 +2639,37 @@ async def cancel_request(
     if request_id.startswith("dl-"):
         dl_hash = request_id.removeprefix("dl-").strip().lower()
         cancelled_something = False
+        delete_failed = False
+        upstream_errors: list[IntegrationError] = []
+        titles_to_cancel: list[str] = []
 
         # 1. Check Radarr queue
         if radarr.configured:
-            cancelled_something = await _cancel_arr_download_by_hash(
+            cancelled_something, radarr_delete_failed = await _cancel_arr_download_by_hash(
                 radarr,
                 "Radarr",
                 "movie",
                 dl_hash=dl_hash,
                 username=username,
                 is_admin=is_admin,
-                session=session,
-                user_id=user.id,
+                upstream_errors=upstream_errors,
+                titles_to_cancel=titles_to_cancel,
             )
+            delete_failed = delete_failed or radarr_delete_failed
 
         # 2. Check Sonarr queue
         if not cancelled_something and sonarr.configured:
-            cancelled_something = await _cancel_arr_download_by_hash(
+            cancelled_something, sonarr_delete_failed = await _cancel_arr_download_by_hash(
                 sonarr,
                 "Sonarr",
                 "series",
                 dl_hash=dl_hash,
                 username=username,
                 is_admin=is_admin,
-                session=session,
-                user_id=user.id,
+                upstream_errors=upstream_errors,
+                titles_to_cancel=titles_to_cancel,
             )
+            delete_failed = delete_failed or sonarr_delete_failed
 
         # 3. Direct qBittorrent deletion
         if not cancelled_something and qbittorrent.configured:
@@ -2372,7 +2678,16 @@ async def cancel_request(
                 user_dls = dl_telemetry.get("downloads", [])
                 matching_dl = next((d for d in user_dls if str(d.get("hash", "")).strip().lower() == dl_hash), None)
                 if matching_dl:
-                    deleted = await qbittorrent.delete_torrent(dl_hash, delete_files=True)
+                    try:
+                        deleted = await qbittorrent.delete_torrent(dl_hash, delete_files=True)
+                    except IntegrationError as exc:
+                        raise map_integration_error(
+                            exc,
+                            fallback_error_code="download_cancel_failed",
+                            fallback_detail="Failed to cancel the active download.",
+                            logger=log,
+                            log_context=f"Failed to delete qBittorrent download {dl_hash}",
+                        ) from exc
                     if not deleted:
                         raise StructuredHTTPException(
                             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -2381,29 +2696,66 @@ async def cancel_request(
                         )
                     cancelled_something = True
                     t_name = matching_dl.get("clean_title") or matching_dl.get("name") or ""
-                    _cancel_matching_audits(session, user.id, t_name)
+                    if t_name:
+                        titles_to_cancel.append(t_name)
+                elif dl_telemetry.get("maintenance"):
+                    upstream_errors.append(ServiceMaintenanceError("qbittorrent"))
                 else:
                     matching_torrents = await qbittorrent.get_torrents(hashes=[dl_hash])
-                    if any(str(t.get("hash", "")).strip().lower() == dl_hash for t in matching_torrents):
+                    if (
+                        not upstream_errors
+                        and not dl_telemetry.get("degraded")
+                        and any(
+                            str(t.get("hash", "")).strip().lower() == dl_hash
+                            for t in matching_torrents
+                        )
+                    ):
                         raise StructuredHTTPException(
                             status_code=status.HTTP_403_FORBIDDEN,
                             error_code="cancel_forbidden",
                             detail="You cannot cancel another user's download.",
                         )
+                    if dl_telemetry.get("degraded"):
+                        delete_failed = True
             except HTTPException:
                 raise
+            except IntegrationError as exc:
+                upstream_errors.append(exc)
+                _log_cancel_integration_error(
+                    f"Failed to cancel qBittorrent download {dl_hash}",
+                    exc,
+                )
             except Exception as exc:
-                log.warning("Failed to cancel qBittorrent download %s: %s", dl_hash, exc)
+                delete_failed = True
+                log.warning(
+                    "Failed to cancel qBittorrent download %s: %s",
+                    dl_hash,
+                    redact_secrets(str(exc)),
+                )
 
         if cancelled_something:
-            session.commit()
-            return {
-                "ok": True,
-                "id": request_id,
-                "status": "cancelled",
-                "message_key": "requests.cancelSuccess",
-                "message": "Request cancelled.",
-            }
+            if titles_to_cancel and user.id is not None:
+                with open_session() as session:
+                    for title_to_cancel in titles_to_cancel:
+                        _cancel_matching_audits(session, user.id, title_to_cancel)
+                    session.commit()
+            return _build_cancel_response(request_id=request_id)
+
+        if upstream_errors:
+            raise map_integration_error(
+                _pick_priority_integration_error(upstream_errors),
+                fallback_error_code="download_cancel_failed",
+                fallback_detail="Failed to cancel the active download.",
+                logger=log,
+                log_context=f"Failed to cancel download {dl_hash}",
+            )
+
+        if delete_failed:
+            raise StructuredHTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                error_code="download_cancel_failed",
+                detail="Failed to cancel the active download.",
+            )
 
         raise StructuredHTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -2419,26 +2771,40 @@ async def cancel_request(
                 error_code="plex_token_missing",
                 detail="Plex auth token is missing or rotated. Please re-login.",
             )
-        rating_key = request_id.removeprefix("wl-")
-        try:
-            await plex_discover.remove_from_watchlist(rating_key, plex_token)
-            # Also cancel any audit record matching external_id
-            audits = session.exec(
+        rating_key = request_id.removeprefix("wl-").strip()
+
+        # Fetch matching user audits first so we can fall back to their title/media_type
+        # if the watchlist lookup fails or the item is missing from the watchlist snapshot.
+        with open_session() as session:
+            matching_audits = session.exec(
                 select(RequestAudit)
                 .where(RequestAudit.user_id == user.id)
                 .where(RequestAudit.external_id == rating_key)
+                .order_by(desc(col(RequestAudit.created_at)))
             ).all()
-            for a in audits:
-                a.result = "cancelled"
-                session.add(a)
-            session.commit()
-            return {
-                "ok": True,
-                "id": request_id,
-                "status": "cancelled",
-                "message_key": "requests.cancelSuccess",
-                "message": "Request cancelled.",
-            }
+            matching_audit_ids = [a.id for a in matching_audits if a.id is not None]
+            fallback_title = (matching_audits[0].title or "").strip() if matching_audits else ""
+            fallback_media_type = matching_audits[0].media_type if matching_audits else None
+
+        wl_title = ""
+        wl_media_type: str | None = None
+        watchlist_lookup_error: Exception | None = None
+        try:
+            watchlist_items = await plex_discover.get_watchlist(plex_token)
+            for wl_item in watchlist_items or []:
+                if str(wl_item.get("rating_key") or "").strip() == rating_key:
+                    wl_title = str(wl_item.get("title") or "").strip()
+                    wl_media_type = wl_item.get("media_type")
+                    break
+        except Exception as exc:
+            watchlist_lookup_error = exc
+
+        if not wl_title and fallback_title:
+            wl_title = fallback_title
+            wl_media_type = wl_media_type or fallback_media_type
+
+        try:
+            await plex_discover.remove_from_watchlist(rating_key, plex_token)
         except IntegrationError as exc:
             raise map_integration_error(
                 exc,
@@ -2464,11 +2830,224 @@ async def cancel_request(
                 detail="Failed to remove from watchlist.",
             ) from exc
 
+        if watchlist_lookup_error is not None:
+            log.warning(
+                "Could not inspect Plex watchlist before cancelling rating_key=%s for user %s: %s",
+                rating_key,
+                user.username,
+                redact_secrets(str(watchlist_lookup_error)),
+            )
+
+        teardown = await _teardown_user_downloads(
+            user=user,
+            title=wl_title,
+            media_type=wl_media_type,
+        )
+        failed_services = list(teardown["failed_services"])
+        if (
+            watchlist_lookup_error is not None
+            and not wl_title
+            and (radarr.configured or sonarr.configured or qbittorrent.configured)
+            and "plex_watchlist" not in failed_services
+        ):
+            failed_services.append("plex_watchlist")
+
+        # Mark matching user audits cancelled by both external_id and title match
+        with open_session() as session:
+            for audit_pk in matching_audit_ids:
+                db_audit = session.get(RequestAudit, audit_pk)
+                if db_audit is not None:
+                    db_audit.result = "cancelled"
+                    session.add(db_audit)
+            if wl_title:
+                _cancel_matching_audits(session, user.id, wl_title)
+            session.commit()
+
+        return _build_cancel_response(
+            request_id=request_id,
+            failed_services=failed_services,
+        )
+
     raise StructuredHTTPException(
         status_code=status.HTTP_404_NOT_FOUND,
         error_code="request_not_found",
         detail="Request not found.",
     )
+
+
+async def _find_user_arr_queue_matches(
+    *,
+    username: str,
+    is_admin: bool,
+    title: str,
+    media_type: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """Find user-scoped Radarr and Sonarr queue items matching a title."""
+    matching_radarr_queue: list[dict[str, Any]] = []
+    matching_sonarr_queue: list[dict[str, Any]] = []
+    failed_services: list[str] = []
+
+    cleaned_title = (title or "").strip()
+    if not cleaned_title:
+        return matching_radarr_queue, matching_sonarr_queue, failed_services
+
+    norm_type = (media_type or "").strip().lower() or None
+
+    if radarr.configured and norm_type in {"movie", None}:
+        matching_radarr_queue, radarr_failed = await _find_matching_arr_queue_items(
+            radarr,
+            "Radarr",
+            "movie",
+            username=username,
+            is_admin=is_admin,
+            title=cleaned_title,
+        )
+        if radarr_failed:
+            failed_services.append("radarr")
+
+    if sonarr.configured and norm_type in {"show", "series", "tv", None}:
+        matching_sonarr_queue, sonarr_failed = await _find_matching_arr_queue_items(
+            sonarr,
+            "Sonarr",
+            "series",
+            username=username,
+            is_admin=is_admin,
+            title=cleaned_title,
+        )
+        if sonarr_failed:
+            failed_services.append("sonarr")
+
+    return matching_radarr_queue, matching_sonarr_queue, failed_services
+
+
+async def _teardown_user_downloads(
+    *,
+    user: User,
+    title: str,
+    media_type: str | None = None,
+    prematched_radarr: list[dict[str, Any]] | None = None,
+    prematched_sonarr: list[dict[str, Any]] | None = None,
+    prematched_failures: list[str] | None = None,
+) -> dict[str, Any]:
+    """Tear down user-scoped Radarr/Sonarr queue items and lingering qBittorrent torrents."""
+    cleaned_title = (title or "").strip()
+    if not cleaned_title:
+        return {
+            "removed_arr": 0,
+            "removed_torrents": 0,
+            "failed_services": list(dict.fromkeys(prematched_failures or [])),
+        }
+
+    is_admin = getattr(user, "role", None) in {Role.ADMIN, "admin"}
+    username = (user.username or "").strip().lower()
+
+    if prematched_radarr is None and prematched_sonarr is None:
+        (
+            matching_radarr_queue,
+            matching_sonarr_queue,
+            failed_services,
+        ) = await _find_user_arr_queue_matches(
+            username=username,
+            is_admin=is_admin,
+            title=cleaned_title,
+            media_type=media_type,
+        )
+    else:
+        matching_radarr_queue = list(prematched_radarr or [])
+        matching_sonarr_queue = list(prematched_sonarr or [])
+        failed_services = list(prematched_failures or [])
+
+    removed_arr = 0
+    removed_torrents = 0
+    removed_arr_hashes: set[str] = set()
+
+    radarr_removed, radarr_hashes, radarr_failed = await _delete_arr_queue_items(
+        radarr, "Radarr", matching_radarr_queue
+    )
+    removed_arr += radarr_removed
+    removed_arr_hashes.update(radarr_hashes)
+    if radarr_failed:
+        failed_services.append("radarr")
+
+    sonarr_removed, sonarr_hashes, sonarr_failed = await _delete_arr_queue_items(
+        sonarr, "Sonarr", matching_sonarr_queue
+    )
+    removed_arr += sonarr_removed
+    removed_arr_hashes.update(sonarr_hashes)
+    if sonarr_failed:
+        failed_services.append("sonarr")
+
+    if qbittorrent.configured:
+        try:
+            dl_telemetry = await get_filtered_download_telemetry(user)
+            degraded = dl_telemetry.get("degraded") or {}
+            if not dl_telemetry.get("available", True) or (
+                isinstance(degraded, dict) and "qbittorrent" in degraded
+            ):
+                failed_services.append("qbittorrent")
+            for dl in dl_telemetry.get("downloads", []) or []:
+                dl_hash = str(dl.get("hash") or "").strip().lower()
+                if not dl_hash or dl_hash in removed_arr_hashes:
+                    continue
+                candidates = (
+                    dl.get("clean_title") or "",
+                    dl.get("title") or "",
+                    dl.get("name") or "",
+                )
+                if any(c and _matches_title(cleaned_title, c) for c in candidates):
+                    deleted = await qbittorrent.delete_torrent(dl_hash, delete_files=True)
+                    if deleted is False:
+                        log.warning(
+                            "qBittorrent failed to delete torrent %s during cancel", dl_hash
+                        )
+                        failed_services.append("qbittorrent")
+                    else:
+                        removed_torrents += 1
+        except Exception as exc:
+            log.warning("Could not clean up qBittorrent downloads for '%s': %s", cleaned_title, exc)
+            failed_services.append("qbittorrent")
+
+    return {
+        "removed_arr": removed_arr,
+        "removed_torrents": removed_torrents,
+        "failed_services": list(dict.fromkeys(failed_services)),
+    }
+
+
+def _build_cancel_response(
+    *,
+    request_id: str,
+    failed_services: list[str] | None = None,
+) -> dict[str, Any]:
+    """Build backward-compatible cancel response with optional partial-failure metadata."""
+    deduped_failures = list(dict.fromkeys(failed_services or []))
+    if deduped_failures:
+        services_label = ", ".join(deduped_failures)
+        return {
+            "ok": True,
+            "id": request_id,
+            "status": "cancelled",
+            "partial_failure": True,
+            "warning": (
+                f"Removed from Watchlist, but download cleanup could not be completed "
+                f"({services_label})."
+            ),
+            "failed_services": deduped_failures,
+            "message_key": "requests.cancelPartialWarning",
+            "message": (
+                "Removed from your Watchlist, but the active download could not be stopped "
+                "automatically. Please retry or check it manually."
+            ),
+        }
+    return {
+        "ok": True,
+        "id": request_id,
+        "status": "cancelled",
+        "partial_failure": False,
+        "warning": None,
+        "message_key": "requests.cancelSuccess",
+        "message": "Request cancelled.",
+    }
 
 
 def _cancel_matching_audits(session: Session, user_id: int, title: str) -> None:

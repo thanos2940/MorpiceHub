@@ -72,6 +72,10 @@ test("resolvePlexLibrariesError maps plex_libraries_failed, service_in_maintenan
 
 test("Admin.tsx defaults emailConfigured to false, handles library failures, and wires inline retry", () => {
   const adminSrc = fs.readFileSync(path.join(FRONTEND_ROOT, "src/pages/Admin.tsx"), "utf8");
+  const usersTabSrc = fs.readFileSync(
+    path.join(FRONTEND_ROOT, "src/pages/admin/UsersTab.tsx"),
+    "utf8",
+  );
 
   assert.match(
     adminSrc,
@@ -89,7 +93,7 @@ test("Admin.tsx defaults emailConfigured to false, handles library failures, and
     "Admin.tsx Retry handler must force-refetch api.plexLibraries({ force: true })",
   );
   assert.match(
-    adminSrc,
+    usersTabSrc,
     /libraries\.length > 0 \|\| librariesError/,
     "UserInviteForm must render the libraries block when librariesError is present",
   );

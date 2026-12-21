@@ -158,8 +158,9 @@ test("Admin.tsx renders grouped SidebarSlot navigation, compact mobile picker, a
     /<ScrollFadeStrip scrollClassName="pb-1">/,
     "Escalations filter chips must be wrapped in ScrollFadeStrip",
   );
+  const downloadsTab = readSrc("pages/admin/DownloadsTab.tsx");
   assert.match(
-    admin,
+    downloadsTab,
     /flex flex-col gap-2 border-t border-sep pt-3 sm:flex-row sm:flex-wrap/,
     "Downloads remediation action container must stack full-width on narrow mobile viewports",
   );
@@ -195,8 +196,8 @@ test("Admin.tsx merges server health & load metrics and gates usePolling to live
   );
   assert.match(
     admin,
-    /usePolling\(pollOverview,\s*\{\s*activeMs:\s*OVERVIEW_POLL_MS,\s*\}\)/,
-    "Admin.tsx must poll overview via usePolling on a 60-second cadence",
+    /usePolling\(pollOverview,\s*\{\s*activeMs:\s*OVERVIEW_POLL_MS,\s*enabled:\s*!sessionExpired,\s*\}\)/,
+    "Admin.tsx must poll overview via usePolling on a 60-second cadence and pause on sessionExpired",
   );
 
   // Extract downloads and streams branches inside loadTab and verify neither calls api.adminOverview.
@@ -231,6 +232,7 @@ test("Admin.tsx merges server health & load metrics and gates usePolling to live
     /enabled:\s*enabled && section !== "admin"/,
     "Layout.tsx must pause useAdminAttentionCount polling on /admin",
   );
+  const streamsTab = readSrc("pages/admin/StreamsTab.tsx");
   for (const key of [
     "status.serverOperational",
     "status.serverDegraded",
@@ -238,7 +240,7 @@ test("Admin.tsx merges server health & load metrics and gates usePolling to live
     "status.transcodes",
     "status.load",
   ]) {
-    assert.ok(admin.includes(key), `Admin.tsx Server & Streams must include ${key}`);
+    assert.ok(streamsTab.includes(key), `StreamsTab.tsx Server & Streams must include ${key}`);
   }
 });
 
@@ -265,11 +267,7 @@ test("i18n.ts includes EN and EL labels for all admin groups and Server & Stream
 });
 
 test("Admin.tsx Integrations tab uses formatIntegrationName and suppresses controls on unconfigured rows", () => {
-  const admin = readSrc("pages/Admin.tsx");
-  const start = admin.indexOf('{tab === "integrations" && (() => {');
-  const end = admin.indexOf("<ConfirmSheet", start);
-  assert.ok(start !== -1 && end !== -1, "Admin.tsx must contain the integrations tab renderer");
-  const section = admin.slice(start, end);
+  const section = readSrc("pages/admin/IntegrationsTab.tsx");
 
   assert.match(
     section,
@@ -294,53 +292,58 @@ test("Admin.tsx Integrations tab uses formatIntegrationName and suppresses contr
 });
 
 test("Admin.tsx stacks Users and Requests rows on mobile and wraps metadata lines without truncating", () => {
-  const admin = readSrc("pages/Admin.tsx");
+  const usersTab = readSrc("pages/admin/UsersTab.tsx");
+  const requestsTab = readSrc("pages/admin/RequestsTab.tsx");
   const indexCss = readSrc("index.css");
 
   // Users rows stack vertically below sm and wrap username/badge + last-seen metadata.
   assert.match(
-    admin,
+    usersTab,
     /className="row flex-col items-stretch justify-between gap-3 py-3 sm:flex-row sm:items-center"/,
     "Users rows must stack vertically below sm and return to horizontal alignment at sm:",
   );
   assert.match(
-    admin,
+    usersTab,
     /className="flex min-w-0 flex-wrap items-center gap-2 text-body text-label"[\s\S]*?whitespace-normal break-words font-medium">\s*\{item\.username\}/,
     "Users username/badge header must wrap and allow unbroken usernames to break cleanly",
   );
   assert.match(
-    admin,
+    usersTab,
     /className="min-w-0 whitespace-normal break-words text-footnote text-label-2">\s*\{t\("admin\.lastSeen"\)\}/,
     "Users last-seen date must wrap instead of truncating",
   );
 
   // Requests rows stack vertically below sm and wrap title + user/timestamp metadata.
   assert.match(
-    admin,
+    requestsTab,
     /className="row flex-col items-start gap-2 py-3 sm:flex-row sm:items-center sm:gap-3 sm:py-2\.5"/,
     "Requests rows must stack vertically below sm and align horizontally at sm:",
   );
   assert.match(
-    admin,
+    requestsTab,
     /whitespace-normal break-words text-body text-label">\s*\{item\.title\}[\s\S]*?whitespace-normal break-words text-footnote text-label-2">\s*\{item\.user\}/,
     "Requests title and user/timestamp metadata must wrap instead of truncating",
   );
 
   // Streams active session title and telemetry wrap cleanly.
+  const streamsTab = readSrc("pages/admin/StreamsTab.tsx");
+  const downloadsTab = readSrc("pages/admin/DownloadsTab.tsx");
+  const quotasTab = readSrc("pages/admin/QuotasTab.tsx");
+  const admin = readSrc("pages/Admin.tsx");
   assert.match(
-    admin,
+    streamsTab,
     /whitespace-normal break-words text-body font-semibold text-label">\s*\{session\.title \|\| "Plex"\}[\s\S]*?whitespace-normal break-words text-subhead text-label-2">\s*\{\[session\.player, session\.product/,
     "Streams session title and joined telemetry line must wrap instead of truncating",
   );
 
   // Downloads, Quotas, and Escalations headers wrap instead of truncating.
   assert.match(
-    admin,
+    downloadsTab,
     /whitespace-normal break-words text-body font-semibold text-label">\s*\{cleanTitle\}/,
     "Downloads title must wrap instead of truncating",
   );
   assert.match(
-    admin,
+    quotasTab,
     /whitespace-normal break-words text-body font-semibold text-label">\s*\{qUser\.username\}/,
     "Quotas username must wrap instead of truncating",
   );
@@ -355,5 +358,28 @@ test("Admin.tsx stacks Users and Requests rows on mobile and wraps metadata line
     indexCss,
     /\.row\s*\{\s*@apply flex min-h-\[52px\] w-full items-center gap-3 px-4 py-2\.5 text-left;\s*\}/,
     "Shared .row utility in index.css must remain intact",
+  );
+});
+
+test("Admin.tsx useIsDesktop registers MediaQueryList change listeners directly without deprecated fallbacks", () => {
+  const admin = readSrc("pages/Admin.tsx");
+  const hookMatch = admin.match(/function useIsDesktop\(\): boolean \{[\s\S]*?\n\}/);
+  assert.ok(hookMatch, "Admin.tsx must define useIsDesktop");
+  const hook = hookMatch[0];
+
+  assert.match(
+    hook,
+    /mq\.addEventListener\("change",\s*onChange\)/,
+    "useIsDesktop must register MediaQueryList change listeners with mq.addEventListener",
+  );
+  assert.match(
+    hook,
+    /mq\.removeEventListener\("change",\s*onChange\)/,
+    "useIsDesktop must clean up MediaQueryList change listeners with mq.removeEventListener",
+  );
+  assert.doesNotMatch(
+    admin,
+    /\b(?:addListener|removeListener)\b/,
+    "Admin.tsx must not call deprecated MediaQueryList addListener/removeListener methods",
   );
 });

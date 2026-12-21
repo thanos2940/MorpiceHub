@@ -156,8 +156,8 @@ async def test_quality_coach_respects_threshold_and_30_day_sqlite_cooldown(viewe
     assert await watchdog.check_quality_coach_once(now_utc=now) == 1
     assert sent_pushes == [(viewer.id, "cap")]
 
-    # Second run 5 days later (even with a brand-new WatchdogState): suppressed by 30-day SQLite cooldown
-    assert await watchdog.check_quality_coach_once(watchdog.WatchdogState(), now_utc=now + timedelta(days=5)) == 0
+    # Second run 5 days later: suppressed by 30-day SQLite cooldown
+    assert await watchdog.check_quality_coach_once(now_utc=now + timedelta(days=5)) == 0
     assert len(sent_pushes) == 1
 
     # Run 31 days later: cooldown expired, allowed again

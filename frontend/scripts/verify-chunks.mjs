@@ -5,7 +5,9 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const appSrc = fs.readFileSync(path.join(root, "src/App.tsx"), "utf8");
 const chatSrc = fs.readFileSync(path.join(root, "src/pages/Chat.tsx"), "utf8");
+const chatWidgetsSrc = fs.readFileSync(path.join(root, "src/components/ChatWidgets.tsx"), "utf8");
 const guidesSrc = fs.readFileSync(path.join(root, "src/pages/Guides.tsx"), "utf8");
+const adminSrc = fs.readFileSync(path.join(root, "src/pages/Admin.tsx"), "utf8");
 const assetsDir = path.join(root, "dist/assets");
 
 const failures = [];
@@ -60,6 +62,18 @@ checkNoStaticImport(
   "src/pages/Chat.tsx",
   "\\.\\./components/ChatWidgets",
   "ChatWidgets (../components/ChatWidgets)",
+);
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./components/AdminChatWidgets",
+  "AdminChatWidgets (../components/AdminChatWidgets)",
+);
+checkNoStaticImport(
+  chatSrc,
+  "src/pages/Chat.tsx",
+  "\\.\\./utils/chatWidgets",
+  "chatWidgets helpers (../utils/chatWidgets)",
 );
 checkNoStaticImport(
   chatSrc,
@@ -141,6 +155,19 @@ checkHasLazyImport(
 );
 
 checkNoStaticImport(
+  chatWidgetsSrc,
+  "src/components/ChatWidgets.tsx",
+  "\\./AdminChatWidgets",
+  "AdminChatWidgets (./AdminChatWidgets)",
+);
+checkHasLazyImport(
+  chatWidgetsSrc,
+  "src/components/ChatWidgets.tsx",
+  "\\./AdminChatWidgets",
+  "AdminChatWidgets (./AdminChatWidgets)",
+);
+
+checkNoStaticImport(
   guidesSrc,
   "src/pages/Guides.tsx",
   "\\.\\./components/DeviceFrame",
@@ -158,6 +185,75 @@ checkHasLazyImport(
   "\\.\\./components/DeviceFrame",
   "DeviceFrame (../components/DeviceFrame)",
 );
+
+// Guard Admin.tsx against static imports of non-default tab dependencies and tab modules.
+const adminTabModules = [
+  "ApprovalsTab",
+  "DownloadsTab",
+  "StreamsTab",
+  "QuotasTab",
+  "UsersTab",
+  "MutationsTab",
+  "RequestsTab",
+  "IntegrationsTab",
+];
+
+checkNoStaticImport(
+  adminSrc,
+  "src/pages/Admin.tsx",
+  "\\.\\./components/StuckNotice",
+  "StuckNotice (../components/StuckNotice)",
+);
+checkNoStaticImport(
+  adminSrc,
+  "src/pages/Admin.tsx",
+  "\\.\\./utils/media",
+  "media helpers (../utils/media)",
+);
+checkNoStaticImport(
+  adminSrc,
+  "src/pages/Admin.tsx",
+  "\\.\\./components/QuotaMeterRow",
+  "QuotaMeterRow (../components/QuotaMeterRow)",
+);
+checkNoStaticImport(
+  adminSrc,
+  "src/pages/Admin.tsx",
+  "\\.\\./utils/statusMappers",
+  "statusMappers (../utils/statusMappers)",
+);
+checkNoStaticImport(
+  adminSrc,
+  "src/pages/Admin.tsx",
+  "\\.\\./components/Switch",
+  "Switch (../components/Switch)",
+);
+checkNoStaticImport(
+  adminSrc,
+  "src/pages/Admin.tsx",
+  "\\.\\./hooks/useDownloadRemediation",
+  "useDownloadRemediation (../hooks/useDownloadRemediation)",
+);
+checkNoStaticImport(
+  adminSrc,
+  "src/pages/Admin.tsx",
+  "\\./admin/downloadDisplay",
+  "downloadDisplay (./admin/downloadDisplay)",
+);
+for (const tabModule of adminTabModules) {
+  checkNoStaticImport(
+    adminSrc,
+    "src/pages/Admin.tsx",
+    `\\./admin/${tabModule}`,
+    `${tabModule} (./admin/${tabModule})`,
+  );
+  checkHasLazyImport(
+    adminSrc,
+    "src/pages/Admin.tsx",
+    `\\./admin/${tabModule}`,
+    `${tabModule} (./admin/${tabModule})`,
+  );
+}
 
 // 2. Verify emitted Vite build chunks.
 const guideSceneChunks = [
@@ -204,11 +300,13 @@ if (!fs.existsSync(assetsDir)) {
     ...lazyRouteChunks,
     "Markdown",
     "ChatWidgets",
+    "AdminChatWidgets",
     "ChatConfirmationCards",
     "ChatHistorySheet",
     "ChatThreadSkeleton",
     "ui-shared",
     "media-shared",
+    ...adminTabModules,
     "DeviceFrame",
     ...guideSceneChunks,
     ...guideLocaleChunks,
@@ -236,6 +334,7 @@ if (!fs.existsSync(assetsDir)) {
     for (const name of [
       "Markdown",
       "ChatWidgets",
+      "AdminChatWidgets",
       "ChatConfirmationCards",
       "ChatHistorySheet",
       "ChatThreadSkeleton",
@@ -246,7 +345,7 @@ if (!fs.existsSync(assetsDir)) {
     }
   }
 
-  const MAX_MARKDOWN_CHUNK_BYTES = 60 * 1024;
+  const MAX_MARKDOWN_CHUNK_BYTES = 25 * 1024;
   if (foundChunks.Markdown) {
     const markdownBytes = fs.statSync(path.join(assetsDir, foundChunks.Markdown)).size;
     if (markdownBytes > MAX_MARKDOWN_CHUNK_BYTES) {
@@ -256,10 +355,60 @@ if (!fs.existsSync(assetsDir)) {
     }
   }
 
+  const MAX_CHAT_WIDGETS_CHUNK_BYTES = 38 * 1024;
+  if (foundChunks.ChatWidgets) {
+    const chatWidgetsPath = path.join(assetsDir, foundChunks.ChatWidgets);
+    const chatWidgetsBytes = fs.statSync(chatWidgetsPath).size;
+    if (chatWidgetsBytes > MAX_CHAT_WIDGETS_CHUNK_BYTES) {
+      failures.push(
+        `ChatWidgets chunk ${foundChunks.ChatWidgets} is ${(chatWidgetsBytes / 1024).toFixed(2)} kB raw, exceeding ${(MAX_CHAT_WIDGETS_CHUNK_BYTES / 1024).toFixed(0)} kB ceiling`,
+      );
+    }
+    const chatWidgetsCode = fs.readFileSync(chatWidgetsPath, "utf8");
+    checkNoStaticChunkEdge(
+      `ChatWidgets chunk ${foundChunks.ChatWidgets}`,
+      chatWidgetsCode,
+      "AdminChatWidgets",
+      foundChunks.AdminChatWidgets,
+    );
+    checkNoStaticChunkEdge(
+      `ChatWidgets chunk ${foundChunks.ChatWidgets}`,
+      chatWidgetsCode,
+      "Chat",
+      foundChunks.Chat,
+    );
+  }
+
+  if (foundChunks.AdminChatWidgets) {
+    const adminChatWidgetsCode = fs.readFileSync(
+      path.join(assetsDir, foundChunks.AdminChatWidgets),
+      "utf8",
+    );
+    checkNoStaticChunkEdge(
+      `AdminChatWidgets chunk ${foundChunks.AdminChatWidgets}`,
+      adminChatWidgetsCode,
+      "Chat",
+      foundChunks.Chat,
+    );
+    checkNoStaticChunkEdge(
+      `AdminChatWidgets chunk ${foundChunks.AdminChatWidgets}`,
+      adminChatWidgetsCode,
+      "ChatWidgets",
+      foundChunks.ChatWidgets,
+    );
+  }
+
   if (foundChunks.Guides) {
     const guidesCode = fs.readFileSync(path.join(assetsDir, foundChunks.Guides), "utf8");
     for (const name of ["DeviceFrame", ...guideSceneChunks, ...guideLocaleChunks]) {
       checkNoStaticChunkEdge(`Guides chunk ${foundChunks.Guides}`, guidesCode, name, foundChunks[name]);
+    }
+  }
+
+  if (foundChunks.Admin) {
+    const adminCode = fs.readFileSync(path.join(assetsDir, foundChunks.Admin), "utf8");
+    for (const name of adminTabModules) {
+      checkNoStaticChunkEdge(`Admin chunk ${foundChunks.Admin}`, adminCode, name, foundChunks[name]);
     }
   }
 
@@ -329,5 +478,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  "Chunk split verification passed: Chat, Login, Markdown (<=60 kB raw), ChatWidgets, ChatConfirmationCards, ui-shared, media-shared, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks, and all lazy routes stay within 6 non-vendor chunks.",
+  "Chunk split verification passed: Chat, Login, Markdown (<=25 kB raw), ChatWidgets (<=38 kB raw), AdminChatWidgets, ChatConfirmationCards, ui-shared, media-shared, Admin + 8 lazy tabs, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks, and all lazy routes stay within 6 non-vendor chunks.",
 );

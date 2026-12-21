@@ -21,8 +21,9 @@ import re
 import threading
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, TypeVar
+from typing import Any, Generic, Literal, TypeVar
 
 import httpx
 
@@ -170,6 +171,12 @@ def load_maintenance_state(session: Session | None = None) -> dict[str, bool]:
         except Exception as exc:  # noqa: BLE001
             log.debug("Could not load integration maintenance state: %s", exc)
         return dict(_maintenance_flags)
+
+
+def ensure_maintenance_state_loaded(session: Session | None = None) -> None:
+    """Populate the in-memory maintenance cache once, reusing `session` if provided."""
+    if not _maintenance_loaded:
+        load_maintenance_state(session=session)
 
 
 def is_service_in_maintenance(service: str) -> bool:
@@ -494,6 +501,134 @@ def format_service_unavailable_reason(service_label: str, exc: IntegrationError)
 T = TypeVar("T")
 
 
+class _InflightEntry:
+    __slots__ = ("task", "waiters")
+
+    def __init__(self, task: asyncio.Task[Any]) -> None:
+        self.task = task
+        self.waiters = 0
+
+
+def _consume_task_exception(task: asyncio.Task[Any]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+@dataclass(slots=True)
+class IntegrationCallResult(Generic[T]):
+    """Structured outcome of a maintenance-aware integration call."""
+
+    service: str
+    value: T
+    status: Literal["ok", "maintenance", "degraded"] = "ok"
+    error: str | None = None
+    exception: Exception | None = None
+
+
+def record_maintenance(maintenance: list[str] | None, service: str) -> None:
+    """Append a normalized service name to `maintenance` without duplicates."""
+    if maintenance is None:
+        return
+    key = (service or "").strip().lower()
+    if key and key not in maintenance:
+        maintenance.append(key)
+
+
+async def call_integration(
+    service: str,
+    fn: Callable[[], Awaitable[T]],
+    *,
+    default: T,
+    degraded: dict[str, str] | None = None,
+    maintenance: list[str] | None = None,
+    logger: logging.Logger | None = None,
+    context: str | None = None,
+    outage_tracker: Any | None = None,
+) -> IntegrationCallResult[T]:
+    """Invoke an integration call with consistent maintenance gating and outcome classification.
+
+    Checks ``is_service_in_maintenance`` before invoking ``fn`` so paused
+    services are skipped cleanly without warning logs or degraded entries.
+    In-flight ``ServiceMaintenanceError`` exceptions are likewise logged at
+    ``DEBUG`` and recorded in ``maintenance``; all other exceptions are
+    sanitized with ``sanitize_error_message``, logged at ``WARNING`` (or
+    deduplicated via ``outage_tracker`` when supplied), and recorded in
+    ``degraded``.
+    """
+    key = (service or "").strip().lower()
+    active_log = logger or log
+
+    if is_service_in_maintenance(key):
+        if outage_tracker is not None:
+            outage_tracker.clear(key)
+        if context:
+            active_log.debug("%s skipped (%s in maintenance mode)", context, key)
+        else:
+            active_log.debug("Skipped %s call (maintenance mode)", key)
+        record_maintenance(maintenance, key)
+        return IntegrationCallResult(service=key, value=default, status="maintenance")
+
+    try:
+        value = await fn()
+    except ServiceMaintenanceError as exc:
+        svc = (exc.service or key).strip().lower()
+        if outage_tracker is not None:
+            outage_tracker.clear(svc)
+        if context:
+            active_log.debug("%s skipped (%s in maintenance mode)", context, svc)
+        else:
+            active_log.debug("Skipped %s call (maintenance mode)", svc)
+        record_maintenance(maintenance, svc)
+        return IntegrationCallResult(service=svc, value=default, status="maintenance")
+    except Exception as exc:  # noqa: BLE001
+        sanitized = sanitize_error_message(exc)
+        svc = (
+            exc.service.strip().lower()
+            if isinstance(exc, IntegrationError) and exc.service
+            else key
+        )
+        if outage_tracker is not None:
+            if isinstance(exc, CircuitBreakerOpenError):
+                active_log.debug(
+                    "%s skipped (%s circuit breaker open): %s",
+                    context or "Integration call",
+                    svc,
+                    sanitized,
+                )
+            else:
+                outage_tracker.record_failure(
+                    svc,
+                    active_log,
+                    "%s unavailable (%s): %s",
+                    context or "Integration call",
+                    svc,
+                    sanitized,
+                    repeat_message="%s still unavailable (%s): %s",
+                )
+        elif context:
+            active_log.warning("%s failed (%s): %s", context, svc, sanitized)
+        else:
+            active_log.warning("Integration call failed (%s): %s", svc, sanitized)
+        if degraded is not None:
+            degraded.setdefault(svc, sanitized)
+        return IntegrationCallResult(
+            service=svc,
+            value=default,
+            status="degraded",
+            error=sanitized,
+            exception=exc,
+        )
+
+    if outage_tracker is not None:
+        outage_tracker.record_recovery(
+            key,
+            active_log,
+            "%s recovered",
+            context or key,
+        )
+    return IntegrationCallResult(service=key, value=value, status="ok")
+
+
 def async_ttl_cache(
     ttl: int,
     maxsize: int = 256,
@@ -504,11 +639,13 @@ def async_ttl_cache(
 
     Concurrent callers with the same key share a single in-flight request, so a
     burst of identical questions produces one upstream call rather than N.
+    Every caller is shielded from sibling cancellations; the shared upstream
+    task is only cancelled once all active waiters disconnect.
     """
 
     def decorator(func: Callable[..., Awaitable[T]]) -> Callable[..., Awaitable[T]]:
         entries: dict[str, tuple[float, Any]] = {}
-        inflight: dict[str, asyncio.Task] = {}
+        inflight: dict[str, _InflightEntry] = {}
 
         def make_key(args: tuple, kwargs: dict) -> str:
             # Include client name/type for bound ServiceClient methods (e.g. radarr vs sonarr)
@@ -530,23 +667,40 @@ def async_ttl_cache(
             if hit is not None and now - hit[0] < ttl:
                 return hit[1]
 
-            existing = inflight.get(key)
-            if existing is not None:
-                return await asyncio.shield(existing)
+            entry = inflight.get(key)
+            if entry is None:
+                new_entry: _InflightEntry | None = None
 
-            task = asyncio.create_task(func(*args, **kwargs))
-            inflight[key] = task
+                async def _fetch() -> T:
+                    try:
+                        result = await func(*args, **kwargs)
+                        if cache_none or result is not None:
+                            entries[key] = (time.monotonic(), result)
+                            if len(entries) > maxsize:
+                                oldest = min(entries, key=lambda k: entries[k][0])
+                                entries.pop(oldest, None)
+                        return result
+                    finally:
+                        if new_entry is not None and inflight.get(key) is new_entry:
+                            inflight.pop(key, None)
+
+                task: asyncio.Task[T] = asyncio.create_task(_fetch())
+                task.add_done_callback(_consume_task_exception)
+                if task.done():
+                    return task.result()
+                new_entry = _InflightEntry(task)
+                inflight[key] = new_entry
+                entry = new_entry
+
+            entry.waiters += 1
             try:
-                result = await task
+                return await asyncio.shield(entry.task)
             finally:
-                inflight.pop(key, None)
-
-            if cache_none or result is not None:
-                entries[key] = (time.monotonic(), result)
-                if len(entries) > maxsize:
-                    oldest = min(entries, key=lambda k: entries[k][0])
-                    entries.pop(oldest, None)
-            return result
+                entry.waiters -= 1
+                if entry.waiters == 0 and not entry.task.done():
+                    if inflight.get(key) is entry:
+                        inflight.pop(key, None)
+                    entry.task.cancel()
 
         def cache_get(*args, **kwargs) -> Any:
             key = make_key(args, kwargs)
@@ -592,6 +746,24 @@ class ServiceClient:
     def configured(self) -> bool:
         return bool(self.base_url)
 
+    def unavailable_reason(self) -> str | None:
+        """Return why this client cannot accept batch work, or None if available.
+
+        Checks configuration first so unconfigured clients do not trigger a lazy
+        maintenance-state DB lookup, then maintenance mode, then open breaker.
+        """
+        if not self.configured:
+            return "not_configured"
+        if is_service_in_maintenance(self.name):
+            return "maintenance"
+        if self.breaker.is_open:
+            return "circuit_breaker_open"
+        return None
+
+    def is_available(self) -> bool:
+        """Return True when configured, not in maintenance, and circuit breaker is not open."""
+        return self.unavailable_reason() is None
+
     def _headers(self) -> dict[str, str]:
         return {"Accept": "application/json"}
 
@@ -619,6 +791,7 @@ class ServiceClient:
         max_attempts: int | None = None,
         deadline: float | None = None,
         record_breaker_success: bool = True,
+        record_read_timeout_failure: bool = True,
         **kwargs,
     ) -> httpx.Response:
         if deadline is not None and deadline - time.monotonic() <= 0:
@@ -675,8 +848,9 @@ class ServiceClient:
                 elif record_breaker_success:
                     self.breaker.record_success()
                 return response
-        except (httpx.TransportError, httpx.TimeoutException):
-            self.breaker.record_failure()
+        except (httpx.TransportError, httpx.TimeoutException) as exc:
+            if record_read_timeout_failure or not isinstance(exc, httpx.ReadTimeout):
+                self.breaker.record_failure()
             raise
         finally:
             if is_probe:

@@ -58,6 +58,14 @@ test("Secondary pages do not apply .stagger on primary above-the-fold containers
     "./src/pages/Requests.tsx",
     "./src/pages/Subtitles.tsx",
     "./src/pages/Admin.tsx",
+    "./src/pages/admin/ApprovalsTab.tsx",
+    "./src/pages/admin/DownloadsTab.tsx",
+    "./src/pages/admin/StreamsTab.tsx",
+    "./src/pages/admin/QuotasTab.tsx",
+    "./src/pages/admin/UsersTab.tsx",
+    "./src/pages/admin/MutationsTab.tsx",
+    "./src/pages/admin/RequestsTab.tsx",
+    "./src/pages/admin/IntegrationsTab.tsx",
   ];
 
   for (const file of pages) {

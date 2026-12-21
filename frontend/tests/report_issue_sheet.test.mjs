@@ -10,28 +10,67 @@ import { createServer } from "vite";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const frontendDir = path.resolve(__dirname, "..");
 
+const layoutSrc = fs.readFileSync(path.join(frontendDir, "src/components/Layout.tsx"), "utf8");
 const chatSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Chat.tsx"), "utf8");
+const requestsSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Requests.tsx"), "utf8");
+const guidesSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Guides.tsx"), "utf8");
+const subtitlesSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Subtitles.tsx"), "utf8");
+const stuckSrc = fs.readFileSync(path.join(frontendDir, "src/components/StuckNotice.tsx"), "utf8");
 const sheetSrc = fs.readFileSync(path.join(frontendDir, "src/components/ReportIssueSheet.tsx"), "utf8");
 const baseSheetSrc = fs.readFileSync(path.join(frontendDir, "src/components/Sheet.tsx"), "utf8");
 const cardsSrc = fs.readFileSync(path.join(frontendDir, "src/components/ChatConfirmationCards.tsx"), "utf8");
 const apiSrc = fs.readFileSync(path.join(frontendDir, "src/api.ts"), "utf8");
 const i18nSrc = fs.readFileSync(path.join(frontendDir, "src/i18n.ts"), "utf8");
 
-test("Chat.tsx header report button opens ReportIssueSheet instead of calling triggerDiscordEscalation", () => {
-  assert.match(chatSrc, /const ReportIssueSheet = lazy\(\(\) => import\("\.\.\/components\/ReportIssueSheet"\)\)/);
-  assert.match(chatSrc, /onClick=\{openReportSheet\}/);
-  assert.doesNotMatch(chatSrc, /onClick=\{\(\) => void triggerDiscordEscalation\(\)\}/);
-  assert.match(chatSrc, /<ReportIssueSheet[\s\S]*initialSummary=\{reportInitialSummary\}/);
+test("Layout.tsx provides global useReportIssue hook with lazy-loaded ReportIssueSheet and Toast", () => {
+  assert.match(layoutSrc, /const ReportIssueSheet = lazy\(\(\) => import\("\.\/ReportIssueSheet"\)\)/);
+  assert.match(layoutSrc, /const LazyToast = lazy\(/);
+  assert.match(layoutSrc, /export function useReportIssue\(/);
+  assert.match(layoutSrc, /<ReportIssueSheet[\s\S]*onSubmitted=\{handleReportSubmitted\}/);
+  assert.match(layoutSrc, /<LazyToast toast=\{reportToast\}/);
 });
 
-test("ReportIssueSheet uses Sheet, read-only preview, editable textarea, and disables empty submissions", () => {
+test("Chat.tsx routes header button, escalation chips, and widgets to global report sheet without prepareEscalation or location.state.escalate", () => {
+  assert.match(chatSrc, /const \{ openReportIssue \} = useReportIssue\(\)/);
+  assert.match(chatSrc, /onClick=\{openReportSheet\}/);
+  assert.match(chatSrc, /else if \(resolvedIntent === "escalate"\)[\s\S]*openChatReportSheet\(issueSummary\)/);
+  assert.match(chatSrc, /const handleWidgetEscalate = useCallback\([\s\S]*openChatReportSheet\(summary\)/);
+  assert.doesNotMatch(chatSrc, /api\.prepareEscalation/);
+  assert.doesNotMatch(chatSrc, /triggerDiscordEscalation/);
+  assert.doesNotMatch(chatSrc, /state\.escalate/);
+});
+
+test("Requests, Guides, StuckNotice, and Subtitles open the unified report sheet in place", () => {
+  assert.match(stuckSrc, /const \{ openReportIssue \} = useReportIssue\(\)/);
+  assert.match(stuckSrc, /openReportIssue\(\{ initialSummary: summary \}\)/);
+  assert.doesNotMatch(stuckSrc, /state:\s*\{\s*escalate/);
+
+  assert.match(requestsSrc, /const \{ openReportIssue \} = useReportIssue\(\)/);
+  assert.match(requestsSrc, /openReportIssue\(\{ initialSummary: stuckSummary \}\)/);
+  assert.doesNotMatch(requestsSrc, /state:\s*\{\s*escalate/);
+
+  assert.match(guidesSrc, /const \{ openReportIssue \} = useReportIssue\(\)/);
+  assert.match(guidesSrc, /openReportIssue\(\{\s*initialSummary: t\("guides\.escalateSummary"/);
+  assert.doesNotMatch(guidesSrc, /escalate:\s*t\("guides\.escalateSummary"/);
+
+  assert.match(subtitlesSrc, /const \{ openReportIssue \} = useReportIssue\(\)/);
+  assert.match(subtitlesSrc, /api\.escalateSubtitleRequest\(req\.id, summary\)/);
+  assert.doesNotMatch(subtitlesSrc, /discordTarget/);
+});
+
+test("ReportIssueSheet uses Sheet, read-only preview, optional context/onSubmit, editable textarea, and disables empty submissions", () => {
   assert.match(sheetSrc, /import \{ Sheet \} from "\.\/Sheet"/);
   assert.match(sheetSrc, /api\s*\.\s*escalationPreview\(/);
-  assert.match(sheetSrc, /api\.submitEscalation\(trimmedSummary, conversationId\)/);
+  assert.match(sheetSrc, /onSubmit\s*\?\s*await onSubmit\(trimmedSummary\)\s*:\s*await api\.submitEscalation\(trimmedSummary, conversationId\)/);
+  assert.match(sheetSrc, /\{context && \(/);
   assert.match(sheetSrc, /<textarea[\s\S]*value=\{summary\}/);
   assert.match(sheetSrc, /const canSubmit = trimmedSummary\.length > 0 && !submitting;/);
   assert.match(sheetSrc, /disabled=\{!canSubmit\}/);
-  assert.match(sheetSrc, /\},\s*\[open\]\);/, "setup useEffect must depend strictly on [open]");
+  assert.match(
+    sheetSrc,
+    /\},\s*\[open,\s*requestKey\]\);/,
+    "setup useEffect must depend strictly on [open, requestKey]",
+  );
 });
 
 test("api.ts exposes read-only escalationPreview and direct submitEscalation endpoints", () => {
@@ -330,7 +369,10 @@ async function loadModules() {
     i18n: i18nMod.default,
     api: apiMod.api,
     ApiError: apiMod.ApiError,
+    NetworkError: apiMod.NetworkError,
+    RequestTimeoutError: apiMod.RequestTimeoutError,
     ReportIssueSheet: sheetMod.default,
+    resolveReportIssueError: sheetMod.resolveReportIssueError,
     createRoot,
   };
 }
@@ -652,13 +694,18 @@ test("ReportIssueSheet locks submission, textarea, and close controls across mid
 
       assert.equal(getReactProps(getSubmitButton()).disabled, false, "submit button unlocks after rejection");
       assert.equal(getReactProps(getTextarea()).disabled, false, "textarea unlocks after rejection");
-      assert.ok(dom.stubDocument.body.textContent.includes("Webhook unavailable"));
+      const localizedFallback = i18n.t("triage.reportSendFailed");
+      assert.ok(dom.stubDocument.body.textContent.includes(localizedFallback));
+      assert.ok(
+        !dom.stubDocument.body.textContent.includes("Webhook unavailable"),
+        "raw ApiError.message must never be rendered",
+      );
 
       await renderSheet({
         fallbackSession: makeSession("Andor", "Chrome", { progress_percent: 60 }),
       });
       assert.ok(
-        dom.stubDocument.body.textContent.includes("Webhook unavailable"),
+        dom.stubDocument.body.textContent.includes(localizedFallback),
         "error message must not be cleared by subsequent fallbackSession polls",
       );
 
@@ -717,4 +764,197 @@ test("Sheet exposes draggable header slot with 44px fallback grabber and wraps c
     /export function ConfirmSheet[\s\S]*?<Sheet[\s\S]*?header=\{[\s\S]*?<h2 id=\{titleId\}/,
     "ConfirmSheet must pass its title block through Sheet's header prop",
   );
+});
+
+test("ReportIssueSheet never renders raw err.message or err.detail", () => {
+  assert.doesNotMatch(sheetSrc, /err\.message/, "ReportIssueSheet.tsx must not render raw err.message");
+  assert.doesNotMatch(sheetSrc, /err\.detail/, "ReportIssueSheet.tsx must not render raw err.detail");
+  assert.match(sheetSrc, /setError\(resolveReportIssueError\(err, t\)\);/);
+});
+
+test("triage.reportErrors keys exist in both en and el dictionaries", async () => {
+  const { i18n } = await loadModules();
+  for (const key of [
+    "triage.reportErrors.conversation_not_found",
+    "triage.reportErrors.invalid_summary",
+    "triage.reportErrors.rate_limited",
+  ]) {
+    assert.ok(i18n.exists(key, { lng: "en" }), `Missing English key: ${key}`);
+    assert.ok(i18n.exists(key, { lng: "el" }), `Missing Greek key: ${key}`);
+    assert.match(
+      i18n.t(key, { lng: "el" }),
+      /[\u0370-\u03FF]/,
+      `Expected Greek characters for ${key}`,
+    );
+  }
+});
+
+test("resolveReportIssueError localizes 404, 400, 422, 429, 500, NetworkError, RequestTimeoutError, and unknown errors in en and el", async () => {
+  const { i18n, ApiError, NetworkError, RequestTimeoutError, resolveReportIssueError } =
+    await loadModules();
+
+  for (const lng of ["en", "el"]) {
+    await i18n.changeLanguage(lng);
+    const t = i18n.t.bind(i18n);
+
+    // 404 with structured errorCode
+    const err404Structured = new ApiError(404, "Conversation not found", "conversation_not_found");
+    assert.equal(
+      resolveReportIssueError(err404Structured, t),
+      t("triage.reportErrors.conversation_not_found"),
+    );
+
+    // 404 without errorCode (status fallback)
+    const err404Status = new ApiError(404, "Conversation not found");
+    assert.equal(
+      resolveReportIssueError(err404Status, t),
+      t("triage.reportErrors.conversation_not_found"),
+    );
+
+    // 400 without errorCode
+    const err400 = new ApiError(400, "Bad request");
+    assert.equal(
+      resolveReportIssueError(err400, t),
+      t("triage.reportErrors.invalid_summary"),
+    );
+
+    // 422 FastAPI validation error
+    const err422 = new ApiError(422, "Issue description cannot be empty.");
+    assert.equal(
+      resolveReportIssueError(err422, t),
+      t("triage.reportErrors.invalid_summary"),
+    );
+
+    // 429 rate limit
+    const err429 = new ApiError(429, "Too many requests");
+    assert.equal(
+      resolveReportIssueError(err429, t),
+      t("triage.reportErrors.rate_limited"),
+    );
+
+    // 500 server error -> localized fallback, never raw detail
+    const err500 = new ApiError(500, "Internal Server Error");
+    assert.equal(resolveReportIssueError(err500, t), t("triage.reportSendFailed"));
+    assert.notEqual(resolveReportIssueError(err500, t), "Internal Server Error");
+
+    // Unknown errorCode on 502 -> localized fallback
+    const errUnknownCode = new ApiError(502, "Upstream proxy failed", "unknown_future_code");
+    assert.equal(resolveReportIssueError(errUnknownCode, t), t("triage.reportSendFailed"));
+
+    // NetworkError -> offline banner
+    assert.equal(resolveReportIssueError(new NetworkError(), t), t("common.offlineBanner"));
+
+    // RequestTimeoutError -> request timeout
+    assert.equal(
+      resolveReportIssueError(new RequestTimeoutError(), t),
+      t("common.requestTimeout"),
+    );
+
+    // Unknown plain Error and non-Error -> localized fallback
+    assert.equal(
+      resolveReportIssueError(new Error("Raw English failure"), t),
+      t("triage.reportSendFailed"),
+    );
+    assert.equal(resolveReportIssueError("unexpected", t), t("triage.reportSendFailed"));
+
+    if (lng === "el") {
+      for (const candidate of [
+        err404Structured,
+        err404Status,
+        err400,
+        err422,
+        err429,
+        err500,
+        new NetworkError(),
+        new Error("Raw English failure"),
+      ]) {
+        assert.match(
+          resolveReportIssueError(candidate, t),
+          /[\u0370-\u03FF]/,
+          "Greek locale must always produce Greek text",
+        );
+      }
+    }
+  }
+
+  await i18n.changeLanguage("en");
+});
+
+test("ReportIssueSheet aborts in-flight escalationPreview on close and seeds latest initialSummary on reopen", async () => {
+  const { i18n, api, ReportIssueSheet, createRoot } = await loadModules();
+  const { act } = React;
+  const origPreview = api.escalationPreview;
+
+  try {
+    await withStubDom(async (dom) => {
+      const previewCalls = [];
+      api.escalationPreview = (signal) => {
+        const d = createDeferred();
+        previewCalls.push({ signal, deferred: d });
+        return d.promise;
+      };
+
+      const container = dom.stubDocument.createElement("div");
+      const root = createRoot(container);
+
+      const baseProps = {
+        open: true,
+        onClose: () => {},
+        onSubmitted: () => {},
+        username: "alex",
+        ownerName: "Owner",
+        discordConfigured: true,
+        conversationId: 12,
+        initialSummary: "First draft",
+        fallbackSession: makeSession("Dune", "Apple TV"),
+      };
+
+      const renderSheet = async (overrides = {}) => {
+        await act(async () => {
+          root.render(
+            React.createElement(
+              I18nextProvider,
+              { i18n },
+              React.createElement(ReportIssueSheet, { ...baseProps, ...overrides }),
+            ),
+          );
+        });
+      };
+
+      await renderSheet();
+      assert.equal(previewCalls.length, 1);
+      assert.equal(previewCalls[0].signal.aborted, false);
+
+      const getTextarea = () => findAll(dom.stubDocument.body, (n) => n.tagName === "TEXTAREA")[0];
+      await act(async () => {
+        getReactProps(getTextarea()).onChange({ target: { value: "Unsaved edit" } });
+      });
+
+      // Closing while preview is still pending must abort the request
+      await renderSheet({ open: false });
+      assert.equal(
+        previewCalls[0].signal.aborted,
+        true,
+        "closing sheet must abort in-flight preview request",
+      );
+
+      // Reopening seeds the latest initialSummary and starts a fresh preview request
+      await renderSheet({ open: true, initialSummary: "Fresh prompt" });
+      assert.equal(previewCalls.length, 2, "reopening sheet must trigger a fresh preview request");
+      assert.equal(
+        getReactProps(getTextarea()).value,
+        "Fresh prompt",
+        "reopening sheet must reset summary to the latest initialSummary",
+      );
+
+      await act(async () => {
+        previewCalls[1].deferred.resolve({ session_count: 0, active_stream: null });
+      });
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  } finally {
+    api.escalationPreview = origPreview;
+  }
 });

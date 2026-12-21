@@ -17,6 +17,7 @@ import type { TFunction } from "i18next";
 import { Link, useLocation, useNavigate, useNavigationType } from "react-router-dom";
 
 import type { ToastData } from "../components/Toast";
+import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { MobileChatNoticeSlot } from "../components/MobileChatNoticeSlot";
 import { triggerInPlaceSignIn } from "../components/SessionExpiredBanner";
 
@@ -24,6 +25,7 @@ import {
   api,
   ApiError,
   isAbortError,
+  RequestTimeoutError,
   streamChat,
   subscribeApiTransport,
   type ChatEvent,
@@ -41,6 +43,7 @@ import {
 } from "../api";
 import { useAppConfig } from "../appConfig";
 import { useAuth } from "../auth";
+import { useTransitionFocus } from "../hooks/useTransitionFocus";
 import { useUndoableDelete } from "../hooks/useUndoableDelete";
 import {
   applyScrollEvent,
@@ -80,7 +83,7 @@ import {
   TrashIcon,
   XIcon,
 } from "../components/Icons";
-// The marked-backed Markdown renderer is kept in an async chunk because the
+// The Markdown renderer (with its in-repo GFM lexer) is kept in an async chunk because the
 // landing screen — the most-visited view in the app — renders no markdown at
 // all. Deferred so the first paint doesn't pay for it, and warmed on send so
 // it has almost always arrived by the time the first token does.
@@ -92,6 +95,7 @@ const ChatWidgets = lazy(() =>
   import("../components/ChatWidgets").then((m) => ({ default: m.ChatWidgets })),
 );
 const warmChatWidgets = () => void import("../components/ChatWidgets");
+const warmAdminChatWidgets = () => void import("../components/AdminChatWidgets");
 const ConfirmationCard = lazy(() => import("../components/ChatConfirmationCards"));
 const warmConfirmationCards = () => void import("../components/ChatConfirmationCards");
 const LazyToast = lazy(() =>
@@ -100,7 +104,6 @@ const LazyToast = lazy(() =>
 const ChatHistorySheet = lazy(() =>
   import("../components/ChatHistorySheet").then((m) => ({ default: m.ChatHistorySheet })),
 );
-const ReportIssueSheet = lazy(() => import("../components/ReportIssueSheet"));
 const ChatThreadSkeleton = lazy(() =>
   import("../components/ChatThreadSkeleton").then((m) => ({ default: m.ChatThreadSkeleton })),
 );
@@ -119,6 +122,7 @@ import {
   type ChatComposerState,
 } from "../components/ChatEffects";
 import { BarButton, NavBar } from "../components/NavBar";
+import { useReportIssue } from "../components/Layout";
 import { SidebarSlot } from "../components/SidebarSlot";
 import { useChatRequestLifecycle } from "../hooks/useChatRequestLifecycle";
 import { useChatStagePhase } from "../hooks/useChatStagePhase";
@@ -141,7 +145,11 @@ import {
   appendUniqueWidget,
   buildResolvedEscalationsMap,
   type ResolvedEscalationState,
-} from "../utils/chatWidgets";
+} from "../utils/chatEscalations";
+import {
+  isUncertainConfirmationError,
+  reconcileConfirmationMessages,
+} from "../utils/chatConfirmation";
 
 export function resolveConfirmationErrorText(
   result: {
@@ -174,11 +182,6 @@ interface RetryPayload {
   imagePreviewUrl?: string;
 }
 
-interface RetryEscalationPayload {
-  summary?: string;
-  forceNew?: boolean;
-}
-
 export type ThreadLoadErrorKind = "not_found" | "load_failed";
 
 export interface ThreadLoadError {
@@ -209,7 +212,6 @@ interface ChatMessage {
   attachedStream?: PlaybackSession;
   imagePreviewUrl?: string;
   retryPayload?: RetryPayload;
-  retryEscalation?: RetryEscalationPayload;
 }
 
 function isStreamConnectivityError(err: unknown): boolean {
@@ -628,13 +630,11 @@ export function hasContextualChatNavState(state: unknown): boolean {
   if (!state || typeof state !== "object") return false;
   const candidate = state as {
     prompt?: unknown;
-    escalate?: unknown;
     subtitleContext?: unknown;
     attachedStream?: unknown;
   };
   return Boolean(
     candidate.prompt ||
-      candidate.escalate ||
       candidate.subtitleContext ||
       candidate.attachedStream,
   );
@@ -756,12 +756,12 @@ export function useChatTelemetry({
           (isAbortError(dlRes.reason) || isUnauthorizedError(dlRes.reason))
         )
       ) {
-        setActiveDownloads([]);
+        setActiveDownloads((prev) => (prev.length === 0 ? prev : []));
       }
     } catch (err) {
       if (isAbortError(err) || isUnauthorizedError(err) || signal?.aborted) return;
       setActiveSession(null);
-      setActiveDownloads([]);
+      setActiveDownloads((prev) => (prev.length === 0 ? prev : []));
     }
   }, [setAttachedStream, userDetachedRef, externalStreamHandoffRef]);
 
@@ -781,6 +781,9 @@ export function useChatTelemetry({
 const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean }) {
   const { t, i18n } = useTranslation();
   const { user, sessionExpired } = useAuth();
+  const { announce } = useLiveAnnouncer();
+  const isAdminRef = useRef(user?.role === "admin");
+  isAdminRef.current = user?.role === "admin";
   const { owner_name: ownerName, discord_configured: discordConfigured } = useAppConfig();
   const location = useLocation();
   const navigate = useNavigate();
@@ -821,8 +824,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const hasPendingConversationDeleteRef = useRef<() => boolean>(() => false);
   const [showHistory, setShowHistory] = useState(false);
   const [hasOpenedHistory, setHasOpenedHistory] = useState(false);
-  const [showReportSheet, setShowReportSheet] = useState(false);
-  const [hasOpenedReportSheet, setHasOpenedReportSheet] = useState(false);
+  const { openReportIssue } = useReportIssue();
   const [showPWABanner, setShowPWABanner] = useState(false);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const [atTop, setAtTop] = useState(true);
@@ -861,6 +863,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   });
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  const messageLogRef = useRef<HTMLDivElement>(null);
+  const { captureTrigger, scheduleFocus, clearPendingTransition } = useTransitionFocus();
   const landingScrollRef = useRef<HTMLDivElement>(null);
   const landingComposerRef = useRef<ChatComposerHandle>(null);
   const threadComposerRef = useRef<ChatComposerHandle>(null);
@@ -1737,6 +1741,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       scrollFollowRef.current = requestFollowState(scrollFollowRef.current);
       warmMarkdown();
       warmChatWidgets();
+      if (isAdminRef.current) warmAdminChatWidgets();
       warmConfirmationCards();
       warmChatThreadSkeleton();
       void loadMediaHelpers();
@@ -1847,7 +1852,93 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     });
   }, [abortRequest, flushPendingText, patchLast]);
 
+  const reconcilingConfirmationsRef = useRef<
+    Map<
+      string,
+      { conversationId: number; messageId: string; timerId: number | null; attempts: number }
+    >
+  >(new Map());
+
+  const clearReconcilingConfirmations = useCallback(() => {
+    for (const entry of reconcilingConfirmationsRef.current.values()) {
+      if (entry.timerId !== null) {
+        window.clearTimeout(entry.timerId);
+      }
+    }
+    reconcilingConfirmationsRef.current.clear();
+  }, []);
+
+  const stopReconcilingToken = useCallback((token: string) => {
+    const existing = reconcilingConfirmationsRef.current.get(token);
+    if (existing?.timerId !== null && existing?.timerId !== undefined) {
+      window.clearTimeout(existing.timerId);
+    }
+    reconcilingConfirmationsRef.current.delete(token);
+  }, []);
+
+  const reconcileConfirmation = useCallback(
+    async (conversationId: number, messageId: string, token: string) => {
+      if (conversationIdRef.current !== conversationId) {
+        stopReconcilingToken(token);
+        return;
+      }
+      const existing = reconcilingConfirmationsRef.current.get(token);
+      if (existing?.timerId !== null && existing?.timerId !== undefined) {
+        window.clearTimeout(existing.timerId);
+        existing.timerId = null;
+      }
+      const nextAttempts = (existing?.attempts ?? 0) + 1;
+      reconcilingConfirmationsRef.current.set(token, {
+        conversationId,
+        messageId,
+        timerId: null,
+        attempts: nextAttempts,
+      });
+
+      try {
+        const conversation = await api.conversation(conversationId);
+        if (conversationIdRef.current !== conversationId) {
+          stopReconcilingToken(token);
+          return;
+        }
+        const reconciled = reconcileConfirmationMessages(
+          messagesRef.current,
+          token,
+          conversation.messages,
+        );
+        if (reconciled.reconciled) {
+          stopReconcilingToken(token);
+          setMessages((current) => {
+            const res = reconcileConfirmationMessages(current, token, conversation.messages);
+            return res.reconciled ? res.messages : current;
+          });
+          return;
+        }
+      } catch {
+        // Still offline or transiently unreachable — fall through to bounded retry / reconnect.
+      }
+
+      if (
+        conversationIdRef.current !== conversationId ||
+        !reconcilingConfirmationsRef.current.has(token)
+      ) {
+        return;
+      }
+      if (nextAttempts < 15) {
+        const timerId = window.setTimeout(() => {
+          void reconcileConfirmation(conversationId, messageId, token);
+        }, 4_000);
+        const currentEntry = reconcilingConfirmationsRef.current.get(token);
+        if (currentEntry) {
+          currentEntry.timerId = timerId;
+        }
+      }
+    },
+    [stopReconcilingToken],
+  );
+
   const openConversation = useCallback(async (id: number) => {
+    clearReconcilingConfirmations();
     const { epoch } = beginRequest({ busy: false });
     paginationEpochRef.current += 1;
     earlierAbortRef.current?.abort();
@@ -1880,6 +1971,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     syncChatUrl(id);
     warmMarkdown();
     warmChatWidgets();
+    if (isAdminRef.current) warmAdminChatWidgets();
     warmConfirmationCards();
     warmChatThreadSkeleton();
     void loadMediaHelpers();
@@ -1914,7 +2006,13 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         setLoadingConversation(false);
       }
     }
-  }, [beginRequest, isCurrentRequest, cancelScheduledTextFlush, cancelPendingScrollUi, syncChatUrl]);
+  }, [beginRequest, isCurrentRequest, cancelScheduledTextFlush, cancelPendingScrollUi, syncChatUrl, clearReconcilingConfirmations]);
+
+  useEffect(() => {
+    if (conversationId === null) {
+      clearReconcilingConfirmations();
+    }
+  }, [conversationId, clearReconcilingConfirmations]);
 
   const loadEarlierMessages = useCallback(async () => {
     if (loadingEarlierRef.current) return;
@@ -1925,6 +2023,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     }
 
     const requestEpoch = ++paginationEpochRef.current;
+    captureTrigger();
     earlierAbortRef.current?.abort();
     const controller = new AbortController();
     earlierAbortRef.current = controller;
@@ -1942,6 +2041,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         paginationEpochRef.current !== requestEpoch ||
         conversationIdRef.current !== targetConvId
       ) {
+        clearPendingTransition();
         return;
       }
 
@@ -1953,12 +2053,19 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         };
       }
       const earlierMessages = page.messages.map(mapHistoryMessage);
-      setHasMoreMessages(Boolean(page.has_more));
+      const nextHasMore = Boolean(page.has_more);
+      setHasMoreMessages(nextHasMore);
       setNextBeforeId(page.next_before_id ?? null);
       if (earlierMessages.length > 0) {
         setMessages((prev) => [...earlierMessages, ...prev]);
       }
+      if (!nextHasMore) {
+        scheduleFocus(messageLogRef);
+      } else {
+        clearPendingTransition();
+      }
     } catch (err) {
+      clearPendingTransition();
       if (
         isAbortError(err) ||
         !mountedRef.current ||
@@ -1968,6 +2075,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         return;
       }
       setLoadEarlierError(true);
+      announce(t("chat.loadEarlierFailed"), "polite");
     } finally {
       if (paginationEpochRef.current === requestEpoch) {
         if (earlierAbortRef.current === controller) {
@@ -1979,13 +2087,14 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         }
       }
     }
-  }, []);
+  }, [announce, captureTrigger, clearPendingTransition, scheduleFocus, t]);
 
   useEffect(
     () => () => {
       loadingConversationIdRef.current = null;
+      clearReconcilingConfirmations();
     },
-    [],
+    [clearReconcilingConfirmations],
   );
 
   // Re-fetch failed non-polling loaders after OfflineBanner Retry without
@@ -2007,8 +2116,13 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       if (retryId != null && !loadingConversationRef.current) {
         void openConversation(retryId);
       }
+      for (const [token, entry] of reconcilingConfirmationsRef.current.entries()) {
+        if (entry.conversationId === conversationIdRef.current) {
+          void reconcileConfirmation(entry.conversationId, entry.messageId, token);
+        }
+      }
     });
-  }, [loadHistory, loadAlerts, openConversation]);
+  }, [loadHistory, loadAlerts, openConversation, reconcileConfirmation]);
 
   // Synchronize URL `?chat=<id>` with active thread state across mount hydration,
   // browser Back/Forward (`POP`), PUSH deep-links (e.g. notification taps),
@@ -2016,7 +2130,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   useEffect(() => {
     if (!active) return;
 
-    // Preserve router location.state handoffs (prompt, escalate, subtitleContext,
+    // Preserve router location.state handoffs (prompt, subtitleContext,
     // attachedStream) so the contextual handoff effect can consume them intact.
     if (hasContextualChatNavState(location.state) && lastHandledKeyRef.current !== location.key) {
       return;
@@ -2279,8 +2393,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       );
 
       try {
-        const result = await api.confirm(token, ratingKey);
+        const result = await api.confirm(token, ratingKey, targetConfirm.kind);
         if (result.ok) {
+          stopReconcilingToken(token);
           setMessages((current) =>
             current.map((m) =>
               m.id === messageId
@@ -2302,6 +2417,28 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                 : m,
             ),
           );
+        } else if (result.in_progress) {
+          const outcome = result.message || t("chat.confirm.reconcilingInProgress");
+          setMessages((current) =>
+            current.map((m) =>
+              m.id === messageId
+                ? {
+                    ...m,
+                    error: undefined,
+                    errorText: undefined,
+                    confirmations: (m.confirmations ?? []).map((c) =>
+                      c.token === token
+                        ? { ...c, state: "reconciling" as const, outcome }
+                        : c,
+                    ),
+                  }
+                : m,
+            ),
+          );
+          const convId = conversationIdRef.current;
+          if (convId != null) {
+            void reconcileConfirmation(convId, messageId, token);
+          }
         } else {
           const retryable = result.retryable !== false;
           const errorText = resolveConfirmationErrorText(result, t);
@@ -2328,7 +2465,45 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
             ),
           );
         }
-      } catch {
+      } catch (err) {
+        if (isAbortError(err)) return;
+        if (isUncertainConfirmationError(err)) {
+          const outcome =
+            err instanceof RequestTimeoutError
+              ? t("chat.confirm.reconcilingTimeout")
+              : t("chat.confirm.reconcilingOffline");
+          setMessages((current) =>
+            current.map((m) =>
+              m.id === messageId
+                ? {
+                    ...m,
+                    error: undefined,
+                    errorText: undefined,
+                    confirmations: (m.confirmations ?? []).map((c) =>
+                      c.token === token
+                        ? { ...c, state: "reconciling" as const, outcome }
+                        : c,
+                    ),
+                  }
+                : m,
+            ),
+          );
+          const convId = conversationIdRef.current;
+          if (convId != null) {
+            void reconcileConfirmation(convId, messageId, token);
+          }
+          return;
+        }
+        const errorText =
+          err instanceof ApiError
+            ? resolveConfirmationErrorText(
+                {
+                  error_code: err.errorCode,
+                  message: typeof err.detail === "string" ? err.detail : undefined,
+                },
+                t,
+              )
+            : t("common.error");
         setMessages((current) =>
           current.map((m) =>
             m.id === messageId
@@ -2338,14 +2513,24 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                     c.token === token ? { ...c, state: "pending" as const } : c,
                   ),
                   error: undefined,
-                  errorText: t("common.error"),
+                  errorText,
                 }
               : m,
           ),
         );
       }
     },
-    [isBusy, t],
+    [isBusy, reconcileConfirmation, stopReconcilingToken, t],
+  );
+
+  const checkConfirmationStatus = useCallback(
+    (messageId: string, token: string) => {
+      const convId = conversationIdRef.current;
+      if (convId != null) {
+        void reconcileConfirmation(convId, messageId, token);
+      }
+    },
+    [reconcileConfirmation],
   );
 
   const cancelConfirmation = useCallback(
@@ -2386,113 +2571,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     }
   }, [isBusy]);
 
-  const triggerDiscordEscalation = useCallback(
-    async (summary?: string, forceNew = false, retryMessageId?: string) => {
-      if (isBusy() && !forceNew) return;
-      const { epoch, signal } = beginRequest();
-      loadingConversationIdRef.current = null;
-      loadingConversationRef.current = false;
-      threadLoadErrorRef.current = null;
-      setLoadingConversation(false);
-      setThreadLoadError(null);
-      if (forceNew) {
-        cancelScheduledTextFlush();
-        pendingTextRef.current = null;
-        conversationIdRef.current = null;
-        setConversationId(null);
-        setShowJumpToLatest(false);
-        scrollFollowRef.current = resetThreadScrollState();
-      }
-      setShowHistory(false);
-      syncChatUrl(forceNew || conversationIdRef.current == null ? "new" : conversationIdRef.current);
-      warmConfirmationCards();
-      if (retryMessageId) {
-        patchMessageById(retryMessageId, (m) => ({
-          ...m,
-          error: undefined,
-          confirmations: undefined,
-        }));
-      }
-      try {
-        const resp = await api.prepareEscalation(
-          summary,
-          forceNew ? null : conversationIdRef.current,
-          signal,
-        );
-        if (!isCurrentRequest(epoch) || signal.aborted) return;
-        conversationIdRef.current = resp.conversation_id;
-        setConversationId(resp.conversation_id);
-        syncChatUrl(resp.conversation_id, { replace: true });
-        scrollFollowRef.current = requestFollowState(scrollFollowRef.current);
-        const confirmation: Confirmation = {
-          token: resp.token,
-          kind: "contact_owner",
-          summary: resp.payload.summary,
-          sessionCount: resp.payload.session_count,
-          activeStream: resp.payload.active_stream,
-          state: "pending",
-        };
-        if (retryMessageId) {
-          patchMessageById(retryMessageId, (m) => ({
-            ...m,
-            error: undefined,
-            retryEscalation: undefined,
-            confirmations: [confirmation],
-          }));
-        } else {
-          const escalationMsg: ChatMessage = {
-            id: nextId(),
-            role: "assistant",
-            content: "",
-            tools: [],
-            confirmations: [confirmation],
-          };
-          setMessages((current) => (forceNew ? [escalationMsg] : [...current, escalationMsg]));
-        }
-        void loadHistory();
-      } catch {
-        if (!isCurrentRequest(epoch) || signal.aborted) return;
-        scrollFollowRef.current = requestFollowState(scrollFollowRef.current);
-        const retryEscalation: RetryEscalationPayload = { summary, forceNew };
-        if (retryMessageId) {
-          patchMessageById(retryMessageId, (m) => ({
-            ...m,
-            error: "escalation_failed",
-            retryEscalation,
-          }));
-        } else {
-          const errorMsg: ChatMessage = {
-            id: nextId(),
-            role: "assistant",
-            content: "",
-            tools: [],
-            error: "escalation_failed",
-            retryEscalation,
-          };
-          setMessages((current) => (forceNew ? [errorMsg] : [...current, errorMsg]));
-        }
-      } finally {
-        finishRequest(epoch);
-      }
-    },
-    [
-      isBusy,
-      beginRequest,
-      isCurrentRequest,
-      finishRequest,
-      syncChatUrl,
-      patchMessageById,
-      cancelScheduledTextFlush,
-      loadHistory,
-    ],
-  );
-
-  // Handle incoming contextual navigation state (prompt, escalate, subtitleContext, attachedStream).
+  // Handle incoming contextual navigation state (prompt, subtitleContext, attachedStream).
   // Contextual jumps from other pages always start a clean new conversation.
   useEffect(() => {
     const state = location.state as {
       prompt?: string;
-      escalate?: string;
       attachedStream?: PlaybackSession;
       subtitleRequestId?: number;
       subtitleContext?: Record<string, unknown>;
@@ -2500,7 +2583,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
     if (!state || lastHandledKeyRef.current === location.key) return;
     const hasContextualState = Boolean(
-      state.prompt || state.escalate || state.subtitleContext || state.attachedStream,
+      state.prompt || state.subtitleContext || state.attachedStream,
     );
     if (!hasContextualState) return;
 
@@ -2510,16 +2593,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       externalStreamHandoffRef.current = true;
       setAttachedStream(state.attachedStream);
       userDetachedRef.current = false;
-    } else if (state.prompt || state.escalate || state.subtitleContext) {
+    } else if (state.prompt || state.subtitleContext) {
       externalStreamHandoffRef.current = false;
       setAttachedStream(null);
       userDetachedRef.current = false;
-    }
-
-    if (state.escalate) {
-      clearNavState();
-      void triggerDiscordEscalation(state.escalate, true);
-      return;
     }
 
     if (state.prompt) {
@@ -2544,99 +2621,12 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     location.key,
     location.state,
     send,
-    triggerDiscordEscalation,
     resetChatLocal,
     clearNavState,
   ]);
 
-  const handleSelectOption = useCallback(
-    (option: ChatOption, resolvedIntent: ResolvedChipIntent) => {
-      const prompt = typeof option === "string" ? option : option.prompt || option.label;
-      if (resolvedIntent === "other") {
-        threadComposerRef.current?.focus();
-      } else if (resolvedIntent === "escalate") {
-        const lastUserMsg = [...messagesRef.current]
-          .reverse()
-          .find((m) => m.role === "user");
-        const issueSummary = resolveEscalationPrompt(option, lastUserMsg?.content);
-        void triggerDiscordEscalation(issueSummary);
-      } else {
-        void send(prompt);
-      }
-    },
-    [send, triggerDiscordEscalation],
-  );
-
-  const handleWidgetActionPrompt = useCallback(
-    (prompt: string) => {
-      void send(prompt);
-    },
-    [send],
-  );
-
-  const handleWidgetEscalate = useCallback(
-    (summary: string) => {
-      void triggerDiscordEscalation(summary);
-    },
-    [triggerDiscordEscalation],
-  );
-
-  const handleRetryMessage = useCallback(
-    (message: ChatMessage) => {
-      if (isBusy()) return;
-      if (message.retryEscalation != null) {
-        void triggerDiscordEscalation(
-          message.retryEscalation.summary,
-          Boolean(message.retryEscalation.forceNew),
-          message.id,
-        );
-        return;
-      }
-      if (message.retryPayload) {
-        const rp = message.retryPayload;
-        void send(rp.text, rp.stream, rp.options, {
-          retryMessageId: message.id,
-          imagePreviewUrl: rp.imagePreviewUrl,
-        });
-      }
-    },
-    [isBusy, send, triggerDiscordEscalation],
-  );
-
-  const openHistory = useCallback(() => {
-    setHasOpenedHistory(true);
-    setShowHistory(true);
-  }, []);
-
-  const openReportSheet = useCallback(() => {
-    setHasOpenedReportSheet(true);
-    setShowReportSheet(true);
-  }, []);
-
-  const closeReportSheet = useCallback(() => {
-    setShowReportSheet(false);
-  }, []);
-
-  const reportInitialSummary = useMemo(() => {
-    if (conversationId == null) return "";
-    const lastUserMsg = [...messages].reverse().find((m) => m.role === "user");
-    return lastUserMsg?.content.trim() ?? "";
-  }, [conversationId, messages]);
-
   const handleReportSubmitted = useCallback(
     (result: ReportIssueResult) => {
-      setShowReportSheet(false);
-      const message =
-        result.message ||
-        (discordConfigured
-          ? t("triage.discordSuccess", { owner: ownerName })
-          : t("triage.reportSuccess", { owner: ownerName }));
-      setToast({
-        id: `report-${Date.now()}`,
-        type: "success",
-        title: t("triage.reportSentTitle"),
-        message,
-      });
       if (
         conversationIdRef.current != null &&
         result.conversation_id === conversationIdRef.current &&
@@ -2655,8 +2645,86 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         void loadHistory();
       }
     },
-    [discordConfigured, loadHistory, ownerName, t],
+    [loadHistory],
   );
+
+  const openChatReportSheet = useCallback(
+    (summaryOverride?: string) => {
+      let initialSummary = summaryOverride;
+      if (initialSummary === undefined) {
+        if (conversationIdRef.current != null) {
+          const lastUserMsg = [...messagesRef.current]
+            .reverse()
+            .find((m) => m.role === "user");
+          initialSummary = lastUserMsg?.content.trim() ?? "";
+        } else {
+          initialSummary = "";
+        }
+      }
+      openReportIssue({
+        initialSummary,
+        conversationId: conversationIdRef.current,
+        fallbackSession: activeSessionRef.current,
+        onSubmitted: handleReportSubmitted,
+      });
+    },
+    [handleReportSubmitted, openReportIssue],
+  );
+
+  const handleSelectOption = useCallback(
+    (option: ChatOption, resolvedIntent: ResolvedChipIntent) => {
+      const prompt = typeof option === "string" ? option : option.prompt || option.label;
+      if (resolvedIntent === "other") {
+        threadComposerRef.current?.focus();
+      } else if (resolvedIntent === "escalate") {
+        const lastUserMsg = [...messagesRef.current]
+          .reverse()
+          .find((m) => m.role === "user");
+        const issueSummary = resolveEscalationPrompt(option, lastUserMsg?.content);
+        openChatReportSheet(issueSummary);
+      } else {
+        void send(prompt);
+      }
+    },
+    [openChatReportSheet, send],
+  );
+
+  const handleWidgetActionPrompt = useCallback(
+    (prompt: string) => {
+      void send(prompt);
+    },
+    [send],
+  );
+
+  const handleWidgetEscalate = useCallback(
+    (summary: string) => {
+      openChatReportSheet(summary);
+    },
+    [openChatReportSheet],
+  );
+
+  const handleRetryMessage = useCallback(
+    (message: ChatMessage) => {
+      if (isBusy()) return;
+      if (message.retryPayload) {
+        const rp = message.retryPayload;
+        void send(rp.text, rp.stream, rp.options, {
+          retryMessageId: message.id,
+          imagePreviewUrl: rp.imagePreviewUrl,
+        });
+      }
+    },
+    [isBusy, send],
+  );
+
+  const openHistory = useCallback(() => {
+    setHasOpenedHistory(true);
+    setShowHistory(true);
+  }, []);
+
+  const openReportSheet = useCallback(() => {
+    openChatReportSheet();
+  }, [openChatReportSheet]);
   const closeHistory = useCallback(() => setShowHistory(false), []);
   const handleAttachImageClick = useCallback(() => {
     fileInputRef.current?.click();
@@ -2816,22 +2884,6 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
             onNewChat={startNewChat}
             onOpenConversation={openConversation}
             onRemoveConversation={removeConversation}
-          />
-        </Suspense>
-      )}
-
-      {hasOpenedReportSheet && (
-        <Suspense fallback={null}>
-          <ReportIssueSheet
-            open={showReportSheet}
-            onClose={closeReportSheet}
-            onSubmitted={handleReportSubmitted}
-            username={user?.username || ""}
-            ownerName={ownerName}
-            discordConfigured={discordConfigured}
-            conversationId={conversationId}
-            initialSummary={reportInitialSummary}
-            fallbackSession={activeSession}
           />
         </Suspense>
       )}
@@ -3127,20 +3179,19 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
             </>
           ) : (
             <div
+              ref={messageLogRef}
               role="log"
               aria-live="off"
+              tabIndex={-1}
               aria-label={t("chat.transcriptAria", {
                 defaultValue: lang === "el" ? "Μηνύματα συνομιλίας" : "Chat messages",
               })}
-              className="space-y-6 pb-2 pt-3"
+              className="space-y-6 pb-2 pt-3 focus:outline-none"
             >
               {hasMoreMessages && (
                 <div className="flex flex-col items-center gap-2 pb-1">
                   {loadEarlierError && (
-                    <p
-                      role="status"
-                      className="text-center text-caption1 text-danger-text"
-                    >
+                    <p className="text-center text-caption1 text-danger-text">
                       {t("chat.loadEarlierFailed")}
                     </p>
                   )}
@@ -3184,6 +3235,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   isLatestAssistant={idx === lastAssistantIdx}
                   onConfirm={resolveConfirmation}
                   onCancel={cancelConfirmation}
+                  onCheckConfirmationStatus={checkConfirmationStatus}
                   onSelectOption={handleSelectOption}
                   onActionPrompt={handleWidgetActionPrompt}
                   onEscalate={handleWidgetEscalate}
@@ -3258,7 +3310,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
             The old full-width chip row cost a line of screen on every small
             phone; a placeholder could not hold the title without clipping it. */}
         {attachedStream && (
-          <p className="mx-auto mb-2 flex w-full max-w-3xl items-center gap-1.5 px-4 text-footnote text-label-3 animate-fade-in">
+          <p className="mx-auto mb-2 flex w-full max-w-3xl items-center gap-1.5 px-4 text-footnote text-label-2 animate-fade-in">
             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
             <span className="min-w-0 truncate">
               {t("now.askingAbout")}{" "}
@@ -3884,6 +3936,7 @@ export const MessageBubble = memo(function MessageBubble({
   isLatestAssistant = false,
   onConfirm,
   onCancel,
+  onCheckConfirmationStatus,
   onSelectOption,
   onActionPrompt,
   onEscalate,
@@ -3900,6 +3953,7 @@ export const MessageBubble = memo(function MessageBubble({
   isLatestAssistant?: boolean;
   onConfirm: (id: string, token: string, ratingKey?: string) => void;
   onCancel: (id: string, token: string) => void;
+  onCheckConfirmationStatus?: (id: string, token: string) => void;
   onSelectOption?: (option: ChatOption, resolvedIntent: ResolvedChipIntent) => void;
   onActionPrompt?: (prompt: string) => void;
   onEscalate?: (summary: string) => void;
@@ -4013,10 +4067,7 @@ export const MessageBubble = memo(function MessageBubble({
   const hasPendingConfirmation = confirmations.some(
     (c) => c.state === "pending" || c.state === "sending",
   );
-  const canRetry = Boolean(
-    message.error &&
-      (message.retryPayload || message.retryEscalation != null),
-  );
+  const canRetry = Boolean(message.error && message.retryPayload);
   const showCopy = Boolean(cleanContent) && !revealing;
   const thinkingLabel = message.isThinking
     ? t("chat.thinking", { defaultValue: "Thinking…" })
@@ -4180,6 +4231,11 @@ export const MessageBubble = memo(function MessageBubble({
             isBusy={Boolean(isBusy)}
             onConfirm={(ratingKey) => onConfirm(message.id, confirmation.token, ratingKey)}
             onCancel={() => onCancel(message.id, confirmation.token)}
+            onCheckStatus={
+              onCheckConfirmationStatus
+                ? () => onCheckConfirmationStatus(message.id, confirmation.token)
+                : undefined
+            }
           />
         </Suspense>
       ))}

@@ -126,6 +126,28 @@ test("localizeTrackLabel and localizeStreamTitle fall back to localized labels",
   assert.equal(localizeStreamTitle(undefined, tEl), "Ροή Plex");
 });
 
+test("requests.errors includes localized maintenance and circuit-breaker copy in EN and EL", () => {
+  const tEn = i18n.getFixedT("en");
+  const tEl = i18n.getFixedT("el");
+
+  assert.equal(
+    tEn("requests.errors.service_in_maintenance", { defaultValue: "FALLBACK" }),
+    "This service is currently in maintenance mode. Please try again later.",
+  );
+  assert.equal(
+    tEn("requests.errors.service_temporarily_unavailable", { defaultValue: "FALLBACK" }),
+    "This service is temporarily unavailable. Please try again in a moment.",
+  );
+  assert.equal(
+    tEl("requests.errors.service_in_maintenance", { defaultValue: "FALLBACK" }),
+    "Η υπηρεσία βρίσκεται σε λειτουργία συντήρησης. Δοκίμασε ξανά αργότερα.",
+  );
+  assert.equal(
+    tEl("requests.errors.service_temporarily_unavailable", { defaultValue: "FALLBACK" }),
+    "Η υπηρεσία δεν είναι προσωρινά διαθέσιμη. Δοκίμασε ξανά σε λίγο.",
+  );
+});
+
 test("PWAInstallPrompt, Login, and Guides contain no inline isEl or lang === 'el' copy ternaries", () => {
   const pwaSrc = fs.readFileSync(path.join(frontendRoot, "src/components/PWAInstallPrompt.tsx"), "utf8");
   const loginSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Login.tsx"), "utf8");

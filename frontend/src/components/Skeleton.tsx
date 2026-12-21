@@ -1,6 +1,8 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { resolveTmdbPosterImage } from "../utils/tmdbImage";
+
 /**
  * Loading placeholders shaped like what is coming. A spinner says "wait";
  * a skeleton says "this is where your list will be", and nothing jumps when
@@ -175,32 +177,62 @@ export function FadeImage({
   src,
   alt = "",
   className = "",
+  sizes,
+  onError,
 }: {
   src: string;
   alt?: string;
   className?: string;
+  sizes?: string;
+  onError?: () => void;
 }) {
   const ref = useRef<HTMLImageElement>(null);
   const [loaded, setLoaded] = useState(false);
+  const [errorState, setErrorState] = useState<{
+    src: string;
+    phase: "primary" | "fallback" | "failed";
+  }>({ src, phase: "primary" });
+
+  const resolved = resolveTmdbPosterImage(src, { className, sizes });
+  const phase = errorState.src === src ? errorState.phase : "primary";
+
+  const imgSrc = phase === "fallback" ? resolved.originalSrc : resolved.src;
+  const imgSrcSet = phase === "primary" ? resolved.srcSet : undefined;
+  const imgSizes = phase === "primary" ? resolved.sizes : undefined;
 
   // An image already in the cache may finish before React attaches onLoad.
   useLayoutEffect(() => {
     setLoaded(Boolean(ref.current?.complete && ref.current.naturalWidth));
-  }, [src]);
+  }, [imgSrc, imgSrcSet]);
+
+  const handleError = () => {
+    setLoaded(false);
+    if (phase === "primary" && resolved.isTmdb) {
+      setErrorState({ src, phase: "fallback" });
+      return;
+    }
+    setErrorState({ src, phase: "failed" });
+    onError?.();
+  };
 
   return (
     <span className={`relative block shrink-0 overflow-hidden bg-fill-2 ${className}`}>
-      <img
-        ref={ref}
-        src={src}
-        alt={alt}
-        loading="lazy"
-        decoding="async"
-        onLoad={() => setLoaded(true)}
-        className={`h-full w-full object-cover transition-opacity duration-500 ease-smooth ${
-          loaded ? "opacity-100" : "opacity-0"
-        }`}
-      />
+      {phase !== "failed" && (
+        <img
+          ref={ref}
+          src={imgSrc}
+          srcSet={imgSrcSet}
+          sizes={imgSizes}
+          alt={alt}
+          loading="lazy"
+          decoding="async"
+          onLoad={() => setLoaded(true)}
+          onError={handleError}
+          className={`h-full w-full object-cover transition-opacity duration-500 ease-smooth ${
+            loaded ? "opacity-100" : "opacity-0"
+          }`}
+        />
+      )}
     </span>
   );
 }

@@ -1,10 +1,27 @@
 import { Fragment, memo, useMemo, type ReactNode } from "react";
 import { useNavigate, type NavigateFunction } from "react-router-dom";
-import { Lexer, type Token, type Tokens } from "marked";
+import {
+  lexMarkdown,
+  type BlockToken,
+  type BlockquoteToken,
+  type CheckboxToken,
+  type CodeToken,
+  type CodespanToken,
+  type DelToken,
+  type EmToken,
+  type EscapeToken,
+  type HeadingToken,
+  type ImageToken,
+  type InlineToken,
+  type LinkToken,
+  type ListToken,
+  type ParagraphToken,
+  type StrongToken,
+  type TableToken,
+  type TextToken,
+} from "../utils/markdownLexer";
 import { balanceStreamingInlineMarkdown } from "../utils/balanceInlineMarkdown";
 import { splitStreamingMarkdownBlocks } from "../utils/markdownBlocks";
-
-const MARKED_OPTIONS = { gfm: true, breaks: false } as const;
 
 const NAMED_ENTITIES: Record<string, string> = {
   amp: "&",
@@ -109,7 +126,7 @@ function textNode(text: string, animate: boolean): ReactNode {
 }
 
 function renderInlineTokens(
-  tokens: Token[] | undefined,
+  tokens: InlineToken[] | undefined,
   navigate: NavigateFunction,
   animate = false,
 ): ReactNode[] {
@@ -120,7 +137,7 @@ function renderInlineTokens(
     const token = tokens[i];
     switch (token.type) {
       case "text": {
-        const textToken = token as Tokens.Text;
+        const textToken = token as TextToken;
         if (textToken.tokens && textToken.tokens.length > 0) {
           out.push(
             <Fragment key={i}>{renderInlineTokens(textToken.tokens, navigate, animate)}</Fragment>,
@@ -133,27 +150,27 @@ function renderInlineTokens(
         break;
       }
       case "escape": {
-        const escToken = token as Tokens.Escape;
+        const escToken = token as EscapeToken;
         out.push(<Fragment key={i}>{textNode(escToken.text, animate)}</Fragment>);
         break;
       }
       case "strong": {
-        const strongToken = token as Tokens.Strong;
+        const strongToken = token as StrongToken;
         out.push(<strong key={i}>{renderInlineTokens(strongToken.tokens, navigate, animate)}</strong>);
         break;
       }
       case "em": {
-        const emToken = token as Tokens.Em;
+        const emToken = token as EmToken;
         out.push(<em key={i}>{renderInlineTokens(emToken.tokens, navigate, animate)}</em>);
         break;
       }
       case "del": {
-        const delToken = token as Tokens.Del;
+        const delToken = token as DelToken;
         out.push(<del key={i}>{renderInlineTokens(delToken.tokens, navigate, animate)}</del>);
         break;
       }
       case "codespan": {
-        const codeToken = token as Tokens.Codespan;
+        const codeToken = token as CodespanToken;
         out.push(<code key={i}>{codeToken.text}</code>);
         break;
       }
@@ -162,7 +179,7 @@ function renderInlineTokens(
         break;
       }
       case "link": {
-        const linkToken = token as Tokens.Link;
+        const linkToken = token as LinkToken;
         const children =
           linkToken.tokens && linkToken.tokens.length > 0
             ? renderInlineTokens(linkToken.tokens, navigate, animate)
@@ -209,7 +226,7 @@ function renderInlineTokens(
         break;
       }
       case "image": {
-        const imgToken = token as Tokens.Image;
+        const imgToken = token as ImageToken;
         const classified = classifyHref(imgToken.href);
         if (classified.kind === "internal" || classified.kind === "external") {
           out.push(
@@ -223,19 +240,16 @@ function renderInlineTokens(
         }
         break;
       }
-      case "html": {
-        // Never inject raw HTML into the DOM.
-        break;
-      }
       default: {
-        if ("tokens" in token && Array.isArray(token.tokens)) {
+        const fallback = token as { tokens?: InlineToken[]; text?: string };
+        if (Array.isArray(fallback.tokens)) {
           out.push(
             <Fragment key={i}>
-              {renderInlineTokens(token.tokens as Token[], navigate, animate)}
+              {renderInlineTokens(fallback.tokens, navigate, animate)}
             </Fragment>,
           );
-        } else if ("text" in token && typeof token.text === "string") {
-          out.push(<Fragment key={i}>{textNode(decodeHtmlEntities(token.text), animate)}</Fragment>);
+        } else if (typeof fallback.text === "string") {
+          out.push(<Fragment key={i}>{textNode(decodeHtmlEntities(fallback.text), animate)}</Fragment>);
         }
         break;
       }
@@ -246,7 +260,7 @@ function renderInlineTokens(
 }
 
 function renderHeading(
-  token: Tokens.Heading,
+  token: HeadingToken,
   key: number,
   navigate: NavigateFunction,
   animate: boolean,
@@ -269,7 +283,7 @@ function renderHeading(
 }
 
 function renderBlockTokens(
-  tokens: Token[],
+  tokens: BlockToken[],
   navigate: NavigateFunction,
   animate = false,
 ): ReactNode[] {
@@ -278,28 +292,22 @@ function renderBlockTokens(
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i];
     switch (token.type) {
-      case "space":
-      case "def":
-      case "html": {
-        // Skip whitespace separators, link definitions, and raw HTML blocks.
-        break;
-      }
       case "heading": {
-        out.push(renderHeading(token as Tokens.Heading, i, navigate, animate));
+        out.push(renderHeading(token as HeadingToken, i, navigate, animate));
         break;
       }
       case "paragraph": {
-        const pToken = token as Tokens.Paragraph;
+        const pToken = token as ParagraphToken;
         out.push(<p key={i}>{renderInlineTokens(pToken.tokens, navigate, animate)}</p>);
         break;
       }
       case "blockquote": {
-        const bqToken = token as Tokens.Blockquote;
+        const bqToken = token as BlockquoteToken;
         out.push(<blockquote key={i}>{renderBlockTokens(bqToken.tokens, navigate, animate)}</blockquote>);
         break;
       }
       case "code": {
-        const codeToken = token as Tokens.Code;
+        const codeToken = token as CodeToken;
         const lang = codeToken.lang ? codeToken.lang.trim().split(/\s+/)[0] : "";
         out.push(
           <pre key={i}>
@@ -309,7 +317,7 @@ function renderBlockTokens(
         break;
       }
       case "list": {
-        const listToken = token as Tokens.List;
+        const listToken = token as ListToken;
         const items = listToken.items.map((item, itemIdx) => (
           <li key={itemIdx}>{renderBlockTokens(item.tokens, navigate, animate)}</li>
         ));
@@ -329,7 +337,7 @@ function renderBlockTokens(
         break;
       }
       case "checkbox": {
-        const cbToken = token as Tokens.Checkbox;
+        const cbToken = token as CheckboxToken;
         out.push(
           <input key={i} type="checkbox" checked={Boolean(cbToken.checked)} disabled readOnly />,
         );
@@ -340,7 +348,7 @@ function renderBlockTokens(
         break;
       }
       case "table": {
-        const tableToken = token as Tokens.Table;
+        const tableToken = token as TableToken;
         out.push(
           <table key={i}>
             <thead>
@@ -377,7 +385,7 @@ function renderBlockTokens(
       }
       case "text": {
         // Tight list items emit block-level `text` tokens carrying inline `tokens`.
-        const textToken = token as Tokens.Text;
+        const textToken = token as TextToken;
         if (textToken.tokens && textToken.tokens.length > 0) {
           out.push(
             <Fragment key={i}>{renderInlineTokens(textToken.tokens, navigate, animate)}</Fragment>,
@@ -390,10 +398,11 @@ function renderBlockTokens(
         break;
       }
       default: {
-        if ("tokens" in token && Array.isArray(token.tokens)) {
+        const fallback = token as { tokens?: BlockToken[] };
+        if (Array.isArray(fallback.tokens)) {
           out.push(
             <Fragment key={i}>
-              {renderBlockTokens(token.tokens as Token[], navigate, animate)}
+              {renderBlockTokens(fallback.tokens, navigate, animate)}
             </Fragment>,
           );
         }
@@ -411,7 +420,7 @@ function renderBlockTokens(
  * A streaming answer re-renders the chat on every flushed chunk. While
  * `streaming` is true, completed top-level blocks are split out and rendered
  * through a `React.memo`-wrapped block component so only the active tail block
- * is re-lexed through `marked`. Once streaming finishes (`streaming` is false),
+ * is re-lexed through the GFM lexer. Once streaming finishes (`streaming` is false),
  * the full string renders in one pass so cross-block reference links and exact
  * full-document semantics are preserved.
  *
@@ -430,7 +439,7 @@ const MarkdownBlock = memo(function MarkdownBlock({
   navigate: NavigateFunction;
   animate?: boolean;
 }) {
-  const tokens = useMemo(() => Lexer.lex(content, MARKED_OPTIONS), [content]);
+  const tokens = useMemo(() => lexMarkdown(content), [content]);
   return <>{renderBlockTokens(tokens, navigate, animate)}</>;
 });
 

@@ -315,10 +315,10 @@ def test_chat_flow_get_download_status(as_viewer, monkeypatch):
     monkeypatch.setattr(settings, "qbittorrent_url", qb_url)
     monkeypatch.setattr(settings, "qbittorrent_username", "admin")
     monkeypatch.setattr(settings, "qbittorrent_password", "pass")
-    qbittorrent.base_url = qb_url
-    qbittorrent.username = "admin"
-    qbittorrent.password = "pass"
-    qbittorrent._sid = "test-sid"
+    monkeypatch.setattr(qbittorrent, "base_url", qb_url)
+    monkeypatch.setattr(qbittorrent, "username", "admin")
+    monkeypatch.setattr(qbittorrent, "password", "pass")
+    monkeypatch.setattr(qbittorrent, "_sid", "test-sid")
     qbittorrent.get_transfer_info.cache_clear()
     qbittorrent.get_torrents.cache_clear()
 
@@ -757,6 +757,7 @@ def test_submit_escalation_with_active_conversation_links_and_appends_outcome(
         json={"summary": "Test report", "conversation_id": other_conv.id},
     )
     assert forbidden.status_code == 404
+    assert forbidden.json()["error_code"] == "conversation_not_found"
 
 
 def _stub_arr_for_download(monkeypatch, *, in_library: bool = True):
@@ -1234,19 +1235,28 @@ async def test_check_media_enriches_list_shaped_tv_downloads_with_speed_eta_and_
             ],
         }
 
-    async def fake_find_user_download(user, query, telemetry=None):
-        return {
-            "title": "Severance - S02E04",
-            "name": "Severance.S02E04.1080p",
-            "state": "stalled",
-            "progress": 55.0,
-            "download_speed_human": "0 B/s",
-            "eta_human": "12m",
-            "stuck": True,
-            "stuck_reason": "no_seeds",
-            "stuck_message": "Nobody is sharing this file right now.",
-            "needs_owner": True,
-        }
+    import time
+    from app.integrations.download_health import _tracker
+
+    _tracker.reset()
+
+    async def fake_non_seeding_torrents():
+        return [
+            {
+                "hash": "hash-sev-s02e04",
+                "name": "Severance.S02E04.1080p",
+                "state": "stalled",
+                "raw_state": "stalledDL",
+                "progress": 55.0,
+                "download_speed": 0,
+                "download_speed_human": "0 B/s",
+                "eta": 720,
+                "eta_human": "12m",
+                "seeds": 0,
+                "peers": 0,
+                "last_activity": time.time() - 3600,
+            }
+        ]
 
     async def fake_user_tags(username):
         return {3}
@@ -1257,7 +1267,9 @@ async def test_check_media_enriches_list_shaped_tv_downloads_with_speed_eta_and_
     monkeypatch.setattr(type(qbittorrent), "configured", property(lambda self: True))
     monkeypatch.setattr(sonarr, "describe", fake_sonarr_describe)
     monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_user_tags)
-    monkeypatch.setattr("app.integrations.downloads.find_user_download", fake_find_user_download)
+    monkeypatch.setattr(
+        qbittorrent, "get_non_seeding_torrents_summary", fake_non_seeding_torrents
+    )
 
     viewer.locale = "en"
     ctx = ToolContext(user=viewer, session=db)
@@ -1961,16 +1973,22 @@ async def test_check_media_mixed_setup_preserves_arr_stuck_verdict_while_enrichi
             },
         }
 
-    async def fake_find_user_download(user, query, telemetry=None):
-        return {
-            "title": "Dune: Part Two (2024)",
-            "name": "Dune.Part.Two.2024.1080p",
-            "state": "seeding",
-            "progress": 100.0,
-            "download_speed_human": "8.5 MB/s",
-            "eta_human": "4m 10s",
-            "stuck": False,
-        }
+    async def fake_non_seeding_torrents():
+        return [
+            {
+                "hash": "hash-dune-2",
+                "name": "Dune.Part.Two.2024.1080p",
+                "state": "seeding",
+                "raw_state": "uploading",
+                "progress": 100.0,
+                "download_speed": 8_500_000,
+                "download_speed_human": "8.5 MB/s",
+                "eta": 250,
+                "eta_human": "4m 10s",
+                "seeds": 10,
+                "peers": 2,
+            }
+        ]
 
     async def fake_user_tags(username):
         return {7}
@@ -1983,7 +2001,9 @@ async def test_check_media_mixed_setup_preserves_arr_stuck_verdict_while_enrichi
     monkeypatch.setattr(qbittorrent, "base_url", "http://qb.test")
     monkeypatch.setattr(radarr, "describe", fake_radarr_describe)
     monkeypatch.setattr(radarr, "get_user_tag_ids", fake_user_tags)
-    monkeypatch.setattr("app.integrations.downloads.find_user_download", fake_find_user_download)
+    monkeypatch.setattr(
+        qbittorrent, "get_non_seeding_torrents_summary", fake_non_seeding_torrents
+    )
 
     viewer.locale = "en"
     ctx = ToolContext(user=viewer, session=db)

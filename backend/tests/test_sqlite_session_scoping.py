@@ -1295,3 +1295,692 @@ async def test_concurrent_authenticated_requests_do_not_exhaust_sqlite_pool(
     assert checkedout_during_await == [0] * concurrency
     assert elapsed < 2.0, f"20 concurrent 500ms requests took {elapsed:.2f}s"
     assert app_engine.pool.checkedout() == 0
+
+
+def _iter_registered_api_routes(routes, prefix: str = ""):
+    from fastapi.routing import APIRoute
+
+    for route in routes:
+        if isinstance(route, APIRoute):
+            yield prefix + route.path, route
+        elif hasattr(route, "original_router"):
+            sub_prefix = getattr(getattr(route, "include_context", None), "prefix", "") or ""
+            yield from _iter_registered_api_routes(
+                route.original_router.routes, prefix + sub_prefix
+            )
+        elif hasattr(route, "routes"):
+            yield from _iter_registered_api_routes(
+                route.routes, prefix + getattr(route, "path", "")
+            )
+
+
+def _collect_dependant_calls(dependant) -> list:
+    calls: list = []
+    for sub in dependant.dependencies:
+        calls.append(sub.call)
+        calls.extend(_collect_dependant_calls(sub))
+    return calls
+
+
+def test_audited_async_routes_do_not_inject_get_session():
+    """Route-level guard: none of the eight migrated async routes may inject Depends(get_session)."""
+    expected_routes = {
+        ("POST", "/api/chat/confirm"),
+        ("POST", "/api/chat/escalate"),
+        ("POST", "/api/chat/prepare-escalation"),
+        ("POST", "/api/requests/{request_id}/cancel"),
+        ("POST", "/api/requests/auto-search"),
+        ("POST", "/api/requests/watchlist/remove"),
+        ("POST", "/api/auth/claim"),
+        ("POST", "/api/admin/shared-mutations/{audit_id}/revert"),
+    }
+
+    found: dict[tuple[str, str], object] = {}
+    for full_path, route in _iter_registered_api_routes(app.routes):
+        for method in route.methods or ():
+            key = (method.upper(), full_path)
+            if key in expected_routes:
+                found[key] = route
+
+    assert set(found.keys()) == expected_routes, (
+        f"Missing audited routes: {expected_routes - set(found.keys())}"
+    )
+
+    for key, route in sorted(found.items()):
+        fn = route.endpoint
+        sig = inspect.signature(fn)
+        for param in sig.parameters.values():
+            assert getattr(param.default, "dependency", None) is not get_session, (
+                f"{key[0]} {key[1]} ({fn.__name__}) must not inject Depends(get_session)"
+            )
+        dep_calls = _collect_dependant_calls(route.dependant)
+        assert get_session not in dep_calls, (
+            f"{key[0]} {key[1]} ({fn.__name__}) transitively depends on get_session"
+        )
+
+
+@pytest.mark.asyncio
+async def test_chat_confirm_escalate_and_prepare_escalation_hold_zero_pool_connections(
+    viewer, db, monkeypatch
+):
+    """POST /api/chat/prepare-escalation, /confirm, and /escalate must hold 0 pool connections during awaits."""
+    viewer.tautulli_user_id = "taut-42"
+    db.add(viewer)
+    conv = Conversation(user_id=viewer.id or 0, title="New conversation")
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+    viewer_id = viewer.id
+    conv_id = conv.id
+    db.close()
+    assert app_engine.pool.checkedout() == 0
+
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli.local")
+    monkeypatch.setattr(tautulli, "api_key", "secret")
+    monkeypatch.setattr(discord, "webhook_url", "https://discord.example/webhook")
+
+    samples: dict[str, list[int]] = {
+        "tautulli_sessions": [],
+        "tautulli_load": [],
+        "discord": [],
+        "push_admins": [],
+    }
+
+    async def fake_user_sessions(user_id: str):
+        await asyncio.sleep(0.01)
+        samples["tautulli_sessions"].append(app_engine.pool.checkedout())
+        return []
+
+    async def fake_server_load():
+        await asyncio.sleep(0.01)
+        samples["tautulli_load"].append(app_engine.pool.checkedout())
+        return {"stream_count": 0, "total_bandwidth_kbps": 0}
+
+    async def fake_send_escalation(**kwargs):
+        await asyncio.sleep(0.01)
+        samples["discord"].append(app_engine.pool.checkedout())
+
+    async def fake_notify_admins(**kwargs):
+        await asyncio.sleep(0.01)
+        samples["push_admins"].append(app_engine.pool.checkedout())
+        return 1
+
+    monkeypatch.setattr(tautulli, "get_user_sessions", fake_user_sessions)
+    monkeypatch.setattr(tautulli, "get_server_load", fake_server_load)
+    monkeypatch.setattr(discord, "send_escalation", fake_send_escalation)
+    monkeypatch.setattr(push_module, "notify_admins", fake_notify_admins)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://testserver",
+        cookies={COOKIE_NAME: issue_session(viewer_id)},
+    ) as client:
+        # 1. POST /api/chat/prepare-escalation
+        r_prep = await client.post(
+            "/api/chat/prepare-escalation",
+            json={"summary": "Buffering on Apple TV", "conversation_id": conv_id},
+        )
+        assert r_prep.status_code == 200, r_prep.text
+        token = r_prep.json()["token"]
+        assert app_engine.pool.checkedout() == 0
+
+        # 2. POST /api/chat/confirm (executes contact_owner with ctx.session=None)
+        r_confirm = await client.post("/api/chat/confirm", json={"token": token})
+        assert r_confirm.status_code == 200, r_confirm.text
+        assert r_confirm.json()["ok"] is True
+        assert app_engine.pool.checkedout() == 0
+
+        # 3. POST /api/chat/escalate
+        r_esc = await client.post(
+            "/api/chat/escalate",
+            json={"summary": "Audio out of sync", "conversation_id": conv_id},
+        )
+        assert r_esc.status_code == 200, r_esc.text
+        assert r_esc.json()["ok"] is True
+        assert app_engine.pool.checkedout() == 0
+
+    assert samples["tautulli_sessions"] == [0, 0]
+    assert samples["tautulli_load"] == [0, 0]
+    assert samples["discord"] == [0, 0]
+    assert samples["push_admins"] == [0, 0]
+
+    with open_session() as s:
+        escs = s.exec(select(Escalation).where(Escalation.user_id == viewer_id)).all()
+        assert len(escs) == 2
+        msgs = s.exec(select(Message).where(Message.conversation_id == conv_id)).all()
+        assert len(msgs) >= 3
+    assert app_engine.pool.checkedout() == 0
+
+
+@pytest.mark.asyncio
+async def test_confirmation_execute_handlers_succeed_with_ctx_session_none(
+    viewer, owner, db, monkeypatch
+):
+    """All confirmation execute handlers must succeed with ctx.session=None and hold 0 pool connections."""
+    from app.agent.handlers import (
+        execute_admin_reply_escalation,
+        execute_admin_revert_subtitle_timing,
+        execute_contact_owner,
+        execute_download_media,
+        execute_fix_subtitle_timing,
+        execute_remove_from_watchlist,
+        execute_request_media,
+        execute_rescue_leaving_soon,
+    )
+    from app.integrations.arr import radarr
+    from app.integrations.maintainerr import maintainerr
+    from app.integrations.plex_discover import plex_discover
+    from app.models import RequestAudit, SharedMutationAudit
+    from app.security import encrypt_token
+
+    viewer.plex_token_encrypted = encrypt_token("viewer-plex-tok")
+    viewer.pulsarr_user_id = "p-viewer-1"
+    db.add(viewer)
+    esc = Escalation(user_id=viewer.id or 0, summary="Need help")
+    db.add(esc)
+    db.commit()
+    db.refresh(esc)
+    viewer_id = viewer.id
+    owner_id = owner.id
+    esc_id = esc.id
+    db.close()
+    assert app_engine.pool.checkedout() == 0
+
+    with open_session() as s:
+        detached_viewer = s.get(User, viewer_id)
+        detached_owner = s.get(User, owner_id)
+    assert detached_viewer is not None and detached_owner is not None
+    assert app_engine.pool.checkedout() == 0
+
+    viewer_ctx = ToolContext(user=detached_viewer, session=None)
+    owner_ctx = ToolContext(user=detached_owner, session=None)
+
+    checkedout: dict[str, int] = {}
+
+    monkeypatch.setattr(discord, "webhook_url", "https://discord.example/webhook")
+    monkeypatch.setattr(maintainerr, "base_url", "http://maintainerr.local")
+    monkeypatch.setattr(omnisub, "base_url", "http://omnisub.local")
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.local")
+    monkeypatch.setattr(radarr, "api_key", "secret")
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.local")
+    monkeypatch.setattr(pulsarr, "api_key", "secret")
+
+    async def fake_discord(**kwargs):
+        checkedout["contact_owner_discord"] = app_engine.pool.checkedout()
+
+    async def fake_notify_admins(**kwargs):
+        checkedout["contact_owner_push"] = app_engine.pool.checkedout()
+        return 1
+
+    async def fake_rescue(ms_id: str, coll_id: int):
+        checkedout["rescue_leaving_soon"] = app_engine.pool.checkedout()
+
+    async def fake_shift_timing(item, season, episode, offset):
+        key = "revert_timing" if offset < 0 else "fix_timing"
+        checkedout[key] = app_engine.pool.checkedout()
+        return {"ok": True}
+
+    async def fake_add_watchlist(rk: str, tok: str):
+        checkedout["request_media_wl"] = app_engine.pool.checkedout()
+
+    async def fake_remove_watchlist(rk: str, tok: str):
+        checkedout["remove_wl"] = app_engine.pool.checkedout()
+
+    async def fake_limit_summary(pid: str):
+        checkedout["request_media_quota"] = app_engine.pool.checkedout()
+        return {"movies": {"remaining": 5, "limit": 10}}
+
+    async def fake_add_movie(**kwargs):
+        checkedout["download_media"] = app_engine.pool.checkedout()
+        return {"ok": True, "movie_id": 77, "title": "Dune", "action": "search"}
+
+    async def fake_notify_escalation(*args, **kwargs):
+        checkedout["admin_reply_push"] = app_engine.pool.checkedout()
+        return 1
+
+    monkeypatch.setattr(discord, "send_escalation", fake_discord)
+    monkeypatch.setattr(push_module, "notify_admins", fake_notify_admins)
+    monkeypatch.setattr(maintainerr, "rescue_item", fake_rescue)
+    monkeypatch.setattr(subtitles_module, "shift_timing", fake_shift_timing)
+    monkeypatch.setattr(plex_discover, "add_to_watchlist", fake_add_watchlist)
+    monkeypatch.setattr(plex_discover, "remove_from_watchlist", fake_remove_watchlist)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", fake_limit_summary)
+    monkeypatch.setattr(radarr, "add_or_search_movie", fake_add_movie)
+    monkeypatch.setattr(push_module, "notify_escalation", fake_notify_escalation)
+
+    r1 = await execute_contact_owner(viewer_ctx, {"summary": "Test issue"})
+    assert r1["ok"] is True
+
+    r2 = await execute_rescue_leaving_soon(
+        viewer_ctx, {"media_server_id": "ms-1", "collection_id": 5, "title": "Arrival"}
+    )
+    assert r2["ok"] is True
+
+    r3 = await execute_fix_subtitle_timing(
+        viewer_ctx,
+        {
+            "item": {"media_type": "movie", "title": "Arrival", "year": 2016, "tmdb_id": 329865},
+            "direction": "early",
+            "amount_ms": 500,
+        },
+    )
+    assert r3["ok"] is True
+
+    r4 = await execute_request_media(
+        viewer_ctx,
+        {"rating_key": "rk-dune", "title": "Dune", "media_type": "movie", "year": 2021},
+    )
+    assert r4["ok"] is True
+
+    r5 = await execute_download_media(
+        viewer_ctx,
+        {"media_type": "movie", "title": "Dune", "year": 2021, "tmdb_id": 438631},
+    )
+    assert r5["ok"] is True
+
+    r6 = await execute_remove_from_watchlist(
+        viewer_ctx, {"rating_key": "rk-dune", "title": "Dune"}
+    )
+    assert r6["ok"] is True
+
+    r7 = await execute_admin_reply_escalation(
+        owner_ctx, {"escalation_id": esc_id, "status": "resolved", "reply": "Fixed!"}
+    )
+    assert r7["ok"] is True
+
+    with open_session() as s:
+        timing_audit = s.exec(
+            select(SharedMutationAudit).where(SharedMutationAudit.kind == "subtitle_timing")
+        ).first()
+        rescue_audit = s.exec(
+            select(SharedMutationAudit).where(SharedMutationAudit.kind == "maintainerr_rescue")
+        ).first()
+        assert timing_audit is not None
+        assert rescue_audit is not None
+        timing_audit_id = timing_audit.id
+
+    r8 = await execute_admin_revert_subtitle_timing(owner_ctx, {"audit_id": timing_audit_id})
+    assert r8["ok"] is True
+
+    assert checkedout == {
+        "contact_owner_discord": 0,
+        "contact_owner_push": 0,
+        "rescue_leaving_soon": 0,
+        "fix_timing": 0,
+        "request_media_wl": 0,
+        "request_media_quota": 0,
+        "download_media": 0,
+        "remove_wl": 0,
+        "admin_reply_push": 0,
+        "revert_timing": 0,
+    }
+    assert app_engine.pool.checkedout() == 0
+
+    with open_session() as s:
+        reverted = s.get(SharedMutationAudit, timing_audit_id)
+        assert reverted is not None and reverted.reverted_at is not None
+        audits = s.exec(select(RequestAudit).where(RequestAudit.user_id == viewer_id)).all()
+        assert any(a.external_id == "rk-dune" and a.result == "cancelled" for a in audits)
+
+
+@pytest.mark.asyncio
+async def test_requests_cancel_auto_search_and_watchlist_remove_hold_zero_pool_connections(
+    viewer, db, monkeypatch
+):
+    """POST /api/requests/{id}/cancel, /auto-search, and /watchlist/remove must hold 0 pool connections."""
+    from app.integrations.arr import radarr, sonarr
+    from app.integrations.plex_discover import plex_discover
+    from app.models import RequestAudit
+    from app.routers import requests as requests_router
+    from app.security import encrypt_token
+
+    viewer.plex_token_encrypted = encrypt_token("req-plex-tok")
+    viewer.pulsarr_user_id = "p-req-1"
+    db.add(viewer)
+    audit = RequestAudit(
+        user_id=viewer.id or 0,
+        media_type="movie",
+        title="Interstellar",
+        external_id="rk-interstellar",
+        backend="pulsarr",
+        result="submitted",
+        detail=json.dumps({"year": 2014, "tmdb_id": 157336}),
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+    viewer_id = viewer.id
+    audit_id = audit.id
+    db.close()
+    assert app_engine.pool.checkedout() == 0
+
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.local")
+    monkeypatch.setattr(radarr, "api_key", "secret")
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.local")
+    monkeypatch.setattr(pulsarr, "api_key", "secret")
+
+    samples: dict[str, list[int]] = {}
+
+    def _record(key: str) -> None:
+        samples.setdefault(key, []).append(app_engine.pool.checkedout())
+
+    async def fake_user_tags(username: str):
+        await asyncio.sleep(0.01)
+        _record("radarr_tags")
+        return set()
+
+    async def fake_queue():
+        await asyncio.sleep(0.01)
+        _record("radarr_queue")
+        return []
+
+    async def fake_is_complete(**kwargs):
+        await asyncio.sleep(0.01)
+        _record("is_complete")
+        return False
+
+    async def fake_remove_wl(rk: str, tok: str):
+        await asyncio.sleep(0.01)
+        _record("remove_wl")
+
+    async def fake_add_wl(rk: str, tok: str):
+        await asyncio.sleep(0.01)
+        _record("add_wl")
+
+    async def fake_get_wl(tok: str):
+        await asyncio.sleep(0.01)
+        _record("get_wl")
+        return [{"rating_key": "rk-auto", "title": "Tenet"}]
+
+    async def fake_get_by_ext(ext_id: int):
+        await asyncio.sleep(0.01)
+        _record("radarr_ext")
+        return {"id": 99, "title": "Tenet", "monitored": False, "hasFile": False, "tags": []}
+
+    async def fake_add_movie(**kwargs):
+        await asyncio.sleep(0.01)
+        _record("radarr_search")
+        return {"ok": True, "movie_id": 99, "title": "Tenet", "action": "search"}
+
+    async def fake_limit_summary(pid: str):
+        await asyncio.sleep(0.01)
+        _record("pulsarr_quota")
+        return {"movies": {"remaining": 3, "limit": 5}}
+
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_user_tags)
+    monkeypatch.setattr(radarr, "get_queue", fake_queue)
+    monkeypatch.setattr(radarr, "get_by_external_id", fake_get_by_ext)
+    monkeypatch.setattr(radarr, "add_or_search_movie", fake_add_movie)
+    monkeypatch.setattr(requests_router, "is_media_complete_on_server", fake_is_complete)
+    monkeypatch.setattr(plex_discover, "remove_from_watchlist", fake_remove_wl)
+    monkeypatch.setattr(plex_discover, "add_to_watchlist", fake_add_wl)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_get_wl)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", fake_limit_summary)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://testserver",
+        cookies={COOKIE_NAME: issue_session(viewer_id)},
+    ) as client:
+        # 1. POST /api/requests/{request_id}/cancel
+        r_cancel = await client.post(f"/api/requests/{audit_id}/cancel")
+        assert r_cancel.status_code == 200, r_cancel.text
+        assert r_cancel.json()["status"] == "cancelled"
+        assert app_engine.pool.checkedout() == 0
+
+        # 2. POST /api/requests/auto-search
+        r_auto = await client.post(
+            "/api/requests/auto-search",
+            json={
+                "title": "Tenet",
+                "media_type": "movie",
+                "year": 2020,
+                "tmdb_id": 577922,
+                "rating_key": "rk-auto",
+            },
+        )
+        assert r_auto.status_code == 200, r_auto.text
+        assert app_engine.pool.checkedout() == 0
+
+        # 3. POST /api/requests/watchlist/remove (updated_audits == 0 case must also release pool)
+        r_wl_rm = await client.post(
+            "/api/requests/watchlist/remove",
+            json={"rating_key": "rk-untracked", "title": "Untracked Movie"},
+        )
+        assert r_wl_rm.status_code == 200, r_wl_rm.text
+        assert r_wl_rm.json()["ok"] is True
+        assert app_engine.pool.checkedout() == 0
+
+    for key, vals in samples.items():
+        assert vals and all(v == 0 for v in vals), f"{key} had checkedout={vals}"
+
+    with open_session() as s:
+        refreshed = s.get(RequestAudit, audit_id)
+        assert refreshed is not None and refreshed.result == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_auth_claim_and_admin_revert_hold_zero_pool_connections(
+    owner, db, monkeypatch
+):
+    """POST /api/auth/claim and POST /api/admin/shared-mutations/{id}/revert must hold 0 pool connections."""
+    from app.models import SharedMutationAudit
+    from app.routers import auth as auth_router
+    from app.security import PIN_COOKIE_NAME, issue_pin_cookie
+
+    audit = SharedMutationAudit(
+        user_id=owner.id or 0,
+        kind="subtitle_timing",
+        title="Dune",
+        media_type="movie",
+        detail_json=json.dumps({"offset_ms": 500}),
+        revert_data_json=json.dumps(
+            {
+                "offset_ms": 500,
+                "item": {"media_type": "movie", "title": "Dune", "year": 2021, "tmdb_id": 438631},
+            }
+        ),
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+    owner_id = owner.id
+    audit_id = audit.id
+    db.close()
+    assert app_engine.pool.checkedout() == 0
+
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.local")
+    monkeypatch.setattr(pulsarr, "api_key", "secret")
+    monkeypatch.setattr(omnisub, "base_url", "http://omnisub.local")
+
+    checkedout: dict[str, int] = {}
+
+    async def fake_check_pin(pin_id: int, code: str):
+        await asyncio.sleep(0.01)
+        checkedout["check_pin"] = app_engine.pool.checkedout()
+        return "plex-oauth-token"
+
+    async def fake_get_account(tok: str):
+        await asyncio.sleep(0.01)
+        checkedout["get_account"] = app_engine.pool.checkedout()
+        return {
+            "plex_uuid": "claim-uuid-1",
+            "plex_user_id": "claim-uid-1",
+            "username": "claimer",
+            "email": "claimer@example.com",
+            "avatar_url": None,
+        }
+
+    async def fake_authorise(account: dict, tok: str):
+        await asyncio.sleep(0.01)
+        checkedout["authorise"] = app_engine.pool.checkedout()
+        return {
+            "allowed": True,
+            "is_admin": False,
+            "tautulli_user_id": "taut-claim-1",
+            "reason": "shared",
+        }
+
+    async def fake_find_user(username: str, plex_uuid: str | None = None):
+        await asyncio.sleep(0.01)
+        checkedout["pulsarr_find_user"] = app_engine.pool.checkedout()
+        return {"id": "p-claim-77"}
+
+    async def fake_shift_timing(item, season, episode, offset):
+        await asyncio.sleep(0.01)
+        checkedout["omnisub_shift_timing"] = app_engine.pool.checkedout()
+        return {"ok": True}
+
+    monkeypatch.setattr(auth_router.plex_tv, "check_pin", fake_check_pin)
+    monkeypatch.setattr(auth_router.plex_tv, "get_account", fake_get_account)
+    monkeypatch.setattr(auth_router, "authorise", fake_authorise)
+    monkeypatch.setattr(pulsarr, "find_user", fake_find_user)
+    monkeypatch.setattr(subtitles_module, "shift_timing", fake_shift_timing)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://testserver",
+    ) as client:
+        # 1. POST /api/auth/claim
+        client.cookies.set(PIN_COOKIE_NAME, issue_pin_cookie(123, "CODE"))
+        r_claim = await client.post("/api/auth/claim")
+        assert r_claim.status_code == 200, r_claim.text
+        assert r_claim.json()["username"] == "claimer"
+        assert app_engine.pool.checkedout() == 0
+
+        # 2. POST /api/admin/shared-mutations/{audit_id}/revert
+        client.cookies.clear()
+        client.cookies.set(COOKIE_NAME, issue_session(owner_id))
+        r_revert = await client.post(f"/api/admin/shared-mutations/{audit_id}/revert")
+        assert r_revert.status_code == 200, r_revert.text
+        assert r_revert.json()["ok"] is True
+        assert r_revert.json()["offset_ms"] == -500
+        assert app_engine.pool.checkedout() == 0
+
+    assert checkedout == {
+        "check_pin": 0,
+        "get_account": 0,
+        "authorise": 0,
+        "pulsarr_find_user": 0,
+        "omnisub_shift_timing": 0,
+    }
+
+    with open_session() as s:
+        claimed = s.exec(select(User).where(User.plex_uuid == "claim-uuid-1")).first()
+        assert claimed is not None and claimed.pulsarr_user_id == "p-claim-77"
+        reverted = s.get(SharedMutationAudit, audit_id)
+        assert reverted is not None and reverted.reverted_at is not None
+        assert reverted.reverted_by_user_id == owner_id
+
+
+@pytest.mark.asyncio
+async def test_twenty_concurrent_requests_to_migrated_routes_do_not_exhaust_sqlite_pool(
+    viewer, db, monkeypatch
+):
+    """20 simultaneous requests to migrated routes awaiting 500ms upstreams must not exhaust the 15-slot pool."""
+    from app.integrations.plex_discover import plex_discover
+    from app.security import encrypt_token
+
+    viewer.plex_token_encrypted = encrypt_token("conc-plex-tok")
+    viewer.pulsarr_user_id = "p-conc-1"
+    db.add(viewer)
+    db.commit()
+    viewer_id = viewer.id
+    db.close()
+    assert app_engine.pool.checkedout() == 0
+
+    monkeypatch.setattr(tautulli, "base_url", None)
+    monkeypatch.setattr(discord, "webhook_url", "https://discord.example/webhook")
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.local")
+    monkeypatch.setattr(pulsarr, "api_key", "secret")
+
+    concurrency = 20
+
+    # 1. 20 concurrent POST /api/chat/escalate
+    esc_entered = 0
+    esc_all_entered = asyncio.Event()
+    esc_checkedout: list[int] = []
+
+    async def slow_discord(**kwargs):
+        nonlocal esc_entered
+        esc_entered += 1
+        if esc_entered == concurrency:
+            esc_all_entered.set()
+        await asyncio.wait_for(esc_all_entered.wait(), timeout=3.0)
+        esc_checkedout.append(app_engine.pool.checkedout())
+        await asyncio.sleep(0.5)
+
+    async def noop_notify_admins(**kwargs):
+        return 0
+
+    monkeypatch.setattr(discord, "send_escalation", slow_discord)
+    monkeypatch.setattr(push_module, "notify_admins", noop_notify_admins)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://testserver",
+        cookies={COOKIE_NAME: issue_session(viewer_id)},
+    ) as client:
+        t0 = time.perf_counter()
+        esc_responses = await asyncio.gather(
+            *(
+                client.post("/api/chat/escalate", json={"summary": f"Issue #{i}"})
+                for i in range(concurrency)
+            )
+        )
+        esc_elapsed = time.perf_counter() - t0
+
+    assert len(esc_responses) == concurrency
+    assert all(r.status_code == 200 for r in esc_responses)
+    assert esc_checkedout == [0] * concurrency
+    assert esc_elapsed < 2.5, f"20 concurrent /api/chat/escalate took {esc_elapsed:.2f}s"
+    assert app_engine.pool.checkedout() == 0
+
+    # 2. 20 concurrent POST /api/requests/watchlist/remove
+    wl_entered = 0
+    wl_all_entered = asyncio.Event()
+    wl_checkedout: list[int] = []
+
+    async def slow_remove_wl(rk: str, tok: str):
+        nonlocal wl_entered
+        wl_entered += 1
+        if wl_entered == concurrency:
+            wl_all_entered.set()
+        await asyncio.wait_for(wl_all_entered.wait(), timeout=3.0)
+        wl_checkedout.append(app_engine.pool.checkedout())
+        await asyncio.sleep(0.5)
+
+    async def fast_quota(pid: str):
+        return {"movies": {"remaining": 5, "limit": 10}}
+
+    monkeypatch.setattr(plex_discover, "remove_from_watchlist", slow_remove_wl)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", fast_quota)
+
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://testserver",
+        cookies={COOKIE_NAME: issue_session(viewer_id)},
+    ) as client:
+        t1 = time.perf_counter()
+        wl_responses = await asyncio.gather(
+            *(
+                client.post(
+                    "/api/requests/watchlist/remove",
+                    json={"rating_key": f"rk-conc-{i}", "title": f"Movie {i}"},
+                )
+                for i in range(concurrency)
+            )
+        )
+        wl_elapsed = time.perf_counter() - t1
+
+    assert len(wl_responses) == concurrency
+    assert all(r.status_code == 200 for r in wl_responses)
+    assert wl_checkedout == [0] * concurrency
+    assert wl_elapsed < 2.5, f"20 concurrent /api/requests/watchlist/remove took {wl_elapsed:.2f}s"
+    assert app_engine.pool.checkedout() == 0
+

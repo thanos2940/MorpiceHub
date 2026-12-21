@@ -35,7 +35,7 @@ import {
   TvIcon,
 } from "../components/Icons";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
-import { BrandMark } from "../components/Layout";
+import { BrandMark, useReportIssue } from "../components/Layout";
 import { BarButton, NavBar } from "../components/NavBar";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { Toast, type ToastData } from "../components/Toast";
@@ -53,6 +53,7 @@ import type {
   LocalizedGuideContent,
 } from "../data/guidesTypes";
 import { useTabReselect } from "../hooks/useTabReselect";
+import { scrollElementIntoView } from "../utils/scroll";
 
 // DeviceFrame and the 29 PlexMockups scenes are only rendered inside an active
 // guide walkthrough. Defer them off the Step 1 / Step 2 wizard initial chunk
@@ -559,6 +560,7 @@ function InteractiveGuideViewer({
   const [showCelebration, setShowCelebration] = useState(false);
 
   // Copy-link feedback state
+  const { openReportIssue } = useReportIssue();
   const [copied, setCopied] = useState(false);
   const [toast, setToast] = useState<ToastData | null>(null);
   const copyTimerRef = useRef<number | null>(null);
@@ -615,14 +617,7 @@ function InteractiveGuideViewer({
   // Reset celebration when switching platforms and scroll the active device pill into view
   useEffect(() => {
     setShowCelebration(false);
-    const activePill = platformButtonRefs.current[platformId];
-    if (!activePill || typeof activePill.scrollIntoView !== "function") return;
-    const prefersReducedMotion =
-      typeof window !== "undefined" &&
-      typeof window.matchMedia === "function" &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    activePill.scrollIntoView({
-      behavior: prefersReducedMotion ? "auto" : "smooth",
+    scrollElementIntoView(platformButtonRefs.current[platformId], {
       inline: "center",
       block: "nearest",
     });
@@ -1044,15 +1039,17 @@ function InteractiveGuideViewer({
                 <span className="min-w-0 flex-1 text-body text-label">{t("guides.askAboutStep")}</span>
                 <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
               </Link>
-              <Link
-                to="/"
-                state={{
-                  escalate: t("guides.escalateSummary", {
-                    guide: guide.title[lang],
-                    device: activePlatformIndex.name[lang],
-                  }),
-                }}
-                className="row row-press"
+              <button
+                type="button"
+                onClick={() =>
+                  openReportIssue({
+                    initialSummary: t("guides.escalateSummary", {
+                      guide: guide.title[lang],
+                      device: activePlatformIndex.name[lang],
+                    }),
+                  })
+                }
+                className="row row-press w-full text-left"
               >
                 <span className="icon-tile tile-violet">
                   {discordConfigured ? (
@@ -1065,7 +1062,7 @@ function InteractiveGuideViewer({
                   {t("guides.notifyOwner", { owner })}
                 </span>
                 <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
-              </Link>
+              </button>
             </div>
           </section>
         ) : (

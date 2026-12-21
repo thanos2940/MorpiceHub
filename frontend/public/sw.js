@@ -7,7 +7,7 @@
 // that is not this one, so a bump is what actually evicts a stale offline
 // shell — with a constant name the cleanup loop below could never match
 // anything and old entries lived forever.
-const CACHE_NAME = "morpicehub-pwa-v11";
+const CACHE_NAME = "morpicehub-pwa-v12";
 const SCOPE_PATH = new URL(self.registration.scope).pathname.replace(/\/$/, "");
 const RELOAD_ASSETS = [
   `${SCOPE_PATH}/`,
@@ -76,14 +76,27 @@ self.addEventListener("install", (event) => {
   self.skipWaiting();
 });
 
-// Activate: clean up outdated caches
+// Activate: clean up outdated caches and enable navigation preload
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches.keys().then((keys) => {
-      return Promise.all(
+    (async () => {
+      const keys = await caches.keys();
+      await Promise.all(
         keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))
       );
-    }).then(() => self.clients.claim())
+      if (
+        self.registration &&
+        self.registration.navigationPreload &&
+        typeof self.registration.navigationPreload.enable === "function"
+      ) {
+        try {
+          await self.registration.navigationPreload.enable();
+        } catch (err) {
+          console.warn("[SW] Could not enable navigation preload", err);
+        }
+      }
+      await self.clients.claim();
+    })()
   );
 });
 
@@ -92,44 +105,45 @@ self.addEventListener("fetch", (event) => {
   const { request } = event;
   const url = new URL(request.url);
 
-  // Skip non-GET requests or non-HTTP protocols
-  if (request.method !== "GET" || !url.protocol.startsWith("http")) {
+  // Skip non-GET requests, non-HTTP protocols, or cross-origin requests
+  // (e.g. TMDB posters, Plex avatars, external fonts) so the native browser HTTP cache handles them directly.
+  if (
+    request.method !== "GET" ||
+    !url.protocol.startsWith("http") ||
+    url.origin !== self.location.origin
+  ) {
     return;
   }
 
-  // 1. API calls & SSE streams: Network-only
+  // 1. API calls & SSE streams: Bypass SW so native browser fetch handles them directly
   if (
     url.pathname.includes("/api/") ||
     url.pathname.endsWith("/api") ||
     url.pathname === `${SCOPE_PATH}/api`
   ) {
-    event.respondWith(
-      fetch(request).catch(() => {
-        return new Response(
-          JSON.stringify({ error: "offline", detail: "Network unavailable" }),
-          { status: 503, headers: { "Content-Type": "application/json" } }
-        );
-      })
-    );
     return;
   }
 
-  // 2. Navigation requests (SPA page loads): Network-first with /index.html fallback
+  // 2. Navigation requests (SPA page loads): Preload / network-first with /index.html fallback
   if (request.mode === "navigate") {
     event.respondWith(
-      fetch(request)
-        .then((response) => {
-          if (response.ok) {
+      (async () => {
+        try {
+          const preloadResponse = event.preloadResponse ? await event.preloadResponse : null;
+          const response = preloadResponse || (await fetch(request));
+          if (response && response.ok) {
             const contentType = response.headers.get("content-type") || "";
             // Only cache valid HTML pages under navigation requests
             if (contentType.includes("text/html")) {
               const clone = response.clone();
-              caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
+              caches
+                .open(CACHE_NAME)
+                .then((cache) => cache.put(request, clone))
+                .catch(() => {});
             }
           }
           return response;
-        })
-        .catch(async () => {
+        } catch {
           const cached = await caches.match(request, { ignoreSearch: true });
           if (cached) return cached;
           const fallback =
@@ -145,17 +159,17 @@ self.addEventListener("fetch", (event) => {
               headers: { "Content-Type": "text/plain; charset=utf-8" },
             },
           );
-        })
+        }
+      })()
     );
     return;
   }
 
-  // 3. Static assets (Vite /assets/ bundle, icons, fonts, images): Cache-first with network fallback
+  // 3. Static assets (same-origin Vite /assets/ bundle, icons, fonts, images): Cache-first with network fallback
   const isStaticAsset =
     url.pathname.includes("/assets/") ||
     url.pathname.includes("/icons/") ||
-    /\.(?:js|css|png|jpg|jpeg|svg|webp|woff2?|ico)$/i.test(url.pathname) ||
-    url.hostname === "fonts.gstatic.com";
+    /\.(?:js|css|png|jpg|jpeg|svg|webp|woff2?|ico)$/i.test(url.pathname);
 
   const isExcludedFromCacheFirst =
     url.pathname.endsWith("/sw.js") ||
@@ -183,7 +197,7 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // 4. Default: Stale-while-revalidate with offline resilience (manifests, fonts CSS, etc.)
+  // 4. Default: Stale-while-revalidate with offline resilience (manifests, etc.)
   event.respondWith(
     caches.match(request, { ignoreSearch: true }).then((cached) => {
       const fetchPromise = fetch(request)

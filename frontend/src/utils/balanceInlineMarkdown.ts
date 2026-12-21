@@ -1,11 +1,11 @@
 /**
  * Balances unclosed inline Markdown constructs in an actively streaming tail
- * slice so `marked` creates the final inline elements on the first revealed
+ * slice so the Markdown lexer creates the final inline elements on the first revealed
  * word instead of flashing raw delimiters and remounting `.chat-word` spans.
  *
  * Runs in a single O(n) pass over the slice and is only intended for the
  * mutable tail block while `streaming` is true. Completed messages always pass
- * raw text directly to `marked`.
+ * raw text directly to the Markdown lexer.
  */
 
 interface DelimEntry {

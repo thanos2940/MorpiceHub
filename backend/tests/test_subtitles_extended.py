@@ -273,14 +273,14 @@ async def test_poll_once_notifies_on_completion_and_failure_without_duplicates(
     assert kinds == {"Arrival": "completed", "Dune": "failed"}
     assert subtitles.unseen_count(db, viewer) == 2
 
-    # Second poll: neither is active, and even if refresh() is called directly, notified_at prevents duplicate push
+    # Second poll: neither is active, and even if refresh_many() is called directly, notified_at prevents duplicate push
     checked2 = await subtitles.poll_once()
     assert checked2 == 0
     db.refresh(r_fail)
     r_fail.status = "translating"
     db.add(r_fail)
     db.commit()
-    await subtitles.refresh(db, r_fail)
+    await subtitles.refresh_many(db, [r_fail])
     assert len(pushes) == 2  # still 2, no duplicate!
 
 

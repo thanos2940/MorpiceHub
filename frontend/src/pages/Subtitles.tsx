@@ -3,20 +3,22 @@ import {
   memo,
   useCallback,
   useEffect,
-  useId,
   useImperativeHandle,
   useMemo,
   useRef,
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 
 import {
   api,
   ApiError,
   isAbortError,
+  NetworkError,
   peekApiCache,
+  RequestTimeoutError,
   subscribeApiCache,
   type SubtitleCandidate,
   type SubtitleEpisode,
@@ -44,6 +46,7 @@ import {
 import { AnimatedProgress, StaggerItem } from "../components/Motion";
 import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
+import { useReportIssue } from "../components/Layout";
 import { BarButton, NavBar } from "../components/NavBar";
 import { NotifyPrompt } from "../components/Notifications";
 import { Poster } from "../components/Poster";
@@ -55,9 +58,10 @@ import {
 import { PullToRefresh } from "../components/PullToRefresh";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { ConfirmSheet, Sheet } from "../components/Sheet";
-import { Toast, type ToastData } from "../components/Toast";
+import { Toast, type ToastData, type ToastDiagnostic } from "../components/Toast";
 import { usePolling } from "../hooks/usePolling";
 import { useTabReselect } from "../hooks/useTabReselect";
+import { useTransitionFocus } from "../hooks/useTransitionFocus";
 import { scrollElementIntoView } from "../utils/scroll";
 
 // A request in flight moves every few minutes per episode; nothing moving
@@ -107,13 +111,80 @@ function redoable(e: SubtitleEpisode): boolean {
   return e.state === "available" && e.retranslatable !== false;
 }
 
-/** The hub answers refusals as `{ detail: { code, message } }` with a localised message. */
-function refusalMessage(err: unknown, fallback: string): string {
-  if (err instanceof ApiError && err.detail && typeof err.detail === "object") {
-    const message = (err.detail as { message?: unknown }).message;
-    if (typeof message === "string" && message) return message;
+export interface ResolvedSubtitleError {
+  message: string;
+  diagnostic?: ToastDiagnostic;
+}
+
+/**
+ * Resolve typed timeout, network, Omnisub refusal (`{ detail: { code, message } }`),
+ * and structured `ApiError.errorCode` failures into a localized user-facing message
+ * plus optional admin diagnostic metadata. Never surfaces raw English `ApiError.detail`
+ * strings when `errorCode` is absent or unknown.
+ */
+export function resolveSubtitleError(
+  err: unknown,
+  t: TFunction,
+  fallback: string,
+): ResolvedSubtitleError {
+  if (err instanceof RequestTimeoutError) {
+    const message = t("common.requestTimeout");
+    return {
+      message,
+      diagnostic: { detail: message },
+    };
   }
-  return fallback;
+  if (err instanceof NetworkError) {
+    const message = t("common.offlineBanner");
+    return {
+      message,
+      diagnostic: { detail: message },
+    };
+  }
+  if (err instanceof ApiError) {
+    if (err.detail && typeof err.detail === "object") {
+      const detailObj = err.detail as { code?: unknown; message?: unknown };
+      const message =
+        typeof detailObj.message === "string" && detailObj.message.trim()
+          ? detailObj.message
+          : undefined;
+      const code =
+        err.errorCode?.trim() ||
+        (typeof detailObj.code === "string" && detailObj.code.trim()
+          ? detailObj.code.trim()
+          : undefined);
+      if (message) {
+        return {
+          message,
+          diagnostic: { code: code ?? err.status },
+        };
+      }
+    }
+    const errorCode = err.errorCode?.trim() || undefined;
+    if (errorCode) {
+      return {
+        message: t(`subtitles.errors.${errorCode}`, { defaultValue: fallback }),
+        diagnostic: { code: errorCode },
+      };
+    }
+    return {
+      message: fallback,
+      diagnostic: { code: err.status },
+    };
+  }
+  return {
+    message: fallback,
+    diagnostic: undefined,
+  };
+}
+
+/** Localized primary message only (see `resolveSubtitleError` for the diagnostic split). */
+export function resolveSubtitleErrorMessage(
+  err: unknown,
+  t: TFunction,
+  fallback: string,
+): string {
+  return resolveSubtitleError(err, t, fallback).message;
 }
 
 const clockTimeFormatters = new Map<string, Intl.DateTimeFormat>();
@@ -187,14 +258,14 @@ export default function SubtitlesPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { user } = useAuth();
+  const { user, sessionExpired } = useAuth();
   const isAdmin = user?.role === "admin";
   const { owner_name: owner, discord_configured: discordConfigured } = useAppConfig();
 
   const [mine, setMine] = useState<MySubtitles | null>(
     () => peekApiCache<MySubtitles>("/subtitles/me") ?? null,
   );
-  const [mineError, setMineError] = useState(false);
+  const [mineError, setMineError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [requestFilter, setRequestFilter] = useState<RequestFilter>("all");
   const [retryingId, setRetryingId] = useState<number | null>(null);
@@ -202,7 +273,7 @@ export default function SubtitlesPage() {
   const [hasQuery, setHasQuery] = useState(false);
   const [committedQuery, setCommittedQuery] = useState("");
   const [searching, setSearching] = useState(false);
-  const [searchError, setSearchError] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [searchNonce, setSearchNonce] = useState(0);
   const [hasSearched, setHasSearched] = useState(false);
   const [candidates, setCandidates] = useState<SubtitleCandidate[]>([]);
@@ -227,8 +298,7 @@ export default function SubtitlesPage() {
   const [cancelTarget, setCancelTarget] = useState<SubtitleRequestItem | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
-
-  const [discordTarget, setDiscordTarget] = useState<SubtitleRequestItem | null>(null);
+  const { openReportIssue } = useReportIssue();
 
   const searchSeqRef = useRef(0);
   const lookupSeqRef = useRef(0);
@@ -238,6 +308,10 @@ export default function SubtitlesPage() {
   const skipNextDebounceRef = useRef<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<SubtitleSearchInputHandle>(null);
+  const backButtonRef = useRef<HTMLButtonElement>(null);
+  const candidateButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const lastSelectedKeyRef = useRef<string | null>(null);
+  const { captureTrigger, scheduleFocus } = useTransitionFocus();
   const selectedRef = useRef<SubtitleCandidate | null>(selected);
   selectedRef.current = selected;
 
@@ -251,7 +325,7 @@ export default function SubtitlesPage() {
       }
       lastMineRef.current = data;
       setMine(data);
-      setMineError(false);
+      setMineError(null);
     });
     const unsubRecent = subscribeApiCache<{ items: SubtitleCandidate[] }>(
       "/subtitles/recent",
@@ -276,13 +350,13 @@ export default function SubtitlesPage() {
       if (signal?.aborted || lastMineRef.current === res) return;
       lastMineRef.current = res;
       setMine(res);
-      setMineError(false);
+      setMineError(null);
     } catch (err) {
       if (isAbortError(err)) return;
       lastMineRef.current = null;
-      setMineError(true);
+      setMineError(resolveSubtitleErrorMessage(err, t, t("subtitles.loadFailed")));
     }
-  }, []);
+  }, [t]);
   const allRequests = useMemo(() => mine?.requests ?? [], [mine]);
   const { countInProgress, countCompleted, countFailed } = useMemo(() => {
     let inProgress = 0;
@@ -297,7 +371,12 @@ export default function SubtitlesPage() {
   }, [allRequests]);
 
   const hasActive = countInProgress > 0;
-  usePolling(fetchMine, { activeMs: ACTIVE_POLL_MS, idleMs: IDLE_POLL_MS, isActive: hasActive });
+  usePolling(fetchMine, {
+    activeMs: ACTIVE_POLL_MS,
+    idleMs: IDLE_POLL_MS,
+    isActive: hasActive,
+    enabled: !sessionExpired,
+  });
 
   const handleManualRefresh = async () => {
     if (refreshing) return;
@@ -340,7 +419,7 @@ export default function SubtitlesPage() {
     setHasQuery(true);
     setCommittedQuery(titleParam);
     setSelected(null);
-    setSearchError(false);
+    setSearchError(null);
     setSearching(true);
     searchAbortRef.current?.abort();
     const controller = new AbortController();
@@ -351,6 +430,7 @@ export default function SubtitlesPage() {
       .searchSubtitleTitles(titleParam, controller.signal)
       .then((res) => {
         if (seq !== searchSeqRef.current || controller.signal.aborted) return;
+        setSearchError(null);
         setCandidates(res.candidates);
         setHasSearched(true);
         const match = pickBestSubtitleCandidate(
@@ -366,7 +446,7 @@ export default function SubtitlesPage() {
       .catch((err) => {
         if (isAbortError(err) || seq !== searchSeqRef.current) return;
         setCandidates([]);
-        setSearchError(true);
+        setSearchError(resolveSubtitleErrorMessage(err, t, t("subtitles.searchFailed")));
         setHasSearched(true);
       })
       .finally(() => {
@@ -382,7 +462,7 @@ export default function SubtitlesPage() {
         searchAbortRef.current = null;
       }
     };
-  }, [searchParams, location.key, choose, setSearchParams]);
+  }, [searchParams, location.key, choose, setSearchParams, t]);
 
   useEffect(() => {
     if (!configured) return;
@@ -413,7 +493,7 @@ export default function SubtitlesPage() {
       searchSeqRef.current++;
       setCandidates([]);
       setHasSearched(false);
-      setSearchError(false);
+      setSearchError(null);
       setSearching(false);
       return;
     }
@@ -426,17 +506,18 @@ export default function SubtitlesPage() {
     searchAbortRef.current = controller;
     const seq = ++searchSeqRef.current;
     setSearching(true);
-    setSearchError(false);
+    setSearchError(null);
     void api
       .searchSubtitleTitles(trimmed, controller.signal)
       .then((res) => {
         if (seq !== searchSeqRef.current || controller.signal.aborted) return;
+        setSearchError(null);
         setCandidates(res.candidates);
       })
       .catch((err) => {
         if (isAbortError(err) || seq !== searchSeqRef.current) return;
         setCandidates([]);
-        setSearchError(true);
+        setSearchError(resolveSubtitleErrorMessage(err, t, t("subtitles.searchFailed")));
       })
       .finally(() => {
         if (searchAbortRef.current === controller) {
@@ -453,7 +534,7 @@ export default function SubtitlesPage() {
         searchAbortRef.current = null;
       }
     };
-  }, [committedQuery, configured, searchNonce]);
+  }, [committedQuery, configured, searchNonce, t]);
 
   const isShow = selected?.media_type === "show";
   const isWhole = isShow && scope === "all";
@@ -486,7 +567,7 @@ export default function SubtitlesPage() {
       })
       .catch((err) => {
         if (isAbortError(err) || seq !== lookupSeqRef.current) return;
-        setLookupError(refusalMessage(err, t("subtitles.lookupFailed")));
+        setLookupError(resolveSubtitleErrorMessage(err, t, t("subtitles.lookupFailed")));
       })
       .finally(() => {
         if (lookupAbortRef.current === controller) {
@@ -562,20 +643,34 @@ export default function SubtitlesPage() {
 
   const chooseFromUi = useCallback(
     (candidate: SubtitleCandidate) => {
+      captureTrigger();
+      lastSelectedKeyRef.current = candidate.key;
       choose(candidate);
+      scheduleFocus(backButtonRef);
     },
-    [choose],
+    [captureTrigger, choose, scheduleFocus],
   );
 
   const closeSelection = () => {
     lookupAbortRef.current?.abort();
     lookupAbortRef.current = null;
     lookupSeqRef.current++;
+    const wasSelected = selectedRef.current !== null;
+    const lastKey = lastSelectedKeyRef.current;
+    if (wasSelected) {
+      captureTrigger();
+    }
     setSelected(null);
     setLookup(null);
     setLookupError(null);
     setLookupLoading(false);
     setRedo(false);
+    if (wasSelected) {
+      scheduleFocus([
+        () => (lastKey ? candidateButtonRefs.current.get(lastKey) ?? null : null),
+        searchInputRef,
+      ]);
+    }
   };
   const closeSelectionRef = useRef(closeSelection);
   closeSelectionRef.current = closeSelection;
@@ -657,11 +752,13 @@ export default function SubtitlesPage() {
       setLookupNonce((n) => n + 1);
       void fetchMine();
     } catch (err) {
+      const resolved = resolveSubtitleError(err, t, t("common.error"));
       setToast({
         id: `sub-${Date.now()}`,
         type: "error",
         title: t("subtitles.failedToast"),
-        message: refusalMessage(err, t("common.error")),
+        message: resolved.message,
+        diagnostic: resolved.diagnostic,
       });
     } finally {
       setSubmitting(false);
@@ -684,31 +781,35 @@ export default function SubtitlesPage() {
       setLookupNonce((n) => n + 1);
       void fetchMine();
     } catch (err) {
-      setCancelError(refusalMessage(err, t("subtitles.cancelFailedToast")));
+      setCancelError(resolveSubtitleErrorMessage(err, t, t("subtitles.cancelFailedToast")));
     } finally {
       setCancelling(false);
     }
   };
 
-  const openDiscordModal = useCallback((req: SubtitleRequestItem) => {
-    setDiscordTarget(req);
-  }, []);
-
-  const handleCloseDiscord = useCallback(() => {
-    setDiscordTarget(null);
-  }, []);
-
-  const handleDiscordSuccess = useCallback(
-    (message: string) => {
-      setToast({
-        id: `sub-discord-${Date.now()}`,
-        type: "success",
-        title: t("subtitles.discordSentTitle"),
-        message,
+  const openDiscordModal = useCallback(
+    (req: SubtitleRequestItem) => {
+      openReportIssue({
+        initialSummary: "",
+        description: t("subtitles.discordSubtitle", { title: req.title, owner }),
+        placeholder: t("subtitles.discordPlaceholder"),
+        successToastTitle: t("subtitles.discordSentTitle"),
+        context: {
+          title: req.title,
+          badge: <StateBadge state={req.status} group="status" />,
+          error: req.error,
+        },
+        onSubmit: async (summary) => {
+          const res = await api.escalateSubtitleRequest(req.id, summary);
+          return {
+            ok: res.ok,
+            message: res.message,
+            conversation_id: null,
+          };
+        },
       });
-      setDiscordTarget(null);
     },
-    [t],
+    [openReportIssue, owner, t],
   );
 
   const askAi = useCallback(
@@ -782,11 +883,13 @@ export default function SubtitlesPage() {
         setLookupNonce((n) => n + 1);
         void fetchMine();
       } catch (err) {
+        const resolved = resolveSubtitleError(err, t, t("subtitles.lookupFailed"));
         setToast({
           id: `sub-retry-err-${Date.now()}-${req.id}`,
           type: "error",
           title: t("subtitles.failedToast"),
-          message: refusalMessage(err, t("subtitles.lookupFailed")),
+          message: resolved.message,
+          diagnostic: resolved.diagnostic,
         });
       } finally {
         setRetryingId(null);
@@ -860,6 +963,7 @@ export default function SubtitlesPage() {
         title={selected ? selected.title : t("subtitles.title")}
         large={!selected}
         back={selected ? { label: t("subtitles.back"), onClick: closeSelection } : undefined}
+        backButtonRef={backButtonRef}
         trailing={
           <BarButton label={t("requests.refresh")} onClick={() => void handleManualRefresh()}>
             <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
@@ -908,6 +1012,10 @@ export default function SubtitlesPage() {
                 {candidates.map((c) => (
                   <li key={c.key}>
                     <button
+                      ref={(el) => {
+                        if (el) candidateButtonRefs.current.set(c.key, el);
+                        else candidateButtonRefs.current.delete(c.key);
+                      }}
                       type="button"
                       onClick={() => chooseFromUi(c)}
                       className="row row-press gap-3.5 py-3"
@@ -933,7 +1041,7 @@ export default function SubtitlesPage() {
                 <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
                   <AlertIcon className="h-6 w-6" />
                 </span>
-                <p className="mt-3 text-body font-semibold text-label">{t("subtitles.searchFailed")}</p>
+                <p className="mt-3 text-body font-semibold text-label">{searchError}</p>
                 <button
                   type="button"
                   onClick={() => {
@@ -1044,7 +1152,7 @@ export default function SubtitlesPage() {
                   {isWhole ? (
                     <>
                       {workSeasons.length > 1 && (
-                        <div className="mb-2 flex items-center justify-between gap-2">
+                        <div className="mb-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-3">
                           <button
                             type="button"
                             onClick={() => setPickedSeasons(new Set(workSeasons.map((s) => s.season)))}
@@ -1084,7 +1192,7 @@ export default function SubtitlesPage() {
                   ) : (
                     <>
                       {isShow && pickable.length > 1 && (
-                        <div className="mb-2 flex items-center justify-between gap-2">
+                        <div className="mb-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-3">
                           <button
                             type="button"
                             onClick={() =>
@@ -1168,6 +1276,10 @@ export default function SubtitlesPage() {
               {recentItems.map((item) => (
                 <li key={item.key}>
                   <button
+                    ref={(el) => {
+                      if (el) candidateButtonRefs.current.set(item.key, el);
+                      else candidateButtonRefs.current.delete(item.key);
+                    }}
                     type="button"
                     onClick={() => chooseFromUi(item)}
                     className="row row-press gap-3.5 py-2.5"
@@ -1229,7 +1341,7 @@ export default function SubtitlesPage() {
 
           {mine !== null && mineError && (
             <InlineErrorBanner
-              message={t("subtitles.loadFailed")}
+              message={mineError}
               onRetry={() => void fetchMine()}
               className="mb-4"
             />
@@ -1272,7 +1384,11 @@ export default function SubtitlesPage() {
                 tone="amber"
                 icon={<AlertIcon className="h-7 w-7" />}
                 title={t("subtitles.loadFailed")}
-                blurb={t("subtitles.loadFailedBlurb")}
+                blurb={
+                  mineError === t("subtitles.loadFailed")
+                    ? t("subtitles.loadFailedBlurb")
+                    : mineError
+                }
                 action={
                   <button
                     type="button"
@@ -1394,21 +1510,13 @@ export default function SubtitlesPage() {
         error={cancelError}
       />
 
-      <DiscordEscalationSheet
-        target={discordTarget}
-        discordConfigured={discordConfigured}
-        owner={owner}
-        onClose={handleCloseDiscord}
-        onSuccess={handleDiscordSuccess}
-      />
-
-      <Toast toast={toast} onClose={() => setToast(null)} />
+      <Toast toast={toast} showDiagnostics={isAdmin} onClose={() => setToast(null)} />
     </div>
   );
 }
 
 type SubtitleSearchInputHandle = {
-  focus: () => void;
+  focus: (options?: FocusOptions) => void;
   focusAndScroll: () => void;
   setValue: (next: string) => void;
 };
@@ -1436,8 +1544,8 @@ const SubtitleSearchInput = memo(
     useImperativeHandle(
       ref,
       () => ({
-        focus: () => {
-          inputRef.current?.focus();
+        focus: (options?: FocusOptions) => {
+          inputRef.current?.focus(options);
         },
         focusAndScroll: () => {
           inputRef.current?.focus();
@@ -1529,145 +1637,6 @@ const SubtitleSearchInput = memo(
     );
   }),
 );
-
-const DiscordEscalationSheet = memo(function DiscordEscalationSheet({
-  target,
-  discordConfigured,
-  owner,
-  onClose,
-  onSuccess,
-}: {
-  target: SubtitleRequestItem | null;
-  discordConfigured: boolean;
-  owner: string;
-  onClose: () => void;
-  onSuccess: (message: string) => void;
-}) {
-  const { t } = useTranslation();
-  const [discordMessage, setDiscordMessage] = useState("");
-  const discordMessageId = useId();
-  const [discordSending, setDiscordSending] = useState(false);
-  const [discordError, setDiscordError] = useState<string | null>(null);
-
-  useEffect(() => {
-    setDiscordMessage("");
-    setDiscordError(null);
-  }, [target]);
-
-  const handleClose = useCallback(() => {
-    if (!discordSending) {
-      setDiscordError(null);
-      onClose();
-    }
-  }, [discordSending, onClose]);
-
-  const sendDiscordMessage = async () => {
-    if (!target) return;
-    const trimmed = discordMessage.trim();
-    if (!trimmed) {
-      setDiscordError(t("subtitles.discordMessageRequired"));
-      return;
-    }
-    setDiscordSending(true);
-    setDiscordError(null);
-    try {
-      const res = await api.escalateSubtitleRequest(target.id, trimmed);
-      setDiscordMessage("");
-      onSuccess(res.message);
-    } catch (err) {
-      setDiscordError(refusalMessage(err, t("subtitles.discordFailedToast")));
-    } finally {
-      setDiscordSending(false);
-    }
-  };
-
-  return (
-    <Sheet
-      open={target !== null}
-      onClose={handleClose}
-      title={
-        discordConfigured
-          ? t("subtitles.discordTitle")
-          : t("subtitles.reportTitle", { owner })
-      }
-      footer={
-        <div className="flex flex-col gap-2 sm:flex-row-reverse">
-          <button
-            type="button"
-            disabled={discordSending || !discordMessage.trim()}
-            onClick={() => void sendDiscordMessage()}
-            className="btn btn-lg btn-filled w-full sm:w-auto"
-          >
-            {discordSending ? (
-              <>
-                <Spinner className="h-[18px] w-[18px]" />
-                <span>{t("subtitles.discordSending")}</span>
-              </>
-            ) : discordConfigured ? (
-              <>
-                <DiscordIcon className="h-[18px] w-[18px]" />
-                <span>{t("subtitles.discordSend")}</span>
-              </>
-            ) : (
-              <>
-                <SendIcon className="h-[18px] w-[18px]" />
-                <span>{t("subtitles.reportSend")}</span>
-              </>
-            )}
-          </button>
-          <button
-            type="button"
-            disabled={discordSending}
-            onClick={handleClose}
-            className="btn btn-lg btn-gray w-full sm:w-auto"
-          >
-            {t("common.close")}
-          </button>
-        </div>
-      }
-    >
-      {target && (
-        <div className="space-y-4">
-          <p className="text-subhead text-label-2">
-            {t("subtitles.discordSubtitle", { title: target.title, owner })}
-          </p>
-          <div className="rounded-[12px] bg-fill px-3.5 py-2.5 text-footnote text-label-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-semibold text-label">{target.title}</span>
-              <StateBadge state={target.status} group="status" />
-            </div>
-            {target.error && (
-              <p className="mt-1.5 text-danger">{target.error}</p>
-            )}
-          </div>
-          <div className="space-y-1.5">
-            <label
-              htmlFor={discordMessageId}
-              className="block text-footnote font-medium text-label-2"
-            >
-              {t("subtitles.discordMessageLabel")}
-            </label>
-            <textarea
-              id={discordMessageId}
-              value={discordMessage}
-              onChange={(e) => setDiscordMessage(e.target.value)}
-              placeholder={t("subtitles.discordPlaceholder")}
-              maxLength={2000}
-              rows={4}
-              className="w-full resize-none rounded-[14px] bg-fill px-3.5 py-3 text-body text-label placeholder:text-label-3 ring-1 ring-inset ring-control-border focus:outline-none focus:ring-2 focus:ring-focus-ring"
-            />
-          </div>
-          {discordError && (
-            <div role="alert" className="flex items-start gap-2.5 rounded-[14px] bg-danger/[0.1] px-3.5 py-3 text-subhead text-label">
-              <AlertIcon className="mt-0.5 h-[18px] w-[18px] shrink-0 text-danger" />
-              <span>{discordError}</span>
-            </div>
-          )}
-        </div>
-      )}
-    </Sheet>
-  );
-});
 
 const SeasonRow = memo(function SeasonRow({
   season,

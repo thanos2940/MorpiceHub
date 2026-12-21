@@ -216,15 +216,18 @@ test("SwipeRow hides idle reveal button and .group-list divider paints above opa
 
 test("Admin.tsx guards reject, blocklist_and_research, and revert_mutation with ConfirmSheet and styles Blocklist as destructive", () => {
   const adminSrc = readSrc("pages/Admin.tsx");
+  const approvalsSrc = readSrc("pages/admin/ApprovalsTab.tsx");
+  const downloadsSrc = readSrc("pages/admin/DownloadsTab.tsx");
+  const mutationsSrc = readSrc("pages/admin/MutationsTab.tsx");
 
-  assert.match(adminSrc, /import \{ ConfirmSheet \} from "\.\.\/components\/Sheet"/);
+  assert.match(adminSrc, /import \{ ConfirmSheet, Sheet \} from "\.\.\/components\/Sheet"/);
   assert.match(adminSrc, /<ConfirmSheet\b/);
-  assert.match(adminSrc, /setPendingConfirm\(\{ kind: "reject_approval", item, note \}\)/);
-  assert.match(adminSrc, /setPendingConfirm\(\{ kind: "blocklist_download", item, cleanTitle \}\)/);
-  assert.match(adminSrc, /setPendingConfirm\(\{ kind: "revert_mutation", item \}\)/);
+  assert.match(approvalsSrc, /onRequestConfirm\(\{\s*kind: "reject_approval",\s*item,\s*note,/);
+  assert.match(downloadsSrc, /onRequestConfirm\(\{\s*kind: "blocklist_download",\s*item,\s*cleanTitle,/);
+  assert.match(mutationsSrc, /onRequestConfirm\(\{\s*kind: "revert_mutation",\s*item,/);
 
   // Blocklist & Re-search button must use btn-destructive instead of btn-filled
-  const blocklistBtn = adminSrc.match(
+  const blocklistBtn = downloadsSrc.match(
     /aria-label=\{\`\$\{t\("admin\.ops\.blocklistAndResearch"\)\} — \$\{cleanTitle\}\`\}\s+className="([^"]+)"/,
   );
   assert.ok(blocklistBtn, "Blocklist & Re-search button must exist");
@@ -288,6 +291,10 @@ test("Requests.tsx maps NetworkError and ApiError.errorCode in handleConfirmCanc
     /resolveRequestMutationError\(err,\s*t,\s*t\("requests\.failedToCancel"\)\)/,
   );
   assert.match(block, /setCancelError\(message\)/);
+  assert.match(block, /res\.partial_failure\s*\|\|\s*res\.warning/);
+  assert.match(block, /type:\s*"warning"/);
+  assert.match(block, /requests\.cancelPartialTitle/);
+  assert.match(block, /requests\.cancelPartialWarning/);
   assert.match(
     block,
     /catch\s*\(err:\s*unknown\)\s*\{[\s\S]*?err instanceof ApiError[\s\S]*?request_already_completed[\s\S]*?request_not_found[\s\S]*?void fetchMyRequests\(/,
@@ -295,6 +302,10 @@ test("Requests.tsx maps NetworkError and ApiError.errorCode in handleConfirmCanc
   );
 
   const { en, el } = await server.ssrLoadModule("./src/i18n.ts");
+  for (const key of ["cancelPartialTitle", "cancelPartialWarning"]) {
+    assert.equal(typeof en.requests[key], "string", `Missing en.requests.${key}`);
+    assert.equal(typeof el.requests[key], "string", `Missing el.requests.${key}`);
+  }
   for (const code of [
     "plex_token_missing",
     "watchlist_remove_failed",

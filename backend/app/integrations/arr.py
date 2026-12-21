@@ -26,6 +26,7 @@ from app.integrations.base import (
     TTL_QUERY,
     IntegrationError,
     ServiceClient,
+    ServiceMaintenanceError,
     async_ttl_cache,
 )
 from app.integrations.download_health import (
@@ -35,10 +36,34 @@ from app.integrations.download_health import (
     reason_severity,
     select_worst_arr_record,
 )
+from app.resilience import run_bounded_batch
 
 log = logging.getLogger(__name__)
 
 ARR_TAG_SYNC_CONCURRENCY = 5
+
+
+class _TagSyncCount(int):
+    """Integer count carrying partial-error metadata for watchdog outage tracking."""
+
+    error_count: int
+    first_error: BaseException | None
+
+    def __new__(
+        cls,
+        value: int,
+        *,
+        error_count: int = 0,
+        first_error: BaseException | None = None,
+    ) -> _TagSyncCount:
+        obj = super().__new__(cls, value)
+        obj.error_count = error_count
+        obj.first_error = first_error
+        return obj
+
+    @property
+    def had_errors(self) -> bool:
+        return self.error_count > 0
 
 
 def _progress(record: dict) -> float:
@@ -329,8 +354,14 @@ class ArrClient(ServiceClient):
 
     async def ensure_library_searchable_tags(self) -> int:
         """Ensure monitored or missing-file library items carry anime/non-anime tags."""
-        if not self.configured:
+        reason = self.unavailable_reason()
+        if reason == "not_configured":
             return 0
+        if reason == "maintenance":
+            raise ServiceMaintenanceError(self.name)
+        if reason == "circuit_breaker_open":
+            raise self._breaker_open_error(self.breaker.retry_after())
+
         cat_tags = await self.get_category_tag_ids()
         if not cat_tags:
             return 0
@@ -343,33 +374,44 @@ class ArrClient(ServiceClient):
         if not candidates:
             return 0
 
-        sem = asyncio.Semaphore(ARR_TAG_SYNC_CONCURRENCY)
-
         async def _tag_one(item: dict[str, Any]) -> int:
-            async with sem:
-                try:
-                    changed = await self.ensure_searchable_tag(
-                        item,
-                        media_type=self.media_type,
-                        update_remote=True,
-                        clear_caches=False,
-                        category_tag_ids=cat_tags,
-                    )
-                    return 1 if changed else 0
-                except Exception as exc:  # noqa: BLE001 - continue remaining items
-                    log.warning(
-                        "[%s] Failed to ensure searchable tag for %r (%s): %s",
-                        self.name,
-                        item.get("title"),
-                        item.get("id"),
-                        exc,
-                    )
-                    return 0
+            changed = await self.ensure_searchable_tag(
+                item,
+                media_type=self.media_type,
+                update_remote=True,
+                clear_caches=False,
+                category_tag_ids=cat_tags,
+            )
+            return 1 if changed else 0
 
-        results = await asyncio.gather(*(_tag_one(item) for item in candidates))
-        updated = sum(results)
+        outcome = await run_bounded_batch(
+            candidates,
+            _tag_one,
+            concurrency=ARR_TAG_SYNC_CONCURRENCY,
+        )
+        for entry in outcome.errors:
+            log.warning(
+                "[%s] Failed to ensure searchable tag for %r (%s): %s",
+                self.name,
+                entry.item.get("title"),
+                entry.item.get("id"),
+                entry.error,
+            )
+
+        updated = sum(outcome.values)
         if updated:
             self._clear_library_caches()
+        if outcome.aborted and outcome.aborted_by is not None:
+            raise outcome.aborted_by
+        if outcome.has_errors:
+            first_error = outcome.errors[0].error
+            if updated == 0 and first_error is not None:
+                raise first_error
+            return _TagSyncCount(
+                updated,
+                error_count=len(outcome.errors),
+                first_error=first_error,
+            )
         return updated
 
     async def _category_tags_for_candidate(
@@ -408,6 +450,8 @@ class ArrClient(ServiceClient):
             if hasattr(self.get_queue, "cache_clear"):
                 self.get_queue.cache_clear()
             return True
+        except IntegrationError:
+            raise
         except Exception as exc:
             log.warning("[%s] Failed to delete queue item %s: %s", self.name, queue_id, exc)
             return False
@@ -754,7 +798,7 @@ class ArrClient(ServiceClient):
 
     def _format_queue_entry(self, record: dict[str, Any], **extra: Any) -> dict[str, Any]:
         """Serialize shared queue status, progress, and health fields for a queue record."""
-        return {
+        entry: dict[str, Any] = {
             **extra,
             "status": queue_status(record),
             "progress_percent": _progress(record),
@@ -762,6 +806,10 @@ class ArrClient(ServiceClient):
             "error": record.get("errorMessage"),
             **_queue_health_fields(record, self.media_type),
         }
+        download_id = str(record.get("downloadId") or "").strip().lower()
+        if download_id:
+            entry["_download_id"] = download_id
+        return entry
 
 
 class RadarrClient(ArrClient):
@@ -843,7 +891,6 @@ class RadarrClient(ArrClient):
         term: str | None = None,
         tmdb_id: int | None = None,
         year: int | None = None,
-        username: str | None = None,
         quality_profile_id: int | None = None,
         root_folder_path: str | None = None,
         monitored: bool = True,
@@ -1142,7 +1189,6 @@ class SonarrClient(ArrClient):
         year: int | None = None,
         season: int | None = None,
         episode: int | None = None,
-        username: str | None = None,
         quality_profile_id: int | None = None,
         root_folder_path: str | None = None,
         monitored: bool = True,

@@ -515,6 +515,97 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     assert.equal(apiMod.peekApiCache("/auth/claim"), undefined);
   });
 
+  it("invalidates /status/escalations/mine, /admin/escalations, and /admin/overview on api.submitEscalation and preserves cache on failure", async () => {
+    let myEscalationsVersion = 0;
+    let adminEscalationsVersion = 0;
+    let shouldFailSubmit = true;
+
+    globalThis.fetch = async (url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      fetchCalls.push({ url, method });
+      if (url.endsWith("/status/escalations/mine") && method === "GET") {
+        myEscalationsVersion += 1;
+        return jsonResponse({
+          escalations:
+            myEscalationsVersion === 1
+              ? []
+              : [{ id: 42, summary: "Buffering on 4K", status: "open" }],
+        });
+      }
+      if (url.endsWith("/admin/escalations") && method === "GET") {
+        adminEscalationsVersion += 1;
+        return jsonResponse({
+          escalations:
+            adminEscalationsVersion === 1
+              ? []
+              : [{ id: 42, summary: "Buffering on 4K", status: "open" }],
+        });
+      }
+      if (url.endsWith("/admin/overview") && method === "GET") {
+        return jsonResponse({
+          open_escalations: adminEscalationsVersion <= 1 ? 0 : 1,
+          unresolved_escalations: adminEscalationsVersion <= 1 ? 0 : 1,
+          pending_approvals: 0,
+          stuck_downloads: 0,
+          active_streams: 0,
+          services: {},
+          disks: [],
+          arr_health: { radarr: [], sonarr: [] },
+        });
+      }
+      if (url.endsWith("/chat/escalate") && method === "POST") {
+        if (shouldFailSubmit) {
+          return jsonResponse({ detail: "Temporary failure" }, 500);
+        }
+        return jsonResponse({ ok: true, message: "Sent", conversation_id: 7 });
+      }
+      return jsonResponse({ ok: true });
+    };
+
+    // Prime all three escalation caches
+    const initialMine = await apiMod.api.myEscalations();
+    assert.equal(initialMine.escalations.length, 0);
+    await apiMod.api.escalations();
+    await apiMod.api.adminOverview();
+    assert.ok(apiMod.peekApiCache("/status/escalations/mine"));
+    assert.ok(apiMod.peekApiCache("/admin/escalations"));
+    assert.ok(apiMod.peekApiCache("/admin/overview"));
+
+    // Failed submitEscalation must leave cached views intact
+    await assert.rejects(
+      () => apiMod.api.submitEscalation("Buffering on 4K", 7),
+      apiMod.ApiError,
+    );
+    assert.ok(
+      apiMod.peekApiCache("/status/escalations/mine"),
+      "failed /chat/escalate must not invalidate /status/escalations/mine",
+    );
+    assert.ok(
+      apiMod.peekApiCache("/admin/escalations"),
+      "failed /chat/escalate must not invalidate /admin/escalations",
+    );
+    assert.ok(
+      apiMod.peekApiCache("/admin/overview"),
+      "failed /chat/escalate must not invalidate /admin/overview",
+    );
+
+    // Successful submitEscalation must immediately invalidate all cached escalation views
+    shouldFailSubmit = false;
+    const submitRes = await apiMod.api.submitEscalation("Buffering on 4K", 7);
+    assert.equal(submitRes.ok, true);
+    assert.equal(apiMod.peekApiCache("/status/escalations/mine"), undefined);
+    assert.equal(apiMod.peekApiCache("/admin/escalations"), undefined);
+    assert.equal(apiMod.peekApiCache("/admin/overview"), undefined);
+
+    // Subsequent GETs immediately fetch fresh server state instead of waiting out the 30s SLOW TTL
+    const refreshedMine = await apiMod.api.myEscalations();
+    assert.equal(refreshedMine.escalations.length, 1);
+    assert.equal(refreshedMine.escalations[0].id, 42);
+    const refreshedAdmin = await apiMod.api.escalations();
+    assert.equal(refreshedAdmin.escalations.length, 1);
+    assert.equal(refreshedAdmin.escalations[0].id, 42);
+  });
+
   it("clears all cached GET responses on logout and on 401 responses", async () => {
     globalThis.fetch = async (url, init) => {
       const method = (init?.method ?? "GET").toUpperCase();
@@ -849,16 +940,20 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     assert.equal(overviewCalls, 2);
   });
 
-  it("Admin.tsx handleForceRefreshIntegrations calls loadOverview(true) after api.integrations(true)", () => {
+  it("IntegrationsTab handleForceRefreshIntegrations forces overview reload after api.integrations(true)", () => {
     const __dirname = path.dirname(fileURLToPath(import.meta.url));
+    const integrationsSource = fs.readFileSync(
+      path.resolve(__dirname, "../src/pages/admin/IntegrationsTab.tsx"),
+      "utf8",
+    );
     const adminSource = fs.readFileSync(
       path.resolve(__dirname, "../src/pages/Admin.tsx"),
       "utf8",
     );
-    const handlerMatch = adminSource.match(
+    const handlerMatch = integrationsSource.match(
       /const handleForceRefreshIntegrations = async \(\) => \{([\s\S]*?)^\s*\};/m,
     );
-    assert.ok(handlerMatch, "handleForceRefreshIntegrations must exist in Admin.tsx");
+    assert.ok(handlerMatch, "handleForceRefreshIntegrations must exist in IntegrationsTab.tsx");
     assert.match(
       handlerMatch[1],
       /await api\.integrations\(true\)/,
@@ -866,9 +961,419 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     );
     assert.match(
       handlerMatch[1],
-      /loadOverview\(true\)/,
-      "handleForceRefreshIntegrations must force-reload overview with loadOverview(true)",
+      /onReloadOverview\(true\)/,
+      "handleForceRefreshIntegrations must force-reload overview with onReloadOverview(true)",
     );
+    assert.match(
+      adminSource,
+      /const handleReloadOverview = useCallback\(\s*\(force = false\) => \{\s*void loadOverview\(force\);/,
+      "Admin.tsx handleReloadOverview must forward force flag to loadOverview(force)",
+    );
+  });
+
+  it("invalidates shared and service-scoped caches on setIntegrationMaintenance, resetIntegrationBreaker, and testIntegration without clearing static caches", async () => {
+    globalThis.fetch = async (url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      fetchCalls.push({ url, method });
+      return jsonResponse({
+        ok: true,
+        service: "plex",
+        maintenance: false,
+        previous_state: "open",
+        status: { configured: true, reachable: true, maintenance: false },
+      });
+    };
+
+    const seedAllCaches = () => {
+      apiMod.setApiCache("/status/integrations", { plex: { configured: true, reachable: false } });
+      apiMod.setApiCache("/admin/overview", { open_escalations: 0 });
+      apiMod.setApiCache("/admin/shared-mutations", { mutations: [{ id: 1 }] });
+      apiMod.setApiCache("/status", { available: true });
+      apiMod.setApiCache("/status/me", { available: true, sessions: [] });
+      apiMod.setApiCache("/status/downloads", { downloads: [] });
+      apiMod.setApiCache("/status/playback-checkup", { issue: null });
+      apiMod.setApiCache("/admin/sessions", { available: true, sessions: [] });
+      apiMod.setApiCache("/admin/downloads", { downloads: [] });
+      apiMod.setApiCache("/admin/approvals", { configured: true, approvals: [] });
+      apiMod.setApiCache("/admin/quotas", { configured: true, users: [] });
+      apiMod.setApiCache("/admin/plex/libraries", {
+        libraries: [{ id: 1, title: "Movies" }],
+        email_configured: true,
+      });
+      apiMod.setApiCache("/requests/me", { requests: [] });
+      apiMod.setApiCache("/requests/me?limit=100", { requests: [] });
+      apiMod.setApiCache("/requests/leaving-soon", { configured: true, items: [] });
+      apiMod.setApiCache("/requests/upcoming", { items: [] });
+      apiMod.setApiCache("/subtitles/me", { requests: [] });
+      apiMod.setApiCache("/subtitles/recent", { items: [] });
+      apiMod.setApiCache("/subtitles/unseen", { unseen: 2 });
+      apiMod.setApiCache("/config", { app_name: "MorpiceHub" });
+      apiMod.setApiCache("/push/key", { public_key: "pk" });
+      apiMod.setApiCache("/guides/plex?locale=en", { slug: "plex" });
+    };
+
+    const assertStaticUntouched = (label) => {
+      assert.ok(apiMod.peekApiCache("/config"), `${label}: /config must stay cached`);
+      assert.ok(apiMod.peekApiCache("/push/key"), `${label}: /push/key must stay cached`);
+      assert.ok(
+        apiMod.peekApiCache("/guides/plex?locale=en"),
+        `${label}: /guides must stay cached`,
+      );
+    };
+
+    const cases = [
+      {
+        label: "setIntegrationMaintenance(plex)",
+        run: () => apiMod.api.setIntegrationMaintenance("plex", false),
+        cleared: [
+          "/status/integrations",
+          "/admin/overview",
+          "/admin/shared-mutations",
+          "/status",
+          "/admin/plex/libraries",
+          "/requests/me",
+          "/requests/me?limit=100",
+          "/requests/upcoming",
+          "/requests/leaving-soon",
+        ],
+        retained: [
+          "/admin/sessions",
+          "/admin/downloads",
+          "/admin/approvals",
+          "/admin/quotas",
+          "/subtitles/me",
+          "/subtitles/unseen",
+        ],
+      },
+      {
+        label: "resetIntegrationBreaker(radarr)",
+        run: () => apiMod.api.resetIntegrationBreaker("radarr"),
+        cleared: [
+          "/status/integrations",
+          "/admin/overview",
+          "/admin/shared-mutations",
+          "/status",
+          "/admin/downloads",
+          "/status/downloads",
+          "/requests/me",
+          "/requests/me?limit=100",
+          "/requests/upcoming",
+        ],
+        retained: [
+          "/admin/plex/libraries",
+          "/admin/sessions",
+          "/admin/approvals",
+          "/admin/quotas",
+          "/subtitles/me",
+          "/requests/leaving-soon",
+        ],
+      },
+      {
+        label: "testIntegration(pulsarr)",
+        run: () => apiMod.api.testIntegration("pulsarr"),
+        cleared: [
+          "/status/integrations",
+          "/admin/overview",
+          "/admin/shared-mutations",
+          "/status",
+          "/admin/approvals",
+          "/admin/quotas",
+          "/requests/me",
+          "/requests/me?limit=100",
+        ],
+        retained: [
+          "/admin/plex/libraries",
+          "/admin/downloads",
+          "/admin/sessions",
+          "/subtitles/me",
+          "/requests/leaving-soon",
+        ],
+      },
+      {
+        label: "resetIntegrationBreaker(tautulli)",
+        run: () => apiMod.api.resetIntegrationBreaker("tautulli"),
+        cleared: [
+          "/status/integrations",
+          "/admin/overview",
+          "/admin/shared-mutations",
+          "/status",
+          "/admin/sessions",
+          "/status/me",
+          "/status/playback-checkup",
+          "/subtitles/recent",
+        ],
+        retained: [
+          "/admin/plex/libraries",
+          "/admin/downloads",
+          "/admin/approvals",
+          "/admin/quotas",
+          "/subtitles/me",
+        ],
+      },
+      {
+        label: "setIntegrationMaintenance(omnisub)",
+        run: () => apiMod.api.setIntegrationMaintenance("omnisub", true),
+        cleared: [
+          "/status/integrations",
+          "/admin/overview",
+          "/admin/shared-mutations",
+          "/status",
+          "/subtitles/me",
+          "/subtitles/recent",
+          "/subtitles/unseen",
+        ],
+        retained: [
+          "/admin/plex/libraries",
+          "/admin/downloads",
+          "/admin/sessions",
+          "/admin/approvals",
+          "/requests/me",
+        ],
+      },
+      {
+        label: "testIntegration(qbittorrent)",
+        run: () => apiMod.api.testIntegration("qbittorrent"),
+        cleared: [
+          "/status/integrations",
+          "/admin/overview",
+          "/admin/shared-mutations",
+          "/status",
+          "/admin/downloads",
+          "/status/downloads",
+          "/requests/me",
+          "/requests/me?limit=100",
+        ],
+        retained: [
+          "/admin/plex/libraries",
+          "/admin/sessions",
+          "/admin/approvals",
+          "/subtitles/me",
+        ],
+      },
+      {
+        label: "setIntegrationMaintenance(maintainerr)",
+        run: () => apiMod.api.setIntegrationMaintenance("maintainerr", false),
+        cleared: [
+          "/status/integrations",
+          "/admin/overview",
+          "/admin/shared-mutations",
+          "/status",
+          "/requests/leaving-soon",
+        ],
+        retained: [
+          "/admin/plex/libraries",
+          "/admin/downloads",
+          "/admin/sessions",
+          "/admin/approvals",
+          "/subtitles/me",
+        ],
+      },
+      {
+        label: "unknown integration fallback",
+        run: () => apiMod.api.testIntegration("future-service"),
+        cleared: [
+          "/status/integrations",
+          "/admin/overview",
+          "/admin/shared-mutations",
+          "/status",
+          "/admin/plex/libraries",
+          "/admin/downloads",
+          "/admin/sessions",
+          "/admin/approvals",
+          "/admin/quotas",
+          "/subtitles/me",
+          "/requests/leaving-soon",
+        ],
+        retained: [],
+      },
+    ];
+
+    for (const tc of cases) {
+      seedAllCaches();
+      await tc.run();
+      for (const key of tc.cleared) {
+        assert.equal(
+          apiMod.peekApiCache(key),
+          undefined,
+          `${tc.label} must invalidate ${key}`,
+        );
+      }
+      for (const key of tc.retained) {
+        assert.notEqual(
+          apiMod.peekApiCache(key),
+          undefined,
+          `${tc.label} must not clear unrelated ${key}`,
+        );
+      }
+      assertStaticUntouched(tc.label);
+    }
+  });
+
+  it("detaches pre-mutation in-flight GETs during integration mutations so stale responses cannot overwrite fresh state", async () => {
+    const resolvers = {};
+    let mutationCallCount = 0;
+    globalThis.fetch = (url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      fetchCalls.push({ url, method });
+      if (url.endsWith("/admin/integrations/plex") && method === "PATCH") {
+        return Promise.resolve(
+          jsonResponse({
+            ok: true,
+            service: "plex",
+            maintenance: false,
+            status: { configured: true, reachable: true, maintenance: false },
+          }),
+        );
+      }
+      if (url.endsWith("/admin/shared-mutations") && method === "GET") {
+        mutationCallCount += 1;
+        const callId = mutationCallCount;
+        return new Promise((resolve) => {
+          resolvers[`mutations_${callId}`] = resolve;
+        });
+      }
+      return Promise.resolve(jsonResponse({ ok: true }));
+    };
+
+    // Start pre-mutation GET for /admin/shared-mutations
+    const staleInFlight = apiMod.api.adminSharedMutations();
+    assert.equal(mutationCallCount, 1);
+
+    // Toggle Plex maintenance while the GET is still in flight
+    await apiMod.api.setIntegrationMaintenance("plex", false);
+
+    // Post-mutation GET must start a fresh network request instead of coalescing onto the stale one
+    const freshInFlight = apiMod.api.adminSharedMutations();
+    assert.equal(
+      mutationCallCount,
+      2,
+      "post-mutation GET must not coalesce onto detached pre-mutation in-flight request",
+    );
+
+    // Resolve fresh response first, then resolve stale response later
+    resolvers.mutations_2(jsonResponse({ mutations: [{ id: 99, kind: "integration_maintenance" }] }));
+    const freshRes = await freshInFlight;
+    assert.equal(freshRes.mutations[0].id, 99);
+
+    resolvers.mutations_1(jsonResponse({ mutations: [{ id: 1, kind: "old" }] }));
+    await staleInFlight;
+    await flushMicrotasks();
+
+    assert.equal(
+      apiMod.peekApiCache("/admin/shared-mutations")?.mutations[0].id,
+      99,
+      "detached pre-mutation GET must not overwrite fresh cache entry",
+    );
+  });
+
+  it("does not cache HTTP 200 /admin/plex/libraries responses containing libraries_error and caches healthy responses", async () => {
+    let plexRecovered = false;
+    globalThis.fetch = async (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      if (url.endsWith("/admin/plex/libraries")) {
+        if (!plexRecovered) {
+          return jsonResponse({
+            libraries: [],
+            email_configured: true,
+            libraries_error: {
+              error_code: "service_in_maintenance",
+              detail: "Plex is in maintenance mode",
+            },
+          });
+        }
+        return jsonResponse({
+          libraries: [
+            { id: 1, title: "Movies", type: "movie", default_selected: true },
+            { id: 2, title: "TV Shows", type: "show", default_selected: true },
+          ],
+          email_configured: true,
+        });
+      }
+      return jsonResponse({ ok: true });
+    };
+
+    // 1. Degraded HTTP 200 payload is returned to caller with email_configured intact, but NOT cached
+    const degraded = await apiMod.api.plexLibraries();
+    assert.equal(degraded.email_configured, true);
+    assert.equal(degraded.libraries.length, 0);
+    assert.equal(degraded.libraries_error?.error_code, "service_in_maintenance");
+    assert.equal(
+      apiMod.peekApiCache("/admin/plex/libraries"),
+      undefined,
+      "degraded /admin/plex/libraries payload with libraries_error must not be cached",
+    );
+
+    // 2. After Plex recovers, subsequent non-forced call fetches live libraries immediately
+    plexRecovered = true;
+    const healthy = await apiMod.api.plexLibraries();
+    assert.equal(healthy.libraries.length, 2);
+    assert.equal(healthy.libraries_error, undefined);
+    assert.equal(fetchCalls.length, 2, "subsequent call after degraded response must hit network");
+    assert.equal(
+      apiMod.peekApiCache("/admin/plex/libraries")?.libraries.length,
+      2,
+      "healthy /admin/plex/libraries response must be cached under STATIC",
+    );
+
+    // 3. Subsequent healthy read within STATIC TTL uses cache with zero network call
+    now += 60_000;
+    const cachedHealthy = await apiMod.api.plexLibraries();
+    assert.equal(cachedHealthy.libraries.length, 2);
+    assert.equal(fetchCalls.length, 2, "healthy STATIC cache hit must not trigger network call");
+
+    // 4. Forced fetch that encounters a new libraries_error evicts the stale healthy entry
+    plexRecovered = false;
+    const degradedAgain = await apiMod.api.plexLibraries({ force: true });
+    assert.equal(degradedAgain.libraries_error?.error_code, "service_in_maintenance");
+    assert.equal(
+      apiMod.peekApiCache("/admin/plex/libraries"),
+      undefined,
+      "degraded response on forced fetch must evict prior cached entry",
+    );
+
+    // 5. Direct setApiCache with libraries_error is also ignored
+    apiMod.setApiCache("/admin/plex/libraries", {
+      libraries: [],
+      email_configured: true,
+      libraries_error: { error_code: "plex_libraries_failed", detail: "boom" },
+    });
+    assert.equal(apiMod.peekApiCache("/admin/plex/libraries"), undefined);
+  });
+
+  it("Admin.tsx integration action handlers force-reload overview and clear stale pre-recovery tab errors", () => {
+    const __dirname = path.dirname(fileURLToPath(import.meta.url));
+    const adminSource = fs.readFileSync(
+      path.resolve(__dirname, "../src/pages/Admin.tsx"),
+      "utf8",
+    );
+    assert.match(
+      adminSource,
+      /const onIntegrationActionComplete = useCallback\([\s\S]*?setLibrariesError\(null\)[\s\S]*?loadOverview\(true\)/,
+      "onIntegrationActionComplete must clear stale librariesError for Plex and call loadOverview(true)",
+    );
+    // The handlers live in the lazily loaded IntegrationsTab, which routes every
+    // action through the page's onIntegrationActionComplete callback.
+    assert.match(adminSource, /onIntegrationActionComplete=\{onIntegrationActionComplete\}/);
+    const tabSource = fs.readFileSync(
+      path.resolve(__dirname, "../src/pages/admin/IntegrationsTab.tsx"),
+      "utf8",
+    );
+    for (const handlerName of [
+      "handleTestIntegration",
+      "handleToggleMaintenance",
+      "handleResetBreaker",
+    ]) {
+      const match = tabSource.match(
+        new RegExp(`const ${handlerName} = async \\([^)]*\\) => \\{([\\s\\S]*?)^  \\};`, "m"),
+      );
+      assert.ok(match, `${handlerName} must exist in IntegrationsTab.tsx`);
+      assert.match(
+        match[1],
+        /completeIntegrationAction\(service\)/,
+        `${handlerName} must call completeIntegrationAction(service)`,
+      );
+    }
+    assert.match(tabSource, /onIntegrationActionComplete\(service\)/);
   });
 });
 

@@ -25,24 +25,16 @@ export function useActiveStatusBanner(): ActiveStatusBanner {
  * horizontally on wider screens beside the desktop sidebar.
  */
 export function StatusBannerCard({
-  role,
-  ariaLive,
   icon,
   message,
   action,
 }: {
-  role: "alert" | "status";
-  ariaLive?: "polite" | "assertive";
   icon: ReactNode;
   message: ReactNode;
   action?: ReactNode;
 }) {
   return (
-    <div
-      role={role}
-      aria-live={ariaLive}
-      className="glass mx-auto flex w-full max-w-3xl flex-col gap-3.5 rounded-card border border-white/10 p-4 text-subhead font-medium text-label shadow-[0_8px_24px_rgba(0,0,0,0.35)] animate-banner-in sm:flex-row sm:items-center sm:justify-between sm:gap-4"
-    >
+    <div className="glass mx-auto flex w-full max-w-3xl flex-col gap-3.5 rounded-card border border-white/10 p-4 text-subhead font-medium text-label shadow-[0_8px_24px_rgba(0,0,0,0.35)] animate-banner-in sm:flex-row sm:items-center sm:justify-between sm:gap-4">
       <div className="flex min-w-0 flex-1 items-start gap-3 sm:items-center">
         <span aria-hidden="true" className="mt-0.5 flex shrink-0 sm:mt-0">
           {icon}

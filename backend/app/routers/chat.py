@@ -30,7 +30,8 @@ from app.agent.loop import (
 )
 from app.auth.deps import get_current_user
 from app.config import settings
-from app.db import engine, get_session
+from app.db import engine, get_session, open_session
+from app.errors import StructuredHTTPException
 from app.models import (
     Conversation,
     Escalation,
@@ -401,14 +402,13 @@ async def stream_chat(
 async def confirm(
     payload: ConfirmRequest,
     user: User = Depends(get_current_user),
-    session: Session = Depends(get_session),
 ) -> dict:
     """Carry out an action the user just approved on screen.
 
     This is the only path to a side effect. The token is single-use and bound
     to the user it was issued to.
     """
-    ctx = ToolContext(user=user, session=session)
+    ctx = ToolContext(user=user, session=None)
     choice = {"rating_key": payload.rating_key} if payload.rating_key else None
     result = await execute_confirmation(ctx, payload.token, choice)
 
@@ -417,47 +417,48 @@ async def confirm(
     conversation_id = result.pop("conversation_id", None)
     confirmation_kind = result.pop("_confirmation_kind", None)
     if conversation_id is not None:
-        conversation = session.get(Conversation, conversation_id)
-        if conversation is not None and conversation.user_id == user.id:
-            if result.get("ok"):
-                _sync_confirmation_state(
-                    session,
-                    conversation.id or 0,
-                    payload.token,
-                    state="resolved",
-                    outcome=result.get("message"),
-                )
-                append_confirmation_delta(
-                    conversation,
-                    status="confirmed",
-                    kind=confirmation_kind,
-                    outcome=result.get("message"),
-                )
-            elif result.get("retryable") is False:
-                _sync_confirmation_state(
-                    session,
-                    conversation.id or 0,
-                    payload.token,
-                    state="cancelled",
-                    outcome=result.get("message"),
-                )
-                append_confirmation_delta(
-                    conversation,
-                    status="failed",
-                    kind=confirmation_kind,
-                    outcome=result.get("message"),
-                )
-            if result.get("message"):
-                session.add(
-                    Message(
-                        conversation_id=conversation.id or 0,
-                        role=MessageRole.ASSISTANT,
-                        content=result["message"],
+        with open_session() as session:
+            conversation = session.get(Conversation, conversation_id)
+            if conversation is not None and conversation.user_id == user.id:
+                if result.get("ok"):
+                    _sync_confirmation_state(
+                        session,
+                        conversation.id or 0,
+                        payload.token,
+                        state="resolved",
+                        outcome=result.get("message"),
                     )
-                )
-            conversation.updated_at = utcnow()
-            session.add(conversation)
-            session.commit()
+                    append_confirmation_delta(
+                        conversation,
+                        status="confirmed",
+                        kind=confirmation_kind,
+                        outcome=result.get("message"),
+                    )
+                elif result.get("retryable") is False:
+                    _sync_confirmation_state(
+                        session,
+                        conversation.id or 0,
+                        payload.token,
+                        state="cancelled",
+                        outcome=result.get("message"),
+                    )
+                    append_confirmation_delta(
+                        conversation,
+                        status="failed",
+                        kind=confirmation_kind,
+                        outcome=result.get("message"),
+                    )
+                if result.get("message"):
+                    session.add(
+                        Message(
+                            conversation_id=conversation.id or 0,
+                            role=MessageRole.ASSISTANT,
+                            content=result["message"],
+                        )
+                    )
+                conversation.updated_at = utcnow()
+                session.add(conversation)
+                session.commit()
 
     return result
 
@@ -619,47 +620,55 @@ async def escalation_preview(
 async def submit_escalation(
     payload: SubmitEscalationRequest,
     user: User = Depends(get_current_user),
-    session: Session = Depends(get_session),
 ) -> dict:
     """Submit a user-authored issue report directly without creating a ghost thread."""
-    conversation: Conversation | None = None
+    conversation_id: int | None = None
     if payload.conversation_id is not None:
-        conversation = session.get(Conversation, payload.conversation_id)
-        if conversation is None or conversation.user_id != user.id:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+        with open_session() as session:
+            conversation = session.get(Conversation, payload.conversation_id)
+            if conversation is None or conversation.user_id != user.id:
+                raise StructuredHTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    error_code="conversation_not_found",
+                    detail="Conversation not found",
+                )
+            conversation_id = conversation.id
 
     ctx = ToolContext(
         user=user,
-        session=session,
-        conversation_id=conversation.id if conversation is not None else None,
+        session=None,
+        conversation_id=conversation_id,
     )
     prepared = await prepare_contact_owner(ctx, payload.summary)
     result = await execute_contact_owner(ctx, prepared["confirmation"])
 
-    if conversation is not None:
-        outcome = result.get("message")
-        if outcome:
-            session.add(
-                Message(
-                    conversation_id=conversation.id or 0,
-                    role=MessageRole.ASSISTANT,
-                    content=outcome,
+    if conversation_id is not None:
+        with open_session() as session:
+            conversation = session.get(Conversation, conversation_id)
+            if conversation is not None and conversation.user_id == user.id:
+                outcome = result.get("message")
+                if outcome:
+                    session.add(
+                        Message(
+                            conversation_id=conversation.id or 0,
+                            role=MessageRole.ASSISTANT,
+                            content=outcome,
+                        )
+                    )
+                append_confirmation_delta(
+                    conversation,
+                    status="confirmed",
+                    kind="contact_owner",
+                    outcome=outcome,
                 )
-            )
-        append_confirmation_delta(
-            conversation,
-            status="confirmed",
-            kind="contact_owner",
-            outcome=outcome,
-        )
-        conversation.updated_at = utcnow()
-        session.add(conversation)
-        session.commit()
+                conversation.updated_at = utcnow()
+                session.add(conversation)
+                session.commit()
 
     return {
         "ok": bool(result.get("ok", True)),
         "message": result.get("message", ""),
-        "conversation_id": conversation.id if conversation is not None else None,
+        "conversation_id": conversation_id,
     }
 
 
@@ -667,18 +676,19 @@ async def submit_escalation(
 async def prepare_escalation(
     payload: PrepareEscalationRequest,
     user: User = Depends(get_current_user),
-    session: Session = Depends(get_session),
 ) -> dict:
     """Prepares an immediate 1-tap Discord escalation card for the user."""
-    conversation = _resolve_conversation(session, user, payload.conversation_id)
-    ctx = ToolContext(user=user, session=session, conversation_id=conversation.id)
-    summary = _resolve_escalation_summary(
-        session, conversation.id, payload.summary, user.locale
-    )
+    with open_session() as session:
+        conversation = _resolve_conversation(session, user, payload.conversation_id)
+        conversation_id = conversation.id
+        summary = _resolve_escalation_summary(
+            session, conversation_id, payload.summary, user.locale
+        )
 
+    ctx = ToolContext(user=user, session=None, conversation_id=conversation_id)
     result = await prepare_contact_owner(ctx, summary)
     confirmation = result["confirmation"]
-    token = pending.add(user.id or 0, conversation.id or 0, confirmation)
+    token = pending.add(user.id or 0, conversation_id or 0, confirmation)
     public_payload = _public_confirmation(confirmation)
     confirmations_summary = [
         {
@@ -688,25 +698,28 @@ async def prepare_escalation(
             "state": "pending",
         }
     ]
-    session.add(
-        Message(
-            conversation_id=conversation.id or 0,
-            role=MessageRole.ASSISTANT,
-            content="",
-            confirmations_json=json.dumps(confirmations_summary, ensure_ascii=False),
-        )
-    )
-    if conversation.title == "New conversation":
-        conversation.title = summary[:60]
-    conversation.updated_at = utcnow()
-    session.add(conversation)
-    session.commit()
+    with open_session() as session:
+        conversation = session.get(Conversation, conversation_id)
+        if conversation is not None and conversation.user_id == user.id:
+            session.add(
+                Message(
+                    conversation_id=conversation.id or 0,
+                    role=MessageRole.ASSISTANT,
+                    content="",
+                    confirmations_json=json.dumps(confirmations_summary, ensure_ascii=False),
+                )
+            )
+            if conversation.title == "New conversation":
+                conversation.title = summary[:60]
+            conversation.updated_at = utcnow()
+            session.add(conversation)
+            session.commit()
 
     return {
         "token": token,
         "kind": confirmation["kind"],
         "payload": public_payload,
-        "conversation_id": conversation.id,
+        "conversation_id": conversation_id,
     }
 
 

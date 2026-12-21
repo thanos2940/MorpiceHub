@@ -21,11 +21,13 @@ const {
 const { classifyOptionIntent, isOtherOption, matchesOwnerOption, resolveEscalationPrompt } =
   await server.ssrLoadModule("./src/utils/chatOptions.ts");
 const {
-  WIDGET_LIST_PREVIEW_LIMIT,
   appendUniqueWidget,
   buildResolvedEscalationsMap,
-  mergeEscalationState,
   serializeWidgetCanonical,
+} = await server.ssrLoadModule("./src/utils/chatEscalations.ts");
+const {
+  WIDGET_LIST_PREVIEW_LIMIT,
+  mergeEscalationState,
   sliceWidgetItems,
 } = await server.ssrLoadModule("./src/utils/chatWidgets.ts");
 test.after(() => server.close());

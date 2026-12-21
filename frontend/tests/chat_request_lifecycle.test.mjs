@@ -654,10 +654,10 @@ describe("Chat.tsx lifecycle wiring", () => {
       /const forceNew = Boolean\(extra\?\.forceNewConversation\);\s*\n\s*if \(\(!trimmed && !hasImage\) \|\| \(isBusy\(\) && !forceNew\)\) return;/,
       "send() must allow forceNewConversation while busy",
     );
-    assert.match(
+    assert.doesNotMatch(
       src,
-      /api\.prepareEscalation\(\s*summary,\s*forceNew \? null : conversationIdRef\.current,\s*signal,?\s*\)/,
-      "triggerDiscordEscalation must pass lifecycle signal to api.prepareEscalation",
+      /api\.prepareEscalation/,
+      "Chat.tsx must not call api.prepareEscalation now that escalation uses the global ReportIssueSheet",
     );
   });
 });

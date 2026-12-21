@@ -140,6 +140,7 @@ def wire_services(monkeypatch):
     clear()
     yield
     clear()
+    qbittorrent.base_url = None
     radarr.base_url = None
     radarr.api_key = None
     sonarr.base_url = None

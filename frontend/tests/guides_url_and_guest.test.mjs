@@ -190,8 +190,13 @@ test("Guides resets scroll on step/device changes, auto-scrolls active device pi
   );
   assert.match(
     guidesSrc,
-    /prefers-reduced-motion: reduce[\s\S]*?scrollIntoView\(\{\s*behavior:\s*prefersReducedMotion \? "auto" : "smooth",\s*inline:\s*"center",\s*block:\s*"nearest"/,
-    "Active device pill must scrollIntoView respecting prefers-reduced-motion",
+    /from "\.\.\/utils\/scroll"/,
+    "Guides.tsx must import scrollElementIntoView from ../utils/scroll",
+  );
+  assert.match(
+    guidesSrc,
+    /scrollElementIntoView\(\s*platformButtonRefs\.current\[platformId\],\s*\{\s*inline:\s*"center",\s*block:\s*"nearest",?\s*\}\s*\)/,
+    "Active device pill must use scrollElementIntoView with inline: 'center' and block: 'nearest'",
   );
 
   const navBarSrc = fs.readFileSync(path.join(srcDir, "components/NavBar.tsx"), "utf8");

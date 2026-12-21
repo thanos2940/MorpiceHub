@@ -1,9 +1,9 @@
 import { useTranslation } from "react-i18next";
-import { useNavigate } from "react-router-dom";
 
 import type { StuckReason } from "../api";
 import { useAppConfig } from "../appConfig";
 import { AlertIcon, DiscordIcon, ExternalLinkIcon, SendIcon } from "./Icons";
+import { useReportIssue } from "./Layout";
 
 /**
  * Everything the UI says about a download that has stopped for good.
@@ -87,7 +87,7 @@ export function ContactOwnerActions({
   mode?: "all" | "primary" | "secondary";
 }) {
   const { t } = useTranslation();
-  const navigate = useNavigate();
+  const { openReportIssue } = useReportIssue();
   const {
     owner_name: owner,
     discord_invite_url: invite,
@@ -110,7 +110,7 @@ export function ContactOwnerActions({
       {showPrimary && (
         <button
           type="button"
-          onClick={() => navigate("/", { state: { escalate: summary } })}
+          onClick={() => openReportIssue({ initialSummary: summary })}
           className="btn btn-filled h-auto min-h-[44px] whitespace-normal py-2.5 text-center"
         >
           {discordConfigured ? (

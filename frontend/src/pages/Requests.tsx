@@ -1,4 +1,14 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  forwardRef,
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
@@ -7,6 +17,7 @@ import { useAuth } from "../auth";
 import { usePolling } from "../hooks/usePolling";
 import { useUndoableDelete } from "../hooks/useUndoableDelete";
 import { useAppConfig } from "../appConfig";
+import { formatShortDate } from "../utils/dateFormat";
 import { getActiveDownloadSpeed, humanEtaLabel, isIdleDownloadSpeed } from "../utils/media";
 
 import {
@@ -47,6 +58,7 @@ import {
 } from "../components/Icons";
 import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
+import { useReportIssue } from "../components/Layout";
 import { AnimatedProgress } from "../components/Motion";
 import { BarButton, NavBar } from "../components/NavBar";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
@@ -64,6 +76,17 @@ const KICKSTART_COOLDOWN_MS = 20_000;
 const POST_KICKSTART_FAST_POLL_MS = 30_000;
 const REQUESTS_PAGE_SIZE = 50;
 const REQUESTS_API_MAX_LIMIT = 200;
+const REQUESTS_WINDOW_CONCURRENCY = 3;
+
+interface MergedWindowCacheEntry {
+  pages: MyRequestsPageResponse[];
+  merged: MyRequestsPageResponse;
+}
+
+const mergedRequestsWindowCache = new WeakMap<
+  MyRequestsPageResponse,
+  MergedWindowCacheEntry[]
+>();
 
 export interface MyRequestsPageResponse {
   requests: UserRequestItem[];
@@ -220,34 +243,88 @@ export async function fetchRequestsWindow(
     });
   }
 
+  const chunks: Array<{ offset: number; limit: number }> = [];
+  for (let offset = 0; offset < effectiveTarget; offset += REQUESTS_API_MAX_LIMIT) {
+    chunks.push({
+      offset,
+      limit: Math.min(REQUESTS_API_MAX_LIMIT, effectiveTarget - offset),
+    });
+  }
+
   let mergedRequests: UserRequestItem[] = [];
   let quota: UserQuotaSummary | null | undefined;
   let degraded: Record<string, string> = {};
   let hasMore = false;
-  let offset = 0;
+  const constituentPages: MyRequestsPageResponse[] = [];
+  let stoppedEarly = false;
 
-  while (offset < effectiveTarget) {
+  for (
+    let batchStart = 0;
+    batchStart < chunks.length && !stoppedEarly;
+    batchStart += REQUESTS_WINDOW_CONCURRENCY
+  ) {
     if (signal?.aborted) break;
-    const chunkLimit = Math.min(REQUESTS_API_MAX_LIMIT, effectiveTarget - offset);
-    const page = await fetchPage({
-      limit: chunkLimit,
-      offset,
-      ...(force ? { force: true } : {}),
-      ...(signal ? { signal } : {}),
-      ...(revalidate ? { revalidate } : {}),
-    });
-    if (offset === 0) {
-      mergedRequests = page.requests;
-      quota = page.quota;
+    const batch = chunks.slice(batchStart, batchStart + REQUESTS_WINDOW_CONCURRENCY);
+    const pages = await Promise.all(
+      batch.map((chunk) =>
+        fetchPage({
+          limit: chunk.limit,
+          offset: chunk.offset,
+          ...(force ? { force: true } : {}),
+          ...(signal ? { signal } : {}),
+          ...(revalidate ? { revalidate } : {}),
+        }),
+      ),
+    );
+    if (signal?.aborted) break;
+
+    for (let i = 0; i < pages.length; i++) {
+      const chunk = batch[i];
+      const page = pages[i];
+      constituentPages.push(page);
+      if (chunk.offset === 0) {
+        mergedRequests = page.requests;
+        quota = page.quota;
+      } else {
+        mergedRequests = mergeRequestPages(mergedRequests, page.requests);
+      }
+      if (page.degraded) {
+        degraded = { ...degraded, ...page.degraded };
+      }
+      hasMore = Boolean(page.has_more);
+      if (!hasMore || page.requests.length === 0) {
+        stoppedEarly = true;
+        break;
+      }
+    }
+  }
+
+  if (constituentPages.length > 0) {
+    const firstPage = constituentPages[0];
+    const cachedEntries = mergedRequestsWindowCache.get(firstPage);
+    if (cachedEntries) {
+      const match = cachedEntries.find(
+        (entry) =>
+          entry.pages.length === constituentPages.length &&
+          entry.pages.every((page, idx) => page === constituentPages[idx]),
+      );
+      if (match) {
+        return match.merged;
+      }
+    }
+    const merged: MyRequestsPageResponse = {
+      requests: mergedRequests,
+      quota: quota ?? null,
+      has_more: hasMore,
+      degraded,
+    };
+    const nextEntry: MergedWindowCacheEntry = { pages: constituentPages, merged };
+    if (cachedEntries) {
+      cachedEntries.push(nextEntry);
     } else {
-      mergedRequests = mergeRequestPages(mergedRequests, page.requests);
+      mergedRequestsWindowCache.set(firstPage, [nextEntry]);
     }
-    if (page.degraded) {
-      degraded = { ...degraded, ...page.degraded };
-    }
-    hasMore = Boolean(page.has_more);
-    if (!hasMore || page.requests.length === 0) break;
-    offset += chunkLimit;
+    return merged;
   }
 
   return {
@@ -278,8 +355,12 @@ export type SubtitleIndex = Map<string, SubtitleRequestItem[]>;
 export type DiscoverRequestStatus = Exclude<UserRequestItem["status"], "cancelled">;
 export interface DiscoverStatusIndex {
   byRatingKey: Map<string, DiscoverRequestStatus>;
-  byKindTitle: Map<string, Array<{ year: number | null; status: DiscoverRequestStatus }>>;
+  byKindTitle: Map<
+    string,
+    Array<{ year: number | null; status: DiscoverRequestStatus; ratingKey: string | null }>
+  >;
 }
+export type DiscoverRequestIndex = DiscoverStatusIndex;
 export interface RequestedSessionEntry {
   title: string;
   media_type: string;
@@ -325,6 +406,186 @@ export function normalizeTitleKey(value: string | null | undefined): string {
     .trim();
 }
 
+export function normalizeRequestMediaType(value: string | null | undefined): "movie" | "show" {
+  return (value ?? "").trim().toLowerCase() === "movie" ? "movie" : "show";
+}
+
+export function extractRequestRatingKey(
+  item: Pick<RequestItemWithKey, "id" | "rating_key">,
+): string | null {
+  const direct = item.rating_key?.trim();
+  if (direct) return direct;
+  if (item.id.startsWith("wl-")) {
+    const wlKey = item.id.slice(3).trim();
+    if (wlKey) return wlKey;
+  }
+  return null;
+}
+
+function yearsMatchOrNull(a: number | null | undefined, b: number | null | undefined): boolean {
+  if (a == null || b == null) return true;
+  return Math.abs(a - b) <= 1;
+}
+
+export function buildDiscoverRequestIndex(
+  requests: RequestItemWithKey[],
+  hiddenWatchlistKeys: ReadonlySet<string> = new Set(),
+): DiscoverRequestIndex {
+  return buildDiscoverStatusIndex(requests, hiddenWatchlistKeys);
+}
+
+export type WatchlistKeyIndex = Map<
+  string,
+  Array<{ ratingKey: string; year: number | null }>
+>;
+
+export function buildWatchlistKeyIndex(
+  quota: UserQuotaSummary | null,
+  hiddenWatchlistKeys: ReadonlySet<string> = new Set(),
+): WatchlistKeyIndex {
+  const map: WatchlistKeyIndex = new Map();
+  const seenKeys = new Set<string>();
+  for (const w of [...(quota?.watchlist_items ?? []), ...(quota?.pending_items ?? [])]) {
+    const rk = w.rating_key?.trim();
+    const norm = normalizeTitleKey(w.title);
+    if (!rk || !norm || hiddenWatchlistKeys.has(rk) || seenKeys.has(rk)) continue;
+    seenKeys.add(rk);
+    const bucketKey = `${normalizeRequestMediaType(w.media_type)}::${norm}`;
+    let bucket = map.get(bucketKey);
+    if (!bucket) {
+      bucket = [];
+      map.set(bucketKey, bucket);
+    }
+    bucket.push({ ratingKey: rk, year: w.year ?? null });
+  }
+  return map;
+}
+
+export function resolveItemRatingKey(
+  item: Pick<RequestItemWithKey, "id" | "rating_key" | "title" | "media_type" | "year">,
+  watchlistKeyIndex: WatchlistKeyIndex,
+  hiddenWatchlistKeys: ReadonlySet<string> = new Set(),
+): string | null {
+  const direct = extractRequestRatingKey(item);
+  if (direct) {
+    return hiddenWatchlistKeys.has(direct) ? null : direct;
+  }
+  const norm = normalizeTitleKey(item.title);
+  if (!norm) return null;
+  const bucket = watchlistKeyIndex.get(
+    `${normalizeRequestMediaType(item.media_type)}::${norm}`,
+  );
+  if (!bucket || bucket.length === 0) return null;
+  for (const entry of bucket) {
+    if (hiddenWatchlistKeys.has(entry.ratingKey)) continue;
+    if (yearsMatchOrNull(item.year, entry.year)) {
+      return entry.ratingKey;
+    }
+  }
+  return null;
+}
+
+export function buildWatchlistHeldItems(
+  requests: RequestItemWithKey[],
+  quota: UserQuotaSummary | null,
+  watchlistKeyIndex: WatchlistKeyIndex,
+  hiddenWatchlistKeys: ReadonlySet<string> = new Set(),
+): RequestItemWithKey[] {
+  const out: RequestItemWithKey[] = [];
+  const seenKeys = new Set<string>();
+  const seenComposites = new Map<
+    string,
+    Array<{ year: number | null; ratingKey: string | null }>
+  >();
+
+  const hasSeenComposite = (
+    mediaType: "movie" | "show",
+    normTitle: string,
+    year: number | null,
+    ratingKey: string | null,
+  ): boolean => {
+    const bucket = seenComposites.get(`${mediaType}::${normTitle}`);
+    if (!bucket) return false;
+    return bucket.some((entry) => {
+      if (ratingKey && entry.ratingKey && ratingKey !== entry.ratingKey) {
+        return false;
+      }
+      return yearsMatchOrNull(year, entry.year);
+    });
+  };
+
+  const recordComposite = (
+    mediaType: "movie" | "show",
+    normTitle: string,
+    year: number | null,
+    ratingKey: string | null,
+  ) => {
+    const key = `${mediaType}::${normTitle}`;
+    let bucket = seenComposites.get(key);
+    if (!bucket) {
+      bucket = [];
+      seenComposites.set(key, bucket);
+    }
+    bucket.push({ year, ratingKey });
+  };
+
+  for (const r of requests) {
+    const rawKey = extractRequestRatingKey(r);
+    if (rawKey && hiddenWatchlistKeys.has(rawKey)) continue;
+    const rk = resolveItemRatingKey(r, watchlistKeyIndex, hiddenWatchlistKeys);
+    const isWatchlisted = r.id.startsWith("wl-") || Boolean(rk);
+    const isHeld = Boolean(r.held_reason);
+    if (!isWatchlisted && !isHeld) continue;
+    if (r.status === "cancelled" && !rk) continue;
+    out.push({ ...r, rating_key: rk });
+    if (rk) seenKeys.add(rk);
+    const norm = normalizeTitleKey(r.title);
+    if (norm) {
+      recordComposite(normalizeRequestMediaType(r.media_type), norm, r.year ?? null, rk);
+    }
+  }
+
+  for (const w of [...(quota?.pending_items ?? []), ...(quota?.watchlist_items ?? [])]) {
+    const rk = w.rating_key?.trim() || null;
+    const norm = normalizeTitleKey(w.title);
+    const wMediaType = normalizeRequestMediaType(w.media_type);
+    const wYear = w.year ?? null;
+    if (rk && (hiddenWatchlistKeys.has(rk) || seenKeys.has(rk))) continue;
+    if (norm && hasSeenComposite(wMediaType, norm, wYear, rk)) continue;
+    if (rk) seenKeys.add(rk);
+    if (norm) recordComposite(wMediaType, norm, wYear, rk);
+    const wStatus = (w.status || "").toLowerCase();
+    const isCompleted = wStatus === "available" || wStatus === "completed";
+    const heldReason: UserRequestItem["held_reason"] =
+      wStatus === "quota_exceeded"
+        ? "quota_exceeded"
+        : wStatus === "watchlist_cap"
+          ? "watchlist_cap"
+          : wStatus === "pending_approval" || wStatus === "pending" || wStatus === "held"
+            ? "pending_approval"
+            : null;
+
+    out.push({
+      id: rk ? `wl-${rk}` : `wl-${wMediaType}-${norm || w.title}${wYear != null ? `-${wYear}` : ""}`,
+      rating_key: rk,
+      title: w.title,
+      year: wYear,
+      media_type: w.media_type || "movie",
+      thumb: w.thumb ?? null,
+      poster: w.thumb ?? null,
+      has_file: isCompleted,
+      status: isCompleted ? "completed" : "queued",
+      progress: isCompleted ? 100 : 0,
+      download_speed: null,
+      eta: null,
+      created_at: null,
+      held_reason: heldReason,
+    });
+  }
+
+  return out;
+}
+
 export function buildSubtitleIndex(mySubs: SubtitleRequestItem[]): SubtitleIndex {
   const index: SubtitleIndex = new Map();
   for (const sub of mySubs) {
@@ -339,15 +600,21 @@ export function buildSubtitleIndex(mySubs: SubtitleRequestItem[]): SubtitleIndex
   return index;
 }
 
-export function buildDiscoverStatusIndex(requests: RequestItemWithKey[]): DiscoverStatusIndex {
+export function buildDiscoverStatusIndex(
+  requests: RequestItemWithKey[],
+  hiddenWatchlistKeys: ReadonlySet<string> = new Set(),
+): DiscoverStatusIndex {
   const byRatingKey = new Map<string, DiscoverRequestStatus>();
-  const byKindTitle = new Map<string, Array<{ year: number | null; status: DiscoverRequestStatus }>>();
+  const byKindTitle = new Map<
+    string,
+    Array<{ year: number | null; status: DiscoverRequestStatus; ratingKey: string | null }>
+  >();
 
   for (const r of requests) {
     if (r.status === "cancelled") continue;
     const status: DiscoverRequestStatus = r.status;
-    const ratingKey =
-      r.rating_key?.trim() || (r.id.startsWith("wl-") ? r.id.replace(/^wl-/, "").trim() : "");
+    const ratingKey = extractRequestRatingKey(r);
+    if (ratingKey && hiddenWatchlistKeys.has(ratingKey)) continue;
     if (ratingKey) {
       byRatingKey.set(ratingKey, pickHigherDiscoverStatus(byRatingKey.get(ratingKey) ?? null, status));
     }
@@ -360,7 +627,7 @@ export function buildDiscoverStatusIndex(requests: RequestItemWithKey[]): Discov
       bucket = [];
       byKindTitle.set(key, bucket);
     }
-    bucket.push({ year: r.year ?? null, status });
+    bucket.push({ year: r.year ?? null, status, ratingKey });
   }
 
   return { byRatingKey, byKindTitle };
@@ -370,7 +637,7 @@ export function matchDiscoverCandidateStatus(
   candidate: Pick<RequestSearchCandidate, "rating_key" | "title" | "media_type" | "year">,
   index: DiscoverStatusIndex,
 ): DiscoverRequestStatus | null {
-  const ratingKey = candidate.rating_key?.trim();
+  const ratingKey = candidate.rating_key?.trim() || null;
   if (ratingKey) {
     const exact = index.byRatingKey.get(ratingKey);
     if (exact) return exact;
@@ -384,7 +651,10 @@ export function matchDiscoverCandidateStatus(
 
   let best: DiscoverRequestStatus | null = null;
   for (const entry of bucket) {
-    if (candidate.year != null && entry.year != null && Math.abs(candidate.year - entry.year) > 1) {
+    if (ratingKey && entry.ratingKey && ratingKey !== entry.ratingKey) {
+      continue;
+    }
+    if (!yearsMatchOrNull(candidate.year, entry.year)) {
       continue;
     }
     best = pickHigherDiscoverStatus(best, entry.status);
@@ -399,8 +669,7 @@ export function clearMatchingRequestedKeys(
   const keys = Object.keys(prev);
   if (keys.length === 0) return prev;
 
-  const itemRatingKey =
-    item.rating_key?.trim() || (item.id.startsWith("wl-") ? item.id.replace(/^wl-/, "").trim() : "");
+  const itemRatingKey = extractRequestRatingKey(item);
   const itemKind = normalizeMediaKind(item.media_type);
   const itemNormTitle = normalizeTitleKey(item.title);
 
@@ -410,10 +679,11 @@ export function clearMatchingRequestedKeys(
     const entry = prev[key];
     const matchesByKey = Boolean(itemRatingKey && key === itemRatingKey);
     const matchesByMeta =
+      !(itemRatingKey && key !== itemRatingKey) &&
       Boolean(itemNormTitle) &&
       normalizeMediaKind(entry.media_type) === itemKind &&
       normalizeTitleKey(entry.title) === itemNormTitle &&
-      (item.year == null || entry.year == null || Math.abs(item.year - entry.year) <= 1);
+      yearsMatchOrNull(item.year, entry.year);
     if (matchesByKey || matchesByMeta) {
       changed = true;
     } else {
@@ -523,39 +793,44 @@ export function formatDegradedServices(
 
 export default function RequestsPage() {
   const { t, i18n } = useTranslation();
-  const { user } = useAuth();
+  const { user, sessionExpired } = useAuth();
   const isAdmin = user?.role === "admin";
   const navigate = useNavigate();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
   const [searchParams, setSearchParams] = useSearchParams();
 
-  const cachedRequests = peekApiCache<{
-    requests: UserRequestItem[];
-    quota?: UserQuotaSummary | null;
-    has_more?: boolean;
-  }>("/requests/me");
-  const cachedLeaving = peekApiCache<{ configured: boolean; items: LeavingSoonItem[] }>(
-    "/requests/leaving-soon",
-  );
-  const cachedSubtitles = peekApiCache<{
-    configured: boolean;
-    language: string;
-    requests: SubtitleRequestItem[];
-  }>("/subtitles/me");
+  const [initialCache] = useState(() => ({
+    requests: peekApiCache<{
+      requests: UserRequestItem[];
+      quota?: UserQuotaSummary | null;
+      degraded?: Record<string, string>;
+      has_more?: boolean;
+    }>("/requests/me"),
+    leaving: peekApiCache<{
+      configured: boolean;
+      items: LeavingSoonItem[];
+      degraded?: Record<string, string>;
+    }>("/requests/leaving-soon"),
+    subtitles: peekApiCache<{
+      configured: boolean;
+      language: string;
+      requests: SubtitleRequestItem[];
+    }>("/subtitles/me"),
+  }));
 
   const [requests, setRequests] = useState<UserRequestItem[]>(
-    () => cachedRequests?.requests ?? [],
+    () => initialCache.requests?.requests ?? [],
   );
   const [quota, setQuota] = useState<UserQuotaSummary | null>(
-    () => cachedRequests?.quota ?? null,
+    () => initialCache.requests?.quota ?? null,
   );
-  const [hasMore, setHasMore] = useState<boolean>(() => Boolean(cachedRequests?.has_more));
+  const [hasMore, setHasMore] = useState<boolean>(() => Boolean(initialCache.requests?.has_more));
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState(false);
   const loadedLimitRef = useRef<number>(REQUESTS_PAGE_SIZE);
   const retainedOlderRequestsRef = useRef<UserRequestItem[]>([]);
   const requestsSeqRef = useRef<number>(0);
-  const [loading, setLoading] = useState(() => !cachedRequests);
+  const [loading, setLoading] = useState(() => !initialCache.requests);
   const [refreshing, setRefreshing] = useState(false);
   const [activeTab, setActiveTab] = useState<TabKey>(() => {
     const param = searchParams.get("tab");
@@ -564,12 +839,12 @@ export default function RequestsPage() {
 
   // Leaving Soon (Maintainerr) state
   const [leavingConfigured, setLeavingConfigured] = useState(() =>
-    Boolean(cachedLeaving?.configured),
+    Boolean(initialCache.leaving?.configured),
   );
   const [leavingItems, setLeavingItems] = useState<LeavingSoonItem[]>(
-    () => cachedLeaving?.items ?? [],
+    () => initialCache.leaving?.items ?? [],
   );
-  const [leavingLoading, setLeavingLoading] = useState(() => !cachedLeaving);
+  const [leavingLoading, setLeavingLoading] = useState(() => !initialCache.leaving);
   const [rescuingIds, setRescuingIds] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
@@ -586,8 +861,9 @@ export default function RequestsPage() {
     }
   };
 
-  // Search state
-  const [query, setQuery] = useState("");
+  // Search state (live input text & 350 ms debounce are isolated inside RequestsSearchInput)
+  const [hasQuery, setHasQuery] = useState(false);
+  const [committedQuery, setCommittedQuery] = useState("");
   const [searchType, setSearchType] = useState<MediaTypeFilter>("all");
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState(false);
@@ -653,21 +929,21 @@ export default function RequestsPage() {
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [requestsDegraded, setRequestsDegraded] = useState<Record<string, string>>(
-    () => (cachedRequests as { degraded?: Record<string, string> } | undefined)?.degraded ?? {},
+    () => initialCache.requests?.degraded ?? {},
   );
   const [leavingDegraded, setLeavingDegraded] = useState<Record<string, string>>(
-    () => (cachedLeaving as { degraded?: Record<string, string> } | undefined)?.degraded ?? {},
+    () => initialCache.leaving?.degraded ?? {},
   );
 
   // Subtitles badge state
   const [subtitlesConfigured, setSubtitlesConfigured] = useState(
-    () => cachedSubtitles?.configured ?? true,
+    () => initialCache.subtitles?.configured ?? true,
   );
   const [mySubtitles, setMySubtitles] = useState<SubtitleRequestItem[]>(
-    () => cachedSubtitles?.requests ?? [],
+    () => initialCache.subtitles?.requests ?? [],
   );
 
-  const lastRequestsPayloadRef = useRef<unknown>(cachedRequests ?? null);
+  const lastRequestsPayloadRef = useRef<unknown>(initialCache.requests ?? null);
 
   useEffect(() => {
     const unsubReq = subscribeApiCache<{
@@ -719,7 +995,7 @@ export default function RequestsPage() {
     };
   }, []);
 
-  const searchInputRef = useRef<HTMLInputElement>(null);
+  const searchInputRef = useRef<RequestsSearchInputHandle>(null);
   // Only the newest search may write results. Without this a slower earlier
   // response could land last and replace the results for the query the user
   // is actually looking at.
@@ -856,45 +1132,48 @@ export default function RequestsPage() {
     }
   };
 
-  const handleRescue = async (item: LeavingSoonItem) => {
-    const key = `${item.collection_id}:${item.media_server_id}`;
-    setRescuingIds((prev) => ({ ...prev, [key]: true }));
-    setToast(null);
-    try {
-      await api.rescueLeavingSoon({
-        media_server_id: item.media_server_id,
-        collection_id: item.collection_id,
-        title: item.title,
-      });
-      setLeavingItems((prev) =>
-        prev.filter(
-          (x) =>
-            !(x.collection_id === item.collection_id && x.media_server_id === item.media_server_id),
-        ),
-      );
-      setToast({
-        id: `rescue-${Date.now()}-${item.media_server_id}`,
-        type: "success",
-        title: t("requests.rescuedTitle"),
-        message: t("requests.rescuedToast", { title: item.title }),
-      });
-    } catch (err: unknown) {
-      const { message, diagnostic } = resolveRequestMutationError(
-        err,
-        t,
-        t("requests.rescueFailedToast"),
-      );
-      setToast({
-        id: `rescue-err-${Date.now()}-${item.media_server_id}`,
-        type: "error",
-        title: t("common.error"),
-        message,
-        diagnostic,
-      });
-    } finally {
-      setRescuingIds((prev) => ({ ...prev, [key]: false }));
-    }
-  };
+  const handleRescue = useCallback(
+    async (item: LeavingSoonItem) => {
+      const key = `${item.collection_id}:${item.media_server_id}`;
+      setRescuingIds((prev) => ({ ...prev, [key]: true }));
+      setToast(null);
+      try {
+        await api.rescueLeavingSoon({
+          media_server_id: item.media_server_id,
+          collection_id: item.collection_id,
+          title: item.title,
+        });
+        setLeavingItems((prev) =>
+          prev.filter(
+            (x) =>
+              !(x.collection_id === item.collection_id && x.media_server_id === item.media_server_id),
+          ),
+        );
+        setToast({
+          id: `rescue-${Date.now()}-${item.media_server_id}`,
+          type: "success",
+          title: t("requests.rescuedTitle"),
+          message: t("requests.rescuedToast", { title: item.title }),
+        });
+      } catch (err: unknown) {
+        const { message, diagnostic } = resolveRequestMutationError(
+          err,
+          t,
+          t("requests.rescueFailedToast"),
+        );
+        setToast({
+          id: `rescue-err-${Date.now()}-${item.media_server_id}`,
+          type: "error",
+          title: t("common.error"),
+          message,
+          diagnostic,
+        });
+      } finally {
+        setRescuingIds((prev) => ({ ...prev, [key]: false }));
+      }
+    },
+    [t],
+  );
 
   // A page full of settled requests changes about as often as the library
   // does; one with a live download changes every few seconds.
@@ -905,6 +1184,7 @@ export default function RequestsPage() {
     activeMs: POLL_INTERVAL,
     idleMs: IDLE_POLL_INTERVAL,
     isActive: hasMovingRequest || postKickstartFastPoll,
+    enabled: !sessionExpired,
   });
 
   // Load supplementary subtitle badges and Leaving Soon items once on mount
@@ -914,9 +1194,28 @@ export default function RequestsPage() {
     void fetchLeavingSoon();
   }, [fetchMySubtitles, fetchLeavingSoon]);
 
-  // Debounced search on Discover
+  const handleHasQueryChange = useCallback((nextHasQuery: boolean) => {
+    setHasQuery(nextHasQuery);
+  }, []);
+
+  const handleCommitQuery = useCallback((nextQuery: string) => {
+    setCommittedQuery(nextQuery);
+  }, []);
+
+  const handleClearSearch = useCallback(() => {
+    searchInputRef.current?.clear();
+    searchSeqRef.current++;
+    setHasQuery(false);
+    setCommittedQuery("");
+    setCandidates([]);
+    setHasSearched(false);
+    setSearchError(false);
+    setSearching(false);
+  }, []);
+
+  // Discover search (debounced 350 ms in RequestsSearchInput).
   useEffect(() => {
-    const trimmed = query.trim();
+    const trimmed = committedQuery.trim();
     if (!trimmed) {
       searchSeqRef.current++;
       setCandidates([]);
@@ -927,37 +1226,37 @@ export default function RequestsPage() {
     }
 
     const controller = new AbortController();
-    const timer = window.setTimeout(async () => {
-      const seq = ++searchSeqRef.current;
-      setSearching(true);
-      setSearchError(false);
-      try {
-        const res = await api.searchMedia(
-          trimmed,
-          searchType === "all" ? undefined : searchType,
-          controller.signal,
-        );
+    const seq = ++searchSeqRef.current;
+    setSearching(true);
+    setSearchError(false);
+    void api
+      .searchMedia(
+        trimmed,
+        searchType === "all" ? undefined : searchType,
+        controller.signal,
+      )
+      .then((res) => {
         if (seq !== searchSeqRef.current || controller.signal.aborted) return; // a newer search has started
         const searchDegraded = Boolean(res.degraded && Object.keys(res.degraded).length > 0);
         setCandidates(res.candidates);
         setSearchError(searchDegraded);
         setHasSearched(true);
-      } catch (err) {
+      })
+      .catch((err) => {
         if (isAbortError(err) || seq !== searchSeqRef.current) return;
         console.warn("Discover search error:", err);
         setCandidates([]);
         setSearchError(true);
         setHasSearched(true);
-      } finally {
+      })
+      .finally(() => {
         if (seq === searchSeqRef.current && !controller.signal.aborted) setSearching(false);
-      }
-    }, 350);
+      });
 
     return () => {
-      window.clearTimeout(timer);
       controller.abort();
     };
-  }, [query, searchType, searchNonce]);
+  }, [committedQuery, searchType, searchNonce]);
 
   const resolveApiMessage = useCallback(
     (
@@ -1131,78 +1430,81 @@ export default function RequestsPage() {
     [t, resolveApiMessage, startKickstartCooldown, activatePostKickstartFastPoll, fetchMyRequests],
   );
 
-  const handleCreateRequest = async (candidate: RequestSearchCandidate) => {
-    setRequestingKeys((prev) => ({ ...prev, [candidate.rating_key]: true }));
-    setToast(null);
-    try {
-      const res = await api.createRequest({
-        rating_key: candidate.rating_key,
-        title: candidate.title,
-        media_type: candidate.media_type,
-        year: candidate.year,
-        thumb: candidate.thumb,
-      });
-      if (res.quota) {
-        setQuota(res.quota);
-      }
-      setRequestedKeys((prev) => ({
-        ...prev,
-        [candidate.rating_key]: {
+  const handleCreateRequest = useCallback(
+    async (candidate: RequestSearchCandidate) => {
+      setRequestingKeys((prev) => ({ ...prev, [candidate.rating_key]: true }));
+      setToast(null);
+      try {
+        const res = await api.createRequest({
+          rating_key: candidate.rating_key,
           title: candidate.title,
           media_type: candidate.media_type,
-          year: candidate.year ?? null,
-        },
-      }));
-      if (res.quota_exceeded || res.reason_code === "quota_exceeded") {
-        setToast({
-          id: `${Date.now()}-${candidate.rating_key}`,
-          type: "warning",
-          title: t("requests.requestQuotaTitle"),
-          message: resolveApiMessage(
-            res.message_key,
-            "requests.reasons.quota_exceeded",
-            t("requests.reasons.quota_exceeded"),
-            res.message,
-          ),
+          year: candidate.year,
+          thumb: candidate.thumb,
         });
-      } else {
-        const fallbackKey =
-          res.reason_code === "already_available"
-            ? "requests.reasons.already_available"
-            : "requests.requestSuccess";
-        const successMsg = resolveApiMessage(
-          res.message_key,
-          fallbackKey,
-          t("requests.requestSuccess"),
-          res.message,
+        if (res.quota) {
+          setQuota(res.quota);
+        }
+        setRequestedKeys((prev) => ({
+          ...prev,
+          [candidate.rating_key]: {
+            title: candidate.title,
+            media_type: candidate.media_type,
+            year: candidate.year ?? null,
+          },
+        }));
+        if (res.quota_exceeded || res.reason_code === "quota_exceeded") {
+          setToast({
+            id: `${Date.now()}-${candidate.rating_key}`,
+            type: "warning",
+            title: t("requests.requestQuotaTitle"),
+            message: resolveApiMessage(
+              res.message_key,
+              "requests.reasons.quota_exceeded",
+              t("requests.reasons.quota_exceeded"),
+              res.message,
+            ),
+          });
+        } else {
+          const fallbackKey =
+            res.reason_code === "already_available"
+              ? "requests.reasons.already_available"
+              : "requests.requestSuccess";
+          const successMsg = resolveApiMessage(
+            res.message_key,
+            fallbackKey,
+            t("requests.requestSuccess"),
+            res.message,
+          );
+          setToast({
+            id: `${Date.now()}-${candidate.rating_key}`,
+            type: "success",
+            title: t("requests.requestCreatedTitle"),
+            message: successMsg,
+            badge: t("requests.watchlistBadge"),
+          });
+        }
+        void fetchMyRequests();
+      } catch (err: unknown) {
+        console.error("Create request failed:", err);
+        const { message, diagnostic } = resolveRequestMutationError(
+          err,
+          t,
+          t("requests.failedToRequest"),
         );
         setToast({
           id: `${Date.now()}-${candidate.rating_key}`,
-          type: "success",
-          title: t("requests.requestCreatedTitle"),
-          message: successMsg,
-          badge: t("requests.watchlistBadge"),
+          type: "error",
+          title: t("requests.requestFailedTitle"),
+          message,
+          diagnostic,
         });
+      } finally {
+        setRequestingKeys((prev) => ({ ...prev, [candidate.rating_key]: false }));
       }
-      void fetchMyRequests();
-    } catch (err: unknown) {
-      console.error("Create request failed:", err);
-      const { message, diagnostic } = resolveRequestMutationError(
-        err,
-        t,
-        t("requests.failedToRequest"),
-      );
-      setToast({
-        id: `${Date.now()}-${candidate.rating_key}`,
-        type: "error",
-        title: t("requests.requestFailedTitle"),
-        message,
-        diagnostic,
-      });
-    } finally {
-      setRequestingKeys((prev) => ({ ...prev, [candidate.rating_key]: false }));
-    }
-  };
+    },
+    [t, resolveApiMessage, fetchMyRequests],
+  );
 
   const handleConfirmCancel = async () => {
     if (!itemToCancel) return;
@@ -1219,17 +1521,31 @@ export default function RequestsPage() {
         (r) => r.id !== cancelledId,
       );
       setRequests((prev) => prev.filter((r) => r.id !== cancelledId));
-      setToast({
-        id: `cancel-${Date.now()}`,
-        type: "success",
-        title: resolveApiMessage(
-          res.message_key,
-          "requests.cancelSuccess",
-          t("requests.cancelSuccess"),
-          res.message,
-        ),
-        message: cancelledTitle,
-      });
+      if (res.partial_failure || res.warning) {
+        setToast({
+          id: `cancel-${Date.now()}`,
+          type: "warning",
+          title: t("requests.cancelPartialTitle"),
+          message: resolveApiMessage(
+            res.message_key,
+            "requests.cancelPartialWarning",
+            t("requests.cancelPartialWarning"),
+            res.warning || res.message,
+          ),
+        });
+      } else {
+        setToast({
+          id: `cancel-${Date.now()}`,
+          type: "success",
+          title: resolveApiMessage(
+            res.message_key,
+            "requests.cancelSuccess",
+            t("requests.cancelSuccess"),
+            res.message,
+          ),
+          message: cancelledTitle,
+        });
+      }
       void fetchMyRequests();
     } catch (err: unknown) {
       console.error("Cancel request failed:", err);
@@ -1368,91 +1684,23 @@ export default function RequestsPage() {
   }, [flushWatchlistDeleteIfToast]);
 
   // Index watchlist rating_keys from `quota.watchlist_items` / `quota.pending_items`
-  // so completed or held audit items on the user's watchlist can also be removed in 1 tap.
-  const watchlistKeyByTitle = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const w of [...(quota?.watchlist_items ?? []), ...(quota?.pending_items ?? [])]) {
-      const rk = w.rating_key?.trim();
-      const norm = normalizeTitleKey(w.title);
-      if (rk && norm && !hiddenWatchlistKeys.has(rk) && !map.has(norm)) {
-        map.set(norm, rk);
-      }
-    }
-    return map;
-  }, [quota, hiddenWatchlistKeys]);
+  // by (media_type, normalized_title, year) so remakes and movie/show pairs never collide.
+  const watchlistKeyIndex = useMemo(
+    () => buildWatchlistKeyIndex(quota, hiddenWatchlistKeys),
+    [quota, hiddenWatchlistKeys],
+  );
 
   const resolveRatingKey = useCallback(
-    (item: RequestItemWithKey): string | null => {
-      const direct = item.rating_key?.trim();
-      if (direct && !hiddenWatchlistKeys.has(direct)) return direct;
-      if (item.id.startsWith("wl-")) {
-        const wlKey = item.id.replace(/^wl-/, "").trim();
-        if (wlKey && !hiddenWatchlistKeys.has(wlKey)) return wlKey;
-      }
-      return watchlistKeyByTitle.get(normalizeTitleKey(item.title)) ?? null;
-    },
-    [watchlistKeyByTitle, hiddenWatchlistKeys],
+    (item: RequestItemWithKey): string | null =>
+      resolveItemRatingKey(item, watchlistKeyIndex, hiddenWatchlistKeys),
+    [watchlistKeyIndex, hiddenWatchlistKeys],
   );
 
   // Build unified Watchlist / Held list across `requests` + `quota.watchlist_items` / `pending_items`.
-  const watchlistHeldItems = useMemo<RequestItemWithKey[]>(() => {
-    const out: RequestItemWithKey[] = [];
-    const seenKeys = new Set<string>();
-    const seenTitles = new Set<string>();
-
-    for (const r of requests) {
-      const rawKey =
-        (r as RequestItemWithKey).rating_key?.trim() ||
-        (r.id.startsWith("wl-") ? r.id.replace(/^wl-/, "").trim() : "");
-      if (rawKey && hiddenWatchlistKeys.has(rawKey)) continue;
-      const rk = resolveRatingKey(r);
-      const isWatchlisted = r.id.startsWith("wl-") || Boolean(rk);
-      const isHeld = Boolean(r.held_reason);
-      if (!isWatchlisted && !isHeld) continue;
-      if (r.status === "cancelled" && !rk) continue;
-      out.push({ ...r, rating_key: rk });
-      if (rk) seenKeys.add(rk);
-      seenTitles.add(normalizeTitleKey(r.title));
-    }
-
-    for (const w of [...(quota?.pending_items ?? []), ...(quota?.watchlist_items ?? [])]) {
-      const rk = w.rating_key?.trim() || null;
-      const norm = normalizeTitleKey(w.title);
-      if (rk && (hiddenWatchlistKeys.has(rk) || seenKeys.has(rk))) continue;
-      if (norm && seenTitles.has(norm)) continue;
-      if (rk) seenKeys.add(rk);
-      if (norm) seenTitles.add(norm);
-      const wStatus = (w.status || "").toLowerCase();
-      const isCompleted = wStatus === "available" || wStatus === "completed";
-      const heldReason: UserRequestItem["held_reason"] =
-        wStatus === "quota_exceeded"
-          ? "quota_exceeded"
-          : wStatus === "watchlist_cap"
-            ? "watchlist_cap"
-            : wStatus === "pending_approval" || wStatus === "pending" || wStatus === "held"
-              ? "pending_approval"
-              : null;
-
-      out.push({
-        id: rk ? `wl-${rk}` : `wl-${norm || w.title}`,
-        rating_key: rk,
-        title: w.title,
-        year: (w as { year?: number | null }).year ?? null,
-        media_type: w.media_type || "movie",
-        thumb: w.thumb ?? null,
-        poster: w.thumb ?? null,
-        has_file: isCompleted,
-        status: isCompleted ? "completed" : "queued",
-        progress: isCompleted ? 100 : 0,
-        download_speed: null,
-        eta: null,
-        created_at: null,
-        held_reason: heldReason,
-      });
-    }
-
-    return out;
-  }, [requests, quota, resolveRatingKey, hiddenWatchlistKeys]);
+  const watchlistHeldItems = useMemo<RequestItemWithKey[]>(
+    () => buildWatchlistHeldItems(requests, quota, watchlistKeyIndex, hiddenWatchlistKeys),
+    [requests, quota, watchlistKeyIndex, hiddenWatchlistKeys],
+  );
 
   // Pre-index user subtitle jobs by media type + normalized title for O(1) card badge lookups
   const subtitleIndex = useMemo(() => buildSubtitleIndex(mySubtitles), [mySubtitles]);
@@ -1474,6 +1722,11 @@ export default function RequestsPage() {
   const discoverStatusIndex = useMemo(
     () => buildDiscoverStatusIndex(visibleRequests),
     [visibleRequests],
+  );
+
+  const candidateStatuses = useMemo(
+    () => candidates.map((c) => matchDiscoverCandidateStatus(c, discoverStatusIndex)),
+    [candidates, discoverStatusIndex],
   );
 
   // Single-pass status counts and stuck list over `visibleRequests`
@@ -1511,37 +1764,58 @@ export default function RequestsPage() {
 
   // A stuck request is the one thing on this page nobody can resolve by
   // waiting, so it gets its own tab and a summary the owner can act on.
-  const stuckSummary =
-    stuckRequests.length === 0
-      ? ""
-      : t("requests.stuckSummary", {
-          titles: stuckRequests.map((r) => r.title).join(", "),
-        });
+  const stuckSummary = useMemo(
+    () =>
+      stuckRequests.length === 0
+        ? ""
+        : t("requests.stuckSummary", {
+            titles: stuckRequests.map((r) => r.title).join(", "),
+          }),
+    [stuckRequests, t],
+  );
 
   const hasRequestsDegraded = Object.keys(requestsDegraded).length > 0;
   const hasLeavingDegraded = Object.keys(leavingDegraded).length > 0;
-  const requestsDegradedServices = formatDegradedServices(requestsDegraded, isAdmin, t);
+  const requestsDegradedServices = useMemo(
+    () => formatDegradedServices(requestsDegraded, isAdmin, t),
+    [requestsDegraded, isAdmin, t],
+  );
 
-  const tabs: { key: TabKey; label: string; count: number; live?: boolean }[] = [
-    { key: "all", label: t("requests.tabs.all"), count: visibleRequests.length },
-    {
-      key: "downloading",
-      label: t("requests.tabs.downloading"),
-      count: countDownloading,
-      live: countDownloading > 0,
-    },
-    { key: "queued", label: t("requests.tabs.queued"), count: countQueued },
-    { key: "watchlist", label: t("requests.tabs.watchlist"), count: watchlistHeldItems.length },
-    { key: "completed", label: t("requests.tabs.completed"), count: countCompleted },
-    ...(stuckRequests.length > 0
-      ? [{ key: "stuck" as const, label: t("requests.tabs.stuck"), count: stuckRequests.length }]
-      : []),
-    ...(leavingConfigured && (leavingItems.length > 0 || hasLeavingDegraded || activeTab === "leaving")
-      ? [{ key: "leaving" as const, label: t("requests.tabs.leaving"), count: leavingItems.length }]
-      : []),
-  ];
+  const tabs = useMemo<{ key: TabKey; label: string; count: number; live?: boolean }[]>(
+    () => [
+      { key: "all", label: t("requests.tabs.all"), count: visibleRequests.length },
+      {
+        key: "downloading",
+        label: t("requests.tabs.downloading"),
+        count: countDownloading,
+        live: countDownloading > 0,
+      },
+      { key: "queued", label: t("requests.tabs.queued"), count: countQueued },
+      { key: "watchlist", label: t("requests.tabs.watchlist"), count: watchlistHeldItems.length },
+      { key: "completed", label: t("requests.tabs.completed"), count: countCompleted },
+      ...(stuckRequests.length > 0
+        ? [{ key: "stuck" as const, label: t("requests.tabs.stuck"), count: stuckRequests.length }]
+        : []),
+      ...(leavingConfigured && (leavingItems.length > 0 || hasLeavingDegraded || activeTab === "leaving")
+        ? [{ key: "leaving" as const, label: t("requests.tabs.leaving"), count: leavingItems.length }]
+        : []),
+    ],
+    [
+      t,
+      visibleRequests.length,
+      countDownloading,
+      countQueued,
+      watchlistHeldItems.length,
+      countCompleted,
+      stuckRequests.length,
+      leavingConfigured,
+      leavingItems.length,
+      hasLeavingDegraded,
+      activeTab,
+    ],
+  );
 
-  const searchActive = query.trim().length > 0;
+  const searchActive = hasQuery;
   const canLoadOlderInTab = hasMore && activeTab !== "watchlist" && activeTab !== "leaving";
 
   // An empty account has nothing to filter; the pills would only be noise.
@@ -1615,43 +1889,17 @@ export default function RequestsPage() {
           </BarButton>
         }
       >
-        <div className="relative mt-3 flex items-center">
-          <SearchIcon className="pointer-events-none absolute left-3.5 h-5 w-5 text-label-3" />
-          <input
-            ref={searchInputRef}
-            type="text"
-            inputMode="search"
-            enterKeyHint="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder={t("requests.searchPlaceholder")}
-            aria-label={t("requests.searchPlaceholder")}
-            className="search-field"
-          />
-          {searching ? (
-            <Spinner className="absolute right-3.5 h-5 w-5 text-label-3" />
-          ) : query ? (
-            <button
-              type="button"
-              onClick={() => {
-                setQuery("");
-                setCandidates([]);
-                setHasSearched(false);
-                setSearchError(false);
-              }}
-              className="absolute right-0 flex h-11 w-11 items-center justify-center"
-              aria-label={t("requests.clearSearch")}
-            >
-              <span className="flex h-5 w-5 items-center justify-center rounded-full bg-label-3 text-canvas">
-                <XIcon className="h-3 w-3 [stroke-width:3]" />
-              </span>
-            </button>
-          ) : null}
-        </div>
+        <RequestsSearchInput
+          ref={searchInputRef}
+          searching={searching}
+          onHasQueryChange={handleHasQueryChange}
+          onCommitQuery={handleCommitQuery}
+          onClear={handleClearSearch}
+        />
       </NavBar>
 
       <div className="mx-auto w-full max-w-3xl px-5 sm:px-6 lg:px-8">
-        {searchActive ? (
+        {searchActive && (
           /* Search results replace the list while a query is typed, as in any
              iOS search: two stacked lists competed for the same attention. */
           <section className="animate-fade-in">
@@ -1684,85 +1932,18 @@ export default function RequestsPage() {
 
             {candidates.length > 0 ? (
               <ul className="group-list">
-                {candidates.map((c) => {
-                  const isRequesting = Boolean(requestingKeys[c.rating_key]);
-                  const existingStatus = matchDiscoverCandidateStatus(c, discoverStatusIndex);
-                  const isSessionRequested =
-                    Boolean(requestedKeys[c.rating_key]) && !hiddenWatchlistKeys.has(c.rating_key);
-                  const isRequested = Boolean(existingStatus || isSessionRequested);
-                  const statusToneClass =
-                    existingStatus === "completed"
-                      ? "bg-positive/[0.14] text-positive"
-                      : existingStatus === "downloading"
-                        ? "bg-accent/[0.15] text-accent-text"
-                        : existingStatus === "queued"
-                          ? "bg-fill-2 text-label-2"
-                          : existingStatus === "stuck"
-                            ? "bg-warning/[0.14] text-warning"
-                            : isSessionRequested
-                              ? "bg-positive/[0.14] text-positive"
-                              : "btn-tinted";
-                  return (
-                    <li key={c.rating_key} className="row gap-3.5 py-3">
-                      <Poster src={c.thumb} alt={c.title} className="h-[72px] w-12 rounded-lg" />
-                      <div className="min-w-0 flex-1">
-                        <p className="line-clamp-2 text-body font-medium text-label" title={c.title}>
-                          {c.title}
-                        </p>
-                        <p className="text-subhead text-label-2">
-                          {[c.year, c.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show")]
-                            .filter(Boolean)
-                            .join(" · ")}
-                        </p>
-                        {c.summary && (
-                          <p className="mt-0.5 line-clamp-1 text-footnote text-label-3">
-                            {c.summary}
-                          </p>
-                        )}
-                      </div>
-                      <button
-                        type="button"
-                        disabled={isRequesting || isRequested}
-                        onClick={() => void handleCreateRequest(c)}
-                        className={[
-                          "btn btn-sm shrink-0 disabled:opacity-100",
-                          statusToneClass,
-                        ].join(" ")}
-                      >
-                        {isRequesting ? (
-                          <Spinner className="h-4 w-4" />
-                        ) : existingStatus === "completed" ? (
-                          <>
-                            <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
-                            <span>{t("requests.status.completed")}</span>
-                          </>
-                        ) : existingStatus === "downloading" ? (
-                          <>
-                            <ClockIcon className="h-4 w-4 [stroke-width:2.2]" />
-                            <span>{t("requests.status.downloading")}</span>
-                          </>
-                        ) : existingStatus === "queued" ? (
-                          <>
-                            <ClockIcon className="h-4 w-4 [stroke-width:2.2]" />
-                            <span>{t("requests.status.queued")}</span>
-                          </>
-                        ) : existingStatus === "stuck" ? (
-                          <>
-                            <AlertIcon className="h-4 w-4 [stroke-width:2.2]" />
-                            <span>{t("requests.status.stuck")}</span>
-                          </>
-                        ) : isSessionRequested ? (
-                          <>
-                            <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
-                            <span>{t("requests.requested")}</span>
-                          </>
-                        ) : (
-                          <span>{t("requests.request")}</span>
-                        )}
-                      </button>
-                    </li>
-                  );
-                })}
+                {candidates.map((c, idx) => (
+                  <DiscoverCandidateRow
+                    key={c.rating_key}
+                    candidate={c}
+                    existingStatus={candidateStatuses[idx] ?? null}
+                    isRequesting={Boolean(requestingKeys[c.rating_key])}
+                    isSessionRequested={
+                      Boolean(requestedKeys[c.rating_key]) && !hiddenWatchlistKeys.has(c.rating_key)
+                    }
+                    onRequest={handleCreateRequest}
+                  />
+                ))}
               </ul>
             ) : hasSearched && !searching ? (
               searchError ? (
@@ -1784,16 +1965,11 @@ export default function RequestsPage() {
                   framed
                   icon={<SearchIcon className="h-7 w-7" />}
                   title={t("requests.noCandidatesTitle")}
-                  blurb={t("requests.noCandidates", { query: query.trim() })}
+                  blurb={t("requests.noCandidates", { query: committedQuery })}
                   action={
                     <button
                       type="button"
-                      onClick={() => {
-                        setQuery("");
-                        setCandidates([]);
-                        setHasSearched(false);
-                        setSearchError(false);
-                      }}
+                      onClick={handleClearSearch}
                       className="btn btn-gray"
                     >
                       {t("requests.clearSearch")}
@@ -1805,8 +1981,8 @@ export default function RequestsPage() {
               <SearchRowsSkeleton count={4} />
             )}
           </section>
-        ) : (
-          <>
+        )}
+        <div hidden={searchActive}>
             {/* Filters */}
             {showFilters && (
               <ScrollFadeStrip scrollClassName="pb-1">
@@ -1879,7 +2055,7 @@ export default function RequestsPage() {
                             key={key}
                             item={item}
                             rescuing={Boolean(rescuingIds[key])}
-                            onRescue={() => void handleRescue(item)}
+                            onRescue={handleRescue}
                           />
                         );
                       })}
@@ -2122,8 +2298,7 @@ export default function RequestsPage() {
                 </>
               )}
             </div>
-          </>
-        )}
+        </div>
       </div>
 
       <ConfirmSheet
@@ -2153,6 +2328,224 @@ export default function RequestsPage() {
     </div>
   );
 }
+
+type RequestsSearchInputHandle = {
+  focus: () => void;
+  clear: () => void;
+};
+
+const RequestsSearchInput = memo(
+  forwardRef<
+    RequestsSearchInputHandle,
+    {
+      searching: boolean;
+      onHasQueryChange: (hasQuery: boolean) => void;
+      onCommitQuery: (query: string) => void;
+      onClear: () => void;
+    }
+  >(function RequestsSearchInput(
+    { searching, onHasQueryChange, onCommitQuery, onClear },
+    ref,
+  ) {
+    const { t } = useTranslation();
+    const [value, setValue] = useState("");
+    const inputRef = useRef<HTMLInputElement>(null);
+    const debounceTimerRef = useRef<number | null>(null);
+    const wasNonEmptyRef = useRef(false);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        focus: () => {
+          inputRef.current?.focus();
+        },
+        clear: () => {
+          if (debounceTimerRef.current !== null) {
+            window.clearTimeout(debounceTimerRef.current);
+            debounceTimerRef.current = null;
+          }
+          wasNonEmptyRef.current = false;
+          setValue("");
+        },
+      }),
+      [],
+    );
+
+    useEffect(() => {
+      return () => {
+        if (debounceTimerRef.current !== null) {
+          window.clearTimeout(debounceTimerRef.current);
+          debounceTimerRef.current = null;
+        }
+      };
+    }, []);
+
+    const handleChange = (next: string) => {
+      setValue(next);
+      const trimmed = next.trim();
+      const isNonEmpty = trimmed.length > 0;
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      if (isNonEmpty !== wasNonEmptyRef.current) {
+        wasNonEmptyRef.current = isNonEmpty;
+        onHasQueryChange(isNonEmpty);
+      }
+      if (!isNonEmpty) {
+        onCommitQuery("");
+        return;
+      }
+      debounceTimerRef.current = window.setTimeout(() => {
+        debounceTimerRef.current = null;
+        onCommitQuery(trimmed);
+      }, 350);
+    };
+
+    const handleClear = () => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      wasNonEmptyRef.current = false;
+      setValue("");
+      onClear();
+    };
+
+    return (
+      <div className="relative mt-3 flex items-center">
+        <SearchIcon className="pointer-events-none absolute left-3.5 h-5 w-5 text-label-3" />
+        <input
+          ref={inputRef}
+          type="text"
+          inputMode="search"
+          enterKeyHint="search"
+          value={value}
+          onChange={(e) => handleChange(e.target.value)}
+          placeholder={t("requests.searchPlaceholder")}
+          aria-label={t("requests.searchPlaceholder")}
+          className="search-field"
+        />
+        {searching ? (
+          <Spinner className="absolute right-3.5 h-5 w-5 text-label-3" />
+        ) : value ? (
+          <button
+            type="button"
+            onClick={handleClear}
+            className="absolute right-0 flex h-11 w-11 items-center justify-center"
+            aria-label={t("requests.clearSearch")}
+          >
+            <span className="flex h-5 w-5 items-center justify-center rounded-full bg-label-3 text-canvas">
+              <XIcon className="h-3 w-3 [stroke-width:3]" />
+            </span>
+          </button>
+        ) : null}
+      </div>
+    );
+  }),
+);
+
+const DiscoverCandidateRow = memo(function DiscoverCandidateRow({
+  candidate,
+  existingStatus,
+  isRequesting,
+  isSessionRequested,
+  onRequest,
+}: {
+  candidate: RequestSearchCandidate;
+  existingStatus: DiscoverRequestStatus | null;
+  isRequesting: boolean;
+  isSessionRequested: boolean;
+  onRequest: (candidate: RequestSearchCandidate) => void;
+}) {
+  const { t } = useTranslation();
+  const isRequested = Boolean(existingStatus || isSessionRequested);
+  const mediaTypeLabel =
+    normalizeRequestMediaType(candidate.media_type) === "movie"
+      ? t("subtitles.movie")
+      : t("subtitles.show");
+  const statusToneClass =
+    existingStatus === "completed"
+      ? "bg-positive/[0.14] text-positive"
+      : existingStatus === "downloading" || existingStatus === "importing"
+        ? "bg-accent/[0.15] text-accent-text"
+        : existingStatus === "queued"
+          ? "bg-fill-2 text-label-2"
+          : existingStatus === "stuck"
+            ? "bg-warning/[0.14] text-warning"
+            : isSessionRequested
+              ? "bg-positive/[0.14] text-positive"
+              : "btn-tinted";
+
+  return (
+    <li className="row gap-3.5 py-3">
+      <Poster src={candidate.thumb} alt={candidate.title} className="h-[72px] w-12 rounded-lg" />
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <p
+            className="min-w-0 truncate text-body font-semibold text-label"
+            title={candidate.title}
+          >
+            {candidate.title}
+          </p>
+          {candidate.year != null && (
+            <span className="inline-flex shrink-0 items-center rounded-md bg-fill-2 px-2 py-0.5 text-caption font-medium tabular-nums text-label-2">
+              {candidate.year}
+            </span>
+          )}
+          <span className="inline-flex shrink-0 items-center rounded-md bg-fill-2 px-2 py-0.5 text-caption font-medium text-label-2">
+            {mediaTypeLabel}
+          </span>
+        </div>
+        {candidate.summary && (
+          <p className="mt-1 line-clamp-1 text-footnote text-label-3">
+            {candidate.summary}
+          </p>
+        )}
+      </div>
+      <button
+        type="button"
+        disabled={isRequesting || isRequested}
+        onClick={() => void onRequest(candidate)}
+        className={[
+          "btn btn-sm shrink-0 disabled:opacity-100",
+          statusToneClass,
+        ].join(" ")}
+      >
+        {isRequesting ? (
+          <Spinner className="h-4 w-4" />
+        ) : existingStatus === "completed" ? (
+          <>
+            <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
+            <span>{t("requests.status.completed")}</span>
+          </>
+        ) : existingStatus === "downloading" ? (
+          <>
+            <ClockIcon className="h-4 w-4 [stroke-width:2.2]" />
+            <span>{t("requests.status.downloading")}</span>
+          </>
+        ) : existingStatus === "queued" ? (
+          <>
+            <ClockIcon className="h-4 w-4 [stroke-width:2.2]" />
+            <span>{t("requests.status.queued")}</span>
+          </>
+        ) : existingStatus === "stuck" ? (
+          <>
+            <AlertIcon className="h-4 w-4 [stroke-width:2.2]" />
+            <span>{t("requests.status.stuck")}</span>
+          </>
+        ) : isSessionRequested ? (
+          <>
+            <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
+            <span>{t("requests.requested")}</span>
+          </>
+        ) : (
+          <span>{t("requests.request")}</span>
+        )}
+      </button>
+    </li>
+  );
+});
 
 const STATUS_TAG: Record<UserRequestItem["status"], string> = {
   stuck: "tag-amber",
@@ -2191,7 +2584,7 @@ export const RequestCard = memo(function RequestCard({
   onCancel: (item: RequestItemWithKey) => void;
 }) {
   const { t } = useTranslation();
-  const navigate = useNavigate();
+  const { openReportIssue } = useReportIssue();
   const {
     owner_name: owner,
     discord_invite_url: discordInvite,
@@ -2324,7 +2717,7 @@ export const RequestCard = memo(function RequestCard({
       {isDownloading && (
         <div className="mt-4">
           <div className="flex items-baseline justify-between gap-3 text-footnote">
-            <span className="min-w-0 truncate text-label-2">
+            <span className="min-w-0 break-words leading-snug text-label-2">
               {isIdle
                 ? t("requests.waitingForDownload")
                 : eta
@@ -2352,7 +2745,7 @@ export const RequestCard = memo(function RequestCard({
       {isImporting && (
         <div className="mt-4">
           <div className="flex items-baseline justify-between gap-3 text-footnote">
-            <span className="min-w-0 truncate text-label-2">
+            <span className="min-w-0 break-words leading-snug text-label-2">
               {t("requests.importingToLibrary")}
             </span>
             <span className="shrink-0 font-semibold tabular-nums text-info">
@@ -2373,7 +2766,7 @@ export const RequestCard = memo(function RequestCard({
       {isStuck && progress > 0 && (
         <div className="mt-4">
           <div className="flex items-baseline justify-between gap-3 text-footnote">
-            <span className="min-w-0 truncate text-warning">
+            <span className="min-w-0 break-words leading-snug text-warning">
               {t("requests.stoppedAt", { progress: Math.round(progress) })}
             </span>
             <span className="shrink-0 font-semibold tabular-nums text-warning">
@@ -2423,7 +2816,7 @@ export const RequestCard = memo(function RequestCard({
               {needsOwner && (
                 <button
                   type="button"
-                  onClick={() => navigate("/", { state: { escalate: stuckSummary } })}
+                  onClick={() => openReportIssue({ initialSummary: stuckSummary })}
                   className="btn btn-filled btn-wrap min-w-[180px] flex-1 px-4"
                 >
                   {discordConfigured ? (
@@ -2648,14 +3041,14 @@ export const RequestCard = memo(function RequestCard({
   );
 });
 
-function LeavingSoonCard({
+const LeavingSoonCard = memo(function LeavingSoonCard({
   item,
   rescuing,
   onRescue,
 }: {
   item: LeavingSoonItem;
   rescuing: boolean;
-  onRescue: () => void;
+  onRescue: (item: LeavingSoonItem) => void;
 }) {
   const { t } = useTranslation();
   const countdown =
@@ -2697,7 +3090,7 @@ function LeavingSoonCard({
         <button
           type="button"
           disabled={rescuing}
-          onClick={onRescue}
+          onClick={() => void onRescue(item)}
           className="btn btn-sm btn-filled gap-1.5"
         >
           {rescuing ? <Spinner className="h-4 w-4" /> : <HeartIcon className="h-4 w-4" />}
@@ -2718,17 +3111,7 @@ function LeavingSoonCard({
       </div>
     </article>
   );
-}
-
-function formatQuotaResetDate(raw: string | null | undefined, lang: "el" | "en"): string | null {
-  if (!raw) return null;
-  const parsed = new Date(raw);
-  if (Number.isNaN(parsed.getTime())) return raw;
-  return parsed.toLocaleDateString(lang === "el" ? "el-GR" : "en-US", {
-    month: "short",
-    day: "numeric",
-  });
-}
+});
 
 function formatQuotaCompactSummary(
   quota: UserQuotaSummary,
@@ -2780,7 +3163,7 @@ function QuotaMeterDetails({
 }) {
   const { t } = useTranslation();
   const rawReset = quota.movie?.reset_date || quota.show?.reset_date;
-  const resetDate = formatQuotaResetDate(rawReset, lang);
+  const resetDate = formatShortDate(rawReset, lang);
   const exceeded = Boolean(quota.any_exceeded);
 
   const movieCap = quota.movie?.watchlist_cap;

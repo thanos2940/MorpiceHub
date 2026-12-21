@@ -10,6 +10,7 @@ and batching live in app/subtitles.py and apply to both paths alike.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import timedelta
@@ -20,7 +21,7 @@ from pydantic import BaseModel, Field
 from sqlmodel import Session, col, select
 
 from app import subtitles
-from app.auth.deps import get_current_user, get_current_user_detached
+from app.auth.deps import get_current_user
 from app.config import settings
 from app.db import engine, get_session
 from app.errors import retry_after_headers
@@ -28,6 +29,9 @@ from app.integrations.base import (
     CircuitBreakerOpenError,
     IntegrationError,
     ServiceMaintenanceError,
+    call_integration,
+    record_maintenance,
+    sanitize_error_message,
 )
 from app.integrations.discord import discord
 from app.integrations.omnisub import OmnisubError, omnisub
@@ -112,7 +116,7 @@ def _refuse(
 
 @router.get("/me")
 async def my_subtitle_requests(
-    user: User = Depends(get_current_user_detached),
+    user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """The caller's requests (a whole-show batch is one item). Opening the page
     is seeing them, so finished ones stop counting towards the tab badge."""
@@ -173,13 +177,22 @@ async def recent_watched_for_subtitles(
 ) -> dict[str, Any]:
     """Unique recently watched titles for the caller that exist in the library."""
     if not omnisub.configured or not tautulli.configured or not user.tautulli_user_id:
-        return {"items": []}
+        return {"items": [], "degraded": {}, "maintenance": []}
 
-    try:
-        history = await tautulli.get_user_history(user.tautulli_user_id, length=15)
-    except IntegrationError as exc:
-        log.debug("Recent history for subtitles skipped: %s", exc)
-        return {"items": []}
+    degraded: dict[str, str] = {}
+    maintenance: list[str] = []
+    history_outcome = await call_integration(
+        "tautulli",
+        lambda: tautulli.get_user_history(user.tautulli_user_id, length=15),
+        default=[],
+        degraded=degraded,
+        maintenance=maintenance,
+        logger=log,
+        context="Recent history for subtitles",
+    )
+    if history_outcome.status != "ok":
+        return {"items": [], "degraded": degraded, "maintenance": maintenance}
+    history = history_outcome.value
 
     seen: set[tuple[str, str]] = set()
     queries: list[tuple[str, str, int | None]] = []
@@ -210,24 +223,44 @@ async def recent_watched_for_subtitles(
             break
 
     if not queries:
-        return {"items": []}
-
-    import asyncio
+        return {"items": [], "degraded": degraded, "maintenance": maintenance}
 
     results = await asyncio.gather(
-        *(subtitles.find_library_titles(q, mtype, year=yr, limit=1) for q, mtype, yr in queries),
+        *(
+            subtitles.find_library_titles_with_status(q, mtype, year=yr, limit=1)
+            for q, mtype, yr in queries
+        ),
         return_exceptions=True,
     )
     items: list[dict] = []
     seen_keys: set[str] = set()
     for batch in results:
-        if isinstance(batch, list) and batch:
-            cand = batch[0]
+        if isinstance(batch, ServiceMaintenanceError):
+            svc = (batch.service or "library").strip().lower()
+            log.debug("Recent subtitles library lookup skipped (%s in maintenance mode)", svc)
+            record_maintenance(maintenance, svc)
+            continue
+        if isinstance(batch, Exception):
+            sanitized = sanitize_error_message(batch)
+            svc = (
+                batch.service.strip().lower()
+                if isinstance(batch, IntegrationError) and batch.service
+                else "library"
+            )
+            log.warning("Recent subtitles library lookup failed (%s): %s", svc, sanitized)
+            degraded.setdefault(svc, sanitized)
+            continue
+        for src, err_msg in batch.degraded.items():
+            degraded.setdefault(src, err_msg)
+        for svc in batch.maintenance:
+            record_maintenance(maintenance, svc)
+        if batch.items:
+            cand = batch.items[0]
             ckey = cand.get("key") or f"{cand.get('media_type')}:{cand.get('title')}"
             if ckey not in seen_keys:
                 seen_keys.add(ckey)
                 items.append(cand)
-    return {"items": items}
+    return {"items": items, "degraded": degraded, "maintenance": maintenance}
 
 
 @router.post("/search")
@@ -237,8 +270,13 @@ async def search_library(
 ) -> dict[str, Any]:
     """Library titles matching a query — only things the server actually has."""
     if not omnisub.configured:
-        return {"candidates": []}
-    return {"candidates": await subtitles.find_library_titles(body.query, body.media_type, limit=6)}
+        return {"candidates": [], "degraded": {}, "maintenance": []}
+    result = await subtitles.find_library_titles_with_status(body.query, body.media_type, limit=6)
+    return {
+        "candidates": result.items,
+        "degraded": result.degraded,
+        "maintenance": result.maintenance,
+    }
 
 
 @router.post("/lookup")
@@ -264,7 +302,7 @@ async def lookup_subtitles(
 @router.post("/request")
 async def request_subtitles(
     body: TargetBody,
-    user: User = Depends(get_current_user_detached),
+    user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     item = _item(body)
     admin = subtitles.is_admin(user)
@@ -313,7 +351,7 @@ def _load_owned_request(session: Session, request_id: int, user: User) -> Subtit
 @router.get("/{request_id}")
 async def get_subtitle_request(
     request_id: int,
-    user: User = Depends(get_current_user_detached),
+    user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Detailed status, per-episode breakdown, error, and recent logs for one request."""
     with Session(engine, expire_on_commit=False) as session:
@@ -331,7 +369,7 @@ async def get_subtitle_request(
 @router.post("/{request_id}/cancel")
 async def cancel_subtitle_request(
     request_id: int,
-    user: User = Depends(get_current_user_detached),
+    user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Cancel a pending/active subtitle request (owner or admin)."""
     with Session(engine, expire_on_commit=False) as session:
@@ -358,7 +396,7 @@ async def cancel_subtitle_request(
 async def escalate_subtitle_request(
     request_id: int,
     body: EscalateBody,
-    user: User = Depends(get_current_user_detached),
+    user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Send a user message about a subtitle request to the admin via Discord."""
     with Session(engine, expire_on_commit=False) as session:

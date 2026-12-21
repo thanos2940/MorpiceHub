@@ -45,7 +45,7 @@ router = APIRouter(tags=["admin"])
 _ERROR_STATUS_MAP = {
     "bad_request": status.HTTP_400_BAD_REQUEST,
     "not_found": status.HTTP_404_NOT_FOUND,
-    "unprocessable": status.HTTP_422_UNPROCESSABLE_ENTITY,
+    "unprocessable": status.HTTP_422_UNPROCESSABLE_CONTENT,
     "unavailable": status.HTTP_503_SERVICE_UNAVAILABLE,
     "upstream": status.HTTP_502_BAD_GATEWAY,
 }
@@ -670,11 +670,10 @@ async def admin_shared_mutations(
 async def admin_revert_shared_mutation(
     audit_id: int,
     admin: User = Depends(require_admin),
-    session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """Revert an audited shared-state mutation (e.g. negate a subtitle timing shift)."""
     try:
-        res = await admin_ops.revert_subtitle_timing(session, admin, audit_id)
+        res = await admin_ops.revert_subtitle_timing(None, admin, audit_id)
     except AdminOpsError as exc:
         _raise_http_error(exc, f"Admin revert shared mutation {audit_id} failed")
 

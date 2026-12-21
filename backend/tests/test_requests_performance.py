@@ -650,7 +650,13 @@ def test_get_my_requests_default_limit_50_and_offset_pagination(
     # Out-of-range offset returns empty list and has_more=False
     resp_empty = client.get("/api/requests/me?limit=50&offset=500")
     assert resp_empty.status_code == 200
-    assert resp_empty.json() == {"requests": [], "quota": None, "has_more": False, "degraded": {}}
+    assert resp_empty.json() == {
+        "requests": [],
+        "quota": None,
+        "has_more": False,
+        "degraded": {},
+        "maintenance": [],
+    }
 
 
 @pytest.mark.asyncio
@@ -1103,7 +1109,7 @@ def test_offset_gt_0_terminal_page_skips_all_live_upstream_fanout(
     resp_p2 = client.get("/api/requests/me?limit=50&offset=50")
     assert resp_p2.status_code == 200
     body2 = resp_p2.json()
-    assert set(body2.keys()) == {"requests", "quota", "has_more", "degraded"}
+    assert set(body2.keys()) == {"requests", "quota", "has_more", "degraded", "maintenance"}
     assert body2["quota"] is None
     assert body2["has_more"] is False
     assert len(body2["requests"]) == 5
@@ -1230,7 +1236,7 @@ def test_offset_gt_0_mixed_movie_page_fetches_only_needed_services(
     resp = client.get("/api/requests/me?limit=50&offset=50")
     assert resp.status_code == 200
     body = resp.json()
-    assert set(body.keys()) == {"requests", "quota", "has_more", "degraded"}
+    assert set(body.keys()) == {"requests", "quota", "has_more", "degraded", "maintenance"}
 
     # Only movie-relevant live services were called; watchlist and Sonarr were skipped
     assert counts["downloads"] == 1

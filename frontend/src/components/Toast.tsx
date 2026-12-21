@@ -10,6 +10,7 @@ import {
   InfoIcon,
   XIcon,
 } from "./Icons";
+import { useLiveAnnouncer } from "./LiveAnnouncer";
 
 export type ToastType = "success" | "error" | "info" | "warning";
 
@@ -68,8 +69,19 @@ function isEditableElement(el: Element | null): boolean {
   );
 }
 
+export function formatToastAnnouncement(toast: Pick<ToastData, "title" | "message">): string {
+  const title = toast.title.trim();
+  const message = toast.message.trim();
+  if (title && message) {
+    if (title === message) return title;
+    return /[.!?…]$/.test(title) ? `${title} ${message}` : `${title}. ${message}`;
+  }
+  return title || message;
+}
+
 export function Toast({ toast, onClose, showDiagnostics = false, onPauseChange }: ToastProps) {
   const { t, i18n } = useTranslation();
+  const { announce } = useLiveAnnouncer();
   const canPortal = typeof document !== "undefined";
   const [renderedToast, setRenderedToast] = useState<ToastData | null>(toast);
   const [exiting, setExiting] = useState(false);
@@ -186,6 +198,13 @@ export function Toast({ toast, onClose, showDiagnostics = false, onPauseChange }
         return undefined;
     }
   };
+
+  useEffect(() => {
+    if (!toast) return;
+    const text = formatToastAnnouncement(toast);
+    if (!text) return;
+    announce(text, toast.type === "error" ? "assertive" : "polite");
+  }, [toast?.id, toast?.type, toast?.title, toast?.message, announce]);
 
   useEffect(() => {
     setIsPaused(false);
@@ -382,7 +401,6 @@ export function Toast({ toast, onClose, showDiagnostics = false, onPauseChange }
     return null;
   }
 
-  const isError = activeToast?.type === "error";
   const cardClassName =
     "material-thick pointer-events-auto relative w-full max-w-md touch-none select-none overflow-hidden rounded-card p-3.5 shadow-[0_16px_40px_-12px_rgb(0_0_0/0.75)] ring-1 ring-inset ring-white/[0.1]";
 
@@ -506,18 +524,12 @@ export function Toast({ toast, onClose, showDiagnostics = false, onPauseChange }
                 }
               }}
               className={`${cardClassName} ${exiting ? "animate-toast-out" : "animate-toast-in"}`}
-              role={isError ? "alert" : "status"}
-              aria-live={isError ? "assertive" : "polite"}
             >
               {renderToastBody(activeToast)}
             </div>
           )
         : toast && (
-            <div
-              className={cardClassName}
-              role={isError ? "alert" : "status"}
-              aria-live={isError ? "assertive" : "polite"}
-            >
+            <div className={cardClassName}>
               {renderToastBody(toast)}
             </div>
           )}

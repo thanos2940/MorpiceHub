@@ -215,12 +215,15 @@ def mock_radarr_configured(monkeypatch):
         return {"id": 1, "name": "MoviesSearch"}
     async def fake_put(path, json=None):
         return json or {}
+    async def fake_queue():
+        return []
 
     monkeypatch.setattr(radarr, "get_tags", fake_tags)
     monkeypatch.setattr(radarr, "get_quality_profiles", fake_profiles)
     monkeypatch.setattr(radarr, "get_root_folders", fake_roots)
     monkeypatch.setattr(radarr, "search_movies", fake_cmd)
     monkeypatch.setattr(radarr, "put", fake_put)
+    monkeypatch.setattr(radarr, "get_queue", fake_queue)
     return radarr
 
 
@@ -246,6 +249,8 @@ def mock_sonarr_configured(monkeypatch):
         return json or {}
     async def fake_episodes(series_id, season_number=None):
         return [{"id": 401, "seasonNumber": 1, "episodeNumber": 4, "monitored": True}]
+    async def fake_queue():
+        return []
 
     monkeypatch.setattr(sonarr, "get_tags", fake_tags)
     monkeypatch.setattr(sonarr, "get_quality_profiles", fake_profiles)
@@ -255,6 +260,7 @@ def mock_sonarr_configured(monkeypatch):
     monkeypatch.setattr(sonarr, "search_episodes", fake_episodes_cmd)
     monkeypatch.setattr(sonarr, "get_episodes", fake_episodes)
     monkeypatch.setattr(sonarr, "put", fake_put)
+    monkeypatch.setattr(sonarr, "get_queue", fake_queue)
     return sonarr
 
 
@@ -688,7 +694,7 @@ class TestTier1F5ResilientKickstartBackend:
         assert created_payload == {}
 
         internal = await radarr.add_or_search_movie(
-            term="New Unsynced Film", username=linked_user.username, allow_add=True
+            term="New Unsynced Film", allow_add=True
         )
         assert internal["ok"] is True
         assert created_payload.get("monitored") is True
@@ -731,7 +737,7 @@ class TestTier1F5ResilientKickstartBackend:
         assert created_payload == {}
 
         internal = await sonarr.add_or_search_series(
-            term="New Unsynced Series", username=linked_user.username, allow_add=True
+            term="New Unsynced Series", allow_add=True
         )
         assert internal["ok"] is True
         assert created_payload.get("monitored") is True
@@ -1062,7 +1068,7 @@ class TestTier1F10ToastNotifications:
         data = resp.json()
         assert data.get("ok") is True or data.get("status") == "ok"
 
-    def test_f10_05_request_cancel_success_payload_structure(self, authed_client, db, linked_user):
+    def test_f10_05_request_cancel_success_payload_structure(self, authed_client, mock_discover_spy, db, linked_user):
         audit = RequestAudit(user_id=linked_user.id, media_type="movie", title="To Cancel", external_id="rk-cancel", backend="pulsarr", result="submitted")
         db.add(audit)
         db.commit()
@@ -1606,7 +1612,7 @@ class TestTier3CrossFeatureCombinations:
         assert can_kickstart(unmonitored_item) is True
         assert can_kickstart(downloading_active_item) is False
 
-    def test_tier3_08_kickstart_then_cancel_request_workflow(self, authed_client, mock_radarr_configured, monkeypatch, db, linked_user):
+    def test_tier3_08_kickstart_then_cancel_request_workflow(self, authed_client, mock_discover_spy, mock_radarr_configured, monkeypatch, db, linked_user):
         audit = RequestAudit(user_id=linked_user.id, media_type="movie", title="Regret Request", external_id="rk-rr", backend="pulsarr", result="submitted")
         db.add(audit)
         db.commit()

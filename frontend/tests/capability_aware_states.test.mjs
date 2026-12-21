@@ -18,15 +18,16 @@ test("AppConfig and DEFAULTS expose discord_configured boolean defaulting to fal
 
 test("Subtitles.tsx unifies unconfigured empty state with role-aware actions and neutral escalation", () => {
   const subtitlesTsx = readSrc("pages/Subtitles.tsx");
-  assert.match(subtitlesTsx, /const \{ user \} = useAuth\(\);/);
+  assert.match(subtitlesTsx, /const \{ user(, sessionExpired)? \} = useAuth\(\);/);
   assert.match(subtitlesTsx, /const showUnifiedUnconfigured = !configured && mine !== null && allRequests\.length === 0;/);
   assert.match(subtitlesTsx, /t\("subtitles\.unconfiguredTitle"\)/);
   assert.match(subtitlesTsx, /t\("subtitles\.unconfiguredAdminBlurb"\)/);
   assert.match(subtitlesTsx, /t\("subtitles\.unconfiguredMemberBlurb"\)/);
   assert.match(subtitlesTsx, /to="\/admin\?tab=integrations"/);
   assert.match(subtitlesTsx, /to="\/"/);
-  assert.match(subtitlesTsx, /t\("subtitles\.reportTitle", \{ owner \}\)/);
-  assert.match(subtitlesTsx, /t\("subtitles\.reportSend"\)/);
+  const reportSheetTsx = readSrc("components/ReportIssueSheet.tsx");
+  assert.match(reportSheetTsx, /t\("triage\.reportCardTitle", \{ owner: ownerName \}\)/);
+  assert.match(reportSheetTsx, /t\("triage\.reportCardBlurb", \{ owner: ownerName \}\)/);
   assert.match(subtitlesTsx, /t\("subtitles\.messageOwner", \{ owner \}\)/);
 });
 

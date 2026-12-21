@@ -29,6 +29,7 @@ test("Admin.tsx renders InlineErrorBanner above loaded tab panels when currentTa
 
 test("Admin.tsx exempts streams from the generic initial-load error card and adds Try again to the unreachable hero", () => {
   const admin = readSrc("pages/Admin.tsx");
+  const streamsTab = readSrc("pages/admin/StreamsTab.tsx");
 
   assert.match(
     admin,
@@ -38,14 +39,24 @@ test("Admin.tsx exempts streams from the generic initial-load error card and add
 
   assert.match(
     admin,
-    /const streamsUnreachable = Boolean\(tabErrors\.streams\) && !sessionsData;/,
-    "Admin.tsx must compute streamsUnreachable from tabErrors.streams and !sessionsData",
+    /hasStreamsError=\{Boolean\(tabErrors\.streams\)\}/,
+    "Admin.tsx must pass Boolean(tabErrors.streams) to StreamsTab",
+  );
+  assert.match(
+    admin,
+    /const handleRetryStreams = useCallback\(\(\) => \{\s*void loadTab\("streams", true\);\s*\}, \[loadTab\]\);/,
+    "Admin.tsx must wire handleRetryStreams to loadTab('streams', true)",
+  );
+  assert.match(
+    streamsTab,
+    /const streamsUnreachable = Boolean\(hasStreamsError\) && !sessionsData;/,
+    "StreamsTab.tsx must compute streamsUnreachable from hasStreamsError and !sessionsData",
   );
 
   assert.match(
-    admin,
-    /\{telemetryState === "unreachable" && \([\s\S]*?<button[\s\S]*?disabled=\{refreshing \|\| tabLoading\}[\s\S]*?onClick=\{\(\) => void loadTab\("streams", true\)\}[\s\S]*?\{t\("common\.retry"\)\}[\s\S]*?<\/button>[\s\S]*?\)\}/,
-    "Admin.tsx Streams unreachable hero must include a Try again button wired to loadTab('streams', true)",
+    streamsTab,
+    /\{telemetryState === "unreachable" && \([\s\S]*?<button[\s\S]*?disabled=\{retrying\}[\s\S]*?onClick=\{onRetry\}[\s\S]*?\{t\("common\.retry"\)\}[\s\S]*?<\/button>[\s\S]*?\)\}/,
+    "StreamsTab.tsx unreachable hero must include a Try again button wired to onRetry",
   );
 });
 

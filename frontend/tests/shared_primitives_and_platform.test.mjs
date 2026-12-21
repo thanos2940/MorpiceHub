@@ -110,9 +110,11 @@ test("QuotaMeterRow and progressToneClass are consolidated into standalone compo
   assert.match(quotaRow, /aria-label=\{`\$\{label\}: \$\{meter\.used\} \/ \$\{meter\.limit\}`\}/, "QuotaMeterRow progress bar must include usage in aria-label");
 
   const adminSrc = readSrc("pages/Admin.tsx");
+  const quotasSrc = readSrc("pages/admin/QuotasTab.tsx");
   assert.doesNotMatch(adminSrc, /function QuotaMeterRow\b/, "Admin.tsx must not define local QuotaMeterRow");
-  assert.match(adminSrc, /from "\.\.\/components\/QuotaMeterRow"/, "Admin.tsx must import QuotaMeterRow from standalone module");
-  assert.match(adminSrc, /variant="card"/, "Admin.tsx must use variant='card'");
+  assert.doesNotMatch(quotasSrc, /function QuotaMeterRow\b/, "QuotasTab.tsx must not define local QuotaMeterRow");
+  assert.match(quotasSrc, /from "\.\.\/\.\.\/components\/QuotaMeterRow"/, "QuotasTab.tsx must import QuotaMeterRow from standalone module");
+  assert.match(quotasSrc, /variant="card"/, "QuotasTab.tsx must use variant='card'");
 
   const chatWidgets = readSrc("components/ChatWidgets.tsx");
   assert.doesNotMatch(chatWidgets, /function QuotaMeterRow\b/, "ChatWidgets.tsx must not define local QuotaMeterRow");
@@ -128,6 +130,51 @@ test("No duplicate definitions of RefreshGlyph, PosterThumb, or MacIntel checks 
     assert.doesNotMatch(content, /function PosterThumb\b/, `Duplicate PosterThumb in ${rel}`);
     assert.doesNotMatch(content, /navigator\.platform\s*===\s*["']MacIntel["']/, `Inline MacIntel check in ${rel}`);
   }
+});
+
+test("Sheet, useSmoothReveal, ChatEffects, and Guides reuse shared usePresence and scroll utilities", () => {
+  const sheetSrc = readSrc("components/Sheet.tsx");
+  assert.match(
+    sheetSrc,
+    /import\s+\{\s*usePresence\s*\}\s+from\s+"\.\.\/hooks\/usePresence"/,
+    "Sheet.tsx must import usePresence from ../hooks/usePresence",
+  );
+  assert.equal(
+    (sheetSrc.match(/usePresence\(open,\s*EXIT_MS\)/g) ?? []).length,
+    2,
+    "Both Sheet and ConfirmSheet must call usePresence(open, EXIT_MS)",
+  );
+  assert.doesNotMatch(
+    sheetSrc,
+    /setTimeout\([^;]*\bEXIT_MS\b/,
+    "Sheet.tsx must not run manual EXIT_MS setTimeout timers",
+  );
+
+  for (const rel of ["hooks/useSmoothReveal.ts", "components/ChatEffects.tsx"]) {
+    const content = readSrc(rel);
+    assert.match(
+      content,
+      /import\s+\{[^}]*\bprefersReducedMotion\b[^}]*\}\s+from\s+"\.\.\/utils\/scroll"/,
+      `${rel} must import prefersReducedMotion from ../utils/scroll`,
+    );
+    assert.doesNotMatch(
+      content,
+      /function prefersReducedMotion\b/,
+      `${rel} must not define a local prefersReducedMotion helper`,
+    );
+  }
+
+  const guidesSrc = readSrc("pages/Guides.tsx");
+  assert.match(
+    guidesSrc,
+    /import\s+\{[^}]*\bscrollElementIntoView\b[^}]*\}\s+from\s+"\.\.\/utils\/scroll"/,
+    "Guides.tsx must import scrollElementIntoView from ../utils/scroll",
+  );
+  assert.doesNotMatch(
+    guidesSrc,
+    /prefers-reduced-motion:\s*reduce/,
+    "Guides.tsx must not inline a prefers-reduced-motion check",
+  );
 });
 
 test("RefreshIcon renders with strokeWidth=1.9, aria-hidden, and default h-5 w-5", () => {

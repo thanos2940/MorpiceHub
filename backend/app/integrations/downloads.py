@@ -566,13 +566,17 @@ async def get_filtered_download_telemetry(
         if is_service_in_maintenance("qbittorrent"):
             result = _telemetry([], available=False, reason="qBittorrent is in maintenance mode")
             result["maintenance"] = True
+            if include_queue_records:
+                result["_integration_errors"] = [ServiceMaintenanceError("qbittorrent")]
             return result
 
         try:
             telemetry = await qbittorrent.get_download_telemetry()
-        except ServiceMaintenanceError:
+        except ServiceMaintenanceError as exc:
             result = _telemetry([], available=False, reason="qBittorrent is in maintenance mode")
             result["maintenance"] = True
+            if include_queue_records:
+                result["_integration_errors"] = [exc]
             return result
         visible = []
         for raw in telemetry.get("downloads", []):
@@ -597,6 +601,7 @@ async def get_filtered_download_telemetry(
     degraded_reasons: list[str] = []
     maintenance_reasons: list[str] = []
     degraded: dict[str, str] = {}
+    integration_errors: list[IntegrationError] = []
     configured_services = 0
     failed_services = 0
     paused_services = 0
@@ -636,10 +641,16 @@ async def get_filtered_download_telemetry(
             qb_paused = True
             maintenance_reasons.append("qBittorrent is in maintenance mode")
             paused_services += 1
+            integration_errors.append(
+                transfer_res
+                if isinstance(transfer_res, ServiceMaintenanceError)
+                else ServiceMaintenanceError("qbittorrent")
+            )
         elif isinstance(transfer_res, IntegrationError):
             log.warning("qBittorrent unavailable, falling back to *arr queues only: %s", transfer_res)
             degraded_reasons.append(format_service_unavailable_reason("qBittorrent", transfer_res))
             degraded["qbittorrent"] = sanitize_error_message(transfer_res)
+            integration_errors.append(transfer_res)
             failed_services += 1
         elif isinstance(transfer_res, Exception):
             raise transfer_res
@@ -651,10 +662,16 @@ async def get_filtered_download_telemetry(
     if radarr_paused or isinstance(radarr_res, ServiceMaintenanceError):
         maintenance_reasons.append("Radarr is in maintenance mode")
         paused_services += 1
+        integration_errors.append(
+            radarr_res
+            if isinstance(radarr_res, ServiceMaintenanceError)
+            else ServiceMaintenanceError("radarr")
+        )
     elif isinstance(radarr_res, IntegrationError):
         log.warning("Radarr unavailable during download telemetry: %s", radarr_res)
         degraded_reasons.append(format_service_unavailable_reason("Radarr", radarr_res))
         degraded["radarr"] = sanitize_error_message(radarr_res)
+        integration_errors.append(radarr_res)
         failed_services += 1
     elif isinstance(radarr_res, Exception):
         raise radarr_res
@@ -666,10 +683,16 @@ async def get_filtered_download_telemetry(
     if sonarr_paused or isinstance(sonarr_res, ServiceMaintenanceError):
         maintenance_reasons.append("Sonarr is in maintenance mode")
         paused_services += 1
+        integration_errors.append(
+            sonarr_res
+            if isinstance(sonarr_res, ServiceMaintenanceError)
+            else ServiceMaintenanceError("sonarr")
+        )
     elif isinstance(sonarr_res, IntegrationError):
         log.warning("Sonarr unavailable during download telemetry: %s", sonarr_res)
         degraded_reasons.append(format_service_unavailable_reason("Sonarr", sonarr_res))
         degraded["sonarr"] = sanitize_error_message(sonarr_res)
+        integration_errors.append(sonarr_res)
         failed_services += 1
     elif isinstance(sonarr_res, Exception):
         raise sonarr_res
@@ -686,6 +709,8 @@ async def get_filtered_download_telemetry(
             reason=combined_reason,
         )
         result["maintenance"] = True
+        if include_queue_records and integration_errors:
+            result["_integration_errors"] = integration_errors
         return result
 
     if configured_services > 0 and (failed_services + paused_services) == configured_services:
@@ -696,6 +721,8 @@ async def get_filtered_download_telemetry(
             reason=combined_reason,
         )
         result["degraded"] = degraded
+        if include_queue_records and integration_errors:
+            result["_integration_errors"] = integration_errors
         return result
 
     # --- Filter authorized queue records before touching qBittorrent torrents
@@ -715,6 +742,8 @@ async def get_filtered_download_telemetry(
         result = _telemetry([], connection_status=connection_status, reason=combined_reason)
         if degraded:
             result["degraded"] = degraded
+        if include_queue_records and integration_errors:
+            result["_integration_errors"] = integration_errors
         return result
 
     # --- Torrent client: best effort ----------------------------------------
@@ -745,16 +774,18 @@ async def get_filtered_download_telemetry(
                     torrents = _merge_torrents_by_hash(torrents, fallback_torrents)
             else:
                 torrents = await qbittorrent.get_all_torrents_summary()
-        except ServiceMaintenanceError:
+        except ServiceMaintenanceError as exc:
             qb_paused = True
             maintenance_reasons.append("qBittorrent is in maintenance mode")
             paused_services += 1
+            integration_errors.append(exc)
             all_reasons = [*degraded_reasons, *maintenance_reasons]
             combined_reason = "; ".join(all_reasons) if all_reasons else None
         except IntegrationError as exc:
             log.warning("qBittorrent unavailable, falling back to *arr queues only: %s", exc)
             degraded_reasons.append(format_service_unavailable_reason("qBittorrent", exc))
             degraded["qbittorrent"] = sanitize_error_message(exc)
+            integration_errors.append(exc)
             failed_services += 1
             all_reasons = [*degraded_reasons, *maintenance_reasons]
             combined_reason = "; ".join(all_reasons) if all_reasons else None
@@ -766,6 +797,8 @@ async def get_filtered_download_telemetry(
                     reason=combined_reason,
                 )
                 result["degraded"] = degraded
+                if include_queue_records and integration_errors:
+                    result["_integration_errors"] = integration_errors
                 return result
 
     qb_unavailable = (not qb_configured) or qb_paused or ("qbittorrent" in degraded)
@@ -862,6 +895,8 @@ async def get_filtered_download_telemetry(
     result = _telemetry(visible, connection_status=connection_status, reason=combined_reason)
     if degraded:
         result["degraded"] = degraded
+    if include_queue_records and integration_errors:
+        result["_integration_errors"] = integration_errors
     return result
 
 
@@ -1024,6 +1059,194 @@ async def get_admin_stuck_downloads_summary() -> dict[str, Any]:
                 needs_owner_count += 1
 
     return {"stuck_count": stuck_count, "needs_owner_count": needs_owner_count, "degraded": degraded}
+
+
+_EPISODE_TAG_RE = re.compile(r"\bS(\d{1,2})E(\d{1,2})\b", re.IGNORECASE)
+_SEASON_TAG_RE = re.compile(r"\bS(\d{1,2})\b", re.IGNORECASE)
+
+
+def _match_torrents_by_title(
+    torrents: list[dict[str, Any]],
+    query: str,
+) -> list[dict[str, Any]]:
+    """Return torrents matching `query` ordered by best match first."""
+    clean_query = re.sub(r"[^\w\s]", " ", (query or "").lower()).strip()
+    query_words = set(clean_query.split())
+    if not query_words:
+        return []
+
+    scored: list[tuple[tuple[float, int, float], dict[str, Any]]] = []
+    for torrent in torrents:
+        if not isinstance(torrent, dict):
+            continue
+        raw_name = str(torrent.get("title") or torrent.get("name") or "")
+        cleaned = clean_torrent_name(raw_name)
+        best_ratio = 0.0
+        for candidate in (cleaned.lower(), raw_name.lower()):
+            clean_title = re.sub(r"[^\w\s]", " ", candidate).strip()
+            title_words = set(clean_title.split())
+            if not title_words:
+                continue
+            ratio = len(query_words & title_words) / len(query_words)
+            if clean_query in clean_title or clean_title in clean_query:
+                ratio = max(ratio, 0.95)
+            if ratio > best_ratio:
+                best_ratio = ratio
+        if best_ratio >= 0.4:
+            is_dl = torrent.get("state") == "downloading"
+            priority = 2 if is_dl else 1
+            scored.append(((best_ratio, priority, float(torrent.get("progress") or 0)), torrent))
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return [torrent for _, torrent in scored]
+
+
+def _pick_torrent_for_entry(
+    entry: dict[str, Any],
+    all_entries: list[dict[str, Any]],
+    title_matches: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Pick the best title-matched torrent for a hashless Arr queue entry."""
+    if not title_matches:
+        return None
+    entry_season = entry.get("season")
+    entry_episode = entry.get("episode")
+    if entry_season is None and entry_episode is None:
+        return title_matches[0]
+
+    # Prefer exact episode match, then matching season pack, then unscoped torrent.
+    for torrent in title_matches:
+        label = str(torrent.get("title") or torrent.get("name") or "")
+        ep_m = _EPISODE_TAG_RE.search(label)
+        if ep_m and int(ep_m.group(1)) == entry_season and int(ep_m.group(2)) == entry_episode:
+            return torrent
+
+    for torrent in title_matches:
+        label = str(torrent.get("title") or torrent.get("name") or "")
+        if _EPISODE_TAG_RE.search(label):
+            continue
+        season_m = _SEASON_TAG_RE.search(label)
+        if season_m and int(season_m.group(1)) == entry_season:
+            return torrent
+
+    for torrent in title_matches:
+        label = str(torrent.get("title") or torrent.get("name") or "")
+        if not _EPISODE_TAG_RE.search(label) and not _SEASON_TAG_RE.search(label):
+            return torrent
+
+    # Fallback: if the top torrent's SxxEyy/Sxx does not claim any other entry, allow it.
+    top = title_matches[0]
+    label = str(top.get("title") or top.get("name") or "")
+    ep_m = _EPISODE_TAG_RE.search(label)
+    if ep_m:
+        s_num, e_num = int(ep_m.group(1)), int(ep_m.group(2))
+        if any(
+            d.get("season") == s_num and d.get("episode") == e_num
+            for d in all_entries
+            if isinstance(d, dict)
+        ):
+            return None
+        return top
+    season_m = _SEASON_TAG_RE.search(label)
+    if season_m:
+        s_num = int(season_m.group(1))
+        if any(d.get("season") == s_num for d in all_entries if isinstance(d, dict)):
+            return None
+        return top
+    return top
+
+
+async def fetch_targeted_download_enrichment(
+    entries: list[dict[str, Any]],
+    *,
+    title: str,
+    is_admin: bool = False,
+) -> dict[int, dict[str, Any]]:
+    """Enrich matched Arr queue entries using scoped qBittorrent hash lookups.
+
+    Queries ``qbittorrent.get_torrents_summary(hashes=...)`` only for the target
+    item's infohashes, falls back to ``qbittorrent.get_non_seeding_torrents_summary()``
+    only when a hash is missing (hashless entry or unmatched hash), and runs
+    ``diagnose()`` only on the matched target torrent(s).
+    """
+    if not entries or not qbittorrent.configured or is_service_in_maintenance("qbittorrent"):
+        return {}
+
+    requested_hashes: set[str] = set()
+    has_hashless = False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        download_id = str(
+            entry.get("_download_id") or entry.get("downloadId") or ""
+        ).strip().lower()
+        if download_id:
+            requested_hashes.add(download_id)
+        else:
+            has_hashless = True
+
+    torrents: list[dict[str, Any]] = []
+    try:
+        if requested_hashes and has_hashless:
+            by_hash, non_seeding = await asyncio.gather(
+                qbittorrent.get_torrents_summary(hashes=requested_hashes),
+                qbittorrent.get_non_seeding_torrents_summary(),
+            )
+            torrents = _merge_torrents_by_hash(by_hash, non_seeding)
+        elif requested_hashes:
+            torrents = await qbittorrent.get_torrents_summary(hashes=requested_hashes)
+            matched_hashes = {
+                h
+                for t in torrents
+                if isinstance(t, dict) and (h := str(t.get("hash") or "").strip().lower())
+            }
+            if not requested_hashes.issubset(matched_hashes):
+                fallback_torrents = await qbittorrent.get_non_seeding_torrents_summary()
+                torrents = _merge_torrents_by_hash(torrents, fallback_torrents)
+        else:
+            torrents = await qbittorrent.get_non_seeding_torrents_summary()
+    except (ServiceMaintenanceError, IntegrationError) as exc:
+        log.debug("Targeted qBittorrent enrichment skipped for %r: %s", title, exc)
+        return {}
+
+    if not torrents:
+        return {}
+
+    by_hash_map: dict[str, dict[str, Any]] = {}
+    for torrent in torrents:
+        if isinstance(torrent, dict) and (h := str(torrent.get("hash") or "").strip().lower()):
+            by_hash_map[h] = torrent
+
+    title_matches: list[dict[str, Any]] | None = None
+    diagnosed_cache: dict[str, dict[str, Any]] = {}
+    enriched: dict[int, dict[str, Any]] = {}
+
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        download_id = str(
+            entry.get("_download_id") or entry.get("downloadId") or ""
+        ).strip().lower()
+        torrent = by_hash_map.get(download_id) if download_id else None
+        if torrent is None:
+            if title_matches is None:
+                title_matches = _match_torrents_by_title(torrents, title)
+            torrent = _pick_torrent_for_entry(entry, entries, title_matches)
+        if torrent is None:
+            continue
+
+        identity = (
+            str(torrent.get("hash") or "").strip().lower()
+            or str(torrent.get("name") or "")
+        )
+        if identity not in diagnosed_cache:
+            item = dict(torrent)
+            item.setdefault("title", clean_torrent_name(str(item.get("name") or "")))
+            health = diagnose(identity=identity, torrent=torrent)
+            diagnosed_cache[identity] = _apply_health(item, health, is_admin=is_admin)
+        enriched[idx] = diagnosed_cache[identity]
+
+    return enriched
 
 
 async def find_user_download(

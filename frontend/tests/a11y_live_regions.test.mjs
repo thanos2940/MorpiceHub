@@ -112,19 +112,24 @@ test("All 13 error and loading banners across 8 files expose role=alert or role=
   assert.equal((app.match(/className="sr-only"/g) ?? []).length >= 2, true, "App.tsx needs sr-only loading text on both spinners");
 
   const login = readSrc("pages/Login.tsx");
-  assert.equal((login.match(/role="alert"/g) ?? []).length >= 2, true, "Login.tsx needs role=alert on denied and failed banners");
-  assert.match(login, /phase === "waiting" \? \(\s*<div role="status" aria-live="polite"/);
+  assert.match(login, /useLiveAnnouncer/);
+  assert.match(login, /announce\(t\("login\.connecting"\),\s*"polite"\)/);
+  assert.match(login, /announce\(t\("login\.denied"\),\s*"assertive"\)/);
+  assert.match(login, /announce\(t\("login\.failed"\),\s*"assertive"\)/);
+  assert.doesNotMatch(login, /role="alert"|role="status"|aria-live=/);
 
   const errorBoundary = readSrc("components/ErrorBoundary.tsx");
   assert.match(errorBoundary, /role="alert"/);
 
   const subtitles = readSrc("pages/Subtitles.tsx");
-  assert.equal((subtitles.match(/role="alert"/g) ?? []).length >= 3, true, "Subtitles.tsx needs role=alert on notConfigured, searchError, and discordError");
+  assert.equal((subtitles.match(/role="alert"/g) ?? []).length >= 2, true, "Subtitles.tsx needs role=alert on notConfigured and searchError");
+  const reportSheet = readSrc("components/ReportIssueSheet.tsx");
+  assert.match(reportSheet, /role="alert"/, "ReportIssueSheet.tsx needs role=alert on inline submission error");
   const inlineErr = readSrc("components/InlineErrorBanner.tsx");
   assert.match(inlineErr, /role="alert"/);
 
   // Admin › Server & Streams (the former Status page) announces an outage as an alert.
-  const serverHero = readSrc("pages/Admin.tsx");
+  const serverHero = readSrc("pages/admin/StreamsTab.tsx");
   assert.match(serverHero, /role=\{heroIsAlert \? "alert" : "status"\}/);
 
   const requests = readSrc("pages/Requests.tsx");

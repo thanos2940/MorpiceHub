@@ -208,6 +208,7 @@ export interface MediaCandidate {
 export interface UserRequestItem {
   id: string;
   audit_id?: number | null;
+  rating_key?: string | null;
   title: string;
   year: number | null;
   media_type: string;
@@ -255,6 +256,7 @@ export interface UserQuotaSummary {
   pending_items?: {
     title: string;
     media_type: string;
+    year?: number | null;
     rating_key?: string | null;
     status: string;
     thumb?: string | null;
@@ -262,6 +264,7 @@ export interface UserQuotaSummary {
   watchlist_items?: {
     title: string;
     media_type: string;
+    year?: number | null;
     rating_key?: string | null;
     status: string;
     thumb?: string | null;
@@ -529,20 +532,6 @@ export class NetworkError extends Error {
 }
 
 /**
- * The request exceeded its local client timeout before the server replied.
- *
- * Kept distinct from `NetworkError` so a single slow integration call does not
- * activate the global offline banner or trigger reconnect fan-out across
- * mounted pollers and page loaders.
- */
-export class RequestTimeoutError extends Error {
-  constructor(message = "request_timeout") {
-    super(message);
-    this.name = "RequestTimeoutError";
-  }
-}
-
-/**
  * The caller cancelled the request via its `AbortSignal` (for example, a newer
  * search superseded an older one, a season changed, or the component unmounted).
  *
@@ -556,6 +545,23 @@ export class RequestAbortedError extends Error {
   }
 }
 
+/**
+ * The client's per-request timeout elapsed before the server responded.
+ *
+ * Kept distinct from `NetworkError` so a slow server-side mutation does not
+ * trigger a false global offline banner and callers can reconcile uncertain
+ * server-side state instead of treating the client as disconnected.
+ */
+export class RequestTimeoutError extends Error {
+  timeoutMs?: number;
+
+  constructor(timeoutMs?: number, message = "request_timeout") {
+    super(message);
+    this.name = "RequestTimeoutError";
+    this.timeoutMs = timeoutMs;
+  }
+}
+
 export function isAbortError(error: unknown): boolean {
   return (
     error instanceof RequestAbortedError ||
@@ -565,6 +571,23 @@ export function isAbortError(error: unknown): boolean {
 
 /** No API call should hang a spinner forever; the hub is on the LAN. */
 const DEFAULT_TIMEOUT_MS = 15_000;
+const CONFIRM_DEFAULT_TIMEOUT_MS = 30_000;
+const PLEX_LIBRARIES_TIMEOUT_MS = 25_000;
+const INVITE_USER_TIMEOUT_MS = 75_000;
+
+const CONFIRM_TIMEOUT_BY_KIND: Partial<Record<ConfirmationKind, number>> = {
+  request_subtitles: 130_000,
+  fix_subtitle_timing: 70_000,
+  admin_revert_subtitle_timing: 70_000,
+  admin_invite_plex_user: 75_000,
+};
+
+export function getConfirmTimeoutMs(kind?: ConfirmationKind): number {
+  if (kind && CONFIRM_TIMEOUT_BY_KIND[kind] != null) {
+    return CONFIRM_TIMEOUT_BY_KIND[kind]!;
+  }
+  return CONFIRM_DEFAULT_TIMEOUT_MS;
+}
 
 const BASE_PATH = (import.meta.env?.BASE_URL || "/").replace(/\/$/, "");
 const API_PREFIX = `${BASE_PATH}/api`;
@@ -618,6 +641,7 @@ interface CachePolicy {
 
 interface CacheEntry {
   data: unknown;
+  fingerprint: string | null;
   fetchedAt: number;
   ttlMs: number;
   staleMs: number;
@@ -700,6 +724,15 @@ function getCachePolicy(path: string): CachePolicy | null {
   return null;
 }
 
+function computePayloadFingerprint(data: unknown): string | null {
+  if (data === undefined) return "__undefined__";
+  try {
+    return JSON.stringify(data) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 function notifyCacheListeners(path: string, data: unknown): void {
   const listeners = cacheListeners.get(path);
   if (!listeners || listeners.size === 0) return;
@@ -712,13 +745,24 @@ function notifyCacheListeners(path: string, data: unknown): void {
   }
 }
 
-function writeCacheEntry(path: string, data: unknown, policy: CachePolicy): void {
+function writeCacheEntry<T>(path: string, data: T, policy: CachePolicy): T {
+  const fingerprint = computePayloadFingerprint(data);
+  const existing = responseCache.get(path);
+  const isUnchanged =
+    existing !== undefined &&
+    fingerprint !== null &&
+    existing.fingerprint !== null &&
+    existing.fingerprint === fingerprint;
+
+  const storedData = isUnchanged ? (existing.data as T) : data;
+
   // Refresh LRU order by deleting before setting.
-  if (responseCache.has(path)) {
+  if (existing !== undefined) {
     responseCache.delete(path);
   }
   responseCache.set(path, {
-    data,
+    data: storedData,
+    fingerprint: isUnchanged ? existing.fingerprint : fingerprint,
     fetchedAt: Date.now(),
     ttlMs: policy.ttlMs,
     staleMs: policy.staleMs,
@@ -728,7 +772,10 @@ function writeCacheEntry(path: string, data: unknown, policy: CachePolicy): void
     if (oldestKey === undefined) break;
     responseCache.delete(oldestKey);
   }
-  notifyCacheListeners(path, data);
+  if (!isUnchanged) {
+    notifyCacheListeners(path, storedData);
+  }
+  return storedData;
 }
 
 /**
@@ -747,6 +794,16 @@ export function peekApiCache<T>(path: string): T | undefined {
   return entry.data as T;
 }
 
+function isDegradedErrorPayload(path: string, data: unknown): boolean {
+  if (!data || typeof data !== "object") return false;
+  const queryIndex = path.indexOf("?");
+  const pathname = queryIndex === -1 ? path : path.slice(0, queryIndex);
+  if (pathname === "/admin/plex/libraries") {
+    return Boolean((data as Record<string, unknown>).libraries_error);
+  }
+  return false;
+}
+
 /**
  * Directly update a cached GET entry and notify subscribers.
  * Used e.g. to clear `/subtitles/unseen` to `{ unseen: 0 }` when visiting `/subtitles`.
@@ -754,6 +811,10 @@ export function peekApiCache<T>(path: string): T | undefined {
 export function setApiCache<T>(path: string, data: T): void {
   const policy = getCachePolicy(path);
   if (!policy) return;
+  if (isDegradedErrorPayload(path, data)) {
+    responseCache.delete(path);
+    return;
+  }
   writeCacheEntry(path, data, policy);
 }
 
@@ -849,6 +910,95 @@ export function clearApiCache(): void {
   }
 }
 
+const INTEGRATION_SHARED_INVALIDATION_TARGETS: readonly string[] = [
+  "/status/integrations",
+  "/admin/overview",
+  "/admin/shared-mutations",
+  "/status",
+];
+
+const INTEGRATION_SERVICE_INVALIDATION_TARGETS: Record<string, readonly string[]> = {
+  plex: [
+    "/admin/plex/libraries",
+    "/requests/me",
+    "/requests/upcoming",
+    "/requests/leaving-soon",
+  ],
+  tautulli: [
+    "/admin/sessions",
+    "/status/me",
+    "/status/playback-checkup",
+    "/subtitles/recent",
+  ],
+  radarr: [
+    "/admin/downloads",
+    "/status/downloads",
+    "/requests/me",
+    "/requests/upcoming",
+  ],
+  sonarr: [
+    "/admin/downloads",
+    "/status/downloads",
+    "/requests/me",
+    "/requests/upcoming",
+  ],
+  pulsarr: [
+    "/admin/approvals",
+    "/admin/quotas",
+    "/requests/me",
+  ],
+  qbittorrent: [
+    "/admin/downloads",
+    "/status/downloads",
+    "/requests/me",
+  ],
+  omnisub: [
+    "/subtitles/me",
+    "/subtitles/recent",
+    "/subtitles/unseen",
+  ],
+  maintainerr: [
+    "/requests/leaving-soon",
+  ],
+};
+
+function parseIntegrationServiceFromMutationPath(path: string): string | null {
+  const prefix = "/admin/integrations/";
+  if (!path.startsWith(prefix)) return null;
+  const rest = path.slice(prefix.length);
+  const slashIdx = rest.indexOf("/");
+  const queryIdx = rest.indexOf("?");
+  let end = rest.length;
+  if (slashIdx !== -1) end = Math.min(end, slashIdx);
+  if (queryIdx !== -1) end = Math.min(end, queryIdx);
+  const raw = rest.slice(0, end);
+  if (!raw) return null;
+  try {
+    return decodeURIComponent(raw).trim().toLowerCase() || null;
+  } catch {
+    return raw.trim().toLowerCase() || null;
+  }
+}
+
+function invalidationTargetsForIntegration(service: string | null): string[] {
+  const targets = new Set<string>(INTEGRATION_SHARED_INVALIDATION_TARGETS);
+  if (
+    service &&
+    Object.prototype.hasOwnProperty.call(INTEGRATION_SERVICE_INVALIDATION_TARGETS, service)
+  ) {
+    for (const target of INTEGRATION_SERVICE_INVALIDATION_TARGETS[service]) {
+      targets.add(target);
+    }
+  } else {
+    for (const list of Object.values(INTEGRATION_SERVICE_INVALIDATION_TARGETS)) {
+      for (const target of list) {
+        targets.add(target);
+      }
+    }
+  }
+  return Array.from(targets);
+}
+
 /** Determine which GET cache keys/prefixes to invalidate after a successful mutation. */
 function invalidationTargetsForMutation(path: string, method: string): string[] | "clear_all" {
   if (path === "/auth/logout") return "clear_all";
@@ -881,7 +1031,7 @@ function invalidationTargetsForMutation(path: string, method: string): string[] 
   if (path === "/chat/confirm/cancel") {
     return ["/chat/conversations", "/chat/conversations/"];
   }
-  if (path === "/chat/prepare-escalation") {
+  if (path === "/chat/prepare-escalation" || path === "/chat/escalate") {
     return [
       "/status/escalations/mine",
       "/admin/escalations",
@@ -943,7 +1093,7 @@ function invalidationTargetsForMutation(path: string, method: string): string[] 
     return ["/admin/escalations", "/admin/overview", "/status/escalations/mine"];
   }
   if (path.startsWith("/admin/integrations/")) {
-    return ["/status/integrations", "/admin/overview"];
+    return invalidationTargetsForIntegration(parseIntegrationServiceFromMutationPath(path));
   }
   if (path.startsWith("/admin/users")) {
     return ["/admin/users", "/admin/quotas"];
@@ -1002,7 +1152,7 @@ async function rawRequest<T>(
       throw new RequestAbortedError();
     }
     if (timedOut) {
-      throw new RequestTimeoutError();
+      throw new RequestTimeoutError(timeoutMs);
     }
     emitApiTransport({ type: "offline" });
     throw new NetworkError();
@@ -1122,7 +1272,11 @@ function fetchAndCacheGet<T>(
   entry.promise = rawRequest<T>(path, fetchInit, timeoutMs)
     .then((data) => {
       if (policy && startedEpoch === cacheEpoch && inFlight.get(path) === entry) {
-        writeCacheEntry(path, data, policy);
+        if (isDegradedErrorPayload(path, data)) {
+          responseCache.delete(path);
+        } else {
+          return writeCacheEntry(path, data, policy);
+        }
       }
       return data;
     })
@@ -1229,7 +1383,7 @@ async function claimLogin(): Promise<User | typeof PIN_PENDING> {
     });
   } catch {
     if (timedOut) {
-      throw new RequestTimeoutError();
+      throw new RequestTimeoutError(DEFAULT_TIMEOUT_MS);
     }
     emitApiTransport({ type: "offline" });
     throw new NetworkError();
@@ -1359,7 +1513,7 @@ export const api = {
       method: "DELETE",
       ...(options?.keepalive ? { keepalive: true } : {}),
     }),
-  confirm: (token: string, ratingKey?: string) =>
+  confirm: (token: string, ratingKey?: string, kind?: ConfirmationKind) =>
     // offer_push: a subtitle request went through and this account has no device
     // set up for notifications yet.
     request<{
@@ -1367,6 +1521,7 @@ export const api = {
       message: string;
       offer_push?: boolean;
       retryable?: boolean;
+      in_progress?: boolean;
       error_code?: string;
       error_params?: Record<string, string | number>;
     }>(
@@ -1375,6 +1530,7 @@ export const api = {
         method: "POST",
         body: JSON.stringify({ token, rating_key: ratingKey ?? null }),
       },
+      getConfirmTimeoutMs(kind),
     ),
   cancelChatConfirmation: (token: string) =>
     request<{ ok: boolean; cancelled?: boolean; message: string }>("/chat/confirm/cancel", {
@@ -1523,6 +1679,9 @@ export const api = {
       ok: boolean;
       id?: string;
       status: string;
+      partial_failure?: boolean;
+      warning?: string | null;
+      failed_services?: string[];
       message_key?: string | null;
       message?: string;
     }>(`/requests/${requestId}/cancel`, {
@@ -1670,18 +1829,24 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
+  // Backend plex.tv library fetch has a 15s upstream timeout; allow transport headroom.
   plexLibraries: (options?: GetRequestOptions) =>
     request<PlexLibrariesResponse>(
       "/admin/plex/libraries",
       undefined,
-      DEFAULT_TIMEOUT_MS,
+      PLEX_LIBRARIES_TIMEOUT_MS,
       options,
     ),
+  // Chains 15s library fetch, 20s Plex invite POST, 15s fallback lookup, and 15s SMTP send.
   inviteUser: (payload: InviteUserPayload) =>
-    request<InviteUserResponse>("/admin/users/invite", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
+    request<InviteUserResponse>(
+      "/admin/users/invite",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+      INVITE_USER_TIMEOUT_MS,
+    ),
 
   // --- push notifications -------------------------------------------------
   pushKey: (options?: GetRequestOptions) =>
@@ -1759,6 +1924,7 @@ export interface AdminQuotaUser {
 
 export interface AdminQuotasResponse {
   configured: boolean;
+  maintenance?: boolean;
   users: AdminQuotaUser[];
   degraded?: Record<string, string>;
 }

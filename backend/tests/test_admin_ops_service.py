@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -35,8 +37,12 @@ from app.agent.handlers import (
     prepare_admin_revert_subtitle_timing,
 )
 from app.integrations import onboarding
-from app.integrations.arr import sonarr
-from app.integrations.base import IntegrationError, ServiceMaintenanceError
+from app.integrations.arr import radarr, sonarr
+from app.integrations.base import (
+    CircuitBreakerOpenError,
+    IntegrationError,
+    ServiceMaintenanceError,
+)
 from app.integrations.omnisub import OmnisubError, omnisub
 from app.integrations.pulsarr import pulsarr
 from app.integrations.qbittorrent import qbittorrent
@@ -181,6 +187,211 @@ async def test_download_remediation_season_pack_fast_path_and_qbit_error_parity(
     assert "qbittorrent" in agent_err["message"].lower()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["direct", "lookup"])
+async def test_remediate_download_blocklist_season_pack_and_empty_episodes_parity(
+    mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: False))
+
+    events: list[tuple[str, Any]] = []
+
+    async def fake_get_queue():
+        return [
+            {
+                "id": 101,
+                "downloadId": "PACKHASH",
+                "seriesId": 55,
+                "episodeId": 201,
+                "series": {"id": 55, "title": "Severance"},
+            },
+            {
+                "id": 102,
+                "downloadId": "PACKHASH",
+                "seriesId": 55,
+                "episodeId": 202,
+                "series": {"id": 55, "title": "Severance"},
+            },
+            {
+                "id": 103,
+                "downloadId": "PACKHASH",
+                "seriesId": 55,
+                "episodeId": 203,
+                "series": {"id": 55, "title": "Severance"},
+            },
+        ]
+
+    async def fake_delete_queue_item(qid: int, *, remove_from_client: bool = True, blocklist: bool = True):
+        events.append(("delete", (qid, remove_from_client, blocklist)))
+
+    async def fake_blocklist_and_research(qid: int, *, item_id=None, episode_ids=None):
+        events.append(("blocklist", (qid, item_id, episode_ids)))
+        return {"ok": True, "searched": True}
+
+    monkeypatch.setattr(sonarr, "get_queue", fake_get_queue)
+    monkeypatch.setattr(sonarr, "delete_queue_item", fake_delete_queue_item)
+    monkeypatch.setattr(sonarr, "blocklist_and_research", fake_blocklist_and_research)
+
+    if mode == "direct":
+        res = await admin_ops.remediate_download(
+            action="blocklist_and_research",
+            media_type="show",
+            queue_id=101,
+            queue_ids=[101, 102, 103],
+            item_id=55,
+            episode_ids=[201, 202, 203],
+        )
+    else:
+        res = await admin_ops.remediate_download(
+            action="blocklist_and_research",
+            torrent_hash="packhash",
+        )
+
+    assert res == {
+        "ok": True,
+        "action": "blocklist_and_research",
+        "service": "sonarr",
+        "queue_ids": [101, 102, 103],
+        "result": {"ok": True, "searched": True},
+    }
+    assert events == [
+        ("delete", (102, True, True)),
+        ("delete", (103, True, True)),
+        ("blocklist", (101, 55, [201, 202, 203])),
+    ]
+
+    # Empty episode_ids normalizes to None on both paths.
+    events.clear()
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: False))
+
+    async def fake_radarr_queue():
+        return [{"id": 301, "downloadId": "MOVIEHASH", "movieId": 77, "movie": {"id": 77, "title": "Dune"}}]
+
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "delete_queue_item", fake_delete_queue_item)
+    monkeypatch.setattr(radarr, "blocklist_and_research", fake_blocklist_and_research)
+
+    if mode == "direct":
+        movie_res = await admin_ops.remediate_download(
+            action="blocklist_and_research",
+            media_type="movie",
+            queue_id=301,
+            item_id=77,
+            episode_ids=[],
+        )
+    else:
+        movie_res = await admin_ops.remediate_download(
+            action="blocklist_and_research",
+            torrent_hash="moviehash",
+            episode_ids=[],
+        )
+
+    assert movie_res["service"] == "radarr"
+    assert movie_res["queue_ids"] == [301]
+    assert events == [("blocklist", (301, 77, None))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["direct", "lookup"])
+@pytest.mark.parametrize("fail_stage", ["delete", "blocklist"])
+async def test_remediate_download_blocklist_integration_error_parity(
+    mode: str,
+    fail_stage: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: False))
+
+    upstream_err = IntegrationError("sonarr", "Sonarr 502 bad gateway", status_code=502)
+
+    async def fake_get_queue():
+        return [
+            {"id": 101, "downloadId": "PACKHASH", "seriesId": 55, "episodeId": 201},
+            {"id": 102, "downloadId": "PACKHASH", "seriesId": 55, "episodeId": 202},
+        ]
+
+    async def fake_delete_queue_item(qid: int, *, remove_from_client: bool = True, blocklist: bool = True):
+        if fail_stage == "delete":
+            raise upstream_err
+
+    async def fake_blocklist_and_research(qid: int, *, item_id=None, episode_ids=None):
+        if fail_stage == "blocklist":
+            raise upstream_err
+        return {"ok": True}
+
+    monkeypatch.setattr(sonarr, "get_queue", fake_get_queue)
+    monkeypatch.setattr(sonarr, "delete_queue_item", fake_delete_queue_item)
+    monkeypatch.setattr(sonarr, "blocklist_and_research", fake_blocklist_and_research)
+
+    kwargs: dict[str, Any] = (
+        {
+            "action": "blocklist_and_research",
+            "media_type": "show",
+            "queue_id": 101,
+            "queue_ids": [101, 102],
+            "item_id": 55,
+            "episode_ids": [201, 202],
+        }
+        if mode == "direct"
+        else {
+            "action": "blocklist_and_research",
+            "torrent_hash": "packhash",
+        }
+    )
+
+    with pytest.raises(AdminOpsError) as exc_info:
+        await admin_ops.remediate_download(**kwargs)
+
+    assert exc_info.value.category == "upstream"
+    assert exc_info.value.error_code == "blocklist_failed"
+    assert exc_info.value.public_message == upstream_err.public_message
+    assert exc_info.value.cause is upstream_err
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["direct", "lookup"])
+async def test_remediate_download_blocklist_non_ok_response_parity(
+    mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: False))
+
+    async def fake_get_queue():
+        return [{"id": 101, "downloadId": "PACKHASH", "seriesId": 55, "episodeId": 201}]
+
+    async def fake_blocklist_and_research(qid: int, *, item_id=None, episode_ids=None):
+        return {"ok": False}
+
+    monkeypatch.setattr(sonarr, "get_queue", fake_get_queue)
+    monkeypatch.setattr(sonarr, "blocklist_and_research", fake_blocklist_and_research)
+
+    kwargs: dict[str, Any] = (
+        {
+            "action": "blocklist_and_research",
+            "media_type": "show",
+            "queue_id": 101,
+            "item_id": 55,
+            "episode_ids": [201],
+        }
+        if mode == "direct"
+        else {
+            "action": "blocklist_and_research",
+            "torrent_hash": "packhash",
+        }
+    )
+
+    with pytest.raises(AdminOpsError) as exc_info:
+        await admin_ops.remediate_download(**kwargs)
+
+    assert exc_info.value.category == "upstream"
+    assert exc_info.value.error_code == "blocklist_failed"
+    assert exc_info.value.message == "Failed to blocklist queue item"
+
+
 # ---------------------------------------------------------------------------
 # 3. Subtitle timing revert parity (router + agent)
 # ---------------------------------------------------------------------------
@@ -312,6 +523,31 @@ async def test_plex_invite_email_fallback_and_partial_success_parity(
     assert a_res["resolved_email"] == "alex@example.com"
     assert a_res["email_sent"] is False
     assert "skipped" in a_res["message"]
+
+
+def test_admin_unprocessable_error_maps_to_http_422(
+    as_owner: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from app.routers import admin as admin_router
+
+    assert admin_router._ERROR_STATUS_MAP["unprocessable"] == 422
+
+    err_422 = IntegrationError("plex", "Invalid Plex invite payload", status_code=422)
+
+    async def fail_422(*, identifier: str, library_section_ids=None):
+        raise err_422
+
+    monkeypatch.setattr(onboarding, "invite_plex_user", fail_422)
+
+    resp = as_owner.post(
+        "/api/admin/users/invite",
+        json={"identifier": "alex", "send_plex_invite": True, "send_welcome_email": False},
+    )
+    assert resp.status_code == 422
+    body = resp.json()
+    assert body["error_code"] == "plex_invite_invalid"
+    assert body["detail"] == err_422.public_message
 
 
 # ---------------------------------------------------------------------------
@@ -499,4 +735,62 @@ async def test_pulsarr_approval_rest_and_chat_404_and_maintenance_mapping(
     )
     assert chat_maint["ok"] is False
     assert chat_maint["error_code"] == "approval_action_failed"
+
+
+@pytest.mark.parametrize("action", ["resume_torrent", "reannounce_torrent"])
+def test_download_remediation_qbit_maintenance_and_breaker_return_503_with_retry_after(
+    as_owner: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    action: str,
+):
+    monkeypatch.setattr(type(qbittorrent), "configured", property(lambda self: True))
+
+    maint_err = ServiceMaintenanceError("qbittorrent")
+
+    async def fail_maint(*args, **kwargs):
+        raise maint_err
+
+    monkeypatch.setattr(qbittorrent, "request_qb", fail_maint)
+
+    with caplog.at_level(logging.WARNING):
+        resp_maint = as_owner.post(
+            "/api/admin/downloads/remediate",
+            json={"action": action, "torrent_hash": "deadbeef"},
+        )
+    assert resp_maint.status_code == 503
+    assert resp_maint.json()["error_code"] == "service_in_maintenance"
+    assert resp_maint.json()["detail"] == maint_err.public_message
+    assert "retry-after" not in {k.lower() for k in resp_maint.headers}
+    assert not [
+        r
+        for r in caplog.records
+        if r.levelno >= logging.WARNING
+        and r.name in {"app.integrations.qbittorrent", "app.routers.admin"}
+    ]
+
+    caplog.clear()
+    cb_err = CircuitBreakerOpenError("qbittorrent", retry_after=42)
+
+    async def fail_cb(*args, **kwargs):
+        raise cb_err
+
+    monkeypatch.setattr(qbittorrent, "request_qb", fail_cb)
+
+    with caplog.at_level(logging.WARNING):
+        resp_cb = as_owner.post(
+            "/api/admin/downloads/remediate",
+            json={"action": action, "torrent_hash": "deadbeef"},
+        )
+    assert resp_cb.status_code == 503
+    assert resp_cb.json()["error_code"] == "service_temporarily_unavailable"
+    assert resp_cb.json()["detail"] == cb_err.public_message
+    assert resp_cb.headers.get("Retry-After") == "42"
+    assert not [
+        r
+        for r in caplog.records
+        if r.levelno >= logging.WARNING
+        and r.name in {"app.integrations.qbittorrent", "app.routers.admin"}
+    ]
+
 

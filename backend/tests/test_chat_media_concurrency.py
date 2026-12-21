@@ -14,6 +14,8 @@ Verifies:
 5. `prepare_request_media` runs `plex_discover.search` and `_fetch_limit_summary`
    concurrently while preserving normal/quota-warning payloads, `IntegrationError` and
    `ServiceMaintenanceError` handling, `CancelledError` propagation, and pre-gather guards.
+6. `check_media` runs post-lookup stages concurrently with targeted qBittorrent
+   hash enrichment and gates fallback download telemetry to unavailable/degraded Arr.
 """
 
 from __future__ import annotations
@@ -61,7 +63,7 @@ async def test_check_media_runs_radarr_sonarr_plex_concurrently(
     db: Session, owner: User, monkeypatch
 ):
     """Radarr, Sonarr, and Plex lookups overlap in wall-clock time (~1x delay vs 3x serial)."""
-    delay = 0.08
+    delay = 0.15
     in_flight = 0
     max_in_flight = 0
     started: list[str] = []
@@ -113,6 +115,9 @@ async def test_check_media_runs_radarr_sonarr_plex_concurrently(
         finally:
             in_flight -= 1
 
+    async def fake_find_user_download(user: User, title: str) -> None:
+        return None
+
     monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
     monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
     monkeypatch.setattr(type(plex), "configured", property(lambda self: True))
@@ -120,6 +125,7 @@ async def test_check_media_runs_radarr_sonarr_plex_concurrently(
     monkeypatch.setattr(radarr, "describe", fake_radarr_describe)
     monkeypatch.setattr(sonarr, "describe", fake_sonarr_describe)
     monkeypatch.setattr(plex, "search", fake_plex_search)
+    monkeypatch.setattr("app.integrations.downloads.find_user_download", fake_find_user_download)
 
     ctx = _ctx(db, owner)
 
@@ -807,7 +813,7 @@ async def test_prepare_download_media_handles_inference_integration_errors(
     assert sonarr_calls == 1
     assert res_fail["ok"] is False
     assert res_fail["service"] == "radarr"
-    assert "Radarr lookup timeout" in res_fail["error"]
+    assert res_fail["error"] == "[radarr] timed out"
 
     # Case 3: Unexpected non-IntegrationError propagates
     async def radarr_boom(title: str):
@@ -845,7 +851,7 @@ async def test_prepare_request_media_runs_discover_and_quota_concurrently(
     db: Session, viewer: User, monkeypatch
 ):
     """Plex Discover search and Pulsarr quota check overlap (~1x delay vs 2x serial)."""
-    delay = 0.08
+    delay = 0.15
     in_flight = 0
     max_in_flight = 0
     started: list[str] = []
@@ -1165,3 +1171,512 @@ async def test_prepare_request_media_guards_skip_upstream_calls(
     assert discover_calls == 0
     assert quota_calls == 0
 
+
+# ---------------------------------------------------------------------------
+# 6. Post-lookup concurrency and targeted download enrichment in check_media
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_check_media_overlaps_limit_summary_visibility_and_targeted_qb_enrichment(
+    db: Session, viewer: User, monkeypatch
+):
+    """For a non-admin with Pulsarr + qBittorrent, post-lookup stages overlap in wall-clock time."""
+    delay = 0.08
+    in_flight = 0
+    max_in_flight = 0
+    telemetry_calls = 0
+    all_torrents_calls = 0
+    non_seeding_calls = 0
+    hash_requests: list[set[str]] = []
+
+    async def radarr_lookup(term: str):
+        return [{"title": "Dune: Part Two", "year": 2024, "tmdbId": 693134}]
+
+    async def radarr_get_by_id(ext_id: int):
+        return {
+            "id": 44,
+            "tmdbId": ext_id,
+            "monitored": True,
+            "hasFile": False,
+            "sizeOnDisk": 0,
+            "tags": [7],
+        }
+
+    async def radarr_queue():
+        return [
+            {
+                "id": 901,
+                "movieId": 44,
+                "downloadId": "AABBCC112233",
+                "title": "Dune.Part.Two.2024.1080p.WEB-DL",
+                "status": "downloading",
+                "size": 1000,
+                "sizeleft": 400,
+                "timeleft": "00:08:00",
+            }
+        ]
+
+    async def fake_user_tags(username: str):
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(delay)
+            return {7}
+        finally:
+            in_flight -= 1
+
+    async def fake_fetch_limit_summary(ctx: ToolContext):
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(delay)
+            return {
+                "any_exceeded": False,
+                "movie_exceeded": False,
+                "show_exceeded": False,
+                "pending_items": [],
+                "watchlist_items": [],
+            }
+        finally:
+            in_flight -= 1
+
+    async def fake_get_torrents_summary(*, filter_status=None, hashes=None):
+        nonlocal in_flight, max_in_flight
+        hash_requests.append(set(hashes or []))
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(delay)
+            return [
+                {
+                    "hash": "aabbcc112233",
+                    "name": "Dune.Part.Two.2024.1080p.WEB-DL",
+                    "state": "downloading",
+                    "raw_state": "downloading",
+                    "progress": 60.0,
+                    "download_speed": 12_000_000,
+                    "download_speed_human": "12.0 MB/s",
+                    "eta": 480,
+                    "eta_human": "8m",
+                    "seeds": 25,
+                    "peers": 4,
+                }
+            ]
+        finally:
+            in_flight -= 1
+
+    async def spy_telemetry(*args, **kwargs):
+        nonlocal telemetry_calls
+        telemetry_calls += 1
+        return {"available": True, "downloads": []}
+
+    async def spy_all_torrents():
+        nonlocal all_torrents_calls
+        all_torrents_calls += 1
+        return []
+
+    async def spy_non_seeding():
+        nonlocal non_seeding_calls
+        non_seeding_calls += 1
+        return []
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(plex), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(qbittorrent), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(pulsarr), "configured", property(lambda self: True))
+
+    monkeypatch.setattr(radarr, "lookup", radarr_lookup)
+    monkeypatch.setattr(radarr, "get_by_external_id", radarr_get_by_id)
+    monkeypatch.setattr(radarr, "get_queue", radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_user_tags)
+    monkeypatch.setattr(handlers, "_fetch_limit_summary", fake_fetch_limit_summary)
+    monkeypatch.setattr(qbittorrent, "get_torrents_summary", fake_get_torrents_summary)
+    monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", spy_all_torrents)
+    monkeypatch.setattr(qbittorrent, "get_non_seeding_torrents_summary", spy_non_seeding)
+    monkeypatch.setattr("app.integrations.downloads.get_filtered_download_telemetry", spy_telemetry)
+
+    ctx = _ctx(db, viewer)
+    t0 = time.perf_counter()
+    res = await check_media(ctx, title="Dune: Part Two", media_type="movie")
+    elapsed = time.perf_counter() - t0
+
+    assert res["found"] is True
+    assert res["downloading"]["download_speed"] == "12.0 MB/s"
+    assert res["downloading"]["eta"] == "8m"
+    assert res["downloading"]["name"] == "Dune: Part Two (2024)"
+    assert "_download_id" not in res["downloading"]
+    assert "downloadId" not in res["downloading"]
+
+    # All 3 post-lookup stages ran concurrently (3 serial stages would take >= 240ms).
+    assert max_in_flight == 3, f"Expected all 3 post-lookup stages to overlap, got {max_in_flight}"
+    assert elapsed < delay * 2.3, (
+        f"Expected 1 concurrent post-lookup stage (~{delay * 1000:.0f}ms), took {elapsed * 1000:.1f}ms"
+    )
+    assert hash_requests == [{"aabbcc112233"}]
+    assert telemetry_calls == 0
+    assert all_torrents_calls == 0
+    assert non_seeding_calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario,describe_payload",
+    [
+        (
+            "playable",
+            {
+                "media_type": "movie",
+                "title": "Interstellar",
+                "year": 2014,
+                "in_library": True,
+                "available": True,
+                "resolution": "1080p",
+                "tags": [7],
+            },
+        ),
+        (
+            "unrequested",
+            {
+                "media_type": "movie",
+                "title": "Dune: Messiah",
+                "year": 2026,
+                "in_library": False,
+                "available": False,
+                "tags": [],
+            },
+        ),
+        (
+            "tracked_not_downloading",
+            {
+                "media_type": "movie",
+                "title": "The Odyssey",
+                "year": 2026,
+                "in_library": True,
+                "available": False,
+                "tags": [7],
+            },
+        ),
+    ],
+)
+async def test_check_media_skips_telemetry_and_qbittorrent_when_arr_confirms_no_download(
+    db: Session, viewer: User, monkeypatch, scenario: str, describe_payload: dict
+):
+    """Playable, unrequested, and non-downloading tracked titles make zero telemetry/qB calls."""
+    telemetry_calls = 0
+    find_dl_calls = 0
+    qb_calls = 0
+
+    async def fake_radarr_describe(title: str):
+        return dict(describe_payload)
+
+    async def spy_telemetry(*args, **kwargs):
+        nonlocal telemetry_calls
+        telemetry_calls += 1
+        return {"available": True, "downloads": []}
+
+    async def spy_find_dl(*args, **kwargs):
+        nonlocal find_dl_calls
+        find_dl_calls += 1
+        return None
+
+    async def spy_qb(*args, **kwargs):
+        nonlocal qb_calls
+        qb_calls += 1
+        return []
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(plex), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(qbittorrent), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "describe", fake_radarr_describe)
+    monkeypatch.setattr("app.integrations.downloads.get_filtered_download_telemetry", spy_telemetry)
+    monkeypatch.setattr("app.integrations.downloads.find_user_download", spy_find_dl)
+    monkeypatch.setattr(qbittorrent, "get_torrents_summary", spy_qb)
+    monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", spy_qb)
+    monkeypatch.setattr(qbittorrent, "get_non_seeding_torrents_summary", spy_qb)
+    monkeypatch.setattr(qbittorrent, "get_transfer_info", spy_qb)
+
+    ctx = _ctx(db, viewer)
+    res = await check_media(ctx, title=describe_payload["title"], media_type="movie")
+
+    assert res["found"] is True
+    assert "downloading" not in res
+    assert telemetry_calls == 0, f"{scenario}: unexpected get_filtered_download_telemetry call"
+    assert find_dl_calls == 0, f"{scenario}: unexpected find_user_download call"
+    assert qb_calls == 0, f"{scenario}: unexpected qbittorrent call"
+
+
+@pytest.mark.asyncio
+async def test_check_media_multi_episode_targeted_hash_enrichment_and_strips_internal_fields(
+    db: Session, viewer: User, monkeypatch
+):
+    """Multi-episode show queries only its matched episode hashes and strips internal metadata."""
+    hash_requests: list[set[str]] = []
+    telemetry_calls = 0
+    all_torrents_calls = 0
+
+    async def sonarr_lookup(term: str):
+        return [{"title": "Severance", "year": 2022, "tvdbId": 371980}]
+
+    async def sonarr_get_by_id(ext_id: int):
+        return {
+            "id": 88,
+            "tvdbId": ext_id,
+            "monitored": True,
+            "statistics": {"episodeCount": 10, "episodeFileCount": 2, "percentOfEpisodes": 20.0},
+            "seasons": [],
+            "tags": [3],
+        }
+
+    async def sonarr_queue():
+        return [
+            {
+                "id": 1,
+                "seriesId": 88,
+                "downloadId": "HASH-EP-03",
+                "title": "Severance.S02E03.1080p.WEB-DL",
+                "status": "downloading",
+                "size": 2000,
+                "sizeleft": 1000,
+                "timeleft": "00:05:00",
+                "episode": {"seasonNumber": 2, "episodeNumber": 3},
+            },
+            {
+                "id": 2,
+                "seriesId": 88,
+                "downloadId": "HASH-EP-04",
+                "title": "Severance.S02E04.1080p.WEB-DL",
+                "status": "downloading",
+                "size": 2000,
+                "sizeleft": 500,
+                "timeleft": "00:02:00",
+                "episode": {"seasonNumber": 2, "episodeNumber": 4},
+            },
+            # Unrelated series in queue — its hash must NOT be requested!
+            {
+                "id": 3,
+                "seriesId": 999,
+                "downloadId": "HASH-UNRELATED",
+                "title": "Other.Show.S01E01.1080p",
+                "status": "downloading",
+                "size": 1000,
+                "sizeleft": 500,
+                "episode": {"seasonNumber": 1, "episodeNumber": 1},
+            },
+        ]
+
+    async def fake_user_tags(username: str):
+        return {3}
+
+    async def fake_get_torrents_summary(*, filter_status=None, hashes=None):
+        hash_requests.append(set(hashes or []))
+        return [
+            {
+                "hash": "hash-ep-03",
+                "name": "Severance.S02E03.1080p.WEB-DL",
+                "state": "downloading",
+                "raw_state": "downloading",
+                "progress": 50.0,
+                "download_speed": 4_000_000,
+                "download_speed_human": "4.0 MB/s",
+                "eta": 300,
+                "eta_human": "5m",
+                "seeds": 10,
+                "peers": 2,
+            },
+            {
+                "hash": "hash-ep-04",
+                "name": "Severance.S02E04.1080p.WEB-DL",
+                "state": "downloading",
+                "raw_state": "downloading",
+                "progress": 75.0,
+                "download_speed": 9_000_000,
+                "download_speed_human": "9.0 MB/s",
+                "eta": 120,
+                "eta_human": "2m",
+                "seeds": 15,
+                "peers": 3,
+            },
+        ]
+
+    async def spy_telemetry(*args, **kwargs):
+        nonlocal telemetry_calls
+        telemetry_calls += 1
+        return {"available": True, "downloads": []}
+
+    async def spy_all_torrents():
+        nonlocal all_torrents_calls
+        all_torrents_calls += 1
+        return []
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(plex), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(qbittorrent), "configured", property(lambda self: True))
+    monkeypatch.setattr(sonarr, "lookup", sonarr_lookup)
+    monkeypatch.setattr(sonarr, "get_by_external_id", sonarr_get_by_id)
+    monkeypatch.setattr(sonarr, "get_queue", sonarr_queue)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_user_tags)
+    monkeypatch.setattr(qbittorrent, "get_torrents_summary", fake_get_torrents_summary)
+    monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", spy_all_torrents)
+    monkeypatch.setattr("app.integrations.downloads.get_filtered_download_telemetry", spy_telemetry)
+
+    ctx = _ctx(db, viewer)
+    res = await check_media(ctx, title="Severance", media_type="show")
+
+    assert hash_requests == [{"hash-ep-03", "hash-ep-04"}]
+    assert telemetry_calls == 0
+    assert all_torrents_calls == 0
+    downloads = res["downloading"]
+    assert isinstance(downloads, list)
+    assert len(downloads) == 2
+    by_ep = {d["episode"]: d for d in downloads}
+    assert by_ep[3]["download_speed"] == "4.0 MB/s"
+    assert by_ep[3]["eta"] == "5m"
+    assert by_ep[4]["download_speed"] == "9.0 MB/s"
+    assert by_ep[4]["eta"] == "2m"
+    for entry in downloads:
+        assert not any(k.startswith("_") for k in entry)
+        assert "downloadId" not in entry
+
+
+@pytest.mark.asyncio
+async def test_check_media_qbittorrent_only_and_degraded_arr_fallback_to_find_user_download(
+    db: Session, viewer: User, owner: User, monkeypatch
+):
+    """qBittorrent-only mode and degraded Arr lookups still fall back to find_user_download."""
+    find_calls: list[str] = []
+
+    async def fake_find_user_download(user: User, query: str, telemetry=None):
+        find_calls.append(query)
+        return {
+            "title": "Dune (2021)",
+            "name": "Dune.2021.1080p.WEB-DL",
+            "state": "downloading",
+            "progress": 33.5,
+            "download_speed_human": "6.2 MB/s",
+            "eta_human": "14m",
+            "stuck": False,
+        }
+
+    # Case 1: qBittorrent-only mode (neither Radarr nor Sonarr configured)
+    qb_find_calls: list[str] = []
+
+    async def fake_qb_find_download(query: str):
+        qb_find_calls.append(query)
+        return {
+            "name": "Dune.2021.1080p.WEB-DL",
+            "state": "downloading",
+            "progress": 33.5,
+            "download_speed_human": "6.2 MB/s",
+            "eta_human": "14m",
+        }
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(plex), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(qbittorrent), "configured", property(lambda self: True))
+    monkeypatch.setattr(qbittorrent, "find_download", fake_qb_find_download)
+    monkeypatch.setattr("app.integrations.downloads.find_user_download", fake_find_user_download)
+
+    ctx = _ctx(db, viewer)
+    res_qb_only = await check_media(ctx, title="Dune")
+    assert res_qb_only["found"] is True
+    assert res_qb_only["downloading"]["progress_percent"] == 33.5
+    assert res_qb_only["downloading"]["download_speed"] == "6.2 MB/s"
+    assert qb_find_calls == ["Dune"]
+    assert find_calls == []
+
+    # Case 2: Degraded Arr lookup (Radarr raises IntegrationError, no results)
+    find_calls.clear()
+
+    async def radarr_fail(title: str):
+        raise IntegrationError("radarr", "Radarr unavailable")
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "describe", radarr_fail)
+
+    res_degraded = await check_media(ctx, title="Dune", media_type="movie")
+    assert res_degraded["found"] is True
+    assert res_degraded["downloading"]["progress_percent"] == 33.5
+    assert "the movie manager did not respond" in res_degraded["partial"]
+    assert find_calls == ["Dune"]
+
+    # Case 3: Partial degraded Arr (Radarr fails, Sonarr returns a non-available show)
+    find_calls.clear()
+
+    async def sonarr_not_available(title: str, season: int | None = None):
+        return {
+            "media_type": "show",
+            "title": "Dune: Prophecy",
+            "year": 2024,
+            "in_library": False,
+            "available": False,
+            "tags": [],
+        }
+
+    async def fake_sonarr_tags(username: str):
+        return set()
+
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(sonarr, "describe", sonarr_not_available)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_sonarr_tags)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_sonarr_tags)
+
+    ctx_admin = _ctx(db, owner)
+    res_partial = await check_media(ctx_admin, title="Dune")
+    assert res_partial["found"] is True
+    assert res_partial["downloading"]["progress_percent"] == 33.5
+    assert "the movie manager did not respond" in res_partial["partial"]
+    assert find_calls == ["Dune: Prophecy"]
+
+
+@pytest.mark.asyncio
+async def test_targeted_enrichment_falls_back_to_non_seeding_only_when_hash_missing(
+    monkeypatch,
+):
+    """fetch_targeted_download_enrichment falls back to non-seeding only if a hash is missing."""
+    from app.integrations.downloads import fetch_targeted_download_enrichment
+
+    non_seeding_calls = 0
+    hash_calls: list[set[str]] = []
+
+    async def fake_by_hash(*, filter_status=None, hashes=None):
+        hash_calls.append(set(hashes or []))
+        return []  # Simulate hash not found in qBittorrent
+
+    async def fake_non_seeding():
+        nonlocal non_seeding_calls
+        non_seeding_calls += 1
+        return [
+            {
+                "hash": "other-hash",
+                "name": "Inception.2010.1080p.BluRay",
+                "state": "downloading",
+                "raw_state": "downloading",
+                "progress": 42.0,
+                "download_speed": 5_000_000,
+                "download_speed_human": "5.0 MB/s",
+                "eta": 600,
+                "eta_human": "10m",
+                "seeds": 12,
+                "peers": 2,
+            }
+        ]
+
+    monkeypatch.setattr(type(qbittorrent), "configured", property(lambda self: True))
+    monkeypatch.setattr(qbittorrent, "get_torrents_summary", fake_by_hash)
+    monkeypatch.setattr(qbittorrent, "get_non_seeding_torrents_summary", fake_non_seeding)
+
+    enriched = await fetch_targeted_download_enrichment(
+        [{"_download_id": "missing-hash", "status": "downloading"}],
+        title="Inception",
+    )
+    assert hash_calls == [{"missing-hash"}]
+    assert non_seeding_calls == 1
+    assert enriched[0]["download_speed_human"] == "5.0 MB/s"
+    assert enriched[0]["eta_human"] == "10m"
