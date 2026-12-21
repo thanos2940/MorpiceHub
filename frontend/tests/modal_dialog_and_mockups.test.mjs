@@ -106,9 +106,12 @@ test("useModalDialog uses a shared stack and clears #root inert before restoring
   );
 
   // Disabled and hidden form controls must be excluded from focus trapping.
-  assert.match(src, /textarea:not\(\[disabled\]\)/);
-  assert.match(src, /input:not\(\[disabled\]\):not\(\[type="hidden"\]\)/);
-  assert.match(src, /select:not\(\[disabled\]\)/);
+  // The selector is shared from utils/focusable.ts.
+  assert.match(src, /from "\.\.\/utils\/focusable"/);
+  const selectorSrc = fs.readFileSync("./src/utils/focusable.ts", "utf-8");
+  assert.match(selectorSrc, /textarea:not\(\[disabled\]\)/);
+  assert.match(selectorSrc, /input:not\(\[disabled\]\):not\(\[type="hidden"\]\)/);
+  assert.match(selectorSrc, /select:not\(\[disabled\]\)/);
 
   // Disconnected trigger restoration must fall back to #main-content.
   assert.match(src, /restoreFocusRef\.current\?\.isConnected/);

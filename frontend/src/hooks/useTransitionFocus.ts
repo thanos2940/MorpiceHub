@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, type RefObject } from "react";
 
-import { FOCUSABLE_SELECTOR } from "./useModalDialog";
+import { FOCUSABLE_SELECTOR } from "../utils/focusable";
 
 export type FocusableTarget =
   | HTMLElement

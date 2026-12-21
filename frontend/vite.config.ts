@@ -46,6 +46,18 @@ const MEDIA_SHARED_MODULES = new Set([
   "src/components/StuckNotice.tsx",
   "src/utils/media.ts",
   "src/utils/statusMappers.ts",
+  "src/utils/tmdbImage.ts",
+]);
+
+// Tiny dependency-free helpers shared by several lazy routes. Grouped so they
+// ship as one small chunk instead of several, which keeps each route's static
+// import closure within the verify-chunks budget.
+const CORE_SHARED_MODULES = new Set([
+  "src/hooks/useTransitionFocus.ts",
+  "src/utils/focusable.ts",
+  "src/utils/haptics.ts",
+  "src/utils/dateFormat.ts",
+  "src/hooks/usePresence.ts",
 ]);
 
 function getNodeModulePackageName(normalizedId: string): string | null {
@@ -107,6 +119,9 @@ export default defineConfig({
           }
           if (MEDIA_SHARED_MODULES.has(srcPath)) {
             return "media-shared";
+          }
+          if (CORE_SHARED_MODULES.has(srcPath)) {
+            return "core-shared";
           }
 
           return undefined;
