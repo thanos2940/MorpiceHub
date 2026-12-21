@@ -463,3 +463,48 @@ async def test_server_status_viewer_never_triggers_admin_probes(
     assert disk_called is False
     arr_mock.assert_not_awaited()
     activity_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["maintenance_flag", "maintenance_exc"])
+async def test_server_status_viewer_maintenance_sets_flag_and_hides_admin_keys(
+    scenario: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli.test:8181")
+    monkeypatch.setattr(tautulli, "api_key", "tautulli-key")
+    monkeypatch.setattr(
+        status_router,
+        "is_service_in_maintenance",
+        lambda name: scenario == "maintenance_flag" and name == "tautulli",
+    )
+    monkeypatch.setattr(
+        tautulli,
+        "get_server_load",
+        AsyncMock(side_effect=ServiceMaintenanceError("tautulli")),
+    )
+
+    arr_mock = AsyncMock(side_effect=AssertionError("viewer must not probe arr health"))
+    disk_called = False
+
+    def _forbid_disks():
+        nonlocal disk_called
+        disk_called = True
+        raise AssertionError("viewer must not probe disks")
+
+    monkeypatch.setattr(status_router, "get_arr_health_summary", arr_mock)
+    monkeypatch.setattr(status_router, "get_disk_metrics", _forbid_disks)
+
+    viewer_user = User(id=2, username="viewer", plex_id="2", role=Role.USER)
+    result = await server_status(user=viewer_user)
+
+    assert result["available"] is False
+    assert result["is_online"] is False
+    assert result["maintenance"] is True
+    assert result["telemetry_state"] == "maintenance"
+    assert result["reason"] == "Tautulli is in maintenance mode"
+    assert "sessions" not in result
+    assert "arr_health" not in result
+    assert "disks" not in result
+    assert disk_called is False
+    arr_mock.assert_not_awaited()
