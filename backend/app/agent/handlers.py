@@ -4772,16 +4772,6 @@ def _admin_denied_execute(locale: str = "en") -> dict[str, Any]:
     }
 
 
-def _parse_json_dict(raw: str | None) -> dict[str, Any]:
-    if not raw:
-        return {}
-    try:
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else {}
-    except ValueError:
-        return {}
-
-
 async def admin_get_live_sessions(ctx: ToolContext) -> dict:
     """Return every live Plex stream via Tautulli with user identity."""
     if ctx.user.role != Role.ADMIN:

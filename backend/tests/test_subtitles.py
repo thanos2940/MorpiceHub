@@ -528,8 +528,8 @@ async def test_a_finished_request_notifies_once(viewer, db, fake_omnisub, pushes
     row, _ = await subtitles.submit(db, viewer, SEVERANCE, 1, [2, 3])
     fake_omnisub["status"] = {**CREATED, "status": "completed",
                               "episodes": [_episode(2, "completed"), _episode(3, "completed")]}
-    await subtitles.refresh(db, row)
-    await subtitles.refresh(db, row)
+    await subtitles.refresh_many(db, [row])
+    await subtitles.refresh_many(db, [row])
     assert pushes == [{"user": viewer.id, "kind": "completed", "title": "Severance",
                        "scope": " (σεζόν 1)", "id": row.id, "done": 2, "total": 2}]
 
@@ -537,14 +537,14 @@ async def test_a_finished_request_notifies_once(viewer, db, fake_omnisub, pushes
 async def test_a_failed_request_is_notified_too(viewer, db, fake_omnisub, pushes):
     row, _ = await subtitles.submit(db, viewer, SEVERANCE, 1, [2])
     fake_omnisub["status"] = {**CREATED, "status": "failed", "episodes": [_episode(2, "failed")]}
-    await subtitles.refresh(db, row)
+    await subtitles.refresh_many(db, [row])
     assert [p["kind"] for p in pushes] == ["failed"]
 
 
 async def test_a_retranslation_gets_its_own_wording(viewer, db, fake_omnisub, pushes):
     row, _ = await subtitles.submit(db, viewer, SEVERANCE, 1, [2], retranslate=True)
     fake_omnisub["status"] = {**CREATED, "status": "completed", "episodes": [_episode(2, "completed")]}
-    await subtitles.refresh(db, row)
+    await subtitles.refresh_many(db, [row])
     assert [(p["kind"], p["scope"]) for p in pushes] == [("redo", " (S01E02)")]
 
 
@@ -553,12 +553,12 @@ async def test_a_whole_show_notifies_once_when_every_season_is_done(viewer, db, 
     assert len(rows) == 2
 
     fake_omnisub["status"] = {**CREATED, "status": "completed", "episodes": [_episode(2, "completed")]}
-    await subtitles.refresh(db, rows[0])
+    await subtitles.refresh_many(db, [rows[0]])
     assert pushes == [], "season 3 is still going"
 
     fake_omnisub["status"] = {**CREATED, "status": "partial",
                               "episodes": [_episode(1, "completed"), _episode(2, "unavailable")]}
-    await subtitles.refresh(db, rows[1])
+    await subtitles.refresh_many(db, [rows[1]])
     [push_] = pushes
     assert (push_["kind"], push_["scope"], push_["done"], push_["total"]) == ("partial", " (όλη η σειρά)", 2, 3)
 
@@ -567,8 +567,8 @@ async def test_quota_pause_sends_at_most_one_progress_push_a_day(viewer, db, fak
     row, _ = await subtitles.submit(db, viewer, SEVERANCE, 1, [2, 3])
     fake_omnisub["status"] = {**CREATED, "throughput": {"reason": "quota", "paused_until": None},
                               "episodes": [_episode(2, "completed"), _episode(3, "queued")]}
-    await subtitles.refresh(db, row)
-    await subtitles.refresh(db, row)
+    await subtitles.refresh_many(db, [row])
+    await subtitles.refresh_many(db, [row])
     assert [(p["kind"], p["done"], p["total"]) for p in pushes] == [("progress", 1, 2)]
 
 
@@ -629,8 +629,8 @@ async def test_poll_refreshes_plex_once_per_finished_episode(viewer, db, fake_om
     assert row.plex_rating_key == "show-rk"
 
     fake_omnisub["status"] = {**CREATED, "episodes": [_episode(2, "completed"), _episode(3, "translating")]}
-    await subtitles.refresh(db, row)
-    await subtitles.refresh(db, row)  # nothing new finished
+    await subtitles.refresh_many(db, [row])
+    await subtitles.refresh_many(db, [row])  # nothing new finished
     assert fake_plex == ["ep-1-2"]
     assert row.status == "in_progress"
 
@@ -652,7 +652,7 @@ async def test_a_request_omnisub_forgot_stops_being_in_progress(viewer, db, fake
         raise OmnisubError("http_404", "Unknown request id.", status_code=404)
 
     monkeypatch.setattr(omnisub, "get_request", gone)
-    await subtitles.refresh(db, row)
+    await subtitles.refresh_many(db, [row])
     assert row.status == "failed"
 
 
