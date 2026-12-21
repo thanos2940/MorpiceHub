@@ -43,6 +43,7 @@ import {
 } from "../api";
 import { useAppConfig } from "../appConfig";
 import { useAuth } from "../auth";
+import { useTransitionFocus } from "../hooks/useTransitionFocus";
 import { useUndoableDelete } from "../hooks/useUndoableDelete";
 import {
   applyScrollEvent,
@@ -859,6 +860,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   });
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  const messageLogRef = useRef<HTMLDivElement>(null);
+  const { captureTrigger, scheduleFocus, clearPendingTransition } = useTransitionFocus();
   const landingScrollRef = useRef<HTMLDivElement>(null);
   const landingComposerRef = useRef<ChatComposerHandle>(null);
   const threadComposerRef = useRef<ChatComposerHandle>(null);
@@ -2015,6 +2018,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     }
 
     const requestEpoch = ++paginationEpochRef.current;
+    captureTrigger();
     earlierAbortRef.current?.abort();
     const controller = new AbortController();
     earlierAbortRef.current = controller;
@@ -2032,6 +2036,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         paginationEpochRef.current !== requestEpoch ||
         conversationIdRef.current !== targetConvId
       ) {
+        clearPendingTransition();
         return;
       }
 
@@ -2043,12 +2048,19 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         };
       }
       const earlierMessages = page.messages.map(mapHistoryMessage);
-      setHasMoreMessages(Boolean(page.has_more));
+      const nextHasMore = Boolean(page.has_more);
+      setHasMoreMessages(nextHasMore);
       setNextBeforeId(page.next_before_id ?? null);
       if (earlierMessages.length > 0) {
         setMessages((prev) => [...earlierMessages, ...prev]);
       }
+      if (!nextHasMore) {
+        scheduleFocus(messageLogRef);
+      } else {
+        clearPendingTransition();
+      }
     } catch (err) {
+      clearPendingTransition();
       if (
         isAbortError(err) ||
         !mountedRef.current ||
@@ -2070,7 +2082,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         }
       }
     }
-  }, [announce, t]);
+  }, [announce, captureTrigger, clearPendingTransition, scheduleFocus, t]);
 
   useEffect(
     () => () => {
@@ -3162,12 +3174,14 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
             </>
           ) : (
             <div
+              ref={messageLogRef}
               role="log"
               aria-live="off"
+              tabIndex={-1}
               aria-label={t("chat.transcriptAria", {
                 defaultValue: lang === "el" ? "Μηνύματα συνομιλίας" : "Chat messages",
               })}
-              className="space-y-6 pb-2 pt-3"
+              className="space-y-6 pb-2 pt-3 focus:outline-none"
             >
               {hasMoreMessages && (
                 <div className="flex flex-col items-center gap-2 pb-1">

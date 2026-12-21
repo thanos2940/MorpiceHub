@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 
@@ -7,7 +7,8 @@ import { AlertIcon, BookIcon, CheckIcon, Spinner } from "../components/Icons";
 import { BrandMark } from "../components/Layout";
 import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { Segmented } from "../components/Segmented";
-import { usePlexSignIn } from "../hooks/usePlexSignIn";
+import { type PlexSignInPhase, usePlexSignIn } from "../hooks/usePlexSignIn";
+import { useTransitionFocus } from "../hooks/useTransitionFocus";
 
 export {
   MAX_CONSECUTIVE_SERVER_ERRORS,
@@ -41,6 +42,11 @@ export default function LoginPage() {
     refresh,
     onCallback,
   });
+  const signInButtonRef = useRef<HTMLButtonElement>(null);
+  const cancelButtonRef = useRef<HTMLButtonElement>(null);
+  const handoffButtonRef = useRef<HTMLButtonElement>(null);
+  const prevPhaseRef = useRef<PlexSignInPhase>(phase);
+  const { captureTrigger, scheduleFocus } = useTransitionFocus();
 
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
 
@@ -52,14 +58,35 @@ export default function LoginPage() {
   }, [location.pathname, navigate]);
 
   const cancelSignIn = useCallback(() => {
+    captureTrigger();
     reset();
     resetCallbackState();
-  }, [reset, resetCallbackState]);
+  }, [captureTrigger, reset, resetCallbackState]);
 
   const signIn = useCallback(async () => {
+    captureTrigger();
     resetCallbackState();
     await startSignIn();
-  }, [resetCallbackState, startSignIn]);
+  }, [captureTrigger, resetCallbackState, startSignIn]);
+
+  useEffect(() => {
+    const prevPhase = prevPhaseRef.current;
+    prevPhaseRef.current = phase;
+    if (prevPhase === phase) return;
+
+    const target =
+      phase === "waiting"
+        ? cancelButtonRef
+        : phase === "handoff"
+          ? handoffButtonRef
+          : signInButtonRef;
+
+    scheduleFocus(target, {
+      // Exiting `waiting` asynchronously (timeout, error, denied, handoff)
+      // unmounts Cancel; allow focus recovery when focus dropped to body.
+      allowFocusLost: prevPhase === "waiting",
+    });
+  }, [phase, scheduleFocus]);
 
   useEffect(() => {
     if (phase === "waiting") {
@@ -137,6 +164,7 @@ export default function LoginPage() {
             <h2 className="mt-4 text-title3 font-semibold text-label">{t("login.handoffTitle")}</h2>
             <p className="mt-2 text-body text-label-2">{t("login.handoffBody")}</p>
             <button
+              ref={handoffButtonRef}
               type="button"
               onClick={() => void signIn()}
               className="btn btn-lg btn-gray mt-6 w-full"
@@ -164,6 +192,7 @@ export default function LoginPage() {
               </a>
             )}
             <button
+              ref={cancelButtonRef}
               type="button"
               onClick={cancelSignIn}
               className="btn btn-plain"
@@ -174,6 +203,7 @@ export default function LoginPage() {
         ) : (
           <>
             <button
+              ref={signInButtonRef}
               type="button"
               onClick={() => void signIn()}
               className="btn btn-lg btn-filled w-full"

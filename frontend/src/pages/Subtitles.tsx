@@ -61,6 +61,7 @@ import { ConfirmSheet, Sheet } from "../components/Sheet";
 import { Toast, type ToastData, type ToastDiagnostic } from "../components/Toast";
 import { usePolling } from "../hooks/usePolling";
 import { useTabReselect } from "../hooks/useTabReselect";
+import { useTransitionFocus } from "../hooks/useTransitionFocus";
 import { scrollElementIntoView } from "../utils/scroll";
 
 // A request in flight moves every few minutes per episode; nothing moving
@@ -307,6 +308,10 @@ export default function SubtitlesPage() {
   const skipNextDebounceRef = useRef<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<SubtitleSearchInputHandle>(null);
+  const backButtonRef = useRef<HTMLButtonElement>(null);
+  const candidateButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const lastSelectedKeyRef = useRef<string | null>(null);
+  const { captureTrigger, scheduleFocus } = useTransitionFocus();
   const selectedRef = useRef<SubtitleCandidate | null>(selected);
   selectedRef.current = selected;
 
@@ -638,20 +643,34 @@ export default function SubtitlesPage() {
 
   const chooseFromUi = useCallback(
     (candidate: SubtitleCandidate) => {
+      captureTrigger();
+      lastSelectedKeyRef.current = candidate.key;
       choose(candidate);
+      scheduleFocus(backButtonRef);
     },
-    [choose],
+    [captureTrigger, choose, scheduleFocus],
   );
 
   const closeSelection = () => {
     lookupAbortRef.current?.abort();
     lookupAbortRef.current = null;
     lookupSeqRef.current++;
+    const wasSelected = selectedRef.current !== null;
+    const lastKey = lastSelectedKeyRef.current;
+    if (wasSelected) {
+      captureTrigger();
+    }
     setSelected(null);
     setLookup(null);
     setLookupError(null);
     setLookupLoading(false);
     setRedo(false);
+    if (wasSelected) {
+      scheduleFocus([
+        () => (lastKey ? candidateButtonRefs.current.get(lastKey) ?? null : null),
+        searchInputRef,
+      ]);
+    }
   };
   const closeSelectionRef = useRef(closeSelection);
   closeSelectionRef.current = closeSelection;
@@ -944,6 +963,7 @@ export default function SubtitlesPage() {
         title={selected ? selected.title : t("subtitles.title")}
         large={!selected}
         back={selected ? { label: t("subtitles.back"), onClick: closeSelection } : undefined}
+        backButtonRef={backButtonRef}
         trailing={
           <BarButton label={t("requests.refresh")} onClick={() => void handleManualRefresh()}>
             <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
@@ -992,6 +1012,10 @@ export default function SubtitlesPage() {
                 {candidates.map((c) => (
                   <li key={c.key}>
                     <button
+                      ref={(el) => {
+                        if (el) candidateButtonRefs.current.set(c.key, el);
+                        else candidateButtonRefs.current.delete(c.key);
+                      }}
                       type="button"
                       onClick={() => chooseFromUi(c)}
                       className="row row-press gap-3.5 py-3"
@@ -1252,6 +1276,10 @@ export default function SubtitlesPage() {
               {recentItems.map((item) => (
                 <li key={item.key}>
                   <button
+                    ref={(el) => {
+                      if (el) candidateButtonRefs.current.set(item.key, el);
+                      else candidateButtonRefs.current.delete(item.key);
+                    }}
                     type="button"
                     onClick={() => chooseFromUi(item)}
                     className="row row-press gap-3.5 py-2.5"
@@ -1488,7 +1516,7 @@ export default function SubtitlesPage() {
 }
 
 type SubtitleSearchInputHandle = {
-  focus: () => void;
+  focus: (options?: FocusOptions) => void;
   focusAndScroll: () => void;
   setValue: (next: string) => void;
 };
@@ -1516,8 +1544,8 @@ const SubtitleSearchInput = memo(
     useImperativeHandle(
       ref,
       () => ({
-        focus: () => {
-          inputRef.current?.focus();
+        focus: (options?: FocusOptions) => {
+          inputRef.current?.focus(options);
         },
         focusAndScroll: () => {
           inputRef.current?.focus();
