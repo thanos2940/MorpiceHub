@@ -314,6 +314,31 @@ async def test_plex_invite_email_fallback_and_partial_success_parity(
     assert "skipped" in a_res["message"]
 
 
+def test_admin_unprocessable_error_maps_to_http_422(
+    as_owner: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from app.routers import admin as admin_router
+
+    assert admin_router._ERROR_STATUS_MAP["unprocessable"] == 422
+
+    err_422 = IntegrationError("plex", "Invalid Plex invite payload", status_code=422)
+
+    async def fail_422(*, identifier: str, library_section_ids=None):
+        raise err_422
+
+    monkeypatch.setattr(onboarding, "invite_plex_user", fail_422)
+
+    resp = as_owner.post(
+        "/api/admin/users/invite",
+        json={"identifier": "alex", "send_plex_invite": True, "send_welcome_email": False},
+    )
+    assert resp.status_code == 422
+    body = resp.json()
+    assert body["error_code"] == "plex_invite_invalid"
+    assert body["detail"] == err_422.public_message
+
+
 # ---------------------------------------------------------------------------
 # 5. Escalation reply & push notification parity (router + agent)
 # ---------------------------------------------------------------------------
