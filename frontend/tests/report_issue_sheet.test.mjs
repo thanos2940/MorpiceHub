@@ -840,3 +840,82 @@ test("resolveReportIssueError localizes 404, 400, 422, 429, 500, NetworkError, R
 
   await i18n.changeLanguage("en");
 });
+
+test("ReportIssueSheet aborts in-flight escalationPreview on close and seeds latest initialSummary on reopen", async () => {
+  const { i18n, api, ReportIssueSheet, createRoot } = await loadModules();
+  const { act } = React;
+  const origPreview = api.escalationPreview;
+
+  try {
+    await withStubDom(async (dom) => {
+      const previewCalls = [];
+      api.escalationPreview = (signal) => {
+        const d = createDeferred();
+        previewCalls.push({ signal, deferred: d });
+        return d.promise;
+      };
+
+      const container = dom.stubDocument.createElement("div");
+      const root = createRoot(container);
+
+      const baseProps = {
+        open: true,
+        onClose: () => {},
+        onSubmitted: () => {},
+        username: "alex",
+        ownerName: "Owner",
+        discordConfigured: true,
+        conversationId: 12,
+        initialSummary: "First draft",
+        fallbackSession: makeSession("Dune", "Apple TV"),
+      };
+
+      const renderSheet = async (overrides = {}) => {
+        await act(async () => {
+          root.render(
+            React.createElement(
+              I18nextProvider,
+              { i18n },
+              React.createElement(ReportIssueSheet, { ...baseProps, ...overrides }),
+            ),
+          );
+        });
+      };
+
+      await renderSheet();
+      assert.equal(previewCalls.length, 1);
+      assert.equal(previewCalls[0].signal.aborted, false);
+
+      const getTextarea = () => findAll(dom.stubDocument.body, (n) => n.tagName === "TEXTAREA")[0];
+      await act(async () => {
+        getReactProps(getTextarea()).onChange({ target: { value: "Unsaved edit" } });
+      });
+
+      // Closing while preview is still pending must abort the request
+      await renderSheet({ open: false });
+      assert.equal(
+        previewCalls[0].signal.aborted,
+        true,
+        "closing sheet must abort in-flight preview request",
+      );
+
+      // Reopening seeds the latest initialSummary and starts a fresh preview request
+      await renderSheet({ open: true, initialSummary: "Fresh prompt" });
+      assert.equal(previewCalls.length, 2, "reopening sheet must trigger a fresh preview request");
+      assert.equal(
+        getReactProps(getTextarea()).value,
+        "Fresh prompt",
+        "reopening sheet must reset summary to the latest initialSummary",
+      );
+
+      await act(async () => {
+        previewCalls[1].deferred.resolve({ session_count: 0, active_stream: null });
+      });
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  } finally {
+    api.escalationPreview = origPreview;
+  }
+});
