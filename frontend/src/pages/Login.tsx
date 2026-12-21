@@ -7,6 +7,7 @@ import { useAuth } from "../auth";
 import { AlertIcon, BookIcon, CheckIcon, Spinner } from "../components/Icons";
 import { BrandMark } from "../components/Layout";
 import { Segmented } from "../components/Segmented";
+import { useTransitionFocus } from "../hooks/useTransitionFocus";
 import { isStandalone } from "../utils/platform";
 
 // "handoff": Plex approved the sign-in in a browser that did not start it —
@@ -63,6 +64,11 @@ export default function LoginPage() {
   const cancelled = useRef(false);
   const inFlight = useRef(false);
   const tickNow = useRef<(() => void) | null>(null);
+  const signInButtonRef = useRef<HTMLButtonElement>(null);
+  const cancelButtonRef = useRef<HTMLButtonElement>(null);
+  const handoffButtonRef = useRef<HTMLButtonElement>(null);
+  const prevPhaseRef = useRef<Phase>(phase);
+  const { captureTrigger, scheduleFocus } = useTransitionFocus();
 
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
 
@@ -179,10 +185,11 @@ export default function LoginPage() {
   }, [location.pathname, navigate]);
 
   const cancelSignIn = useCallback(() => {
+    captureTrigger();
     stopPolling();
     resetCallbackState();
     setPhase("idle");
-  }, [resetCallbackState, stopPolling]);
+  }, [captureTrigger, resetCallbackState, stopPolling]);
 
   // A same-tab return from Plex lands on /auth/callback: claim immediately.
   useEffect(() => {
@@ -193,6 +200,7 @@ export default function LoginPage() {
   }, [startPolling, onCallback]);
 
   const signIn = useCallback(async () => {
+    captureTrigger();
     stopPolling();
     resetCallbackState();
     setPhase("waiting");
@@ -221,7 +229,26 @@ export default function LoginPage() {
     } catch (error) {
       setPhase(classifyLoginError(error));
     }
-  }, [resetCallbackState, startPolling, stopPolling]);
+  }, [captureTrigger, resetCallbackState, startPolling, stopPolling]);
+
+  useEffect(() => {
+    const prevPhase = prevPhaseRef.current;
+    prevPhaseRef.current = phase;
+    if (prevPhase === phase) return;
+
+    const target =
+      phase === "waiting"
+        ? cancelButtonRef
+        : phase === "handoff"
+          ? handoffButtonRef
+          : signInButtonRef;
+
+    scheduleFocus(target, {
+      // Exiting `waiting` asynchronously (timeout, error, denied, handoff)
+      // unmounts Cancel; allow focus recovery when focus dropped to body.
+      allowFocusLost: prevPhase === "waiting",
+    });
+  }, [phase, scheduleFocus]);
 
   return (
     <div className="mx-auto flex min-h-full w-full max-w-md flex-col px-6 pb-[calc(var(--safe-bottom)+24px)] pt-[calc(var(--nav-safe-top,var(--safe-top))+40px)] sm:justify-center sm:py-12">
@@ -273,6 +300,7 @@ export default function LoginPage() {
             <h2 className="mt-4 text-title3 font-semibold text-label">{t("login.handoffTitle")}</h2>
             <p className="mt-2 text-body text-label-2">{t("login.handoffBody")}</p>
             <button
+              ref={handoffButtonRef}
               type="button"
               onClick={() => void signIn()}
               className="btn btn-lg btn-gray mt-6 w-full"
@@ -300,6 +328,7 @@ export default function LoginPage() {
               </a>
             )}
             <button
+              ref={cancelButtonRef}
               type="button"
               onClick={cancelSignIn}
               className="btn btn-plain"
@@ -310,6 +339,7 @@ export default function LoginPage() {
         ) : (
           <>
             <button
+              ref={signInButtonRef}
               type="button"
               onClick={() => void signIn()}
               className="btn btn-lg btn-filled w-full"

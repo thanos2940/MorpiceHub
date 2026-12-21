@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useEffect, useRef, useState, type ReactNode, type Ref, type RefObject } from "react";
 
 import { useSwipeBack } from "../hooks/useSwipeBack";
 import { ChevronLeft } from "./Icons";
@@ -29,6 +29,7 @@ export function NavBar({
   width = "max-w-3xl",
   scrolled: scrolledOverride,
   back,
+  backButtonRef,
 }: {
   title: string;
   /** Large collapsing title (for top-level screens). */
@@ -44,6 +45,8 @@ export function NavBar({
   /** Where back goes. `desktop: false` hides the button where the sidebar
    *  already offers the way out. */
   back?: { label: string; onClick: () => void; desktop?: boolean };
+  /** Optional ref forwarded to the rendered BackButton for focus management. */
+  backButtonRef?: Ref<HTMLButtonElement>;
 }) {
   const barRef = useRef<HTMLElement>(null);
   // The page this bar heads is whatever it sits in; that is what the swipe
@@ -131,10 +134,18 @@ export function NavBar({
               {back &&
                 (back.desktop === false ? (
                   <div className="min-w-0 lg:hidden">
-                    <BackButton label={back.label} onClick={back.onClick} />
+                    <BackButton
+                      label={back.label}
+                      onClick={back.onClick}
+                      backButtonRef={backButtonRef}
+                    />
                   </div>
                 ) : (
-                  <BackButton label={back.label} onClick={back.onClick} />
+                  <BackButton
+                    label={back.label}
+                    onClick={back.onClick}
+                    backButtonRef={backButtonRef}
+                  />
                 ))}
               {leading}
             </div>
@@ -183,12 +194,15 @@ export function NavBar({
 export function BackButton({
   label,
   onClick,
+  backButtonRef,
 }: {
   label: string;
   onClick: () => void;
+  backButtonRef?: Ref<HTMLButtonElement>;
 }) {
   return (
     <button
+      ref={backButtonRef}
       type="button"
       onClick={onClick}
       className="back-btn bar-btn min-w-0 max-w-full pl-2.5 pr-4"

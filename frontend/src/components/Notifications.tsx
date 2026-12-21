@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 
 import { api } from "../api";
 import { useAppConfig } from "../appConfig";
+import { findNextFocusableSibling, useTransitionFocus } from "../hooks/useTransitionFocus";
 import { isIOS, isTouchDevice } from "../utils/platform";
 import { disablePush, enablePush, getPushState, syncPush, type PushState } from "../utils/push";
 import { AlertIcon, BellIcon, ChevronRight, PhoneIcon, SendIcon, Spinner } from "./Icons";
@@ -146,9 +147,11 @@ function readDismissed(): boolean {
 export function NotifyPrompt({
   show,
   variant,
+  fallbackFocusRef,
 }: {
   show: boolean;
   variant: "requests" | "subtitles";
+  fallbackFocusRef?: RefObject<HTMLElement | null>;
 }) {
   const { t } = useTranslation();
   const [state, setState] = useState<PushState | null>(null);
@@ -157,6 +160,10 @@ export function NotifyPrompt({
   const [hasError, setHasError] = useState(false);
   const [failedAttempt, setFailedAttempt] = useState(false);
   const [deniedFromPrompt, setDeniedFromPrompt] = useState(false);
+  const cardRef = useRef<HTMLDivElement>(null);
+  const enableButtonRef = useRef<HTMLButtonElement>(null);
+  const dismissButtonRef = useRef<HTMLButtonElement>(null);
+  const { captureTrigger, scheduleFocus } = useTransitionFocus();
 
   useEffect(() => {
     if (!show || dismissed) return;
@@ -203,19 +210,27 @@ export function NotifyPrompt({
   if (!show || dismissed || (!showPrompt && !showDenied)) return null;
 
   const dismiss = () => {
+    captureTrigger();
+    const nextSibling = findNextFocusableSibling(cardRef.current);
     try {
       localStorage.setItem(PROMPT_DISMISSED_KEY, "1");
     } catch {
       /* per-device convenience only */
     }
     setDismissed(true);
+    scheduleFocus([fallbackFocusRef, nextSibling]);
   };
 
   const dismissDenied = () => {
+    captureTrigger();
+    const nextSibling = findNextFocusableSibling(cardRef.current);
     setDeniedFromPrompt(false);
+    scheduleFocus([fallbackFocusRef, nextSibling]);
   };
 
   const handleEnable = async () => {
+    captureTrigger();
+    const nextSibling = findNextFocusableSibling(cardRef.current);
     setBusy(true);
     setHasError(false);
     try {
@@ -224,9 +239,15 @@ export function NotifyPrompt({
       if (next === "denied") {
         setDeniedFromPrompt(true);
         setFailedAttempt(false);
+        scheduleFocus(dismissButtonRef);
       } else {
         setDeniedFromPrompt(false);
         setFailedAttempt(false);
+        if (next === "on" || next === "unsupported" || next === "needs-install") {
+          scheduleFocus([fallbackFocusRef, nextSibling]);
+        } else {
+          scheduleFocus(enableButtonRef);
+        }
       }
     } catch {
       const next = await getPushState();
@@ -235,9 +256,11 @@ export function NotifyPrompt({
         setDeniedFromPrompt(true);
         setHasError(false);
         setFailedAttempt(false);
+        scheduleFocus(dismissButtonRef);
       } else {
         setHasError(true);
         setFailedAttempt(true);
+        scheduleFocus(enableButtonRef);
       }
     } finally {
       setBusy(false);
@@ -245,7 +268,10 @@ export function NotifyPrompt({
   };
 
   return (
-    <div className="mb-4 flex items-start gap-3 rounded-card bg-surface p-4 animate-fade-up">
+    <div
+      ref={cardRef}
+      className="mb-4 flex items-start gap-3 rounded-card bg-surface p-4 animate-fade-up"
+    >
       <span className={`icon-tile mt-0.5 ${showDenied ? "tile-gray" : "tile-orange"}`}>
         <BellIcon className="h-[18px] w-[18px] [stroke-width:2]" />
       </span>
@@ -257,7 +283,12 @@ export function NotifyPrompt({
               {t(getDeniedCopyKey())}
             </p>
             <div className="mt-3 flex flex-wrap items-center gap-1">
-              <button type="button" onClick={dismissDenied} className="btn btn-sm btn-gray">
+              <button
+                ref={dismissButtonRef}
+                type="button"
+                onClick={dismissDenied}
+                className="btn btn-sm btn-gray"
+              >
                 {t("push.dismiss")}
               </button>
             </div>
@@ -278,6 +309,7 @@ export function NotifyPrompt({
             </div>
             <div className="mt-3 flex flex-wrap items-center gap-1">
               <button
+                ref={enableButtonRef}
                 type="button"
                 disabled={busy}
                 onClick={() => void handleEnable()}
