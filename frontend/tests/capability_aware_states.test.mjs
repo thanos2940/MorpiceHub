@@ -18,7 +18,7 @@ test("AppConfig and DEFAULTS expose discord_configured boolean defaulting to fal
 
 test("Subtitles.tsx unifies unconfigured empty state with role-aware actions and neutral escalation", () => {
   const subtitlesTsx = readSrc("pages/Subtitles.tsx");
-  assert.match(subtitlesTsx, /const \{ user \} = useAuth\(\);/);
+  assert.match(subtitlesTsx, /const \{ user(, sessionExpired)? \} = useAuth\(\);/);
   assert.match(subtitlesTsx, /const showUnifiedUnconfigured = !configured && mine !== null && allRequests\.length === 0;/);
   assert.match(subtitlesTsx, /t\("subtitles\.unconfiguredTitle"\)/);
   assert.match(subtitlesTsx, /t\("subtitles\.unconfiguredAdminBlurb"\)/);

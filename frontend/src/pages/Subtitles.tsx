@@ -9,13 +9,16 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 
 import {
   api,
   ApiError,
   isAbortError,
+  NetworkError,
   peekApiCache,
+  RequestTimeoutError,
   subscribeApiCache,
   type SubtitleCandidate,
   type SubtitleEpisode,
@@ -55,7 +58,7 @@ import {
 import { PullToRefresh } from "../components/PullToRefresh";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { ConfirmSheet, Sheet } from "../components/Sheet";
-import { Toast, type ToastData } from "../components/Toast";
+import { Toast, type ToastData, type ToastDiagnostic } from "../components/Toast";
 import { usePolling } from "../hooks/usePolling";
 import { useTabReselect } from "../hooks/useTabReselect";
 import { scrollElementIntoView } from "../utils/scroll";
@@ -107,13 +110,80 @@ function redoable(e: SubtitleEpisode): boolean {
   return e.state === "available" && e.retranslatable !== false;
 }
 
-/** The hub answers refusals as `{ detail: { code, message } }` with a localised message. */
-function refusalMessage(err: unknown, fallback: string): string {
-  if (err instanceof ApiError && err.detail && typeof err.detail === "object") {
-    const message = (err.detail as { message?: unknown }).message;
-    if (typeof message === "string" && message) return message;
+export interface ResolvedSubtitleError {
+  message: string;
+  diagnostic?: ToastDiagnostic;
+}
+
+/**
+ * Resolve typed timeout, network, Omnisub refusal (`{ detail: { code, message } }`),
+ * and structured `ApiError.errorCode` failures into a localized user-facing message
+ * plus optional admin diagnostic metadata. Never surfaces raw English `ApiError.detail`
+ * strings when `errorCode` is absent or unknown.
+ */
+export function resolveSubtitleError(
+  err: unknown,
+  t: TFunction,
+  fallback: string,
+): ResolvedSubtitleError {
+  if (err instanceof RequestTimeoutError) {
+    const message = t("common.requestTimeout");
+    return {
+      message,
+      diagnostic: { detail: message },
+    };
   }
-  return fallback;
+  if (err instanceof NetworkError) {
+    const message = t("common.offlineBanner");
+    return {
+      message,
+      diagnostic: { detail: message },
+    };
+  }
+  if (err instanceof ApiError) {
+    if (err.detail && typeof err.detail === "object") {
+      const detailObj = err.detail as { code?: unknown; message?: unknown };
+      const message =
+        typeof detailObj.message === "string" && detailObj.message.trim()
+          ? detailObj.message
+          : undefined;
+      const code =
+        err.errorCode?.trim() ||
+        (typeof detailObj.code === "string" && detailObj.code.trim()
+          ? detailObj.code.trim()
+          : undefined);
+      if (message) {
+        return {
+          message,
+          diagnostic: { code: code ?? err.status },
+        };
+      }
+    }
+    const errorCode = err.errorCode?.trim() || undefined;
+    if (errorCode) {
+      return {
+        message: t(`subtitles.errors.${errorCode}`, { defaultValue: fallback }),
+        diagnostic: { code: errorCode },
+      };
+    }
+    return {
+      message: fallback,
+      diagnostic: { code: err.status },
+    };
+  }
+  return {
+    message: fallback,
+    diagnostic: undefined,
+  };
+}
+
+/** Localized primary message only (see `resolveSubtitleError` for the diagnostic split). */
+export function resolveSubtitleErrorMessage(
+  err: unknown,
+  t: TFunction,
+  fallback: string,
+): string {
+  return resolveSubtitleError(err, t, fallback).message;
 }
 
 const clockTimeFormatters = new Map<string, Intl.DateTimeFormat>();
@@ -187,15 +257,14 @@ export default function SubtitlesPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { user } = useAuth();
-  const { sessionExpired } = useAuth();
+  const { user, sessionExpired } = useAuth();
   const isAdmin = user?.role === "admin";
   const { owner_name: owner, discord_configured: discordConfigured } = useAppConfig();
 
   const [mine, setMine] = useState<MySubtitles | null>(
     () => peekApiCache<MySubtitles>("/subtitles/me") ?? null,
   );
-  const [mineError, setMineError] = useState(false);
+  const [mineError, setMineError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [requestFilter, setRequestFilter] = useState<RequestFilter>("all");
   const [retryingId, setRetryingId] = useState<number | null>(null);
@@ -203,7 +272,7 @@ export default function SubtitlesPage() {
   const [hasQuery, setHasQuery] = useState(false);
   const [committedQuery, setCommittedQuery] = useState("");
   const [searching, setSearching] = useState(false);
-  const [searchError, setSearchError] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [searchNonce, setSearchNonce] = useState(0);
   const [hasSearched, setHasSearched] = useState(false);
   const [candidates, setCandidates] = useState<SubtitleCandidate[]>([]);
@@ -251,7 +320,7 @@ export default function SubtitlesPage() {
       }
       lastMineRef.current = data;
       setMine(data);
-      setMineError(false);
+      setMineError(null);
     });
     const unsubRecent = subscribeApiCache<{ items: SubtitleCandidate[] }>(
       "/subtitles/recent",
@@ -276,13 +345,13 @@ export default function SubtitlesPage() {
       if (signal?.aborted || lastMineRef.current === res) return;
       lastMineRef.current = res;
       setMine(res);
-      setMineError(false);
+      setMineError(null);
     } catch (err) {
       if (isAbortError(err)) return;
       lastMineRef.current = null;
-      setMineError(true);
+      setMineError(resolveSubtitleErrorMessage(err, t, t("subtitles.loadFailed")));
     }
-  }, []);
+  }, [t]);
   const allRequests = useMemo(() => mine?.requests ?? [], [mine]);
   const { countInProgress, countCompleted, countFailed } = useMemo(() => {
     let inProgress = 0;
@@ -345,7 +414,7 @@ export default function SubtitlesPage() {
     setHasQuery(true);
     setCommittedQuery(titleParam);
     setSelected(null);
-    setSearchError(false);
+    setSearchError(null);
     setSearching(true);
     searchAbortRef.current?.abort();
     const controller = new AbortController();
@@ -356,6 +425,7 @@ export default function SubtitlesPage() {
       .searchSubtitleTitles(titleParam, controller.signal)
       .then((res) => {
         if (seq !== searchSeqRef.current || controller.signal.aborted) return;
+        setSearchError(null);
         setCandidates(res.candidates);
         setHasSearched(true);
         const match = pickBestSubtitleCandidate(
@@ -371,7 +441,7 @@ export default function SubtitlesPage() {
       .catch((err) => {
         if (isAbortError(err) || seq !== searchSeqRef.current) return;
         setCandidates([]);
-        setSearchError(true);
+        setSearchError(resolveSubtitleErrorMessage(err, t, t("subtitles.searchFailed")));
         setHasSearched(true);
       })
       .finally(() => {
@@ -387,7 +457,7 @@ export default function SubtitlesPage() {
         searchAbortRef.current = null;
       }
     };
-  }, [searchParams, location.key, choose, setSearchParams]);
+  }, [searchParams, location.key, choose, setSearchParams, t]);
 
   useEffect(() => {
     if (!configured) return;
@@ -418,7 +488,7 @@ export default function SubtitlesPage() {
       searchSeqRef.current++;
       setCandidates([]);
       setHasSearched(false);
-      setSearchError(false);
+      setSearchError(null);
       setSearching(false);
       return;
     }
@@ -431,17 +501,18 @@ export default function SubtitlesPage() {
     searchAbortRef.current = controller;
     const seq = ++searchSeqRef.current;
     setSearching(true);
-    setSearchError(false);
+    setSearchError(null);
     void api
       .searchSubtitleTitles(trimmed, controller.signal)
       .then((res) => {
         if (seq !== searchSeqRef.current || controller.signal.aborted) return;
+        setSearchError(null);
         setCandidates(res.candidates);
       })
       .catch((err) => {
         if (isAbortError(err) || seq !== searchSeqRef.current) return;
         setCandidates([]);
-        setSearchError(true);
+        setSearchError(resolveSubtitleErrorMessage(err, t, t("subtitles.searchFailed")));
       })
       .finally(() => {
         if (searchAbortRef.current === controller) {
@@ -458,7 +529,7 @@ export default function SubtitlesPage() {
         searchAbortRef.current = null;
       }
     };
-  }, [committedQuery, configured, searchNonce]);
+  }, [committedQuery, configured, searchNonce, t]);
 
   const isShow = selected?.media_type === "show";
   const isWhole = isShow && scope === "all";
@@ -491,7 +562,7 @@ export default function SubtitlesPage() {
       })
       .catch((err) => {
         if (isAbortError(err) || seq !== lookupSeqRef.current) return;
-        setLookupError(refusalMessage(err, t("subtitles.lookupFailed")));
+        setLookupError(resolveSubtitleErrorMessage(err, t, t("subtitles.lookupFailed")));
       })
       .finally(() => {
         if (lookupAbortRef.current === controller) {
@@ -662,11 +733,13 @@ export default function SubtitlesPage() {
       setLookupNonce((n) => n + 1);
       void fetchMine();
     } catch (err) {
+      const resolved = resolveSubtitleError(err, t, t("common.error"));
       setToast({
         id: `sub-${Date.now()}`,
         type: "error",
         title: t("subtitles.failedToast"),
-        message: refusalMessage(err, t("common.error")),
+        message: resolved.message,
+        diagnostic: resolved.diagnostic,
       });
     } finally {
       setSubmitting(false);
@@ -689,7 +762,7 @@ export default function SubtitlesPage() {
       setLookupNonce((n) => n + 1);
       void fetchMine();
     } catch (err) {
-      setCancelError(refusalMessage(err, t("subtitles.cancelFailedToast")));
+      setCancelError(resolveSubtitleErrorMessage(err, t, t("subtitles.cancelFailedToast")));
     } finally {
       setCancelling(false);
     }
@@ -791,11 +864,13 @@ export default function SubtitlesPage() {
         setLookupNonce((n) => n + 1);
         void fetchMine();
       } catch (err) {
+        const resolved = resolveSubtitleError(err, t, t("subtitles.lookupFailed"));
         setToast({
           id: `sub-retry-err-${Date.now()}-${req.id}`,
           type: "error",
           title: t("subtitles.failedToast"),
-          message: refusalMessage(err, t("subtitles.lookupFailed")),
+          message: resolved.message,
+          diagnostic: resolved.diagnostic,
         });
       } finally {
         setRetryingId(null);
@@ -942,7 +1017,7 @@ export default function SubtitlesPage() {
                 <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
                   <AlertIcon className="h-6 w-6" />
                 </span>
-                <p className="mt-3 text-body font-semibold text-label">{t("subtitles.searchFailed")}</p>
+                <p className="mt-3 text-body font-semibold text-label">{searchError}</p>
                 <button
                   type="button"
                   onClick={() => {
@@ -1238,7 +1313,7 @@ export default function SubtitlesPage() {
 
           {mine !== null && mineError && (
             <InlineErrorBanner
-              message={t("subtitles.loadFailed")}
+              message={mineError}
               onRetry={() => void fetchMine()}
               className="mb-4"
             />
@@ -1281,7 +1356,11 @@ export default function SubtitlesPage() {
                 tone="amber"
                 icon={<AlertIcon className="h-7 w-7" />}
                 title={t("subtitles.loadFailed")}
-                blurb={t("subtitles.loadFailedBlurb")}
+                blurb={
+                  mineError === t("subtitles.loadFailed")
+                    ? t("subtitles.loadFailedBlurb")
+                    : mineError
+                }
                 action={
                   <button
                     type="button"
@@ -1403,7 +1482,7 @@ export default function SubtitlesPage() {
         error={cancelError}
       />
 
-      <Toast toast={toast} onClose={() => setToast(null)} />
+      <Toast toast={toast} showDiagnostics={isAdmin} onClose={() => setToast(null)} />
     </div>
   );
 }

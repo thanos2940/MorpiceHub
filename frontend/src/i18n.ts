@@ -1357,6 +1357,11 @@ export const en = {
     filterEmpty: "No subtitle requests match this filter.",
     showAllEpisodes: "Show all {{count}} episodes",
     showLessEpisodes: "Show fewer episodes",
+    errors: {
+      service_in_maintenance: "That service is currently paused in maintenance mode.",
+      service_temporarily_unavailable: "The service is temporarily unavailable. Try again in a moment.",
+      upstream_unavailable: "Couldn't reach the upstream service right now. Try again in a moment.",
+    },
   },
   common: {
     loading: "Loading…",
@@ -2676,6 +2681,11 @@ export const el: typeof en = {
     filterEmpty: "Κανένα αίτημα υποτίτλων δεν ταιριάζει με αυτό το φίλτρο.",
     showAllEpisodes: "Εμφάνιση όλων ({{count}} επεισόδια)",
     showLessEpisodes: "Εμφάνιση λιγότερων",
+    errors: {
+      service_in_maintenance: "Η υπηρεσία βρίσκεται σε λειτουργία συντήρησης.",
+      service_temporarily_unavailable: "Η υπηρεσία είναι προσωρινά μη διαθέσιμη. Δοκίμασε ξανά σε λίγο.",
+      upstream_unavailable: "Δεν ήταν δυνατή η επικοινωνία με την υπηρεσία αυτή τη στιγμή. Δοκίμασε ξανά σε λίγο.",
+    },
   },
   common: {
     loading: "Φόρτωση…",
