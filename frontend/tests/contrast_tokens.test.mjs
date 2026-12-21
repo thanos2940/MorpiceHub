@@ -364,3 +364,196 @@ test("Admin degraded-banner warning buttons stay >= 4.5:1 at rest and hover and 
   assert.match(adminSrc, /bg-warning\/15[^\n"]*hover:bg-warning\/25/);
 });
 
+test("all seven audited dark-theme surface stacks meet WCAG 2.1 AA across resting, thinking, hover, and active states", () => {
+  const colors = tailwindConfig.theme.extend.colors;
+  const canvas = parseColor(colors.canvas);
+  const surface = composite(parseColor(colors.surface.DEFAULT), canvas);
+  const surfaceSolid = parseColor(colors.surface.solid);
+  const sheetGroupList = composite(parseColor(colors.surface[2]), surfaceSolid);
+  const glass = composite([48, 43, 40, 0.66], canvas);
+
+  const fill = parseColor(colors.fill.DEFAULT);
+  const fill2 = parseColor(colors.fill[2]);
+  const accent = parseColor(colors.accent.DEFAULT);
+  const accentRgb = accent.slice(0, 3);
+  const accentText = parseColor(colors.accent.text);
+  const accentOn = parseColor(colors.accent.on);
+  const warning = parseColor(colors.warning);
+  const warningRgb = warning.slice(0, 3);
+  const label2 = parseColor(colors.label[2]);
+  const label3 = parseColor(colors.label[3]);
+
+  // 1. Mobile Admin selected section count badge (opaque bg-accent text-accent-on inside .sheet .group-list)
+  const sheetSelectedRow = composite([...accentRgb, 0.12], sheetGroupList);
+  const adminSelectedBadgeBg = composite(accent, sheetSelectedRow);
+  const adminSelectedBadge = contrastRatio(accentOn, adminSelectedBadgeBg);
+  assert.ok(
+    adminSelectedBadge >= 4.5 && Number(adminSelectedBadge.toFixed(2)) >= 6.49,
+    `expected Admin selected badge >= 6.49, got ${adminSelectedBadge.toFixed(2)}`,
+  );
+
+  // 2. Chat attached-stream caption (text-label-2 over .chat-stage-glow cool & warm lobes at 0.40 opacity)
+  const coolLobeGlow = composite([...parseColor("#797593").slice(0, 3), 0.4], canvas);
+  const warmLobeGlow = composite([...parseColor("#a55b25").slice(0, 3), 0.4], canvas);
+  const chatCaptionCool = contrastRatio(composite(label2, coolLobeGlow), coolLobeGlow);
+  const chatCaptionWarm = contrastRatio(composite(label2, warmLobeGlow), warmLobeGlow);
+  assert.ok(
+    chatCaptionCool >= 4.5 && Number(chatCaptionCool.toFixed(2)) >= 5.31,
+    `expected Chat attached-stream caption over cool lobe >= 5.31, got ${chatCaptionCool.toFixed(2)}`,
+  );
+  assert.ok(
+    chatCaptionWarm >= 4.5 && Number(chatCaptionWarm.toFixed(2)) >= 5.58,
+    `expected Chat attached-stream caption over warm lobe >= 5.58, got ${chatCaptionWarm.toFixed(2)}`,
+  );
+
+  // 3. .btn-plain active:bg-fill-2 and hover:opacity-80 on bg-surface for text-accent-text and text-label-2
+  const fill2OnSurface = composite(fill2, surface);
+  const btnPlainAccentActive = contrastRatio(accentText, fill2OnSurface);
+  const btnPlainLabel2Active = contrastRatio(composite(label2, fill2OnSurface), fill2OnSurface);
+  const btnPlainAccentHover = contrastRatio(
+    composite([...accentText.slice(0, 3), 0.8], surface),
+    surface,
+  );
+  const btnPlainLabel2Hover = contrastRatio(
+    composite([...label2.slice(0, 3), label2[3] * 0.8], surface),
+    surface,
+  );
+  assert.ok(
+    btnPlainAccentActive >= 4.5 && Number(btnPlainAccentActive.toFixed(2)) >= 6.02,
+    `expected .btn-plain text-accent-text active >= 6.02, got ${btnPlainAccentActive.toFixed(2)}`,
+  );
+  assert.ok(
+    btnPlainLabel2Active >= 4.5 && Number(btnPlainLabel2Active.toFixed(2)) >= 5.73,
+    `expected .btn-plain text-label-2 active >= 5.73, got ${btnPlainLabel2Active.toFixed(2)}`,
+  );
+  assert.ok(
+    btnPlainAccentHover >= 4.5,
+    `expected .btn-plain text-accent-text hover >= 4.5, got ${btnPlainAccentHover.toFixed(2)}`,
+  );
+  assert.ok(
+    btnPlainLabel2Hover >= 4.5,
+    `expected .btn-plain text-label-2 hover >= 4.5, got ${btnPlainLabel2Hover.toFixed(2)}`,
+  );
+
+  // 4. PWAInstallPrompt dismiss button (text-label-3 XIcon with hover:bg-fill and active:bg-fill-2 on bg-surface)
+  const fillOnSurface = composite(fill, surface);
+  const pwaDismissHover = contrastRatio(composite(label3, fillOnSurface), fillOnSurface);
+  const pwaDismissActive = contrastRatio(composite(label3, fill2OnSurface), fill2OnSurface);
+  assert.ok(
+    pwaDismissHover >= 3.0 && Number(pwaDismissHover.toFixed(2)) >= 5.06,
+    `expected PWAInstallPrompt dismiss hover >= 5.06, got ${pwaDismissHover.toFixed(2)}`,
+  );
+  assert.ok(
+    pwaDismissActive >= 3.0 && Number(pwaDismissActive.toFixed(2)) >= 4.66,
+    `expected PWAInstallPrompt dismiss active >= 4.66, got ${pwaDismissActive.toFixed(2)}`,
+  );
+
+  // 5. OfflineBanner retry button inside StatusBannerCard (.glass)
+  const offlineRestBg = composite([...warningRgb, 0.14], glass);
+  const offlineHoverBg = composite([...warningRgb, 0.22], glass);
+  const offlineActiveBg = composite([...warningRgb, 0.24], glass);
+  assert.ok(contrastRatio(warning, offlineRestBg) >= 4.5);
+  assert.ok(contrastRatio(warning, offlineHoverBg) >= 4.5);
+  const offlineActive = contrastRatio(warning, offlineActiveBg);
+  assert.ok(
+    offlineActive >= 4.5 && Number(offlineActive.toFixed(2)) >= 4.96,
+    `expected OfflineBanner retry active >= 4.96, got ${offlineActive.toFixed(2)}`,
+  );
+
+  // 6. SessionExpiredBanner action buttons inside StatusBannerCard (.glass)
+  const sessionRestBg = composite([...accentRgb, 0.15], glass);
+  const sessionHoverBg = composite([...accentRgb, 0.24], glass);
+  const sessionActiveBg = composite([...accentRgb, 0.26], glass);
+  assert.ok(contrastRatio(accentText, sessionRestBg) >= 4.5);
+  assert.ok(contrastRatio(accentText, sessionHoverBg) >= 4.5);
+  const sessionActive = contrastRatio(accentText, sessionActiveBg);
+  assert.ok(
+    sessionActive >= 4.5 && Number(sessionActive.toFixed(2)) >= 4.85,
+    `expected SessionExpiredBanner action active >= 4.85, got ${sessionActive.toFixed(2)}`,
+  );
+
+  // 7. PlaybackHistoryWidget checkup link inside bg-warning/[0.11] over bg-surface
+  const checkupNoticeBg = composite([...warningRgb, 0.11], surface);
+  const checkupRestBg = composite([...warningRgb, 0.15], checkupNoticeBg);
+  const checkupHoverBg = composite([...warningRgb, 0.18], checkupNoticeBg);
+  const checkupActiveBg = composite([...warningRgb, 0.2], checkupNoticeBg);
+  assert.ok(contrastRatio(warning, checkupRestBg) >= 4.5);
+  assert.ok(contrastRatio(warning, checkupHoverBg) >= 4.5);
+  const checkupActive = contrastRatio(warning, checkupActiveBg);
+  assert.ok(
+    checkupActive >= 4.5 && Number(checkupActive.toFixed(2)) >= 4.62,
+    `expected PlaybackHistoryWidget checkup link active >= 4.62, got ${checkupActive.toFixed(2)}`,
+  );
+});
+
+test("source assertions lock in all seven dark-theme contrast fixes and reject opacity press dimming", () => {
+  const adminSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Admin.tsx"), "utf8");
+  const badgeFnStart = adminSrc.indexOf("const getSectionBadgeToneClass =");
+  assert.ok(badgeFnStart !== -1, "Expected getSectionBadgeToneClass in Admin.tsx");
+  const badgeFnBlock = adminSrc.slice(badgeFnStart, badgeFnStart + 450);
+  assert.doesNotMatch(
+    badgeFnBlock,
+    /selected\s*\?\s*"bg-accent\/20 text-accent-text"/,
+    "getSectionBadgeToneClass must not stack bg-accent/20 over bg-accent/[0.12] on selected badges",
+  );
+  assert.match(badgeFnBlock, /selected\s*\?\s*"bg-accent text-accent-on"/);
+
+  const chatSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Chat.tsx"), "utf8");
+  const attachedMatch = /\{attachedStream && \(\s*<p\s+className="([^"]+)"/.exec(chatSrc);
+  assert.ok(attachedMatch, "Expected thread attachedStream caption <p> in Chat.tsx");
+  assert.doesNotMatch(attachedMatch[1], /\btext-label-3\b/);
+  assert.match(attachedMatch[1], /\btext-label-2\b/);
+
+  const indexCss = fs.readFileSync(path.join(frontendDir, "src/index.css"), "utf8");
+  const btnPlainMatch = /\.btn-plain\s*\{([^}]*)\}/.exec(indexCss);
+  assert.ok(btnPlainMatch, "Expected .btn-plain rule in index.css");
+  assert.doesNotMatch(
+    btnPlainMatch[1],
+    /\bactive:opacity-60\b/,
+    ".btn-plain must not use active:opacity-60",
+  );
+  assert.match(btnPlainMatch[1], /\bactive:bg-fill-2\b/);
+
+  const pwaSrc = fs.readFileSync(
+    path.join(frontendDir, "src/components/PWAInstallPrompt.tsx"),
+    "utf8",
+  );
+  assert.doesNotMatch(
+    pwaSrc,
+    /\bactive:opacity-50\b/,
+    "PWAInstallPrompt.tsx must not use active:opacity-50 on the dismiss button",
+  );
+  assert.match(pwaSrc, /\bactive:bg-fill-2\b/);
+
+  const offlineSrc = fs.readFileSync(
+    path.join(frontendDir, "src/components/OfflineBanner.tsx"),
+    "utf8",
+  );
+  assert.doesNotMatch(offlineSrc, /active:bg-warning\/\[0\.28\]/);
+  assert.match(offlineSrc, /active:bg-warning\/\[0\.24\]/);
+
+  const sessionSrc = fs.readFileSync(
+    path.join(frontendDir, "src/components/SessionExpiredBanner.tsx"),
+    "utf8",
+  );
+  assert.doesNotMatch(sessionSrc, /active:bg-accent\/\[0\.3\]/);
+  assert.match(sessionSrc, /active:bg-accent\/\[0\.26\]/);
+
+  const chatWidgetsSrc = fs.readFileSync(
+    path.join(frontendDir, "src/components/ChatWidgets.tsx"),
+    "utf8",
+  );
+  const checkupLinkIdx = chatWidgetsSrc.indexOf('to={`/guides/${checkup.guide_id}`}');
+  assert.ok(checkupLinkIdx !== -1, "Expected PlaybackHistoryWidget checkup link in ChatWidgets.tsx");
+  const checkupLinkBlock = chatWidgetsSrc.slice(checkupLinkIdx, checkupLinkIdx + 260);
+  assert.doesNotMatch(
+    checkupLinkBlock,
+    /\bbtn-tinted\b/,
+    "PlaybackHistoryWidget checkup link must not stack .btn-tinted active:bg-accent/[0.26] over bg-warning/[0.11]",
+  );
+  assert.match(checkupLinkBlock, /\bbg-warning\/15\b/);
+  assert.match(checkupLinkBlock, /\bactive:bg-warning\/20\b/);
+  assert.match(checkupLinkBlock, /\btext-warning\b/);
+});
+
+

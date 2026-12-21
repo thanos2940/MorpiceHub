@@ -2030,7 +2030,7 @@ function PlaybackHistoryWidget({
               {checkup.guide_id && (
                 <Link
                   to={`/guides/${checkup.guide_id}`}
-                  className="btn mt-2 inline-flex min-h-[44px] btn-tinted gap-1 px-3 text-footnote"
+                  className="btn mt-2 inline-flex min-h-[44px] gap-1 bg-warning/15 px-3 text-footnote text-warning hover:bg-warning/[0.18] active:bg-warning/20"
                 >
                   <span>{t("chat.widgets.openGuide", { defaultValue: "View fix guide" })}</span>
                   <ChevronRight className="h-3.5 w-3.5" />

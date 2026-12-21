@@ -1293,7 +1293,7 @@ export default function AdminPage() {
     tone?: SectionItem["tone"],
   ) =>
     selected
-      ? "bg-accent/20 text-accent-text"
+      ? "bg-accent text-accent-on"
       : tone === "danger"
         ? "bg-danger/[0.15] text-danger-text"
         : tone === "warning"
