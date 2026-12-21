@@ -233,12 +233,6 @@ def _apply_status_snapshot(persisted: dict[str, Any], updating: bool) -> dict[st
     return _state.to_public_dict()
 
 
-def get_status() -> dict[str, Any]:
-    """Return a snapshot of the current auto-updater state."""
-    persisted, updating = _read_local_status()
-    return _apply_status_snapshot(persisted, updating)
-
-
 async def get_status_async() -> dict[str, Any]:
     """Return a snapshot of the current auto-updater state off the event loop."""
     persisted, updating = await asyncio.to_thread(_read_local_status)

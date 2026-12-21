@@ -806,12 +806,6 @@ async def refresh_many(session: Session | None, rows: list[SubtitleRequest]) -> 
     return updated_rows
 
 
-async def refresh(session: Session | None, row: SubtitleRequest) -> SubtitleRequest:
-    """Pull the latest state from Omnisub; refresh Plex for newly finished episodes."""
-    refreshed = await refresh_many(session, [row])
-    return refreshed[0] if refreshed else row
-
-
 def batch_rows(session: Session, row: SubtitleRequest) -> list[SubtitleRequest]:
     if not row.batch_id:
         return [row]
