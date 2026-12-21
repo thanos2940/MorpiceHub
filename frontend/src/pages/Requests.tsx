@@ -65,6 +65,17 @@ const KICKSTART_COOLDOWN_MS = 20_000;
 const POST_KICKSTART_FAST_POLL_MS = 30_000;
 const REQUESTS_PAGE_SIZE = 50;
 const REQUESTS_API_MAX_LIMIT = 200;
+const REQUESTS_WINDOW_CONCURRENCY = 3;
+
+interface MergedWindowCacheEntry {
+  pages: MyRequestsPageResponse[];
+  merged: MyRequestsPageResponse;
+}
+
+const mergedRequestsWindowCache = new WeakMap<
+  MyRequestsPageResponse,
+  MergedWindowCacheEntry[]
+>();
 
 export interface MyRequestsPageResponse {
   requests: UserRequestItem[];
@@ -221,34 +232,88 @@ export async function fetchRequestsWindow(
     });
   }
 
+  const chunks: Array<{ offset: number; limit: number }> = [];
+  for (let offset = 0; offset < effectiveTarget; offset += REQUESTS_API_MAX_LIMIT) {
+    chunks.push({
+      offset,
+      limit: Math.min(REQUESTS_API_MAX_LIMIT, effectiveTarget - offset),
+    });
+  }
+
   let mergedRequests: UserRequestItem[] = [];
   let quota: UserQuotaSummary | null | undefined;
   let degraded: Record<string, string> = {};
   let hasMore = false;
-  let offset = 0;
+  const constituentPages: MyRequestsPageResponse[] = [];
+  let stoppedEarly = false;
 
-  while (offset < effectiveTarget) {
+  for (
+    let batchStart = 0;
+    batchStart < chunks.length && !stoppedEarly;
+    batchStart += REQUESTS_WINDOW_CONCURRENCY
+  ) {
     if (signal?.aborted) break;
-    const chunkLimit = Math.min(REQUESTS_API_MAX_LIMIT, effectiveTarget - offset);
-    const page = await fetchPage({
-      limit: chunkLimit,
-      offset,
-      ...(force ? { force: true } : {}),
-      ...(signal ? { signal } : {}),
-      ...(revalidate ? { revalidate } : {}),
-    });
-    if (offset === 0) {
-      mergedRequests = page.requests;
-      quota = page.quota;
+    const batch = chunks.slice(batchStart, batchStart + REQUESTS_WINDOW_CONCURRENCY);
+    const pages = await Promise.all(
+      batch.map((chunk) =>
+        fetchPage({
+          limit: chunk.limit,
+          offset: chunk.offset,
+          ...(force ? { force: true } : {}),
+          ...(signal ? { signal } : {}),
+          ...(revalidate ? { revalidate } : {}),
+        }),
+      ),
+    );
+    if (signal?.aborted) break;
+
+    for (let i = 0; i < pages.length; i++) {
+      const chunk = batch[i];
+      const page = pages[i];
+      constituentPages.push(page);
+      if (chunk.offset === 0) {
+        mergedRequests = page.requests;
+        quota = page.quota;
+      } else {
+        mergedRequests = mergeRequestPages(mergedRequests, page.requests);
+      }
+      if (page.degraded) {
+        degraded = { ...degraded, ...page.degraded };
+      }
+      hasMore = Boolean(page.has_more);
+      if (!hasMore || page.requests.length === 0) {
+        stoppedEarly = true;
+        break;
+      }
+    }
+  }
+
+  if (constituentPages.length > 0) {
+    const firstPage = constituentPages[0];
+    const cachedEntries = mergedRequestsWindowCache.get(firstPage);
+    if (cachedEntries) {
+      const match = cachedEntries.find(
+        (entry) =>
+          entry.pages.length === constituentPages.length &&
+          entry.pages.every((page, idx) => page === constituentPages[idx]),
+      );
+      if (match) {
+        return match.merged;
+      }
+    }
+    const merged: MyRequestsPageResponse = {
+      requests: mergedRequests,
+      quota: quota ?? null,
+      has_more: hasMore,
+      degraded,
+    };
+    const nextEntry: MergedWindowCacheEntry = { pages: constituentPages, merged };
+    if (cachedEntries) {
+      cachedEntries.push(nextEntry);
     } else {
-      mergedRequests = mergeRequestPages(mergedRequests, page.requests);
+      mergedRequestsWindowCache.set(firstPage, [nextEntry]);
     }
-    if (page.degraded) {
-      degraded = { ...degraded, ...page.degraded };
-    }
-    hasMore = Boolean(page.has_more);
-    if (!hasMore || page.requests.length === 0) break;
-    offset += chunkLimit;
+    return merged;
   }
 
   return {

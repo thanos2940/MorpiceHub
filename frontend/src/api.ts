@@ -641,6 +641,7 @@ interface CachePolicy {
 
 interface CacheEntry {
   data: unknown;
+  fingerprint: string | null;
   fetchedAt: number;
   ttlMs: number;
   staleMs: number;
@@ -723,6 +724,15 @@ function getCachePolicy(path: string): CachePolicy | null {
   return null;
 }
 
+function computePayloadFingerprint(data: unknown): string | null {
+  if (data === undefined) return "__undefined__";
+  try {
+    return JSON.stringify(data) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 function notifyCacheListeners(path: string, data: unknown): void {
   const listeners = cacheListeners.get(path);
   if (!listeners || listeners.size === 0) return;
@@ -735,13 +745,24 @@ function notifyCacheListeners(path: string, data: unknown): void {
   }
 }
 
-function writeCacheEntry(path: string, data: unknown, policy: CachePolicy): void {
+function writeCacheEntry<T>(path: string, data: T, policy: CachePolicy): T {
+  const fingerprint = computePayloadFingerprint(data);
+  const existing = responseCache.get(path);
+  const isUnchanged =
+    existing !== undefined &&
+    fingerprint !== null &&
+    existing.fingerprint !== null &&
+    existing.fingerprint === fingerprint;
+
+  const storedData = isUnchanged ? (existing.data as T) : data;
+
   // Refresh LRU order by deleting before setting.
-  if (responseCache.has(path)) {
+  if (existing !== undefined) {
     responseCache.delete(path);
   }
   responseCache.set(path, {
-    data,
+    data: storedData,
+    fingerprint: isUnchanged ? existing.fingerprint : fingerprint,
     fetchedAt: Date.now(),
     ttlMs: policy.ttlMs,
     staleMs: policy.staleMs,
@@ -751,7 +772,10 @@ function writeCacheEntry(path: string, data: unknown, policy: CachePolicy): void
     if (oldestKey === undefined) break;
     responseCache.delete(oldestKey);
   }
-  notifyCacheListeners(path, data);
+  if (!isUnchanged) {
+    notifyCacheListeners(path, storedData);
+  }
+  return storedData;
 }
 
 /**
@@ -1145,7 +1169,7 @@ function fetchAndCacheGet<T>(
   entry.promise = rawRequest<T>(path, fetchInit, timeoutMs)
     .then((data) => {
       if (policy && startedEpoch === cacheEpoch && inFlight.get(path) === entry) {
-        writeCacheEntry(path, data, policy);
+        return writeCacheEntry(path, data, policy);
       }
       return data;
     })

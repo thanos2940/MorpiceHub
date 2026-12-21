@@ -761,12 +761,12 @@ export function useChatTelemetry({
           (isAbortError(dlRes.reason) || isUnauthorizedError(dlRes.reason))
         )
       ) {
-        setActiveDownloads([]);
+        setActiveDownloads((prev) => (prev.length === 0 ? prev : []));
       }
     } catch (err) {
       if (isAbortError(err) || isUnauthorizedError(err) || signal?.aborted) return;
       setActiveSession(null);
-      setActiveDownloads([]);
+      setActiveDownloads((prev) => (prev.length === 0 ? prev : []));
     }
   }, [setAttachedStream, userDetachedRef, externalStreamHandoffRef]);
 
