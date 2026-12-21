@@ -945,6 +945,7 @@ async def check_media(
     )
     outcomes = dict(zip((name for name, _ in tasks), raw_outcomes))
 
+    radarr_ok = False
     if want_radarr:
         radarr_res = outcomes["radarr"]
         if isinstance(radarr_res, ServiceMaintenanceError):
@@ -956,9 +957,12 @@ async def check_media(
             errors.append("the movie manager")
         elif isinstance(radarr_res, BaseException):
             raise radarr_res
-        elif radarr_res:
-            results.append(radarr_res)
+        else:
+            radarr_ok = True
+            if radarr_res:
+                results.append(radarr_res)
 
+    sonarr_ok = False
     if want_sonarr:
         sonarr_res = outcomes["sonarr"]
         if isinstance(sonarr_res, ServiceMaintenanceError):
@@ -970,8 +974,10 @@ async def check_media(
             errors.append("the series manager")
         elif isinstance(sonarr_res, BaseException):
             raise sonarr_res
-        elif sonarr_res:
-            results.append(sonarr_res)
+        else:
+            sonarr_ok = True
+            if sonarr_res:
+                results.append(sonarr_res)
 
     # Plex is authoritative for anything added by hand, outside the *arrs.
     plex_hits: list[dict] = []
@@ -992,6 +998,14 @@ async def check_media(
         if len(maintenance_errors) == 1:
             raise maintenance_errors[0]
         return build_maintenance_tool_result("media", ctx.locale)
+
+    from app.integrations.downloads import (
+        clean_media_title,
+        download_monitoring_configured,
+        fetch_targeted_download_enrichment,
+        find_user_download,
+        user_can_see_media_download,
+    )
 
     if not results:
         if plex_hits:
@@ -1033,10 +1047,17 @@ async def check_media(
                     maintenance_labels, ctx.locale
                 )
             return plex_payload
-        # Fallback to direct qBittorrent lookup ONLY if neither Radarr nor Sonarr is configured (isolated test mode)
-        if not radarr.configured and not sonarr.configured and qbittorrent.configured:
+        # Fallback to direct qBittorrent lookup in qBittorrent-only mode, or
+        # privacy-filtered find_user_download when an Arr lookup failed.
+        if qbittorrent.configured and (
+            (not radarr.configured and not sonarr.configured) or bool(errors)
+        ):
             try:
-                if qb_match := await qbittorrent.find_download(title):
+                if not radarr.configured and not sonarr.configured:
+                    qb_match = await qbittorrent.find_download(title)
+                else:
+                    qb_match = await find_user_download(ctx.user, title)
+                if qb_match:
                     st = qb_match["state"]
                     if st == "downloading":
                         note = (
@@ -1054,14 +1075,19 @@ async def check_media(
                         )
 
                     clean_match_title = qb_match.get("title") or qb_match["name"]
+                    stuck_info = _stuck_fields(qb_match)
                     dl_info = {
                         "status": qb_match["state"],
                         "progress_percent": qb_match["progress"],
-                        "download_speed": qb_match["download_speed_human"],
-                        "eta": qb_match["eta_human"],
+                        "download_speed": _display_speed(
+                            qb_match.get("download_speed_human"),
+                            has_live_speed=qbittorrent.configured,
+                        ),
+                        "eta": _clean_eta(qb_match.get("eta_human")),
                         "name": clean_match_title,
+                        **stuck_info,
                     }
-                    return {
+                    fallback_payload: dict[str, Any] = {
                         "found": True,
                         "title": clean_match_title,
                         "on_server": False,
@@ -1083,16 +1109,28 @@ async def check_media(
                                 "downloading": {
                                     "status": str(qb_match["state"]),
                                     "progress_percent": float(qb_match["progress"] or 0),
-                                    "speed": qb_match["download_speed_human"],
-                                    "eta": qb_match["eta_human"],
-                                    "stuck": False,
-                                    "stuck_explanation": None,
-                                    "needs_owner": False,
+                                    "speed": _display_speed(
+                                        qb_match.get("download_speed_human"),
+                                        has_live_speed=qbittorrent.configured,
+                                    ),
+                                    "eta": _clean_eta(qb_match.get("eta_human")),
+                                    "stuck": bool(stuck_info.get("stuck")),
+                                    "stuck_reason": stuck_info.get("stuck_reason"),
+                                    "stuck_explanation": stuck_info.get("stuck_explanation"),
+                                    "needs_owner": bool(stuck_info.get("needs_owner")),
                                 },
                             }
                         ],
                     }
-            except IntegrationError:
+                    if errors:
+                        fallback_payload["partial"] = f"{' and '.join(errors)} did not respond."
+                    if maintenance_labels:
+                        fallback_payload["maintenance"] = True
+                        fallback_payload["maintenance_note"] = _partial_maintenance_note(
+                            maintenance_labels, ctx.locale
+                        )
+                    return fallback_payload
+            except (IntegrationError, ServiceMaintenanceError):
                 pass
         clean_title = title.strip()
         can_request = ctx.user.role == Role.ADMIN or bool(getattr(ctx.user, "can_request", True))
@@ -1165,21 +1203,141 @@ async def check_media(
     )
     in_library = bool(best.get("in_library"))
     poster = best.get("poster")
+    best_title = str(best.get("title") or title)
+    best_media_type = best.get("media_type")
 
-    plex_url: str | None = None
-    if on_server and plex.configured and settings.plex_machine_id:
-        plex_url = await _resolve_plex_url_from_hits(
-            plex_hits,
-            str(best.get("title") or title),
-            best.get("year"),
-            best.get("media_type"),
+    non_special_seasons = [
+        {
+            "season": s.get("season"),
+            "episode_file_count": s.get("episode_file_count"),
+            "episode_count": s.get("episode_count"),
+        }
+        for s in (best.get("seasons") or [])
+        if s.get("season") is not None and int(s.get("season")) > 0
+    ]
+
+    raw_arr_downloads = (
+        best.get("downloads") if best_media_type == "show" else best.get("download")
+    )
+    has_arr_downloads = bool(raw_arr_downloads)
+
+    arr_queue_degraded = (
+        (not radarr.configured and not sonarr.configured)
+        or (best_media_type == "movie" and not radarr_ok)
+        or (best_media_type == "show" and not sonarr_ok)
+        or (best_media_type not in {"movie", "show"} and not (radarr_ok or sonarr_ok))
+        or (
+            media_type is None
+            and ((want_radarr and not radarr_ok) or (want_sonarr and not sonarr_ok))
         )
+    )
+    need_fallback_download = (
+        not has_arr_downloads
+        and not on_server
+        and arr_queue_degraded
+        and download_monitoring_configured()
+    )
+    need_targeted_enrichment = has_arr_downloads and qbittorrent.configured
+    need_can_see_dl = bool(
+        has_arr_downloads
+        or need_fallback_download
+        or (
+            best_media_type == "show"
+            and (
+                non_special_seasons
+                or best.get("episode_file_count") is not None
+                or best.get("episode_count") is not None
+            )
+        )
+    )
+
+    enrichment_entries: list[dict[str, Any]] = []
+    if isinstance(raw_arr_downloads, dict):
+        enrichment_entries = [raw_arr_downloads]
+    elif isinstance(raw_arr_downloads, list):
+        enrichment_entries = [e for e in raw_arr_downloads if isinstance(e, dict)]
+
+    async def _safe_find_user_download() -> dict[str, Any] | None:
+        try:
+            return await find_user_download(ctx.user, best_title)
+        except (IntegrationError, ServiceMaintenanceError) as exc:
+            log.debug("Download check_media lookup failed: %s", exc)
+            return None
+
+    post_tasks: list[tuple[str, Any]] = []
+    if on_server and plex.configured and settings.plex_machine_id:
+        post_tasks.append((
+            "plex_url",
+            _resolve_plex_url_from_hits(
+                plex_hits,
+                best_title,
+                best.get("year"),
+                best_media_type,
+            ),
+        ))
+    if not on_server and pulsarr.configured:
+        post_tasks.append(("limit_summary", _fetch_limit_summary(ctx)))
+    if need_can_see_dl:
+        post_tasks.append((
+            "can_see_dl",
+            user_can_see_media_download(ctx.user, best_media_type, best.get("tags")),
+        ))
+    if need_targeted_enrichment and enrichment_entries:
+        is_admin = getattr(ctx.user, "role", None) in {Role.ADMIN, "admin"}
+        post_tasks.append((
+            "enrichment",
+            fetch_targeted_download_enrichment(
+                enrichment_entries,
+                title=best_title,
+                is_admin=is_admin,
+            ),
+        ))
+    elif need_fallback_download:
+        post_tasks.append(("fallback_dl", _safe_find_user_download()))
+
+    raw_post_outcomes = (
+        await asyncio.gather(*(coro for _, coro in post_tasks), return_exceptions=True)
+        if post_tasks
+        else []
+    )
+    post_outcomes = dict(zip((name for name, _ in post_tasks), raw_post_outcomes))
+
+    if "can_see_dl" in post_outcomes and isinstance(post_outcomes["can_see_dl"], BaseException):
+        raise post_outcomes["can_see_dl"]
+    for task_name, task_res in post_outcomes.items():
+        if isinstance(task_res, BaseException) and not isinstance(task_res, Exception):
+            raise task_res
+
+    plex_url: str | None = (
+        post_outcomes["plex_url"]
+        if "plex_url" in post_outcomes and not isinstance(post_outcomes["plex_url"], BaseException)
+        else None
+    )
+    limit_summary: dict[str, Any] | None = (
+        post_outcomes["limit_summary"]
+        if "limit_summary" in post_outcomes
+        and not isinstance(post_outcomes["limit_summary"], BaseException)
+        else None
+    )
+    can_see_dl = bool(post_outcomes.get("can_see_dl", False))
+    enriched_by_idx: dict[int, dict[str, Any]] = (
+        post_outcomes["enrichment"]
+        if "enrichment" in post_outcomes
+        and isinstance(post_outcomes["enrichment"], dict)
+        else {}
+    )
+    fallback_dl_match: dict[str, Any] | None = (
+        post_outcomes["fallback_dl"]
+        if "fallback_dl" in post_outcomes
+        and isinstance(post_outcomes["fallback_dl"], dict)
+        else None
+    )
 
     payload: dict[str, Any] = {
         "found": True,
         "title": best.get("title"),
         "year": best.get("year"),
-        "media_type": best.get("media_type"),
+        "media_type": best_media_type,
         "on_server": on_server,
         "in_library": in_library,
     }
@@ -1193,30 +1351,30 @@ async def check_media(
     if compact_alts:
         payload["alternatives"] = compact_alts
 
-    from app.integrations.downloads import (
-        clean_media_title,
-        find_user_download,
-        user_can_see_media_download,
-    )
+    clean_name = clean_media_title(best_title, year=best.get("year"))
 
-    clean_name = clean_media_title(best.get("title") or title, year=best.get("year"))
+    def _strip_internal_fields(entry: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in entry.items() if not k.startswith("_")}
 
-    can_see_dl = await user_can_see_media_download(
-        ctx.user, best.get("media_type"), best.get("tags")
-    )
-
-    non_special_seasons = [
-        {
-            "season": s.get("season"),
-            "episode_file_count": s.get("episode_file_count"),
-            "episode_count": s.get("episode_count"),
-        }
-        for s in (best.get("seasons") or [])
-        if s.get("season") is not None and int(s.get("season")) > 0
-    ]
+    def _apply_qb_enrichment(target: dict[str, Any], qb_match: dict[str, Any]) -> None:
+        speed = _display_speed(
+            qb_match.get("download_speed_human"),
+            has_live_speed=qbittorrent.configured,
+        )
+        if speed is not None:
+            target["download_speed"] = speed
+        if eta := _clean_eta(qb_match.get("eta_human")):
+            target["eta"] = eta
+        target["name"] = clean_name or qb_match.get("title") or qb_match["name"]
+        # Without this a stuck item reads as "downloading, 100%",
+        # which is the single most misleading thing the agent
+        # could say about a request that has actually failed.
+        # Preserve any existing Arr stuck verdict (Arr wins over torrent).
+        if not target.get("stuck"):
+            target.update(_stuck_fields(qb_match))
 
     if can_see_dl:
-        if best.get("media_type") == "show":
+        if best_media_type == "show":
             if non_special_seasons:
                 payload["seasons_summary"] = ", ".join(
                     f"S{s['season']}:{s.get('episode_file_count') or 0}/{s.get('episode_count') or 0}"
@@ -1226,89 +1384,50 @@ async def check_media(
                 payload["episode_file_count"] = best.get("episode_file_count")
             if best.get("episode_count") is not None:
                 payload["episode_count"] = best.get("episode_count")
-            if downloads := best.get("downloads"):
-                payload["downloading"] = downloads
-        elif download := best.get("download"):
-            payload["downloading"] = download
+            if isinstance(raw_arr_downloads, list) and raw_arr_downloads:
+                payload["downloading"] = [
+                    _strip_internal_fields(entry) if isinstance(entry, dict) else entry
+                    for entry in raw_arr_downloads
+                ]
+        elif isinstance(raw_arr_downloads, dict) and raw_arr_downloads:
+            payload["downloading"] = _strip_internal_fields(raw_arr_downloads)
 
-        from app.integrations.downloads import download_monitoring_configured
-
-        if not payload.get("downloading") and download_monitoring_configured():
-            try:
-                if qb_match := await find_user_download(ctx.user, best.get("title") or title):
-                    payload["downloading"] = {
-                        "status": qb_match["state"],
-                        "progress_percent": qb_match["progress"],
-                        "download_speed": _display_speed(
-                            qb_match.get("download_speed_human"),
-                            has_live_speed=qbittorrent.configured,
-                        ),
-                        "eta": _clean_eta(qb_match.get("eta_human")),
-                        "name": clean_name or qb_match.get("title") or qb_match["name"],
-                        **_stuck_fields(qb_match),
-                    }
-            except IntegrationError as exc:
-                log.debug("Download check_media lookup failed: %s", exc)
-        elif payload.get("downloading") and qbittorrent.configured:
-            try:
-                if qb_match := await find_user_download(ctx.user, best.get("title") or title):
-                    def _apply_qb_enrichment(target: dict[str, Any]) -> None:
-                        speed = _display_speed(
-                            qb_match.get("download_speed_human"),
-                            has_live_speed=qbittorrent.configured,
-                        )
-                        if speed is not None:
-                            target["download_speed"] = speed
-                        if eta := _clean_eta(qb_match.get("eta_human")):
-                            target["eta"] = eta
-                        target["name"] = clean_name or qb_match.get("title") or qb_match["name"]
-                        # Without this a stuck item reads as "downloading, 100%",
-                        # which is the single most misleading thing the agent
-                        # could say about a request that has actually failed.
-                        # Preserve any existing Arr stuck verdict (Arr wins over torrent).
-                        if not target.get("stuck"):
-                            target.update(_stuck_fields(qb_match))
-
-                    if isinstance(payload["downloading"], dict):
-                        _apply_qb_enrichment(payload["downloading"])
-                    elif isinstance(payload["downloading"], list):
-                        dict_items = [
-                            entry for entry in payload["downloading"] if isinstance(entry, dict)
-                        ]
-                        if dict_items:
-                            qb_label = str(qb_match.get("title") or qb_match.get("name") or "")
-                            ep_match = re.search(r"\bS(\d{1,2})E(\d{1,2})\b", qb_label, re.IGNORECASE)
-                            season_match = re.search(r"\bS(\d{1,2})\b", qb_label, re.IGNORECASE)
-                            targets: list[dict[str, Any]] = []
-                            if ep_match:
-                                s_num, e_num = int(ep_match.group(1)), int(ep_match.group(2))
-                                targets = [
-                                    d for d in dict_items
-                                    if d.get("season") == s_num and d.get("episode") == e_num
-                                ]
-                            elif season_match:
-                                s_num = int(season_match.group(1))
-                                targets = [d for d in dict_items if d.get("season") == s_num]
-                            for entry in (targets or dict_items):
-                                _apply_qb_enrichment(entry)
-            except IntegrationError:
-                pass
+        if not payload.get("downloading") and fallback_dl_match:
+            payload["downloading"] = {
+                "status": fallback_dl_match["state"],
+                "progress_percent": fallback_dl_match["progress"],
+                "download_speed": _display_speed(
+                    fallback_dl_match.get("download_speed_human"),
+                    has_live_speed=qbittorrent.configured,
+                ),
+                "eta": _clean_eta(fallback_dl_match.get("eta_human")),
+                "name": clean_name or fallback_dl_match.get("title") or fallback_dl_match["name"],
+                **_stuck_fields(fallback_dl_match),
+            }
+        elif payload.get("downloading") and enriched_by_idx:
+            if isinstance(payload["downloading"], dict):
+                if 0 in enriched_by_idx:
+                    _apply_qb_enrichment(payload["downloading"], enriched_by_idx[0])
+            elif isinstance(payload["downloading"], list):
+                dict_items = [
+                    entry for entry in payload["downloading"] if isinstance(entry, dict)
+                ]
+                for idx, entry in enumerate(dict_items):
+                    if idx in enriched_by_idx:
+                        _apply_qb_enrichment(entry, enriched_by_idx[idx])
 
     held_by_limit = False
-    if not on_server and pulsarr.configured:
-        limit_summary = await _fetch_limit_summary(ctx)
-        if limit_summary:
-            cand_title = str(best.get("title") or title)
-            pending_items = limit_summary.get("pending_items") or []
-            wl_items = limit_summary.get("watchlist_items") or []
-            if any(_matches_title(cand_title, p.get("title") or "") for p in pending_items):
-                held_by_limit = True
-            elif (
-                not in_library
-                and is_limited_for(limit_summary, best.get("media_type"))
-                and any(_matches_title(cand_title, w.get("title") or "") for w in wl_items)
-            ):
-                held_by_limit = True
+    if not on_server and limit_summary:
+        pending_items = limit_summary.get("pending_items") or []
+        wl_items = limit_summary.get("watchlist_items") or []
+        if any(_matches_title(best_title, p.get("title") or "") for p in pending_items):
+            held_by_limit = True
+        elif (
+            not in_library
+            and is_limited_for(limit_summary, best_media_type)
+            and any(_matches_title(best_title, w.get("title") or "") for w in wl_items)
+        ):
+            held_by_limit = True
     payload["held_by_limit"] = held_by_limit
 
     if not on_server and not payload.get("downloading"):
