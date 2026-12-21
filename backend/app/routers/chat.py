@@ -31,6 +31,7 @@ from app.agent.loop import (
 from app.auth.deps import get_current_user
 from app.config import settings
 from app.db import engine, get_session
+from app.errors import StructuredHTTPException
 from app.models import (
     Conversation,
     Escalation,
@@ -626,7 +627,11 @@ async def submit_escalation(
     if payload.conversation_id is not None:
         conversation = session.get(Conversation, payload.conversation_id)
         if conversation is None or conversation.user_id != user.id:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+            raise StructuredHTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                error_code="conversation_not_found",
+                detail="Conversation not found",
+            )
 
     ctx = ToolContext(
         user=user,
