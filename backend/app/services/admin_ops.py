@@ -453,6 +453,49 @@ async def review_pulsarr_approval(
 # ---------------------------------------------------------------------------
 
 
+async def _execute_arr_blocklist_and_research(
+    client: Any,
+    action: str,
+    qids: list[int],
+    item_id: int | None = None,
+    episode_ids: list[int] | None = None,
+) -> dict[str, Any]:
+    """Delete secondary season-pack queue items, then blocklist & research primary."""
+    try:
+        # Delete any secondary records sharing a season pack first, then blocklist & research once.
+        for extra_qid in qids[1:]:
+            await client.delete_queue_item(
+                extra_qid, remove_from_client=True, blocklist=True
+            )
+        res = await client.blocklist_and_research(
+            qids[0],
+            item_id=item_id,
+            episode_ids=episode_ids or None,
+        )
+    except IntegrationError as exc:
+        raise AdminOpsError(
+            "upstream",
+            str(exc),
+            public_message=exc.public_message,
+            cause=exc,
+            error_code="blocklist_failed",
+        ) from exc
+
+    if not res.get("ok"):
+        raise AdminOpsError(
+            "upstream",
+            "Failed to blocklist queue item",
+            error_code="blocklist_failed",
+        )
+    return {
+        "ok": True,
+        "action": action,
+        "service": client.name,
+        "queue_ids": qids,
+        "result": res,
+    }
+
+
 async def remediate_download(
     *,
     action: str,
@@ -538,37 +581,9 @@ async def remediate_download(
         qids = [int(q) for q in (queue_ids or [queue_id]) if q is not None]
         if not qids:
             qids = [int(queue_id)]
-        primary_qid = qids[0]
-        try:
-            for extra_qid in qids[1:]:
-                await client.delete_queue_item(
-                    extra_qid, remove_from_client=True, blocklist=True
-                )
-            res = await client.blocklist_and_research(
-                primary_qid,
-                item_id=item_id,
-                episode_ids=episode_ids or None,
-            )
-        except IntegrationError as exc:
-            raise AdminOpsError(
-                "upstream",
-                str(exc),
-                public_message=exc.public_message,
-                cause=exc,
-                error_code="blocklist_failed",
-            ) from exc
-        if not res.get("ok"):
-            raise AdminOpsError(
-                "upstream", "Failed to blocklist queue item",
-                error_code="blocklist_failed",
-            )
-        return {
-            "ok": True,
-            "action": norm_action,
-            "service": client.name,
-            "queue_ids": qids,
-            "result": res,
-        }
+        return await _execute_arr_blocklist_and_research(
+            client, norm_action, qids, item_id, episode_ids
+        )
 
     if not allow_queue_lookup:
         raise AdminOpsError(
@@ -665,38 +680,9 @@ async def remediate_download(
             if ep_id is not None:
                 ep_ids.append(int(ep_id))
 
-    try:
-        # Delete any secondary records sharing a season pack first, then blocklist & research once.
-        for extra_qid in qids[1:]:
-            await primary_client.delete_queue_item(
-                extra_qid, remove_from_client=True, blocklist=True
-            )
-        res = await primary_client.blocklist_and_research(
-            qids[0],
-            item_id=resolved_item_id,
-            episode_ids=ep_ids or None,
-        )
-    except IntegrationError as exc:
-        raise AdminOpsError(
-            "upstream",
-            str(exc),
-            public_message=exc.public_message,
-            cause=exc,
-            error_code="blocklist_failed",
-        ) from exc
-
-    if not res.get("ok"):
-        raise AdminOpsError(
-            "upstream", "Failed to blocklist queue item",
-            error_code="blocklist_failed",
-        )
-    return {
-        "ok": True,
-        "action": norm_action,
-        "service": primary_client.name,
-        "queue_ids": qids,
-        "result": res,
-    }
+    return await _execute_arr_blocklist_and_research(
+        primary_client, norm_action, qids, resolved_item_id, ep_ids
+    )
 
 
 # ---------------------------------------------------------------------------
