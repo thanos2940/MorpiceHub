@@ -188,6 +188,7 @@ export default function SubtitlesPage() {
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const { user } = useAuth();
+  const { sessionExpired } = useAuth();
   const isAdmin = user?.role === "admin";
   const { owner_name: owner, discord_configured: discordConfigured } = useAppConfig();
 
@@ -296,7 +297,12 @@ export default function SubtitlesPage() {
   }, [allRequests]);
 
   const hasActive = countInProgress > 0;
-  usePolling(fetchMine, { activeMs: ACTIVE_POLL_MS, idleMs: IDLE_POLL_MS, isActive: hasActive });
+  usePolling(fetchMine, {
+    activeMs: ACTIVE_POLL_MS,
+    idleMs: IDLE_POLL_MS,
+    isActive: hasActive,
+    enabled: !sessionExpired,
+  });
 
   const handleManualRefresh = async () => {
     if (refreshing) return;

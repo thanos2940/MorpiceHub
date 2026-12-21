@@ -393,6 +393,65 @@ describe("Session-expired recovery & badge polling pause", () => {
     );
   });
 
+  it("SessionExpiredBanner supports waiting Cancel, classifies NetworkError, enforces hit-44 on all controls, and coordinates offline state", async () => {
+    const bannerSrc = fs.readFileSync("./src/components/SessionExpiredBanner.tsx", "utf-8");
+    const offlineBannerSrc = fs.readFileSync("./src/components/OfflineBanner.tsx", "utf-8");
+    const loginErrorsMod = await server.ssrLoadModule("./src/utils/loginErrors.ts");
+
+    // All three button/link class variants enforce hit-44 and min-h-[44px]
+    for (const varName of ["actionClass", "secondaryActionClass", "retryActionClass"]) {
+      const match = bannerSrc.match(new RegExp(`const ${varName} =\\s*"([^"]+)"`));
+      assert.ok(match, `Expected ${varName} definition in SessionExpiredBanner.tsx`);
+      assert.match(match[1], /\bhit-44\b/, `${varName} must apply hit-44`);
+      assert.match(match[1], /\bmin-h-\[44px\]/, `${varName} must apply min-h-[44px]`);
+    }
+
+    // Every button and link in SessionExpiredBanner uses one of the 44px class variants
+    const interactiveTags = bannerSrc.match(/<(?:button|a)\b[\s\S]*?className=\{(?:actionClass|secondaryActionClass|retryActionClass)\}/g) ?? [];
+    assert.equal(interactiveTags.length, 4, "Expected offline retry, cancel, openPlexAgain, and signIn controls");
+
+    // Waiting phase exposes Cancel control that stops polling and restores idle
+    assert.match(bannerSrc, /const cancelWaiting = useCallback\(\(\) => \{\s*stopPolling\(\);\s*setPhase\("idle"\);/);
+    assert.match(bannerSrc, /t\("common\.cancel"\)/);
+
+    // Reuses shared login error classification for both signIn() and startPolling()
+    assert.match(bannerSrc, /isUnavailableLoginError\(error\)/);
+    assert.match(bannerSrc, /setPhase\(classifyLoginError\(error\)\)/);
+    assert.equal(loginErrorsMod.isUnavailableLoginError(new apiMod.NetworkError()), true);
+    assert.equal(loginErrorsMod.classifyLoginError(new apiMod.NetworkError()), "unavailable");
+    assert.equal(loginErrorsMod.classifyLoginError(new apiMod.ApiError(503, "Unavailable")), "unavailable");
+    assert.equal(loginErrorsMod.classifyLoginError(new apiMod.ApiError(400, "Bad Request")), "failed");
+
+    // Coordinates with OfflineBanner: OfflineBanner suppresses when user && sessionExpired,
+    // and SessionExpiredBanner renders offline notice + Retry calling refresh()
+    assert.match(offlineBannerSrc, /if\s*\(!offline\s*\|\|\s*\(user\s*&&\s*sessionExpired\)\)\s*return null;/);
+    assert.match(bannerSrc, /const\s*\{\s*user,\s*offline,\s*sessionExpired,\s*refresh\s*\}\s*=\s*useAuth\(\)/);
+    assert.match(bannerSrc, /t\("common\.offlineBanner"\)/);
+    assert.match(bannerSrc, /t\("common\.retry"\)/);
+    assert.match(bannerSrc, /onClick=\{\(\)\s*=>\s*void handleRetry\(\)\}/);
+  });
+
+  it("AuthProvider emits connectivity recovery when refresh() clears sessionExpired, and pages pause usePolling during sessionExpired", () => {
+    const authSrc = fs.readFileSync("./src/auth.tsx", "utf-8");
+    const chatSrc = fs.readFileSync("./src/pages/Chat.tsx", "utf-8");
+    const requestsSrc = fs.readFileSync("./src/pages/Requests.tsx", "utf-8");
+    const subtitlesSrc = fs.readFileSync("./src/pages/Subtitles.tsx", "utf-8");
+    const adminSrc = fs.readFileSync("./src/pages/Admin.tsx", "utf-8");
+
+    assert.match(authSrc, /const sessionExpiredRef = useRef\(sessionExpired\);/);
+    assert.match(authSrc, /const recoveringFromSessionExpiry = sessionExpiredRef\.current;/);
+    assert.match(
+      authSrc,
+      /if\s*\(recoveringFromOffline\s*\|\|\s*recoveringFromSessionExpiry\)\s*\{\s*emitConnectivityRecovery\(\);/,
+    );
+
+    assert.match(chatSrc, /usePolling\(checkTelemetry,[\s\S]*?enabled:\s*active\s*&&\s*!sessionExpired/);
+    assert.match(requestsSrc, /usePolling\(fetchMyRequests,[\s\S]*?enabled:\s*!sessionExpired/);
+    assert.match(subtitlesSrc, /usePolling\(fetchMine,[\s\S]*?enabled:\s*!sessionExpired/);
+    assert.match(adminSrc, /usePolling\(pollOverview,[\s\S]*?enabled:\s*!sessionExpired/);
+    assert.match(adminSrc, /usePolling\(pollLiveTab,[\s\S]*?enabled:\s*isLiveTab\s*&&\s*!sessionExpired/);
+  });
+
   it("i18n.ts provides English and Greek copy for session-expired banner and login notice", () => {
     assert.equal(
       i18nMod.en.common.sessionExpiredBanner,
