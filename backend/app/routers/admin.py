@@ -45,7 +45,7 @@ router = APIRouter(tags=["admin"])
 _ERROR_STATUS_MAP = {
     "bad_request": status.HTTP_400_BAD_REQUEST,
     "not_found": status.HTTP_404_NOT_FOUND,
-    "unprocessable": status.HTTP_422_UNPROCESSABLE_ENTITY,
+    "unprocessable": status.HTTP_422_UNPROCESSABLE_CONTENT,
     "unavailable": status.HTTP_503_SERVICE_UNAVAILABLE,
     "upstream": status.HTTP_502_BAD_GATEWAY,
 }
