@@ -278,8 +278,12 @@ export type SubtitleIndex = Map<string, SubtitleRequestItem[]>;
 export type DiscoverRequestStatus = Exclude<UserRequestItem["status"], "cancelled">;
 export interface DiscoverStatusIndex {
   byRatingKey: Map<string, DiscoverRequestStatus>;
-  byKindTitle: Map<string, Array<{ year: number | null; status: DiscoverRequestStatus }>>;
+  byKindTitle: Map<
+    string,
+    Array<{ year: number | null; status: DiscoverRequestStatus; ratingKey: string | null }>
+  >;
 }
+export type DiscoverRequestIndex = DiscoverStatusIndex;
 export interface RequestedSessionEntry {
   title: string;
   media_type: string;
@@ -325,6 +329,186 @@ export function normalizeTitleKey(value: string | null | undefined): string {
     .trim();
 }
 
+export function normalizeRequestMediaType(value: string | null | undefined): "movie" | "show" {
+  return (value ?? "").trim().toLowerCase() === "movie" ? "movie" : "show";
+}
+
+export function extractRequestRatingKey(
+  item: Pick<RequestItemWithKey, "id" | "rating_key">,
+): string | null {
+  const direct = item.rating_key?.trim();
+  if (direct) return direct;
+  if (item.id.startsWith("wl-")) {
+    const wlKey = item.id.slice(3).trim();
+    if (wlKey) return wlKey;
+  }
+  return null;
+}
+
+function yearsMatchOrNull(a: number | null | undefined, b: number | null | undefined): boolean {
+  if (a == null || b == null) return true;
+  return Math.abs(a - b) <= 1;
+}
+
+export function buildDiscoverRequestIndex(
+  requests: RequestItemWithKey[],
+  hiddenWatchlistKeys: ReadonlySet<string> = new Set(),
+): DiscoverRequestIndex {
+  return buildDiscoverStatusIndex(requests, hiddenWatchlistKeys);
+}
+
+export type WatchlistKeyIndex = Map<
+  string,
+  Array<{ ratingKey: string; year: number | null }>
+>;
+
+export function buildWatchlistKeyIndex(
+  quota: UserQuotaSummary | null,
+  hiddenWatchlistKeys: ReadonlySet<string> = new Set(),
+): WatchlistKeyIndex {
+  const map: WatchlistKeyIndex = new Map();
+  const seenKeys = new Set<string>();
+  for (const w of [...(quota?.watchlist_items ?? []), ...(quota?.pending_items ?? [])]) {
+    const rk = w.rating_key?.trim();
+    const norm = normalizeTitleKey(w.title);
+    if (!rk || !norm || hiddenWatchlistKeys.has(rk) || seenKeys.has(rk)) continue;
+    seenKeys.add(rk);
+    const bucketKey = `${normalizeRequestMediaType(w.media_type)}::${norm}`;
+    let bucket = map.get(bucketKey);
+    if (!bucket) {
+      bucket = [];
+      map.set(bucketKey, bucket);
+    }
+    bucket.push({ ratingKey: rk, year: w.year ?? null });
+  }
+  return map;
+}
+
+export function resolveItemRatingKey(
+  item: Pick<RequestItemWithKey, "id" | "rating_key" | "title" | "media_type" | "year">,
+  watchlistKeyIndex: WatchlistKeyIndex,
+  hiddenWatchlistKeys: ReadonlySet<string> = new Set(),
+): string | null {
+  const direct = extractRequestRatingKey(item);
+  if (direct) {
+    return hiddenWatchlistKeys.has(direct) ? null : direct;
+  }
+  const norm = normalizeTitleKey(item.title);
+  if (!norm) return null;
+  const bucket = watchlistKeyIndex.get(
+    `${normalizeRequestMediaType(item.media_type)}::${norm}`,
+  );
+  if (!bucket || bucket.length === 0) return null;
+  for (const entry of bucket) {
+    if (hiddenWatchlistKeys.has(entry.ratingKey)) continue;
+    if (yearsMatchOrNull(item.year, entry.year)) {
+      return entry.ratingKey;
+    }
+  }
+  return null;
+}
+
+export function buildWatchlistHeldItems(
+  requests: RequestItemWithKey[],
+  quota: UserQuotaSummary | null,
+  watchlistKeyIndex: WatchlistKeyIndex,
+  hiddenWatchlistKeys: ReadonlySet<string> = new Set(),
+): RequestItemWithKey[] {
+  const out: RequestItemWithKey[] = [];
+  const seenKeys = new Set<string>();
+  const seenComposites = new Map<
+    string,
+    Array<{ year: number | null; ratingKey: string | null }>
+  >();
+
+  const hasSeenComposite = (
+    mediaType: "movie" | "show",
+    normTitle: string,
+    year: number | null,
+    ratingKey: string | null,
+  ): boolean => {
+    const bucket = seenComposites.get(`${mediaType}::${normTitle}`);
+    if (!bucket) return false;
+    return bucket.some((entry) => {
+      if (ratingKey && entry.ratingKey && ratingKey !== entry.ratingKey) {
+        return false;
+      }
+      return yearsMatchOrNull(year, entry.year);
+    });
+  };
+
+  const recordComposite = (
+    mediaType: "movie" | "show",
+    normTitle: string,
+    year: number | null,
+    ratingKey: string | null,
+  ) => {
+    const key = `${mediaType}::${normTitle}`;
+    let bucket = seenComposites.get(key);
+    if (!bucket) {
+      bucket = [];
+      seenComposites.set(key, bucket);
+    }
+    bucket.push({ year, ratingKey });
+  };
+
+  for (const r of requests) {
+    const rawKey = extractRequestRatingKey(r);
+    if (rawKey && hiddenWatchlistKeys.has(rawKey)) continue;
+    const rk = resolveItemRatingKey(r, watchlistKeyIndex, hiddenWatchlistKeys);
+    const isWatchlisted = r.id.startsWith("wl-") || Boolean(rk);
+    const isHeld = Boolean(r.held_reason);
+    if (!isWatchlisted && !isHeld) continue;
+    if (r.status === "cancelled" && !rk) continue;
+    out.push({ ...r, rating_key: rk });
+    if (rk) seenKeys.add(rk);
+    const norm = normalizeTitleKey(r.title);
+    if (norm) {
+      recordComposite(normalizeRequestMediaType(r.media_type), norm, r.year ?? null, rk);
+    }
+  }
+
+  for (const w of [...(quota?.pending_items ?? []), ...(quota?.watchlist_items ?? [])]) {
+    const rk = w.rating_key?.trim() || null;
+    const norm = normalizeTitleKey(w.title);
+    const wMediaType = normalizeRequestMediaType(w.media_type);
+    const wYear = w.year ?? null;
+    if (rk && (hiddenWatchlistKeys.has(rk) || seenKeys.has(rk))) continue;
+    if (norm && hasSeenComposite(wMediaType, norm, wYear, rk)) continue;
+    if (rk) seenKeys.add(rk);
+    if (norm) recordComposite(wMediaType, norm, wYear, rk);
+    const wStatus = (w.status || "").toLowerCase();
+    const isCompleted = wStatus === "available" || wStatus === "completed";
+    const heldReason: UserRequestItem["held_reason"] =
+      wStatus === "quota_exceeded"
+        ? "quota_exceeded"
+        : wStatus === "watchlist_cap"
+          ? "watchlist_cap"
+          : wStatus === "pending_approval" || wStatus === "pending" || wStatus === "held"
+            ? "pending_approval"
+            : null;
+
+    out.push({
+      id: rk ? `wl-${rk}` : `wl-${wMediaType}-${norm || w.title}${wYear != null ? `-${wYear}` : ""}`,
+      rating_key: rk,
+      title: w.title,
+      year: wYear,
+      media_type: w.media_type || "movie",
+      thumb: w.thumb ?? null,
+      poster: w.thumb ?? null,
+      has_file: isCompleted,
+      status: isCompleted ? "completed" : "queued",
+      progress: isCompleted ? 100 : 0,
+      download_speed: null,
+      eta: null,
+      created_at: null,
+      held_reason: heldReason,
+    });
+  }
+
+  return out;
+}
+
 export function buildSubtitleIndex(mySubs: SubtitleRequestItem[]): SubtitleIndex {
   const index: SubtitleIndex = new Map();
   for (const sub of mySubs) {
@@ -339,15 +523,21 @@ export function buildSubtitleIndex(mySubs: SubtitleRequestItem[]): SubtitleIndex
   return index;
 }
 
-export function buildDiscoverStatusIndex(requests: RequestItemWithKey[]): DiscoverStatusIndex {
+export function buildDiscoverStatusIndex(
+  requests: RequestItemWithKey[],
+  hiddenWatchlistKeys: ReadonlySet<string> = new Set(),
+): DiscoverStatusIndex {
   const byRatingKey = new Map<string, DiscoverRequestStatus>();
-  const byKindTitle = new Map<string, Array<{ year: number | null; status: DiscoverRequestStatus }>>();
+  const byKindTitle = new Map<
+    string,
+    Array<{ year: number | null; status: DiscoverRequestStatus; ratingKey: string | null }>
+  >();
 
   for (const r of requests) {
     if (r.status === "cancelled") continue;
     const status: DiscoverRequestStatus = r.status;
-    const ratingKey =
-      r.rating_key?.trim() || (r.id.startsWith("wl-") ? r.id.replace(/^wl-/, "").trim() : "");
+    const ratingKey = extractRequestRatingKey(r);
+    if (ratingKey && hiddenWatchlistKeys.has(ratingKey)) continue;
     if (ratingKey) {
       byRatingKey.set(ratingKey, pickHigherDiscoverStatus(byRatingKey.get(ratingKey) ?? null, status));
     }
@@ -360,7 +550,7 @@ export function buildDiscoverStatusIndex(requests: RequestItemWithKey[]): Discov
       bucket = [];
       byKindTitle.set(key, bucket);
     }
-    bucket.push({ year: r.year ?? null, status });
+    bucket.push({ year: r.year ?? null, status, ratingKey });
   }
 
   return { byRatingKey, byKindTitle };
@@ -370,7 +560,7 @@ export function matchDiscoverCandidateStatus(
   candidate: Pick<RequestSearchCandidate, "rating_key" | "title" | "media_type" | "year">,
   index: DiscoverStatusIndex,
 ): DiscoverRequestStatus | null {
-  const ratingKey = candidate.rating_key?.trim();
+  const ratingKey = candidate.rating_key?.trim() || null;
   if (ratingKey) {
     const exact = index.byRatingKey.get(ratingKey);
     if (exact) return exact;
@@ -384,7 +574,10 @@ export function matchDiscoverCandidateStatus(
 
   let best: DiscoverRequestStatus | null = null;
   for (const entry of bucket) {
-    if (candidate.year != null && entry.year != null && Math.abs(candidate.year - entry.year) > 1) {
+    if (ratingKey && entry.ratingKey && ratingKey !== entry.ratingKey) {
+      continue;
+    }
+    if (!yearsMatchOrNull(candidate.year, entry.year)) {
       continue;
     }
     best = pickHigherDiscoverStatus(best, entry.status);
@@ -399,8 +592,7 @@ export function clearMatchingRequestedKeys(
   const keys = Object.keys(prev);
   if (keys.length === 0) return prev;
 
-  const itemRatingKey =
-    item.rating_key?.trim() || (item.id.startsWith("wl-") ? item.id.replace(/^wl-/, "").trim() : "");
+  const itemRatingKey = extractRequestRatingKey(item);
   const itemKind = normalizeMediaKind(item.media_type);
   const itemNormTitle = normalizeTitleKey(item.title);
 
@@ -410,10 +602,11 @@ export function clearMatchingRequestedKeys(
     const entry = prev[key];
     const matchesByKey = Boolean(itemRatingKey && key === itemRatingKey);
     const matchesByMeta =
+      !(itemRatingKey && key !== itemRatingKey) &&
       Boolean(itemNormTitle) &&
       normalizeMediaKind(entry.media_type) === itemKind &&
       normalizeTitleKey(entry.title) === itemNormTitle &&
-      (item.year == null || entry.year == null || Math.abs(item.year - entry.year) <= 1);
+      yearsMatchOrNull(item.year, entry.year);
     if (matchesByKey || matchesByMeta) {
       changed = true;
     } else {
@@ -1382,91 +1575,23 @@ export default function RequestsPage() {
   }, [flushWatchlistDeleteIfToast]);
 
   // Index watchlist rating_keys from `quota.watchlist_items` / `quota.pending_items`
-  // so completed or held audit items on the user's watchlist can also be removed in 1 tap.
-  const watchlistKeyByTitle = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const w of [...(quota?.watchlist_items ?? []), ...(quota?.pending_items ?? [])]) {
-      const rk = w.rating_key?.trim();
-      const norm = normalizeTitleKey(w.title);
-      if (rk && norm && !hiddenWatchlistKeys.has(rk) && !map.has(norm)) {
-        map.set(norm, rk);
-      }
-    }
-    return map;
-  }, [quota, hiddenWatchlistKeys]);
+  // by (media_type, normalized_title, year) so remakes and movie/show pairs never collide.
+  const watchlistKeyIndex = useMemo(
+    () => buildWatchlistKeyIndex(quota, hiddenWatchlistKeys),
+    [quota, hiddenWatchlistKeys],
+  );
 
   const resolveRatingKey = useCallback(
-    (item: RequestItemWithKey): string | null => {
-      const direct = item.rating_key?.trim();
-      if (direct && !hiddenWatchlistKeys.has(direct)) return direct;
-      if (item.id.startsWith("wl-")) {
-        const wlKey = item.id.replace(/^wl-/, "").trim();
-        if (wlKey && !hiddenWatchlistKeys.has(wlKey)) return wlKey;
-      }
-      return watchlistKeyByTitle.get(normalizeTitleKey(item.title)) ?? null;
-    },
-    [watchlistKeyByTitle, hiddenWatchlistKeys],
+    (item: RequestItemWithKey): string | null =>
+      resolveItemRatingKey(item, watchlistKeyIndex, hiddenWatchlistKeys),
+    [watchlistKeyIndex, hiddenWatchlistKeys],
   );
 
   // Build unified Watchlist / Held list across `requests` + `quota.watchlist_items` / `pending_items`.
-  const watchlistHeldItems = useMemo<RequestItemWithKey[]>(() => {
-    const out: RequestItemWithKey[] = [];
-    const seenKeys = new Set<string>();
-    const seenTitles = new Set<string>();
-
-    for (const r of requests) {
-      const rawKey =
-        (r as RequestItemWithKey).rating_key?.trim() ||
-        (r.id.startsWith("wl-") ? r.id.replace(/^wl-/, "").trim() : "");
-      if (rawKey && hiddenWatchlistKeys.has(rawKey)) continue;
-      const rk = resolveRatingKey(r);
-      const isWatchlisted = r.id.startsWith("wl-") || Boolean(rk);
-      const isHeld = Boolean(r.held_reason);
-      if (!isWatchlisted && !isHeld) continue;
-      if (r.status === "cancelled" && !rk) continue;
-      out.push({ ...r, rating_key: rk });
-      if (rk) seenKeys.add(rk);
-      seenTitles.add(normalizeTitleKey(r.title));
-    }
-
-    for (const w of [...(quota?.pending_items ?? []), ...(quota?.watchlist_items ?? [])]) {
-      const rk = w.rating_key?.trim() || null;
-      const norm = normalizeTitleKey(w.title);
-      if (rk && (hiddenWatchlistKeys.has(rk) || seenKeys.has(rk))) continue;
-      if (norm && seenTitles.has(norm)) continue;
-      if (rk) seenKeys.add(rk);
-      if (norm) seenTitles.add(norm);
-      const wStatus = (w.status || "").toLowerCase();
-      const isCompleted = wStatus === "available" || wStatus === "completed";
-      const heldReason: UserRequestItem["held_reason"] =
-        wStatus === "quota_exceeded"
-          ? "quota_exceeded"
-          : wStatus === "watchlist_cap"
-            ? "watchlist_cap"
-            : wStatus === "pending_approval" || wStatus === "pending" || wStatus === "held"
-              ? "pending_approval"
-              : null;
-
-      out.push({
-        id: rk ? `wl-${rk}` : `wl-${norm || w.title}`,
-        rating_key: rk,
-        title: w.title,
-        year: (w as { year?: number | null }).year ?? null,
-        media_type: w.media_type || "movie",
-        thumb: w.thumb ?? null,
-        poster: w.thumb ?? null,
-        has_file: isCompleted,
-        status: isCompleted ? "completed" : "queued",
-        progress: isCompleted ? 100 : 0,
-        download_speed: null,
-        eta: null,
-        created_at: null,
-        held_reason: heldReason,
-      });
-    }
-
-    return out;
-  }, [requests, quota, resolveRatingKey, hiddenWatchlistKeys]);
+  const watchlistHeldItems = useMemo<RequestItemWithKey[]>(
+    () => buildWatchlistHeldItems(requests, quota, watchlistKeyIndex, hiddenWatchlistKeys),
+    [requests, quota, watchlistKeyIndex, hiddenWatchlistKeys],
+  );
 
   // Pre-index user subtitle jobs by media type + normalized title for O(1) card badge lookups
   const subtitleIndex = useMemo(() => buildSubtitleIndex(mySubtitles), [mySubtitles]);
@@ -1704,10 +1829,14 @@ export default function RequestsPage() {
                   const isSessionRequested =
                     Boolean(requestedKeys[c.rating_key]) && !hiddenWatchlistKeys.has(c.rating_key);
                   const isRequested = Boolean(existingStatus || isSessionRequested);
+                  const mediaTypeLabel =
+                    normalizeRequestMediaType(c.media_type) === "movie"
+                      ? t("subtitles.movie")
+                      : t("subtitles.show");
                   const statusToneClass =
                     existingStatus === "completed"
                       ? "bg-positive/[0.14] text-positive"
-                      : existingStatus === "downloading"
+                      : existingStatus === "downloading" || existingStatus === "importing"
                         ? "bg-accent/[0.15] text-accent-text"
                         : existingStatus === "queued"
                           ? "bg-fill-2 text-label-2"
@@ -1720,16 +1849,24 @@ export default function RequestsPage() {
                     <li key={c.rating_key} className="row gap-3.5 py-3">
                       <Poster src={c.thumb} alt={c.title} className="h-[72px] w-12 rounded-lg" />
                       <div className="min-w-0 flex-1">
-                        <p className="line-clamp-2 text-body font-medium text-label" title={c.title}>
-                          {c.title}
-                        </p>
-                        <p className="text-subhead text-label-2">
-                          {[c.year, c.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show")]
-                            .filter(Boolean)
-                            .join(" · ")}
-                        </p>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p
+                            className="min-w-0 truncate text-body font-semibold text-label"
+                            title={c.title}
+                          >
+                            {c.title}
+                          </p>
+                          {c.year != null && (
+                            <span className="inline-flex shrink-0 items-center rounded-md bg-fill-2 px-2 py-0.5 text-caption font-medium tabular-nums text-label-2">
+                              {c.year}
+                            </span>
+                          )}
+                          <span className="inline-flex shrink-0 items-center rounded-md bg-fill-2 px-2 py-0.5 text-caption font-medium text-label-2">
+                            {mediaTypeLabel}
+                          </span>
+                        </div>
                         {c.summary && (
-                          <p className="mt-0.5 line-clamp-1 text-footnote text-label-3">
+                          <p className="mt-1 line-clamp-1 text-footnote text-label-3">
                             {c.summary}
                           </p>
                         )}

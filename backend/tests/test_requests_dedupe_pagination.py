@@ -277,3 +277,92 @@ def test_older_audit_row_prevents_duplicate_synthetic_dl_and_wl_on_page_1(
         "Catalog Title 01",
         "Catalog Title 00",
     ]
+
+
+def test_requests_me_exposes_rating_key_across_audit_watchlist_and_downloads(
+    client: TestClient, paged_user: User, db: Session, monkeypatch
+):
+    """/api/requests/me includes rating_key for Pulsarr audit rows, watchlist-matched
+    legacy rows, and synthetic watchlist items, while keeping it optional for legacy
+    non-Pulsarr audit rows and download-only items.
+    """
+    base_time = datetime(2026, 2, 1, tzinfo=UTC)
+
+    # 1. Pulsarr audit row with external_id (no longer on watchlist)
+    db.add(
+        RequestAudit(
+            user_id=paged_user.id,
+            media_type="movie",
+            title="Dune",
+            external_id="rk-dune-2021",
+            backend="pulsarr",
+            result="completed",
+            detail=json.dumps({"year": 2021}),
+            created_at=base_time + timedelta(minutes=3),
+        )
+    )
+    # 2. Legacy non-Pulsarr audit row that matches a watchlist item by title
+    db.add(
+        RequestAudit(
+            user_id=paged_user.id,
+            media_type="movie",
+            title="Arrival",
+            external_id="",
+            backend="radarr",
+            result="submitted",
+            detail=json.dumps({"year": 2016}),
+            created_at=base_time + timedelta(minutes=2),
+        )
+    )
+    # 3. Legacy non-Pulsarr audit row with no watchlist match
+    db.add(
+        RequestAudit(
+            user_id=paged_user.id,
+            media_type="movie",
+            title="Legacy Film",
+            external_id="999",
+            backend="radarr",
+            result="submitted",
+            detail=json.dumps({"year": 1999}),
+            created_at=base_time + timedelta(minutes=1),
+        )
+    )
+    db.commit()
+
+    downloads = [
+        {
+            "hash": "dl-hash-only",
+            "name": "Download Only Movie",
+            "clean_title": "Download Only Movie",
+            "media_type": "movie",
+            "year": 2024,
+            "progress": 42.0,
+        }
+    ]
+    watchlist = [
+        {
+            "rating_key": "rk-arrival-2016",
+            "title": "Arrival",
+            "year": 2016,
+            "media_type": "movie",
+        },
+        {
+            "rating_key": "rk-dune-prophecy",
+            "title": "Dune: Prophecy",
+            "year": 2024,
+            "media_type": "show",
+        },
+    ]
+    _configure_hermetic_upstreams(monkeypatch, downloads=downloads, watchlist=watchlist)
+    client.cookies.set(COOKIE_NAME, issue_session(paged_user.id))
+
+    resp = client.get("/api/requests/me?limit=50&offset=0")
+    assert resp.status_code == 200
+    by_title = {item["title"]: item for item in resp.json()["requests"]}
+
+    assert by_title["Dune"]["rating_key"] == "rk-dune-2021"
+    assert by_title["Arrival"]["rating_key"] == "rk-arrival-2016"
+    assert by_title["Legacy Film"]["rating_key"] is None
+    assert by_title["Dune: Prophecy"]["rating_key"] == "rk-dune-prophecy"
+    assert by_title["Download Only Movie"].get("rating_key") is None
+
