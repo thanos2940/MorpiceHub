@@ -3291,7 +3291,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
             The old full-width chip row cost a line of screen on every small
             phone; a placeholder could not hold the title without clipping it. */}
         {attachedStream && (
-          <p className="mx-auto mb-2 flex w-full max-w-3xl items-center gap-1.5 px-4 text-footnote text-label-3 animate-fade-in">
+          <p className="mx-auto mb-2 flex w-full max-w-3xl items-center gap-1.5 px-4 text-footnote text-label-2 animate-fade-in">
             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
             <span className="min-w-0 truncate">
               {t("now.askingAbout")}{" "}

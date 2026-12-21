@@ -216,11 +216,11 @@ export function SessionExpiredBanner() {
             : t("common.sessionExpiredBanner");
 
   const actionClass =
-    "hit-44 inline-flex min-h-[44px] w-full items-center justify-center whitespace-normal rounded-full border border-accent/30 bg-accent/[0.15] px-5 py-2.5 text-center text-subhead font-semibold leading-snug text-accent-text transition-[transform,background-color,color,opacity] hover:bg-accent/[0.24] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:scale-[0.98] active:bg-accent/[0.3] sm:w-auto";
+    "hit-44 inline-flex min-h-[44px] w-full items-center justify-center whitespace-normal rounded-full border border-accent/30 bg-accent/[0.15] px-5 py-2.5 text-center text-subhead font-semibold leading-snug text-accent-text transition-[transform,background-color,color,opacity] hover:bg-accent/[0.24] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:scale-[0.98] active:bg-accent/[0.26] sm:w-auto";
   const secondaryActionClass =
     "hit-44 inline-flex min-h-[44px] w-full items-center justify-center whitespace-normal rounded-full border border-white/10 bg-white/[0.06] px-5 py-2.5 text-center text-subhead font-semibold leading-snug text-label-2 transition-[transform,background-color,color,opacity] hover:bg-white/[0.12] hover:text-label focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:scale-[0.98] sm:w-auto";
   const retryActionClass =
-    "hit-44 inline-flex min-h-[44px] w-full items-center justify-center whitespace-normal rounded-full border border-warning/30 bg-warning/[0.14] px-5 py-2.5 text-center text-subhead font-semibold leading-snug text-warning transition-[transform,background-color,color,opacity] hover:bg-warning/[0.22] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:scale-[0.98] active:bg-warning/[0.28] disabled:opacity-60 sm:w-auto";
+    "hit-44 inline-flex min-h-[44px] w-full items-center justify-center whitespace-normal rounded-full border border-warning/30 bg-warning/[0.14] px-5 py-2.5 text-center text-subhead font-semibold leading-snug text-warning transition-[transform,background-color,color,opacity] hover:bg-warning/[0.22] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:scale-[0.98] active:bg-warning/[0.24] disabled:opacity-60 sm:w-auto";
 
   return (
     <StatusBannerCard

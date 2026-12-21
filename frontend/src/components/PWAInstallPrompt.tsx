@@ -64,7 +64,7 @@ export function PWAInstallBanner() {
           <button
             type="button"
             onClick={dismiss}
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 active:opacity-50"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-colors hover:bg-fill active:bg-fill-2"
             aria-label={t("pwa.bannerDismiss")}
           >
             <XIcon className="h-[18px] w-[18px]" />
