@@ -215,7 +215,6 @@ class TestRadarrPreSyncCreationAndFailureModes:
             term="Interstellar",
             tmdb_id=157336,
             year=2014,
-            username="nikos",
             search_now=True,
             allow_add=True,
         )
@@ -1278,7 +1277,7 @@ class TestTaggingAndPreSyncInvariants:
         assert created_movie == {}
 
         internal = await radarr.add_or_search_movie(
-            term="Future Dune", username=test_user.username, allow_add=True
+            term="Future Dune", allow_add=True
         )
         assert internal["ok"] is True
         assert created_movie.get("monitored") is True
@@ -1400,7 +1399,7 @@ class TestTaggingAndPreSyncInvariants:
         assert created_series == {}
 
         internal = await sonarr.add_or_search_series(
-            term="New TV Drama", username=test_user.username, allow_add=True
+            term="New TV Drama", allow_add=True
         )
         assert internal["ok"] is True
         assert created_series.get("monitored") is True
@@ -1758,7 +1757,6 @@ class TestPulsarrUsernameTagUniquenessAndResilience:
             radarr.add_or_search_movie(
                 term="Tenet",
                 tmdb_id=577922,
-                username="nikos",
                 allow_add=True,
             )
         )
@@ -1935,7 +1933,6 @@ class TestSonarrPreSyncCreationAndFailureModes:
                 term="Severance",
                 tvdb_id=360893,
                 year=2022,
-                username="nikos",
                 search_now=True,
                 allow_add=True,
             )
@@ -1995,7 +1992,6 @@ class TestSonarrPreSyncCreationAndFailureModes:
                 term="Severance",
                 tvdb_id=360893,
                 season=2,
-                username="nikos",
                 allow_add=True,
             )
         )
@@ -2047,7 +2043,6 @@ class TestSonarrPreSyncCreationAndFailureModes:
                 tvdb_id=360893,
                 season=1,
                 episode=2,
-                username="nikos",
                 allow_add=True,
             )
         )
@@ -2092,7 +2087,6 @@ class TestSonarrPreSyncCreationAndFailureModes:
                 tvdb_id=360893,
                 season=1,
                 episode=99,
-                username="nikos",
                 allow_add=True,
             )
         )
@@ -2130,7 +2124,6 @@ class TestSonarrPreSyncCreationAndFailureModes:
                 term="Severance",
                 tvdb_id=360893,
                 episode=1,
-                username="nikos",
                 allow_add=True,
             )
         )

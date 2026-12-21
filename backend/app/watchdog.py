@@ -1019,7 +1019,6 @@ def _classify_history_issue(row: dict[str, Any]) -> str | None:
 
 
 async def check_quality_coach_once(
-    state: WatchdogState | None = None,
     *,
     now_utc: datetime | None = None,
 ) -> int:
@@ -1244,7 +1243,7 @@ async def housekeeping_loop() -> None:
         now = time.monotonic()
         if now >= next_coach_at:
             try:
-                await check_quality_coach_once(state)
+                await check_quality_coach_once()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001

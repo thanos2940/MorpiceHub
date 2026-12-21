@@ -126,7 +126,7 @@ async def test_radarr_add_new_movie(mock_radarr):
     respx.post("http://radarr.test:7878/api/v3/command").respond(status_code=201, json={"id": 1})
 
     # Default allow_add=False refuses pre-sync creation
-    refused = await mock_radarr.add_or_search_movie(term="Inception", username="john", search_now=True)
+    refused = await mock_radarr.add_or_search_movie(term="Inception", search_now=True)
     assert refused["ok"] is False
     assert refused["not_in_library"] is True
     assert refused["already_existed"] is False
@@ -136,7 +136,7 @@ async def test_radarr_add_new_movie(mock_radarr):
 
     # Explicit internal allow_add=True adds with searchable category tag only
     res = await mock_radarr.add_or_search_movie(
-        term="Inception", username="john", search_now=True, allow_add=True
+        term="Inception", search_now=True, allow_add=True
     )
 
     assert res["ok"] is True
@@ -171,7 +171,7 @@ async def test_radarr_search_existing_movie(mock_radarr):
         status_code=201, json={"id": 333, "name": "MoviesSearch"}
     )
 
-    res = await mock_radarr.add_or_search_movie(term="Inception", username="john", search_now=True)
+    res = await mock_radarr.add_or_search_movie(term="Inception", search_now=True)
 
     assert res["ok"] is True
     assert res["already_existed"] is True
@@ -230,7 +230,7 @@ async def test_sonarr_add_new_series_with_season(mock_sonarr):
 
     # Default allow_add=False refuses pre-sync creation
     refused = await mock_sonarr.add_or_search_series(
-        term="Severance", season=2, username="john", search_now=True
+        term="Severance", season=2, search_now=True
     )
     assert refused["ok"] is False
     assert refused["not_in_library"] is True
@@ -238,7 +238,7 @@ async def test_sonarr_add_new_series_with_season(mock_sonarr):
 
     # Explicit internal allow_add=True adds with category tag (never user tag)
     res = await mock_sonarr.add_or_search_series(
-        term="Severance", season=2, username="john", search_now=True, allow_add=True
+        term="Severance", season=2, search_now=True, allow_add=True
     )
 
     assert res["ok"] is True
@@ -287,7 +287,7 @@ async def test_sonarr_search_existing_series_episode(mock_sonarr):
     )
 
     res = await mock_sonarr.add_or_search_series(
-        term="Fallout", season=1, episode=4, username="user", search_now=True
+        term="Fallout", season=1, episode=4, search_now=True
     )
 
     assert res["ok"] is True

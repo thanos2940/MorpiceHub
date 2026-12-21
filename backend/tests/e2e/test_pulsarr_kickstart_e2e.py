@@ -688,7 +688,7 @@ class TestTier1F5ResilientKickstartBackend:
         assert created_payload == {}
 
         internal = await radarr.add_or_search_movie(
-            term="New Unsynced Film", username=linked_user.username, allow_add=True
+            term="New Unsynced Film", allow_add=True
         )
         assert internal["ok"] is True
         assert created_payload.get("monitored") is True
@@ -731,7 +731,7 @@ class TestTier1F5ResilientKickstartBackend:
         assert created_payload == {}
 
         internal = await sonarr.add_or_search_series(
-            term="New Unsynced Series", username=linked_user.username, allow_add=True
+            term="New Unsynced Series", allow_add=True
         )
         assert internal["ok"] is True
         assert created_payload.get("monitored") is True

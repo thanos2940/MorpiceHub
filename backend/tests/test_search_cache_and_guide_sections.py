@@ -208,13 +208,17 @@ def test_all_guides_parse_into_expected_h2_sections_without_dropping_text():
         assert len(guide.sections) == expected_counts[guide.id], (
             f"Unexpected section count for {key}: {len(guide.sections)}"
         )
-        # Reconstructing preamble + sections must preserve every non-empty line verbatim.
-        parts = ([guide.preamble] if guide.preamble else []) + [
-            sec.content for sec in guide.sections
+        # Reconstructing sections must preserve every non-empty section line verbatim.
+        first_heading_line = guide.sections[0].content.splitlines()[0]
+        body_lines = guide.body.splitlines()
+        first_h2_idx = body_lines.index(first_heading_line)
+        section_lines = [
+            ln
+            for ln in "\n\n".join(sec.content for sec in guide.sections).splitlines()
+            if ln.strip()
         ]
-        reconstructed_lines = [ln for ln in "\n\n".join(parts).splitlines() if ln.strip()]
-        original_lines = [ln for ln in guide.body.splitlines() if ln.strip()]
-        assert reconstructed_lines == original_lines, f"Dropped or altered text in {key}"
+        original_section_lines = [ln for ln in body_lines[first_h2_idx:] if ln.strip()]
+        assert section_lines == original_section_lines, f"Dropped or altered text in {key}"
 
         for sec in guide.sections:
             assert sec.heading

@@ -111,7 +111,7 @@ async def test_housekeeping_loop_staggers_startup_offsets(monkeypatch: pytest.Mo
         events.append(("tags", time.monotonic()))
         return {"radarr": 0, "sonarr": 0}
 
-    async def fake_coach(_state):
+    async def fake_coach():
         events.append(("coach", time.monotonic()))
         coach_done.set()
         return 0
