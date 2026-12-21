@@ -529,20 +529,6 @@ export class NetworkError extends Error {
 }
 
 /**
- * The request exceeded its local client timeout before the server replied.
- *
- * Kept distinct from `NetworkError` so a single slow integration call does not
- * activate the global offline banner or trigger reconnect fan-out across
- * mounted pollers and page loaders.
- */
-export class RequestTimeoutError extends Error {
-  constructor(message = "request_timeout") {
-    super(message);
-    this.name = "RequestTimeoutError";
-  }
-}
-
-/**
  * The caller cancelled the request via its `AbortSignal` (for example, a newer
  * search superseded an older one, a season changed, or the component unmounted).
  *
@@ -556,6 +542,23 @@ export class RequestAbortedError extends Error {
   }
 }
 
+/**
+ * The client's per-request timeout elapsed before the server responded.
+ *
+ * Kept distinct from `NetworkError` so a slow server-side mutation does not
+ * trigger a false global offline banner and callers can reconcile uncertain
+ * server-side state instead of treating the client as disconnected.
+ */
+export class RequestTimeoutError extends Error {
+  timeoutMs?: number;
+
+  constructor(timeoutMs?: number, message = "request_timeout") {
+    super(message);
+    this.name = "RequestTimeoutError";
+    this.timeoutMs = timeoutMs;
+  }
+}
+
 export function isAbortError(error: unknown): boolean {
   return (
     error instanceof RequestAbortedError ||
@@ -565,6 +568,23 @@ export function isAbortError(error: unknown): boolean {
 
 /** No API call should hang a spinner forever; the hub is on the LAN. */
 const DEFAULT_TIMEOUT_MS = 15_000;
+const CONFIRM_DEFAULT_TIMEOUT_MS = 30_000;
+const PLEX_LIBRARIES_TIMEOUT_MS = 25_000;
+const INVITE_USER_TIMEOUT_MS = 75_000;
+
+const CONFIRM_TIMEOUT_BY_KIND: Partial<Record<ConfirmationKind, number>> = {
+  request_subtitles: 130_000,
+  fix_subtitle_timing: 70_000,
+  admin_revert_subtitle_timing: 70_000,
+  admin_invite_plex_user: 75_000,
+};
+
+export function getConfirmTimeoutMs(kind?: ConfirmationKind): number {
+  if (kind && CONFIRM_TIMEOUT_BY_KIND[kind] != null) {
+    return CONFIRM_TIMEOUT_BY_KIND[kind]!;
+  }
+  return CONFIRM_DEFAULT_TIMEOUT_MS;
+}
 
 const BASE_PATH = (import.meta.env?.BASE_URL || "/").replace(/\/$/, "");
 const API_PREFIX = `${BASE_PATH}/api`;
@@ -1002,7 +1022,7 @@ async function rawRequest<T>(
       throw new RequestAbortedError();
     }
     if (timedOut) {
-      throw new RequestTimeoutError();
+      throw new RequestTimeoutError(timeoutMs);
     }
     emitApiTransport({ type: "offline" });
     throw new NetworkError();
@@ -1229,7 +1249,7 @@ async function claimLogin(): Promise<User | typeof PIN_PENDING> {
     });
   } catch {
     if (timedOut) {
-      throw new RequestTimeoutError();
+      throw new RequestTimeoutError(DEFAULT_TIMEOUT_MS);
     }
     emitApiTransport({ type: "offline" });
     throw new NetworkError();
@@ -1359,7 +1379,7 @@ export const api = {
       method: "DELETE",
       ...(options?.keepalive ? { keepalive: true } : {}),
     }),
-  confirm: (token: string, ratingKey?: string) =>
+  confirm: (token: string, ratingKey?: string, kind?: ConfirmationKind) =>
     // offer_push: a subtitle request went through and this account has no device
     // set up for notifications yet.
     request<{
@@ -1367,6 +1387,7 @@ export const api = {
       message: string;
       offer_push?: boolean;
       retryable?: boolean;
+      in_progress?: boolean;
       error_code?: string;
       error_params?: Record<string, string | number>;
     }>(
@@ -1375,6 +1396,7 @@ export const api = {
         method: "POST",
         body: JSON.stringify({ token, rating_key: ratingKey ?? null }),
       },
+      getConfirmTimeoutMs(kind),
     ),
   cancelChatConfirmation: (token: string) =>
     request<{ ok: boolean; cancelled?: boolean; message: string }>("/chat/confirm/cancel", {
@@ -1673,18 +1695,24 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
+  // Backend plex.tv library fetch has a 15s upstream timeout; allow transport headroom.
   plexLibraries: (options?: GetRequestOptions) =>
     request<PlexLibrariesResponse>(
       "/admin/plex/libraries",
       undefined,
-      DEFAULT_TIMEOUT_MS,
+      PLEX_LIBRARIES_TIMEOUT_MS,
       options,
     ),
+  // Chains 15s library fetch, 20s Plex invite POST, 15s fallback lookup, and 15s SMTP send.
   inviteUser: (payload: InviteUserPayload) =>
-    request<InviteUserResponse>("/admin/users/invite", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
+    request<InviteUserResponse>(
+      "/admin/users/invite",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+      INVITE_USER_TIMEOUT_MS,
+    ),
 
   // --- push notifications -------------------------------------------------
   pushKey: (options?: GetRequestOptions) =>

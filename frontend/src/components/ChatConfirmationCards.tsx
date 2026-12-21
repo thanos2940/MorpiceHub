@@ -64,7 +64,7 @@ export interface Confirmation {
   escalation?: AdminReplyEscalationConfirmation;
   invite?: AdminInviteUserConfirmation;
   revert?: AdminRevertTimingConfirmation;
-  state: "pending" | "sending" | "resolved" | "cancelled";
+  state: "pending" | "sending" | "reconciling" | "resolved" | "cancelled";
   outcome?: string;
 }
 
@@ -174,12 +174,14 @@ export function ConfirmationCard({
   isBusy = false,
   onConfirm,
   onCancel,
+  onCheckStatus,
 }: {
   confirmation: Confirmation;
   username: string;
   isBusy?: boolean;
   onConfirm: (ratingKey?: string) => void;
   onCancel: () => void;
+  onCheckStatus?: () => void;
 }) {
   const { t, i18n } = useTranslation();
   const { discord_configured: discordConfigured } = useAppConfig();
@@ -222,6 +224,40 @@ export function ConfirmationCard({
     return (
       <div className="rounded-[18px] bg-fill px-4 py-3 text-subhead text-label-2">
         {confirmation.outcome || t("chat.confirm.cancelled")}
+      </div>
+    );
+  }
+
+  if (confirmation.state === "reconciling") {
+    return (
+      <div
+        role="status"
+        className="rounded-card bg-surface p-4 animate-fade-up sm:p-5"
+      >
+        <div className="flex items-start gap-3">
+          <span className="icon-tile tile-blue h-10 w-10 shrink-0 rounded-[11px]">
+            <Spinner className="h-[18px] w-[18px]" />
+          </span>
+          <div className="min-w-0 flex-1 pt-0.5">
+            <p className="text-body font-semibold text-label">
+              {t("chat.confirm.reconcilingTitle")}
+            </p>
+            <p className="mt-0.5 text-subhead text-label-2">
+              {confirmation.outcome || t("chat.confirm.reconcilingTimeout")}
+            </p>
+          </div>
+        </div>
+        {onCheckStatus && (
+          <div className="mt-3 flex justify-end">
+            <button
+              type="button"
+              onClick={onCheckStatus}
+              className="btn btn-gray"
+            >
+              {t("chat.confirm.checkStatus")}
+            </button>
+          </div>
+        )}
       </div>
     );
   }
