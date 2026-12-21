@@ -30,6 +30,7 @@ from app.integrations.base import (
     async_ttl_cache,
     sanitize_error_message,
 )
+from app.resilience import run_bounded_batch
 
 if TYPE_CHECKING:
     from sqlmodel import Session
@@ -374,25 +375,45 @@ class PulsarrClient(ServiceClient):
                     raise
                 log.debug("Pulsarr bulk quota endpoint unavailable (%s); falling back per user", exc)
 
-        sem = asyncio.Semaphore(_BULK_FALLBACK_CONCURRENCY)
+        reason = self.unavailable_reason()
+        if reason == "maintenance":
+            log.debug("Pulsarr quota fallback skipped (maintenance mode)")
+            raise ServiceMaintenanceError(self.name)
+        if reason == "circuit_breaker_open":
+            exc = self._breaker_open_error(self.breaker.retry_after())
+            log.debug("Pulsarr quota fallback skipped (circuit breaker open): %s", exc)
+            raise exc
 
         async def _fetch_one(uid: str) -> dict[str, Any]:
-            async with sem:
-                return await self.get_user_limit_summary(uid, include_watchlist=False)
+            return await self.get_user_limit_summary(uid, include_watchlist=False)
 
-        results = await asyncio.gather(
-            *(_fetch_one(uid) for uid in clean_ids),
-            return_exceptions=True,
+        outcome = await run_bounded_batch(
+            clean_ids,
+            _fetch_one,
+            concurrency=_BULK_FALLBACK_CONCURRENCY,
         )
         out: dict[str, dict[str, Any]] = {}
         first_error: Exception | None = None
-        for uid, res in zip(clean_ids, results, strict=True):
-            if isinstance(res, dict):
-                out[uid] = res
-            else:
-                if isinstance(res, Exception) and first_error is None:
-                    first_error = res
-                log.warning("Pulsarr quota fallback failed for user %s: %s", uid, res)
+        for entry in outcome.items:
+            if entry.ok and isinstance(entry.value, dict):
+                out[entry.item] = entry.value
+            elif not entry.skipped:
+                if isinstance(entry.error, Exception) and first_error is None:
+                    first_error = entry.error
+                log.warning(
+                    "Pulsarr quota fallback failed for user %s: %s",
+                    entry.item,
+                    entry.error if entry.error is not None else entry.value,
+                )
+        if outcome.aborted:
+            log.debug(
+                "Pulsarr quota fallback aborted after %d/%d user(s): %s",
+                len(out),
+                len(clean_ids),
+                outcome.aborted_by,
+            )
+            if first_error is None and isinstance(outcome.aborted_by, Exception):
+                first_error = outcome.aborted_by
         if not out:
             if first_error is not None:
                 raise first_error

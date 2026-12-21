@@ -1,9 +1,15 @@
-"""Shared in-memory outage-state tracking and bounded polling backoff helpers."""
+"""Shared in-memory outage-state tracking, bounded polling backoff, and fan-out batch helpers."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from typing import Any
+from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass, field
+from typing import Any, Generic, TypeVar
+
+T = TypeVar("T")
+R = TypeVar("R")
 
 
 class OutageTracker:
@@ -110,3 +116,115 @@ class AdaptiveBackoff:
     def reset(self) -> None:
         """Reset backoff immediately after recovery or maintenance skip."""
         self.consecutive_failures = 0
+
+
+def _default_abort_exceptions() -> tuple[type[BaseException], ...]:
+    """Lazily resolve default abort exceptions to avoid circular imports with integrations.base."""
+    from app.integrations.base import CircuitBreakerOpenError, ServiceMaintenanceError
+
+    return (CircuitBreakerOpenError, ServiceMaintenanceError)
+
+
+@dataclass(frozen=True, slots=True)
+class BatchItemOutcome(Generic[T, R]):
+    """Outcome for a single item processed by ``run_bounded_batch``."""
+
+    item: T
+    value: R | None = None
+    error: BaseException | None = None
+    skipped: bool = False
+
+    @property
+    def ok(self) -> bool:
+        return not self.skipped and self.error is None
+
+
+@dataclass(slots=True)
+class BatchOutcome(Generic[T, R]):
+    """Structured result of ``run_bounded_batch``."""
+
+    items: list[BatchItemOutcome[T, R]] = field(default_factory=list)
+    aborted_by: BaseException | None = None
+    skipped_count: int = 0
+
+    @property
+    def aborted(self) -> bool:
+        return self.aborted_by is not None
+
+    @property
+    def values(self) -> list[R]:
+        return [entry.value for entry in self.items if entry.ok]  # type: ignore[misc]
+
+    @property
+    def succeeded(self) -> list[BatchItemOutcome[T, R]]:
+        return [entry for entry in self.items if entry.ok]
+
+    @property
+    def errors(self) -> list[BatchItemOutcome[T, R]]:
+        """Non-abort per-item failures."""
+        return [entry for entry in self.items if not entry.skipped and entry.error is not None]
+
+    @property
+    def has_errors(self) -> bool:
+        return bool(self.errors)
+
+    @property
+    def clean(self) -> bool:
+        return not self.aborted and not self.has_errors
+
+
+async def run_bounded_batch(
+    items: Iterable[T],
+    worker: Callable[[T], Awaitable[R]],
+    *,
+    concurrency: int = 5,
+    abort_exceptions: tuple[type[BaseException], ...] | None = None,
+    abort_event: asyncio.Event | None = None,
+) -> BatchOutcome[T, R]:
+    """Run ``worker(item)`` concurrently with a semaphore limit and abort-on-unavailability.
+
+    As soon as any item raises an exception in ``abort_exceptions`` (by default
+    ``CircuitBreakerOpenError`` or ``ServiceMaintenanceError``), ``abort_event`` is set
+    so pending items are skipped without invoking ``worker``. Non-abort exceptions are
+    captured per item in ``BatchOutcome.errors`` so partial progress is preserved.
+    """
+    item_list = list(items)
+    if not item_list:
+        return BatchOutcome()
+
+    abort_types = (
+        _default_abort_exceptions()
+        if abort_exceptions is None
+        else tuple(abort_exceptions)
+    )
+    sem = asyncio.Semaphore(max(1, int(concurrency)))
+    stop = abort_event if abort_event is not None else asyncio.Event()
+    aborted_by: BaseException | None = None
+
+    async def _run_one(item: T) -> BatchItemOutcome[T, R]:
+        nonlocal aborted_by
+        if stop.is_set():
+            return BatchItemOutcome(item=item, skipped=True)
+        async with sem:
+            if stop.is_set():
+                return BatchItemOutcome(item=item, skipped=True)
+            try:
+                value = await worker(item)
+                return BatchItemOutcome(item=item, value=value)
+            except abort_types as exc:
+                if aborted_by is None:
+                    aborted_by = exc
+                stop.set()
+                return BatchItemOutcome(item=item, skipped=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                return BatchItemOutcome(item=item, error=exc)
+
+    outcomes = list(await asyncio.gather(*(_run_one(item) for item in item_list)))
+    skipped_count = sum(1 for entry in outcomes if entry.skipped)
+    return BatchOutcome(
+        items=outcomes,
+        aborted_by=aborted_by,
+        skipped_count=skipped_count,
+    )

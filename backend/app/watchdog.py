@@ -244,7 +244,8 @@ async def _probe_services() -> dict[str, bool]:
         if client.configured and not is_service_in_maintenance(name)
     }
     for name, url in _LOCAL_HTTP_SERVICES:
-        probes[name] = _ping_http(url)
+        if not is_service_in_maintenance(name):
+            probes[name] = _ping_http(url)
 
     names = list(probes.keys())
     results = await asyncio.gather(*(probes[n] for n in names), return_exceptions=True)
@@ -371,17 +372,49 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
             if need_radarr and usernames:
                 try:
                     radarr_tags_by_user = await radarr.get_user_tag_ids_map(usernames)
+                    state.outages.record_recovery(
+                        "stuck_downloads:radarr_tags",
+                        log,
+                        "Watchdog Radarr tag lookup recovered",
+                    )
                 except ServiceMaintenanceError:
                     log.debug("Watchdog Radarr tag lookup skipped (maintenance mode)")
+                except CircuitBreakerOpenError as exc:
+                    log.debug(
+                        "Watchdog Radarr tag lookup skipped (circuit breaker open): %s",
+                        exc,
+                    )
                 except Exception as exc:  # noqa: BLE001
-                    log.warning("Watchdog Radarr tag lookup failed: %s", exc)
+                    state.outages.record_failure(
+                        "stuck_downloads:radarr_tags",
+                        log,
+                        "Watchdog Radarr tag lookup failed: %s",
+                        exc,
+                        repeat_message="Watchdog Radarr tag lookup still failing: %s",
+                    )
             if need_sonarr and usernames:
                 try:
                     sonarr_tags_by_user = await sonarr.get_user_tag_ids_map(usernames)
+                    state.outages.record_recovery(
+                        "stuck_downloads:sonarr_tags",
+                        log,
+                        "Watchdog Sonarr tag lookup recovered",
+                    )
                 except ServiceMaintenanceError:
                     log.debug("Watchdog Sonarr tag lookup skipped (maintenance mode)")
+                except CircuitBreakerOpenError as exc:
+                    log.debug(
+                        "Watchdog Sonarr tag lookup skipped (circuit breaker open): %s",
+                        exc,
+                    )
                 except Exception as exc:  # noqa: BLE001
-                    log.warning("Watchdog Sonarr tag lookup failed: %s", exc)
+                    state.outages.record_failure(
+                        "stuck_downloads:sonarr_tags",
+                        log,
+                        "Watchdog Sonarr tag lookup failed: %s",
+                        exc,
+                        repeat_message="Watchdog Sonarr tag lookup still failing: %s",
+                    )
 
         active_user_stuck: set[str] = set()
         for u in eligible_users:
@@ -1150,13 +1183,24 @@ async def ensure_arr_searchable_tags_once(state: WatchdogState | None = None) ->
         key = f"arr_searchable_tags:{name}"
         try:
             updated = await client.ensure_library_searchable_tags()
-            tracker.record_recovery(
-                key,
-                log,
-                "Searchable tag sync recovered for %s",
-                name,
-            )
-            return name, updated
+            if getattr(updated, "had_errors", False):
+                tracker.record_failure(
+                    key,
+                    log,
+                    "Searchable tag sync partially failed for %s (%d item error(s)): %s",
+                    name,
+                    getattr(updated, "error_count", 1),
+                    getattr(updated, "first_error", "unknown error"),
+                    repeat_message="Searchable tag sync still partially failing for %s (%d item error(s)): %s",
+                )
+            else:
+                tracker.record_recovery(
+                    key,
+                    log,
+                    "Searchable tag sync recovered for %s",
+                    name,
+                )
+            return name, int(updated)
         except ServiceMaintenanceError:
             log.debug("Searchable tag sync skipped for %s (maintenance mode)", name)
             return name, 0

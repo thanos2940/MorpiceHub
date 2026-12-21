@@ -746,6 +746,24 @@ class ServiceClient:
     def configured(self) -> bool:
         return bool(self.base_url)
 
+    def unavailable_reason(self) -> str | None:
+        """Return why this client cannot accept batch work, or None if available.
+
+        Checks configuration first so unconfigured clients do not trigger a lazy
+        maintenance-state DB lookup, then maintenance mode, then open breaker.
+        """
+        if not self.configured:
+            return "not_configured"
+        if is_service_in_maintenance(self.name):
+            return "maintenance"
+        if self.breaker.is_open:
+            return "circuit_breaker_open"
+        return None
+
+    def is_available(self) -> bool:
+        """Return True when configured, not in maintenance, and circuit breaker is not open."""
+        return self.unavailable_reason() is None
+
     def _headers(self) -> dict[str, str]:
         return {"Accept": "application/json"}
 
