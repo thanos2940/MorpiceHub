@@ -49,7 +49,7 @@ from app.integrations.base import (
 from app.integrations.omnisub import OmnisubError, omnisub
 from app.integrations.plex import plex
 from app.models import Role, SubtitleRequest, User, ensure_utc, utcnow
-from app.resilience import AdaptiveBackoff, OutageTracker
+from app.resilience import AdaptiveBackoff, OutageTracker, run_bounded_batch
 
 log = logging.getLogger(__name__)
 
@@ -329,12 +329,28 @@ def _normalise(value: str | None) -> str:
     return re.sub(r"[^\w]+", " ", text).strip()
 
 
-async def _plex_key(item: dict) -> str | None:
+async def _plex_key(item: dict, *, propagate_unavailable: bool = False) -> str | None:
     """The local Plex rating key for a movie or show, best effort."""
-    if not plex.configured or not item.get("title"):
+    if not item.get("title"):
+        return None
+    reason = plex.unavailable_reason()
+    if reason == "not_configured":
+        return None
+    if reason == "maintenance":
+        if propagate_unavailable:
+            raise ServiceMaintenanceError(plex.name)
+        return None
+    if reason == "circuit_breaker_open":
+        if propagate_unavailable:
+            raise CircuitBreakerOpenError(plex.name, plex.breaker.retry_after())
         return None
     try:
         hits = await plex.search(item["title"])
+    except (ServiceMaintenanceError, CircuitBreakerOpenError) as exc:
+        if propagate_unavailable:
+            raise
+        log.debug("Plex lookup for %s skipped: %s", item.get("title"), exc)
+        return None
     except IntegrationError as exc:
         log.info("Plex lookup for %s failed: %s", item.get("title"), exc)
         return None
@@ -921,10 +937,18 @@ async def _refresh_plex_many(
     session: Session | None,
     pending: list[tuple[SubtitleRequest, list[dict]]],
 ) -> None:
-    if not plex.configured or not pending:
+    if not pending:
         return
-
-    plex_sem = asyncio.Semaphore(_PLEX_REFRESH_CONCURRENCY)
+    reason = plex.unavailable_reason()
+    if reason is not None:
+        if reason == "maintenance":
+            log.debug("Plex refresh skipped (maintenance mode)")
+        elif reason == "circuit_breaker_open":
+            log.debug(
+                "Plex refresh skipped (circuit breaker open, retry in %ds)",
+                plex.breaker.retry_after(),
+            )
+        return
 
     missing_key_rows: list[tuple[SubtitleRequest, dict]] = [
         (row, {"title": row.title, "year": row.year, "media_type": row.media_type})
@@ -932,17 +956,18 @@ async def _refresh_plex_many(
         if not row.plex_rating_key
     ]
     if missing_key_rows:
-        async def _lookup_key(item_info: dict) -> str | None:
-            async with plex_sem:
-                return await _plex_key(item_info)
+        async def _lookup_key(entry: tuple[SubtitleRequest, dict]) -> str | None:
+            return await _plex_key(entry[1], propagate_unavailable=True)
 
-        found_keys = await asyncio.gather(
-            *(_lookup_key(info) for _, info in missing_key_rows),
+        key_outcome = await run_bounded_batch(
+            missing_key_rows,
+            _lookup_key,
+            concurrency=_PLEX_REFRESH_CONCURRENCY,
         )
         updates: list[tuple[SubtitleRequest, str]] = [
-            (row, found_key)
-            for (row, _), found_key in zip(missing_key_rows, found_keys, strict=True)
-            if found_key
+            (entry.item[0], entry.value)
+            for entry in key_outcome.succeeded
+            if entry.value
         ]
         if updates:
             update_ids = [r.id for r, _ in updates if r.id is not None]
@@ -963,6 +988,9 @@ async def _refresh_plex_many(
                         updated_keys = True
                 if updated_keys:
                     db.commit()
+        if key_outcome.aborted:
+            log.debug("Plex refresh skipped during key lookup: %s", key_outcome.aborted_by)
+            return
 
     # Extract pure values before concurrent Plex I/O so Session is never touched concurrently.
     targets: list[tuple[int | None, str, str, list[dict]]] = [
@@ -973,57 +1001,82 @@ async def _refresh_plex_many(
     if not targets:
         return
 
-    async def _resolve_row_keys(
-        row_id: int | None,
-        rating_key: str,
-        media_type: str,
-        episodes: list[dict],
-    ) -> list[str]:
-        try:
-            if media_type != "show":
-                return [rating_key]
-            by_season: dict[int, list[int]] = {}
-            for e in episodes:
-                if e.get("season") is not None and e.get("episode") is not None:
-                    by_season.setdefault(e["season"], []).append(e["episode"])
-            if not by_season:
-                return [rating_key]
-            season_results = await asyncio.gather(
-                *(plex.episode_keys(rating_key, number, wanted) for number, wanted in by_season.items()),
-            )
-            episode_keys = [k for batch in season_results for k in batch]
-            return episode_keys or [rating_key]
-        except IntegrationError as exc:
-            # The subtitle is on disk regardless; Plex's next scheduled scan finds it.
-            log.warning("Plex refresh after subtitle request %s failed: %s", row_id, exc)
-            return []
+    resolve_abort = asyncio.Event()
 
-    resolved_batches = await asyncio.gather(
-        *(_resolve_row_keys(row_id, rk, mtype, eps) for row_id, rk, mtype, eps in targets),
+    async def _resolve_row_keys(
+        target: tuple[int | None, str, str, list[dict]],
+    ) -> list[str]:
+        _row_id, rating_key, media_type, episodes = target
+        if media_type != "show":
+            return [rating_key]
+        by_season: dict[int, list[int]] = {}
+        for e in episodes:
+            if e.get("season") is not None and e.get("episode") is not None:
+                by_season.setdefault(e["season"], []).append(e["episode"])
+        if not by_season:
+            return [rating_key]
+        season_outcome = await run_bounded_batch(
+            by_season.items(),
+            lambda pair: plex.episode_keys(rating_key, pair[0], pair[1]),
+            concurrency=_PLEX_REFRESH_CONCURRENCY,
+            abort_event=resolve_abort,
+        )
+        if season_outcome.aborted and season_outcome.aborted_by is not None:
+            raise season_outcome.aborted_by
+        if season_outcome.has_errors and season_outcome.errors[0].error is not None:
+            raise season_outcome.errors[0].error
+        episode_keys = [k for batch in season_outcome.values for k in batch]
+        return episode_keys or [rating_key]
+
+    resolve_outcome = await run_bounded_batch(
+        targets,
+        _resolve_row_keys,
+        concurrency=_PLEX_REFRESH_CONCURRENCY,
+        abort_event=resolve_abort,
     )
-    unique_keys = list(dict.fromkeys(k for batch in resolved_batches for k in batch))
+    for entry in resolve_outcome.errors:
+        if isinstance(entry.error, IntegrationError):
+            # The subtitle is on disk regardless; Plex's next scheduled scan finds it.
+            log.warning(
+                "Plex refresh after subtitle request %s failed: %s",
+                entry.item[0],
+                entry.error,
+            )
+        elif entry.error is not None:
+            raise entry.error
+    if resolve_outcome.aborted:
+        log.debug("Plex refresh skipped while resolving episode keys: %s", resolve_outcome.aborted_by)
+        return
+
+    unique_keys = list(dict.fromkeys(k for batch in resolve_outcome.values for k in batch))
     if not unique_keys:
         return
 
-    async def _refresh_one(key: str) -> None:
-        async with plex_sem:
-            await plex.refresh_item(key)
-
-    refresh_results = await asyncio.gather(
-        *(_refresh_one(key) for key in unique_keys),
-        return_exceptions=True,
+    refresh_outcome = await run_bounded_batch(
+        unique_keys,
+        plex.refresh_item,
+        concurrency=_PLEX_REFRESH_CONCURRENCY,
     )
-    refreshed_count = 0
     row_ids = [row_id for row_id, _, _, _ in targets]
-    for key, res in zip(unique_keys, refresh_results, strict=True):
-        if isinstance(res, IntegrationError):
-            log.warning("Plex refresh for item %s (subtitle requests %s) failed: %s", key, row_ids, res)
-        elif isinstance(res, BaseException):
-            raise res
-        else:
-            refreshed_count += 1
+    for entry in refresh_outcome.errors:
+        if isinstance(entry.error, IntegrationError):
+            log.warning(
+                "Plex refresh for item %s (subtitle requests %s) failed: %s",
+                entry.item,
+                row_ids,
+                entry.error,
+            )
+        elif entry.error is not None:
+            raise entry.error
+    refreshed_count = len(refresh_outcome.succeeded)
     if refreshed_count:
         log.info("Refreshed %d Plex item(s) for subtitle request(s) %s", refreshed_count, row_ids)
+    if refresh_outcome.aborted:
+        log.debug(
+            "Plex refresh aborted for subtitle request(s) %s: %s",
+            row_ids,
+            refresh_outcome.aborted_by,
+        )
 
 
 async def _refresh_plex(session: Session | None, row: SubtitleRequest, episodes: list[dict]) -> None:
@@ -1165,17 +1218,40 @@ async def shift_timing(item: dict, season: int | None, episode: int | None, offs
         query.update({"season": season, "episodes": [episode]})
     result = await omnisub.shift(query)
 
-    if plex.configured:
-        try:
-            key = await _plex_key(item)
-            if key and item.get("media_type") == "show":
-                keys = await plex.episode_keys(key, season, [episode])
-            else:
-                keys = [key] if key else []
-            for k in keys:
-                await plex.refresh_item(k)
-        except IntegrationError as exc:
-            log.warning("Plex refresh after timing fix failed: %s", exc)
+    reason = plex.unavailable_reason()
+    if reason is not None:
+        if reason == "maintenance":
+            log.debug("Plex refresh after timing fix skipped (maintenance mode)")
+        elif reason == "circuit_breaker_open":
+            log.debug(
+                "Plex refresh after timing fix skipped (circuit breaker open, retry in %ds)",
+                plex.breaker.retry_after(),
+            )
+        return result
+
+    try:
+        key = await _plex_key(item, propagate_unavailable=True)
+        if key and item.get("media_type") == "show":
+            keys = await plex.episode_keys(key, season, [episode])
+        else:
+            keys = [key] if key else []
+        if keys:
+            outcome = await run_bounded_batch(
+                keys,
+                plex.refresh_item,
+                concurrency=_PLEX_REFRESH_CONCURRENCY,
+            )
+            for entry in outcome.errors:
+                if isinstance(entry.error, IntegrationError):
+                    log.warning("Plex refresh after timing fix failed: %s", entry.error)
+                elif entry.error is not None:
+                    raise entry.error
+            if outcome.aborted:
+                log.debug("Plex refresh after timing fix skipped: %s", outcome.aborted_by)
+    except (ServiceMaintenanceError, CircuitBreakerOpenError) as exc:
+        log.debug("Plex refresh after timing fix skipped: %s", exc)
+    except IntegrationError as exc:
+        log.warning("Plex refresh after timing fix failed: %s", exc)
     return result
 
 
