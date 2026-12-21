@@ -42,10 +42,6 @@ def get_current_user(request: Request) -> User:
     return user
 
 
-# Backwards-compatible alias: get_current_user already returns a detached snapshot.
-get_current_user_detached = get_current_user
-
-
 def get_optional_user(request: Request) -> User | None:
     """For endpoints that work signed-out, such as the guides index."""
     user_id = read_session(request.cookies.get(COOKIE_NAME))
