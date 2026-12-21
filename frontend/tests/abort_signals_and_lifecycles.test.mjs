@@ -1038,8 +1038,8 @@ describe("Search, subtitle lookup, closeSelection, and page polling abort lifecy
 
     // Requests.tsx
     assert.ok(requestsSrc.includes("isAbortError"), "Requests.tsx must import/use isAbortError");
-    assert.match(requestsSrc, /api\.searchMedia\([\s\S]*?controller\.signal/, "Requests.tsx must pass controller.signal to api.searchMedia");
-    assert.match(requestsSrc, /window\.clearTimeout\(timer\);\s*controller\.abort\(\);/, "Requests.tsx search cleanup must abort controller");
+    assert.match(requestsSrc, /api\s*\.searchMedia\([\s\S]*?controller\.signal/, "Requests.tsx must pass controller.signal to api.searchMedia");
+    assert.match(requestsSrc, /return \(\) => \{\s*controller\.abort\(\);\s*\};/, "Requests.tsx search cleanup must abort controller");
     assert.match(
       requestsSrc,
       /fetchRequestsWindow\([\s\S]*?\{\s*signal,\s*revalidate:\s*"await"\s*\}[\s\S]*?api\.myRequests\(opts\)/,

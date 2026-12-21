@@ -1,4 +1,14 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  forwardRef,
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
@@ -529,33 +539,38 @@ export default function RequestsPage() {
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
   const [searchParams, setSearchParams] = useSearchParams();
 
-  const cachedRequests = peekApiCache<{
-    requests: UserRequestItem[];
-    quota?: UserQuotaSummary | null;
-    has_more?: boolean;
-  }>("/requests/me");
-  const cachedLeaving = peekApiCache<{ configured: boolean; items: LeavingSoonItem[] }>(
-    "/requests/leaving-soon",
-  );
-  const cachedSubtitles = peekApiCache<{
-    configured: boolean;
-    language: string;
-    requests: SubtitleRequestItem[];
-  }>("/subtitles/me");
+  const [initialCache] = useState(() => ({
+    requests: peekApiCache<{
+      requests: UserRequestItem[];
+      quota?: UserQuotaSummary | null;
+      degraded?: Record<string, string>;
+      has_more?: boolean;
+    }>("/requests/me"),
+    leaving: peekApiCache<{
+      configured: boolean;
+      items: LeavingSoonItem[];
+      degraded?: Record<string, string>;
+    }>("/requests/leaving-soon"),
+    subtitles: peekApiCache<{
+      configured: boolean;
+      language: string;
+      requests: SubtitleRequestItem[];
+    }>("/subtitles/me"),
+  }));
 
   const [requests, setRequests] = useState<UserRequestItem[]>(
-    () => cachedRequests?.requests ?? [],
+    () => initialCache.requests?.requests ?? [],
   );
   const [quota, setQuota] = useState<UserQuotaSummary | null>(
-    () => cachedRequests?.quota ?? null,
+    () => initialCache.requests?.quota ?? null,
   );
-  const [hasMore, setHasMore] = useState<boolean>(() => Boolean(cachedRequests?.has_more));
+  const [hasMore, setHasMore] = useState<boolean>(() => Boolean(initialCache.requests?.has_more));
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState(false);
   const loadedLimitRef = useRef<number>(REQUESTS_PAGE_SIZE);
   const retainedOlderRequestsRef = useRef<UserRequestItem[]>([]);
   const requestsSeqRef = useRef<number>(0);
-  const [loading, setLoading] = useState(() => !cachedRequests);
+  const [loading, setLoading] = useState(() => !initialCache.requests);
   const [refreshing, setRefreshing] = useState(false);
   const [activeTab, setActiveTab] = useState<TabKey>(() => {
     const param = searchParams.get("tab");
@@ -564,12 +579,12 @@ export default function RequestsPage() {
 
   // Leaving Soon (Maintainerr) state
   const [leavingConfigured, setLeavingConfigured] = useState(() =>
-    Boolean(cachedLeaving?.configured),
+    Boolean(initialCache.leaving?.configured),
   );
   const [leavingItems, setLeavingItems] = useState<LeavingSoonItem[]>(
-    () => cachedLeaving?.items ?? [],
+    () => initialCache.leaving?.items ?? [],
   );
-  const [leavingLoading, setLeavingLoading] = useState(() => !cachedLeaving);
+  const [leavingLoading, setLeavingLoading] = useState(() => !initialCache.leaving);
   const [rescuingIds, setRescuingIds] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
@@ -586,8 +601,9 @@ export default function RequestsPage() {
     }
   };
 
-  // Search state
-  const [query, setQuery] = useState("");
+  // Search state (live input text & 350 ms debounce are isolated inside RequestsSearchInput)
+  const [hasQuery, setHasQuery] = useState(false);
+  const [committedQuery, setCommittedQuery] = useState("");
   const [searchType, setSearchType] = useState<MediaTypeFilter>("all");
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState(false);
@@ -653,21 +669,21 @@ export default function RequestsPage() {
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [requestsDegraded, setRequestsDegraded] = useState<Record<string, string>>(
-    () => (cachedRequests as { degraded?: Record<string, string> } | undefined)?.degraded ?? {},
+    () => initialCache.requests?.degraded ?? {},
   );
   const [leavingDegraded, setLeavingDegraded] = useState<Record<string, string>>(
-    () => (cachedLeaving as { degraded?: Record<string, string> } | undefined)?.degraded ?? {},
+    () => initialCache.leaving?.degraded ?? {},
   );
 
   // Subtitles badge state
   const [subtitlesConfigured, setSubtitlesConfigured] = useState(
-    () => cachedSubtitles?.configured ?? true,
+    () => initialCache.subtitles?.configured ?? true,
   );
   const [mySubtitles, setMySubtitles] = useState<SubtitleRequestItem[]>(
-    () => cachedSubtitles?.requests ?? [],
+    () => initialCache.subtitles?.requests ?? [],
   );
 
-  const lastRequestsPayloadRef = useRef<unknown>(cachedRequests ?? null);
+  const lastRequestsPayloadRef = useRef<unknown>(initialCache.requests ?? null);
 
   useEffect(() => {
     const unsubReq = subscribeApiCache<{
@@ -719,7 +735,7 @@ export default function RequestsPage() {
     };
   }, []);
 
-  const searchInputRef = useRef<HTMLInputElement>(null);
+  const searchInputRef = useRef<RequestsSearchInputHandle>(null);
   // Only the newest search may write results. Without this a slower earlier
   // response could land last and replace the results for the query the user
   // is actually looking at.
@@ -856,45 +872,48 @@ export default function RequestsPage() {
     }
   };
 
-  const handleRescue = async (item: LeavingSoonItem) => {
-    const key = `${item.collection_id}:${item.media_server_id}`;
-    setRescuingIds((prev) => ({ ...prev, [key]: true }));
-    setToast(null);
-    try {
-      await api.rescueLeavingSoon({
-        media_server_id: item.media_server_id,
-        collection_id: item.collection_id,
-        title: item.title,
-      });
-      setLeavingItems((prev) =>
-        prev.filter(
-          (x) =>
-            !(x.collection_id === item.collection_id && x.media_server_id === item.media_server_id),
-        ),
-      );
-      setToast({
-        id: `rescue-${Date.now()}-${item.media_server_id}`,
-        type: "success",
-        title: t("requests.rescuedTitle"),
-        message: t("requests.rescuedToast", { title: item.title }),
-      });
-    } catch (err: unknown) {
-      const { message, diagnostic } = resolveRequestMutationError(
-        err,
-        t,
-        t("requests.rescueFailedToast"),
-      );
-      setToast({
-        id: `rescue-err-${Date.now()}-${item.media_server_id}`,
-        type: "error",
-        title: t("common.error"),
-        message,
-        diagnostic,
-      });
-    } finally {
-      setRescuingIds((prev) => ({ ...prev, [key]: false }));
-    }
-  };
+  const handleRescue = useCallback(
+    async (item: LeavingSoonItem) => {
+      const key = `${item.collection_id}:${item.media_server_id}`;
+      setRescuingIds((prev) => ({ ...prev, [key]: true }));
+      setToast(null);
+      try {
+        await api.rescueLeavingSoon({
+          media_server_id: item.media_server_id,
+          collection_id: item.collection_id,
+          title: item.title,
+        });
+        setLeavingItems((prev) =>
+          prev.filter(
+            (x) =>
+              !(x.collection_id === item.collection_id && x.media_server_id === item.media_server_id),
+          ),
+        );
+        setToast({
+          id: `rescue-${Date.now()}-${item.media_server_id}`,
+          type: "success",
+          title: t("requests.rescuedTitle"),
+          message: t("requests.rescuedToast", { title: item.title }),
+        });
+      } catch (err: unknown) {
+        const { message, diagnostic } = resolveRequestMutationError(
+          err,
+          t,
+          t("requests.rescueFailedToast"),
+        );
+        setToast({
+          id: `rescue-err-${Date.now()}-${item.media_server_id}`,
+          type: "error",
+          title: t("common.error"),
+          message,
+          diagnostic,
+        });
+      } finally {
+        setRescuingIds((prev) => ({ ...prev, [key]: false }));
+      }
+    },
+    [t],
+  );
 
   // A page full of settled requests changes about as often as the library
   // does; one with a live download changes every few seconds.
@@ -914,9 +933,28 @@ export default function RequestsPage() {
     void fetchLeavingSoon();
   }, [fetchMySubtitles, fetchLeavingSoon]);
 
-  // Debounced search on Discover
+  const handleHasQueryChange = useCallback((nextHasQuery: boolean) => {
+    setHasQuery(nextHasQuery);
+  }, []);
+
+  const handleCommitQuery = useCallback((nextQuery: string) => {
+    setCommittedQuery(nextQuery);
+  }, []);
+
+  const handleClearSearch = useCallback(() => {
+    searchInputRef.current?.clear();
+    searchSeqRef.current++;
+    setHasQuery(false);
+    setCommittedQuery("");
+    setCandidates([]);
+    setHasSearched(false);
+    setSearchError(false);
+    setSearching(false);
+  }, []);
+
+  // Discover search (debounced 350 ms in RequestsSearchInput).
   useEffect(() => {
-    const trimmed = query.trim();
+    const trimmed = committedQuery.trim();
     if (!trimmed) {
       searchSeqRef.current++;
       setCandidates([]);
@@ -927,37 +965,37 @@ export default function RequestsPage() {
     }
 
     const controller = new AbortController();
-    const timer = window.setTimeout(async () => {
-      const seq = ++searchSeqRef.current;
-      setSearching(true);
-      setSearchError(false);
-      try {
-        const res = await api.searchMedia(
-          trimmed,
-          searchType === "all" ? undefined : searchType,
-          controller.signal,
-        );
+    const seq = ++searchSeqRef.current;
+    setSearching(true);
+    setSearchError(false);
+    void api
+      .searchMedia(
+        trimmed,
+        searchType === "all" ? undefined : searchType,
+        controller.signal,
+      )
+      .then((res) => {
         if (seq !== searchSeqRef.current || controller.signal.aborted) return; // a newer search has started
         const searchDegraded = Boolean(res.degraded && Object.keys(res.degraded).length > 0);
         setCandidates(res.candidates);
         setSearchError(searchDegraded);
         setHasSearched(true);
-      } catch (err) {
+      })
+      .catch((err) => {
         if (isAbortError(err) || seq !== searchSeqRef.current) return;
         console.warn("Discover search error:", err);
         setCandidates([]);
         setSearchError(true);
         setHasSearched(true);
-      } finally {
+      })
+      .finally(() => {
         if (seq === searchSeqRef.current && !controller.signal.aborted) setSearching(false);
-      }
-    }, 350);
+      });
 
     return () => {
-      window.clearTimeout(timer);
       controller.abort();
     };
-  }, [query, searchType, searchNonce]);
+  }, [committedQuery, searchType, searchNonce]);
 
   const resolveApiMessage = useCallback(
     (
@@ -1131,78 +1169,81 @@ export default function RequestsPage() {
     [t, resolveApiMessage, startKickstartCooldown, activatePostKickstartFastPoll, fetchMyRequests],
   );
 
-  const handleCreateRequest = async (candidate: RequestSearchCandidate) => {
-    setRequestingKeys((prev) => ({ ...prev, [candidate.rating_key]: true }));
-    setToast(null);
-    try {
-      const res = await api.createRequest({
-        rating_key: candidate.rating_key,
-        title: candidate.title,
-        media_type: candidate.media_type,
-        year: candidate.year,
-        thumb: candidate.thumb,
-      });
-      if (res.quota) {
-        setQuota(res.quota);
-      }
-      setRequestedKeys((prev) => ({
-        ...prev,
-        [candidate.rating_key]: {
+  const handleCreateRequest = useCallback(
+    async (candidate: RequestSearchCandidate) => {
+      setRequestingKeys((prev) => ({ ...prev, [candidate.rating_key]: true }));
+      setToast(null);
+      try {
+        const res = await api.createRequest({
+          rating_key: candidate.rating_key,
           title: candidate.title,
           media_type: candidate.media_type,
-          year: candidate.year ?? null,
-        },
-      }));
-      if (res.quota_exceeded || res.reason_code === "quota_exceeded") {
-        setToast({
-          id: `${Date.now()}-${candidate.rating_key}`,
-          type: "warning",
-          title: t("requests.requestQuotaTitle"),
-          message: resolveApiMessage(
-            res.message_key,
-            "requests.reasons.quota_exceeded",
-            t("requests.reasons.quota_exceeded"),
-            res.message,
-          ),
+          year: candidate.year,
+          thumb: candidate.thumb,
         });
-      } else {
-        const fallbackKey =
-          res.reason_code === "already_available"
-            ? "requests.reasons.already_available"
-            : "requests.requestSuccess";
-        const successMsg = resolveApiMessage(
-          res.message_key,
-          fallbackKey,
-          t("requests.requestSuccess"),
-          res.message,
+        if (res.quota) {
+          setQuota(res.quota);
+        }
+        setRequestedKeys((prev) => ({
+          ...prev,
+          [candidate.rating_key]: {
+            title: candidate.title,
+            media_type: candidate.media_type,
+            year: candidate.year ?? null,
+          },
+        }));
+        if (res.quota_exceeded || res.reason_code === "quota_exceeded") {
+          setToast({
+            id: `${Date.now()}-${candidate.rating_key}`,
+            type: "warning",
+            title: t("requests.requestQuotaTitle"),
+            message: resolveApiMessage(
+              res.message_key,
+              "requests.reasons.quota_exceeded",
+              t("requests.reasons.quota_exceeded"),
+              res.message,
+            ),
+          });
+        } else {
+          const fallbackKey =
+            res.reason_code === "already_available"
+              ? "requests.reasons.already_available"
+              : "requests.requestSuccess";
+          const successMsg = resolveApiMessage(
+            res.message_key,
+            fallbackKey,
+            t("requests.requestSuccess"),
+            res.message,
+          );
+          setToast({
+            id: `${Date.now()}-${candidate.rating_key}`,
+            type: "success",
+            title: t("requests.requestCreatedTitle"),
+            message: successMsg,
+            badge: t("requests.watchlistBadge"),
+          });
+        }
+        void fetchMyRequests();
+      } catch (err: unknown) {
+        console.error("Create request failed:", err);
+        const { message, diagnostic } = resolveRequestMutationError(
+          err,
+          t,
+          t("requests.failedToRequest"),
         );
         setToast({
           id: `${Date.now()}-${candidate.rating_key}`,
-          type: "success",
-          title: t("requests.requestCreatedTitle"),
-          message: successMsg,
-          badge: t("requests.watchlistBadge"),
+          type: "error",
+          title: t("requests.requestFailedTitle"),
+          message,
+          diagnostic,
         });
+      } finally {
+        setRequestingKeys((prev) => ({ ...prev, [candidate.rating_key]: false }));
       }
-      void fetchMyRequests();
-    } catch (err: unknown) {
-      console.error("Create request failed:", err);
-      const { message, diagnostic } = resolveRequestMutationError(
-        err,
-        t,
-        t("requests.failedToRequest"),
-      );
-      setToast({
-        id: `${Date.now()}-${candidate.rating_key}`,
-        type: "error",
-        title: t("requests.requestFailedTitle"),
-        message,
-        diagnostic,
-      });
-    } finally {
-      setRequestingKeys((prev) => ({ ...prev, [candidate.rating_key]: false }));
-    }
-  };
+    },
+    [t, resolveApiMessage, fetchMyRequests],
+  );
 
   const handleConfirmCancel = async () => {
     if (!itemToCancel) return;
@@ -1476,6 +1517,11 @@ export default function RequestsPage() {
     [visibleRequests],
   );
 
+  const candidateStatuses = useMemo(
+    () => candidates.map((c) => matchDiscoverCandidateStatus(c, discoverStatusIndex)),
+    [candidates, discoverStatusIndex],
+  );
+
   // Single-pass status counts and stuck list over `visibleRequests`
   const { countDownloading, countQueued, countCompleted, stuckRequests } = useMemo(() => {
     let downloading = 0;
@@ -1511,37 +1557,58 @@ export default function RequestsPage() {
 
   // A stuck request is the one thing on this page nobody can resolve by
   // waiting, so it gets its own tab and a summary the owner can act on.
-  const stuckSummary =
-    stuckRequests.length === 0
-      ? ""
-      : t("requests.stuckSummary", {
-          titles: stuckRequests.map((r) => r.title).join(", "),
-        });
+  const stuckSummary = useMemo(
+    () =>
+      stuckRequests.length === 0
+        ? ""
+        : t("requests.stuckSummary", {
+            titles: stuckRequests.map((r) => r.title).join(", "),
+          }),
+    [stuckRequests, t],
+  );
 
   const hasRequestsDegraded = Object.keys(requestsDegraded).length > 0;
   const hasLeavingDegraded = Object.keys(leavingDegraded).length > 0;
-  const requestsDegradedServices = formatDegradedServices(requestsDegraded, isAdmin, t);
+  const requestsDegradedServices = useMemo(
+    () => formatDegradedServices(requestsDegraded, isAdmin, t),
+    [requestsDegraded, isAdmin, t],
+  );
 
-  const tabs: { key: TabKey; label: string; count: number; live?: boolean }[] = [
-    { key: "all", label: t("requests.tabs.all"), count: visibleRequests.length },
-    {
-      key: "downloading",
-      label: t("requests.tabs.downloading"),
-      count: countDownloading,
-      live: countDownloading > 0,
-    },
-    { key: "queued", label: t("requests.tabs.queued"), count: countQueued },
-    { key: "watchlist", label: t("requests.tabs.watchlist"), count: watchlistHeldItems.length },
-    { key: "completed", label: t("requests.tabs.completed"), count: countCompleted },
-    ...(stuckRequests.length > 0
-      ? [{ key: "stuck" as const, label: t("requests.tabs.stuck"), count: stuckRequests.length }]
-      : []),
-    ...(leavingConfigured && (leavingItems.length > 0 || hasLeavingDegraded || activeTab === "leaving")
-      ? [{ key: "leaving" as const, label: t("requests.tabs.leaving"), count: leavingItems.length }]
-      : []),
-  ];
+  const tabs = useMemo<{ key: TabKey; label: string; count: number; live?: boolean }[]>(
+    () => [
+      { key: "all", label: t("requests.tabs.all"), count: visibleRequests.length },
+      {
+        key: "downloading",
+        label: t("requests.tabs.downloading"),
+        count: countDownloading,
+        live: countDownloading > 0,
+      },
+      { key: "queued", label: t("requests.tabs.queued"), count: countQueued },
+      { key: "watchlist", label: t("requests.tabs.watchlist"), count: watchlistHeldItems.length },
+      { key: "completed", label: t("requests.tabs.completed"), count: countCompleted },
+      ...(stuckRequests.length > 0
+        ? [{ key: "stuck" as const, label: t("requests.tabs.stuck"), count: stuckRequests.length }]
+        : []),
+      ...(leavingConfigured && (leavingItems.length > 0 || hasLeavingDegraded || activeTab === "leaving")
+        ? [{ key: "leaving" as const, label: t("requests.tabs.leaving"), count: leavingItems.length }]
+        : []),
+    ],
+    [
+      t,
+      visibleRequests.length,
+      countDownloading,
+      countQueued,
+      watchlistHeldItems.length,
+      countCompleted,
+      stuckRequests.length,
+      leavingConfigured,
+      leavingItems.length,
+      hasLeavingDegraded,
+      activeTab,
+    ],
+  );
 
-  const searchActive = query.trim().length > 0;
+  const searchActive = hasQuery;
   const canLoadOlderInTab = hasMore && activeTab !== "watchlist" && activeTab !== "leaving";
 
   // An empty account has nothing to filter; the pills would only be noise.
@@ -1615,43 +1682,17 @@ export default function RequestsPage() {
           </BarButton>
         }
       >
-        <div className="relative mt-3 flex items-center">
-          <SearchIcon className="pointer-events-none absolute left-3.5 h-5 w-5 text-label-3" />
-          <input
-            ref={searchInputRef}
-            type="text"
-            inputMode="search"
-            enterKeyHint="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder={t("requests.searchPlaceholder")}
-            aria-label={t("requests.searchPlaceholder")}
-            className="search-field"
-          />
-          {searching ? (
-            <Spinner className="absolute right-3.5 h-5 w-5 text-label-3" />
-          ) : query ? (
-            <button
-              type="button"
-              onClick={() => {
-                setQuery("");
-                setCandidates([]);
-                setHasSearched(false);
-                setSearchError(false);
-              }}
-              className="absolute right-0 flex h-11 w-11 items-center justify-center"
-              aria-label={t("requests.clearSearch")}
-            >
-              <span className="flex h-5 w-5 items-center justify-center rounded-full bg-label-3 text-canvas">
-                <XIcon className="h-3 w-3 [stroke-width:3]" />
-              </span>
-            </button>
-          ) : null}
-        </div>
+        <RequestsSearchInput
+          ref={searchInputRef}
+          searching={searching}
+          onHasQueryChange={handleHasQueryChange}
+          onCommitQuery={handleCommitQuery}
+          onClear={handleClearSearch}
+        />
       </NavBar>
 
       <div className="mx-auto w-full max-w-3xl px-5 sm:px-6 lg:px-8">
-        {searchActive ? (
+        {searchActive && (
           /* Search results replace the list while a query is typed, as in any
              iOS search: two stacked lists competed for the same attention. */
           <section className="animate-fade-in">
@@ -1684,85 +1725,18 @@ export default function RequestsPage() {
 
             {candidates.length > 0 ? (
               <ul className="group-list">
-                {candidates.map((c) => {
-                  const isRequesting = Boolean(requestingKeys[c.rating_key]);
-                  const existingStatus = matchDiscoverCandidateStatus(c, discoverStatusIndex);
-                  const isSessionRequested =
-                    Boolean(requestedKeys[c.rating_key]) && !hiddenWatchlistKeys.has(c.rating_key);
-                  const isRequested = Boolean(existingStatus || isSessionRequested);
-                  const statusToneClass =
-                    existingStatus === "completed"
-                      ? "bg-positive/[0.14] text-positive"
-                      : existingStatus === "downloading"
-                        ? "bg-accent/[0.15] text-accent-text"
-                        : existingStatus === "queued"
-                          ? "bg-fill-2 text-label-2"
-                          : existingStatus === "stuck"
-                            ? "bg-warning/[0.14] text-warning"
-                            : isSessionRequested
-                              ? "bg-positive/[0.14] text-positive"
-                              : "btn-tinted";
-                  return (
-                    <li key={c.rating_key} className="row gap-3.5 py-3">
-                      <Poster src={c.thumb} alt={c.title} className="h-[72px] w-12 rounded-lg" />
-                      <div className="min-w-0 flex-1">
-                        <p className="line-clamp-2 text-body font-medium text-label" title={c.title}>
-                          {c.title}
-                        </p>
-                        <p className="text-subhead text-label-2">
-                          {[c.year, c.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show")]
-                            .filter(Boolean)
-                            .join(" · ")}
-                        </p>
-                        {c.summary && (
-                          <p className="mt-0.5 line-clamp-1 text-footnote text-label-3">
-                            {c.summary}
-                          </p>
-                        )}
-                      </div>
-                      <button
-                        type="button"
-                        disabled={isRequesting || isRequested}
-                        onClick={() => void handleCreateRequest(c)}
-                        className={[
-                          "btn btn-sm shrink-0 disabled:opacity-100",
-                          statusToneClass,
-                        ].join(" ")}
-                      >
-                        {isRequesting ? (
-                          <Spinner className="h-4 w-4" />
-                        ) : existingStatus === "completed" ? (
-                          <>
-                            <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
-                            <span>{t("requests.status.completed")}</span>
-                          </>
-                        ) : existingStatus === "downloading" ? (
-                          <>
-                            <ClockIcon className="h-4 w-4 [stroke-width:2.2]" />
-                            <span>{t("requests.status.downloading")}</span>
-                          </>
-                        ) : existingStatus === "queued" ? (
-                          <>
-                            <ClockIcon className="h-4 w-4 [stroke-width:2.2]" />
-                            <span>{t("requests.status.queued")}</span>
-                          </>
-                        ) : existingStatus === "stuck" ? (
-                          <>
-                            <AlertIcon className="h-4 w-4 [stroke-width:2.2]" />
-                            <span>{t("requests.status.stuck")}</span>
-                          </>
-                        ) : isSessionRequested ? (
-                          <>
-                            <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
-                            <span>{t("requests.requested")}</span>
-                          </>
-                        ) : (
-                          <span>{t("requests.request")}</span>
-                        )}
-                      </button>
-                    </li>
-                  );
-                })}
+                {candidates.map((c, idx) => (
+                  <DiscoverCandidateRow
+                    key={c.rating_key}
+                    candidate={c}
+                    existingStatus={candidateStatuses[idx] ?? null}
+                    isRequesting={Boolean(requestingKeys[c.rating_key])}
+                    isSessionRequested={
+                      Boolean(requestedKeys[c.rating_key]) && !hiddenWatchlistKeys.has(c.rating_key)
+                    }
+                    onRequest={handleCreateRequest}
+                  />
+                ))}
               </ul>
             ) : hasSearched && !searching ? (
               searchError ? (
@@ -1784,16 +1758,11 @@ export default function RequestsPage() {
                   framed
                   icon={<SearchIcon className="h-7 w-7" />}
                   title={t("requests.noCandidatesTitle")}
-                  blurb={t("requests.noCandidates", { query: query.trim() })}
+                  blurb={t("requests.noCandidates", { query: committedQuery })}
                   action={
                     <button
                       type="button"
-                      onClick={() => {
-                        setQuery("");
-                        setCandidates([]);
-                        setHasSearched(false);
-                        setSearchError(false);
-                      }}
+                      onClick={handleClearSearch}
                       className="btn btn-gray"
                     >
                       {t("requests.clearSearch")}
@@ -1805,8 +1774,8 @@ export default function RequestsPage() {
               <SearchRowsSkeleton count={4} />
             )}
           </section>
-        ) : (
-          <>
+        )}
+        <div hidden={searchActive}>
             {/* Filters */}
             {showFilters && (
               <ScrollFadeStrip scrollClassName="pb-1">
@@ -1879,7 +1848,7 @@ export default function RequestsPage() {
                             key={key}
                             item={item}
                             rescuing={Boolean(rescuingIds[key])}
-                            onRescue={() => void handleRescue(item)}
+                            onRescue={handleRescue}
                           />
                         );
                       })}
@@ -2122,8 +2091,7 @@ export default function RequestsPage() {
                 </>
               )}
             </div>
-          </>
-        )}
+        </div>
       </div>
 
       <ConfirmSheet
@@ -2153,6 +2121,212 @@ export default function RequestsPage() {
     </div>
   );
 }
+
+type RequestsSearchInputHandle = {
+  focus: () => void;
+  clear: () => void;
+};
+
+const RequestsSearchInput = memo(
+  forwardRef<
+    RequestsSearchInputHandle,
+    {
+      searching: boolean;
+      onHasQueryChange: (hasQuery: boolean) => void;
+      onCommitQuery: (query: string) => void;
+      onClear: () => void;
+    }
+  >(function RequestsSearchInput(
+    { searching, onHasQueryChange, onCommitQuery, onClear },
+    ref,
+  ) {
+    const { t } = useTranslation();
+    const [value, setValue] = useState("");
+    const inputRef = useRef<HTMLInputElement>(null);
+    const debounceTimerRef = useRef<number | null>(null);
+    const wasNonEmptyRef = useRef(false);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        focus: () => {
+          inputRef.current?.focus();
+        },
+        clear: () => {
+          if (debounceTimerRef.current !== null) {
+            window.clearTimeout(debounceTimerRef.current);
+            debounceTimerRef.current = null;
+          }
+          wasNonEmptyRef.current = false;
+          setValue("");
+        },
+      }),
+      [],
+    );
+
+    useEffect(() => {
+      return () => {
+        if (debounceTimerRef.current !== null) {
+          window.clearTimeout(debounceTimerRef.current);
+          debounceTimerRef.current = null;
+        }
+      };
+    }, []);
+
+    const handleChange = (next: string) => {
+      setValue(next);
+      const trimmed = next.trim();
+      const isNonEmpty = trimmed.length > 0;
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      if (isNonEmpty !== wasNonEmptyRef.current) {
+        wasNonEmptyRef.current = isNonEmpty;
+        onHasQueryChange(isNonEmpty);
+      }
+      if (!isNonEmpty) {
+        onCommitQuery("");
+        return;
+      }
+      debounceTimerRef.current = window.setTimeout(() => {
+        debounceTimerRef.current = null;
+        onCommitQuery(trimmed);
+      }, 350);
+    };
+
+    const handleClear = () => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      wasNonEmptyRef.current = false;
+      setValue("");
+      onClear();
+    };
+
+    return (
+      <div className="relative mt-3 flex items-center">
+        <SearchIcon className="pointer-events-none absolute left-3.5 h-5 w-5 text-label-3" />
+        <input
+          ref={inputRef}
+          type="text"
+          inputMode="search"
+          enterKeyHint="search"
+          value={value}
+          onChange={(e) => handleChange(e.target.value)}
+          placeholder={t("requests.searchPlaceholder")}
+          aria-label={t("requests.searchPlaceholder")}
+          className="search-field"
+        />
+        {searching ? (
+          <Spinner className="absolute right-3.5 h-5 w-5 text-label-3" />
+        ) : value ? (
+          <button
+            type="button"
+            onClick={handleClear}
+            className="absolute right-0 flex h-11 w-11 items-center justify-center"
+            aria-label={t("requests.clearSearch")}
+          >
+            <span className="flex h-5 w-5 items-center justify-center rounded-full bg-label-3 text-canvas">
+              <XIcon className="h-3 w-3 [stroke-width:3]" />
+            </span>
+          </button>
+        ) : null}
+      </div>
+    );
+  }),
+);
+
+const DiscoverCandidateRow = memo(function DiscoverCandidateRow({
+  candidate,
+  existingStatus,
+  isRequesting,
+  isSessionRequested,
+  onRequest,
+}: {
+  candidate: RequestSearchCandidate;
+  existingStatus: DiscoverRequestStatus | null;
+  isRequesting: boolean;
+  isSessionRequested: boolean;
+  onRequest: (candidate: RequestSearchCandidate) => void;
+}) {
+  const { t } = useTranslation();
+  const isRequested = Boolean(existingStatus || isSessionRequested);
+  const statusToneClass =
+    existingStatus === "completed"
+      ? "bg-positive/[0.14] text-positive"
+      : existingStatus === "downloading"
+        ? "bg-accent/[0.15] text-accent-text"
+        : existingStatus === "queued"
+          ? "bg-fill-2 text-label-2"
+          : existingStatus === "stuck"
+            ? "bg-warning/[0.14] text-warning"
+            : isSessionRequested
+              ? "bg-positive/[0.14] text-positive"
+              : "btn-tinted";
+
+  return (
+    <li className="row gap-3.5 py-3">
+      <Poster src={candidate.thumb} alt={candidate.title} className="h-[72px] w-12 rounded-lg" />
+      <div className="min-w-0 flex-1">
+        <p className="line-clamp-2 text-body font-medium text-label" title={candidate.title}>
+          {candidate.title}
+        </p>
+        <p className="text-subhead text-label-2">
+          {[candidate.year, candidate.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show")]
+            .filter(Boolean)
+            .join(" · ")}
+        </p>
+        {candidate.summary && (
+          <p className="mt-0.5 line-clamp-1 text-footnote text-label-3">
+            {candidate.summary}
+          </p>
+        )}
+      </div>
+      <button
+        type="button"
+        disabled={isRequesting || isRequested}
+        onClick={() => void onRequest(candidate)}
+        className={[
+          "btn btn-sm shrink-0 disabled:opacity-100",
+          statusToneClass,
+        ].join(" ")}
+      >
+        {isRequesting ? (
+          <Spinner className="h-4 w-4" />
+        ) : existingStatus === "completed" ? (
+          <>
+            <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
+            <span>{t("requests.status.completed")}</span>
+          </>
+        ) : existingStatus === "downloading" ? (
+          <>
+            <ClockIcon className="h-4 w-4 [stroke-width:2.2]" />
+            <span>{t("requests.status.downloading")}</span>
+          </>
+        ) : existingStatus === "queued" ? (
+          <>
+            <ClockIcon className="h-4 w-4 [stroke-width:2.2]" />
+            <span>{t("requests.status.queued")}</span>
+          </>
+        ) : existingStatus === "stuck" ? (
+          <>
+            <AlertIcon className="h-4 w-4 [stroke-width:2.2]" />
+            <span>{t("requests.status.stuck")}</span>
+          </>
+        ) : isSessionRequested ? (
+          <>
+            <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
+            <span>{t("requests.requested")}</span>
+          </>
+        ) : (
+          <span>{t("requests.request")}</span>
+        )}
+      </button>
+    </li>
+  );
+});
 
 const STATUS_TAG: Record<UserRequestItem["status"], string> = {
   stuck: "tag-amber",
@@ -2648,14 +2822,14 @@ export const RequestCard = memo(function RequestCard({
   );
 });
 
-function LeavingSoonCard({
+const LeavingSoonCard = memo(function LeavingSoonCard({
   item,
   rescuing,
   onRescue,
 }: {
   item: LeavingSoonItem;
   rescuing: boolean;
-  onRescue: () => void;
+  onRescue: (item: LeavingSoonItem) => void;
 }) {
   const { t } = useTranslation();
   const countdown =
@@ -2697,7 +2871,7 @@ function LeavingSoonCard({
         <button
           type="button"
           disabled={rescuing}
-          onClick={onRescue}
+          onClick={() => void onRescue(item)}
           className="btn btn-sm btn-filled gap-1.5"
         >
           {rescuing ? <Spinner className="h-4 w-4" /> : <HeartIcon className="h-4 w-4" />}
@@ -2718,7 +2892,7 @@ function LeavingSoonCard({
       </div>
     </article>
   );
-}
+});
 
 function formatQuotaResetDate(raw: string | null | undefined, lang: "el" | "en"): string | null {
   if (!raw) return null;

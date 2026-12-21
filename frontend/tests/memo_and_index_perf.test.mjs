@@ -263,10 +263,33 @@ test("memoization and indexing regressions are guarded in Requests.tsx, Subtitle
   const adminSrc = fs.readFileSync("./src/pages/Admin.tsx", "utf-8");
 
   // Requests.tsx guards
+  const reqPageStart = reqSrc.indexOf("export default function RequestsPage()");
+  const reqPageEnd = reqSrc.indexOf("type RequestsSearchInputHandle");
+  assert.ok(reqPageStart !== -1 && reqPageEnd > reqPageStart, "RequestsPage body boundaries must exist");
+  const reqPageBody = reqSrc.slice(reqPageStart, reqPageEnd);
+
+  assert.match(reqPageBody, /const \[initialCache\] = useState\(\(\) => \(\{[\s\S]*?peekApiCache/);
+  assert.ok(!reqPageBody.includes("const cachedRequests = peekApiCache"), "Must not call peekApiCache unconditionally in RequestsPage render body");
+  assert.ok(!reqPageBody.includes("const [query, setQuery]"), "Live search query state must be isolated inside RequestsSearchInput");
   assert.match(reqSrc, /const subtitleIndex = useMemo\(\(\) => buildSubtitleIndex\(mySubtitles\), \[mySubtitles\]\)/);
+  assert.match(reqSrc, /const candidateStatuses = useMemo\(/);
   assert.match(reqSrc, /const \{ countDownloading, countQueued, countCompleted, stuckRequests \} = useMemo\(/);
   assert.match(reqSrc, /const filteredRequests = useMemo<RequestItemWithKey\[\]>/);
+  assert.match(reqSrc, /const stuckSummary = useMemo\(/);
+  assert.match(reqSrc, /const requestsDegradedServices = useMemo\(/);
+  assert.match(reqSrc, /const tabs = useMemo</);
+  assert.match(reqSrc, /const RequestsSearchInput = memo\(\s*forwardRef</);
+  assert.match(reqSrc, /const DiscoverCandidateRow = memo\(function DiscoverCandidateRow/);
   assert.match(reqSrc, /const RequestCard = memo\(function RequestCard/);
+  assert.match(reqSrc, /const LeavingSoonCard = memo\(function LeavingSoonCard/);
+  assert.ok(reqSrc.includes("onHasQueryChange={handleHasQueryChange}"), "Must pass stable handleHasQueryChange to RequestsSearchInput");
+  assert.ok(reqSrc.includes("onCommitQuery={handleCommitQuery}"), "Must pass stable handleCommitQuery to RequestsSearchInput");
+  assert.ok(reqSrc.includes("onClear={handleClearSearch}"), "Must pass stable handleClearSearch to RequestsSearchInput");
+  assert.ok(reqSrc.includes("onRequest={handleCreateRequest}"), "Must pass stable handleCreateRequest to DiscoverCandidateRow");
+  assert.ok(!reqSrc.includes("onClick={() => void handleCreateRequest(c)}"), "Must not allocate inline onClick arrow function for DiscoverCandidateRow");
+  assert.ok(reqSrc.includes("onRescue={handleRescue}"), "Must pass stable handleRescue to LeavingSoonCard");
+  assert.ok(!reqSrc.includes("onRescue={() => void handleRescue(item)}"), "Must not allocate inline onRescue arrow function for LeavingSoonCard");
+  assert.ok(reqSrc.includes("<div hidden={searchActive}>"), "Browse list container must stay mounted with hidden attribute while search is active");
   assert.ok(!reqSrc.includes("item={{ ...item, rating_key: rk }}"), "Must not allocate fresh item object literal per card render");
   assert.ok(reqSrc.includes("ratingKey={rk}"), "Must pass primitive ratingKey prop to RequestCard");
   assert.ok(reqSrc.includes("onSearchNow={handleCardSearchNow}"), "Must pass stable handleCardSearchNow");
