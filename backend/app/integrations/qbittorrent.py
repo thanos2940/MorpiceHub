@@ -19,8 +19,10 @@ from typing import Any
 from app.config import settings
 from app.integrations.base import (
     TTL_LIVE,
+    CircuitBreakerOpenError,
     IntegrationError,
     ServiceClient,
+    ServiceMaintenanceError,
     async_ttl_cache,
     format_transport_error,
 )
@@ -849,6 +851,8 @@ class QBittorrentClient(ServiceClient):
             await self.request_qb("POST", "/api/v2/torrents/delete", data=data)
             self._clear_torrent_caches()
             return True
+        except (ServiceMaintenanceError, CircuitBreakerOpenError):
+            raise
         except Exception as exc:
             log.warning(
                 "[%s] Failed to delete torrent %s: %s",
@@ -883,8 +887,15 @@ class QBittorrentClient(ServiceClient):
                     raise
             self._clear_torrent_caches()
             return True
+        except (ServiceMaintenanceError, CircuitBreakerOpenError):
+            raise
         except Exception as exc:  # noqa: BLE001
-            log.warning("[%s] Failed to resume torrent %s: %s", self.name, clean_hash, exc)
+            log.warning(
+                "[%s] Failed to resume torrent %s: %s",
+                self.name,
+                clean_hash,
+                redact_secrets(str(exc)),
+            )
             return False
 
     async def reannounce_torrent(self, torrent_hash: str) -> bool:
@@ -896,8 +907,15 @@ class QBittorrentClient(ServiceClient):
             await self.request_qb("POST", "/api/v2/torrents/reannounce", data={"hashes": clean_hash})
             self._clear_torrent_caches()
             return True
+        except (ServiceMaintenanceError, CircuitBreakerOpenError):
+            raise
         except Exception as exc:  # noqa: BLE001
-            log.warning("[%s] Failed to reannounce torrent %s: %s", self.name, clean_hash, exc)
+            log.warning(
+                "[%s] Failed to reannounce torrent %s: %s",
+                self.name,
+                clean_hash,
+                redact_secrets(str(exc)),
+            )
             return False
 
     async def get_speed_limits_mode(self) -> int | None:

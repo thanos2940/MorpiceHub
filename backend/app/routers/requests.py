@@ -2354,6 +2354,13 @@ async def cancel_request(
                         )
             except HTTPException:
                 raise
+            except (ServiceMaintenanceError, CircuitBreakerOpenError) as exc:
+                raise map_integration_error(
+                    exc,
+                    fallback_error_code="download_cancel_failed",
+                    logger=log,
+                    log_context=f"Failed to cancel qBittorrent download {dl_hash}",
+                ) from exc
             except Exception as exc:
                 log.warning("Failed to cancel qBittorrent download %s: %s", dl_hash, exc)
 
