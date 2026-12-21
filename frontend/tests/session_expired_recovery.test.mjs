@@ -206,6 +206,7 @@ let bannerMod;
 let chatMod;
 let layoutMod;
 let i18nMod;
+let plexSignInMod;
 
 before(async () => {
   server = await createServer({
@@ -219,6 +220,7 @@ before(async () => {
   chatMod = await server.ssrLoadModule("./src/pages/Chat.tsx");
   layoutMod = await server.ssrLoadModule("./src/components/Layout.tsx");
   i18nMod = await server.ssrLoadModule("./src/i18n.ts");
+  plexSignInMod = await server.ssrLoadModule("./src/hooks/usePlexSignIn.ts");
 });
 
 after(async () => {
@@ -319,18 +321,25 @@ describe("Session-expired recovery & badge polling pause", () => {
 
   it("SessionExpiredBanner, App, Layout, and Login wire up the banner, in-place Plex login, and login warning", () => {
     const bannerSrc = fs.readFileSync("./src/components/SessionExpiredBanner.tsx", "utf-8");
+    const hookSrc = fs.readFileSync("./src/hooks/usePlexSignIn.ts", "utf-8");
     const appSrc = fs.readFileSync("./src/App.tsx", "utf-8");
     const layoutSrc = fs.readFileSync("./src/components/Layout.tsx", "utf-8");
     const loginSrc = fs.readFileSync("./src/pages/Login.tsx", "utf-8");
 
-    // SessionExpiredBanner uses role="alert", Plex PIN flow, and standalone PWA guard
+    // SessionExpiredBanner delegates Plex PIN flow to shared usePlexSignIn hook
     assert.match(bannerSrc, /role="alert"/);
-    assert.match(bannerSrc, /api\.startLogin\(\)/);
-    assert.match(bannerSrc, /api\.claimLogin\(\)/);
-    assert.match(bannerSrc, /isStandalone\(\)/);
-    assert.match(bannerSrc, /await refresh\(\)/);
+    assert.match(bannerSrc, /usePlexSignIn\(/);
+    assert.match(bannerSrc, /saveReturnPath\(/);
     assert.match(bannerSrc, /t\("common\.sessionExpiredBanner"\)/);
     assert.match(bannerSrc, /t\("login\.signIn"\)/);
+    assert.doesNotMatch(bannerSrc, /api\.claimLogin\(\)/);
+    assert.doesNotMatch(bannerSrc, /pages\/Login/);
+
+    // Shared usePlexSignIn hook owns startLogin, claimLogin, standalone guard, and refresh
+    assert.match(hookSrc, /api\.startLogin\(\)/);
+    assert.match(hookSrc, /api\.claimLogin\(\)/);
+    assert.match(hookSrc, /isStandalone\(\)/);
+    assert.match(hookSrc, /await refreshRef\.current\(\)/);
 
     const slotSrc = fs.readFileSync("./src/components/StatusBannerSlot.tsx", "utf-8");
 
@@ -887,6 +896,401 @@ describe("Session-expired recovery & badge polling pause", () => {
       globalThis.HTMLElement = prevHTMLElement;
       globalThis.HTMLIFrameElement = prevHTMLIFrameElement;
       globalThis.IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+    }
+  });
+});
+
+describe("usePlexSignIn behavioral tests", () => {
+  function fireVisibilityChange(state = "visible") {
+    mockDocument.visibilityState = state;
+    mockDocument.hidden = state !== "visible";
+    for (const fn of [...(docListeners.get("visibilitychange") ?? [])]) {
+      fn();
+    }
+  }
+
+  function createTimerController() {
+    const timers = new Map();
+    let nextId = 1;
+    return {
+      setTimeout(fn, ms) {
+        const id = nextId++;
+        timers.set(id, { fn, ms });
+        return id;
+      },
+      clearTimeout(id) {
+        timers.delete(id);
+      },
+      count() {
+        return timers.size;
+      },
+      runAll() {
+        const entries = [...timers.entries()];
+        timers.clear();
+        for (const [, entry] of entries) {
+          entry.fn();
+        }
+      },
+    };
+  }
+
+  it("deduplicates overlapping claimLogin calls via inFlight and clears opened.opener before polling", async () => {
+    const prevFetch = globalThis.fetch;
+    const prevOpen = globalThis.window.open;
+    const prevSetTimeout = globalThis.setTimeout;
+    const prevClearTimeout = globalThis.clearTimeout;
+    const timers = createTimerController();
+    const events = [];
+    let claimCount = 0;
+    let resolveClaim;
+
+    const popupHandle = {
+      _opener: { marker: true },
+      get opener() {
+        return this._opener;
+      },
+      set opener(val) {
+        this._opener = val;
+        events.push(`opener=${String(val)}`);
+      },
+    };
+
+    globalThis.setTimeout = timers.setTimeout;
+    globalThis.clearTimeout = timers.clearTimeout;
+    globalThis.window.open = () => popupHandle;
+    globalThis.fetch = async (url) => {
+      if (url.endsWith("/auth/pin")) {
+        return jsonResponse({ auth_url: "https://app.plex.tv/auth#dedup" }, 200);
+      }
+      if (url.endsWith("/auth/claim")) {
+        claimCount += 1;
+        events.push(`claim#${claimCount}`);
+        if (claimCount === 1) {
+          return await new Promise((r) => {
+            resolveClaim = r;
+          });
+        }
+        return jsonResponse({ id: 1, username: "alice", role: "user", locale: "en" }, 200);
+      }
+      return jsonResponse({}, 200);
+    };
+
+    let refreshCount = 0;
+    const hook = renderHook(() =>
+      plexSignInMod.usePlexSignIn({
+        refresh: async () => {
+          refreshCount += 1;
+        },
+      }),
+    );
+
+    try {
+      await hook.current.signIn();
+      await flushMicrotasks();
+
+      assert.equal(hook.current.phase, "waiting");
+      assert.equal(hook.current.authUrl, "https://app.plex.tv/auth#dedup");
+      assert.equal(claimCount, 1);
+      assert.deepEqual(events.slice(0, 2), ["opener=null", "claim#1"]);
+
+      // Rapid visibilitychange events while claim#1 is still in flight must not stack requests.
+      fireVisibilityChange("visible");
+      fireVisibilityChange("visible");
+      fireVisibilityChange("visible");
+      await flushMicrotasks();
+      assert.equal(claimCount, 1, "inFlight guard must prevent overlapping claimLogin calls");
+
+      // Completing claim#1 with 202 (PIN_PENDING) schedules next poll; visibilitychange pulls it forward.
+      resolveClaim({ ok: true, status: 202, statusText: "Accepted", async json() { return {}; } });
+      await flushMicrotasks();
+      assert.equal(timers.count(), 1, "should schedule next poll timer after PIN_PENDING");
+
+      fireVisibilityChange("visible");
+      await flushMicrotasks();
+      assert.equal(claimCount, 2);
+      assert.equal(refreshCount, 1);
+      assert.equal(timers.count(), 0);
+    } finally {
+      hook.unmount();
+      globalThis.fetch = prevFetch;
+      globalThis.window.open = prevOpen;
+      globalThis.setTimeout = prevSetTimeout;
+      globalThis.clearTimeout = prevClearTimeout;
+    }
+  });
+
+  it("trips breaker after 3 consecutive NetworkError or 5xx responses and classifies startLogin errors", async () => {
+    const prevFetch = globalThis.fetch;
+    const prevOpen = globalThis.window.open;
+    const prevSetTimeout = globalThis.setTimeout;
+    const prevClearTimeout = globalThis.clearTimeout;
+    const timers = createTimerController();
+
+    globalThis.setTimeout = timers.setTimeout;
+    globalThis.clearTimeout = timers.clearTimeout;
+    globalThis.window.open = () => ({ opener: {} });
+
+    let claimMode = "network";
+    let startMode = "ok";
+    globalThis.fetch = async (url) => {
+      if (url.endsWith("/auth/pin")) {
+        if (startMode === "network") throw new TypeError("Failed to fetch");
+        if (startMode === "503") return jsonResponse({ detail: "Unavailable" }, 503);
+        if (startMode === "400") return jsonResponse({ detail: "Bad Request" }, 400);
+        return jsonResponse({ auth_url: "https://app.plex.tv/auth#breaker" }, 200);
+      }
+      if (url.endsWith("/auth/claim")) {
+        if (claimMode === "network") throw new TypeError("Failed to fetch");
+        if (claimMode === "502") return jsonResponse({ detail: "Bad Gateway" }, 502);
+        return { ok: true, status: 202, statusText: "Accepted", async json() { return {}; } };
+      }
+      return jsonResponse({}, 200);
+    };
+
+    const hook = renderHook(() =>
+      plexSignInMod.usePlexSignIn({
+        refresh: async () => {},
+      }),
+    );
+
+    try {
+      // 1. NetworkError breaker: 2 errors + PIN_PENDING resets counter; then 3 consecutive errors trip breaker.
+      await hook.current.signIn();
+      await flushMicrotasks();
+      assert.equal(hook.current.phase, "waiting"); // error #1
+
+      timers.runAll();
+      await flushMicrotasks();
+      assert.equal(hook.current.phase, "waiting"); // error #2
+
+      claimMode = "pending";
+      timers.runAll();
+      await flushMicrotasks();
+      assert.equal(hook.current.phase, "waiting"); // reset counter
+
+      claimMode = "network";
+      timers.runAll();
+      await flushMicrotasks();
+      assert.equal(hook.current.phase, "waiting"); // error #1
+      timers.runAll();
+      await flushMicrotasks();
+      assert.equal(hook.current.phase, "waiting"); // error #2
+      timers.runAll();
+      await flushMicrotasks();
+      assert.equal(hook.current.phase, "unavailable"); // error #3 trips breaker
+      assert.equal(timers.count(), 0);
+
+      // 2. 5xx ApiError breaker: 3 consecutive 502s trip breaker.
+      claimMode = "502";
+      await hook.current.signIn();
+      await flushMicrotasks();
+      assert.equal(hook.current.phase, "waiting"); // 502 #1
+      timers.runAll();
+      await flushMicrotasks();
+      assert.equal(hook.current.phase, "waiting"); // 502 #2
+      timers.runAll();
+      await flushMicrotasks();
+      assert.equal(hook.current.phase, "unavailable"); // 502 #3 trips breaker
+      assert.equal(timers.count(), 0);
+
+      // 3. startLogin error classification: NetworkError & 5xx -> unavailable, 4xx -> failed.
+      startMode = "network";
+      await hook.current.signIn();
+      await flushMicrotasks();
+      assert.equal(hook.current.phase, "unavailable");
+
+      startMode = "503";
+      await hook.current.signIn();
+      await flushMicrotasks();
+      assert.equal(hook.current.phase, "unavailable");
+
+      startMode = "400";
+      await hook.current.signIn();
+      await flushMicrotasks();
+      assert.equal(hook.current.phase, "failed");
+    } finally {
+      hook.unmount();
+      globalThis.fetch = prevFetch;
+      globalThis.window.open = prevOpen;
+      globalThis.setTimeout = prevSetTimeout;
+      globalThis.clearTimeout = prevClearTimeout;
+    }
+  });
+
+  it("maps HTTP 400 to handoff when onCallback is true and to failed on explicit signIn", async () => {
+    const prevFetch = globalThis.fetch;
+    const prevOpen = globalThis.window.open;
+
+    globalThis.window.open = () => ({ opener: {} });
+    globalThis.fetch = async (url) => {
+      if (url.endsWith("/auth/pin")) {
+        return jsonResponse({ auth_url: "https://app.plex.tv/auth#retry" }, 200);
+      }
+      if (url.endsWith("/auth/claim")) {
+        return jsonResponse({ detail: "No login in progress" }, 400);
+      }
+      return jsonResponse({}, 200);
+    };
+
+    const hook = renderHook(
+      ({ onCallback }) =>
+        plexSignInMod.usePlexSignIn({
+          refresh: async () => {},
+          onCallback,
+        }),
+      { onCallback: true },
+    );
+
+    try {
+      await flushMicrotasks();
+      assert.equal(hook.current.phase, "handoff");
+
+      hook.rerender({ onCallback: false });
+      await hook.current.signIn();
+      await flushMicrotasks();
+      assert.equal(hook.current.phase, "failed");
+    } finally {
+      hook.unmount();
+      globalThis.fetch = prevFetch;
+      globalThis.window.open = prevOpen;
+    }
+  });
+
+  it("invokes onBeforeRedirect before same-tab redirect in popup-blocked and standalone modes", async () => {
+    const prevFetch = globalThis.fetch;
+    const prevOpen = globalThis.window.open;
+    const prevLocation = globalThis.window.location;
+    const prevMatchMedia = globalThis.window.matchMedia;
+
+    let claimCalls = 0;
+    let openCalls = 0;
+    const order = [];
+
+    const mockLocation = {
+      _href: "http://localhost/hub/requests",
+      get href() {
+        return this._href;
+      },
+      set href(val) {
+        this._href = val;
+        order.push(`redirect:${val}`);
+      },
+    };
+
+    globalThis.window.location = mockLocation;
+    globalThis.fetch = async (url) => {
+      if (url.endsWith("/auth/pin")) {
+        return jsonResponse({ auth_url: "https://app.plex.tv/auth#same-tab" }, 200);
+      }
+      if (url.endsWith("/auth/claim")) {
+        claimCalls += 1;
+      }
+      return jsonResponse({}, 200);
+    };
+
+    const hook = renderHook(() =>
+      plexSignInMod.usePlexSignIn({
+        refresh: async () => {},
+        onBeforeRedirect: () => {
+          order.push("onBeforeRedirect");
+        },
+      }),
+    );
+
+    try {
+      // 1. Popup blocked (window.open returns null)
+      globalThis.window.matchMedia = () => ({ matches: false });
+      globalThis.window.open = () => {
+        openCalls += 1;
+        return null;
+      };
+
+      await hook.current.signIn();
+      await flushMicrotasks();
+      assert.equal(openCalls, 1);
+      assert.equal(claimCalls, 0);
+      assert.deepEqual(order, [
+        "onBeforeRedirect",
+        "redirect:https://app.plex.tv/auth#same-tab",
+      ]);
+
+      // 2. Standalone PWA mode (skips window.open entirely)
+      order.length = 0;
+      openCalls = 0;
+      globalThis.window.matchMedia = (query) => ({
+        matches: query.includes("standalone"),
+      });
+
+      await hook.current.signIn();
+      await flushMicrotasks();
+      assert.equal(openCalls, 0);
+      assert.equal(claimCalls, 0);
+      assert.deepEqual(order, [
+        "onBeforeRedirect",
+        "redirect:https://app.plex.tv/auth#same-tab",
+      ]);
+    } finally {
+      hook.unmount();
+      globalThis.fetch = prevFetch;
+      globalThis.window.open = prevOpen;
+      globalThis.window.location = prevLocation;
+      globalThis.window.matchMedia = prevMatchMedia;
+    }
+  });
+
+  it("reset() stops polling, clears scheduled timers, resets authUrl, and returns phase to idle", async () => {
+    const prevFetch = globalThis.fetch;
+    const prevOpen = globalThis.window.open;
+    const prevSetTimeout = globalThis.setTimeout;
+    const prevClearTimeout = globalThis.clearTimeout;
+    const timers = createTimerController();
+    let claimCalls = 0;
+
+    globalThis.setTimeout = timers.setTimeout;
+    globalThis.clearTimeout = timers.clearTimeout;
+    globalThis.window.open = () => ({ opener: {} });
+    globalThis.fetch = async (url) => {
+      if (url.endsWith("/auth/pin")) {
+        return jsonResponse({ auth_url: "https://app.plex.tv/auth#reset-me" }, 200);
+      }
+      if (url.endsWith("/auth/claim")) {
+        claimCalls += 1;
+        return { ok: true, status: 202, statusText: "Accepted", async json() { return {}; } };
+      }
+      return jsonResponse({}, 200);
+    };
+
+    const hook = renderHook(() =>
+      plexSignInMod.usePlexSignIn({
+        refresh: async () => {},
+      }),
+    );
+
+    try {
+      await hook.current.signIn();
+      await flushMicrotasks();
+      assert.equal(hook.current.phase, "waiting");
+      assert.equal(hook.current.authUrl, "https://app.plex.tv/auth#reset-me");
+      assert.equal(claimCalls, 1);
+      assert.equal(timers.count(), 1);
+
+      hook.current.reset();
+      await flushMicrotasks();
+
+      assert.equal(hook.current.phase, "idle");
+      assert.equal(hook.current.authUrl, null);
+      assert.equal(timers.count(), 0);
+
+      // Visibility changes after reset must not resume polling.
+      fireVisibilityChange("visible");
+      await flushMicrotasks();
+      assert.equal(claimCalls, 1);
+    } finally {
+      hook.unmount();
+      globalThis.fetch = prevFetch;
+      globalThis.window.open = prevOpen;
+      globalThis.setTimeout = prevSetTimeout;
+      globalThis.clearTimeout = prevClearTimeout;
     }
   });
 });

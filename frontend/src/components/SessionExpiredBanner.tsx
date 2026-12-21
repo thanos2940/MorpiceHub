@@ -1,15 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useLocation } from "react-router-dom";
 
-import { api, ApiError, PIN_PENDING } from "../api";
 import { useAuth } from "../auth";
-import { isStandalone } from "../utils/platform";
+import { type PlexSignInPhase, usePlexSignIn } from "../hooks/usePlexSignIn";
 import { saveReturnPath } from "../utils/returnPath";
 import { AlertIcon, Spinner } from "./Icons";
 import { StatusBannerCard } from "./StatusBannerSlot";
-
-type Phase = "idle" | "waiting" | "denied" | "failed" | "unavailable";
 
 type InPlaceSignInListener = () => void;
 const inPlaceSignInListeners = new Set<InPlaceSignInListener>();
@@ -26,14 +23,6 @@ export function triggerInPlaceSignIn(): boolean {
   return true;
 }
 
-const POLL_INTERVAL = 2000;
-const POLL_TIMEOUT = 5 * 60 * 1000;
-const MAX_CONSECUTIVE_SERVER_ERRORS = 3;
-
-function isServerErrorStatus(status: number): boolean {
-  return status >= 500 && status < 600;
-}
-
 /**
  * In-flow frosted-glass session-expired recovery card.
  *
@@ -45,130 +34,24 @@ export function SessionExpiredBanner() {
   const { t } = useTranslation();
   const { user, sessionExpired, refresh } = useAuth();
   const location = useLocation();
-  const [phase, setPhase] = useState<Phase>("idle");
-  const phaseRef = useRef<Phase>(phase);
+
+  const onBeforeRedirect = useCallback(() => {
+    saveReturnPath(`${location.pathname}${location.search}`);
+  }, [location.pathname, location.search]);
+
+  const { phase, authUrl, signIn, reset } = usePlexSignIn({
+    refresh,
+    onBeforeRedirect,
+  });
+
+  const phaseRef = useRef<PlexSignInPhase>(phase);
   phaseRef.current = phase;
-  const [authUrl, setAuthUrl] = useState<string | null>(null);
-  const timer = useRef<number | null>(null);
-  const cancelled = useRef(false);
-  const inFlight = useRef(false);
-  const tickNow = useRef<(() => void) | null>(null);
-
-  const stopPolling = useCallback(() => {
-    cancelled.current = true;
-    if (timer.current !== null) {
-      window.clearTimeout(timer.current);
-      timer.current = null;
-    }
-  }, []);
-
-  useEffect(() => stopPolling, [stopPolling]);
 
   useEffect(() => {
     if (!sessionExpired || !user) {
-      stopPolling();
-      setPhase("idle");
-      setAuthUrl(null);
+      reset();
     }
-  }, [sessionExpired, user, stopPolling]);
-
-  const startPolling = useCallback(() => {
-    stopPolling();
-    cancelled.current = false;
-    const startedAt = Date.now();
-    let consecutiveServerErrors = 0;
-
-    const tick = async () => {
-      if (cancelled.current || inFlight.current) return;
-
-      if (Date.now() - startedAt > POLL_TIMEOUT) {
-        stopPolling();
-        setPhase("failed");
-        return;
-      }
-
-      inFlight.current = true;
-      let shouldScheduleNext = false;
-      try {
-        const result = await api.claimLogin();
-        if (cancelled.current) return;
-        consecutiveServerErrors = 0;
-        if (result !== PIN_PENDING) {
-          stopPolling();
-          await refresh();
-          return;
-        }
-        shouldScheduleNext = true;
-      } catch (error) {
-        if (cancelled.current) return;
-        if (error instanceof ApiError) {
-          if (error.status === 403) {
-            stopPolling();
-            setPhase("denied");
-            return;
-          }
-          if (error.status === 400) {
-            stopPolling();
-            setPhase("failed");
-            return;
-          }
-          if (isServerErrorStatus(error.status)) {
-            consecutiveServerErrors += 1;
-            if (consecutiveServerErrors >= MAX_CONSECUTIVE_SERVER_ERRORS) {
-              stopPolling();
-              setPhase("unavailable");
-              return;
-            }
-          }
-        }
-        shouldScheduleNext = true;
-      } finally {
-        inFlight.current = false;
-      }
-
-      if (cancelled.current || !shouldScheduleNext) return;
-      timer.current = window.setTimeout(() => void tick(), POLL_INTERVAL);
-    };
-
-    tickNow.current = () => {
-      if (cancelled.current || inFlight.current) return;
-      if (timer.current !== null) window.clearTimeout(timer.current);
-      timer.current = null;
-      void tick();
-    };
-    void tick();
-  }, [refresh, stopPolling]);
-
-  useEffect(() => {
-    const onVisible = () => {
-      if (document.visibilityState === "visible" && !cancelled.current) tickNow.current?.();
-    };
-    document.addEventListener("visibilitychange", onVisible);
-    return () => document.removeEventListener("visibilitychange", onVisible);
-  }, []);
-
-  const signIn = useCallback(async () => {
-    setPhase("waiting");
-    try {
-      const { auth_url } = await api.startLogin();
-      setAuthUrl(auth_url);
-      if (isStandalone()) {
-        saveReturnPath(`${location.pathname}${location.search}`);
-        window.location.href = auth_url;
-        return;
-      }
-      const opened = window.open(auth_url, "_blank");
-      if (!opened) {
-        saveReturnPath(`${location.pathname}${location.search}`);
-        window.location.href = auth_url;
-        return;
-      }
-      opened.opener = null;
-      startPolling();
-    } catch {
-      setPhase("failed");
-    }
-  }, [location.pathname, location.search, startPolling]);
+  }, [sessionExpired, user, reset]);
 
   const signInRef = useRef(signIn);
   signInRef.current = signIn;

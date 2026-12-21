@@ -169,10 +169,12 @@ test("Login.tsx exports 5xx classifier and enforces inFlight + 3-consecutive-5xx
   assert.equal(isServerErrorStatus(403), false);
 
   const loginSrc = fs.readFileSync("./src/pages/Login.tsx", "utf-8");
-  assert.match(loginSrc, /const\s+inFlight\s*=\s*useRef\(false\)/);
-  assert.match(loginSrc, /if\s*\(cancelled\.current\s*\|\|\s*inFlight\.current\)\s*return;/);
-  assert.match(loginSrc, /consecutiveServerErrors\s*>=\s*MAX_CONSECUTIVE_SERVER_ERRORS/);
-  assert.match(loginSrc, /setPhase\("unavailable"\)/);
+  const hookSrc = fs.readFileSync("./src/hooks/usePlexSignIn.ts", "utf-8");
+  assert.match(loginSrc, /usePlexSignIn\(/);
+  assert.match(hookSrc, /const\s+inFlight\s*=\s*useRef\(false\)/);
+  assert.match(hookSrc, /if\s*\(cancelled\.current\s*\|\|\s*inFlight\.current\)\s*return;/);
+  assert.match(hookSrc, /consecutiveServerErrors\s*>=\s*MAX_CONSECUTIVE_SERVER_ERRORS/);
+  assert.match(hookSrc, /setPhase\("unavailable"\)/);
 
   // Behavioral simulation of Login.tsx polling loop with inFlight guard and 502 breaker.
   let activeRequests = 0;
@@ -371,9 +373,9 @@ test("Login.tsx counts NetworkError toward MAX_CONSECUTIVE_SERVER_ERRORS and cla
   assert.equal(classifyLoginError(new ApiError(429, "Too Many Requests")), "failed");
   assert.equal(classifyLoginError(new Error("unexpected")), "failed");
 
-  const loginSrc = fs.readFileSync("./src/pages/Login.tsx", "utf-8");
-  assert.match(loginSrc, /if\s*\(isUnavailableLoginError\(error\)\)/);
-  assert.match(loginSrc, /setPhase\(classifyLoginError\(error\)\)/);
+  const hookSrc = fs.readFileSync("./src/hooks/usePlexSignIn.ts", "utf-8");
+  assert.match(hookSrc, /if\s*\(isUnavailableLoginError\(error\)\)/);
+  assert.match(hookSrc, /setPhase\(classifyLoginError\(error\)\)/);
 
   // Three consecutive NetworkErrors stop polling and transition to "unavailable".
   let phase = "waiting";
@@ -660,12 +662,14 @@ test("Login.tsx separates callback waiting copy, cancel reset, and HTTP 400 retr
 
   // Source wiring checks for state reset, URL replacement, and Cancel label.
   const loginSrc = fs.readFileSync("./src/pages/Login.tsx", "utf-8");
+  const hookSrc = fs.readFileSync("./src/hooks/usePlexSignIn.ts", "utf-8");
   assert.doesNotMatch(loginSrc, /window\.location\.pathname\.endsWith\("\/auth\/callback"\)/);
   assert.match(loginSrc, /useState\(\(\)\s*=>\s*\n?\s*isAuthCallbackPath\(location\.pathname\)/);
   assert.match(loginSrc, /navigate\("\/login",\s*\{\s*replace:\s*true\s*\}\)/);
-  assert.match(loginSrc, /startPolling\(true\)/);
-  assert.match(loginSrc, /startPolling\(false\)/);
-  assert.match(loginSrc, /setPhase\(classifyBadRequestPhase\(allowHandoff\)\)/);
+  assert.match(loginSrc, /usePlexSignIn\(\{\s*refresh,\s*onCallback,?\s*\}\)/);
+  assert.match(hookSrc, /startPolling\(true\)/);
+  assert.match(hookSrc, /startPolling\(false\)/);
+  assert.match(hookSrc, /setPhase\(classifyBadRequestPhase\(allowHandoff\)\)/);
   assert.match(loginSrc, /t\(getWaitingMessageKey\(onCallback,\s*authUrl\)\)/);
   assert.match(loginSrc, /t\("login\.cancel"\)/);
 
