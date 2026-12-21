@@ -1758,6 +1758,80 @@ async def _delete_arr_queue_item(client: Any, queue_id: int, record: dict) -> bo
     return await client.delete_queue_item(queue_id, remove_from_client=True)
 
 
+async def _find_matching_arr_queue_items(
+    client: Any,
+    service_name: str,
+    entity_key: str,
+    *,
+    username: str,
+    is_admin: bool,
+    title: str,
+) -> list[dict[str, Any]]:
+    matches: list[dict[str, Any]] = []
+    try:
+        user_tags = await client.get_user_tag_ids(username)
+        queue = await client.get_queue()
+        for item in queue or []:
+            entity = item.get(entity_key) or {}
+            tags = set(entity.get("tags") or [])
+            if is_admin or bool(user_tags & tags):
+                if _matches_title(title, entity.get("title") or ""):
+                    matches.append(item)
+    except Exception as exc:
+        log.warning("Could not inspect %s queue: %s", service_name, exc)
+    return matches
+
+
+async def _delete_arr_queue_items(
+    client: Any,
+    service_name: str,
+    items: list[dict[str, Any]],
+) -> None:
+    for item in items:
+        try:
+            if queue_id := item.get("id"):
+                await _delete_arr_queue_item(client, queue_id, item)
+        except Exception as exc:
+            log.warning("Could not remove from %s queue: %s", service_name, exc)
+
+
+async def _cancel_arr_download_by_hash(
+    client: Any,
+    service_name: str,
+    entity_key: str,
+    *,
+    dl_hash: str,
+    username: str,
+    is_admin: bool,
+    session: Session,
+    user_id: int,
+) -> bool:
+    cancelled_something = False
+    try:
+        user_tags = await client.get_user_tag_ids(username)
+        queue = await client.get_queue()
+        for item in queue or []:
+            if str(item.get("downloadId", "")).strip().lower() == dl_hash:
+                entity = item.get(entity_key) or {}
+                tags = set(entity.get("tags") or [])
+                if not is_admin and not (user_tags & tags):
+                    raise StructuredHTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        error_code="cancel_forbidden",
+                        detail="You cannot cancel another user's download.",
+                    )
+                if queue_id := item.get("id"):
+                    await _delete_arr_queue_item(client, queue_id, item)
+                    cancelled_something = True
+                    item_title = entity.get("title") or item.get("title") or ""
+                    _cancel_matching_audits(session, user_id, item_title)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log.warning("Failed to cancel %s queue item for hash %s: %s", service_name, dl_hash, exc)
+    return cancelled_something
+
+
 @router.post("/auto-search")
 async def trigger_auto_search(
     payload: AutoSearchRequest,
@@ -2061,33 +2135,31 @@ async def cancel_request(
 
         # Inspect active Radarr / Sonarr queues BEFORE rejecting cancellation
         # so partial TV shows with active downloads can always be cancelled.
-        matching_radarr_queue: list[dict[str, Any]] = []
-        if radarr.configured and audit.media_type in {"movie", None}:
-            try:
-                user_tags = await radarr.get_user_tag_ids(username)
-                queue = await radarr.get_queue()
-                for r in queue or []:
-                    movie = r.get("movie") or {}
-                    tags = set(movie.get("tags") or [])
-                    if is_admin or bool(user_tags & tags):
-                        if _matches_title(audit.title, movie.get("title") or ""):
-                            matching_radarr_queue.append(r)
-            except Exception as exc:
-                log.warning("Could not inspect Radarr queue: %s", exc)
+        matching_radarr_queue = (
+            await _find_matching_arr_queue_items(
+                radarr,
+                "Radarr",
+                "movie",
+                username=username,
+                is_admin=is_admin,
+                title=audit.title,
+            )
+            if radarr.configured and audit.media_type in {"movie", None}
+            else []
+        )
 
-        matching_sonarr_queue: list[dict[str, Any]] = []
-        if sonarr.configured and audit.media_type in {"show", "series", None}:
-            try:
-                user_tags = await sonarr.get_user_tag_ids(username)
-                queue = await sonarr.get_queue()
-                for s in queue or []:
-                    series = s.get("series") or {}
-                    tags = set(series.get("tags") or [])
-                    if is_admin or bool(user_tags & tags):
-                        if _matches_title(audit.title, series.get("title") or ""):
-                            matching_sonarr_queue.append(s)
-            except Exception as exc:
-                log.warning("Could not inspect Sonarr queue: %s", exc)
+        matching_sonarr_queue = (
+            await _find_matching_arr_queue_items(
+                sonarr,
+                "Sonarr",
+                "series",
+                username=username,
+                is_admin=is_admin,
+                title=audit.title,
+            )
+            if sonarr.configured and audit.media_type in {"show", "series", None}
+            else []
+        )
 
         has_active_queue = bool(matching_radarr_queue or matching_sonarr_queue)
 
@@ -2146,20 +2218,10 @@ async def cancel_request(
                 log.warning("Could not remove %s from watchlist: %s", watchlist_rk, exc)
 
         # 2. Remove matching Radarr queue items
-        for r in matching_radarr_queue:
-            try:
-                if queue_id := r.get("id"):
-                    await _delete_arr_queue_item(radarr, queue_id, r)
-            except Exception as exc:
-                log.warning("Could not remove from Radarr queue: %s", exc)
+        await _delete_arr_queue_items(radarr, "Radarr", matching_radarr_queue)
 
         # 3. Remove matching Sonarr queue items
-        for s in matching_sonarr_queue:
-            try:
-                if queue_id := s.get("id"):
-                    await _delete_arr_queue_item(sonarr, queue_id, s)
-            except Exception as exc:
-                log.warning("Could not remove from Sonarr queue: %s", exc)
+        await _delete_arr_queue_items(sonarr, "Sonarr", matching_sonarr_queue)
 
         audit.result = "cancelled"
         session.add(audit)
@@ -2279,53 +2341,29 @@ async def cancel_request(
 
         # 1. Check Radarr queue
         if radarr.configured:
-            try:
-                user_tags = await radarr.get_user_tag_ids(username)
-                queue = await radarr.get_queue()
-                for r in queue or []:
-                    if str(r.get("downloadId", "")).strip().lower() == dl_hash:
-                        movie = r.get("movie") or {}
-                        tags = set(movie.get("tags") or [])
-                        if not is_admin and not (user_tags & tags):
-                            raise StructuredHTTPException(
-                                status_code=status.HTTP_403_FORBIDDEN,
-                                error_code="cancel_forbidden",
-                                detail="You cannot cancel another user's download.",
-                            )
-                        if queue_id := r.get("id"):
-                            await _delete_arr_queue_item(radarr, queue_id, r)
-                            cancelled_something = True
-                            m_title = movie.get("title") or r.get("title") or ""
-                            _cancel_matching_audits(session, user.id, m_title)
-            except HTTPException:
-                raise
-            except Exception as exc:
-                log.warning("Failed to cancel Radarr queue item for hash %s: %s", dl_hash, exc)
+            cancelled_something = await _cancel_arr_download_by_hash(
+                radarr,
+                "Radarr",
+                "movie",
+                dl_hash=dl_hash,
+                username=username,
+                is_admin=is_admin,
+                session=session,
+                user_id=user.id,
+            )
 
         # 2. Check Sonarr queue
         if not cancelled_something and sonarr.configured:
-            try:
-                user_tags = await sonarr.get_user_tag_ids(username)
-                queue = await sonarr.get_queue()
-                for s in queue or []:
-                    if str(s.get("downloadId", "")).strip().lower() == dl_hash:
-                        series = s.get("series") or {}
-                        tags = set(series.get("tags") or [])
-                        if not is_admin and not (user_tags & tags):
-                            raise StructuredHTTPException(
-                                status_code=status.HTTP_403_FORBIDDEN,
-                                error_code="cancel_forbidden",
-                                detail="You cannot cancel another user's download.",
-                            )
-                        if queue_id := s.get("id"):
-                            await _delete_arr_queue_item(sonarr, queue_id, s)
-                            cancelled_something = True
-                            s_title = series.get("title") or s.get("title") or ""
-                            _cancel_matching_audits(session, user.id, s_title)
-            except HTTPException:
-                raise
-            except Exception as exc:
-                log.warning("Failed to cancel Sonarr queue item for hash %s: %s", dl_hash, exc)
+            cancelled_something = await _cancel_arr_download_by_hash(
+                sonarr,
+                "Sonarr",
+                "series",
+                dl_hash=dl_hash,
+                username=username,
+                is_admin=is_admin,
+                session=session,
+                user_id=user.id,
+            )
 
         # 3. Direct qBittorrent deletion
         if not cancelled_something and qbittorrent.configured:

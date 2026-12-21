@@ -2564,3 +2564,258 @@ def test_cancel_synthetic_delete_failure_returns_502(
     resp = client.post(f"/api/requests/{synth_id}/cancel")
     assert resp.status_code == 502
 
+
+def test_cancel_dl_request_sonarr_forbidden_and_multi_record_deletion(
+    client: TestClient, linked_viewer: User, other_user: User, db: Session, monkeypatch
+):
+    """Sonarr dl-<hash> enforces 403 cancel_forbidden for non-owners and deletes all matching records for the owner."""
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(radarr, "api_key", None)
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr-test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "test-key")
+
+    async def fake_sonarr_queue():
+        return [
+            {
+                "id": 201,
+                "downloadId": "SONARRHASH1",
+                "title": "Severance S02E01",
+                "series": {"id": 10, "title": "Severance", "tags": [77]},
+            },
+            {
+                "id": 202,
+                "downloadId": "sonarrhash1",
+                "title": "Severance S02E02",
+                "series": {"id": 10, "title": "Severance", "tags": [77]},
+            },
+        ]
+
+    async def fake_sonarr_tags(username: str):
+        return {77} if username == linked_viewer.username.lower() else {88}
+
+    deleted_queue_ids: list[int] = []
+
+    async def fake_delete_queue_item(client_arg, queue_id, record):
+        assert client_arg is sonarr
+        deleted_queue_ids.append(queue_id)
+        return True
+
+    monkeypatch.setattr(sonarr, "get_queue", fake_sonarr_queue)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_sonarr_tags)
+    monkeypatch.setattr("app.routers.requests._delete_arr_queue_item", fake_delete_queue_item)
+
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="show",
+        title="Severance",
+        external_id="rk-sev-s2",
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    # Non-owner gets 403 cancel_forbidden and nothing is deleted
+    client.cookies.set(COOKIE_NAME, issue_session(other_user.id))
+    resp_forbidden = client.post("/api/requests/dl-sonarrhash1/cancel")
+    assert resp_forbidden.status_code == 403
+    assert resp_forbidden.json()["error_code"] == "cancel_forbidden"
+    assert deleted_queue_ids == []
+
+    # Owner deletes all queue records sharing the downloadId and cancels matching audit
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp_ok = client.post("/api/requests/dl-sonarrhash1/cancel")
+    assert resp_ok.status_code == 200
+    assert resp_ok.json()["ok"] is True
+    assert deleted_queue_ids == [201, 202]
+
+    db.refresh(audit)
+    assert audit.result == "cancelled"
+
+
+def test_cancel_dl_request_radarr_short_circuits_sonarr(
+    client: TestClient, linked_viewer: User, monkeypatch
+):
+    """When Radarr cancels a dl-<hash> item, Sonarr queue lookup is skipped."""
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "test-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr-test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "test-key")
+
+    async def fake_radarr_queue():
+        return [
+            {
+                "id": 301,
+                "downloadId": "radarr-hit-hash",
+                "title": "Dune: Part Two",
+                "movie": {"id": 5, "title": "Dune: Part Two", "tags": [12]},
+            }
+        ]
+
+    async def fake_radarr_tags(_username: str):
+        return {12}
+
+    deleted_queue_ids: list[int] = []
+
+    async def fake_delete_queue_item(client_arg, queue_id, record):
+        assert client_arg is radarr
+        deleted_queue_ids.append(queue_id)
+        return True
+
+    sonarr_tags_spy = AsyncMock(side_effect=AssertionError("sonarr.get_user_tag_ids must not be called"))
+    sonarr_queue_spy = AsyncMock(side_effect=AssertionError("sonarr.get_queue must not be called"))
+
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", sonarr_tags_spy)
+    monkeypatch.setattr(sonarr, "get_queue", sonarr_queue_spy)
+    monkeypatch.setattr("app.routers.requests._delete_arr_queue_item", fake_delete_queue_item)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post("/api/requests/dl-radarr-hit-hash/cancel")
+    assert resp.status_code == 200
+    assert resp.json()["ok"] is True
+    assert deleted_queue_ids == [301]
+    assert sonarr_tags_spy.await_count == 0
+    assert sonarr_queue_spy.await_count == 0
+
+
+def test_cancel_dl_request_logs_warning_when_radarr_fails_and_falls_back_to_sonarr(
+    client: TestClient, linked_viewer: User, monkeypatch, caplog
+):
+    """When Radarr raises during dl-<hash> cancellation, a warning is logged and Sonarr still cancels."""
+    import logging
+
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "test-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr-test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "test-key")
+
+    async def failing_radarr_queue():
+        raise RuntimeError("radarr offline")
+
+    async def fake_tags(_username: str):
+        return {15}
+
+    async def fake_sonarr_queue():
+        return [
+            {
+                "id": 401,
+                "downloadId": "fallback-hash",
+                "title": "Andor",
+                "series": {"id": 9, "title": "Andor", "tags": [15]},
+            }
+        ]
+
+    deleted_queue_ids: list[int] = []
+
+    async def fake_delete_queue_item(client_arg, queue_id, record):
+        assert client_arg is sonarr
+        deleted_queue_ids.append(queue_id)
+        return True
+
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_tags)
+    monkeypatch.setattr(radarr, "get_queue", failing_radarr_queue)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_tags)
+    monkeypatch.setattr(sonarr, "get_queue", fake_sonarr_queue)
+    monkeypatch.setattr("app.routers.requests._delete_arr_queue_item", fake_delete_queue_item)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    with caplog.at_level(logging.WARNING, logger="app.routers.requests"):
+        resp = client.post("/api/requests/dl-fallback-hash/cancel")
+
+    assert resp.status_code == 200
+    assert resp.json()["ok"] is True
+    assert deleted_queue_ids == [401]
+    assert any(
+        "Failed to cancel Radarr queue item for hash fallback-hash: radarr offline" in rec.message
+        for rec in caplog.records
+    )
+
+
+def test_cancel_audit_logs_warnings_when_queue_scan_and_item_delete_fail(
+    client: TestClient, linked_viewer: User, db: Session, stub_plex_discover, monkeypatch, caplog
+):
+    """Queue inspection and per-item deletion failures log warnings without aborting cancellations."""
+    import logging
+
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "test-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr-test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "test-key")
+
+    async def failing_radarr_queue():
+        raise RuntimeError("radarr scan error")
+
+    async def fake_tags(_username: str):
+        return {22}
+
+    async def fake_sonarr_queue():
+        return [
+            {"id": 601, "series": {"title": "Fallout", "tags": [22]}},
+            {"id": 602, "series": {"title": "Fallout", "tags": [22]}},
+        ]
+
+    deleted_queue_ids: list[int] = []
+
+    async def partially_failing_delete(client_arg, queue_id, record):
+        assert client_arg is sonarr
+        if queue_id == 601:
+            raise RuntimeError("sonarr delete error")
+        deleted_queue_ids.append(queue_id)
+        return True
+
+    async def not_complete(**_kwargs):
+        return False
+
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_tags)
+    monkeypatch.setattr(radarr, "get_queue", failing_radarr_queue)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_tags)
+    monkeypatch.setattr(sonarr, "get_queue", fake_sonarr_queue)
+    monkeypatch.setattr("app.routers.requests._delete_arr_queue_item", partially_failing_delete)
+    monkeypatch.setattr("app.routers.requests.is_media_complete_on_server", not_complete)
+
+    movie_audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Arrival",
+        external_id="rk-arrival",
+        backend="pulsarr",
+        result="submitted",
+    )
+    show_audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="show",
+        title="Fallout",
+        external_id="rk-fallout",
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(movie_audit)
+    db.add(show_audit)
+    db.commit()
+    db.refresh(movie_audit)
+    db.refresh(show_audit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    with caplog.at_level(logging.WARNING, logger="app.routers.requests"):
+        resp_movie = client.post(f"/api/requests/{movie_audit.id}/cancel")
+        resp_show = client.post(f"/api/requests/{show_audit.id}/cancel")
+
+    assert resp_movie.status_code == 200
+    assert resp_movie.json()["ok"] is True
+    assert resp_show.status_code == 200
+    assert resp_show.json()["ok"] is True
+    assert deleted_queue_ids == [602]
+
+    db.refresh(movie_audit)
+    db.refresh(show_audit)
+    assert movie_audit.result == "cancelled"
+    assert show_audit.result == "cancelled"
+    assert any("Could not inspect Radarr queue: radarr scan error" in rec.message for rec in caplog.records)
+    assert any("Could not remove from Sonarr queue: sonarr delete error" in rec.message for rec in caplog.records)
+
+
