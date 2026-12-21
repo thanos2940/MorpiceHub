@@ -310,3 +310,63 @@ test("EN and EL i18n dictionaries define stuck escalation, search, and unmonitor
     }
   }
 });
+
+test("Requests progress status labels omit truncate and allow wrapping on mobile", async () => {
+  const cases = [
+    {
+      name: "downloading",
+      item: {
+        status: "downloading",
+        progress: 42,
+        eta: "14m",
+        download_speed: "12.4 MB/s",
+        stuck_reason: null,
+        stuck_message: null,
+      },
+      expectedText: "μένουν ",
+      toneClass: "text-label-2",
+    },
+    {
+      name: "importing",
+      item: {
+        status: "importing",
+        progress: 100,
+        eta: null,
+        download_speed: "0 B/s",
+        stuck_reason: null,
+        stuck_message: null,
+      },
+      expectedText: "Εισαγωγή στη βιβλιοθήκη…",
+      toneClass: "text-label-2",
+    },
+    {
+      name: "stuck",
+      item: {
+        status: "stuck",
+        progress: 42,
+        needs_owner: false,
+      },
+      expectedText: "Σταμάτησε στο 42%",
+      toneClass: "text-warning",
+    },
+  ];
+
+  for (const { name, item, expectedText, toneClass } of cases) {
+    const html = await renderCard(item, { lang: "el" });
+    const labelMatch = html.match(
+      new RegExp(`<span class="([^"]*${toneClass}[^"]*)">${expectedText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`),
+    );
+    assert.ok(labelMatch, `Expected ${name} progress status label containing "${expectedText}"`);
+    const classList = labelMatch[1].split(/\s+/);
+    assert.ok(!classList.includes("truncate"), `${name} status label must not use truncate`);
+    assert.ok(classList.includes("min-w-0"), `${name} status label must keep min-w-0`);
+    assert.ok(classList.includes("break-words"), `${name} status label must include break-words`);
+    assert.ok(classList.includes("leading-snug"), `${name} status label must include leading-snug`);
+    assert.match(
+      html,
+      /<span class="shrink-0 font-semibold tabular-nums [^"]*">\d+%<\/span>/,
+      `${name} percentage span must stay shrink-0`,
+    );
+  }
+});
+
