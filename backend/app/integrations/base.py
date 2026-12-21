@@ -619,6 +619,7 @@ class ServiceClient:
         max_attempts: int | None = None,
         deadline: float | None = None,
         record_breaker_success: bool = True,
+        record_read_timeout_failure: bool = True,
         **kwargs,
     ) -> httpx.Response:
         if deadline is not None and deadline - time.monotonic() <= 0:
@@ -675,8 +676,9 @@ class ServiceClient:
                 elif record_breaker_success:
                     self.breaker.record_success()
                 return response
-        except (httpx.TransportError, httpx.TimeoutException):
-            self.breaker.record_failure()
+        except (httpx.TransportError, httpx.TimeoutException) as exc:
+            if record_read_timeout_failure or not isinstance(exc, httpx.ReadTimeout):
+                self.breaker.record_failure()
             raise
         finally:
             if is_probe:

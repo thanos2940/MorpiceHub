@@ -14,11 +14,20 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+import respx
 
 from app.agent.handlers import ToolContext, get_playback_logs
 from app.agent.log_analysis import _parse_timestamp, extract_relevant_lines, redact
-from app.integrations.base import IntegrationError
-from app.integrations.plex import PlexClient, _extract_server_log_tail
+from app.integrations.base import (
+    DEFAULT_CONNECT_TIMEOUT,
+    CircuitBreakerOpenError,
+    IntegrationError,
+)
+from app.integrations.plex import (
+    DIAGNOSTICS_LOG_TIMEOUT,
+    PlexClient,
+    _extract_server_log_tail,
+)
 from app.models import Role, User
 
 NOW = datetime(2026, 9, 9, 21, 0, 0)
@@ -221,6 +230,111 @@ async def test_get_server_log_plain_text_fallback_and_errors():
     client_missing = _make_plex_client(_make_zip({"other.log": "hello"}))
     with pytest.raises(IntegrationError, match="main log file not present in archive"):
         await client_missing.get_server_log()
+
+
+async def _instant_sleep(_seconds: float) -> None:
+    return None
+
+
+@pytest.mark.asyncio
+async def test_get_server_log_uses_bounded_diagnostics_timeout(monkeypatch):
+    captured_timeouts: list[httpx.Timeout] = []
+    tail = "Jun 09, 2025 13:45:01.000 [0x1] INFO - BoundedTimeout\n"
+    blob = _make_zip({"Logs/Plex Media Server.log": tail})
+
+    class FakeClient:
+        async def request(self, method, url, **kwargs):
+            captured_timeouts.append(kwargs["timeout"])
+            return httpx.Response(200, content=blob)
+
+    async def fake_get_http_client():
+        return FakeClient()
+
+    monkeypatch.setattr("app.integrations.base.get_http_client", fake_get_http_client)
+
+    client = PlexClient()
+    client.base_url = "http://plex.local:32400"
+    client.token = "TEST_PLEX_TOKEN"
+    client.get_server_log.cache_clear()
+
+    result = await client.get_server_log()
+    assert result == tail
+    assert len(captured_timeouts) == 1
+    assert isinstance(captured_timeouts[0], httpx.Timeout)
+    assert captured_timeouts[0].read == DIAGNOSTICS_LOG_TIMEOUT == 30.0
+    assert captured_timeouts[0].connect == DEFAULT_CONNECT_TIMEOUT == 3.0
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_server_log_read_timeout_single_attempt_and_isolates_breaker():
+    client = PlexClient()
+    client.base_url = "http://plex.local:32400"
+    client.token = "TEST_PLEX_TOKEN"
+    client.get_server_log.cache_clear()
+
+    logs_route = respx.get("http://plex.local:32400/diagnostics/logs").mock(
+        side_effect=httpx.ReadTimeout("archive build too slow")
+    )
+    health_route = respx.get("http://plex.local:32400/").mock(
+        return_value=httpx.Response(200, json={"MediaContainer": {"machineIdentifier": "abc"}})
+    )
+
+    # Four consecutive ReadTimeouts: 1 HTTP attempt each (no retry) and 0 breaker failures.
+    for _ in range(4):
+        with pytest.raises(IntegrationError, match="log download failed"):
+            await client.get_server_log()
+
+    assert logs_route.call_count == 4
+    assert client.breaker.failures == 0
+    assert client.breaker.state == "closed"
+
+    # Unrelated Plex endpoints on the same client remain completely unaffected.
+    assert await client.healthcheck() is not None
+    assert health_route.call_count == 1
+    assert client.breaker.state == "closed"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_server_log_connect_errors_and_500_still_trip_breaker(monkeypatch):
+    monkeypatch.setattr(asyncio, "sleep", _instant_sleep)
+    client = PlexClient()
+    client.base_url = "http://plex.local:32400"
+    client.token = "TEST_PLEX_TOKEN"
+    client.get_server_log.cache_clear()
+
+    logs_route = respx.get("http://plex.local:32400/diagnostics/logs").mock(
+        side_effect=httpx.ConnectError("connection refused")
+    )
+
+    # ConnectError is retried (3 connect-only attempts) and records a breaker failure.
+    with pytest.raises(IntegrationError, match="log download failed"):
+        await client.get_server_log()
+    assert logs_route.call_count == 3
+    assert client.breaker.failures == 1
+    assert client.breaker.state == "closed"
+
+    # ConnectTimeout also records a breaker failure.
+    logs_route.mock(side_effect=httpx.ConnectTimeout("connect timed out"))
+    with pytest.raises(IntegrationError, match="log download failed"):
+        await client.get_server_log()
+    assert logs_route.call_count == 6
+    assert client.breaker.failures == 2
+    assert client.breaker.state == "closed"
+
+    # HTTP 500 records the third failure and opens the breaker.
+    logs_route.mock(return_value=httpx.Response(500, text="internal error"))
+    with pytest.raises(IntegrationError, match="HTTP 500 downloading logs"):
+        await client.get_server_log()
+    assert logs_route.call_count == 7
+    assert client.breaker.failures == 3
+    assert client.breaker.state == "open"
+
+    # Once open, get_server_log fails fast without hitting HTTP.
+    with pytest.raises(CircuitBreakerOpenError):
+        await client.get_server_log()
+    assert logs_route.call_count == 7
 
 
 @pytest.mark.asyncio
