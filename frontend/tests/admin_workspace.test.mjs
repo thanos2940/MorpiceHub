@@ -357,3 +357,26 @@ test("Admin.tsx stacks Users and Requests rows on mobile and wraps metadata line
     "Shared .row utility in index.css must remain intact",
   );
 });
+
+test("Admin.tsx useIsDesktop registers MediaQueryList change listeners directly without deprecated fallbacks", () => {
+  const admin = readSrc("pages/Admin.tsx");
+  const hookMatch = admin.match(/function useIsDesktop\(\): boolean \{[\s\S]*?\n\}/);
+  assert.ok(hookMatch, "Admin.tsx must define useIsDesktop");
+  const hook = hookMatch[0];
+
+  assert.match(
+    hook,
+    /mq\.addEventListener\("change",\s*onChange\)/,
+    "useIsDesktop must register MediaQueryList change listeners with mq.addEventListener",
+  );
+  assert.match(
+    hook,
+    /mq\.removeEventListener\("change",\s*onChange\)/,
+    "useIsDesktop must clean up MediaQueryList change listeners with mq.removeEventListener",
+  );
+  assert.doesNotMatch(
+    admin,
+    /\b(?:addListener|removeListener)\b/,
+    "Admin.tsx must not call deprecated MediaQueryList addListener/removeListener methods",
+  );
+});
