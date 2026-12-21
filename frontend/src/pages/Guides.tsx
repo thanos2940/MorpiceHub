@@ -53,6 +53,7 @@ import type {
   LocalizedGuideContent,
 } from "../data/guidesTypes";
 import { useTabReselect } from "../hooks/useTabReselect";
+import { scrollElementIntoView } from "../utils/scroll";
 
 // DeviceFrame and the 29 PlexMockups scenes are only rendered inside an active
 // guide walkthrough. Defer them off the Step 1 / Step 2 wizard initial chunk
@@ -615,14 +616,7 @@ function InteractiveGuideViewer({
   // Reset celebration when switching platforms and scroll the active device pill into view
   useEffect(() => {
     setShowCelebration(false);
-    const activePill = platformButtonRefs.current[platformId];
-    if (!activePill || typeof activePill.scrollIntoView !== "function") return;
-    const prefersReducedMotion =
-      typeof window !== "undefined" &&
-      typeof window.matchMedia === "function" &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    activePill.scrollIntoView({
-      behavior: prefersReducedMotion ? "auto" : "smooth",
+    scrollElementIntoView(platformButtonRefs.current[platformId], {
       inline: "center",
       block: "nearest",
     });
