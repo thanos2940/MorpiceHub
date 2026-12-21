@@ -7,6 +7,7 @@ import { useAuth } from "../auth";
 import { usePolling } from "../hooks/usePolling";
 import { useUndoableDelete } from "../hooks/useUndoableDelete";
 import { useAppConfig } from "../appConfig";
+import { formatShortDate } from "../utils/dateFormat";
 import { getActiveDownloadSpeed, humanEtaLabel, isIdleDownloadSpeed } from "../utils/media";
 
 import {
@@ -2720,16 +2721,6 @@ function LeavingSoonCard({
   );
 }
 
-function formatQuotaResetDate(raw: string | null | undefined, lang: "el" | "en"): string | null {
-  if (!raw) return null;
-  const parsed = new Date(raw);
-  if (Number.isNaN(parsed.getTime())) return raw;
-  return parsed.toLocaleDateString(lang === "el" ? "el-GR" : "en-US", {
-    month: "short",
-    day: "numeric",
-  });
-}
-
 function formatQuotaCompactSummary(
   quota: UserQuotaSummary,
   t: TFunction,
@@ -2780,7 +2771,7 @@ function QuotaMeterDetails({
 }) {
   const { t } = useTranslation();
   const rawReset = quota.movie?.reset_date || quota.show?.reset_date;
-  const resetDate = formatQuotaResetDate(rawReset, lang);
+  const resetDate = formatShortDate(rawReset, lang);
   const exceeded = Boolean(quota.any_exceeded);
 
   const movieCap = quota.movie?.watchlist_cap;

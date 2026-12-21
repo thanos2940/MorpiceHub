@@ -18,6 +18,7 @@ import type {
   TimingConfirmation,
 } from "../api";
 import { useAppConfig } from "../appConfig";
+import { formatShortDate } from "../utils/dateFormat";
 import { localizeEscalationStatus } from "../utils/widgetI18n";
 import {
   AlertIcon,
@@ -156,16 +157,6 @@ function ActionButtons({
       </div>
     </>
   );
-}
-
-function formatConfirmResetDate(raw: string | null | undefined, language: string): string | null {
-  if (!raw) return null;
-  const parsed = new Date(raw);
-  if (Number.isNaN(parsed.getTime())) return raw;
-  return parsed.toLocaleDateString(language.startsWith("el") ? "el-GR" : "en-US", {
-    month: "short",
-    day: "numeric",
-  });
 }
 
 export function ConfirmationCard({
@@ -665,7 +656,7 @@ export function ConfirmationCard({
   const showQuotaWarning = Boolean(
     quotaWarn && (quotaWarn.exceeded || quotaWarn.watchlist_cap_exceeded),
   );
-  const resetText = formatConfirmResetDate(quotaWarn?.reset_date, i18n.language);
+  const resetText = formatShortDate(quotaWarn?.reset_date, i18n.language);
 
   return (
     <ActionCard
