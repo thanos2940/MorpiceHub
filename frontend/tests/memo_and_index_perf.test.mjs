@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
+import React from "react";
 import { createServer } from "vite";
 
 // Regression & benchmark suite for subtitle lookup indexing, memoized filters/cards,
@@ -28,7 +29,7 @@ const {
   formatRequestDate,
 } = requestsMod;
 const { clockTime } = subtitlesMod;
-const { formatDateTime, formatDateOnly } = adminMod;
+const { formatDateTime, formatDateOnly, EscalationCard } = adminMod;
 
 const ACTIVE_SUB_STATES = new Set([
   "in_progress",
@@ -330,11 +331,385 @@ test("memoization and indexing regressions are guarded in Requests.tsx, Subtitle
   assert.match(adminSrc, /const UserInviteForm = memo\(function UserInviteForm/);
   assert.match(adminSrc, /const UserRow = memo\(function UserRow/);
   assert.ok(!adminSrc.includes("setApprovalNotes"), "Approval note state must be isolated inside ApprovalCard");
-  assert.ok(adminSrc.includes("onReplyChange={handleReplyChange}"), "Must pass stable handleReplyChange to EscalationCard");
+  assert.ok(!adminSrc.includes("setReplies"), "Escalation reply state must be isolated inside EscalationCard");
+  assert.ok(!adminSrc.includes("onReplyChange={handleReplyChange}"), "AdminPage must not pass parent onReplyChange to EscalationCard");
+  assert.ok(adminSrc.includes("draftsRef={replyDraftsRef}"), "AdminPage must pass stable replyDraftsRef to EscalationCard");
   assert.ok(adminSrc.includes("onUpdateStatus={handleUpdateEscalation}"), "Must pass stable handleUpdateEscalation to EscalationCard");
   assert.ok(adminSrc.includes("onApprove={handleApproveItem}"), "Must pass stable handleApproveItem to ApprovalCard");
   assert.ok(adminSrc.includes("onRequestReject={handleRequestRejectApproval}"), "Must pass stable handleRequestRejectApproval to ApprovalCard");
   assert.ok(adminSrc.includes("onToggleLibrary={toggleLibrary}"), "Must pass stable toggleLibrary to UserInviteForm");
   assert.ok(adminSrc.includes("onToggleCanRequest={handleToggleCanRequest}"), "Must pass stable handleToggleCanRequest to UserRow");
   assert.ok(!adminSrc.includes("[replies, t, loadOverview]"), "updateEscalation must not depend on replies state");
+});
+
+function createMinimalDom() {
+  class StubElement {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase();
+      this.nodeName = this.tagName;
+      this.nodeType = 1;
+      this.children = [];
+      this.childNodes = this.children;
+      this.parentNode = null;
+      this.style = {};
+      this.attributes = new Map();
+      this._value = "";
+      this.defaultValue = "";
+      this.disabled = false;
+    }
+    get firstChild() {
+      return this.children[0] ?? null;
+    }
+    get value() {
+      return this._value;
+    }
+    set value(v) {
+      this._value = v == null ? "" : String(v);
+    }
+    get textContent() {
+      return this.children.map((c) => c.textContent ?? c.nodeValue ?? "").join("");
+    }
+    set textContent(val) {
+      this.children.length = 0;
+      if (val !== "" && val != null) {
+        const text = new StubTextNode(val);
+        text.parentNode = this;
+        text.ownerDocument = this.ownerDocument;
+        this.children.push(text);
+      }
+    }
+    appendChild(child) {
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    }
+    insertBefore(child, ref) {
+      child.parentNode = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx === -1) this.children.push(child);
+      else this.children.splice(idx, 0, child);
+      return child;
+    }
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx !== -1) this.children.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    }
+    setAttribute(name, val) {
+      this.attributes.set(name, String(val));
+    }
+    removeAttribute(name) {
+      this.attributes.delete(name);
+    }
+    getAttribute(name) {
+      return this.attributes.get(name) ?? null;
+    }
+    addEventListener() {}
+    removeEventListener() {}
+  }
+
+  class StubTextNode {
+    constructor(text) {
+      this.nodeType = 3;
+      this.nodeValue = String(text);
+      this.parentNode = null;
+    }
+  }
+
+  const stubDocument = {
+    nodeType: 9,
+    documentElement: { lang: "en" },
+    body: new StubElement("body"),
+    activeElement: null,
+    createElement(tag) {
+      const el = new StubElement(tag);
+      el.ownerDocument = stubDocument;
+      return el;
+    },
+    createElementNS(_ns, tag) {
+      const el = new StubElement(tag);
+      el.ownerDocument = stubDocument;
+      return el;
+    },
+    createTextNode(text) {
+      const node = new StubTextNode(text);
+      node.ownerDocument = stubDocument;
+      return node;
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  class StubIFrameElement extends StubElement {}
+
+  const stubWindow = {
+    document: stubDocument,
+    HTMLElement: StubElement,
+    HTMLIFrameElement: StubIFrameElement,
+    addEventListener() {},
+    removeEventListener() {},
+    requestAnimationFrame: (cb) => setTimeout(cb, 0),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+  };
+  stubDocument.defaultView = stubWindow;
+  return { stubDocument, stubWindow, StubElement, StubIFrameElement };
+}
+
+function findNodes(root, predicate, out = []) {
+  if (!root) return out;
+  if (predicate(root)) out.push(root);
+  if (Array.isArray(root.children)) {
+    for (const child of root.children) findNodes(child, predicate, out);
+  }
+  return out;
+}
+
+function getText(node) {
+  if (!node) return "";
+  if (node.nodeType === 3) return node.nodeValue ?? "";
+  if (!Array.isArray(node.children)) return "";
+  return node.children.map(getText).join("");
+}
+
+function getReactProps(node) {
+  const key = Object.keys(node).find((k) => k.startsWith("__reactProps$"));
+  return key ? node[key] : null;
+}
+
+test("EscalationCard isolates reply typing from parent renders while preserving drafts across filter switches and failed submits", async () => {
+  const { createRoot } = await import("react-dom/client");
+  const { act, useCallback, useMemo, useRef, useState } = React;
+  const dom = createMinimalDom();
+
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevHTMLElement = globalThis.HTMLElement;
+  const prevHTMLIFrameElement = globalThis.HTMLIFrameElement;
+  const prevActEnv = globalThis.IS_REACT_ACT_ENVIRONMENT;
+
+  globalThis.window = dom.stubWindow;
+  globalThis.document = dom.stubDocument;
+  globalThis.HTMLElement = dom.StubElement;
+  globalThis.HTMLIFrameElement = dom.StubIFrameElement;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+  const container = dom.stubDocument.createElement("div");
+  const root = createRoot(container);
+
+  try {
+    let parentRenderCount = 0;
+    let setFilterExternal = null;
+    let nextSubmitSucceeds = true;
+    const submitCalls = [];
+
+    const initialItems = [
+      {
+        id: 101,
+        user: "alice",
+        summary: "Playback buffering on Apple TV",
+        status: "open",
+        created_at: "2026-03-15T14:30:00.000Z",
+        admin_reply: null,
+        replied_at: null,
+        context: { sessions: [] },
+      },
+      {
+        id: 102,
+        user: "bob",
+        summary: "Subtitles out of sync",
+        status: "open",
+        created_at: "2026-03-15T15:00:00.000Z",
+        admin_reply: null,
+        replied_at: null,
+        context: { sessions: [] },
+      },
+    ];
+
+    let exposedDraftsRef = null;
+
+    function AdminPageHarness() {
+      parentRenderCount += 1;
+      const [filter, setFilter] = useState("open");
+      const [escalations, setEscalations] = useState(initialItems);
+      const replyDraftsRef = useRef({});
+      exposedDraftsRef = replyDraftsRef;
+      setFilterExternal = setFilter;
+
+      const filteredEscalations = useMemo(() => {
+        if (filter === "open") return escalations.filter((e) => e.status !== "resolved");
+        if (filter === "resolved") return escalations.filter((e) => e.status === "resolved");
+        return escalations;
+      }, [escalations, filter]);
+
+      const handleUpdateEscalation = useCallback(async (id, status, reply) => {
+        const replyText = reply.trim();
+        submitCalls.push({ id, status, reply: replyText || undefined });
+        if (!nextSubmitSucceeds) {
+          return false;
+        }
+        setEscalations((prev) =>
+          prev.map((e) =>
+            e.id === id
+              ? { ...e, status, admin_reply: replyText || e.admin_reply }
+              : e,
+          ),
+        );
+        delete replyDraftsRef.current[id];
+        return true;
+      }, []);
+
+      return React.createElement(
+        "div",
+        null,
+        filteredEscalations.map((item) =>
+          React.createElement(EscalationCard, {
+            key: item.id,
+            item,
+            lang: "en",
+            draftsRef: replyDraftsRef,
+            saving: false,
+            onUpdateStatus: handleUpdateEscalation,
+          }),
+        ),
+      );
+    }
+
+    await act(async () => {
+      root.render(React.createElement(AdminPageHarness));
+    });
+
+    assert.strictEqual(parentRenderCount, 1, "Initial mount renders parent once");
+
+    const getTextareas = () => findNodes(container, (n) => n.tagName === "TEXTAREA");
+    const getButtons = () => findNodes(container, (n) => n.tagName === "BUTTON");
+
+    assert.strictEqual(getTextareas().length, 2, "Both open escalation cards render textareas");
+    assert.ok(
+      getText(getButtons()[0]).includes("admin.markResolved"),
+      "Resolve button shows markResolved when reply is empty",
+    );
+
+    // 1. Type multiple keystrokes into the first EscalationCard — parent render count must stay flat
+    for (const draft of ["F", "Fi", "Fix", "Fixed", "Fixed the transcode profile"]) {
+      await act(async () => {
+        const textarea = getTextareas()[0];
+        getReactProps(textarea).onChange({ target: { value: draft } });
+      });
+    }
+
+    assert.strictEqual(
+      parentRenderCount,
+      1,
+      "Typing in EscalationCard must NOT trigger AdminPage re-renders",
+    );
+    assert.strictEqual(getTextareas()[0].value, "Fixed the transcode profile");
+    assert.strictEqual(exposedDraftsRef.current[101], "Fixed the transcode profile");
+
+    // Verify resolve button switches label when reply is non-empty
+    assert.ok(
+      getText(getButtons()[0]).includes("admin.sendReplyAndResolve"),
+      "Resolve button switches to sendReplyAndResolve when reply is non-empty",
+    );
+
+    // 2. Switch filter to 'resolved' (unmounts card 101) and back to 'open' (remounts card 101)
+    await act(async () => {
+      setFilterExternal("resolved");
+    });
+    assert.strictEqual(getTextareas().length, 0, "Open cards unmount under resolved filter");
+    assert.strictEqual(
+      exposedDraftsRef.current[101],
+      "Fixed the transcode profile",
+      "Draft stays in replyDraftsRef while unmounted",
+    );
+
+    await act(async () => {
+      setFilterExternal("open");
+    });
+    assert.strictEqual(
+      getTextareas()[0].value,
+      "Fixed the transcode profile",
+      "Draft is restored when EscalationCard remounts after filter switch",
+    );
+
+    // 3. Failed submit must preserve both local textarea value and replyDraftsRef
+    nextSubmitSucceeds = false;
+    await act(async () => {
+      await getReactProps(getButtons()[0]).onClick();
+    });
+    assert.strictEqual(submitCalls.length, 1);
+    assert.deepStrictEqual(submitCalls[0], {
+      id: 101,
+      status: "resolved",
+      reply: "Fixed the transcode profile",
+    });
+    assert.strictEqual(
+      getTextareas()[0].value,
+      "Fixed the transcode profile",
+      "Local reply draft must be preserved after failed submit",
+    );
+    assert.strictEqual(
+      exposedDraftsRef.current[101],
+      "Fixed the transcode profile",
+      "replyDraftsRef must be preserved after failed submit",
+    );
+
+    // 4. Successful acknowledge keeps card mounted under 'open' filter and clears local reply + ref
+    nextSubmitSucceeds = true;
+    await act(async () => {
+      // Second button in card 101 is Acknowledge
+      await getReactProps(getButtons()[1]).onClick();
+    });
+    assert.strictEqual(submitCalls.length, 2);
+    assert.deepStrictEqual(submitCalls[1], {
+      id: 101,
+      status: "acknowledged",
+      reply: "Fixed the transcode profile",
+    });
+    assert.strictEqual(
+      getTextareas()[0].value,
+      "",
+      "Local reply must clear after successful acknowledge while card stays mounted",
+    );
+    assert.strictEqual(
+      exposedDraftsRef.current[101],
+      undefined,
+      "replyDraftsRef must delete entry after successful acknowledge",
+    );
+
+    // 5. Type a draft on card 102 and resolve it under 'open' filter (card unmounts) — ref must still be deleted
+    const rendersBeforeCard2Type = parentRenderCount;
+    await act(async () => {
+      getReactProps(getTextareas()[1]).onChange({ target: { value: "Resynced subs" } });
+    });
+    assert.strictEqual(
+      parentRenderCount,
+      rendersBeforeCard2Type,
+      "Typing in sibling EscalationCard must not re-render parent",
+    );
+    assert.strictEqual(exposedDraftsRef.current[102], "Resynced subs");
+
+    // Card 101 is now acknowledged (1 button: Resolve), so card 102's Resolve button is index 1
+    await act(async () => {
+      await getReactProps(getButtons()[1]).onClick();
+    });
+    assert.strictEqual(
+      exposedDraftsRef.current[102],
+      undefined,
+      "replyDraftsRef must delete entry after successful resolve even when card unmounts",
+    );
+  } finally {
+    try {
+      await act(async () => {
+        root.unmount();
+      });
+    } catch {
+      // Ignore unmount cleanup errors if the test body threw during render
+    }
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.HTMLElement = prevHTMLElement;
+    globalThis.HTMLIFrameElement = prevHTMLIFrameElement;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+  }
 });
