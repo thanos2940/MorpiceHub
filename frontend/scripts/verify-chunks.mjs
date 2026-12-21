@@ -274,7 +274,7 @@ if (!fs.existsSync(assetsDir)) {
     }
   }
 
-  const MAX_MARKDOWN_CHUNK_BYTES = 60 * 1024;
+  const MAX_MARKDOWN_CHUNK_BYTES = 25 * 1024;
   if (foundChunks.Markdown) {
     const markdownBytes = fs.statSync(path.join(assetsDir, foundChunks.Markdown)).size;
     if (markdownBytes > MAX_MARKDOWN_CHUNK_BYTES) {
@@ -400,5 +400,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  "Chunk split verification passed: Chat, Login, Markdown (<=60 kB raw), ChatWidgets (<=38 kB raw), AdminChatWidgets, ChatConfirmationCards, ui-shared, media-shared, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks, and all lazy routes stay within 6 non-vendor chunks.",
+  "Chunk split verification passed: Chat, Login, Markdown (<=25 kB raw), ChatWidgets (<=38 kB raw), AdminChatWidgets, ChatConfirmationCards, ui-shared, media-shared, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks, and all lazy routes stay within 6 non-vendor chunks.",
 );

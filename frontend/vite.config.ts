@@ -104,8 +104,6 @@ export default defineConfig({
 
           // Preserve the exact vendor chunk (react, react-dom, react/jsx-runtime,
           // react-router-dom, i18next, react-i18next and their transitive deps).
-          // `marked` (used by `src/components/Markdown.tsx`) is deliberately NOT
-          // included here so it stays off the critical path in the async Markdown chunk.
           const pkgName = getNodeModulePackageName(cleanId);
           if ((pkgName && VENDOR_PACKAGES.has(pkgName)) || cleanId.includes("commonjsHelpers")) {
             return "vendor";

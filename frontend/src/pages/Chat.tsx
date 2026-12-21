@@ -83,7 +83,7 @@ import {
   TrashIcon,
   XIcon,
 } from "../components/Icons";
-// The marked-backed Markdown renderer is kept in an async chunk because the
+// The Markdown renderer (with its in-repo GFM lexer) is kept in an async chunk because the
 // landing screen — the most-visited view in the app — renders no markdown at
 // all. Deferred so the first paint doesn't pay for it, and warmed on send so
 // it has almost always arrived by the time the first token does.
