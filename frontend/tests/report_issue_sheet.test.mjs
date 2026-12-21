@@ -330,7 +330,10 @@ async function loadModules() {
     i18n: i18nMod.default,
     api: apiMod.api,
     ApiError: apiMod.ApiError,
+    NetworkError: apiMod.NetworkError,
+    RequestTimeoutError: apiMod.RequestTimeoutError,
     ReportIssueSheet: sheetMod.default,
+    resolveReportIssueError: sheetMod.resolveReportIssueError,
     createRoot,
   };
 }
@@ -652,13 +655,18 @@ test("ReportIssueSheet locks submission, textarea, and close controls across mid
 
       assert.equal(getReactProps(getSubmitButton()).disabled, false, "submit button unlocks after rejection");
       assert.equal(getReactProps(getTextarea()).disabled, false, "textarea unlocks after rejection");
-      assert.ok(dom.stubDocument.body.textContent.includes("Webhook unavailable"));
+      const localizedFallback = i18n.t("triage.reportSendFailed");
+      assert.ok(dom.stubDocument.body.textContent.includes(localizedFallback));
+      assert.ok(
+        !dom.stubDocument.body.textContent.includes("Webhook unavailable"),
+        "raw ApiError.message must never be rendered",
+      );
 
       await renderSheet({
         fallbackSession: makeSession("Andor", "Chrome", { progress_percent: 60 }),
       });
       assert.ok(
-        dom.stubDocument.body.textContent.includes("Webhook unavailable"),
+        dom.stubDocument.body.textContent.includes(localizedFallback),
         "error message must not be cleared by subsequent fallbackSession polls",
       );
 
@@ -717,4 +725,118 @@ test("Sheet exposes draggable header slot with 44px fallback grabber and wraps c
     /export function ConfirmSheet[\s\S]*?<Sheet[\s\S]*?header=\{[\s\S]*?<h2 id=\{titleId\}/,
     "ConfirmSheet must pass its title block through Sheet's header prop",
   );
+});
+
+test("ReportIssueSheet never renders raw err.message or err.detail", () => {
+  assert.doesNotMatch(sheetSrc, /err\.message/, "ReportIssueSheet.tsx must not render raw err.message");
+  assert.doesNotMatch(sheetSrc, /err\.detail/, "ReportIssueSheet.tsx must not render raw err.detail");
+  assert.match(sheetSrc, /setError\(resolveReportIssueError\(err, t\)\);/);
+});
+
+test("triage.reportErrors keys exist in both en and el dictionaries", async () => {
+  const { i18n } = await loadModules();
+  for (const key of [
+    "triage.reportErrors.conversation_not_found",
+    "triage.reportErrors.invalid_summary",
+    "triage.reportErrors.rate_limited",
+  ]) {
+    assert.ok(i18n.exists(key, { lng: "en" }), `Missing English key: ${key}`);
+    assert.ok(i18n.exists(key, { lng: "el" }), `Missing Greek key: ${key}`);
+    assert.match(
+      i18n.t(key, { lng: "el" }),
+      /[\u0370-\u03FF]/,
+      `Expected Greek characters for ${key}`,
+    );
+  }
+});
+
+test("resolveReportIssueError localizes 404, 400, 422, 429, 500, NetworkError, RequestTimeoutError, and unknown errors in en and el", async () => {
+  const { i18n, ApiError, NetworkError, RequestTimeoutError, resolveReportIssueError } =
+    await loadModules();
+
+  for (const lng of ["en", "el"]) {
+    await i18n.changeLanguage(lng);
+    const t = i18n.t.bind(i18n);
+
+    // 404 with structured errorCode
+    const err404Structured = new ApiError(404, "Conversation not found", "conversation_not_found");
+    assert.equal(
+      resolveReportIssueError(err404Structured, t),
+      t("triage.reportErrors.conversation_not_found"),
+    );
+
+    // 404 without errorCode (status fallback)
+    const err404Status = new ApiError(404, "Conversation not found");
+    assert.equal(
+      resolveReportIssueError(err404Status, t),
+      t("triage.reportErrors.conversation_not_found"),
+    );
+
+    // 400 without errorCode
+    const err400 = new ApiError(400, "Bad request");
+    assert.equal(
+      resolveReportIssueError(err400, t),
+      t("triage.reportErrors.invalid_summary"),
+    );
+
+    // 422 FastAPI validation error
+    const err422 = new ApiError(422, "Issue description cannot be empty.");
+    assert.equal(
+      resolveReportIssueError(err422, t),
+      t("triage.reportErrors.invalid_summary"),
+    );
+
+    // 429 rate limit
+    const err429 = new ApiError(429, "Too many requests");
+    assert.equal(
+      resolveReportIssueError(err429, t),
+      t("triage.reportErrors.rate_limited"),
+    );
+
+    // 500 server error -> localized fallback, never raw detail
+    const err500 = new ApiError(500, "Internal Server Error");
+    assert.equal(resolveReportIssueError(err500, t), t("triage.reportSendFailed"));
+    assert.notEqual(resolveReportIssueError(err500, t), "Internal Server Error");
+
+    // Unknown errorCode on 502 -> localized fallback
+    const errUnknownCode = new ApiError(502, "Upstream proxy failed", "unknown_future_code");
+    assert.equal(resolveReportIssueError(errUnknownCode, t), t("triage.reportSendFailed"));
+
+    // NetworkError -> offline banner
+    assert.equal(resolveReportIssueError(new NetworkError(), t), t("common.offlineBanner"));
+
+    // RequestTimeoutError -> request timeout
+    assert.equal(
+      resolveReportIssueError(new RequestTimeoutError(), t),
+      t("common.requestTimeout"),
+    );
+
+    // Unknown plain Error and non-Error -> localized fallback
+    assert.equal(
+      resolveReportIssueError(new Error("Raw English failure"), t),
+      t("triage.reportSendFailed"),
+    );
+    assert.equal(resolveReportIssueError("unexpected", t), t("triage.reportSendFailed"));
+
+    if (lng === "el") {
+      for (const candidate of [
+        err404Structured,
+        err404Status,
+        err400,
+        err422,
+        err429,
+        err500,
+        new NetworkError(),
+        new Error("Raw English failure"),
+      ]) {
+        assert.match(
+          resolveReportIssueError(candidate, t),
+          /[\u0370-\u03FF]/,
+          "Greek locale must always produce Greek text",
+        );
+      }
+    }
+  }
+
+  await i18n.changeLanguage("en");
 });

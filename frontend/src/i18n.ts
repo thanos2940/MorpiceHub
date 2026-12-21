@@ -787,6 +787,11 @@ export const en = {
     reportDiagnosticsLoading: "Checking active playback…",
     reportSendFailed: "Could not send your report right now. Please try again.",
     reportSentTitle: "Report sent",
+    reportErrors: {
+      conversation_not_found: "This conversation could not be found. Start a new chat and try sending your report again.",
+      invalid_summary: "Please enter a valid description of the issue and try again.",
+      rate_limited: "Too many reports sent recently. Please wait a moment and try again.",
+    },
   },
   admin: {
     title: "Admin",
@@ -2099,6 +2104,11 @@ export const el: typeof en = {
     reportDiagnosticsLoading: "Έλεγχος ενεργής αναπαραγωγής…",
     reportSendFailed: "Δεν ήταν δυνατή η αποστολή της αναφοράς αυτή τη στιγμή. Δοκίμασε ξανά.",
     reportSentTitle: "Η αναφορά στάλθηκε",
+    reportErrors: {
+      conversation_not_found: "Αυτή η συνομιλία δεν βρέθηκε. Ξεκίνα μια νέα συνομιλία και δοκίμασε ξανά να στείλεις την αναφορά σου.",
+      invalid_summary: "Γράψε μια έγκυρη περιγραφή του προβλήματος και δοκίμασε ξανά.",
+      rate_limited: "Στάλθηκαν πολλές αναφορές πρόσφατα. Περίμενε λίγο και δοκίμασε ξανά.",
+    },
   },
   admin: {
     title: "Διαχείριση",

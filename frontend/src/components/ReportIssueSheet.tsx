@@ -1,9 +1,49 @@
 import { useEffect, useId, useRef, useState } from "react";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 
-import { api, ApiError, type PlaybackSession } from "../api";
+import {
+  api,
+  ApiError,
+  NetworkError,
+  RequestTimeoutError,
+  type PlaybackSession,
+} from "../api";
 import { AlertIcon, DiscordIcon, SendIcon, Spinner, XIcon, ZapIcon } from "./Icons";
 import { Sheet } from "./Sheet";
+
+const REPORT_ERROR_STATUS_KEYS: Readonly<Record<number, string>> = {
+  400: "invalid_summary",
+  404: "conversation_not_found",
+  422: "invalid_summary",
+  429: "rate_limited",
+};
+
+export function resolveReportIssueError(err: unknown, t: TFunction): string {
+  if (err instanceof RequestTimeoutError) {
+    return t("common.requestTimeout");
+  }
+  if (err instanceof NetworkError) {
+    return t("common.offlineBanner");
+  }
+  if (err instanceof ApiError) {
+    const errorCode = err.errorCode?.trim();
+    if (errorCode) {
+      const localized = t(`triage.reportErrors.${errorCode}`, { defaultValue: "" });
+      if (localized) {
+        return localized;
+      }
+    }
+    const statusKey = REPORT_ERROR_STATUS_KEYS[err.status];
+    if (statusKey) {
+      return t(`triage.reportErrors.${statusKey}`, {
+        defaultValue: t("triage.reportSendFailed"),
+      });
+    }
+    return t("triage.reportSendFailed");
+  }
+  return t("triage.reportSendFailed");
+}
 
 export interface ReportIssueResult {
   ok: boolean;
@@ -123,11 +163,7 @@ export default function ReportIssueSheet({
     } catch (err) {
       submittingRef.current = false;
       setSubmitting(false);
-      if (err instanceof ApiError && err.message) {
-        setError(err.message);
-      } else {
-        setError(t("triage.reportSendFailed"));
-      }
+      setError(resolveReportIssueError(err, t));
     }
   };
 

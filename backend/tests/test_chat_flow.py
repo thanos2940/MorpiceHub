@@ -757,6 +757,7 @@ def test_submit_escalation_with_active_conversation_links_and_appends_outcome(
         json={"summary": "Test report", "conversation_id": other_conv.id},
     )
     assert forbidden.status_code == 404
+    assert forbidden.json()["error_code"] == "conversation_not_found"
 
 
 def _stub_arr_for_download(monkeypatch, *, in_library: bool = True):
