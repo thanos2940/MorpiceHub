@@ -1999,6 +1999,30 @@ async def trigger_auto_search(
         ) from exc
 
 
+def _pick_priority_integration_error(errors: list[IntegrationError]) -> IntegrationError:
+    """Select the highest-priority IntegrationError for client reporting.
+
+    Maintenance and open circuit breakers (HTTP 503) take precedence over
+    generic upstream failures (HTTP 502).
+    """
+    for err in errors:
+        if isinstance(err, ServiceMaintenanceError):
+            return err
+    for err in errors:
+        if isinstance(err, CircuitBreakerOpenError):
+            return err
+    return errors[0]
+
+
+def _log_cancel_integration_error(context: str, exc: IntegrationError) -> None:
+    if isinstance(exc, ServiceMaintenanceError):
+        log.info("%s (maintenance mode): %s", context, exc)
+    elif isinstance(exc, CircuitBreakerOpenError):
+        log.info("%s (circuit breaker open): %s", context, exc)
+    else:
+        log.warning("%s: %s", context, exc)
+
+
 @router.post("/{request_id}/cancel")
 async def cancel_request(
     request_id: str,
@@ -2040,8 +2064,19 @@ async def cancel_request(
                 wl_items = await plex_discover.get_watchlist(plex_token)
                 watchlist_checked = True
                 wl_match = _WatchlistIndex(wl_items).find(audit.external_id, audit.title)
+            except (ServiceMaintenanceError, CircuitBreakerOpenError) as exc:
+                raise map_integration_error(
+                    exc,
+                    fallback_error_code="watchlist_remove_failed",
+                    fallback_detail="Failed to inspect watchlist.",
+                    logger=log,
+                    log_context=f"Could not inspect Plex watchlist during cancel for audit {audit.id}",
+                ) from exc
             except Exception as exc:
-                log.warning("Could not inspect Plex watchlist during cancel: %s", exc)
+                log.warning(
+                    "Could not inspect Plex watchlist during cancel: %s",
+                    redact_secrets(str(exc)),
+                )
 
         # Parse optional metadata (season, year, external IDs) from audit.detail
         parsed_year: int | None = None
@@ -2125,8 +2160,28 @@ async def cancel_request(
         if should_remove_watchlist:
             try:
                 await plex_discover.remove_from_watchlist(watchlist_rk, plex_token)
+            except IntegrationError as exc:
+                raise map_integration_error(
+                    exc,
+                    fallback_error_code="watchlist_remove_failed",
+                    fallback_detail="Failed to remove from watchlist.",
+                    logger=log,
+                    log_context=(
+                        f"Could not remove {watchlist_rk} from watchlist "
+                        f"during cancel for audit {audit.id}"
+                    ),
+                ) from exc
             except Exception as exc:
-                log.warning("Could not remove %s from watchlist: %s", watchlist_rk, exc)
+                log.warning(
+                    "Could not remove %s from watchlist: %s",
+                    watchlist_rk,
+                    redact_secrets(str(exc)),
+                )
+                raise StructuredHTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    error_code="watchlist_remove_failed",
+                    detail="Failed to remove from watchlist.",
+                ) from exc
 
         # 2. Tear down matching Radarr/Sonarr queue items and any lingering qBittorrent torrents
         teardown = await _teardown_user_downloads(
@@ -2153,10 +2208,23 @@ async def cancel_request(
             dl_telemetry = await get_filtered_download_telemetry(
                 user, include_queue_records=True
             )
+        except IntegrationError as exc:
+            raise map_integration_error(
+                exc,
+                fallback_error_code="download_cancel_failed",
+                fallback_detail="Failed to fetch download telemetry.",
+                logger=log,
+                log_context=f"Failed to fetch download telemetry for {request_id}",
+            ) from exc
         except Exception as exc:
-            log.warning("Failed to fetch download telemetry for %s: %s", request_id, exc)
-            raise HTTPException(
+            log.warning(
+                "Failed to fetch download telemetry for %s: %s",
+                request_id,
+                redact_secrets(str(exc)),
+            )
+            raise StructuredHTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
+                error_code="download_cancel_failed",
                 detail="Failed to fetch download telemetry.",
             ) from exc
 
@@ -2165,13 +2233,42 @@ async def cancel_request(
             dl for dl in user_dls if _synthetic_download_id_for_item(dl) == request_id
         ]
         if not matched_items:
-            raise HTTPException(
+            telemetry_errors = [
+                err
+                for err in (dl_telemetry.get("_integration_errors") or [])
+                if isinstance(err, IntegrationError)
+            ]
+            if telemetry_errors:
+                raise map_integration_error(
+                    _pick_priority_integration_error(telemetry_errors),
+                    fallback_error_code="download_cancel_failed",
+                    fallback_detail="Failed to fetch download telemetry.",
+                    logger=log,
+                    log_context=f"Download telemetry degraded during cancel for {request_id}",
+                )
+            if dl_telemetry.get("maintenance"):
+                raise map_integration_error(
+                    ServiceMaintenanceError("downloads"),
+                    fallback_error_code="download_cancel_failed",
+                    fallback_detail="Failed to fetch download telemetry.",
+                    logger=log,
+                    log_context=f"Download telemetry in maintenance during cancel for {request_id}",
+                )
+            if dl_telemetry.get("degraded"):
+                raise StructuredHTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    error_code="download_cancel_failed",
+                    detail="Failed to fetch download telemetry.",
+                )
+            raise StructuredHTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
+                error_code="request_not_found",
                 detail="Download not found.",
             )
 
         cancelled_something = False
         delete_failed = False
+        delete_integration_errors: list[IntegrationError] = []
         for dl in matched_items:
             _dl_name, dl_media_type, _dl_season = _download_card_identity(dl)
             media_kind = (dl_media_type or "").strip().lower()
@@ -2205,6 +2302,12 @@ async def cancel_request(
                             queue_id,
                             request_id,
                         )
+                except IntegrationError as exc:
+                    delete_integration_errors.append(exc)
+                    _log_cancel_integration_error(
+                        f"Failed to cancel {media_kind} queue item {queue_id} for {request_id}",
+                        exc,
+                    )
                 except Exception as exc:
                     delete_failed = True
                     log.warning(
@@ -2212,7 +2315,7 @@ async def cancel_request(
                         media_kind,
                         queue_id,
                         request_id,
-                        exc,
+                        redact_secrets(str(exc)),
                     )
 
             if item_cancelled:
@@ -2235,14 +2338,25 @@ async def cancel_request(
                 "message": "Request cancelled.",
             }
 
+        if delete_integration_errors:
+            raise map_integration_error(
+                _pick_priority_integration_error(delete_integration_errors),
+                fallback_error_code="download_cancel_failed",
+                fallback_detail="Failed to delete download from queue.",
+                logger=log,
+                log_context=f"Failed to cancel synthetic download {request_id}",
+            )
+
         if delete_failed:
-            raise HTTPException(
+            raise StructuredHTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
+                error_code="download_cancel_failed",
                 detail="Failed to delete download from queue.",
             )
 
-        raise HTTPException(
+        raise StructuredHTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
+            error_code="request_not_found",
             detail="Download not found.",
         )
 
@@ -2250,6 +2364,8 @@ async def cancel_request(
     if request_id.startswith("dl-"):
         dl_hash = request_id.removeprefix("dl-").strip().lower()
         cancelled_something = False
+        delete_failed = False
+        upstream_errors: list[IntegrationError] = []
 
         # 1. Check Radarr queue
         if radarr.configured:
@@ -2267,14 +2383,45 @@ async def cancel_request(
                                 detail="You cannot cancel another user's download.",
                             )
                         if queue_id := r.get("id"):
-                            await _delete_arr_queue_item(radarr, queue_id, r)
+                            try:
+                                deleted = await _delete_arr_queue_item(radarr, queue_id, r)
+                            except IntegrationError as exc:
+                                raise map_integration_error(
+                                    exc,
+                                    fallback_error_code="download_cancel_failed",
+                                    fallback_detail="Failed to cancel the active download.",
+                                    logger=log,
+                                    log_context=(
+                                        f"Failed to delete Radarr queue item {queue_id} "
+                                        f"for hash {dl_hash}"
+                                    ),
+                                ) from exc
+                            if deleted is False:
+                                raise StructuredHTTPException(
+                                    status_code=status.HTTP_502_BAD_GATEWAY,
+                                    error_code="download_cancel_failed",
+                                    detail="Failed to cancel the active download.",
+                                )
                             cancelled_something = True
                             m_title = movie.get("title") or r.get("title") or ""
                             _cancel_matching_audits(session, user.id, m_title)
             except HTTPException:
                 raise
+            except NotConfigured:
+                pass
+            except IntegrationError as exc:
+                upstream_errors.append(exc)
+                _log_cancel_integration_error(
+                    f"Failed to inspect Radarr queue for hash {dl_hash}",
+                    exc,
+                )
             except Exception as exc:
-                log.warning("Failed to cancel Radarr queue item for hash %s: %s", dl_hash, exc)
+                delete_failed = True
+                log.warning(
+                    "Failed to cancel Radarr queue item for hash %s: %s",
+                    dl_hash,
+                    redact_secrets(str(exc)),
+                )
 
         # 2. Check Sonarr queue
         if not cancelled_something and sonarr.configured:
@@ -2292,14 +2439,45 @@ async def cancel_request(
                                 detail="You cannot cancel another user's download.",
                             )
                         if queue_id := s.get("id"):
-                            await _delete_arr_queue_item(sonarr, queue_id, s)
+                            try:
+                                deleted = await _delete_arr_queue_item(sonarr, queue_id, s)
+                            except IntegrationError as exc:
+                                raise map_integration_error(
+                                    exc,
+                                    fallback_error_code="download_cancel_failed",
+                                    fallback_detail="Failed to cancel the active download.",
+                                    logger=log,
+                                    log_context=(
+                                        f"Failed to delete Sonarr queue item {queue_id} "
+                                        f"for hash {dl_hash}"
+                                    ),
+                                ) from exc
+                            if deleted is False:
+                                raise StructuredHTTPException(
+                                    status_code=status.HTTP_502_BAD_GATEWAY,
+                                    error_code="download_cancel_failed",
+                                    detail="Failed to cancel the active download.",
+                                )
                             cancelled_something = True
                             s_title = series.get("title") or s.get("title") or ""
                             _cancel_matching_audits(session, user.id, s_title)
             except HTTPException:
                 raise
+            except NotConfigured:
+                pass
+            except IntegrationError as exc:
+                upstream_errors.append(exc)
+                _log_cancel_integration_error(
+                    f"Failed to inspect Sonarr queue for hash {dl_hash}",
+                    exc,
+                )
             except Exception as exc:
-                log.warning("Failed to cancel Sonarr queue item for hash %s: %s", dl_hash, exc)
+                delete_failed = True
+                log.warning(
+                    "Failed to cancel Sonarr queue item for hash %s: %s",
+                    dl_hash,
+                    redact_secrets(str(exc)),
+                )
 
         # 3. Direct qBittorrent deletion
         if not cancelled_something and qbittorrent.configured:
@@ -2308,7 +2486,16 @@ async def cancel_request(
                 user_dls = dl_telemetry.get("downloads", [])
                 matching_dl = next((d for d in user_dls if str(d.get("hash", "")).strip().lower() == dl_hash), None)
                 if matching_dl:
-                    deleted = await qbittorrent.delete_torrent(dl_hash, delete_files=True)
+                    try:
+                        deleted = await qbittorrent.delete_torrent(dl_hash, delete_files=True)
+                    except IntegrationError as exc:
+                        raise map_integration_error(
+                            exc,
+                            fallback_error_code="download_cancel_failed",
+                            fallback_detail="Failed to cancel the active download.",
+                            logger=log,
+                            log_context=f"Failed to delete qBittorrent download {dl_hash}",
+                        ) from exc
                     if not deleted:
                         raise StructuredHTTPException(
                             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -2318,29 +2505,60 @@ async def cancel_request(
                     cancelled_something = True
                     t_name = matching_dl.get("clean_title") or matching_dl.get("name") or ""
                     _cancel_matching_audits(session, user.id, t_name)
+                elif dl_telemetry.get("maintenance"):
+                    upstream_errors.append(ServiceMaintenanceError("qbittorrent"))
                 else:
                     matching_torrents = await qbittorrent.get_torrents(hashes=[dl_hash])
-                    if any(str(t.get("hash", "")).strip().lower() == dl_hash for t in matching_torrents):
+                    if (
+                        not upstream_errors
+                        and not dl_telemetry.get("degraded")
+                        and any(
+                            str(t.get("hash", "")).strip().lower() == dl_hash
+                            for t in matching_torrents
+                        )
+                    ):
                         raise StructuredHTTPException(
                             status_code=status.HTTP_403_FORBIDDEN,
                             error_code="cancel_forbidden",
                             detail="You cannot cancel another user's download.",
                         )
+                    if dl_telemetry.get("degraded"):
+                        delete_failed = True
             except HTTPException:
                 raise
-            except (ServiceMaintenanceError, CircuitBreakerOpenError) as exc:
-                raise map_integration_error(
+            except IntegrationError as exc:
+                upstream_errors.append(exc)
+                _log_cancel_integration_error(
+                    f"Failed to cancel qBittorrent download {dl_hash}",
                     exc,
-                    fallback_error_code="download_cancel_failed",
-                    logger=log,
-                    log_context=f"Failed to cancel qBittorrent download {dl_hash}",
-                ) from exc
+                )
             except Exception as exc:
-                log.warning("Failed to cancel qBittorrent download %s: %s", dl_hash, exc)
+                delete_failed = True
+                log.warning(
+                    "Failed to cancel qBittorrent download %s: %s",
+                    dl_hash,
+                    redact_secrets(str(exc)),
+                )
 
         if cancelled_something:
             session.commit()
             return _build_cancel_response(request_id=request_id)
+
+        if upstream_errors:
+            raise map_integration_error(
+                _pick_priority_integration_error(upstream_errors),
+                fallback_error_code="download_cancel_failed",
+                fallback_detail="Failed to cancel the active download.",
+                logger=log,
+                log_context=f"Failed to cancel download {dl_hash}",
+            )
+
+        if delete_failed:
+            raise StructuredHTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                error_code="download_cancel_failed",
+                detail="Failed to cancel the active download.",
+            )
 
         raise StructuredHTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

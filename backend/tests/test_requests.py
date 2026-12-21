@@ -10,9 +10,14 @@ if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 from app.integrations.arr import radarr, sonarr
-from app.integrations.base import IntegrationError
+from app.integrations.base import (
+    CircuitBreakerOpenError,
+    IntegrationError,
+    ServiceMaintenanceError,
+)
 from app.integrations.plex import plex
 from app.integrations.plex_discover import plex_discover
+from app.integrations.qbittorrent import qbittorrent
 from app.models import RequestAudit, User
 from app.security import COOKIE_NAME, encrypt_token, issue_session
 
@@ -2563,6 +2568,505 @@ def test_cancel_synthetic_delete_failure_returns_502(
 
     resp = client.post(f"/api/requests/{synth_id}/cancel")
     assert resp.status_code == 502
+    assert resp.json()["error_code"] == "download_cancel_failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: ServiceMaintenanceError("radarr"),
+        lambda: CircuitBreakerOpenError("radarr", retry_after=42),
+        lambda: IntegrationError("radarr", "HTTP 500: upstream boom", status_code=500),
+    ],
+)
+async def test_arr_delete_queue_item_preserves_integration_errors(monkeypatch, exc_factory):
+    """BaseArrClient.delete_queue_item re-raises IntegrationError subclasses instead of returning False."""
+    exc = exc_factory()
+
+    async def fail_request(*args, **kwargs):
+        raise exc
+
+    monkeypatch.setattr(radarr, "request", fail_request)
+    with pytest.raises(type(exc)):
+        await radarr.delete_queue_item(123, remove_from_client=True)
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_status", "expected_code", "expect_retry_after"),
+    [
+        (lambda: ServiceMaintenanceError("plex-discover"), 503, "service_in_maintenance", False),
+        (lambda: CircuitBreakerOpenError("plex-discover", retry_after=35), 503, "service_temporarily_unavailable", True),
+        (lambda: IntegrationError("plex-discover", "HTTP 500: http://internal-plex:32400 token=secret123", status_code=500), 502, "watchlist_remove_failed", False),
+    ],
+)
+def test_cancel_audit_propagates_plex_watchlist_integration_errors_and_preserves_audit(
+    client: TestClient,
+    linked_viewer: User,
+    db: Session,
+    monkeypatch,
+    exc_factory,
+    expected_status: int,
+    expected_code: str,
+    expect_retry_after: bool,
+):
+    """Audit cancel aborts status commit and maps IntegrationError when Plex Watchlist removal fails."""
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(sonarr, "base_url", None)
+
+    async def not_complete(**kwargs):
+        return False
+
+    async def fail_remove(_rk: str, _token: str):
+        raise exc_factory()
+
+    monkeypatch.setattr("app.routers.requests.is_media_complete_on_server", not_complete)
+    monkeypatch.setattr(plex_discover, "remove_from_watchlist", fail_remove)
+
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Arrival",
+        external_id="rk-arrival",
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post(f"/api/requests/{audit.id}/cancel")
+    assert resp.status_code == expected_status
+    body = resp.json()
+    assert body["error_code"] == expected_code
+    assert "internal-plex" not in body["detail"]
+    assert "secret123" not in body["detail"]
+    if expect_retry_after:
+        assert resp.headers.get("retry-after") == "35"
+    else:
+        assert "retry-after" not in resp.headers
+
+    db.refresh(audit)
+    assert audit.result == "submitted"
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: ServiceMaintenanceError("radarr"),
+        lambda: CircuitBreakerOpenError("radarr", retry_after=25),
+        lambda: IntegrationError("radarr", "HTTP 502: http://radarr-lan:7878 apikey=abc", status_code=502),
+    ],
+)
+def test_cancel_audit_reports_radarr_queue_inspection_errors_as_partial_failure(
+    client: TestClient,
+    linked_viewer: User,
+    db: Session,
+    stub_plex_discover,
+    monkeypatch,
+    exc_factory,
+):
+    """A Radarr outage must not block cancelling the Watchlist request itself:
+    the request is cancelled and the response flags the cleanup gap."""
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "test-key")
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+
+    async def fail_tags(_username: str):
+        raise exc_factory()
+
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fail_tags)
+
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Inception",
+        external_id="rk-inception",
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post(f"/api/requests/{audit.id}/cancel")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["partial_failure"] is True
+    assert body["failed_services"] == ["radarr"]
+    assert body["message_key"] == "requests.cancelPartialWarning"
+    assert "radarr-lan" not in str(body)
+
+    db.refresh(audit)
+    assert audit.result == "cancelled"
+
+
+@pytest.mark.parametrize(
+    "delete_behavior",
+    [
+        lambda: ServiceMaintenanceError("sonarr"),
+        lambda: CircuitBreakerOpenError("sonarr", retry_after=18),
+        lambda: IntegrationError("sonarr", "HTTP 500: upstream error", status_code=500),
+        None,
+    ],
+)
+def test_cancel_audit_reports_sonarr_queue_delete_failures_as_partial_failure(
+    client: TestClient,
+    linked_viewer: User,
+    db: Session,
+    stub_plex_discover,
+    monkeypatch,
+    delete_behavior,
+):
+    """When Sonarr cannot drop the queue item, the Watchlist request is still
+    cancelled and the response names Sonarr as the service left to clean up."""
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr-test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "test-key")
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+
+    async def fake_tags(_username: str):
+        return {7}
+
+    async def fake_queue():
+        return [
+            {
+                "id": 901,
+                "downloadId": "hash-andor",
+                "series": {"title": "Andor", "tags": [7]},
+            }
+        ]
+
+    async def fail_delete(queue_id: int, remove_from_client: bool = True, blocklist: bool = False):
+        if delete_behavior is None:
+            return False
+        raise delete_behavior()
+
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_tags)
+    monkeypatch.setattr(sonarr, "get_queue", fake_queue)
+    monkeypatch.setattr(sonarr, "delete_queue_item", fail_delete)
+
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="show",
+        title="Andor",
+        external_id="rk-andor",
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post(f"/api/requests/{audit.id}/cancel")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["partial_failure"] is True
+    assert body["failed_services"] == ["sonarr"]
+
+    db.refresh(audit)
+    assert audit.result == "cancelled"
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_status", "expected_code", "expect_retry_after"),
+    [
+        (lambda: ServiceMaintenanceError("radarr"), 503, "service_in_maintenance", False),
+        (lambda: CircuitBreakerOpenError("radarr", retry_after=45), 503, "service_temporarily_unavailable", True),
+        (lambda: IntegrationError("radarr", "HTTP 500: upstream error", status_code=500), 502, "download_cancel_failed", False),
+    ],
+)
+def test_cancel_synthetic_telemetry_outage_maps_integration_errors(
+    client: TestClient,
+    linked_viewer: User,
+    monkeypatch,
+    exc_factory,
+    expected_status: int,
+    expected_code: str,
+    expect_retry_after: bool,
+):
+    """dl-synth- cancel maps telemetry maintenance/breaker/integration errors instead of returning 404."""
+    from app.integrations.downloads import get_filtered_download_telemetry
+    from app.integrations.qbittorrent import qbittorrent
+
+    monkeypatch.setattr(
+        "app.routers.requests.get_filtered_download_telemetry",
+        get_filtered_download_telemetry,
+    )
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "test-key")
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+
+    async def fail_queue():
+        raise exc_factory()
+
+    async def fake_tags(_username: str):
+        return {10}
+
+    monkeypatch.setattr(radarr, "get_queue", fail_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_tags)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post("/api/requests/dl-synth-deadbeef1234/cancel")
+    assert resp.status_code == expected_status
+    assert resp.json()["error_code"] == expected_code
+    if expect_retry_after:
+        assert resp.headers.get("retry-after") == "45"
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_status", "expected_code", "expect_retry_after"),
+    [
+        (lambda: ServiceMaintenanceError("radarr"), 503, "service_in_maintenance", False),
+        (lambda: CircuitBreakerOpenError("radarr", retry_after=30), 503, "service_temporarily_unavailable", True),
+        (lambda: IntegrationError("radarr", "HTTP 500: upstream error", status_code=500), 502, "download_cancel_failed", False),
+    ],
+)
+def test_cancel_synthetic_delete_maps_integration_errors(
+    client: TestClient,
+    linked_viewer: User,
+    monkeypatch,
+    exc_factory,
+    expected_status: int,
+    expected_code: str,
+    expect_retry_after: bool,
+):
+    """dl-synth- cancel maps IntegrationError raised by delete_queue_item."""
+    from app.integrations.downloads import get_filtered_download_telemetry
+    from app.integrations.qbittorrent import qbittorrent
+
+    monkeypatch.setattr(
+        "app.routers.requests.get_filtered_download_telemetry",
+        get_filtered_download_telemetry,
+    )
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "test-key")
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+
+    record = {
+        "id": 802,
+        "downloadId": "",
+        "title": "Dune.Part.Two.2024.1080p",
+        "status": "downloading",
+        "trackedDownloadStatus": "ok",
+        "trackedDownloadState": "downloading",
+        "size": 1000,
+        "sizeleft": 500,
+        "movie": {"id": 42, "title": "Dune: Part Two", "year": 2024, "tags": [10]},
+    }
+
+    async def fake_radarr_queue():
+        return [record]
+
+    async def fake_radarr_tags(username: str):
+        return {10} if username == linked_viewer.username.lower() else set()
+
+    async def failing_delete(queue_id: int, remove_from_client: bool = True, blocklist: bool = False):
+        raise exc_factory()
+
+    async def empty_watchlist(_token, *, limit=50):
+        return []
+
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+    monkeypatch.setattr(radarr, "delete_queue_item", failing_delete)
+    monkeypatch.setattr(plex_discover, "get_watchlist", empty_watchlist)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    me_resp = client.get("/api/requests/me")
+    assert me_resp.status_code == 200
+    synth_id = me_resp.json()["requests"][0]["id"]
+    assert synth_id.startswith("dl-synth-")
+
+    resp = client.post(f"/api/requests/{synth_id}/cancel")
+    assert resp.status_code == expected_status
+    assert resp.json()["error_code"] == expected_code
+    if expect_retry_after:
+        assert resp.headers.get("retry-after") == "30"
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_status", "expected_code", "expect_retry_after"),
+    [
+        (lambda: ServiceMaintenanceError("radarr"), 503, "service_in_maintenance", False),
+        (lambda: CircuitBreakerOpenError("radarr", retry_after=50), 503, "service_temporarily_unavailable", True),
+        (lambda: IntegrationError("radarr", "HTTP 500: upstream error", status_code=500), 502, "download_cancel_failed", False),
+    ],
+)
+def test_cancel_dl_hash_propagates_arr_outage_instead_of_404_or_403(
+    client: TestClient,
+    linked_viewer: User,
+    monkeypatch,
+    exc_factory,
+    expected_status: int,
+    expected_code: str,
+    expect_retry_after: bool,
+):
+    """dl-<hash> cancel propagates Radarr IntegrationError instead of falling through to 404 or false 403."""
+    from app.integrations.qbittorrent import qbittorrent
+
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "test-key")
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb-test:8080")
+
+    async def fail_radarr_queue():
+        raise exc_factory()
+
+    async def fake_radarr_tags(_username: str):
+        return {10}
+
+    async def qb_torrents(hashes=None):
+        # Even if qBittorrent still sees the hash, we must not return false 403 while Radarr is down.
+        return [{"hash": "abc123def"}]
+
+    monkeypatch.setattr(radarr, "get_queue", fail_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+    monkeypatch.setattr(qbittorrent, "get_torrents", qb_torrents)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post("/api/requests/dl-abc123def/cancel")
+    assert resp.status_code == expected_status
+    assert resp.json()["error_code"] == expected_code
+    if expect_retry_after:
+        assert resp.headers.get("retry-after") == "50"
+
+
+@pytest.mark.parametrize(
+    ("delete_behavior", "expected_status", "expected_code", "expect_retry_after"),
+    [
+        (lambda: ServiceMaintenanceError("sonarr"), 503, "service_in_maintenance", False),
+        (lambda: CircuitBreakerOpenError("sonarr", retry_after=22), 503, "service_temporarily_unavailable", True),
+        (lambda: IntegrationError("sonarr", "HTTP 500: upstream error", status_code=500), 502, "download_cancel_failed", False),
+        (None, 502, "download_cancel_failed", False),
+    ],
+)
+def test_cancel_dl_hash_checks_arr_delete_result_and_errors(
+    client: TestClient,
+    linked_viewer: User,
+    monkeypatch,
+    delete_behavior,
+    expected_status: int,
+    expected_code: str,
+    expect_retry_after: bool,
+):
+    """dl-<hash> cancel never returns 200 or 404 when _delete_arr_queue_item fails or raises."""
+    from app.integrations.qbittorrent import qbittorrent
+
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr-test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "test-key")
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+
+    async def fake_tags(_username: str):
+        return {7}
+
+    async def fake_queue():
+        return [
+            {
+                "id": 777,
+                "downloadId": "hash-sonarr-fail",
+                "series": {"title": "Silo", "tags": [7]},
+            }
+        ]
+
+    async def fail_delete(queue_id: int, remove_from_client: bool = True, blocklist: bool = False):
+        if delete_behavior is None:
+            return False
+        raise delete_behavior()
+
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_tags)
+    monkeypatch.setattr(sonarr, "get_queue", fake_queue)
+    monkeypatch.setattr(sonarr, "delete_queue_item", fail_delete)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post("/api/requests/dl-hash-sonarr-fail/cancel")
+    assert resp.status_code == expected_status
+    assert resp.json()["error_code"] == expected_code
+    if expect_retry_after:
+        assert resp.headers.get("retry-after") == "22"
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_status", "expected_code", "expect_retry_after"),
+    [
+        (lambda: ServiceMaintenanceError("qbittorrent"), 503, "service_in_maintenance", False),
+        (lambda: CircuitBreakerOpenError("qbittorrent", retry_after=19), 503, "service_temporarily_unavailable", True),
+        (lambda: IntegrationError("qbittorrent", "HTTP 500: upstream error", status_code=500), 502, "download_cancel_failed", False),
+    ],
+)
+def test_cancel_dl_hash_propagates_qbittorrent_integration_errors(
+    client: TestClient,
+    linked_viewer: User,
+    monkeypatch,
+    exc_factory,
+    expected_status: int,
+    expected_code: str,
+    expect_retry_after: bool,
+):
+    """dl-<hash> cancel propagates qBittorrent IntegrationError subclasses via map_integration_error."""
+    from app.integrations.qbittorrent import qbittorrent
+
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb-test:8080")
+
+    async def owned_telemetry(_user, **_kwargs):
+        return {"available": True, "downloads": [{"hash": "qbhash999", "clean_title": "Oppenheimer"}]}
+
+    async def fail_delete_torrent(_hash: str, delete_files: bool = True):
+        raise exc_factory()
+
+    monkeypatch.setattr("app.routers.requests.get_filtered_download_telemetry", owned_telemetry)
+    monkeypatch.setattr(qbittorrent, "delete_torrent", fail_delete_torrent)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post("/api/requests/dl-qbhash999/cancel")
+    assert resp.status_code == expected_status
+    assert resp.json()["error_code"] == expected_code
+    if expect_retry_after:
+        assert resp.headers.get("retry-after") == "19"
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_status", "expected_code", "expect_retry_after"),
+    [
+        (lambda: ServiceMaintenanceError("plex-discover"), 503, "service_in_maintenance", False),
+        (lambda: CircuitBreakerOpenError("plex-discover", retry_after=60), 503, "service_temporarily_unavailable", True),
+        (lambda: IntegrationError("plex-discover", "HTTP 502: http://plex-internal:32400 token=xyz", status_code=502), 502, "watchlist_remove_failed", False),
+    ],
+)
+def test_cancel_wl_propagates_plex_integration_errors(
+    client: TestClient,
+    linked_viewer: User,
+    monkeypatch,
+    exc_factory,
+    expected_status: int,
+    expected_code: str,
+    expect_retry_after: bool,
+):
+    """wl-<rating_key> cancel maps maintenance, open circuit breaker, and generic IntegrationError."""
+
+    async def fail_remove(_rk: str, _token: str):
+        raise exc_factory()
+
+    monkeypatch.setattr(plex_discover, "remove_from_watchlist", fail_remove)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post("/api/requests/wl-rk-42/cancel")
+    assert resp.status_code == expected_status
+    body = resp.json()
+    assert body["error_code"] == expected_code
+    assert "plex-internal" not in body["detail"]
+    if expect_retry_after:
+        assert resp.headers.get("retry-after") == "60"
+
 
 
 def test_cancel_wl_request_tears_down_radarr_and_cancels_matching_audits(
