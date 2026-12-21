@@ -26,10 +26,10 @@ test("Landmarks, skip link, and mobile Profile aria-current are wired", () => {
   assert.match(app, /<main[\s\S]*?id="main-content"[\s\S]*?tabIndex=\{-1\}/, "Signed-out App routes must render focusable <main id=\"main-content\" tabIndex={-1}>");
 });
 
-test("Discord escalation textarea has an explicit associated label", () => {
-  const subtitles = readSrc("pages/Subtitles.tsx");
-  assert.match(subtitles, /htmlFor=\{discordMessageId\}/, "Discord escalation textarea must have a matching <label htmlFor>");
-  assert.match(subtitles, /<textarea[\s\S]*?id=\{discordMessageId\}/, "Discord escalation textarea must have matching id");
+test("Issue report textarea has an explicit associated label", () => {
+  const reportSheet = readSrc("components/ReportIssueSheet.tsx");
+  assert.match(reportSheet, /htmlFor=\{inputId\}/, "ReportIssueSheet textarea must have a matching <label htmlFor>");
+  assert.match(reportSheet, /<textarea[\s\S]*?id=\{inputId\}/, "ReportIssueSheet textarea must have matching id");
 });
 
 test("Custom widgets expose required ARIA roles and keyboard navigation", () => {
