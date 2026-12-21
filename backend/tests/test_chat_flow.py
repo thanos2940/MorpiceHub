@@ -315,10 +315,10 @@ def test_chat_flow_get_download_status(as_viewer, monkeypatch):
     monkeypatch.setattr(settings, "qbittorrent_url", qb_url)
     monkeypatch.setattr(settings, "qbittorrent_username", "admin")
     monkeypatch.setattr(settings, "qbittorrent_password", "pass")
-    qbittorrent.base_url = qb_url
-    qbittorrent.username = "admin"
-    qbittorrent.password = "pass"
-    qbittorrent._sid = "test-sid"
+    monkeypatch.setattr(qbittorrent, "base_url", qb_url)
+    monkeypatch.setattr(qbittorrent, "username", "admin")
+    monkeypatch.setattr(qbittorrent, "password", "pass")
+    monkeypatch.setattr(qbittorrent, "_sid", "test-sid")
     qbittorrent.get_transfer_info.cache_clear()
     qbittorrent.get_torrents.cache_clear()
 
