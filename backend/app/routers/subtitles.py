@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 from sqlmodel import Session, col, select
 
 from app import subtitles
-from app.auth.deps import get_current_user, get_current_user_detached
+from app.auth.deps import get_current_user
 from app.config import settings
 from app.db import engine, get_session
 from app.errors import retry_after_headers
@@ -112,7 +112,7 @@ def _refuse(
 
 @router.get("/me")
 async def my_subtitle_requests(
-    user: User = Depends(get_current_user_detached),
+    user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """The caller's requests (a whole-show batch is one item). Opening the page
     is seeing them, so finished ones stop counting towards the tab badge."""
@@ -264,7 +264,7 @@ async def lookup_subtitles(
 @router.post("/request")
 async def request_subtitles(
     body: TargetBody,
-    user: User = Depends(get_current_user_detached),
+    user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     item = _item(body)
     admin = subtitles.is_admin(user)
@@ -313,7 +313,7 @@ def _load_owned_request(session: Session, request_id: int, user: User) -> Subtit
 @router.get("/{request_id}")
 async def get_subtitle_request(
     request_id: int,
-    user: User = Depends(get_current_user_detached),
+    user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Detailed status, per-episode breakdown, error, and recent logs for one request."""
     with Session(engine, expire_on_commit=False) as session:
@@ -331,7 +331,7 @@ async def get_subtitle_request(
 @router.post("/{request_id}/cancel")
 async def cancel_subtitle_request(
     request_id: int,
-    user: User = Depends(get_current_user_detached),
+    user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Cancel a pending/active subtitle request (owner or admin)."""
     with Session(engine, expire_on_commit=False) as session:
@@ -358,7 +358,7 @@ async def cancel_subtitle_request(
 async def escalate_subtitle_request(
     request_id: int,
     body: EscalateBody,
-    user: User = Depends(get_current_user_detached),
+    user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Send a user message about a subtitle request to the admin via Discord."""
     with Session(engine, expire_on_commit=False) as session:
