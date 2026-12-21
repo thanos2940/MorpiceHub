@@ -1044,7 +1044,7 @@ export default function SubtitlesPage() {
                   {isWhole ? (
                     <>
                       {workSeasons.length > 1 && (
-                        <div className="mb-2 flex items-center justify-between gap-2">
+                        <div className="mb-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-3">
                           <button
                             type="button"
                             onClick={() => setPickedSeasons(new Set(workSeasons.map((s) => s.season)))}
@@ -1084,7 +1084,7 @@ export default function SubtitlesPage() {
                   ) : (
                     <>
                       {isShow && pickable.length > 1 && (
-                        <div className="mb-2 flex items-center justify-between gap-2">
+                        <div className="mb-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-3">
                           <button
                             type="button"
                             onClick={() =>

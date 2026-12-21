@@ -40,3 +40,17 @@ test("Subtitles selected picker uses compact 44x64 poster strip and frosted dock
     "Docked submit tray must extend its backing through --tabbar-space while preserving desktop padding",
   );
 });
+
+test("Subtitles season and episode selection toolbars wrap with vertical hit-slop clearance", () => {
+  assert.match(
+    subtitlesSrc,
+    /workSeasons\.length > 1 && \(\s*<div className="[^"]*\bflex\b[^"]*\bflex-wrap\b[^"]*\bgap-x-2\b[^"]*\bgap-y-3\b[^"]*">/,
+    "Season selection toolbar must include flex-wrap and gap-x-2 gap-y-3 so wrapped .btn-sm buttons keep hit-slop separated",
+  );
+  assert.match(
+    subtitlesSrc,
+    /isShow && pickable\.length > 1 && \(\s*<div className="[^"]*\bflex\b[^"]*\bflex-wrap\b[^"]*\bgap-x-2\b[^"]*\bgap-y-3\b[^"]*">/,
+    "Episode selection toolbar must include flex-wrap and gap-x-2 gap-y-3 so wrapped .btn-sm buttons keep hit-slop separated",
+  );
+});
+

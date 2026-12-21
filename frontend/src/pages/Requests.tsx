@@ -2324,7 +2324,7 @@ export const RequestCard = memo(function RequestCard({
       {isDownloading && (
         <div className="mt-4">
           <div className="flex items-baseline justify-between gap-3 text-footnote">
-            <span className="min-w-0 truncate text-label-2">
+            <span className="min-w-0 break-words leading-snug text-label-2">
               {isIdle
                 ? t("requests.waitingForDownload")
                 : eta
@@ -2352,7 +2352,7 @@ export const RequestCard = memo(function RequestCard({
       {isImporting && (
         <div className="mt-4">
           <div className="flex items-baseline justify-between gap-3 text-footnote">
-            <span className="min-w-0 truncate text-label-2">
+            <span className="min-w-0 break-words leading-snug text-label-2">
               {t("requests.importingToLibrary")}
             </span>
             <span className="shrink-0 font-semibold tabular-nums text-info">
@@ -2373,7 +2373,7 @@ export const RequestCard = memo(function RequestCard({
       {isStuck && progress > 0 && (
         <div className="mt-4">
           <div className="flex items-baseline justify-between gap-3 text-footnote">
-            <span className="min-w-0 truncate text-warning">
+            <span className="min-w-0 break-words leading-snug text-warning">
               {t("requests.stoppedAt", { progress: Math.round(progress) })}
             </span>
             <span className="shrink-0 font-semibold tabular-nums text-warning">
