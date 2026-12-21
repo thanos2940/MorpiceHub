@@ -388,6 +388,170 @@ async def test_async_ttl_cache_cache_none_option():
     assert default_calls == 1
 
 
+async def test_async_ttl_cache_creator_cancellation_keeps_waiter_and_caches():
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    @async_ttl_cache(ttl=60)
+    async def fetch(key: str) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return {"key": key, "call": calls}
+
+    creator = asyncio.create_task(fetch("shared"))
+    await started.wait()
+    waiter = asyncio.create_task(fetch("shared"))
+    await asyncio.sleep(0)
+
+    creator.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await creator
+
+    assert not fetch.cache_has("shared")
+    release.set()
+    assert await waiter == {"key": "shared", "call": 1}
+    assert fetch.cache_has("shared")
+    assert await fetch("shared") == {"key": "shared", "call": 1}
+    assert calls == 1
+
+
+async def test_async_ttl_cache_waiter_cancellation_keeps_creator_and_caches():
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    @async_ttl_cache(ttl=60)
+    async def fetch(key: str) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return {"key": key, "call": calls}
+
+    creator = asyncio.create_task(fetch("shared"))
+    await started.wait()
+    waiter = asyncio.create_task(fetch("shared"))
+    await asyncio.sleep(0)
+
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+
+    release.set()
+    assert await creator == {"key": "shared", "call": 1}
+    assert fetch.cache_has("shared")
+    assert calls == 1
+
+
+async def test_async_ttl_cache_all_waiters_cancelled_cancels_upstream_and_allows_fresh_fetch():
+    first_started = asyncio.Event()
+    first_cancelled = asyncio.Event()
+    allow_first_cleanup = asyncio.Event()
+    second_started = asyncio.Event()
+    release_second = asyncio.Event()
+    calls = 0
+
+    @async_ttl_cache(ttl=60)
+    async def fetch(key: str) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        call_num = calls
+        if call_num == 1:
+            first_started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                first_cancelled.set()
+                await allow_first_cleanup.wait()
+                raise
+        second_started.set()
+        await release_second.wait()
+        return {"key": key, "call": call_num}
+
+    creator = asyncio.create_task(fetch("k"))
+    await first_started.wait()
+    waiter = asyncio.create_task(fetch("k"))
+    await asyncio.sleep(0)
+
+    creator.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await creator
+    assert not first_cancelled.is_set()
+
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+
+    # Start a new caller before the cancelled first task finishes its cleanup.
+    fresh = asyncio.create_task(fetch("k"))
+    await first_cancelled.wait()
+    await second_started.wait()
+
+    # Let the cancelled task finish unwinding; its finally block must not evict
+    # the newer in-flight entry for the same key.
+    allow_first_cleanup.set()
+    await asyncio.sleep(0)
+
+    # A second waiter on the fresh fetch should still coalesce with `fresh`.
+    fresh_waiter = asyncio.create_task(fetch("k"))
+    await asyncio.sleep(0)
+
+    release_second.set()
+    assert await fresh == {"key": "k", "call": 2}
+    assert await fresh_waiter == {"key": "k", "call": 2}
+    assert fetch.cache_has("k")
+    assert calls == 2
+
+
+async def test_async_ttl_cache_upstream_error_propagates_without_caching_or_warnings():
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    @async_ttl_cache(ttl=60)
+    async def fetch(key: str) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        raise IntegrationError("plex", f"boom:{key}:{calls}")
+
+    loop = asyncio.get_running_loop()
+    unhandled: list[dict[str, Any]] = []
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+    try:
+        creator = asyncio.create_task(fetch("err"))
+        await started.wait()
+        waiter = asyncio.create_task(fetch("err"))
+        await asyncio.sleep(0)
+
+        release.set()
+        with pytest.raises(IntegrationError, match="boom:err:1"):
+            await creator
+        with pytest.raises(IntegrationError, match="boom:err:1"):
+            await waiter
+
+        assert not fetch.cache_has("err")
+
+        # Subsequent call starts a fresh upstream request rather than seeing stale inflight state.
+        started.clear()
+        release.clear()
+        retry = asyncio.create_task(fetch("err"))
+        await started.wait()
+        release.set()
+        with pytest.raises(IntegrationError, match="boom:err:2"):
+            await retry
+        assert calls == 2
+    finally:
+        loop.set_exception_handler(previous_handler)
+
+    assert unhandled == []
+
+
 async def test_plex_get_metadata_recovers_after_transient_error(monkeypatch):
     client = PlexClient()
     client.base_url = "http://plex:32400"
