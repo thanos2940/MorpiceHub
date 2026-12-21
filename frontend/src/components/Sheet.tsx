@@ -1,8 +1,9 @@
-import { useEffect, useId, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, type PointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 
 import { useModalDialog } from "../hooks/useModalDialog";
+import { usePresence } from "../hooks/usePresence";
 import { haptic } from "../utils/haptics";
 import { AlertIcon, Spinner, XIcon } from "./Icons";
 
@@ -64,7 +65,7 @@ export function Sheet(props: {
   const { open, onClose } = props;
   const { t } = useTranslation();
   const titleId = useId();
-  const [mounted, setMounted] = useState(open);
+  const { mounted, leaving: closing } = usePresence(open, EXIT_MS);
   const panelRef = useRef<HTMLDivElement>(null);
   const snapshotRef = useRef<SheetSurfaceSnapshot | null>(null);
   const drag = useRef<{ startY: number; lastY: number; lastT: number; velocity: number } | null>(
@@ -96,30 +97,23 @@ export function Sheet(props: {
     };
   }, []);
 
-  // Keep the sheet mounted through its exit animation and clear latched nodes
-  // once unmounted so closed sheets do not retain React trees in memory.
+  // Keep the sheet mounted through its exit animation via usePresence, clear
+  // any drag offset on open, and release latched nodes once unmounted so closed
+  // sheets do not retain React trees in memory.
   useEffect(() => {
     if (open) {
       panelRef.current?.style.removeProperty("--sheet-drag");
-      setMounted(true);
       return;
     }
     if (!mounted) {
       snapshotRef.current = null;
-      return;
     }
-    const timer = window.setTimeout(() => {
-      snapshotRef.current = null;
-      setMounted(false);
-    }, EXIT_MS);
-    return () => window.clearTimeout(timer);
   }, [open, mounted]);
 
   useModalDialog({ open, onClose, panelRef });
 
-  if ((!open && !mounted) || typeof document === "undefined") return null;
+  if (!mounted || typeof document === "undefined") return null;
 
-  const closing = !open;
   const {
     title,
     header,
@@ -316,6 +310,7 @@ export function ConfirmSheet(props: {
   const { open, onClose, onConfirm } = props;
   const titleId = useId();
   const descId = useId();
+  const { mounted } = usePresence(open, EXIT_MS);
   const snapshotRef = useRef<ConfirmSheetSnapshot | null>(null);
 
   const liveConfirm: ConfirmSheetSnapshot = {
@@ -333,12 +328,10 @@ export function ConfirmSheet(props: {
   }
 
   useEffect(() => {
-    if (open || !snapshotRef.current) return;
-    const timer = window.setTimeout(() => {
+    if (!mounted) {
       snapshotRef.current = null;
-    }, EXIT_MS);
-    return () => window.clearTimeout(timer);
-  }, [open]);
+    }
+  }, [mounted]);
 
   const { title, message, confirmLabel, cancelLabel, busy, destructive, error } = open
     ? liveConfirm

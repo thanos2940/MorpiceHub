@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
+import { prefersReducedMotion } from "../utils/scroll";
+
 /** Words per second the reveal never drops below while text is waiting. */
 export const SMOOTH_REVEAL_BASE_WPS = 26;
 /** The reveal speeds up so the backlog is never more than about this far behind. */
@@ -29,14 +31,6 @@ export function advanceWords(text: string, from: number, count: number): number 
 export function countWords(text: string, from: number): number {
   const rest = text.slice(from).trim();
   return rest ? rest.split(/\s+/).length : 0;
-}
-
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  );
 }
 
 /**

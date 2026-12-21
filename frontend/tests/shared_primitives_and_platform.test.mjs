@@ -130,6 +130,51 @@ test("No duplicate definitions of RefreshGlyph, PosterThumb, or MacIntel checks 
   }
 });
 
+test("Sheet, useSmoothReveal, ChatEffects, and Guides reuse shared usePresence and scroll utilities", () => {
+  const sheetSrc = readSrc("components/Sheet.tsx");
+  assert.match(
+    sheetSrc,
+    /import\s+\{\s*usePresence\s*\}\s+from\s+"\.\.\/hooks\/usePresence"/,
+    "Sheet.tsx must import usePresence from ../hooks/usePresence",
+  );
+  assert.equal(
+    (sheetSrc.match(/usePresence\(open,\s*EXIT_MS\)/g) ?? []).length,
+    2,
+    "Both Sheet and ConfirmSheet must call usePresence(open, EXIT_MS)",
+  );
+  assert.doesNotMatch(
+    sheetSrc,
+    /setTimeout\([^;]*\bEXIT_MS\b/,
+    "Sheet.tsx must not run manual EXIT_MS setTimeout timers",
+  );
+
+  for (const rel of ["hooks/useSmoothReveal.ts", "components/ChatEffects.tsx"]) {
+    const content = readSrc(rel);
+    assert.match(
+      content,
+      /import\s+\{[^}]*\bprefersReducedMotion\b[^}]*\}\s+from\s+"\.\.\/utils\/scroll"/,
+      `${rel} must import prefersReducedMotion from ../utils/scroll`,
+    );
+    assert.doesNotMatch(
+      content,
+      /function prefersReducedMotion\b/,
+      `${rel} must not define a local prefersReducedMotion helper`,
+    );
+  }
+
+  const guidesSrc = readSrc("pages/Guides.tsx");
+  assert.match(
+    guidesSrc,
+    /import\s+\{[^}]*\bscrollElementIntoView\b[^}]*\}\s+from\s+"\.\.\/utils\/scroll"/,
+    "Guides.tsx must import scrollElementIntoView from ../utils/scroll",
+  );
+  assert.doesNotMatch(
+    guidesSrc,
+    /prefers-reduced-motion:\s*reduce/,
+    "Guides.tsx must not inline a prefers-reduced-motion check",
+  );
+});
+
 test("RefreshIcon renders with strokeWidth=1.9, aria-hidden, and default h-5 w-5", () => {
   const html = renderToStaticMarkup(React.createElement(RefreshIcon));
   assert.match(html, /class="h-5 w-5"/);

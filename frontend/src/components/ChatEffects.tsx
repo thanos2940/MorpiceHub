@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, type ReactNode } from "react";
 import type { ChatStagePhase } from "../hooks/useChatStagePhase";
 import { DOT_LEVELS, drawChatDots, parseColor, tintTowardWhite, type Rgb } from "../utils/chatDots";
+import { prefersReducedMotion } from "../utils/scroll";
 
 export type ChatComposerState = "idle" | "focused" | "typing" | "replying";
 
@@ -113,14 +114,6 @@ function readDotPalette(el: Element): Rgb[] {
     if (rgb) out.push(tintTowardWhite(rgb, 0.45));
   }
   return out;
-}
-
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  );
 }
 
 export const CHAT_DOTS_FRAME_INTERVAL_MS = 33;
