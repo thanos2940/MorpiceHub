@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MutableRefObject, type ReactNode } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
@@ -430,7 +430,7 @@ export default function AdminPage() {
   const [tabErrors, setTabErrors] = useState<Partial<Record<Tab, ResolvedAdminError>>>({});
   const [refreshing, setRefreshing] = useState(false);
 
-  const [replies, setReplies] = useState<Record<number, string>>({});
+  const replyDraftsRef = useRef<Record<number, string>>({});
   const [savingId, setSavingId] = useState<number | null>(null);
   const [toast, setToast] = useState<ToastData | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingAdminConfirm | null>(null);
@@ -891,16 +891,9 @@ export default function AdminPage() {
     }
   };
 
-  const repliesRef = useRef(replies);
-  repliesRef.current = replies;
-
-  const handleReplyChange = useCallback((id: number, value: string) => {
-    setReplies((prev) => ({ ...prev, [id]: value }));
-  }, []);
-
   const updateEscalation = useCallback(
-    async (id: number, status: string) => {
-      const replyText = (repliesRef.current[id] ?? "").trim();
+    async (id: number, status: string, reply: string): Promise<boolean> => {
+      const replyText = reply.trim();
       setSavingId(id);
       setToast(null);
       try {
@@ -917,13 +910,7 @@ export default function AdminPage() {
               : e,
           ),
         );
-        if (replyText) {
-          setReplies((prev) => {
-            const copy = { ...prev };
-            delete copy[id];
-            return copy;
-          });
-        }
+        delete replyDraftsRef.current[id];
         setToast({
           id: `esc-${Date.now()}-${id}`,
           type: "success",
@@ -934,6 +921,7 @@ export default function AdminPage() {
           message: replyText || `#${id}`,
         });
         void loadOverview();
+        return true;
       } catch (err) {
         const resolved = resolveAdminError(err, t, t("admin.escalationUpdateFailed"));
         setToast({
@@ -943,6 +931,7 @@ export default function AdminPage() {
           message: resolved.message,
           diagnostic: resolved.diagnostic,
         });
+        return false;
       } finally {
         setSavingId((cur) => (cur === id ? null : cur));
       }
@@ -951,8 +940,8 @@ export default function AdminPage() {
   );
 
   const handleUpdateEscalation = useCallback(
-    (id: number, status: string) => {
-      void updateEscalation(id, status);
+    (id: number, status: string, reply: string): Promise<boolean> => {
+      return updateEscalation(id, status, reply);
     },
     [updateEscalation],
   );
@@ -1532,9 +1521,8 @@ export default function AdminPage() {
                         key={item.id}
                         item={item}
                         lang={lang}
-                        reply={replies[item.id] ?? ""}
+                        draftsRef={replyDraftsRef}
                         saving={savingId === item.id}
-                        onReplyChange={handleReplyChange}
                         onUpdateStatus={handleUpdateEscalation}
                       />
                     ))}
@@ -2848,22 +2836,38 @@ function extractFallbackMeter(
   return null;
 }
 
-const EscalationCard = memo(function EscalationCard({
+export const EscalationCard = memo(function EscalationCard({
   item,
   lang,
-  reply,
+  draftsRef,
   saving,
-  onReplyChange,
   onUpdateStatus,
 }: {
   item: AdminEscalation;
   lang: "el" | "en";
-  reply: string;
+  draftsRef: MutableRefObject<Record<number, string>>;
   saving: boolean;
-  onReplyChange: (id: number, value: string) => void;
-  onUpdateStatus: (id: number, status: string) => void;
+  onUpdateStatus: (id: number, status: string, reply: string) => Promise<boolean>;
 }) {
   const { t } = useTranslation();
+  const [reply, setReply] = useState(() => draftsRef.current[item.id] ?? "");
+
+  const handleReplyChange = (value: string) => {
+    setReply(value);
+    if (value) {
+      draftsRef.current[item.id] = value;
+    } else {
+      delete draftsRef.current[item.id];
+    }
+  };
+
+  const handleStatusSubmit = async (status: "resolved" | "acknowledged") => {
+    const ok = await onUpdateStatus(item.id, status, reply);
+    if (ok) {
+      setReply("");
+    }
+  };
+
   return (
     <article className="rounded-card bg-surface p-4 sm:p-5">
       <div className="flex items-start justify-between gap-3">
@@ -2925,7 +2929,7 @@ const EscalationCard = memo(function EscalationCard({
             rows={2}
             maxLength={1500}
             value={reply}
-            onChange={(e) => onReplyChange(item.id, e.target.value)}
+            onChange={(e) => handleReplyChange(e.target.value)}
             placeholder={t("admin.replyPlaceholder")}
             aria-label={t("admin.replyPlaceholder")}
             className="field resize-none"
@@ -2934,7 +2938,7 @@ const EscalationCard = memo(function EscalationCard({
             <button
               type="button"
               disabled={saving}
-              onClick={() => onUpdateStatus(item.id, "resolved")}
+              onClick={() => void handleStatusSubmit("resolved")}
               className="btn btn-sm btn-filled"
             >
               {saving ? (
@@ -2952,7 +2956,7 @@ const EscalationCard = memo(function EscalationCard({
               <button
                 type="button"
                 disabled={saving}
-                onClick={() => onUpdateStatus(item.id, "acknowledged")}
+                onClick={() => void handleStatusSubmit("acknowledged")}
                 className="btn btn-sm btn-gray"
               >
                 {t("admin.acknowledge")}
