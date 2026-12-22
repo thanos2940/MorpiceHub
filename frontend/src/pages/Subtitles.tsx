@@ -55,6 +55,8 @@ import { BarButton, NavBar } from "../components/NavBar";
 import { NotifyPrompt } from "../components/Notifications";
 import { Poster } from "../components/Poster";
 import {
+  FilterStripSkeleton,
+  RecentWatchedSkeleton,
   RequestCardSkeleton,
   RowsSkeleton,
   SearchRowsSkeleton,
@@ -319,6 +321,9 @@ export default function SubtitlesPage() {
       peekApiCache<{ items: SubtitleCandidate[] } & ServiceHealthMeta>("/subtitles/recent")
         ?.maintenance ?? [],
   );
+  const [recentLoading, setRecentLoading] = useState(
+    () => peekApiCache<{ items: SubtitleCandidate[] }>("/subtitles/recent") === undefined,
+  );
 
   const [cancelTarget, setCancelTarget] = useState<SubtitleRequestItem | null>(null);
   const [cancelling, setCancelling] = useState(false);
@@ -361,6 +366,7 @@ export default function SubtitlesPage() {
         setRecentItems(data.items ?? []);
         setRecentDegraded(data.degraded ?? {});
         setRecentMaintenance(data.maintenance ?? []);
+        setRecentLoading(false);
       },
     );
     return () => {
@@ -575,11 +581,16 @@ export default function SubtitlesPage() {
     } catch (err) {
       if (isAbortError(err)) return;
       /* Recent watched quick-pick is supplementary. */
+    } finally {
+      if (!signal?.aborted) setRecentLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    if (!configured) return;
+    if (!configured) {
+      setRecentLoading(false);
+      return;
+    }
     const controller = new AbortController();
     void fetchRecent(controller.signal);
     return () => {
@@ -1469,7 +1480,7 @@ export default function SubtitlesPage() {
         {configured &&
           !hasQuery &&
           !selected &&
-          (recentItems.length > 0 || hasRecentMaintenance || hasRecentDegraded) && (
+          (recentItems.length > 0 || hasRecentMaintenance || hasRecentDegraded ? (
             <section className="animate-fade-in">
               <div className="mb-2.5">
                 <h2 className="section-title mb-0">{t("subtitles.recentTitle")}</h2>
@@ -1553,7 +1564,9 @@ export default function SubtitlesPage() {
                 />
               )}
             </section>
-          )}
+          ) : recentLoading ? (
+            <RecentWatchedSkeleton />
+          ) : null)}
 
         {/* The user's own requests — or a single unified notice when unconfigured with no history */}
         {!selected &&
@@ -1596,7 +1609,9 @@ export default function SubtitlesPage() {
             />
           )}
 
-          {mine !== null && allRequests.length > 0 && (
+          {mine === null && !mineError ? (
+            <FilterStripSkeleton className="mb-4" />
+          ) : mine !== null && allRequests.length > 0 ? (
             <ScrollFadeStrip className="mb-4" scrollClassName="pb-1">
               {(
                 [
@@ -1624,7 +1639,7 @@ export default function SubtitlesPage() {
                 </button>
               ))}
             </ScrollFadeStrip>
-          )}
+          ) : null}
 
           {mine === null ? (
             mineError ? (
