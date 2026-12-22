@@ -3172,7 +3172,7 @@ export const RequestCard = memo(function RequestCard({
                 if (ratingKey) onRemoveWatchlist(item, ratingKey);
               }}
               aria-label={`${t("requests.removeFromWatchlist")} — ${item.title}`}
-              className="btn btn-sm btn-gray btn-wrap gap-1.5 text-label-2 hover:text-danger"
+              className="btn btn-sm btn-gray btn-wrap gap-1.5 text-label-2 hover:text-danger-text"
             >
               {removingWatchlist ? <Spinner className="h-3.5 w-3.5 shrink-0" /> : <TrashIcon className="h-3.5 w-3.5 shrink-0" />}
               <span>{t("requests.removeFromWatchlist")}</span>

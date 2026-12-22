@@ -583,4 +583,43 @@ test("source assertions lock in all seven dark-theme contrast fixes and reject o
   assert.match(checkupLinkBlock, /\btext-warning\b/);
 });
 
+test("Requests.tsx Remove from Watchlist button hover:text-danger-text meets WCAG 2.1 AA over .btn-gray on unhovered and hovered cards", () => {
+  const colors = tailwindConfig.theme.extend.colors;
+  const canvas = parseColor(colors.canvas);
+  const surface = composite(parseColor(colors.surface.DEFAULT), canvas);
+  const surface2 = composite(parseColor(colors.surface[2]), canvas);
+  const fill3 = parseColor(colors.fill[3]);
+  const dangerText = parseColor(colors.danger.text);
+
+  const hoverBgUnhoveredCard = composite(fill3, surface);
+  const hoverBgHoveredCard = composite(fill3, surface2);
+
+  const contrastUnhoveredCard = contrastRatio(dangerText, hoverBgUnhoveredCard);
+  const contrastHoveredCard = contrastRatio(dangerText, hoverBgHoveredCard);
+
+  assert.ok(
+    contrastUnhoveredCard >= 4.5 && Number(contrastUnhoveredCard.toFixed(2)) >= 5.44,
+    `expected Remove from Watchlist hover:text-danger-text on unhovered card >= 5.44, got ${contrastUnhoveredCard.toFixed(2)}`,
+  );
+  assert.ok(
+    contrastHoveredCard >= 4.5 && Number(contrastHoveredCard.toFixed(2)) >= 4.96,
+    `expected Remove from Watchlist hover:text-danger-text on hovered card >= 4.96, got ${contrastHoveredCard.toFixed(2)}`,
+  );
+
+  const requestsSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Requests.tsx"), "utf8");
+  const removeBtnMatch =
+    /aria-label=\{\`\$\{t\("requests\.removeFromWatchlist"\)\} — \$\{item\.title\}\`\}\s+className="([^"]+)"/.exec(
+      requestsSrc,
+    );
+  assert.ok(removeBtnMatch, "Expected Remove from Watchlist button in Requests.tsx");
+  assert.match(removeBtnMatch[1], /\bbtn-gray\b/);
+  assert.match(removeBtnMatch[1], /\bhover:text-danger-text\b/);
+  assert.doesNotMatch(
+    removeBtnMatch[1],
+    /\bhover:text-danger\b(?!-)/,
+    "Remove from Watchlist button must use hover:text-danger-text instead of hover:text-danger",
+  );
+});
+
+
 

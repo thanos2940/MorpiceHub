@@ -82,6 +82,11 @@ test("all non-text UI control pairings meet WCAG 2.1 AA SC 1.4.11 (>= 3.0:1)", (
   const fill3OnSurface = composite(parseColor(colors.fill[3]), surface);
   const fillOnSurface = composite(parseColor(colors.fill.DEFAULT), surface);
   const positive = parseColor(colors.positive);
+  const warning = parseColor(colors.warning);
+  const warningRgb = warning.slice(0, 3);
+  const warningAlertOnSurface = composite([...warningRgb, 0.1], surface);
+  const warningBorder60 = [...warningRgb, 0.6];
+  const warningHoverOnAlert = composite([...warningRgb, 0.15], warningAlertOnSurface);
   const label = parseColor(colors.label.DEFAULT);
   const controlThumb = parseColor(colors.control.thumb);
   const controlBorder = parseColor(colors.control.border);
@@ -107,6 +112,11 @@ test("all non-text UI control pairings meet WCAG 2.1 AA SC 1.4.11 (>= 3.0:1)", (
     ["Segmented track border against canvas", composite(controlBorder, fill2OnCanvas), canvas],
     ["Segmented active thumb border over fill-2", composite(controlBorder, controlThumb), fill2OnCanvas],
     ["Subtitles report textarea resting border", composite(controlBorder, fillOnSurface), fillOnSurface],
+    [
+      "UsersTab Retry button border-warning/60 over bg-warning/[0.1] on surface",
+      composite(warningBorder60, warningAlertOnSurface),
+      warningAlertOnSurface,
+    ],
   ];
 
   for (const [labelText, fg, bg] of cases) {
@@ -116,6 +126,17 @@ test("all non-text UI control pairings meet WCAG 2.1 AA SC 1.4.11 (>= 3.0:1)", (
 
   const thumbLabelRatio = contrastRatio(label, controlThumb);
   assert.ok(thumbLabelRatio >= 4.5, `Segmented active label on control-thumb contrast ${thumbLabelRatio.toFixed(2)}:1 is below 4.5:1`);
+
+  const retryRestTextRatio = contrastRatio(warning, warningAlertOnSurface);
+  const retryHoverTextRatio = contrastRatio(warning, warningHoverOnAlert);
+  assert.ok(
+    retryRestTextRatio >= 4.5,
+    `UsersTab Retry resting text contrast ${retryRestTextRatio.toFixed(2)}:1 is below 4.5:1`,
+  );
+  assert.ok(
+    retryHoverTextRatio >= 4.5,
+    `UsersTab Retry hover text contrast ${retryHoverTextRatio.toFixed(2)}:1 is below 4.5:1`,
+  );
 });
 
 test("interactive UI controls reference semantic control-border and focus-ring tokens", () => {
@@ -155,4 +176,20 @@ test("interactive UI controls reference semantic control-border and focus-ring t
 
   const guidesTsx = fs.readFileSync(path.join(frontendDir, "src/pages/Guides.tsx"), "utf8");
   assert.match(guidesTsx, /idx <= safeStepIndex \? "bg-accent" : "bg-control-border"/);
+
+  const usersTabTsx = fs.readFileSync(path.join(frontendDir, "src/pages/admin/UsersTab.tsx"), "utf8");
+  const retryBtnMatch = /onClick=\{onRetryLibraries\}\s+className="([^"]+)"/.exec(usersTabTsx);
+  assert.ok(retryBtnMatch, "Expected onRetryLibraries Retry button in UsersTab.tsx");
+  assert.match(retryBtnMatch[1], /\bborder-warning\/60\b/);
+  assert.match(retryBtnMatch[1], /\bhover:bg-warning\/15\b/);
+  assert.doesNotMatch(
+    retryBtnMatch[1],
+    /\bborder-warning\/45\b/,
+    "UsersTab Retry button must use border-warning/60 instead of border-warning/45",
+  );
+  assert.doesNotMatch(
+    retryBtnMatch[1],
+    /\bhover:bg-warning\/25\b/,
+    "UsersTab Retry button must not use hover:bg-warning/25 over bg-warning/[0.1]",
+  );
 });
