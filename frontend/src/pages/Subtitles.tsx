@@ -315,6 +315,8 @@ export default function SubtitlesPage() {
   const { captureTrigger, scheduleFocus } = useTransitionFocus();
   const selectedRef = useRef<SubtitleCandidate | null>(selected);
   selectedRef.current = selected;
+  const lookupRef = useRef<SubtitleLookup | null>(lookup);
+  lookupRef.current = lookup;
 
   const lastMineRef = useRef<MySubtitles | null>(mine);
 
@@ -379,11 +381,75 @@ export default function SubtitlesPage() {
     enabled: !sessionExpired,
   });
 
+  const fetchLookup = useCallback(
+    async (
+      target: SubtitleCandidate,
+      targetScope: Scope | null,
+      options?: { preserveExisting?: boolean },
+    ) => {
+      if (target.media_type === "show" && targetScope == null) return;
+      const preserveExisting = options?.preserveExisting === true;
+      const showSkeleton = !preserveExisting || lookupRef.current === null;
+      lookupAbortRef.current?.abort();
+      const controller = new AbortController();
+      lookupAbortRef.current = controller;
+      const seq = ++lookupSeqRef.current;
+      if (showSkeleton) {
+        setLookupLoading(true);
+      }
+      setLookupError(null);
+      if (!preserveExisting) {
+        lookupRef.current = null;
+        setLookup(null);
+      }
+      try {
+        const res = await api.lookupSubtitles(
+          {
+            media_type: target.media_type,
+            title: target.title,
+            year: target.year,
+            tmdb_id: target.tmdb_id,
+            tvdb_id: target.tvdb_id,
+            season: target.media_type === "show" && targetScope !== "all" ? targetScope : null,
+          },
+          controller.signal,
+        );
+        if (seq === lookupSeqRef.current && !controller.signal.aborted) {
+          lookupRef.current = res;
+          setLookup(res);
+          setLookupError(null);
+        }
+      } catch (err) {
+        if (isAbortError(err) || seq !== lookupSeqRef.current) return;
+        setLookupError(resolveSubtitleErrorMessage(err, t, t("subtitles.lookupFailed")));
+      } finally {
+        if (lookupAbortRef.current === controller) {
+          lookupAbortRef.current = null;
+        }
+        if (seq === lookupSeqRef.current && !controller.signal.aborted) {
+          setLookupLoading(false);
+        }
+      }
+    },
+    [t],
+  );
+
+  const refreshActiveView = useCallback(async () => {
+    if (selected && (selected.media_type !== "show" || scope != null)) {
+      await Promise.all([
+        fetchLookup(selected, scope, { preserveExisting: true }),
+        fetchMine(true),
+      ]);
+      return;
+    }
+    await fetchMine(true);
+  }, [selected, scope, fetchLookup, fetchMine]);
+
   const handleManualRefresh = async () => {
     if (refreshing) return;
     setRefreshing(true);
     try {
-      await fetchMine(true);
+      await refreshActiveView();
     } finally {
       setRefreshing(false);
     }
@@ -544,45 +610,12 @@ export default function SubtitlesPage() {
   // or the per-season overview for "Whole series".
   useEffect(() => {
     if (!selected || (selected.media_type === "show" && scope == null)) return;
-    lookupAbortRef.current?.abort();
-    const controller = new AbortController();
-    lookupAbortRef.current = controller;
-    const seq = ++lookupSeqRef.current;
-    setLookupLoading(true);
-    setLookupError(null);
-    setLookup(null);
-    api
-      .lookupSubtitles(
-        {
-          media_type: selected.media_type,
-          title: selected.title,
-          year: selected.year,
-          tmdb_id: selected.tmdb_id,
-          tvdb_id: selected.tvdb_id,
-          season: selected.media_type === "show" && scope !== "all" ? scope : null,
-        },
-        controller.signal,
-      )
-      .then((res) => {
-        if (seq === lookupSeqRef.current && !controller.signal.aborted) setLookup(res);
-      })
-      .catch((err) => {
-        if (isAbortError(err) || seq !== lookupSeqRef.current) return;
-        setLookupError(resolveSubtitleErrorMessage(err, t, t("subtitles.lookupFailed")));
-      })
-      .finally(() => {
-        if (lookupAbortRef.current === controller) {
-          lookupAbortRef.current = null;
-        }
-        if (seq === lookupSeqRef.current && !controller.signal.aborted) setLookupLoading(false);
-      });
+    void fetchLookup(selected, scope);
     return () => {
-      controller.abort();
-      if (lookupAbortRef.current === controller) {
-        lookupAbortRef.current = null;
-      }
+      lookupAbortRef.current?.abort();
+      lookupAbortRef.current = null;
     };
-  }, [selected, scope, lookupNonce, t]);
+  }, [selected, scope, lookupNonce, fetchLookup]);
 
   const episodes = useMemo(() => lookup?.episodes ?? [], [lookup]);
   const requestable = useMemo(
@@ -662,6 +695,7 @@ export default function SubtitlesPage() {
       captureTrigger();
     }
     setSelected(null);
+    lookupRef.current = null;
     setLookup(null);
     setLookupError(null);
     setLookupLoading(false);
@@ -959,7 +993,7 @@ export default function SubtitlesPage() {
 
   return (
     <div ref={rootRef} className={selected ? "flex min-h-full flex-col" : "pb-tabbar"}>
-      <PullToRefresh onRefresh={() => fetchMine(true)} />
+      <PullToRefresh onRefresh={refreshActiveView} />
       <NavBar
         title={selected ? selected.title : t("subtitles.title")}
         large={!selected}
@@ -1129,13 +1163,15 @@ export default function SubtitlesPage() {
             <div className="mt-2">
               {lookupLoading ? (
                 <RowsSkeleton count={4} />
-              ) : lookupError ? (
-                <InlineErrorBanner
-                  message={lookupError}
-                  onRetry={() => setLookupNonce((n) => n + 1)}
-                />
               ) : lookup ? (
                 <>
+                  {lookupError && (
+                    <InlineErrorBanner
+                      message={lookupError}
+                      onRetry={() => void fetchLookup(selected, scope, { preserveExisting: true })}
+                      className="mb-4"
+                    />
+                  )}
                   {redo && (
                     <div className="mb-4 flex items-start gap-3 rounded-[16px] bg-accent/[0.1] p-4 animate-fade-up">
                       <SubtitlesIcon className="mt-0.5 h-5 w-5 shrink-0 text-accent-text" />
@@ -1264,6 +1300,11 @@ export default function SubtitlesPage() {
                     </div>
                   )}
                 </>
+              ) : lookupError ? (
+                <InlineErrorBanner
+                  message={lookupError}
+                  onRetry={() => setLookupNonce((n) => n + 1)}
+                />
               ) : null}
             </div>
           </section>
