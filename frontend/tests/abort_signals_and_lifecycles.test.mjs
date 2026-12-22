@@ -327,7 +327,7 @@ describe("api.ts AbortSignal composition and error classification", () => {
     assert.equal(harness.calls.length, 1);
     assert.equal(harness.active.size, 1);
     assert.equal(scheduledTimers.length, 1);
-    assert.equal(scheduledTimers[0].ms, 60_000, "lookupSubtitles must preserve 60,000 ms timeout");
+    assert.equal(scheduledTimers[0].ms, 70_000, "lookupSubtitles must preserve 70,000 ms timeout");
     assert.equal(harness.calls[0].signal.aborted, false);
 
     controller.abort();
