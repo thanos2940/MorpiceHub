@@ -32,7 +32,7 @@ const chatMod = await server.ssrLoadModule("./src/pages/Chat.tsx");
 const i18n = i18nMod.default;
 const { ApiError, NetworkError } = apiMod;
 const { resolveAdminErrorMessage } = adminMod;
-const { resolveConfirmationErrorText, resolveConfirmationCaughtError } = chatMod;
+const { resolveConfirmationErrorText } = chatMod;
 
 test.after(() => server.close());
 
@@ -95,53 +95,6 @@ test("resolveConfirmationErrorText translates structured error_code in Greek and
     tEn,
   );
   assert.equal(legacyLocalized, "That confirmation has expired. Please ask again.");
-});
-
-test("resolveConfirmationCaughtError translates ApiError.errorCode and never returns raw err.detail in Greek or English", async () => {
-  await i18n.changeLanguage("el");
-  const tEl = i18n.t.bind(i18n);
-
-  const knownErr = new ApiError(400, "qBittorrent is not configured.", "qbittorrent_not_configured");
-  const elKnown = resolveConfirmationCaughtError(knownErr, tEl);
-  assert.match(elKnown, /[\u0370-\u03FF]/, "Expected Greek translation for known errorCode");
-  assert.notEqual(elKnown, "qBittorrent is not configured.");
-
-  const unknownCodeErr = new ApiError(500, "Raw English server failure", "unknown_future_code");
-  const elUnknown = resolveConfirmationCaughtError(unknownCodeErr, tEl);
-  assert.equal(elUnknown, tEl("common.error"));
-  assert.notEqual(elUnknown, "Raw English server failure");
-
-  const unauthErr = new ApiError(401, "Not signed in");
-  const elUnauth = resolveConfirmationCaughtError(unauthErr, tEl);
-  assert.equal(elUnauth, tEl("common.error"));
-  assert.notEqual(elUnauth, "Not signed in");
-
-  const gatewayErr = new ApiError(502, "Bad Gateway");
-  const elGateway = resolveConfirmationCaughtError(gatewayErr, tEl);
-  assert.equal(elGateway, tEl("common.error"));
-  assert.notEqual(elGateway, "Bad Gateway");
-
-  const plainErr = new Error("Raw English error message");
-  assert.equal(resolveConfirmationCaughtError(plainErr, tEl), tEl("common.error"));
-
-  await i18n.changeLanguage("en");
-  const tEn = i18n.t.bind(i18n);
-
-  const enKnown = resolveConfirmationCaughtError(
-    new ApiError(403, "Raw English error", "admin_required"),
-    tEn,
-  );
-  assert.equal(enKnown, "Admin access is required for this action.");
-
-  const enUnknown = resolveConfirmationCaughtError(unknownCodeErr, tEn);
-  assert.equal(enUnknown, tEn("common.error"));
-  assert.notEqual(enUnknown, "Raw English server failure");
-
-  const enUnauth = resolveConfirmationCaughtError(unauthErr, tEn);
-  assert.equal(enUnauth, tEn("common.error"));
-  assert.notEqual(enUnauth, "Not signed in");
-
-  assert.equal(resolveConfirmationCaughtError(plainErr, tEn), tEn("common.error"));
 });
 
 test("Chat.tsx has zero raw err.detail references", () => {

@@ -5,6 +5,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import React from "react";
 import { I18nextProvider } from "react-i18next";
+import { MemoryRouter } from "react-router-dom";
 import { createServer } from "vite";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -363,15 +364,20 @@ test.after(async () => {
 async function loadModules() {
   const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
   const apiMod = await server.ssrLoadModule("./src/api.ts");
+  const authMod = await server.ssrLoadModule("./src/auth.tsx");
+  const bannerMod = await server.ssrLoadModule("./src/components/SessionExpiredBanner.tsx");
   const sheetMod = await server.ssrLoadModule("./src/components/ReportIssueSheet.tsx");
   const { createRoot } = await import("react-dom/client");
   await i18nMod.default.changeLanguage("en");
   return {
     i18n: i18nMod.default,
     api: apiMod.api,
+    clearApiCache: apiMod.clearApiCache,
     ApiError: apiMod.ApiError,
     NetworkError: apiMod.NetworkError,
     RequestTimeoutError: apiMod.RequestTimeoutError,
+    AuthProvider: authMod.AuthProvider,
+    SessionExpiredBanner: bannerMod.SessionExpiredBanner,
     ReportIssueSheet: sheetMod.default,
     resolveReportIssueError: sheetMod.resolveReportIssueError,
     createRoot,
@@ -798,6 +804,25 @@ test("resolveReportIssueError localizes 404, 400, 422, 429, 500, NetworkError, R
     await i18n.changeLanguage(lng);
     const t = i18n.t.bind(i18n);
 
+    // 401 unauthorized (never leaks "Not signed in" or "Session no longer valid")
+    const err401NotSignedIn = new ApiError(401, "Not signed in");
+    assert.equal(
+      resolveReportIssueError(err401NotSignedIn, t),
+      t("chat.errors.unauthorized"),
+    );
+    assert.notEqual(resolveReportIssueError(err401NotSignedIn, t), "Not signed in");
+
+    const err401Expired = new ApiError(401, "Session no longer valid");
+    assert.equal(
+      resolveReportIssueError(err401Expired, t),
+      t("chat.errors.unauthorized"),
+    );
+    assert.notEqual(resolveReportIssueError(err401Expired, t), "Session no longer valid");
+    assert.equal(
+      resolveReportIssueError(err401Expired, t, { sessionExpired: false }),
+      t("chat.errors.unauthorized_restored"),
+    );
+
     // 404 with structured errorCode
     const err404Structured = new ApiError(404, "Conversation not found", "conversation_not_found");
     assert.equal(
@@ -860,6 +885,8 @@ test("resolveReportIssueError localizes 404, 400, 422, 429, 500, NetworkError, R
 
     if (lng === "el") {
       for (const candidate of [
+        err401NotSignedIn,
+        err401Expired,
         err404Structured,
         err404Status,
         err400,
@@ -867,6 +894,7 @@ test("resolveReportIssueError localizes 404, 400, 422, 429, 500, NetworkError, R
         err429,
         err500,
         new NetworkError(),
+        new RequestTimeoutError(),
         new Error("Raw English failure"),
       ]) {
         assert.match(
@@ -957,5 +985,225 @@ test("ReportIssueSheet aborts in-flight escalationPreview on close and seeds lat
     });
   } finally {
     api.escalationPreview = origPreview;
+  }
+});
+
+test("ReportIssueSheet shows localized 401 inline Sign in recovery in EN and EL, preserves draft, and lets user resubmit after re-auth", async () => {
+  const {
+    i18n,
+    clearApiCache,
+    AuthProvider,
+    SessionExpiredBanner,
+    ReportIssueSheet,
+    createRoot,
+  } = await loadModules();
+  const { act } = React;
+  const origFetch = globalThis.fetch;
+  const origLocalStorage = globalThis.localStorage;
+  const origSessionStorage = globalThis.sessionStorage;
+
+  const createMemoryStorage = () => {
+    const store = new Map();
+    return {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(String(k), String(v)),
+      removeItem: (k) => store.delete(k),
+      clear: () => store.clear(),
+    };
+  };
+
+  const jsonResp = (body, status = 200) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    statusText: status === 200 ? "OK" : "Error",
+    async json() {
+      return body;
+    },
+  });
+
+  const flushMicrotasks = async (rounds = 10) => {
+    for (let i = 0; i < rounds; i++) {
+      await new Promise((r) => queueMicrotask(r));
+    }
+  };
+
+  try {
+    for (const lng of ["en", "el"]) {
+      await withStubDom(async (dom) => {
+        clearApiCache();
+        const memStorage = createMemoryStorage();
+        dom.stubWindow.localStorage = memStorage;
+        dom.stubWindow.sessionStorage = createMemoryStorage();
+        dom.stubWindow.navigator = { standalone: false, userAgent: "" };
+        globalThis.localStorage = dom.stubWindow.localStorage;
+        globalThis.sessionStorage = dom.stubWindow.sessionStorage;
+        const openedUrls = [];
+        dom.stubWindow.open = (url) => {
+          openedUrls.push(url);
+          return { opener: {} };
+        };
+
+        let escalateAttempts = 0;
+        let claimDeferred = createDeferred();
+        const authUser = { id: 1, username: "alex", role: "viewer", locale: lng };
+
+        globalThis.fetch = async (url, init) => {
+          if (url.endsWith("/auth/me")) {
+            return jsonResp(authUser, 200);
+          }
+          if (url.endsWith("/chat/escalation-preview")) {
+            return jsonResp({ session_count: 0, active_stream: null }, 200);
+          }
+          if (url.endsWith("/chat/escalate")) {
+            escalateAttempts += 1;
+            if (escalateAttempts === 1) {
+              return jsonResp({ detail: "Session no longer valid" }, 401);
+            }
+            const parsed = JSON.parse(init?.body ?? "{}");
+            return jsonResp(
+              { ok: true, message: `Sent: ${parsed.summary}`, conversation_id: 42 },
+              200,
+            );
+          }
+          if (url.endsWith("/auth/pin")) {
+            return jsonResp({ auth_url: "https://app.plex.tv/auth#report-pin" }, 200);
+          }
+          if (url.endsWith("/auth/claim")) {
+            return claimDeferred.promise;
+          }
+          return jsonResp({}, 200);
+        };
+
+        await i18n.changeLanguage(lng);
+
+        const submittedResults = [];
+        const container = dom.stubDocument.createElement("div");
+        const root = createRoot(container);
+
+        await act(async () => {
+          root.render(
+            React.createElement(
+              I18nextProvider,
+              { i18n },
+              React.createElement(
+                MemoryRouter,
+                { initialEntries: ["/"] },
+                React.createElement(
+                  AuthProvider,
+                  null,
+                  React.createElement(SessionExpiredBanner),
+                  React.createElement(ReportIssueSheet, {
+                    open: true,
+                    onClose: () => {},
+                    onSubmitted: (res) => submittedResults.push(res),
+                    username: "alex",
+                    ownerName: "Owner",
+                    discordConfigured: true,
+                    conversationId: 42,
+                    initialSummary: "",
+                  }),
+                ),
+              ),
+            ),
+          );
+          await flushMicrotasks();
+        });
+
+        const getTextarea = () =>
+          findAll(dom.stubDocument.body, (n) => n.tagName === "TEXTAREA")[0];
+        const getAlert = () =>
+          findAll(dom.stubDocument.body, (n) => n.getAttribute("role") === "alert")[0];
+        const getSubmitButton = () =>
+          findAll(dom.stubDocument.body, (n) => n.tagName === "BUTTON").find((b) =>
+            b.textContent.includes(i18n.t("triage.discordSendBtn", { owner: "Owner", lng })),
+          );
+
+        const draftText = "Buffering every 15s on Apple TV 4K";
+        await act(async () => {
+          getReactProps(getTextarea()).onChange({ target: { value: draftText } });
+        });
+
+        // Submit -> HTTP 401 -> localized expired-session alert + inline Sign in button + draft preserved
+        await act(async () => {
+          getReactProps(getSubmitButton()).onClick();
+          await flushMicrotasks();
+        });
+
+        const alertEl = getAlert();
+        assert.ok(alertEl, "Expected role=alert error banner after 401");
+        assert.ok(
+          alertEl.textContent.includes(i18n.t("chat.errors.unauthorized", { lng })),
+          `Expected localized unauthorized text in ${lng}`,
+        );
+        assert.ok(
+          !alertEl.textContent.includes("Session no longer valid"),
+          "Must never render raw English backend 401 detail",
+        );
+        assert.equal(
+          getReactProps(getTextarea()).value,
+          draftText,
+          "Draft text must be preserved after 401 failure",
+        );
+
+        const signInBtn = findAll(
+          alertEl,
+          (n) => n.tagName === "BUTTON" && n.textContent.includes(i18n.t("chat.errors.signIn", { lng })),
+        )[0];
+        assert.ok(signInBtn, `Expected inline Sign in button inside role=alert in ${lng}`);
+
+        // Click inline Sign in -> triggers in-place Plex PIN flow
+        await act(async () => {
+          getReactProps(signInBtn).onClick();
+          await flushMicrotasks();
+        });
+        assert.deepEqual(openedUrls, ["https://app.plex.tv/auth#report-pin"]);
+
+        // Complete Plex claim -> session restored -> Sign in hides, copy switches to unauthorized_restored
+        await act(async () => {
+          claimDeferred.resolve(jsonResp(authUser, 200));
+          await flushMicrotasks(14);
+        });
+
+        const restoredAlert = getAlert();
+        assert.ok(
+          restoredAlert.textContent.includes(i18n.t("chat.errors.unauthorized_restored", { lng })),
+          `Expected localized restored text in ${lng}`,
+        );
+        assert.equal(
+          findAll(
+            restoredAlert,
+            (n) => n.tagName === "BUTTON" && n.textContent.includes(i18n.t("chat.errors.signIn", { lng })),
+          ).length,
+          0,
+          "Inline Sign in button must hide once session is restored",
+        );
+        assert.equal(
+          getReactProps(getTextarea()).value,
+          draftText,
+          "Draft text must still be intact after re-authentication",
+        );
+
+        // Resubmit succeeds with preserved draft
+        await act(async () => {
+          getReactProps(getSubmitButton()).onClick();
+          await flushMicrotasks();
+        });
+        assert.equal(escalateAttempts, 2);
+        assert.equal(submittedResults.length, 1);
+        assert.equal(submittedResults[0].ok, true);
+        assert.equal(submittedResults[0].message, `Sent: ${draftText}`);
+
+        await act(async () => {
+          root.unmount();
+        });
+        if (lng !== "en") {
+          await i18n.changeLanguage("en");
+        }
+      });
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.localStorage = origLocalStorage;
+    globalThis.sessionStorage = origSessionStorage;
   }
 });

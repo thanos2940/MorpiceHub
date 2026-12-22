@@ -1,4 +1,45 @@
-/** Helpers for parsing and formatting live cooldown error codes in Chat. */
+/** Helpers for classifying chat action errors and formatting live cooldown error codes in Chat. */
+
+import { ApiError, NetworkError, RequestTimeoutError } from "../api";
+
+export type ChatActionErrorCode =
+  | "unauthorized"
+  | "request_timeout"
+  | "offline"
+  | "conversation_not_found"
+  | "escalation_failed"
+  | "assistant_error"
+  | (string & {});
+
+export interface ClassifyChatActionErrorOptions {
+  /** Fallback error code when the thrown error does not match a specific HTTP/transport case. */
+  fallbackCode?: string;
+  /** When true, HTTP 404 ApiErrors map to `"conversation_not_found"`. */
+  conversationScoped?: boolean;
+}
+
+export function classifyChatActionError(
+  err: unknown,
+  options: ClassifyChatActionErrorOptions = {},
+): ChatActionErrorCode {
+  const { fallbackCode = "assistant_error", conversationScoped = false } = options;
+
+  if (err instanceof RequestTimeoutError) {
+    return "request_timeout";
+  }
+  if (err instanceof NetworkError) {
+    return "offline";
+  }
+  if (err instanceof ApiError) {
+    if (err.status === 401) {
+      return "unauthorized";
+    }
+    if (conversationScoped && err.status === 404) {
+      return "conversation_not_found";
+    }
+  }
+  return fallbackCode;
+}
 
 export function parseCooldownSeconds(code?: string): number {
   if (!code) return 0;

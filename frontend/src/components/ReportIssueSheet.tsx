@@ -5,11 +5,12 @@ import { useTranslation } from "react-i18next";
 import {
   api,
   ApiError,
-  NetworkError,
-  RequestTimeoutError,
   type PlaybackSession,
 } from "../api";
+import { useOptionalAuth } from "../auth";
+import { classifyChatActionError, type ChatActionErrorCode } from "../utils/chatErrors";
 import { AlertIcon, DiscordIcon, SendIcon, Spinner, XIcon, ZapIcon } from "./Icons";
+import { triggerInPlaceSignIn } from "./SessionExpiredBanner";
 import { Sheet } from "./Sheet";
 
 const REPORT_ERROR_STATUS_KEYS: Readonly<Record<number, string>> = {
@@ -19,12 +20,26 @@ const REPORT_ERROR_STATUS_KEYS: Readonly<Record<number, string>> = {
   429: "rate_limited",
 };
 
-export function resolveReportIssueError(err: unknown, t: TFunction): string {
-  if (err instanceof RequestTimeoutError) {
+export function resolveReportIssueError(
+  err: unknown,
+  t: TFunction,
+  options?: { sessionExpired?: boolean },
+): string {
+  const code = classifyChatActionError(err, {
+    fallbackCode: "report_send_failed",
+    conversationScoped: true,
+  });
+
+  if (code === "request_timeout") {
     return t("common.requestTimeout");
   }
-  if (err instanceof NetworkError) {
+  if (code === "offline") {
     return t("common.offlineBanner");
+  }
+  if (code === "unauthorized") {
+    return options?.sessionExpired === false
+      ? t("chat.errors.unauthorized_restored")
+      : t("chat.errors.unauthorized");
   }
   if (err instanceof ApiError) {
     const errorCode = err.errorCode?.trim();
@@ -33,6 +48,11 @@ export function resolveReportIssueError(err: unknown, t: TFunction): string {
       if (localized) {
         return localized;
       }
+    }
+    if (code === "conversation_not_found") {
+      return t("triage.reportErrors.conversation_not_found", {
+        defaultValue: t("chat.errors.conversation_not_found"),
+      });
     }
     const statusKey = REPORT_ERROR_STATUS_KEYS[err.status];
     if (statusKey) {
@@ -101,6 +121,8 @@ export default function ReportIssueSheet({
   requestKey = 0,
 }: ReportIssueSheetProps) {
   const { t } = useTranslation();
+  const auth = useOptionalAuth();
+  const sessionExpired = auth?.sessionExpired ?? false;
   const titleId = useId();
   const descId = useId();
   const inputId = useId();
@@ -111,6 +133,7 @@ export default function ReportIssueSheet({
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<ChatActionErrorCode | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const initialSummaryRef = useRef(initialSummary);
   initialSummaryRef.current = initialSummary;
@@ -123,6 +146,7 @@ export default function ReportIssueSheet({
 
     setSummary(initialSummaryRef.current);
     setError(null);
+    setErrorCode(null);
     submittingRef.current = false;
     setSubmitting(false);
     setLoadingPreview(true);
@@ -171,6 +195,7 @@ export default function ReportIssueSheet({
     submittingRef.current = true;
     setSubmitting(true);
     setError(null);
+    setErrorCode(null);
     try {
       const resp = onSubmit
         ? await onSubmit(trimmedSummary)
@@ -181,6 +206,12 @@ export default function ReportIssueSheet({
     } catch (err) {
       submittingRef.current = false;
       setSubmitting(false);
+      setErrorCode(
+        classifyChatActionError(err, {
+          fallbackCode: "report_send_failed",
+          conversationScoped: true,
+        }),
+      );
       setError(resolveReportIssueError(err, t));
     }
   };
@@ -201,6 +232,13 @@ export default function ReportIssueSheet({
     (discordConfigured
       ? t("triage.discordCardBlurb", { owner: ownerName })
       : t("triage.reportCardBlurb", { owner: ownerName }));
+  const isUnauthorizedError = errorCode === "unauthorized";
+  const showSignIn = isUnauthorizedError && sessionExpired;
+  const displayedError = isUnauthorizedError
+    ? auth && !sessionExpired
+      ? t("chat.errors.unauthorized_restored")
+      : t("chat.errors.unauthorized")
+    : error;
 
   return (
     <Sheet
@@ -305,7 +343,10 @@ export default function ReportIssueSheet({
             disabled={submitting}
             onChange={(e) => {
               setSummary(e.target.value);
-              if (error) setError(null);
+              if (error) {
+                setError(null);
+                setErrorCode(null);
+              }
             }}
             placeholder={placeholder || t("triage.reportIssuePlaceholder")}
             aria-describedby={trimmedSummary.length === 0 ? hintId : undefined}
@@ -338,13 +379,28 @@ export default function ReportIssueSheet({
           </p>
         )}
 
-        {error && (
+        {displayedError && (
           <div
             role="alert"
-            className="flex items-start gap-2.5 rounded-[14px] bg-danger/[0.1] px-3.5 py-3 text-left text-subhead text-label animate-fade-down"
+            className="flex flex-col gap-3 rounded-[14px] bg-danger/[0.1] px-3.5 py-3 text-left text-subhead text-label animate-fade-down"
           >
-            <AlertIcon className="mt-0.5 h-[18px] w-[18px] shrink-0 text-danger" />
-            <span>{error}</span>
+            <div className="flex items-start gap-2.5">
+              <AlertIcon className="mt-0.5 h-[18px] w-[18px] shrink-0 text-danger" />
+              <span>{displayedError}</span>
+            </div>
+            {showSignIn && (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerInPlaceSignIn();
+                  }}
+                  className="btn btn-sm btn-filled shrink-0"
+                >
+                  {t("chat.errors.signIn")}
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>
