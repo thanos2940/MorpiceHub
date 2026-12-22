@@ -916,9 +916,56 @@ function emitApiTransport(event: ApiTransportEvent): void {
   }
 }
 
+type ConversationsListResponse = {
+  conversations: { id: number; title: string; updated_at: string }[];
+};
+
+// One-shot handoff slot for uncached GET /api/chat/conversations prefetched
+// during boot so ChatPage can consume it even when it settles before /auth/me.
+let bootConversationsSlot: ConversationsListResponse | null = null;
+let bootConversationsGeneration = 0;
+
+/** Clear any prefetched boot conversations payload and invalidate in-flight writes. */
+export function clearBootConversations(): void {
+  bootConversationsGeneration += 1;
+  bootConversationsSlot = null;
+}
+
+/**
+ * Speculatively prefetch GET /api/chat/conversations during auth boot and hold
+ * the resolved response in a one-shot handoff slot for ChatPage's initial mount.
+ */
+export function prefetchBootConversations(): Promise<ConversationsListResponse | null> {
+  const gen = ++bootConversationsGeneration;
+  const startedEpoch = cacheEpoch;
+  bootConversationsSlot = null;
+  return api
+    .conversations()
+    .then((data) => {
+      if (gen === bootConversationsGeneration && startedEpoch === cacheEpoch) {
+        bootConversationsSlot = data;
+      }
+      return data;
+    })
+    .catch(() => null);
+}
+
+/**
+ * Consume and clear the one-shot boot conversations payload, if available.
+ * Also invalidates any still-in-flight boot prefetch so joining `inFlight`
+ * directly via `api.conversations()` never leaves stale data in the slot.
+ */
+export function consumeBootConversations(): ConversationsListResponse | null {
+  bootConversationsGeneration += 1;
+  const data = bootConversationsSlot;
+  bootConversationsSlot = null;
+  return data;
+}
+
 /** Empty all cached GET responses and detach in-flight GET promises. */
 export function clearApiCache(): void {
   cacheEpoch += 1;
+  clearBootConversations();
   const previouslyCached = Array.from(responseCache.keys());
   responseCache.clear();
   inFlight.clear();

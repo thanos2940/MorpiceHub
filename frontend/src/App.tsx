@@ -2,6 +2,8 @@ import { Suspense, lazy, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 
+import { api, prefetchBootConversations } from "./api";
+import { prefetchAppConfig } from "./appConfig";
 import { hasSignedInHint, useAuth } from "./auth";
 import { Ambient } from "./components/Ambient";
 import ErrorBoundary from "./components/ErrorBoundary";
@@ -86,6 +88,58 @@ export function prefetchRouteChunk(
   return loader().catch(() => undefined);
 }
 
+export interface BootDataPrefetchOptions {
+  signedInHint?: boolean;
+  online?: boolean;
+}
+
+/**
+ * Prefetch public app config and signed-in-hinted shell + active route GETs
+ * in parallel with GET /api/auth/me so mounted screens read warm cache entries
+ * or join in-flight promises instead of waiting for a second round trip.
+ */
+export function prefetchBootData(
+  pathname: string,
+  options: BootDataPrefetchOptions = {},
+): Promise<unknown> | null {
+  const online =
+    options.online ?? (typeof navigator === "undefined" || navigator.onLine !== false);
+  if (!online) return null;
+
+  const signedInHint = options.signedInHint ?? hasSignedInHint();
+  const tasks: Promise<unknown>[] = [prefetchAppConfig()];
+
+  if (signedInHint) {
+    const key = resolveRouteChunkKey(pathname);
+    if (key && key !== "login") {
+      if (key !== "subtitles") {
+        tasks.push(api.unseenSubtitles().catch(() => undefined));
+      }
+      if (key === "chat") {
+        tasks.push(
+          prefetchBootConversations(),
+          api.playbackCheckup().catch(() => undefined),
+          api.myEscalations().catch(() => undefined),
+          api.myStatus().catch(() => undefined),
+          api.downloads().catch(() => undefined),
+        );
+      } else if (key === "requests") {
+        tasks.push(
+          api.myRequests().catch(() => undefined),
+          api.mySubtitles().catch(() => undefined),
+          api.leavingSoon().catch(() => undefined),
+        );
+      } else if (key === "subtitles") {
+        tasks.push(api.mySubtitles().catch(() => undefined));
+      } else if (key === "admin") {
+        tasks.push(api.adminOverview().catch(() => undefined));
+      }
+    }
+  }
+
+  return Promise.all(tasks).then(() => undefined);
+}
+
 function prefetchTabRoute(pathname: string): void {
   void prefetchRouteChunk(pathname);
 }
@@ -145,6 +199,13 @@ export default function App() {
   useEffect(() => {
     if (!loading) return;
     void prefetchRouteChunk(location.pathname);
+  }, [loading, location.pathname]);
+
+  // Kick off public config and hinted route data fetches in parallel with
+  // GET /api/auth/me so mounted screens read warm cache or in-flight promises.
+  useEffect(() => {
+    if (!loading) return;
+    void prefetchBootData(location.pathname);
   }, [loading, location.pathname]);
 
   // Latch hasVisitedChat on the first signed-in visit to "/" and clear it on

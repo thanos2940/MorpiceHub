@@ -25,6 +25,7 @@ import { triggerInPlaceSignIn } from "../components/SessionExpiredBanner";
 import {
   api,
   ApiError,
+  consumeBootConversations,
   isAbortError,
   RequestTimeoutError,
   streamChat,
@@ -1002,7 +1003,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const historyLoadedOkRef = useRef(false);
   const loadHistory = useCallback(async () => {
     try {
-      const { conversations } = await api.conversations();
+      const { conversations } = consumeBootConversations() ?? (await api.conversations());
       setHistory(
         conversations.filter((c) => !isConversationHiddenRef.current(c.id)),
       );
