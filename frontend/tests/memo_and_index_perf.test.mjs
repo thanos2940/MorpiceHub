@@ -264,17 +264,21 @@ test("memoization and indexing regressions are guarded in Requests.tsx, Subtitle
   const reqLeavingSrc = fs.readFileSync("./src/pages/requests/LeavingSoonTab.tsx", "utf-8");
   const subSrc = fs.readFileSync("./src/pages/Subtitles.tsx", "utf-8");
   const subPickerSrc = fs.readFileSync("./src/pages/subtitles/SubtitleLibraryPicker.tsx", "utf-8");
+  const searchInputSrc = fs.readFileSync("./src/components/DebouncedSearchInput.tsx", "utf-8");
   const adminSrc = fs.readFileSync("./src/pages/Admin.tsx", "utf-8");
+
+  // Shared DebouncedSearchInput guard
+  assert.match(searchInputSrc, /export const DebouncedSearchInput = memo\(\s*forwardRef</);
 
   // Requests.tsx guards
   const reqPageStart = reqSrc.indexOf("export default function RequestsPage()");
-  const reqPageEnd = reqSrc.indexOf("type RequestsSearchInputHandle");
+  const reqPageEnd = reqSrc.indexOf("export const RequestCard = memo(");
   assert.ok(reqPageStart !== -1 && reqPageEnd > reqPageStart, "RequestsPage body boundaries must exist");
   const reqPageBody = reqSrc.slice(reqPageStart, reqPageEnd);
 
   assert.match(reqPageBody, /const \[initialCache\] = useState\(\(\) => \(\{[\s\S]*?peekApiCache/);
   assert.ok(!reqPageBody.includes("const cachedRequests = peekApiCache"), "Must not call peekApiCache unconditionally in RequestsPage render body");
-  assert.ok(!reqPageBody.includes("const [query, setQuery]"), "Live search query state must be isolated inside RequestsSearchInput");
+  assert.ok(!reqPageBody.includes("const [query, setQuery]"), "Live search query state must be isolated inside DebouncedSearchInput");
   assert.match(reqSrc, /const subtitleIndex = useMemo\(\(\) => buildSubtitleIndex\(mySubtitles\), \[mySubtitles\]\)/);
   assert.match(reqDiscoverSrc, /const candidateStatuses = useMemo\(/);
   assert.match(reqSrc, /const \{ countDownloading, countQueued, countCompleted, stuckRequests \} = useMemo\(/);
@@ -282,13 +286,13 @@ test("memoization and indexing regressions are guarded in Requests.tsx, Subtitle
   assert.match(reqSrc, /const stuckSummary = useMemo\(/);
   assert.match(reqSrc, /const requestsDegradedServices = useMemo\(/);
   assert.match(reqSrc, /const tabs = useMemo</);
-  assert.match(reqSrc, /const RequestsSearchInput = memo\(\s*forwardRef</);
+  assert.ok(reqSrc.includes("<DebouncedSearchInput"), "Requests.tsx must use shared DebouncedSearchInput");
   assert.match(reqDiscoverSrc, /const DiscoverCandidateRow = memo\(function DiscoverCandidateRow/);
   assert.match(reqSrc, /const RequestCard = memo\(function RequestCard/);
   assert.match(reqLeavingSrc, /const LeavingSoonCard = memo\(function LeavingSoonCard/);
-  assert.ok(reqSrc.includes("onHasQueryChange={handleHasQueryChange}"), "Must pass stable handleHasQueryChange to RequestsSearchInput");
-  assert.ok(reqSrc.includes("onCommitQuery={handleCommitQuery}"), "Must pass stable handleCommitQuery to RequestsSearchInput");
-  assert.ok(reqSrc.includes("onClear={handleClearSearch}"), "Must pass stable handleClearSearch to RequestsSearchInput");
+  assert.ok(reqSrc.includes("onHasQueryChange={handleHasQueryChange}"), "Must pass stable handleHasQueryChange to DebouncedSearchInput");
+  assert.ok(reqSrc.includes("onCommitQuery={handleCommitQuery}"), "Must pass stable handleCommitQuery to DebouncedSearchInput");
+  assert.ok(reqSrc.includes("onClear={handleClearSearch}"), "Must pass stable handleClearSearch to DebouncedSearchInput");
   assert.ok(reqSrc.includes("onRequest={handleCreateRequest}"), "Must pass stable handleCreateRequest to DiscoverSearchSection");
   assert.ok(reqDiscoverSrc.includes("onRequest={onRequest}"), "Must pass stable onRequest to DiscoverCandidateRow");
   assert.ok(!reqDiscoverSrc.includes("onClick={() => void handleCreateRequest(c)}"), "Must not allocate inline onClick arrow function for DiscoverCandidateRow");
@@ -303,7 +307,7 @@ test("memoization and indexing regressions are guarded in Requests.tsx, Subtitle
 
   // Subtitles.tsx guards
   const subPageStart = subSrc.indexOf("export default function SubtitlesPage()");
-  const subPageEnd = subSrc.indexOf("type SubtitleSearchInputHandle");
+  const subPageEnd = subSrc.indexOf("function WaitNote(");
   assert.ok(subPageStart !== -1 && subPageEnd > subPageStart, "SubtitlesPage body boundaries must exist");
   const subPageBody = subSrc.slice(subPageStart, subPageEnd);
 
@@ -316,17 +320,17 @@ test("memoization and indexing regressions are guarded in Requests.tsx, Subtitle
   assert.match(subSrc, /const \{ missingInShow, greekInShow, downloadedInShow \} = useMemo\(/);
   assert.match(subSrc, /const selectedSeasonEpisodes = useMemo\(/);
   assert.match(subSrc, /const downloadedSeasons = useMemo\(/);
-  assert.match(subSrc, /const SubtitleSearchInput = memo\(\s*forwardRef</);
+  assert.ok(subSrc.includes("<DebouncedSearchInput"), "Subtitles.tsx must use shared DebouncedSearchInput");
   assert.match(subPickerSrc, /const SeasonRow = memo\(function SeasonRow/);
   assert.match(subPickerSrc, /const EpisodeRow = memo\(function EpisodeRow/);
   assert.match(subSrc, /const RequestCard = memo\(function RequestCard/);
-  assert.ok(!subPageBody.includes("const [query, setQuery]"), "Live search query state must be isolated inside SubtitleSearchInput");
+  assert.ok(!subPageBody.includes("const [query, setQuery]"), "Live search query state must be isolated inside DebouncedSearchInput");
   assert.ok(!subPageBody.includes("setDiscordMessage"), "Escalation message state must not live in SubtitlesPage");
   assert.ok(!subPageBody.includes("setDiscordSending"), "Escalation sending state must not live in SubtitlesPage");
   assert.ok(!subPageBody.includes("setDiscordError"), "Escalation error state must not live in SubtitlesPage");
-  assert.ok(subSrc.includes("onHasQueryChange={handleHasQueryChange}"), "Must pass stable handleHasQueryChange to SubtitleSearchInput");
-  assert.ok(subSrc.includes("onCommitQuery={handleCommitQuery}"), "Must pass stable handleCommitQuery to SubtitleSearchInput");
-  assert.ok(subSrc.includes("onClear={handleClearSearch}"), "Must pass stable handleClearSearch to SubtitleSearchInput");
+  assert.ok(subSrc.includes("onHasQueryChange={handleHasQueryChange}"), "Must pass stable handleHasQueryChange to DebouncedSearchInput");
+  assert.ok(subSrc.includes("onCommitQuery={handleCommitQuery}"), "Must pass stable handleCommitQuery to DebouncedSearchInput");
+  assert.ok(subSrc.includes("onClear={handleClearSearch}"), "Must pass stable handleClearSearch to DebouncedSearchInput");
   assert.ok(subSrc.includes("onToggleSeason={toggleSeason}"), "Must pass stable toggleSeason to SubtitleLibraryPicker");
   assert.ok(subSrc.includes("onPickScope={pickScope}"), "Must pass stable pickScope to SubtitleLibraryPicker");
   assert.ok(subSrc.includes("onTogglePick={togglePick}"), "Must pass stable togglePick to SubtitleLibraryPicker");

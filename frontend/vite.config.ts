@@ -46,6 +46,7 @@ const UI_PRIMITIVES_MODULES = new Set([
 ]);
 
 const MEDIA_SHARED_MODULES = new Set([
+  "src/components/DebouncedSearchInput.tsx",
   "src/components/Poster.tsx",
   "src/components/Skeleton.tsx",
   "src/components/QuotaMeterRow.tsx",

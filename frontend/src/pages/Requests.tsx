@@ -1,10 +1,8 @@
 import {
   Suspense,
-  forwardRef,
   memo,
   useCallback,
   useEffect,
-  useImperativeHandle,
   useMemo,
   useRef,
   useState,
@@ -61,6 +59,10 @@ import {
   LazyToastSlot,
   retryableLazy as lazy,
 } from "../components/ChunkErrorBoundary";
+import {
+  DebouncedSearchInput,
+  type DebouncedSearchInputHandle,
+} from "../components/DebouncedSearchInput";
 import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { ServiceStatusNotice } from "../components/ServiceStatusNotice";
@@ -1092,7 +1094,7 @@ export default function RequestsPage() {
     }
   };
 
-  // Search state (live input text & 350 ms debounce are isolated inside RequestsSearchInput)
+  // Search state (live input text & 350 ms debounce are isolated inside DebouncedSearchInput)
   const [hasQuery, setHasQuery] = useState(false);
   const [committedQuery, setCommittedQuery] = useState("");
   const [searchType, setSearchType] = useState<MediaTypeFilter>("all");
@@ -1253,7 +1255,7 @@ export default function RequestsPage() {
     };
   }, []);
 
-  const searchInputRef = useRef<RequestsSearchInputHandle>(null);
+  const searchInputRef = useRef<DebouncedSearchInputHandle>(null);
   // Only the newest search may write results. Without this a slower earlier
   // response could land last and replace the results for the query the user
   // is actually looking at.
@@ -1485,7 +1487,7 @@ export default function RequestsPage() {
     setSearching(false);
   }, []);
 
-  // Discover search (debounced 350 ms in RequestsSearchInput).
+  // Discover search (debounced 350 ms in DebouncedSearchInput).
   useEffect(() => {
     const trimmed = committedQuery.trim();
     if (!trimmed) {
@@ -2286,9 +2288,13 @@ export default function RequestsPage() {
           )
         }
       >
-        <RequestsSearchInput
+        <DebouncedSearchInput
           ref={searchInputRef}
           searching={searching}
+          debounceMs={350}
+          placeholder={t("requests.searchPlaceholder")}
+          clearLabel={t("requests.clearSearch")}
+          className="mt-3"
           onHasQueryChange={handleHasQueryChange}
           onCommitQuery={handleCommitQuery}
           onClear={handleClearSearch}
@@ -2756,125 +2762,6 @@ export default function RequestsPage() {
     </div>
   );
 }
-
-type RequestsSearchInputHandle = {
-  focus: () => void;
-  clear: () => void;
-};
-
-const RequestsSearchInput = memo(
-  forwardRef<
-    RequestsSearchInputHandle,
-    {
-      searching: boolean;
-      onHasQueryChange: (hasQuery: boolean) => void;
-      onCommitQuery: (query: string) => void;
-      onClear: () => void;
-      onPrefetch?: () => void;
-    }
-  >(function RequestsSearchInput(
-    { searching, onHasQueryChange, onCommitQuery, onClear, onPrefetch },
-    ref,
-  ) {
-    const { t } = useTranslation();
-    const [value, setValue] = useState("");
-    const inputRef = useRef<HTMLInputElement>(null);
-    const debounceTimerRef = useRef<number | null>(null);
-    const wasNonEmptyRef = useRef(false);
-
-    useImperativeHandle(
-      ref,
-      () => ({
-        focus: () => {
-          inputRef.current?.focus();
-        },
-        clear: () => {
-          if (debounceTimerRef.current !== null) {
-            window.clearTimeout(debounceTimerRef.current);
-            debounceTimerRef.current = null;
-          }
-          wasNonEmptyRef.current = false;
-          setValue("");
-        },
-      }),
-      [],
-    );
-
-    useEffect(() => {
-      return () => {
-        if (debounceTimerRef.current !== null) {
-          window.clearTimeout(debounceTimerRef.current);
-          debounceTimerRef.current = null;
-        }
-      };
-    }, []);
-
-    const handleChange = (next: string) => {
-      onPrefetch?.();
-      setValue(next);
-      const trimmed = next.trim();
-      const isNonEmpty = trimmed.length > 0;
-      if (debounceTimerRef.current !== null) {
-        window.clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
-      }
-      if (isNonEmpty !== wasNonEmptyRef.current) {
-        wasNonEmptyRef.current = isNonEmpty;
-        onHasQueryChange(isNonEmpty);
-      }
-      if (!isNonEmpty) {
-        onCommitQuery("");
-        return;
-      }
-      debounceTimerRef.current = window.setTimeout(() => {
-        debounceTimerRef.current = null;
-        onCommitQuery(trimmed);
-      }, 350);
-    };
-
-    const handleClear = () => {
-      if (debounceTimerRef.current !== null) {
-        window.clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
-      }
-      wasNonEmptyRef.current = false;
-      setValue("");
-      onClear();
-    };
-
-    return (
-      <div className="relative mt-3 flex items-center">
-        <SearchIcon className="pointer-events-none absolute left-3.5 h-5 w-5 text-label-3" />
-        <input
-          ref={inputRef}
-          type="text"
-          inputMode="search"
-          enterKeyHint="search"
-          value={value}
-          onFocus={onPrefetch}
-          onChange={(e) => handleChange(e.target.value)}
-          placeholder={t("requests.searchPlaceholder")}
-          aria-label={t("requests.searchPlaceholder")}
-          className="search-field"
-        />
-        {searching ? (
-          <Spinner className="absolute right-3.5 h-5 w-5 text-label-3" />
-        ) : value ? (
-          <button
-            type="button"
-            onClick={handleClear}
-            className="absolute right-0 flex h-11 w-11 items-center justify-center"
-            aria-label={t("requests.clearSearch")}
-          >
-            <span className="flex h-5 w-5 items-center justify-center rounded-full bg-label-3 text-canvas">
-              <XIcon className="h-3 w-3 [stroke-width:3]" />
-            </span>
-          </button>
-        ) : null}
-      </div>
-    );
-  }),
-);
 
 const STATUS_TAG: Record<UserRequestItem["status"], string> = {
   stuck: "tag-amber",
