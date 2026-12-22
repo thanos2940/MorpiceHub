@@ -3364,3 +3364,433 @@ def test_cancel_wl_request_partial_failure_returns_warning_metadata(
     db.refresh(audit)
     assert audit.result == "cancelled"
 
+
+def test_completed_movie_audit_surfaces_live_download_and_queue_telemetry(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch
+):
+    """Removed movies with historical completed audits show live downloading/importing/stuck telemetry without mutating DB."""
+    from app.integrations.plex import plex
+    from app.routers import requests as requests_router
+
+    requests_router.build_availability_index.cache_clear()
+
+    dl_movie = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Re-Requested Movie",
+        external_id="rk-rereq-dl",
+        backend="pulsarr",
+        result="completed",
+    )
+    importing_movie = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Importing Again",
+        external_id="rk-rereq-imp",
+        backend="pulsarr",
+        result="completed",
+    )
+    stuck_movie = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Stuck Re-Request",
+        external_id="rk-rereq-stuck",
+        backend="pulsarr",
+        result="completed",
+    )
+    still_on_server = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Still On Plex",
+        external_id="rk-still-plex",
+        backend="pulsarr",
+        result="completed",
+    )
+    db.add_all([dl_movie, importing_movie, stuck_movie, still_on_server])
+    db.commit()
+    for row in (dl_movie, importing_movie, stuck_movie, still_on_server):
+        db.refresh(row)
+
+    async def fake_radarr_library():
+        return [{"title": "Still On Plex", "year": 2024, "hasFile": True, "monitored": True}]
+
+    async def fake_radarr_tags(_username):
+        return {7}
+
+    async def fake_radarr_queue():
+        return [
+            {
+                "id": 701,
+                "title": "Stuck Re-Request 2024",
+                "status": "warning",
+                "trackedDownloadStatus": "warning",
+                "trackedDownloadState": "importPending",
+                "statusMessages": [{"title": "Import failed", "messages": ["No files found"]}],
+                "size": 1000,
+                "sizeleft": 0,
+                "timeleft": "00:00:00",
+                "movie": {"title": "Stuck Re-Request", "tags": [7]},
+            }
+        ]
+
+    async def fake_dl(_user):
+        return {
+            "available": True,
+            "downloads": [
+                {
+                    "hash": "hash-rereq-dl",
+                    "title": "Re-Requested Movie",
+                    "clean_title": "Re-Requested Movie",
+                    "base_title": "Re-Requested Movie",
+                    "media_type": "movie",
+                    "state": "downloading",
+                    "progress": 47.5,
+                    "download_speed_human": "12.4 MB/s",
+                    "eta_human": "4m 10s",
+                    "stuck": False,
+                },
+                {
+                    "hash": "hash-rereq-imp",
+                    "title": "Importing Again",
+                    "clean_title": "Importing Again",
+                    "base_title": "Importing Again",
+                    "media_type": "movie",
+                    "state": "importing",
+                    "progress": 99.0,
+                    "download_speed_human": "0 B/s",
+                    "eta_human": "0s",
+                    "stuck": False,
+                },
+            ],
+        }
+
+    async def fake_watchlist(_token, *, limit=50):
+        return [
+            {
+                "title": "Still On Plex",
+                "year": 2024,
+                "media_type": "movie",
+                "rating_key": "rk-still-plex",
+            }
+        ]
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(plex), "configured", property(lambda self: False))
+    monkeypatch.setattr(radarr, "get_library_movies", fake_radarr_library)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(requests_router, "get_filtered_download_telemetry", fake_dl)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.get("/api/requests/me")
+    assert resp.status_code == 200
+    by_title = {r["title"]: r for r in resp.json()["requests"]}
+
+    assert by_title["Re-Requested Movie"]["status"] == "downloading"
+    assert by_title["Re-Requested Movie"]["progress"] == 47.5
+    assert by_title["Re-Requested Movie"]["download_speed"] == "12.4 MB/s"
+    assert by_title["Re-Requested Movie"]["eta"] == "4m 10s"
+
+    assert by_title["Importing Again"]["status"] == "importing"
+    assert by_title["Importing Again"]["progress"] == 99.0
+
+    assert by_title["Stuck Re-Request"]["status"] == "stuck"
+    assert by_title["Stuck Re-Request"]["stuck_reason"] is not None
+
+    assert by_title["Still On Plex"]["status"] == "completed"
+    assert by_title["Still On Plex"]["progress"] == 100.0
+
+    # Historical RequestAudit rows are never mutated during GET /requests/me
+    for row in (dl_movie, importing_movie, stuck_movie, still_on_server):
+        db.refresh(row)
+        assert row.result == "completed"
+
+
+def test_completed_movie_and_show_rewatchlisted_surface_queued_and_held_reason(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch
+):
+    """Re-watchlisted removed movies and shows with completed audits return queued and surface held_reason."""
+    from app.integrations.plex import plex
+    from app.integrations.pulsarr import pulsarr
+    from app.routers import requests as requests_router
+
+    requests_router.build_availability_index.cache_clear()
+    linked_viewer.pulsarr_user_id = "pul-viewer"
+    db.add(linked_viewer)
+
+    rewl_movie = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Removed Movie",
+        external_id="rk-rem-movie",
+        backend="pulsarr",
+        result="completed",
+    )
+    rewl_show = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="show",
+        title="Removed Show",
+        external_id="rk-rem-show",
+        backend="pulsarr",
+        result="completed",
+    )
+    inactive_movie = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Old Finished Movie",
+        external_id="rk-old-fin",
+        backend="pulsarr",
+        result="completed",
+    )
+    db.add_all([rewl_movie, rewl_show, inactive_movie])
+    db.commit()
+    for row in (rewl_movie, rewl_show, inactive_movie):
+        db.refresh(row)
+
+    async def fake_dl(_user):
+        return {"available": True, "downloads": []}
+
+    async def fake_watchlist(_token, *, limit=50):
+        return [
+            {
+                "title": "Removed Movie",
+                "year": 2023,
+                "media_type": "movie",
+                "rating_key": "rk-rem-movie",
+            },
+            {
+                "title": "Removed Show",
+                "year": 2022,
+                "media_type": "show",
+                "rating_key": "rk-rem-show",
+            },
+        ]
+
+    async def fake_quota(_pid):
+        return {
+            "movie": {"used": 5, "limit": 5, "exceeded": True, "watchlist_cap_exceeded": False},
+            "show": {"used": 1, "limit": 5, "exceeded": False, "watchlist_cap_exceeded": True},
+            "pending_items": [
+                {"rating_key": "rk-rem-movie", "title": "Removed Movie", "status": "quota_exceeded"},
+                {"rating_key": "rk-rem-show", "title": "Removed Show", "status": "pending"},
+            ],
+        }
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(plex), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(pulsarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", fake_quota)
+    monkeypatch.setattr(requests_router, "get_filtered_download_telemetry", fake_dl)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.get("/api/requests/me")
+    assert resp.status_code == 200
+    by_title = {r["title"]: r for r in resp.json()["requests"]}
+
+    assert by_title["Removed Movie"]["status"] == "queued"
+    assert by_title["Removed Movie"]["progress"] == 0.0
+    assert by_title["Removed Movie"]["held_reason"] == "quota_exceeded"
+
+    assert by_title["Removed Show"]["status"] == "queued"
+    assert by_title["Removed Show"]["progress"] == 0.0
+    assert by_title["Removed Show"]["held_reason"] == "watchlist_cap"
+
+    assert by_title["Old Finished Movie"]["status"] == "completed"
+    assert by_title["Old Finished Movie"]["progress"] == 100.0
+    assert by_title["Old Finished Movie"]["held_reason"] is None
+
+    for row in (rewl_movie, rewl_show, inactive_movie):
+        db.refresh(row)
+        assert row.result == "completed"
+
+
+def test_completed_audit_falls_back_to_completed_when_arr_or_plex_availability_degraded(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch
+):
+    """Transient Arr or Plex outages fall back to completed (100%) instead of flipping watchlisted audits to queued."""
+    from app.integrations.plex import plex
+    from app.routers import requests as requests_router
+
+    requests_router.build_availability_index.cache_clear()
+
+    movie_audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Outage Safe Movie",
+        external_id="rk-outage-movie",
+        backend="pulsarr",
+        result="completed",
+    )
+    show_audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="show",
+        title="Outage Safe Show",
+        external_id="rk-outage-show",
+        backend="pulsarr",
+        result="completed",
+    )
+    db.add_all([movie_audit, show_audit])
+    db.commit()
+
+    async def fake_dl(_user):
+        return {"available": True, "downloads": []}
+
+    async def fake_watchlist(_token, *, limit=50):
+        return [
+            {
+                "title": "Outage Safe Movie",
+                "year": 2021,
+                "media_type": "movie",
+                "rating_key": "rk-outage-movie",
+            },
+            {
+                "title": "Outage Safe Show",
+                "year": 2021,
+                "media_type": "show",
+                "rating_key": "rk-outage-show",
+            },
+        ]
+
+    async def broken_radarr_library():
+        raise IntegrationError("radarr", "Connection refused")
+
+    async def empty_radarr_queue():
+        return []
+
+    async def empty_radarr_tags(_username):
+        return set()
+
+    async def broken_plex_search(_query, *, limit=8):
+        raise IntegrationError("plex", "Plex unreachable")
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(plex), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_library_movies", broken_radarr_library)
+    monkeypatch.setattr(radarr, "get_queue", empty_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", empty_radarr_tags)
+    monkeypatch.setattr(plex, "search", broken_plex_search)
+    monkeypatch.setattr(requests_router, "get_filtered_download_telemetry", fake_dl)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.get("/api/requests/me")
+    assert resp.status_code == 200
+    by_title = {r["title"]: r for r in resp.json()["requests"]}
+
+    # Radarr + Plex degraded -> movie falls back to completed
+    assert by_title["Outage Safe Movie"]["status"] == "completed"
+    assert by_title["Outage Safe Movie"]["progress"] == 100.0
+    # Plex degraded -> show also falls back to completed
+    assert by_title["Outage Safe Show"]["status"] == "completed"
+    assert by_title["Outage Safe Show"]["progress"] == 100.0
+
+
+def test_cancel_completed_audit_allows_rewatchlisted_absent_from_plex_and_rejects_complete(
+    client: TestClient, linked_viewer: User, owner: User, db: Session, monkeypatch
+):
+    """Cancelling a completed audit succeeds when absent from Plex and on Watchlist, and rejects with 400 when still complete."""
+    from app.routers import requests as requests_router
+
+    rewatchlisted_absent = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Maintainerr Removed Movie",
+        external_id="rk-maint-removed",
+        backend="pulsarr",
+        result="completed",
+    )
+    still_complete = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Still Complete Movie",
+        external_id="rk-still-complete",
+        backend="pulsarr",
+        result="completed",
+    )
+    not_rewatchlisted = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Not Rewatchlisted Movie",
+        external_id="rk-not-rewl",
+        backend="pulsarr",
+        result="completed",
+    )
+    other_users_completed = RequestAudit(
+        user_id=owner.id,
+        media_type="movie",
+        title="Admin Completed Movie",
+        external_id="rk-admin-comp",
+        backend="pulsarr",
+        result="completed",
+    )
+    db.add_all([rewatchlisted_absent, still_complete, not_rewatchlisted, other_users_completed])
+    db.commit()
+    for row in (rewatchlisted_absent, still_complete, not_rewatchlisted, other_users_completed):
+        db.refresh(row)
+
+    removed_watchlist: list[str] = []
+
+    async def fake_watchlist(_token, *, limit=50):
+        return [
+            {
+                "title": "Maintainerr Removed Movie",
+                "year": 2022,
+                "media_type": "movie",
+                "rating_key": "rk-maint-removed",
+            },
+            {
+                "title": "Still Complete Movie",
+                "year": 2022,
+                "media_type": "movie",
+                "rating_key": "rk-still-complete",
+            },
+        ]
+
+    async def fake_remove_watchlist(rating_key, _token):
+        removed_watchlist.append(rating_key)
+        return True
+
+    async def fake_is_complete(**kwargs):
+        return kwargs.get("title") == "Still Complete Movie"
+
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+    monkeypatch.setattr(plex_discover, "remove_from_watchlist", fake_remove_watchlist)
+    monkeypatch.setattr(requests_router, "is_media_complete_on_server", fake_is_complete)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+
+    # 1. Absent from Plex + present on Watchlist -> cancelled and removed from Watchlist
+    resp_ok = client.post(f"/api/requests/{rewatchlisted_absent.id}/cancel")
+    assert resp_ok.status_code == 200
+    assert resp_ok.json()["ok"] is True
+    assert resp_ok.json()["status"] == "cancelled"
+    assert removed_watchlist == ["rk-maint-removed"]
+    db.refresh(rewatchlisted_absent)
+    assert rewatchlisted_absent.result == "cancelled"
+
+    # 2. Still complete on Plex (even if on Watchlist) -> HTTP 400 request_already_completed
+    resp_complete = client.post(f"/api/requests/{still_complete.id}/cancel")
+    assert resp_complete.status_code == 400
+    assert resp_complete.json()["error_code"] == "request_already_completed"
+    assert removed_watchlist == ["rk-maint-removed"]
+    db.refresh(still_complete)
+    assert still_complete.result == "completed"
+
+    # 3. Not on Watchlist and no Arr queue -> HTTP 400 request_already_completed
+    resp_no_wl = client.post(f"/api/requests/{not_rewatchlisted.id}/cancel")
+    assert resp_no_wl.status_code == 400
+    assert resp_no_wl.json()["error_code"] == "request_already_completed"
+    db.refresh(not_rewatchlisted)
+    assert not_rewatchlisted.result == "completed"
+
+    # 4. Ownership scoping preserved -> HTTP 403 cancel_forbidden
+    resp_forbidden = client.post(f"/api/requests/{other_users_completed.id}/cancel")
+    assert resp_forbidden.status_code == 403
+    assert resp_forbidden.json()["error_code"] == "cancel_forbidden"
+
+

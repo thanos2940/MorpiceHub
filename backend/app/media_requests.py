@@ -15,7 +15,8 @@ import logging
 import re
 import time
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from functools import lru_cache
 from typing import Any
 
@@ -28,6 +29,7 @@ from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
     TTL_METADATA,
     TTL_QUERY,
+    CircuitBreakerOpenError,
     IntegrationCallResult,
     IntegrationError,
     ServiceMaintenanceError,
@@ -686,16 +688,47 @@ async def build_availability_index() -> _AvailabilityIndex:
 build_availability_index.cache_clear = _availability_index_cache.clear  # type: ignore[attr-defined]
 
 
+_plex_availability_degraded: ContextVar[list[bool] | None] = ContextVar(
+    "_plex_availability_degraded", default=None
+)
+
+
+@contextmanager
+def track_plex_availability_degraded() -> Iterator[list[bool]]:
+    """Track whether `_plex_has_title` hit maintenance or an error within this block."""
+    flag = [False]
+    token = _plex_availability_degraded.set(flag)
+    try:
+        yield flag
+    finally:
+        _plex_availability_degraded.reset(token)
+
+
+def _mark_plex_availability_degraded() -> None:
+    flag = _plex_availability_degraded.get()
+    if flag is not None:
+        flag[0] = True
+
+
 async def _plex_has_title(title: str, year: int | None, media_type: str | None) -> bool:
     """Last resort for titles no *arr instance manages (e.g. hand-added media)."""
-    if not plex.configured or is_service_in_maintenance("plex"):
+    if not plex.configured:
+        return False
+    if is_service_in_maintenance("plex"):
+        _mark_plex_availability_degraded()
         return False
     try:
         results = await plex.search(title, limit=5)
     except ServiceMaintenanceError:
+        _mark_plex_availability_degraded()
         log.debug("Skipped Plex library check for %s (maintenance mode)", title)
         return False
+    except CircuitBreakerOpenError as exc:
+        _mark_plex_availability_degraded()
+        log.debug("Skipped Plex library check for %s (circuit breaker open): %s", title, exc)
+        return False
     except Exception as exc:  # noqa: BLE001
+        _mark_plex_availability_degraded()
         log.warning("Failed to check Plex library for %s: %s", title, exc)
         return False
 
