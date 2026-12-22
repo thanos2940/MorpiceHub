@@ -146,9 +146,8 @@ test("tinted danger surfaces across Admin, Chat, Guides, and Toast use text-dang
   );
 });
 
-test("Admin Quotas degraded banner and Toast Undo buttons enforce 44px tap targets and press feedback", () => {
+test("Admin consolidated degraded banner and Toast Undo buttons enforce 44px tap targets and press feedback", () => {
   const adminSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Admin.tsx"), "utf8");
-  const quotasSrc = fs.readFileSync(path.join(frontendDir, "src/pages/admin/QuotasTab.tsx"), "utf8");
   const toastSrc = fs.readFileSync(path.join(frontendDir, "src/components/Toast.tsx"), "utf8");
 
   assert.match(
@@ -157,14 +156,19 @@ test("Admin Quotas degraded banner and Toast Undo buttons enforce 44px tap targe
     "Admin.tsx must wire handleRetryQuotas to loadTab('quotas', true)",
   );
   assert.match(
-    quotasSrc,
-    /onClick=\{onRetry\}\s+className="[^"]*\bhit-44\b[^"]*transition-\[transform,background-color\][^"]*active:scale-\[0\.98\]"/,
+    adminSrc,
+    /onClick=\{handleRetryQuotas\}\s+className="[^"]*\bhit-44\b[^"]*transition-\[transform,background-color\][^"]*active:scale-\[0\.98\][^"]*"/,
     "Admin Quotas Retry button must include hit-44, transform transition, and active:scale-[0.98]",
   );
   assert.match(
-    quotasSrc,
-    /onClick=\{\(\) => onSelectTab\("integrations"\)\}\s+className="[^"]*\bhit-44\b[^"]*transition-\[transform,background-color\][^"]*active:scale-\[0\.98\]"\s*>\s*\{t\("admin\.degradedBannerAction"\)\}/,
-    "Admin Quotas Inspect integrations button must include hit-44, transform transition, and active:scale-[0.98]",
+    adminSrc,
+    /onClick=\{\(\) => void handleRefreshDownloads\(\)\}\s+className="[^"]*\bhit-44\b[^"]*transition-\[transform,background-color\][^"]*active:scale-\[0\.98\][^"]*"/,
+    "Admin Downloads Refresh button must include hit-44, transform transition, and active:scale-[0.98]",
+  );
+  assert.match(
+    adminSrc,
+    /onClick=\{\(\) => selectTab\("integrations"\)\}\s+className="[^"]*\bhit-44\b[^"]*transition-\[transform,background-color\][^"]*active:scale-\[0\.98\][^"]*"[^>]*>\s*\{t\("admin\.degradedBannerAction"\)\}/,
+    "Admin Inspect integrations button must include hit-44, transform transition, and active:scale-[0.98]",
   );
 
   assert.match(

@@ -49,17 +49,6 @@ export default function DownloadsTab({
 
   return (
     <div className="space-y-3">
-      {downloadsDegradedServices && downloads?.available !== false && (
-        <div
-          role="alert"
-          className="flex items-start gap-3 rounded-[14px] border border-warning/25 bg-warning/[0.1] px-4 py-3 text-footnote text-label"
-        >
-          <AlertIcon className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
-          <p className="min-w-0 flex-1">
-            {t("status.downloadsPartialWarning", { services: downloadsDegradedServices })}
-          </p>
-        </div>
-      )}
       {downloads?.maintenance ? (
         <div
           role="status"

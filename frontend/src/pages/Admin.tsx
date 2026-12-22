@@ -1006,6 +1006,60 @@ export default function AdminPage() {
     };
   }, [overview, t]);
 
+  const adminDegradedBanner = useMemo(() => {
+    if (tab === "integrations") return null;
+
+    const quotasDegradedKeys = Object.keys(quotasDegraded);
+    if (tab === "quotas" && quotasConfigured && !quotasMaintenance && quotasDegradedKeys.length > 0) {
+      const quotasDegradedSet = new Set(quotasDegradedKeys.map((k) => k.toLowerCase()));
+      const hasOtherDegraded = degradedKeys.some((k) => !quotasDegradedSet.has(k.toLowerCase()));
+      const combinedKeys = Array.from(new Set([...quotasDegradedKeys, ...degradedKeys]));
+      const combinedNames = combinedKeys.map((k) => formatDegradedSourceName(k, t)).join(", ");
+      const message = hasOtherDegraded
+        ? `${t("admin.degradedBannerTitle", { services: combinedNames })} — ${t("admin.quotasDegradedBanner")}`
+        : t("admin.quotasDegradedBanner");
+      return {
+        message,
+        action: "retry_quotas" as const,
+      };
+    }
+
+    const downloadsDegradedKeys = Object.keys(downloads?.degraded ?? {});
+    if (
+      tab === "downloads" &&
+      !downloads?.maintenance &&
+      downloads?.available !== false &&
+      downloadsDegradedKeys.length > 0
+    ) {
+      const downloadsServices = downloadsDegradedKeys.map((k) => formatDegradedSourceName(k, t)).join(", ");
+      const downloadsDegradedSet = new Set([
+        "downloads",
+        ...downloadsDegradedKeys.map((k) => k.toLowerCase()),
+      ]);
+      const otherKeys = degradedKeys.filter((k) => !downloadsDegradedSet.has(k.toLowerCase()));
+      const baseMessage = t("status.downloadsPartialWarning", { services: downloadsServices });
+      const message =
+        otherKeys.length > 0
+          ? `${baseMessage} — ${t("admin.degradedBannerTitle", {
+              services: otherKeys.map((k) => formatDegradedSourceName(k, t)).join(", "),
+            })}`
+          : baseMessage;
+      return {
+        message,
+        action: "refresh_downloads" as const,
+      };
+    }
+
+    if (degradedKeys.length > 0) {
+      return {
+        message: t("admin.degradedBannerTitle", { services: degradedNames }),
+        action: null,
+      };
+    }
+
+    return null;
+  }, [tab, quotasConfigured, quotasMaintenance, quotasDegraded, downloads, degradedKeys, degradedNames, t]);
+
   const { sectionGroups, tabs, tabIndexByKey } = useMemo(() => {
     const groups: SectionGroup[] = [
       {
@@ -1245,24 +1299,46 @@ export default function AdminPage() {
           </div>
         )}
 
-        {degradedKeys.length > 0 && tab !== "integrations" && (
+        {adminDegradedBanner && tab !== "integrations" && (
           <div
             role="status"
-            className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-warning/30 bg-warning/[0.11] px-3.5 py-2.5 text-footnote text-warning"
+            className="mt-3 rounded-[14px] border border-warning/30 bg-warning/[0.11] px-3.5 py-2.5 text-footnote text-warning"
           >
-            <div className="flex min-w-0 flex-1 items-start gap-2">
+            <div className="flex items-start gap-2.5">
               <AlertIcon className="mt-0.5 h-4 w-4 shrink-0" />
-              <span className="break-words font-medium leading-snug">
-                {t("admin.degradedBannerTitle", { services: degradedNames })}
-              </span>
+              <div className="flex min-w-0 flex-1 flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+                <span className="min-w-0 break-words font-medium leading-snug">
+                  {adminDegradedBanner.message}
+                </span>
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  {adminDegradedBanner.action === "retry_quotas" && (
+                    <button
+                      type="button"
+                      onClick={handleRetryQuotas}
+                      className="hit-44 rounded-full bg-warning/15 px-3 py-1 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/25 active:scale-[0.98] active:bg-warning/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                    >
+                      {t("common.retry")}
+                    </button>
+                  )}
+                  {adminDegradedBanner.action === "refresh_downloads" && (
+                    <button
+                      type="button"
+                      onClick={() => void handleRefreshDownloads()}
+                      className="hit-44 rounded-full bg-warning/15 px-3 py-1 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/25 active:scale-[0.98] active:bg-warning/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                    >
+                      {t("requests.refresh")}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => selectTab("integrations")}
+                    className="hit-44 rounded-full bg-warning/15 px-3 py-1 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/25 active:scale-[0.98] active:bg-warning/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                  >
+                    {t("admin.degradedBannerAction")}
+                  </button>
+                </div>
+              </div>
             </div>
-            <button
-              type="button"
-              onClick={() => selectTab("integrations")}
-              className="hit-44 shrink-0 rounded-full bg-warning/15 px-2.5 py-1 text-caption font-semibold text-warning transition-colors hover:bg-warning/25 active:bg-warning/30"
-            >
-              {t("admin.degradedBannerAction")}
-            </button>
           </div>
         )}
       </NavBar>
@@ -1403,9 +1479,6 @@ export default function AdminPage() {
                       quotas={quotas}
                       quotasConfigured={quotasConfigured}
                       quotasMaintenance={quotasMaintenance}
-                      quotasDegraded={quotasDegraded}
-                      onRetry={handleRetryQuotas}
-                      onSelectTab={selectTab}
                     />
                   )}
 

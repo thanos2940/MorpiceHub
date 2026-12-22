@@ -246,33 +246,30 @@ test("Subtitles SeasonRow and EpisodeRow buttons contain only phrasing content",
   );
 });
 
-test("Admin degraded-service banner button meets 44px touch target floor", () => {
+test("Admin degraded-service banner buttons meet 44px touch target floor", () => {
   const admin = readSrc("pages/Admin.tsx");
-  const bannerBtnMatch = admin.match(
-    /<button[\s\S]*?onClick=\{\(\) => selectTab\("integrations"\)\}[\s\S]*?<\/button>/,
+  const bannerMatch = admin.match(
+    /\{adminDegradedBanner && tab !== "integrations" && \([\s\S]*?<\/div>\s*\)\}/,
   );
-  assert.ok(bannerBtnMatch, "Admin.tsx must render the degraded-service banner button");
-  assert.match(
-    bannerBtnMatch[0],
-    /\b(?:hit-44|min-h-\[44px\]|min-h-11)\b/,
-    "Admin degraded-service banner button must include hit-44 or 44px min-height",
-  );
-
-  // Quotas degraded banner Retry and Check Services buttons must both meet the 44px floor
-  const quotasTab = readSrc("pages/admin/QuotasTab.tsx");
-  const quotasBannerMatch = quotasTab.match(
-    /\{quotasConfigured && Object\.keys\(quotasDegraded\)\.length > 0 && \([\s\S]*?<\/div>\s*\)\}/,
-  );
-  assert.ok(quotasBannerMatch, "QuotasTab.tsx must render the Quotas degraded banner");
-  const quotasButtons = [...quotasBannerMatch[0].matchAll(/<button\b[\s\S]*?<\/button>/g)].map(
+  assert.ok(bannerMatch, "Admin.tsx must render the consolidated degraded-service banner");
+  const bannerButtons = [...bannerMatch[0].matchAll(/<button\b[\s\S]*?<\/button>/g)].map(
     (m) => m[0],
   );
-  assert.equal(quotasButtons.length, 2, "Quotas degraded banner must render Retry and Check Services buttons");
-  for (const btn of quotasButtons) {
+  assert.equal(
+    bannerButtons.length,
+    3,
+    "Admin consolidated degraded banner must render Retry, Refresh, and Inspect integrations buttons",
+  );
+  for (const btn of bannerButtons) {
     assert.match(
       btn,
       /\b(?:hit-44|min-h-\[44px\]|min-h-11)\b/,
-      "Quotas degraded banner buttons must include hit-44 or 44px min-height",
+      "Admin degraded-service banner buttons must include hit-44 or 44px min-height",
+    );
+    assert.match(
+      btn,
+      /focus-visible:ring-2/,
+      "Admin degraded-service banner buttons must include keyboard focus-visible ring styling",
     );
   }
 });
