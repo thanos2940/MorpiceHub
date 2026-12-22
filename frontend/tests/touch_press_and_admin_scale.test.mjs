@@ -36,9 +36,9 @@ test("index.css defines explicit active: background states on .btn-gray, .btn-de
 });
 
 test("MobileRequestsAlertStrip and MobileChatNoticeSlot disclosure buttons use .row-press", () => {
-  const requestsSrc = readSrc("pages/Requests.tsx");
+  const requestsSrc = readSrc("pages/requests/QuotaAlerts.tsx");
   const alertStripStart = requestsSrc.indexOf("export function MobileRequestsAlertStrip");
-  assert.ok(alertStripStart !== -1, "Expected MobileRequestsAlertStrip in Requests.tsx");
+  assert.ok(alertStripStart !== -1, "Expected MobileRequestsAlertStrip in QuotaAlerts.tsx");
   const alertStripSrc = requestsSrc.slice(alertStripStart);
   const disclosureMatches = alertStripSrc.match(/aria-expanded=\{expanded\}[\s\S]{0,220}className="row-press /g) ?? [];
   assert.equal(

@@ -44,32 +44,43 @@ test.after(() => server.close());
 
 async function renderGuidesRoute(url, lang = "en") {
   await i18n.changeLanguage(lang);
-  return renderToStaticMarkup(
-    React.createElement(
-      I18nextProvider,
-      { i18n },
+  const renderOnce = () =>
+    renderToStaticMarkup(
       React.createElement(
-        StaticRouter,
-        { location: url },
+        I18nextProvider,
+        { i18n },
         React.createElement(
-          AuthProvider,
-          null,
+          StaticRouter,
+          { location: url },
           React.createElement(
-            Routes,
+            AuthProvider,
             null,
-            React.createElement(Route, {
-              path: "/guides",
-              element: React.createElement(GuidesPage),
-            }),
-            React.createElement(Route, {
-              path: "/guides/:guideId",
-              element: React.createElement(GuidesPage),
-            }),
+            React.createElement(
+              Routes,
+              null,
+              React.createElement(Route, {
+                path: "/guides",
+                element: React.createElement(GuidesPage),
+              }),
+              React.createElement(Route, {
+                path: "/guides/:guideId",
+                element: React.createElement(GuidesPage),
+              }),
+            ),
           ),
         ),
       ),
-    ),
-  );
+    );
+
+  let html = renderOnce();
+  if (url.startsWith("/guides/")) {
+    await server.ssrLoadModule("./src/pages/guides/InteractiveGuideViewer.tsx");
+    for (let i = 0; i < 20 && !html.includes("Step "); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      html = renderOnce();
+    }
+  }
+  return html;
 }
 
 test("parseStepParam converts 1-based step param to clamped 0-based index", () => {
@@ -148,9 +159,9 @@ test("Signed-out Guides routes link guest brand and sign-in actions to /login in
   assert.match(viewerHtml, /<a[^>]*href="\/login"[^>]*>Sign in<\/a>/);
 
   // Verify celebration CTA in source also targets /login.
-  const guidesSrc = fs.readFileSync(path.join(srcDir, "pages/Guides.tsx"), "utf8");
+  const viewerSrc = fs.readFileSync(path.join(srcDir, "pages/guides/InteractiveGuideViewer.tsx"), "utf8");
   assert.match(
-    guidesSrc,
+    viewerSrc,
     /!signedIn\s*&&\s*\(\s*<Link\s+to="\/login"[\s\S]*?guides\.signInWithPlex/,
     "Celebration guest Sign in CTA must target /login",
   );
@@ -177,24 +188,24 @@ test("Signed-out InteractiveGuideViewer keeps NavBar to 2 trailing controls and 
 });
 
 test("Guides resets scroll on step/device changes, auto-scrolls active device pill, and NavBar protects trailing controls", () => {
-  const guidesSrc = fs.readFileSync(path.join(srcDir, "pages/Guides.tsx"), "utf8");
+  const viewerSrc = fs.readFileSync(path.join(srcDir, "pages/guides/InteractiveGuideViewer.tsx"), "utf8");
   assert.match(
-    guidesSrc,
+    viewerSrc,
     /const goToStep = \(nextIndex: number\) => \{[\s\S]*?scrollPaneToTop\(viewerRef\.current\);/,
     "goToStep must call scrollPaneToTop(viewerRef.current)",
   );
   assert.match(
-    guidesSrc,
+    viewerSrc,
     /setSearchParams\(\{ device: p\.id, step: "1" \}, \{ replace: true \}\);\s*scrollPaneToTop\(viewerRef\.current\);/,
     "Device pill click handler must call scrollPaneToTop(viewerRef.current)",
   );
   assert.match(
-    guidesSrc,
-    /from "\.\.\/utils\/scroll"/,
-    "Guides.tsx must import scrollElementIntoView from ../utils/scroll",
+    viewerSrc,
+    /from "\.\.\/\.\.\/utils\/scroll"/,
+    "InteractiveGuideViewer.tsx must import scrollElementIntoView from ../../utils/scroll",
   );
   assert.match(
-    guidesSrc,
+    viewerSrc,
     /scrollElementIntoView\(\s*platformButtonRefs\.current\[platformId\],\s*\{\s*inline:\s*"center",\s*block:\s*"nearest",?\s*\}\s*\)/,
     "Active device pill must use scrollElementIntoView with inline: 'center' and block: 'nearest'",
   );

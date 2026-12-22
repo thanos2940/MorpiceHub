@@ -31,7 +31,7 @@ const {
   resolveAdminError,
   resolveProbeError,
 } = await server.ssrLoadModule("./src/utils/adminLocalization.ts");
-const { DeviceFramePlaceholder } = await server.ssrLoadModule("./src/pages/Guides.tsx");
+const { DeviceFramePlaceholder } = await server.ssrLoadModule("./src/pages/guides/InteractiveGuideViewer.tsx");
 const { MockupFallback } = await server.ssrLoadModule("./src/components/PlexMockups.tsx");
 const { getAdminDownloadDisplay } = await server.ssrLoadModule("./src/pages/admin/downloadDisplay.ts");
 

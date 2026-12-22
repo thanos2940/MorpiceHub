@@ -1,7 +1,6 @@
 import {
   Suspense,
   forwardRef,
-  lazy,
   memo,
   useCallback,
   useEffect,
@@ -48,6 +47,7 @@ import {
   XIcon,
 } from "../components/Icons";
 import { AnimatedProgress, StaggerItem } from "../components/Motion";
+import { ChunkErrorBoundary, retryableLazy as lazy } from "../components/ChunkErrorBoundary";
 import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { ServiceStatusNotice } from "../components/ServiceStatusNotice";
@@ -83,6 +83,16 @@ import { usePolling } from "../hooks/usePolling";
 import { useTabReselect } from "../hooks/useTabReselect";
 import { useTransitionFocus } from "../hooks/useTransitionFocus";
 import { scrollElementIntoView } from "../utils/scroll";
+
+// Lazy-load the library search candidates and season/episode picker so the default
+// /subtitles requests view renders without downloading picker rows until needed.
+const LazySubtitleLibraryPicker = lazy(() => import("./subtitles/SubtitleLibraryPicker"));
+
+function prefetchSubtitlePicker() {
+  void import("./subtitles/SubtitleLibraryPicker").catch(() => {
+    /* Chunk load failures are surfaced by ChunkErrorBoundary with a retry control. */
+  });
+}
 
 // A request in flight moves every few minutes per episode; nothing moving
 // means the list only changes when the user acts.
@@ -1050,6 +1060,41 @@ export default function SubtitlesPage() {
     setCancelTarget(req);
   }, []);
 
+  const [actionsTarget, setActionsTarget] = useState<SubtitleRequestItem | null>(null);
+  // Kept apart from the target so the sheet keeps its rows while it slides out.
+  const [actionsOpen, setActionsOpen] = useState(false);
+  const handleOpenCardActions = useCallback((request: SubtitleRequestItem) => {
+    setActionsTarget(request);
+    setActionsOpen(true);
+  }, []);
+  const closeCardActions = useCallback(() => setActionsOpen(false), []);
+
+  const activeSheetRequest = useMemo(() => {
+    if (!actionsTarget) return null;
+    return allRequests.find((r) => r.id === actionsTarget.id) ?? actionsTarget;
+  }, [actionsTarget, allRequests]);
+
+  const activeSheetIsFailure = Boolean(
+    activeSheetRequest &&
+      (activeSheetRequest.status === "failed" ||
+        activeSheetRequest.status === "errored" ||
+        activeSheetRequest.status === "unavailable" ||
+        activeSheetRequest.status === "partial"),
+  );
+  const activeSheetCanCancel = Boolean(
+    activeSheetRequest &&
+      (activeSheetRequest.can_cancel ?? ACTIVE_STATUSES.has(activeSheetRequest.status)),
+  );
+
+  // Warm the lazy library picker chunk whenever a deep-link title query or selected
+  // item is present so navigating directly to /subtitles?title=... resolves quickly.
+  const deepLinkTitle = searchParams.get("title");
+  useEffect(() => {
+    if (selected !== null || Boolean(deepLinkTitle)) {
+      prefetchSubtitlePicker();
+    }
+  }, [selected, deepLinkTitle]);
+
   const showUnifiedUnconfigured = !configured && mine !== null && allRequests.length === 0;
   const hasSearchMaintenance = searchMaintenance.length > 0;
   const hasSearchDegraded = Object.keys(searchDegraded).length > 0;
@@ -1157,6 +1202,7 @@ export default function SubtitlesPage() {
                 onCommitQuery={handleCommitQuery}
                 onClear={handleClearSearch}
                 onTyping={closeSelectionIfOpen}
+                onPrefetch={prefetchSubtitlePicker}
               />
             )}
           </>
@@ -1172,331 +1218,66 @@ export default function SubtitlesPage() {
             : "space-y-8"
         }`}
       >
-        {/* Search results */}
-        {configured && hasQuery && !selected && (
-          <section className="animate-fade-in">
-            {candidates.length > 0 ? (
-              <div className="space-y-3">
-                {hasSearchMaintenance && (
-                  <ServiceStatusNotice
-                    kind="maintenance"
-                    variant="banner"
-                    message={t("subtitles.searchMaintenanceBanner", {
-                      services: searchMaintenanceServices,
-                    })}
-                    onRetry={retrySearch}
-                  />
-                )}
-                {hasSearchDegraded && (
-                  <ServiceStatusNotice
-                    kind="degraded"
-                    variant="banner"
-                    message={t("subtitles.searchDegradedBanner", {
-                      services: searchDegradedServices,
-                    })}
-                    onRetry={retrySearch}
-                  />
-                )}
-                <ul className="group-list">
-                  {candidates.map((c) => (
-                    <li key={c.key}>
-                      <button
-                        ref={(el) => {
-                          if (el) candidateButtonRefs.current.set(c.key, el);
-                          else candidateButtonRefs.current.delete(c.key);
-                        }}
-                        type="button"
-                        onClick={() => chooseFromUi(c)}
-                        className="row row-press gap-3.5 py-3"
-                      >
-                        <Poster src={c.poster} className="h-[72px] w-12 rounded-lg" />
-                        <span className="min-w-0 flex-1">
-                          <span className="line-clamp-2 text-body font-medium text-label">
-                            {c.title}
-                          </span>
-                          <span className="block text-subhead text-label-2">
-                            {[c.year, c.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show")]
-                              .filter(Boolean)
-                              .join(" · ")}
-                          </span>
-                        </span>
-                        <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ) : hasSearched && !searching && searchError ? (
-              <div role="alert" className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
-                <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
-                  <AlertIcon className="h-6 w-6" />
-                </span>
-                <p className="mt-3 text-body font-semibold text-label">{searchError}</p>
-                <button
-                  type="button"
-                  onClick={retrySearch}
-                  className="btn btn-sm btn-gray mt-4"
-                >
-                  {t("common.retry")}
-                </button>
-              </div>
-            ) : hasSearched && !searching && hasSearchMaintenance ? (
-              <ServiceStatusNotice
-                kind="maintenance"
-                variant="empty"
-                framed
-                title={t("subtitles.searchMaintenanceTitle")}
-                message={t("subtitles.searchMaintenanceBlurb", {
-                  services: searchMaintenanceServices,
-                })}
-                onRetry={retrySearch}
-                secondaryAction={
-                  <button
-                    type="button"
-                    onClick={handleClearSearch}
-                    className="btn btn-plain"
-                  >
-                    {t("subtitles.clearSearch")}
-                  </button>
+        {((configured && hasQuery && !selected) || Boolean(selected)) && (
+          <ChunkErrorBoundary
+            resetKey={selected ? `selected:${selected.key}` : "search"}
+            title={t("subtitles.loadFailed")}
+            onRetry={LazySubtitleLibraryPicker.reset}
+          >
+            <Suspense
+              fallback={selected ? <RowsSkeleton count={4} /> : <SearchRowsSkeleton count={4} />}
+            >
+              <LazySubtitleLibraryPicker
+                configured={configured}
+                hasQuery={hasQuery}
+                selected={selected}
+                candidates={candidates}
+                candidateButtonRefs={candidateButtonRefs}
+                hasSearched={hasSearched}
+                searching={searching}
+                searchError={searchError}
+                committedQuery={committedQuery}
+                onChooseCandidate={chooseFromUi}
+                maintenanceServices={hasSearchMaintenance ? searchMaintenanceServices : null}
+                degradedServices={hasSearchDegraded ? searchDegradedServices : null}
+                onRetrySearch={retrySearch}
+                onClearSearch={handleClearSearch}
+                isShow={isShow}
+                downloadedSeasons={downloadedSeasons}
+                scope={scope}
+                onPickScope={pickScope}
+                lookupLoading={lookupLoading}
+                lookupError={lookupError}
+                onRetryLookup={() => {
+                  if (selected && lookup) void fetchLookup(selected, scope, { preserveExisting: true });
+                  else setLookupNonce((n) => n + 1);
+                }}
+                lookup={lookup}
+                redo={redo}
+                redoHint={redoHint}
+                onSetRedo={setRedo}
+                isWhole={isWhole}
+                workSeasons={workSeasons}
+                seasons={seasons}
+                pickedSeasons={pickedSeasons}
+                onSelectAllSeasons={() =>
+                  setPickedSeasons(new Set(workSeasons.map((s) => s.season)))
                 }
-              />
-            ) : hasSearched && !searching && hasSearchDegraded ? (
-              <ServiceStatusNotice
-                kind="degraded"
-                variant="empty"
-                framed
-                title={t("subtitles.searchDegradedTitle")}
-                message={t("subtitles.searchDegradedBlurb", {
-                  services: searchDegradedServices,
-                })}
-                onRetry={retrySearch}
-                secondaryAction={
-                  <button
-                    type="button"
-                    onClick={handleClearSearch}
-                    className="btn btn-plain"
-                  >
-                    {t("subtitles.clearSearch")}
-                  </button>
+                onClearSeasons={() => setPickedSeasons(new Set())}
+                onToggleSeason={toggleSeason}
+                pickable={pickable}
+                episodes={episodes}
+                picked={picked}
+                onSelectAllEpisodes={() =>
+                  setPicked(new Set(pickable.map((e) => e.episode as number)))
                 }
+                onClearEpisodes={() => setPicked(new Set())}
+                onTogglePick={togglePick}
+                hasWork={hasWork}
+                canOfferRedo={canOfferRedo}
               />
-            ) : hasSearched && !searching ? (
-              <EmptyState
-                framed
-                icon={<SearchIcon className="h-7 w-7" />}
-                title={t("subtitles.noResultsTitle")}
-                blurb={t("subtitles.noResults", { query: committedQuery })}
-                action={
-                  <button
-                    type="button"
-                    onClick={handleClearSearch}
-                    className="btn btn-gray"
-                  >
-                    {t("subtitles.clearSearch")}
-                  </button>
-                }
-              />
-            ) : (
-              <SearchRowsSkeleton count={4} />
-            )}
-          </section>
-        )}
-
-        {/* The chosen title */}
-        {selected && (
-          <section className="animate-push-in">
-            <div className="flex items-center gap-3">
-              <Poster
-                src={selected.poster}
-                className="h-16 w-11 shrink-0 rounded-lg ring-1 ring-white/[0.08]"
-                iconClassName="h-5 w-5"
-              />
-              <div className="min-w-0 flex-1">
-                <p className="text-subhead font-medium text-label-2 [overflow-wrap:anywhere]">
-                  {[
-                    selected.year,
-                    selected.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show"),
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </p>
-              </div>
-            </div>
-
-            {isShow && (
-              <ScrollFadeStrip className="mt-2.5" scrollClassName="pb-1">
-                {downloadedSeasons.length > 1 && (
-                  <button
-                    type="button"
-                    aria-pressed={scope === "all"}
-                    onClick={() => pickScope("all")}
-                    className="pill"
-                  >
-                    {t("subtitles.wholeShow")}
-                  </button>
-                )}
-                {downloadedSeasons.map((s) => (
-                  <button
-                    key={s.season}
-                    type="button"
-                    aria-pressed={scope === s.season}
-                    onClick={() => pickScope(s.season)}
-                    className="pill"
-                  >
-                    {t("subtitles.season", { season: s.season })}
-                  </button>
-                ))}
-              </ScrollFadeStrip>
-            )}
-
-            <div className="mt-2">
-              {lookupLoading ? (
-                <RowsSkeleton count={4} />
-              ) : lookup ? (
-                <>
-                  {lookupError && (
-                    <InlineErrorBanner
-                      message={lookupError}
-                      onRetry={() => void fetchLookup(selected, scope, { preserveExisting: true })}
-                      className="mb-4"
-                    />
-                  )}
-                  {redo && (
-                    <div className="mb-4 flex items-start gap-3 rounded-[16px] bg-accent/[0.1] p-4 animate-fade-up">
-                      <SubtitlesIcon className="mt-0.5 h-5 w-5 shrink-0 text-accent-text" />
-                      <div className="min-w-0 flex-1">
-                        <p className="text-body font-semibold text-label">{t("subtitles.redoTitle")}</p>
-                        <p className="mt-0.5 text-subhead text-label-2">{redoHint}</p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => setRedo(false)}
-                        className="btn btn-plain -my-2 -mr-2 shrink-0 text-subhead"
-                      >
-                        {t("subtitles.redoCancel")}
-                      </button>
-                    </div>
-                  )}
-
-                  {isWhole ? (
-                    <>
-                      {workSeasons.length > 1 && (
-                        <div className="mb-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-3">
-                          <button
-                            type="button"
-                            onClick={() => setPickedSeasons(new Set(workSeasons.map((s) => s.season)))}
-                            className="btn btn-sm btn-tinted"
-                          >
-                            {t("subtitles.selectAll")}
-                          </button>
-                          {pickedSeasons.size > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => setPickedSeasons(new Set())}
-                              className="btn btn-sm btn-gray text-label-2"
-                            >
-                              {t("subtitles.clear")}
-                            </button>
-                          )}
-                        </div>
-                      )}
-                      <ul className="group-list">
-                        {seasons.map((s) => {
-                          const canSelect = redo
-                            ? s.downloaded > 0
-                            : Math.max(0, s.downloaded - s.with_subtitle) > 0;
-                          return (
-                            <SeasonRow
-                              key={s.season}
-                              season={s}
-                              selectable={canSelect}
-                              checked={pickedSeasons.has(s.season)}
-                              onToggle={toggleSeason}
-                              onOpen={pickScope}
-                            />
-                          );
-                        })}
-                      </ul>
-                    </>
-                  ) : (
-                    <>
-                      {isShow && pickable.length > 1 && (
-                        <div className="mb-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-3">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setPicked(new Set(pickable.map((e) => e.episode as number)))
-                            }
-                            className="btn btn-sm btn-tinted"
-                          >
-                            {redo ? t("subtitles.selectAll") : t("subtitles.selectMissing")}
-                          </button>
-                          {picked.size > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => setPicked(new Set())}
-                              className="btn btn-sm btn-gray text-label-2"
-                            >
-                              {t("subtitles.clear")}
-                            </button>
-                          )}
-                        </div>
-                      )}
-
-                      <ul className="group-list">
-                        {episodes.map((e, i) => (
-                          <EpisodeRow
-                            key={`${e.season}-${e.episode}-${i}`}
-                            episode={e}
-                            redoMode={redo}
-                            selectable={
-                              isShow && e.episode != null && (redo ? redoable(e) : e.state === "requestable")
-                            }
-                            checked={e.episode != null && picked.has(e.episode)}
-                            onToggle={togglePick}
-                          />
-                        ))}
-                      </ul>
-                    </>
-                  )}
-
-                  {!hasWork &&
-                    // While something is being made its badge says so; "nothing
-                    // missing" would read as if the request had been dropped.
-                    !episodes.some((e) => e.state === "in_progress") && (
-                      <div className="mt-3 rounded-card bg-surface px-4 py-4">
-                        <p className="text-subhead text-label-2">
-                          {isShow && downloadedSeasons.length === 0
-                            ? t("subtitles.noDownloadedEpisodes")
-                            : redo
-                              ? t("subtitles.redoNone")
-                              : t("subtitles.nothingMissing")}
-                        </p>
-                      </div>
-                    )}
-
-                  {/* The way to a new translation stays quiet: most visits
-                      are for missing subtitles, not bad ones. */}
-                  {!redo && canOfferRedo && (
-                    <div className="mt-3 flex justify-center">
-                      <button
-                        type="button"
-                        onClick={() => setRedo(true)}
-                        className="btn btn-plain text-subhead text-label-2"
-                      >
-                        {t("subtitles.redoLink")}
-                      </button>
-                    </div>
-                  )}
-                </>
-              ) : lookupError ? (
-                <InlineErrorBanner
-                  message={lookupError}
-                  onRetry={() => setLookupNonce((n) => n + 1)}
-                />
-              ) : null}
-            </div>
-          </section>
+            </Suspense>
+          </ChunkErrorBoundary>
         )}
 
         {/* Recently watched quick-pick */}
@@ -1540,6 +1321,8 @@ export default function SubtitlesPage() {
                             else candidateButtonRefs.current.delete(item.key);
                           }}
                           type="button"
+                          onMouseEnter={prefetchSubtitlePicker}
+                          onFocus={prefetchSubtitlePicker}
                           onClick={() => chooseFromUi(item)}
                           className="row row-press gap-3.5 py-2.5"
                         >
@@ -1737,12 +1520,11 @@ export default function SubtitlesPage() {
                   <RequestCard
                     request={r}
                     retrying={retryingId === r.id}
-                    discordConfigured={discordConfigured}
-                    owner={owner}
                     onRetry={handleRetryRequest}
                     onCancel={handleCancelRequest}
                     onAskAi={askAi}
-                    onDiscord={openDiscordModal}
+                    actionsOpen={actionsOpen && actionsTarget?.id === r.id}
+                    onOpenActions={handleOpenCardActions}
                   />
                 </StaggerItem>
               ))}
@@ -1779,6 +1561,73 @@ export default function SubtitlesPage() {
             </button>
           </div>
         </div>
+      )}
+
+      {actionsTarget !== null && (
+        <Suspense fallback={null}>
+          <Sheet
+            open={actionsOpen}
+            onClose={closeCardActions}
+            title={
+              activeSheetRequest
+                ? t("common.actionsSheetTitle", { title: activeSheetRequest.title })
+                : undefined
+            }
+          >
+            {activeSheetRequest && (
+              <div className="flex flex-col gap-2.5 pt-1">
+                {activeSheetIsFailure && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = activeSheetRequest;
+                      closeCardActions();
+                      askAi(target);
+                    }}
+                    className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
+                  >
+                    <ChatIcon className="h-4 w-4 shrink-0 text-label-2" />
+                    <span>{t("subtitles.askAi")}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = activeSheetRequest;
+                    closeCardActions();
+                    openDiscordModal(target);
+                  }}
+                  className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
+                >
+                  {discordConfigured ? (
+                    <DiscordIcon className="h-4 w-4 shrink-0 text-label-2" />
+                  ) : (
+                    <SendIcon className="h-4 w-4 shrink-0 text-label-2" />
+                  )}
+                  <span>
+                    {discordConfigured
+                      ? t("subtitles.messageDiscord")
+                      : t("subtitles.messageOwner", { owner })}
+                  </span>
+                </button>
+                {activeSheetCanCancel && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = activeSheetRequest;
+                      closeCardActions();
+                      handleCancelRequest(target);
+                    }}
+                    className="btn btn-destructive btn-wrap w-full justify-start gap-3 px-4 text-left"
+                  >
+                    <XIcon className="h-4 w-4 shrink-0" />
+                    <span>{t("subtitles.cancelRequest")}</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </Sheet>
+        </Suspense>
       )}
 
       {(hasOpenedCancel || cancelTarget !== null) && (
@@ -1830,9 +1679,10 @@ const SubtitleSearchInput = memo(
       onCommitQuery: (query: string) => void;
       onClear: () => void;
       onTyping: () => void;
+      onPrefetch?: () => void;
     }
   >(function SubtitleSearchInput(
-    { initialValue, searching, onHasQueryChange, onCommitQuery, onClear, onTyping },
+    { initialValue, searching, onHasQueryChange, onCommitQuery, onClear, onTyping, onPrefetch },
     ref,
   ) {
     const { t } = useTranslation();
@@ -1873,6 +1723,7 @@ const SubtitleSearchInput = memo(
     }, []);
 
     const handleChange = (next: string) => {
+      onPrefetch?.();
       setValue(next);
       onTyping();
       const trimmed = next.trim();
@@ -1914,6 +1765,7 @@ const SubtitleSearchInput = memo(
           inputMode="search"
           enterKeyHint="search"
           value={value}
+          onFocus={onPrefetch}
           onChange={(e) => handleChange(e.target.value)}
           placeholder={t("subtitles.searchPlaceholder")}
           aria-label={t("subtitles.searchPlaceholder")}
@@ -1937,155 +1789,6 @@ const SubtitleSearchInput = memo(
     );
   }),
 );
-
-const SeasonRow = memo(function SeasonRow({
-  season,
-  selectable = false,
-  checked = false,
-  onToggle,
-  onOpen,
-}: {
-  season: SubtitleLookup["seasons"][number];
-  selectable?: boolean;
-  checked?: boolean;
-  onToggle?: (seasonNumber: number) => void;
-  onOpen: (seasonNumber: number) => void;
-}) {
-  const { t } = useTranslation();
-  const missing = Math.max(0, season.downloaded - season.with_subtitle);
-  return (
-    <li className="flex items-center">
-      {selectable && onToggle && (
-        <button
-          type="button"
-          role="checkbox"
-          aria-checked={checked}
-          aria-label={t("subtitles.season", { season: season.season })}
-          onClick={() => onToggle(season.season)}
-          className="flex h-12 w-12 shrink-0 items-center justify-center pl-2"
-        >
-          <span
-            className={[
-              "flex h-6 w-6 items-center justify-center rounded-full transition-all duration-300 ease-spring",
-              checked ? "bg-accent text-accent-on" : "ring-[1.5px] ring-inset ring-label-3",
-            ].join(" ")}
-          >
-            {checked && <CheckIcon className="h-3.5 w-3.5 [stroke-width:3]" />}
-          </span>
-        </button>
-      )}
-      <button
-        type="button"
-        onClick={() => onOpen(season.season)}
-        className={`row row-press flex-1 ${selectable ? "pl-1" : ""}`}
-      >
-        <span className="block min-w-0 flex-1">
-          <span className="block text-body text-label">
-            {t("subtitles.season", { season: season.season })}
-          </span>
-          <span className="mt-0.5 block text-footnote text-label-2">
-            {t("subtitles.seasonHave", { have: season.with_subtitle, downloaded: season.downloaded })}
-          </span>
-        </span>
-        {missing > 0 ? (
-          <span className={`tag ${WAITING_TONE}`}>{t("subtitles.seasonMissing", { count: missing })}</span>
-        ) : (
-          <StateBadge state="available" />
-        )}
-        <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
-      </button>
-    </li>
-  );
-});
-
-const EpisodeRow = memo(function EpisodeRow({
-  episode,
-  redoMode,
-  selectable,
-  checked,
-  onToggle,
-}: {
-  episode: SubtitleEpisode;
-  redoMode: boolean;
-  selectable: boolean;
-  checked: boolean;
-  onToggle: (episodeNumber: number) => void;
-}) {
-  const { t } = useTranslation();
-  const label = episodeLabel(episode);
-
-  // One quiet line under the title: what is happening, where it came from, or why not.
-  let note = "";
-  if (episode.state === "in_progress" && episode.detail) {
-    note = t(`subtitles.state.${episode.detail}`, { defaultValue: "" });
-  } else if (episode.queue_position) {
-    note = t("subtitles.queuePosition", { n: episode.queue_position });
-  } else if (episode.state === "available") {
-    note =
-      redoMode && episode.retranslatable === false
-        ? t("subtitles.notRedoable")
-        : episode.origin
-          ? t(`subtitles.origin.${episode.origin}`)
-          : episode.detail
-            ? t(`subtitles.reason.${episode.detail}`, { defaultValue: "" })
-            : "";
-  } else if (episode.detail) {
-    note = t(`subtitles.reason.${episode.detail}`, { defaultValue: "" });
-  }
-
-  const deemphasized = redoMode && !selectable && episode.state !== "requestable";
-
-  const body = (
-    <>
-      {selectable && (
-        <span
-          className={[
-            "flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-all duration-300 ease-spring",
-            checked ? "bg-accent text-accent-on" : "ring-[1.5px] ring-inset ring-label-3",
-          ].join(" ")}
-        >
-          {checked && <CheckIcon className="h-3.5 w-3.5 [stroke-width:3]" />}
-        </span>
-      )}
-      <span className="block min-w-0 flex-1">
-        {label && (
-          <span className={`block font-mono text-footnote ${deemphasized ? "text-label-3" : "text-label-2"}`}>
-            {label}
-          </span>
-        )}
-        <span className={`block truncate text-body ${deemphasized ? "text-label-2" : "text-label"}`}>
-          {episode.title}
-        </span>
-        {note && (
-          <span className={`mt-0.5 block text-footnote ${deemphasized ? "text-label-3" : "text-label-2"}`}>
-            {note}
-          </span>
-        )}
-      </span>
-      <StateBadge state={episode.state} />
-    </>
-  );
-
-  return (
-    <li>
-      {selectable ? (
-        <button
-          type="button"
-          role="checkbox"
-          aria-checked={checked}
-          onClick={() => {
-            if (episode.episode != null) onToggle(episode.episode);
-          }}
-          className="row row-press"
-        >
-          {body}
-        </button>
-      ) : (
-        <div className="row">{body}</div>
-      )}
-    </li>
-  );
-});
 
 /** Why the queued episodes of a request are not moving, if they are not. */
 function WaitNote({ throughput }: { throughput: SubtitleThroughput }) {
@@ -2111,29 +1814,22 @@ function WaitNote({ throughput }: { throughput: SubtitleThroughput }) {
 const RequestCard = memo(function RequestCard({
   request,
   retrying = false,
-  discordConfigured = false,
-  owner,
   onRetry,
   onCancel,
   onAskAi,
-  onDiscord,
+  actionsOpen = false,
+  onOpenActions,
 }: {
   request: SubtitleRequestItem;
   retrying?: boolean;
-  discordConfigured?: boolean;
-  owner: string;
   onRetry: (req: SubtitleRequestItem) => void;
   onCancel: (req: SubtitleRequestItem) => void;
   onAskAi: (req: SubtitleRequestItem) => void;
-  onDiscord: (req: SubtitleRequestItem) => void;
+  actionsOpen?: boolean;
+  onOpenActions?: (req: SubtitleRequestItem) => void;
 }) {
   const { t } = useTranslation();
   const [episodesExpanded, setEpisodesExpanded] = useState(false);
-  const [actionsOpen, setActionsOpen] = useState(false);
-  const [hasOpenedActions, setHasOpenedActions] = useState(false);
-  useEffect(() => {
-    if (actionsOpen) setHasOpenedActions(true);
-  }, [actionsOpen]);
   const working = ACTIVE_STATUSES.has(request.status);
   const percent =
     request.progress != null
@@ -2378,7 +2074,7 @@ const RequestCard = memo(function RequestCard({
               )}
               <button
                 type="button"
-                onClick={() => setActionsOpen(true)}
+                onClick={() => onOpenActions?.(request)}
                 aria-haspopup="dialog"
                 aria-expanded={actionsOpen}
                 aria-label={`${t("common.moreActions")} — ${request.title}`}
@@ -2387,63 +2083,6 @@ const RequestCard = memo(function RequestCard({
                 <MoreHorizontalIcon className="h-4 w-4 shrink-0" />
                 <span>{t("common.moreActions")}</span>
               </button>
-              {(hasOpenedActions || actionsOpen) && (
-                <Suspense fallback={null}>
-                  <Sheet
-                    open={actionsOpen}
-                    onClose={() => setActionsOpen(false)}
-                    title={t("common.actionsSheetTitle", { title: request.title })}
-                  >
-                    <div className="flex flex-col gap-2.5 pt-1">
-                      {isFailure && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setActionsOpen(false);
-                            onAskAi(request);
-                          }}
-                          className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
-                        >
-                          <ChatIcon className="h-4 w-4 shrink-0 text-label-2" />
-                          <span>{t("subtitles.askAi")}</span>
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setActionsOpen(false);
-                          onDiscord(request);
-                        }}
-                        className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
-                      >
-                        {discordConfigured ? (
-                          <DiscordIcon className="h-4 w-4 shrink-0 text-label-2" />
-                        ) : (
-                          <SendIcon className="h-4 w-4 shrink-0 text-label-2" />
-                        )}
-                        <span>
-                          {discordConfigured
-                            ? t("subtitles.messageDiscord")
-                            : t("subtitles.messageOwner", { owner })}
-                        </span>
-                      </button>
-                      {canCancel && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setActionsOpen(false);
-                            onCancel(request);
-                          }}
-                          className="btn btn-destructive btn-wrap w-full justify-start gap-3 px-4 text-left"
-                        >
-                          <XIcon className="h-4 w-4 shrink-0" />
-                          <span>{t("subtitles.cancelRequest")}</span>
-                        </button>
-                      )}
-                    </div>
-                  </Sheet>
-                </Suspense>
-              )}
             </>
           ) : canCancel ? (
             <button

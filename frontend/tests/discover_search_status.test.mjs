@@ -315,10 +315,12 @@ test("clearMatchingRequestedKeys removes cancelled entries without touching unre
 
 test("Requests.tsx wires discoverStatusIndex to visibleRequests, syncs requestedKeys, and renders status-specific badges", () => {
   const src = fs.readFileSync("./src/pages/Requests.tsx", "utf-8");
+  const discoverSrc = fs.readFileSync("./src/pages/requests/DiscoverSearchSection.tsx", "utf-8");
 
-  assert.match(src, /const discoverStatusIndex = useMemo\(\s*\(\) => buildDiscoverStatusIndex\(visibleRequests\),\s*\[visibleRequests\],?\s*\)/);
+  assert.match(discoverSrc, /const discoverStatusIndex = useMemo\(\s*\(\) => buildDiscoverStatusIndex\(visibleRequests\),\s*\[visibleRequests\],?\s*\)/);
   assert.ok(!src.includes("requestStatusByNorm"), "Old title-only requestStatusByNorm map must be removed");
-  assert.match(src, /!hiddenWatchlistKeys\.has\(c\.rating_key\)/);
+  assert.ok(!discoverSrc.includes("requestStatusByNorm"), "Old title-only requestStatusByNorm map must be removed");
+  assert.match(discoverSrc, /!hiddenWatchlistKeys\.has\(c\.rating_key\)/);
   assert.match(src, /clearMatchingRequestedKeys\(prev,\s*cancelledItem\)/);
   assert.match(src, /delete next\[payload\.ratingKey\]/);
 
@@ -333,6 +335,6 @@ test("Requests.tsx wires discoverStatusIndex to visibleRequests, syncs requested
   assert.ok(src.includes('"requests.status.importing"'));
   assert.ok(src.includes('"requests.status.queued"'));
   assert.ok(src.includes('"requests.status.stuck"'));
-  assert.ok(src.includes('t("requests.requested")'));
-  assert.ok(src.includes('btn btn-sm shrink-0 disabled:opacity-100'));
+  assert.ok(discoverSrc.includes('t("requests.requested")'));
+  assert.ok(discoverSrc.includes('btn btn-sm shrink-0 disabled:opacity-100'));
 });

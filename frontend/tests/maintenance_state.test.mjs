@@ -445,6 +445,7 @@ test("Every Pulsarr-backed admin tab in INTEGRATION_DEPENDENT_TABS tracks and re
 
 test("Requests separates search maintenance notice and cancel maintenance info toast from failures in EN and EL", () => {
   const requestsSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Requests.tsx"), "utf8");
+  const discoverSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/requests/DiscoverSearchSection.tsx"), "utf8");
   const apiSrc = fs.readFileSync(path.join(frontendRoot, "src/api.ts"), "utf8");
 
   assert.match(apiSrc, /searchMedia:[\s\S]*?maintenance\?: string\[\];/);
@@ -452,8 +453,9 @@ test("Requests separates search maintenance notice and cancel maintenance info t
 
   assert.match(requestsSrc, /const \[searchMaintenance, setSearchMaintenance\] = useState\(false\);/);
   assert.match(requestsSrc, /setSearchMaintenance\(searchInMaintenance\);/);
+  assert.match(requestsSrc, /searchMaintenance=\{searchMaintenance\}/);
   assert.match(
-    requestsSrc,
+    discoverSrc,
     /searchMaintenance && !searchError \? \([\s\S]*?role="status"[\s\S]*?requests\.searchMaintenanceTitle[\s\S]*?requests\.searchMaintenanceBlurb[\s\S]*?\) : searchError \? \(/,
   );
   assert.match(

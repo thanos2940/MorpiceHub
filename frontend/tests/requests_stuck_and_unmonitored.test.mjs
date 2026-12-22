@@ -181,7 +181,7 @@ test("Requests.tsx deduplicates Search Now from overflow Sheet, gates Discord es
   const src = fs.readFileSync("./src/pages/Requests.tsx", "utf-8").replace(/\r\n/g, "\n");
   const cardStart = src.indexOf("export const RequestCard = memo(function RequestCard(");
   assert.ok(cardStart !== -1, "Must find RequestCard");
-  const cardSrc = src.slice(cardStart, src.indexOf("function LeavingSoonCard(", cardStart));
+  const cardSrc = src.slice(cardStart);
 
   // Unmonitored badge uses showUnmonitoredNote rather than raw item.monitored === false
   assert.ok(
@@ -216,14 +216,16 @@ test("Requests.tsx deduplicates Search Now from overflow Sheet, gates Discord es
     "Stuck action footer must only render when hasStuckActions is true",
   );
 
-  // Overflow Sheet does not duplicate Search Now and gates Discord on showDiscordEscalation
-  const sheetMatch = cardSrc.match(/<Sheet[\s\S]*?<\/Sheet>/);
-  assert.ok(sheetMatch, "Must find stuck overflow Sheet");
+  // RequestCard renders zero per-card <Sheet> instances; overflow Sheet is lifted to RequestsPage
+  assert.doesNotMatch(cardSrc, /<Sheet\b/, "RequestCard must not mount a per-card <Sheet>");
+  const pageSrc = src.slice(0, cardStart);
+  const sheetMatch = pageSrc.match(/<Sheet[\s\S]*?<\/Sheet>/);
+  assert.ok(sheetMatch, "Must find lifted page-level stuck overflow Sheet");
   assert.ok(!sheetMatch[0].includes("canSearchNow"), "Overflow Sheet must not duplicate canSearchNow");
   assert.ok(!sheetMatch[0].includes("requests.searchNow"), "Overflow Sheet must not duplicate Search Now label");
   assert.ok(
-    sheetMatch[0].includes("{showDiscordEscalation && ("),
-    "Overflow Sheet Discord link must be gated by showDiscordEscalation",
+    sheetMatch[0].includes("{activeSheetShowDiscordEscalation && ("),
+    "Overflow Sheet Discord link must be gated by activeSheetShowDiscordEscalation",
   );
 });
 

@@ -9,6 +9,7 @@ const chatWidgetsSrc = fs.readFileSync(path.join(root, "src/components/ChatWidge
 const guidesSrc = fs.readFileSync(path.join(root, "src/pages/Guides.tsx"), "utf8");
 const adminSrc = fs.readFileSync(path.join(root, "src/pages/Admin.tsx"), "utf8");
 const accountSrc = fs.readFileSync(path.join(root, "src/pages/Account.tsx"), "utf8");
+const guideViewerSrc = fs.readFileSync(path.join(root, "src/pages/guides/InteractiveGuideViewer.tsx"), "utf8");
 const requestsSrc = fs.readFileSync(path.join(root, "src/pages/Requests.tsx"), "utf8");
 const subtitlesSrc = fs.readFileSync(path.join(root, "src/pages/Subtitles.tsx"), "utf8");
 const assetsDir = path.join(root, "dist/assets");
@@ -176,11 +177,17 @@ checkNoStaticImport(
   "\\.\\./data/guidesData",
   "guidesData (../data/guidesData)",
 );
-checkHasLazyImport(
+checkNoStaticImport(
   guidesSrc,
   "src/pages/Guides.tsx",
-  "\\.\\./components/DeviceFrame",
-  "DeviceFrame (../components/DeviceFrame)",
+  "\\.\\./components/InlineErrorBanner",
+  "InlineErrorBanner (../components/InlineErrorBanner)",
+);
+checkNoStaticImport(
+  guidesSrc,
+  "src/pages/Guides.tsx",
+  "\\.\\./components/ScrollFadeStrip",
+  "ScrollFadeStrip (../components/ScrollFadeStrip)",
 );
 checkNoStaticImport(
   guidesSrc,
@@ -188,11 +195,68 @@ checkNoStaticImport(
   "\\.\\./components/Toast",
   "Toast (../components/Toast)",
 );
+checkNoStaticImport(
+  guidesSrc,
+  "src/pages/Guides.tsx",
+  "\\./guides/InteractiveGuideViewer",
+  "InteractiveGuideViewer (./guides/InteractiveGuideViewer)",
+);
 checkHasLazyImport(
   guidesSrc,
   "src/pages/Guides.tsx",
-  "\\.\\./components/Toast",
-  "Toast (../components/Toast)",
+  "\\./guides/InteractiveGuideViewer",
+  "InteractiveGuideViewer (./guides/InteractiveGuideViewer)",
+);
+
+const requestsLazyModules = [
+  "DiscoverSearchSection",
+  "LeavingSoonTab",
+  "QuotaAlerts",
+];
+for (const modName of requestsLazyModules) {
+  checkNoStaticImport(
+    requestsSrc,
+    "src/pages/Requests.tsx",
+    `\\./requests/${modName}`,
+    `${modName} (./requests/${modName})`,
+  );
+  checkHasLazyImport(
+    requestsSrc,
+    "src/pages/Requests.tsx",
+    `\\./requests/${modName}`,
+    `${modName} (./requests/${modName})`,
+  );
+}
+
+checkNoStaticImport(
+  subtitlesSrc,
+  "src/pages/Subtitles.tsx",
+  "\\./subtitles/SubtitleLibraryPicker",
+  "SubtitleLibraryPicker (./subtitles/SubtitleLibraryPicker)",
+);
+checkHasLazyImport(
+  subtitlesSrc,
+  "src/pages/Subtitles.tsx",
+  "\\./subtitles/SubtitleLibraryPicker",
+  "SubtitleLibraryPicker (./subtitles/SubtitleLibraryPicker)",
+);
+checkNoStaticImport(
+  guideViewerSrc,
+  "src/pages/guides/InteractiveGuideViewer.tsx",
+  "\\.\\./\\.\\./components/Toast",
+  "Toast (../../components/Toast)",
+);
+checkHasLazyImport(
+  guideViewerSrc,
+  "src/pages/guides/InteractiveGuideViewer.tsx",
+  "\\.\\./\\.\\./components/Toast",
+  "Toast (../../components/Toast)",
+);
+checkHasLazyImport(
+  guideViewerSrc,
+  "src/pages/guides/InteractiveGuideViewer.tsx",
+  "\\.\\./\\.\\./components/DeviceFrame",
+  "DeviceFrame (../../components/DeviceFrame)",
 );
 
 checkNoStaticImport(
@@ -400,6 +464,9 @@ if (!fs.existsSync(assetsDir)) {
     ...uiDomainChunks,
     "media-shared",
     ...adminTabModules,
+    "InteractiveGuideViewer",
+    ...requestsLazyModules,
+    "SubtitleLibraryPicker",
     "DeviceFrame",
     ...guideSceneChunks,
     ...guideLocaleChunks,
@@ -522,6 +589,28 @@ if (!fs.existsSync(assetsDir)) {
     ]) {
       checkNoStaticChunkEdge(`Guides chunk ${foundChunks.Guides}`, guidesCode, name, foundChunks[name]);
     }
+  }
+
+  if (foundChunks.Requests) {
+    const requestsCode = fs.readFileSync(path.join(assetsDir, foundChunks.Requests), "utf8");
+    for (const name of requestsLazyModules) {
+      checkNoStaticChunkEdge(
+        `Requests chunk ${foundChunks.Requests}`,
+        requestsCode,
+        name,
+        foundChunks[name],
+      );
+    }
+  }
+
+  if (foundChunks.Subtitles) {
+    const subtitlesCode = fs.readFileSync(path.join(assetsDir, foundChunks.Subtitles), "utf8");
+    checkNoStaticChunkEdge(
+      `Subtitles chunk ${foundChunks.Subtitles}`,
+      subtitlesCode,
+      "SubtitleLibraryPicker",
+      foundChunks.SubtitleLibraryPicker,
+    );
   }
 
   if (foundChunks.Admin) {

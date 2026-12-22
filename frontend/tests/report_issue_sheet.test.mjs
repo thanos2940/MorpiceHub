@@ -14,7 +14,10 @@ const frontendDir = path.resolve(__dirname, "..");
 const layoutSrc = fs.readFileSync(path.join(frontendDir, "src/components/Layout.tsx"), "utf8");
 const chatSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Chat.tsx"), "utf8");
 const requestsSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Requests.tsx"), "utf8");
-const guidesSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Guides.tsx"), "utf8");
+const guidesSrc =
+  fs.readFileSync(path.join(frontendDir, "src/pages/Guides.tsx"), "utf8") +
+  "\n" +
+  fs.readFileSync(path.join(frontendDir, "src/pages/guides/InteractiveGuideViewer.tsx"), "utf8");
 const subtitlesSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Subtitles.tsx"), "utf8");
 const stuckSrc = fs.readFileSync(path.join(frontendDir, "src/components/StuckNotice.tsx"), "utf8");
 const sheetSrc = fs.readFileSync(path.join(frontendDir, "src/components/ReportIssueSheet.tsx"), "utf8");

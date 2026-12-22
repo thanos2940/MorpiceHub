@@ -604,14 +604,14 @@ test("Root ErrorBoundary catches render errors thrown inside Layout and renders 
   });
 });
 
-test("main.tsx, Layout.tsx, ChatWidgets.tsx, Chat.tsx, PWAInstallPrompt.tsx, Admin.tsx, and Guides.tsx wire boundaries cleanly", () => {
+test("main.tsx, Layout.tsx, ChatWidgets.tsx, Chat.tsx, PWAInstallPrompt.tsx, Admin.tsx, and InteractiveGuideViewer.tsx wire boundaries cleanly", () => {
   const mainSrc = readSrc("main.tsx");
   const layoutSrc = readSrc("components/Layout.tsx");
   const chatWidgetsSrc = readSrc("components/ChatWidgets.tsx");
   const chatSrc = readSrc("pages/Chat.tsx");
   const pwaPromptSrc = readSrc("components/PWAInstallPrompt.tsx");
   const adminSrc = readSrc("pages/Admin.tsx");
-  const guidesSrc = readSrc("pages/Guides.tsx");
+  const guidesSrc = readSrc("pages/guides/InteractiveGuideViewer.tsx");
   const chunkBoundarySrc = readSrc("components/ChunkErrorBoundary.tsx");
 
   // Root guard in main.tsx
@@ -664,7 +664,7 @@ test("main.tsx, Layout.tsx, ChatWidgets.tsx, Chat.tsx, PWAInstallPrompt.tsx, Adm
     "PWAInstallPrompt.tsx must wrap PWAInstallModal in ChunkErrorBoundary",
   );
 
-  // Admin.tsx and Guides.tsx reuse ChunkErrorBoundary
+  // Admin.tsx and InteractiveGuideViewer.tsx reuse ChunkErrorBoundary
   assert.match(
     adminSrc,
     /class AdminTabErrorBoundary extends Component[\s\S]*?<ChunkErrorBoundary/,

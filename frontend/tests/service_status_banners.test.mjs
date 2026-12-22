@@ -261,6 +261,8 @@ test("api.ts, Subtitles.tsx, Requests.tsx, and Chat.tsx wire shared service stat
   const apiSrc = fs.readFileSync(path.join(SRC_DIR, "api.ts"), "utf8");
   const subtitlesSrc = fs.readFileSync(path.join(SRC_DIR, "pages/Subtitles.tsx"), "utf8");
   const requestsSrc = fs.readFileSync(path.join(SRC_DIR, "pages/Requests.tsx"), "utf8");
+  const pickerSrc = fs.readFileSync(path.join(SRC_DIR, "pages/subtitles/SubtitleLibraryPicker.tsx"), "utf8");
+  const leavingSrc = fs.readFileSync(path.join(SRC_DIR, "pages/requests/LeavingSoonTab.tsx"), "utf8");
   const chatSrc = fs.readFileSync(path.join(SRC_DIR, "pages/Chat.tsx"), "utf8");
 
   // api.ts exports ServiceHealthMeta and attaches it to all five endpoints
@@ -290,8 +292,10 @@ test("api.ts, Subtitles.tsx, Requests.tsx, and Chat.tsx wire shared service stat
   assert.match(subtitlesSrc, /setRecentDegraded\(res\.degraded \?\? \{\}\)/);
   assert.match(subtitlesSrc, /subtitles\.retryMaintenanceToast/);
   assert.match(subtitlesSrc, /subtitles\.retryDegradedToast/);
-  assert.match(subtitlesSrc, /hasSearchMaintenance \? \([\s\S]*?<ServiceStatusNotice/);
-  assert.match(subtitlesSrc, /hasSearchDegraded \? \([\s\S]*?<ServiceStatusNotice/);
+  assert.match(subtitlesSrc, /maintenanceServices=\{hasSearchMaintenance \? searchMaintenanceServices : null\}/);
+  assert.match(pickerSrc, /maintenanceServices !== null \? \(\s*<ServiceStatusNotice\s+kind="maintenance"\s+variant="empty"/);
+  assert.match(subtitlesSrc, /degradedServices=\{hasSearchDegraded \? searchDegradedServices : null\}/);
+  assert.match(pickerSrc, /degradedServices !== null \? \(\s*<ServiceStatusNotice\s+kind="degraded"\s+variant="empty"/);
 
   // Requests.tsx tracks maintenance across leaving-soon, myRequests, and handleLoadOlder
   assert.match(requestsSrc, /setLeavingMaintenance\(res\.maintenance \?\? \[\]\)/);
@@ -306,7 +310,11 @@ test("api.ts, Subtitles.tsx, Requests.tsx, and Chat.tsx wire shared service stat
   );
   assert.match(
     requestsSrc,
-    /hasLeavingMaintenance \? \([\s\S]*?<ServiceStatusNotice[\s\S]*?requests\.leavingMaintenanceTitle/,
+    /maintenanceServices=\{hasLeavingMaintenance \? leavingMaintenanceServices : null\}/,
+  );
+  assert.match(
+    leavingSrc,
+    /maintenanceServices !== null\) \{[\s\S]*?<ServiceStatusNotice[\s\S]*?requests\.leavingMaintenanceTitle/,
   );
 
   // Chat.tsx captures and exposes streamMaintenance from api.myStatus

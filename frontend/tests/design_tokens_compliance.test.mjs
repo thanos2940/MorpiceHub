@@ -34,8 +34,8 @@ test("new semantic color tokens are registered in tailwind.config.js", () => {
   assert.equal(colors.tangerine.DEFAULT, "#f27212");
 });
 
-test("Guides.tsx DeviceFramePlaceholder uses warm semantic tokens and localized aria-label", () => {
-  const guidesSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Guides.tsx"), "utf8");
+test("InteractiveGuideViewer.tsx DeviceFramePlaceholder uses warm semantic tokens and localized aria-label", () => {
+  const guidesSrc = fs.readFileSync(path.join(frontendDir, "src/pages/guides/InteractiveGuideViewer.tsx"), "utf8");
   assert.doesNotMatch(guidesSrc, /#0D0F12|#181A1C/);
   assert.doesNotMatch(guidesSrc, /aria-label="Loading preview"/);
 
@@ -118,7 +118,10 @@ test("tinted danger surfaces across Admin, Chat, Guides, and Toast use text-dang
     "utf8",
   );
   const chatSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Chat.tsx"), "utf8");
-  const guidesSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Guides.tsx"), "utf8");
+  const guidesSrc = fs.readFileSync(
+    path.join(frontendDir, "src/pages/guides/InteractiveGuideViewer.tsx"),
+    "utf8",
+  );
   const toastSrc = fs.readFileSync(path.join(frontendDir, "src/components/Toast.tsx"), "utf8");
 
   // Admin shell + extracted tabs: sidebar danger badge, invite error feedback, integration probe error

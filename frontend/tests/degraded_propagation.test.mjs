@@ -59,7 +59,10 @@ test("frontend pages and types propagate degraded state consistently", () => {
   assert.match(requestsSrc, /requestsDegraded/);
   assert.match(requestsSrc, /leavingDegraded/);
   assert.match(requestsSrc, /requests\.degradedWarning/);
-  assert.match(requestsSrc, /requests\.leavingDegradedWarning/);
+  assert.match(
+    readFileSync(path.join(SRC_DIR, "pages/requests/LeavingSoonTab.tsx"), "utf8"),
+    /requests\.leavingDegradedWarning/,
+  );
   assert.match(requestsSrc, /setSearchError\(searchDegraded\)/);
 
   // AdminHealthWidget surfaces degraded state
@@ -128,13 +131,14 @@ test("Requests renders EmptyState below degraded warning and in degraded empty L
   );
 
   // Degraded empty Leaving Soon branch renders an amber EmptyState with retry and All tab recovery actions
+  const leavingSoonSrc = readFileSync(path.join(SRC_DIR, "pages/requests/LeavingSoonTab.tsx"), "utf8");
   assert.match(
-    requestsSrc,
-    /\)\s*:\s*hasLeavingDegraded\s*\?\s*\(\s*<EmptyState\s+tone="amber"[\s\S]*?<AlertIcon[\s\S]*?requests\.leavingDegradedWarning[\s\S]*?fetchLeavingSoon\(true\)[\s\S]*?selectTab\("all"\)[\s\S]*?\/>/,
+    leavingSoonSrc,
+    /if \(loadFailed \|\| hasDegraded\)\s*\{\s*return \(\s*<EmptyState\s+tone="amber"[\s\S]*?<AlertIcon[\s\S]*?requests\.leavingDegradedWarning[\s\S]*?onClick=\{onRetry\}[\s\S]*?onClick=\{onShowAll\}[\s\S]*?\/>/,
   );
   assert.doesNotMatch(
-    requestsSrc,
-    /\)\s*:\s*hasLeavingDegraded\s*\?\s*\(\s*<InlineErrorBanner/,
+    leavingSoonSrc,
+    /if \([^{]*hasDegraded\)\s*\{\s*return \(\s*<InlineErrorBanner/,
   );
 });
 
@@ -170,6 +174,7 @@ test("Admin consolidates outage warnings into NavBar banner and hides it on the 
 
 test("Requests tracks leavingLoadFailed with error banner, amber EmptyState, and tab visibility", () => {
   const requestsSrc = readFileSync(path.join(SRC_DIR, "pages/Requests.tsx"), "utf8");
+  const leavingSrc = readFileSync(path.join(SRC_DIR, "pages/requests/LeavingSoonTab.tsx"), "utf8");
 
   // Tracks leavingLoadFailed state and sequence ref to guard against stale responses
   assert.match(requestsSrc, /const \[leavingLoadFailed, setLeavingLoadFailed\] = useState\(false\);/);
@@ -187,20 +192,26 @@ test("Requests tracks leavingLoadFailed with error banner, amber EmptyState, and
     /const fetchLeavingSoon = useCallback\(async \(forceOrSignal\?: boolean \| AbortSignal\) => \{[\s\S]*?const seq = \+\+leavingSeqRef\.current;[\s\S]*?if \(signal\?\.aborted \|\| seq !== leavingSeqRef\.current\) return;[\s\S]*?setLeavingLoadFailed\(false\);[\s\S]*?catch \(err\) \{[\s\S]*?if \(isAbortError\(err\) \|\| seq !== leavingSeqRef\.current\) return;[\s\S]*?console\.warn\([\s\S]*?setLeavingLoadFailed\(true\);[\s\S]*?finally \{[\s\S]*?if \(!signal\?\.aborted && seq === leavingSeqRef\.current\) setLeavingLoading\(false\);/,
   );
 
-  // Cached leavingItems show InlineErrorBanner for leavingLoadFailed and separate !leavingLoadFailed && hasLeavingDegraded
+  // The tab passes both states and one retry down to the lazy section
   assert.match(
     requestsSrc,
-    /\{leavingLoadFailed && \(\s*<InlineErrorBanner\s+message=\{t\("requests\.leavingLoadFailed"\)\}\s+onRetry=\{\(\) => void fetchLeavingSoon\(true\)\}\s*\/>\s*\)\}/,
-  );
-  assert.match(
-    requestsSrc,
-    /\{!leavingLoadFailed && hasLeavingDegraded && \(\s*<InlineErrorBanner\s+message=\{t\("requests\.leavingDegradedWarning"\)\}\s+onRetry=\{\(\) => void fetchLeavingSoon\(true\)\}\s*\/>\s*\)\}/,
+    /<LazyLeavingSoonTab[\s\S]*?loadFailed=\{leavingLoadFailed\}[\s\S]*?hasDegraded=\{hasLeavingDegraded\}[\s\S]*?onRetry=\{\(\) => void fetchLeavingSoon\(true\)\}/,
   );
 
-  // Empty leavingItems checks leavingLoadFailed before hasLeavingDegraded and renders amber EmptyState with Retry and All
+  // Cached items show one banner: a failed load first, degraded services only without one
   assert.match(
-    requestsSrc,
-    /\)\s*:\s*leavingLoadFailed\s*\?\s*\(\s*<EmptyState\s+tone="amber"[\s\S]*?<AlertIcon[\s\S]*?title=\{t\("requests\.leavingLoadFailed"\)\}[\s\S]*?blurb=\{t\("requests\.leavingLoadFailedBlurb"\)\}[\s\S]*?fetchLeavingSoon\(true\)[\s\S]*?selectTab\("all"\)[\s\S]*?\/>\s*\)\s*:\s*hasLeavingDegraded\s*\?/,
+    leavingSrc,
+    /\{loadFailed && \(\s*<InlineErrorBanner message=\{t\("requests\.leavingLoadFailed"\)\} onRetry=\{onRetry\} \/>\s*\)\}/,
+  );
+  assert.match(
+    leavingSrc,
+    /\{!loadFailed && hasDegraded && \(\s*<InlineErrorBanner\s+message=\{t\("requests\.leavingDegradedWarning"\)\}\s+onRetry=\{onRetry\}\s*\/>\s*\)\}/,
+  );
+
+  // An empty list checks the failed load first and offers Retry and All
+  assert.match(
+    leavingSrc,
+    /if \(loadFailed \|\| hasDegraded\) \{\s*return \(\s*<EmptyState\s+tone="amber"[\s\S]*?<AlertIcon[\s\S]*?loadFailed \? t\("requests\.leavingLoadFailed"\)[\s\S]*?loadFailed \? t\("requests\.leavingLoadFailedBlurb"\)[\s\S]*?onClick=\{onRetry\}[\s\S]*?t\("common\.retry"\)[\s\S]*?onClick=\{onShowAll\}[\s\S]*?t\("requests\.tabs\.all"\)/,
   );
 
   // Keeps Leaving Soon tab pill visible on activeTab === "leaving" (including cold loads) and tracks leavingLoadFailed in tabs & showFilters

@@ -414,7 +414,7 @@ test("emitConnectivityRecovery broadcasts reconnect event and recovery fan-out i
   const authSrc = fs.readFileSync("./src/auth.tsx", "utf-8");
   const pollingSrc = fs.readFileSync("./src/hooks/usePolling.ts", "utf-8");
   const chatSrc = fs.readFileSync("./src/pages/Chat.tsx", "utf-8");
-  const guidesSrc = fs.readFileSync("./src/pages/Guides.tsx", "utf-8");
+  const guidesSrc = fs.readFileSync("./src/pages/guides/InteractiveGuideViewer.tsx", "utf-8");
   const adminSrc = fs.readFileSync("./src/pages/Admin.tsx", "utf-8");
 
   // AuthProvider broadcasts recovery when refresh succeeds after offline state.

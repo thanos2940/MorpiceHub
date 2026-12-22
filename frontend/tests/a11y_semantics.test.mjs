@@ -77,9 +77,9 @@ test("Custom widgets expose required ARIA roles and keyboard navigation", () => 
   const css = readSrc("index.css");
   assert.match(css, /\.pill\[aria-selected="true"\]/, "Active tab pill styles must match aria-selected=true");
 
-  const guides = readSrc("pages/Guides.tsx");
-  assert.match(guides, /aria-controls=\{whyPanelId\}/, "Guides whyThisHappens button must set aria-controls");
-  assert.match(guides, /<p id=\{whyPanelId\}/, "Guides explanation paragraph must expose matching id");
+  const guidesViewer = readSrc("pages/guides/InteractiveGuideViewer.tsx");
+  assert.match(guidesViewer, /aria-controls=\{whyPanelId\}/, "InteractiveGuideViewer whyThisHappens button must set aria-controls");
+  assert.match(guidesViewer, /<p id=\{whyPanelId\}/, "InteractiveGuideViewer explanation paragraph must expose matching id");
 });
 
 test("All visual progress bars expose progressbar role, value bounds, and accessible names", () => {
@@ -220,14 +220,14 @@ test("ChatHistorySidebar and ChatHistorySheet expose aria-current and touch-safe
 });
 
 test("Subtitles SeasonRow and EpisodeRow buttons contain only phrasing content", () => {
-  const subtitles = readSrc("pages/Subtitles.tsx");
-  const seasonStart = subtitles.indexOf("function SeasonRow(");
-  const episodeStart = subtitles.indexOf("const EpisodeRow = memo(");
-  const waitNoteStart = subtitles.indexOf("function WaitNote(");
-  assert.ok(seasonStart !== -1 && episodeStart !== -1 && waitNoteStart !== -1);
+  const picker = readSrc("pages/subtitles/SubtitleLibraryPicker.tsx");
+  const seasonStart = picker.indexOf("const SeasonRow = memo(");
+  const episodeStart = picker.indexOf("const EpisodeRow = memo(");
+  const propsStart = picker.indexOf("export interface SubtitleLibraryPickerProps");
+  assert.ok(seasonStart !== -1 && episodeStart !== -1 && propsStart !== -1);
 
-  const seasonSrc = subtitles.slice(seasonStart, episodeStart);
-  const episodeSrc = subtitles.slice(episodeStart, waitNoteStart);
+  const seasonSrc = picker.slice(seasonStart, episodeStart);
+  const episodeSrc = picker.slice(episodeStart, propsStart);
 
   // Extract SeasonRow's row button (second button, after optional checkbox button)
   const seasonButtons = [...seasonSrc.matchAll(/<button\b[\s\S]*?<\/button>/g)].map((m) => m[0]);

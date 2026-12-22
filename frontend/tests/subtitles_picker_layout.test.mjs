@@ -9,6 +9,10 @@ const subtitlesSrc = fs.readFileSync(
   path.resolve(__dirname, "../src/pages/Subtitles.tsx"),
   "utf8",
 );
+const pickerSrc = fs.readFileSync(
+  path.resolve(__dirname, "../src/pages/subtitles/SubtitleLibraryPicker.tsx"),
+  "utf8",
+);
 
 test("Subtitles selected picker uses compact pushed NavBar without duplicate swipe-back", () => {
   assert.match(
@@ -25,7 +29,7 @@ test("Subtitles selected picker uses compact pushed NavBar without duplicate swi
 
 test("Subtitles selected picker uses compact 44x64 poster strip and frosted docked submit tray", () => {
   assert.match(
-    subtitlesSrc,
+    pickerSrc,
     /<Poster[\s\S]*?src=\{selected\.poster\}[\s\S]*?className="[^"]*\bh-16\b[^"]*\bw-11\b[^"]*"/,
     "Selected show summary strip must render a compact 44x64 (h-16 w-11) poster thumbnail",
   );
@@ -43,12 +47,12 @@ test("Subtitles selected picker uses compact 44x64 poster strip and frosted dock
 
 test("Subtitles season and episode selection toolbars wrap with vertical hit-slop clearance", () => {
   assert.match(
-    subtitlesSrc,
+    pickerSrc,
     /workSeasons\.length > 1 && \(\s*<div className="[^"]*\bflex\b[^"]*\bflex-wrap\b[^"]*\bgap-x-2\b[^"]*\bgap-y-3\b[^"]*">/,
     "Season selection toolbar must include flex-wrap and gap-x-2 gap-y-3 so wrapped .btn-sm buttons keep hit-slop separated",
   );
   assert.match(
-    subtitlesSrc,
+    pickerSrc,
     /isShow && pickable\.length > 1 && \(\s*<div className="[^"]*\bflex\b[^"]*\bflex-wrap\b[^"]*\bgap-x-2\b[^"]*\bgap-y-3\b[^"]*">/,
     "Episode selection toolbar must include flex-wrap and gap-x-2 gap-y-3 so wrapped .btn-sm buttons keep hit-slop separated",
   );

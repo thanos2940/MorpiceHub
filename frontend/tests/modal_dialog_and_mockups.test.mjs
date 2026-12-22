@@ -163,7 +163,7 @@ test("subtitle mockups and preview loading placeholders localize badges and stat
     "utf-8",
   );
   const plexMockupsSrc = fs.readFileSync("./src/components/PlexMockups.tsx", "utf-8");
-  const guidesSrc = fs.readFileSync("./src/pages/Guides.tsx", "utf-8");
+  const guidesSrc = fs.readFileSync("./src/pages/guides/InteractiveGuideViewer.tsx", "utf-8");
 
   // subtitlesScenes.tsx must branch BEST badge, Burn / Lag pill, and Profile Avatar hint on isEl
   assert.equal(

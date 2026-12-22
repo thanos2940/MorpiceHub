@@ -228,6 +228,7 @@ function createDetailRefreshController(t) {
 
 test("Subtitles.tsx wires fetchLookup, refreshActiveView, handleManualRefresh, PullToRefresh, and in-place error banner", () => {
   const src = fs.readFileSync(path.join(FRONTEND_ROOT, "src/pages/Subtitles.tsx"), "utf8");
+  const pickerSrc = fs.readFileSync(path.join(FRONTEND_ROOT, "src/pages/subtitles/SubtitleLibraryPicker.tsx"), "utf8");
 
   assert.match(
     src,
@@ -250,7 +251,7 @@ test("Subtitles.tsx wires fetchLookup, refreshActiveView, handleManualRefresh, P
     "PullToRefresh must reuse refreshActiveView",
   );
   assert.match(
-    src,
+    pickerSrc,
     /lookupLoading \? \(\s*<RowsSkeleton count=\{4\} \/>\s*\) : lookup \? \(\s*<>\s*\{lookupError && \(\s*<InlineErrorBanner/,
     "Detail view must render InlineErrorBanner above existing lookup rows when lookupError occurs after an in-place refresh",
   );
