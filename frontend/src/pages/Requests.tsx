@@ -66,7 +66,13 @@ import { NotifyPrompt } from "../components/Notifications";
 import { Poster } from "../components/Poster";
 import { PullToRefresh } from "../components/PullToRefresh";
 import { isTouchDevice } from "../utils/platform";
-import { RequestCardSkeleton, SearchRowsSkeleton } from "../components/Skeleton";
+import {
+  FilterStripSkeleton,
+  MobileAlertStripSkeleton,
+  RequestCardSkeleton,
+  SearchRowsSkeleton,
+  type MobileAlertStripSkeletonVariant,
+} from "../components/Skeleton";
 import { ConfirmSheet, Sheet } from "../components/Sheet";
 import { ContactOwnerActions, StuckBadge, StuckBanner, StuckReasonBlock } from "../components/StuckNotice";
 import { Toast, type ToastData, type ToastDiagnostic } from "../components/Toast";
@@ -792,6 +798,80 @@ export function formatDegradedServices(
   return Array.from(new Set(labels)).join(", ");
 }
 
+const REQUESTS_MOBILE_ALERT_HINT_KEY = "morpicehub:requests-mobile-alert-hint";
+
+export interface RequestsMobileAlertHint {
+  hasQuota: boolean;
+  quotaExceeded: boolean;
+  hasStuck: boolean;
+}
+
+function quotaHasLimits(quota: UserQuotaSummary | null | undefined): boolean {
+  return Boolean(
+    quota &&
+      (quota.any_exceeded ||
+        (quota.movie && quota.movie.limit != null && quota.movie.limit > 0) ||
+        (quota.show && quota.show.limit != null && quota.show.limit > 0) ||
+        (quota.movie && quota.movie.watchlist_cap != null && quota.movie.watchlist_cap > 0) ||
+        (quota.show && quota.show.watchlist_cap != null && quota.show.watchlist_cap > 0)),
+  );
+}
+
+export function readRequestsAlertHint(): RequestsMobileAlertHint | null {
+  try {
+    if (typeof window === "undefined" || !window.sessionStorage) return null;
+    const raw = window.sessionStorage.getItem(REQUESTS_MOBILE_ALERT_HINT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<RequestsMobileAlertHint> | null;
+    if (!parsed || typeof parsed !== "object") return null;
+    return {
+      hasQuota: Boolean(parsed.hasQuota),
+      quotaExceeded: Boolean(parsed.quotaExceeded),
+      hasStuck: Boolean(parsed.hasStuck),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeRequestsAlertHint(
+  requests: UserRequestItem[],
+  quota: UserQuotaSummary | null | undefined,
+): RequestsMobileAlertHint {
+  const hint: RequestsMobileAlertHint = {
+    hasQuota: quotaHasLimits(quota),
+    quotaExceeded: Boolean(quota?.any_exceeded),
+    hasStuck: requests.some((r) => r.status === "stuck"),
+  };
+  try {
+    if (typeof window !== "undefined" && window.sessionStorage) {
+      if (hint.hasQuota || hint.hasStuck) {
+        window.sessionStorage.setItem(REQUESTS_MOBILE_ALERT_HINT_KEY, JSON.stringify(hint));
+      } else {
+        window.sessionStorage.removeItem(REQUESTS_MOBILE_ALERT_HINT_KEY);
+      }
+    }
+  } catch {
+    /* Ignore sessionStorage quota or privacy mode errors. */
+  }
+  return hint;
+}
+
+export function resolveMobileAlertSkeletonVariant(
+  hint: RequestsMobileAlertHint | null,
+  activeTab: TabKey,
+): MobileAlertStripSkeletonVariant | null {
+  if (!hint || activeTab === "leaving") return null;
+  const allowStuck = activeTab !== "completed" && activeTab !== "watchlist";
+  if (allowStuck && hint.hasStuck) {
+    return hint.hasQuota ? "stuck-with-quota" : "stuck";
+  }
+  if (hint.hasQuota) {
+    return hint.quotaExceeded ? "quota-exceeded" : "quota";
+  }
+  return null;
+}
+
 export default function RequestsPage() {
   const { t, i18n } = useTranslation();
   const { user, sessionExpired } = useAuth();
@@ -832,6 +912,12 @@ export default function RequestsPage() {
   const retainedOlderRequestsRef = useRef<UserRequestItem[]>([]);
   const requestsSeqRef = useRef<number>(0);
   const [loading, setLoading] = useState(() => !initialCache.requests);
+  const [alertHint, setAlertHint] = useState<RequestsMobileAlertHint | null>(() => {
+    if (initialCache.requests) {
+      return writeRequestsAlertHint(initialCache.requests.requests, initialCache.requests.quota);
+    }
+    return readRequestsAlertHint();
+  });
   const [refreshing, setRefreshing] = useState(false);
   const [activeTab, setActiveTab] = useState<TabKey>(() => {
     const param = searchParams.get("tab");
@@ -960,6 +1046,7 @@ export default function RequestsPage() {
       lastRequestsPayloadRef.current = data;
       setQuota(data.quota ?? null);
       setRequestsDegraded(data.degraded ?? {});
+      setAlertHint(writeRequestsAlertHint(data.requests, data.quota));
       if (loadedLimitRef.current <= REQUESTS_PAGE_SIZE) {
         setRequests(data.requests);
         setHasMore(Boolean(data.has_more));
@@ -1066,6 +1153,7 @@ export default function RequestsPage() {
       }
       setQuota(res.quota ?? null);
       setRequestsDegraded(res.degraded ?? {});
+      setAlertHint(writeRequestsAlertHint(res.requests, res.quota));
       setLoadFailed(false);
     } catch (err) {
       if (isAbortError(err) || seq !== requestsSeqRef.current) return;
@@ -1827,14 +1915,9 @@ export default function RequestsPage() {
       (leavingConfigured && (leavingItems.length > 0 || hasLeavingDegraded)) ||
       activeTab !== "all");
 
-  const hasQuotaLimits = Boolean(
-    quota &&
-      (quota.any_exceeded ||
-        (quota.movie && quota.movie.limit != null && quota.movie.limit > 0) ||
-        (quota.show && quota.show.limit != null && quota.show.limit > 0) ||
-        (quota.movie && quota.movie.watchlist_cap != null && quota.movie.watchlist_cap > 0) ||
-        (quota.show && quota.show.watchlist_cap != null && quota.show.watchlist_cap > 0)),
-  );
+  const hasQuotaLimits = quotaHasLimits(quota);
+  const mobileAlertSkeletonVariant =
+    loading && !hasQuotaLimits ? resolveMobileAlertSkeletonVariant(alertHint, activeTab) : null;
 
   const askAssistantForRequest = useCallback(
     (item: UserRequestItem) => {
@@ -1991,7 +2074,9 @@ export default function RequestsPage() {
         )}
         <div hidden={searchActive}>
             {/* Filters */}
-            {showFilters && (
+            {loading ? (
+              <FilterStripSkeleton />
+            ) : showFilters ? (
               <ScrollFadeStrip scrollClassName="pb-1">
                 {tabs.map((tab) => (
                   <button
@@ -2018,9 +2103,12 @@ export default function RequestsPage() {
                   </button>
                 ))}
               </ScrollFadeStrip>
-            )}
+            ) : null}
 
             <div className="mt-4 sm:mt-5">
+              {mobileAlertSkeletonVariant && (
+                <MobileAlertStripSkeleton variant={mobileAlertSkeletonVariant} />
+              )}
               {activeTab !== "leaving" && (
                 <MobileRequestsAlertStrip
                   quota={quota}
@@ -2110,7 +2198,7 @@ export default function RequestsPage() {
                   />
                 )
               ) : loading ? (
-                <RequestCardSkeleton />
+                <RequestCardSkeleton variant="compact" />
               ) : (
                 <>
                   {loadFailed && requests.length > 0 && (

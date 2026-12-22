@@ -1,0 +1,210 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { I18nextProvider } from "react-i18next";
+import { createServer } from "vite";
+
+const frontendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+const server = await createServer({
+  server: { middlewareMode: true },
+  appType: "custom",
+  logLevel: "silent",
+});
+
+const sessionStore = new Map();
+if (!globalThis.window) {
+  globalThis.window = globalThis;
+}
+if (!globalThis.window.addEventListener) {
+  globalThis.window.addEventListener = () => {};
+}
+if (!globalThis.window.removeEventListener) {
+  globalThis.window.removeEventListener = () => {};
+}
+if (!globalThis.window.matchMedia) {
+  globalThis.window.matchMedia = () => ({
+    matches: false,
+    media: "",
+    onchange: null,
+    addListener: () => {},
+    removeListener: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => false,
+  });
+}
+if (!globalThis.localStorage) {
+  const localStore = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (localStore.has(k) ? localStore.get(k) : null),
+    setItem: (k, v) => localStore.set(k, String(v)),
+    removeItem: (k) => localStore.delete(k),
+    clear: () => localStore.clear(),
+  };
+}
+globalThis.window.sessionStorage = {
+  getItem: (k) => (sessionStore.has(k) ? sessionStore.get(k) : null),
+  setItem: (k, v) => sessionStore.set(k, String(v)),
+  removeItem: (k) => sessionStore.delete(k),
+  clear: () => sessionStore.clear(),
+};
+
+const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
+const i18n = i18nMod.default;
+const {
+  FilterStripSkeleton,
+  MobileAlertStripSkeleton,
+  RecentWatchedSkeleton,
+  RequestCardSkeleton,
+} = await server.ssrLoadModule("./src/components/Skeleton.tsx");
+const {
+  readRequestsAlertHint,
+  writeRequestsAlertHint,
+  resolveMobileAlertSkeletonVariant,
+} = await server.ssrLoadModule("./src/pages/Requests.tsx");
+
+test.after(() => server.close());
+
+async function renderEl(element, lang = "en") {
+  await i18n.changeLanguage(lang);
+  return renderToStaticMarkup(
+    React.createElement(I18nextProvider, { i18n }, element),
+  );
+}
+
+test("FilterStripSkeleton wraps pill placeholders in ScrollFadeStrip with accessible status role in EN and EL", async () => {
+  for (const lang of ["en", "el"]) {
+    const html = await renderEl(
+      React.createElement(FilterStripSkeleton, { className: "mb-4" }),
+      lang,
+    );
+    const loadingLabel = i18n.getFixedT(lang)("common.loading");
+    assert.ok(html.includes('role="status"'), `Expected role="status" in ${lang}`);
+    assert.ok(
+      html.includes(`aria-label="${loadingLabel}"`),
+      `Expected localized aria-label "${loadingLabel}" in ${lang}`,
+    );
+    assert.ok(html.includes('data-scroll-fade="right"'), "Expected ScrollFadeStrip right fade overlay");
+    assert.match(html, /\bmb-4\b/, "Expected outer className forwarded to ScrollFadeStrip");
+    assert.match(html, /\bpb-1\b/, "Expected scrollClassName pb-1 matching real filter strip");
+    const pills = html.match(/skeleton h-11 shrink-0 rounded-full/g) ?? [];
+    assert.equal(pills.length, 4, "Expected 4 pill placeholders by default");
+  }
+});
+
+test("RecentWatchedSkeleton renders heading and two .row entries inside .group-list with accessible status role", async () => {
+  for (const lang of ["en", "el"]) {
+    const html = await renderEl(React.createElement(RecentWatchedSkeleton), lang);
+    const loadingLabel = i18n.getFixedT(lang)("common.loading");
+    assert.ok(html.includes('role="status"'), `Expected role="status" in ${lang}`);
+    assert.ok(
+      html.includes(`aria-label="${loadingLabel}"`),
+      `Expected localized aria-label "${loadingLabel}" in ${lang}`,
+    );
+    assert.match(html, /class="group-list"/, "Expected .group-list wrapper");
+    const rows = html.match(/class="row gap-3\.5 py-2\.5"/g) ?? [];
+    assert.equal(rows.length, 2, "Expected 2 .row entries matching recently watched list");
+    const posters = html.match(/skeleton h-14 w-9 shrink-0 rounded-md/g) ?? [];
+    assert.equal(posters.length, 2, "Expected 2 poster placeholders matching h-14 w-9");
+  }
+});
+
+test("MobileAlertStripSkeleton is mobile-only (sm:hidden) and supports stuck and quota variants", async () => {
+  for (const lang of ["en", "el"]) {
+    const loadingLabel = i18n.getFixedT(lang)("common.loading");
+
+    const stuckHtml = await renderEl(
+      React.createElement(MobileAlertStripSkeleton, { variant: "stuck" }),
+      lang,
+    );
+    assert.ok(stuckHtml.includes('role="status"'));
+    assert.ok(stuckHtml.includes(`aria-label="${loadingLabel}"`));
+    assert.match(stuckHtml, /\bsm:hidden\b/, "MobileAlertStripSkeleton must be sm:hidden");
+    assert.match(stuckHtml, /ring-warning\/25/, "Stuck skeleton should include subtle amber ring");
+    assert.match(stuckHtml, /h-11 w-full rounded-full/, "Stuck skeleton should include compact action bar");
+
+    const stuckQuotaHtml = await renderEl(
+      React.createElement(MobileAlertStripSkeleton, { variant: "stuck-with-quota" }),
+      lang,
+    );
+    assert.match(stuckQuotaHtml, /border-t border-sep/, "stuck-with-quota should include disclosure row divider");
+
+    const quotaHtml = await renderEl(
+      React.createElement(MobileAlertStripSkeleton, { variant: "quota" }),
+      lang,
+    );
+    assert.match(quotaHtml, /\bsm:hidden\b/);
+    assert.doesNotMatch(quotaHtml, /ring-warning\/25/, "Non-exceeded quota skeleton should not have warning ring");
+    assert.doesNotMatch(quotaHtml, /h-11 w-full rounded-full/, "Quota-only skeleton should stay compact");
+
+    const quotaExceededHtml = await renderEl(
+      React.createElement(MobileAlertStripSkeleton, { variant: "quota-exceeded" }),
+      lang,
+    );
+    assert.match(quotaExceededHtml, /ring-warning\/25/, "Exceeded quota skeleton should include warning ring");
+  }
+});
+
+test("RequestCardSkeleton supports default and compact variants", async () => {
+  const defaultHtml = await renderEl(
+    React.createElement(RequestCardSkeleton, { count: 2, variant: "default" }),
+    "en",
+  );
+  assert.ok(defaultHtml.includes("border-t border-sep pt-3"), "Default variant must render action footer");
+  assert.ok(defaultHtml.includes("h-1.5 w-full rounded-full"), "Default variant must render progress track");
+
+  const compactHtml = await renderEl(
+    React.createElement(RequestCardSkeleton, { count: 2, variant: "compact" }),
+    "en",
+  );
+  assert.ok(compactHtml.includes('role="status"'));
+  assert.ok(compactHtml.includes('aria-label="Loading…"'));
+  assert.doesNotMatch(compactHtml, /border-t border-sep pt-3/, "Compact variant must omit dual footer pills");
+  assert.doesNotMatch(compactHtml, /h-1\.5 w-full rounded-full/, "Compact variant must omit progress track");
+  const posters = compactHtml.match(/skeleton h-24 w-16 shrink-0 rounded-\[10px\]/g) ?? [];
+  assert.equal(posters.length, 2, "Compact variant must keep poster placeholders");
+});
+
+test("Requests mobile alert session hint persists and resolves per active tab", () => {
+  sessionStore.clear();
+  assert.equal(readRequestsAlertHint(), null);
+
+  const sampleQuota = {
+    any_exceeded: true,
+    movie: { limit: 5, used: 5, exceeded: true, watchlist_cap_exceeded: false, pending_held: 0 },
+    show: { limit: 3, used: 1, exceeded: false, watchlist_cap_exceeded: false, pending_held: 0 },
+  };
+  const stuckReq = [{ id: "1", title: "Dune", year: 2024, media_type: "movie", thumb: null, status: "stuck", progress: 10, download_speed: null, eta: null, created_at: null }];
+
+  writeRequestsAlertHint(stuckReq, sampleQuota);
+  const hint = readRequestsAlertHint();
+  assert.deepEqual(hint, { hasQuota: true, quotaExceeded: true, hasStuck: true });
+
+  assert.equal(resolveMobileAlertSkeletonVariant(hint, "all"), "stuck-with-quota");
+  assert.equal(resolveMobileAlertSkeletonVariant(hint, "watchlist"), "quota-exceeded");
+  assert.equal(resolveMobileAlertSkeletonVariant(hint, "completed"), "quota-exceeded");
+  assert.equal(resolveMobileAlertSkeletonVariant(hint, "leaving"), null);
+
+  // Clearing when neither quota nor stuck is present removes the hint.
+  writeRequestsAlertHint([], null);
+  assert.equal(readRequestsAlertHint(), null);
+});
+
+test("Requests.tsx and Subtitles.tsx wire geometry-matched skeletons in expected slots", () => {
+  const requestsSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Requests.tsx"), "utf8");
+  const subtitlesSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Subtitles.tsx"), "utf8");
+
+  assert.match(requestsSrc, /loading \?\s*\(\s*<FilterStripSkeleton \/>\s*\)/);
+  assert.match(requestsSrc, /<MobileAlertStripSkeleton variant=\{mobileAlertSkeletonVariant\} \/>/);
+  assert.match(requestsSrc, /<RequestCardSkeleton variant="compact" \/>/);
+
+  assert.match(subtitlesSrc, /const \[recentLoading, setRecentLoading\] = useState/);
+  assert.match(subtitlesSrc, /recentLoading \?\s*\(\s*<RecentWatchedSkeleton \/>\s*\)/);
+  assert.match(subtitlesSrc, /mine === null && !mineError \?\s*\(\s*<FilterStripSkeleton className="mb-4" \/>\s*\)/);
+});

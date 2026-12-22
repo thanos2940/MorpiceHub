@@ -51,6 +51,8 @@ import { BarButton, NavBar } from "../components/NavBar";
 import { NotifyPrompt } from "../components/Notifications";
 import { Poster } from "../components/Poster";
 import {
+  FilterStripSkeleton,
+  RecentWatchedSkeleton,
   RequestCardSkeleton,
   RowsSkeleton,
   SearchRowsSkeleton,
@@ -295,6 +297,9 @@ export default function SubtitlesPage() {
   const [recentItems, setRecentItems] = useState<SubtitleCandidate[]>(
     () => peekApiCache<{ items: SubtitleCandidate[] }>("/subtitles/recent")?.items ?? [],
   );
+  const [recentLoading, setRecentLoading] = useState(
+    () => peekApiCache<{ items: SubtitleCandidate[] }>("/subtitles/recent") === undefined,
+  );
 
   const [cancelTarget, setCancelTarget] = useState<SubtitleRequestItem | null>(null);
   const [cancelling, setCancelling] = useState(false);
@@ -333,6 +338,7 @@ export default function SubtitlesPage() {
       (data) => {
         if (!data) return;
         setRecentItems(data.items ?? []);
+        setRecentLoading(false);
       },
     );
     return () => {
@@ -466,7 +472,10 @@ export default function SubtitlesPage() {
   }, [searchParams, location.key, choose, setSearchParams, t]);
 
   useEffect(() => {
-    if (!configured) return;
+    if (!configured) {
+      setRecentLoading(false);
+      return;
+    }
     const controller = new AbortController();
     void api
       .recentSubtitles({ signal: controller.signal })
@@ -475,6 +484,9 @@ export default function SubtitlesPage() {
       })
       .catch(() => {
         /* Recent watched quick-pick is supplementary. */
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setRecentLoading(false);
       });
     return () => {
       controller.abort();
@@ -1270,45 +1282,50 @@ export default function SubtitlesPage() {
         )}
 
         {/* Recently watched quick-pick */}
-        {configured && !hasQuery && !selected && recentItems.length > 0 && (
-          <section className="animate-fade-in">
-            <div className="mb-2.5">
-              <h2 className="section-title mb-0">{t("subtitles.recentTitle")}</h2>
-              <p className="mt-0.5 text-footnote text-label-2">{t("subtitles.recentSub")}</p>
-            </div>
-            <ul className="group-list">
-              {recentItems.map((item) => (
-                <li key={item.key}>
-                  <button
-                    ref={(el) => {
-                      if (el) candidateButtonRefs.current.set(item.key, el);
-                      else candidateButtonRefs.current.delete(item.key);
-                    }}
-                    type="button"
-                    onClick={() => chooseFromUi(item)}
-                    className="row row-press gap-3.5 py-2.5"
-                  >
-                    <Poster src={item.poster} className="h-14 w-9 rounded-md" />
-                    <span className="min-w-0 flex-1">
-                      <span className="line-clamp-1 text-body font-medium text-label">
-                        {item.title}
+        {configured &&
+          !hasQuery &&
+          !selected &&
+          (recentItems.length > 0 ? (
+            <section className="animate-fade-in">
+              <div className="mb-2.5">
+                <h2 className="section-title mb-0">{t("subtitles.recentTitle")}</h2>
+                <p className="mt-0.5 text-footnote text-label-2">{t("subtitles.recentSub")}</p>
+              </div>
+              <ul className="group-list">
+                {recentItems.map((item) => (
+                  <li key={item.key}>
+                    <button
+                      ref={(el) => {
+                        if (el) candidateButtonRefs.current.set(item.key, el);
+                        else candidateButtonRefs.current.delete(item.key);
+                      }}
+                      type="button"
+                      onClick={() => chooseFromUi(item)}
+                      className="row row-press gap-3.5 py-2.5"
+                    >
+                      <Poster src={item.poster} className="h-14 w-9 rounded-md" />
+                      <span className="min-w-0 flex-1">
+                        <span className="line-clamp-1 text-body font-medium text-label">
+                          {item.title}
+                        </span>
+                        <span className="block text-footnote text-label-2">
+                          {[
+                            item.year,
+                            item.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show"),
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </span>
                       </span>
-                      <span className="block text-footnote text-label-2">
-                        {[
-                          item.year,
-                          item.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show"),
-                        ]
-                          .filter(Boolean)
-                          .join(" · ")}
-                      </span>
-                    </span>
-                    <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </section>
-        )}
+                      <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : recentLoading ? (
+            <RecentWatchedSkeleton />
+          ) : null)}
 
         {/* The user's own requests — or a single unified notice when unconfigured with no history */}
         {!selected &&
@@ -1351,7 +1368,9 @@ export default function SubtitlesPage() {
             />
           )}
 
-          {mine !== null && allRequests.length > 0 && (
+          {mine === null && !mineError ? (
+            <FilterStripSkeleton className="mb-4" />
+          ) : mine !== null && allRequests.length > 0 ? (
             <ScrollFadeStrip className="mb-4" scrollClassName="pb-1">
               {(
                 [
@@ -1379,7 +1398,7 @@ export default function SubtitlesPage() {
                 </button>
               ))}
             </ScrollFadeStrip>
-          )}
+          ) : null}
 
           {mine === null ? (
             mineError ? (

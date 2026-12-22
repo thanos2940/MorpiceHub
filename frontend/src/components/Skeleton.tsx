@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { resolveTmdbPosterImage } from "../utils/tmdbImage";
+import { ScrollFadeStrip } from "./ScrollFadeStrip";
 
 /**
  * Loading placeholders shaped like what is coming. A spinner says "wait";
@@ -25,6 +26,156 @@ export function RowsSkeleton({ count = 4 }: { count?: number }) {
   );
 }
 
+const FILTER_PILL_WIDTHS = ["w-16", "w-32", "w-24", "w-28"] as const;
+
+/**
+ * Geometry-matched placeholder for horizontal filter pill strips wrapped in
+ * ScrollFadeStrip on `/requests` and `/subtitles`.
+ */
+export function FilterStripSkeleton({
+  count = 4,
+  className,
+}: {
+  count?: number;
+  className?: string;
+}) {
+  const { t } = useTranslation();
+  return (
+    <ScrollFadeStrip
+      className={className}
+      scrollClassName="pb-1"
+      role="status"
+      aria-label={t("common.loading")}
+    >
+      {Array.from({ length: count }, (_, i) => (
+        <div
+          key={i}
+          aria-hidden="true"
+          className={`skeleton h-11 shrink-0 rounded-full ${FILTER_PILL_WIDTHS[i % FILTER_PILL_WIDTHS.length]}`}
+        />
+      ))}
+    </ScrollFadeStrip>
+  );
+}
+
+const RECENT_TITLE_WIDTHS = ["w-3/5", "w-1/2"] as const;
+
+/**
+ * Geometry-matched placeholder for the Recently Watched quick-pick section on
+ * `/subtitles`, reserving the section heading and two `.row` entries in `.group-list`.
+ */
+export function RecentWatchedSkeleton({ count = 2 }: { count?: number }) {
+  const { t } = useTranslation();
+  return (
+    <section role="status" aria-label={t("common.loading")}>
+      <div className="mb-2.5">
+        <div className="px-1 pb-3">
+          <div className="skeleton h-6 w-40" />
+        </div>
+        <div className="mt-0.5 px-1">
+          <div className="skeleton h-4 w-56 max-w-full" />
+        </div>
+      </div>
+      <div className="group-list">
+        {Array.from({ length: count }, (_, i) => (
+          <div key={i} className="row gap-3.5 py-2.5">
+            <div className="skeleton h-14 w-9 shrink-0 rounded-md" />
+            <div className="min-w-0 flex-1 space-y-2">
+              <div
+                className={`skeleton h-4 ${RECENT_TITLE_WIDTHS[i % RECENT_TITLE_WIDTHS.length]}`}
+              />
+              <div className="skeleton h-3 w-1/3" />
+            </div>
+            <div className="skeleton h-5 w-5 shrink-0 rounded-full" />
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+export type MobileAlertStripSkeletonVariant =
+  | "stuck"
+  | "stuck-with-quota"
+  | "quota"
+  | "quota-exceeded";
+
+/**
+ * Mobile-only (`sm:hidden`) placeholder reserving the height of
+ * MobileRequestsAlertStrip on `/requests` when cached or prior session state
+ * indicates active quota or stuck alerts.
+ */
+export function MobileAlertStripSkeleton({
+  variant = "stuck",
+}: {
+  variant?: MobileAlertStripSkeletonVariant;
+}) {
+  const { t } = useTranslation();
+  const isStuck = variant === "stuck" || variant === "stuck-with-quota";
+  const hasAmberRing = isStuck || variant === "quota-exceeded";
+
+  if (!isStuck) {
+    return (
+      <section
+        role="status"
+        aria-label={t("common.loading")}
+        className={`mb-4 flex items-center overflow-hidden rounded-card bg-surface sm:hidden ${
+          hasAmberRing
+            ? "min-h-[76px] ring-1 ring-inset ring-warning/25 min-[400px]:min-h-[58px]"
+            : "min-h-[58px]"
+        }`}
+      >
+        <div className="flex min-h-[44px] w-full items-center justify-between gap-2.5 px-3.5 py-2.5">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+            {variant === "quota-exceeded" && (
+              <div className="skeleton h-8 w-8 shrink-0 rounded-[9px]" />
+            )}
+            <div className="min-w-0 flex-1 space-y-1.5">
+              <div className="skeleton h-4 w-36 max-w-full" />
+              <div className="skeleton h-3 w-28 max-w-full" />
+            </div>
+          </div>
+          <div className="skeleton h-4 w-4 shrink-0 rounded" />
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <section
+      role="status"
+      aria-label={t("common.loading")}
+      className={`mb-4 flex flex-col justify-between overflow-hidden rounded-card bg-surface ring-1 ring-inset ring-warning/25 sm:hidden ${
+        variant === "stuck-with-quota"
+          ? "min-h-[238px] min-[400px]:min-h-[216px]"
+          : "min-h-[214px] min-[400px]:min-h-[188px]"
+      }`}
+    >
+      <div className="flex flex-1 flex-col justify-between space-y-3 p-3.5">
+        <div className="flex items-start gap-3">
+          <div className="skeleton h-8 w-8 shrink-0 rounded-[9px]" />
+          <div className="min-w-0 flex-1 space-y-2 pt-0.5">
+            <div className="skeleton h-4 w-4/5" />
+            <div className="skeleton h-3 w-full" />
+            <div className="skeleton h-3 w-5/6" />
+            {variant === "stuck" && <div className="skeleton h-3 w-2/3" />}
+          </div>
+        </div>
+        <div className="skeleton h-11 w-full rounded-full" />
+      </div>
+      {variant === "stuck-with-quota" && (
+        <div className="flex min-h-[54px] items-center justify-between gap-2 border-t border-sep px-3.5 py-2.5">
+          <div className="min-w-0 flex-1 space-y-1.5">
+            <div className="skeleton h-3 w-2/3" />
+            <div className="skeleton h-3 w-1/2" />
+          </div>
+          <div className="skeleton h-4 w-4 shrink-0 rounded" />
+        </div>
+      )}
+    </section>
+  );
+}
+
 const REQUEST_TITLE_WIDTHS = ["w-4/5", "w-3/4", "w-5/6"] as const;
 const REQUEST_SUBTITLE_WIDTHS = ["w-1/2", "w-2/5", "w-1/2"] as const;
 const REQUEST_PROGRESS_WIDTHS = ["w-24", "w-28", "w-20"] as const;
@@ -32,10 +183,18 @@ const REQUEST_PROGRESS_WIDTHS = ["w-24", "w-28", "w-20"] as const;
 /**
  * Geometry-matched placeholder for RequestCard and Subtitle job cards:
  * reserves space for the poster thumbnail, two title/meta lines, status pills,
- * download/translation progress track, and bordered action footer.
+ * and (in `"default"` variant) the progress track and bordered action footer.
+ * Use `variant="compact"` where typical cards are shorter without progress bars.
  */
-export function RequestCardSkeleton({ count = 3 }: { count?: number }) {
+export function RequestCardSkeleton({
+  count = 3,
+  variant = "default",
+}: {
+  count?: number;
+  variant?: "default" | "compact";
+}) {
   const { t } = useTranslation();
+  const isCompact = variant === "compact";
   return (
     <div
       role="status"
@@ -60,20 +219,24 @@ export function RequestCardSkeleton({ count = 3 }: { count?: number }) {
             </div>
           </div>
 
-          <div className="mt-4">
-            <div className="flex items-center justify-between gap-3">
-              <div
-                className={`skeleton h-3 ${REQUEST_PROGRESS_WIDTHS[i % REQUEST_PROGRESS_WIDTHS.length]}`}
-              />
-              <div className="skeleton h-3 w-8" />
-            </div>
-            <div className="skeleton mt-1.5 h-1.5 w-full rounded-full" />
-          </div>
+          {!isCompact && (
+            <>
+              <div className="mt-4">
+                <div className="flex items-center justify-between gap-3">
+                  <div
+                    className={`skeleton h-3 ${REQUEST_PROGRESS_WIDTHS[i % REQUEST_PROGRESS_WIDTHS.length]}`}
+                  />
+                  <div className="skeleton h-3 w-8" />
+                </div>
+                <div className="skeleton mt-1.5 h-1.5 w-full rounded-full" />
+              </div>
 
-          <div className="mt-3 flex items-center gap-2 border-t border-sep pt-3">
-            <div className="skeleton h-9 flex-1 rounded-full" />
-            <div className="skeleton h-9 flex-1 rounded-full" />
-          </div>
+              <div className="mt-3 flex items-center gap-2 border-t border-sep pt-3">
+                <div className="skeleton h-9 flex-1 rounded-full" />
+                <div className="skeleton h-9 flex-1 rounded-full" />
+              </div>
+            </>
+          )}
         </div>
       ))}
     </div>
