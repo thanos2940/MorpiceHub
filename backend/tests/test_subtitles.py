@@ -822,11 +822,23 @@ async def test_client_reports_403_and_strips_whitespace(transport, monkeypatch):
 async def test_find_library_titles_strips_year_and_falls_back_to_library(monkeypatch):
     from app.integrations.arr import radarr, sonarr
 
-    seen_queries = []
+    seen_lookup_queries = []
+    seen_external_ids = []
 
     async def fake_radarr_lookup(query):
-        seen_queries.append(query)
-        return []
+        seen_lookup_queries.append(query)
+        return [
+            {
+                "title": "Interstellar",
+                "year": 2014,
+                "tmdbId": 157336,
+                "images": [{"coverType": "poster", "remoteUrl": "https://img/interstellar.jpg"}],
+            }
+        ]
+
+    async def fake_radarr_get_by_external_id(ext_id):
+        seen_external_ids.append(ext_id)
+        raise AssertionError("get_by_external_id must not be called")
 
     async def fake_radarr_library():
         return [
@@ -849,15 +861,311 @@ async def test_find_library_titles_strips_year_and_falls_back_to_library(monkeyp
     monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
     monkeypatch.setattr(type(sonarr), "configured", property(lambda self: False))
     monkeypatch.setattr(radarr, "lookup", fake_radarr_lookup)
+    monkeypatch.setattr(radarr, "get_by_external_id", fake_radarr_get_by_external_id)
     monkeypatch.setattr(radarr, "get_library_movies", fake_radarr_library)
 
+    # Local-first hit: year is stripped, exact match sorts first, and zero external calls run.
     matches = await subtitles.find_library_titles("Interstellar (2014)", media_type="movie")
-    assert seen_queries == ["Interstellar"]
+    assert seen_lookup_queries == []
+    assert seen_external_ids == []
     assert matches
-    # Exact normalized title match ("Interstellar") sorts before partial match.
     assert matches[0]["title"] == "Interstellar"
     assert matches[0]["tmdb_id"] == 157336
     assert matches[0]["poster"] == "https://img/interstellar.jpg"
+
+    # External fallback: localized query misses local fields, strips year, calls lookup once,
+    # and resolves tmdbId from the in-memory local library with zero get_by_external_id calls.
+    fallback_matches = await subtitles.find_library_titles("Διαστρικό (2014)", media_type="movie")
+    assert seen_lookup_queries == ["Διαστρικό"]
+    assert seen_external_ids == []
+    assert len(fallback_matches) == 1
+    assert fallback_matches[0]["title"] == "Interstellar"
+    assert fallback_matches[0]["tmdb_id"] == 157336
+
+
+async def test_local_library_search_matches_original_and_alternate_titles_without_lookup(monkeypatch):
+    from app.integrations.arr import radarr, sonarr
+
+    async def fail_lookup(query):
+        raise AssertionError(f"lookup should not be called for local hit: {query}")
+
+    async def fail_get_by_id(ext_id):
+        raise AssertionError(f"get_by_external_id should not be called: {ext_id}")
+
+    async def fake_movies():
+        return [
+            {
+                "title": "Spirited Away",
+                "originalTitle": "千と千尋の神隠し",
+                "alternateTitles": [
+                    {"title": "Ταξίδι στη Χώρα των Θαυμάτων"},
+                    "Sen to Chihiro",
+                ],
+                "year": 2001,
+                "tmdbId": 129,
+                "hasFile": True,
+            }
+        ]
+
+    async def fake_series():
+        return [
+            {
+                "title": "Money Heist",
+                "originalTitle": "La Casa de Papel",
+                "alternateTitles": [{"title": "Η Τέλεια Ληστεία"}],
+                "year": 2017,
+                "tvdbId": 327417,
+                "statistics": {"episodeFileCount": 41},
+                "seasons": [
+                    {"seasonNumber": 1, "statistics": {"episodeFileCount": 13, "totalEpisodeCount": 13}}
+                ],
+            }
+        ]
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_library_movies", fake_movies)
+    monkeypatch.setattr(sonarr, "get_library_series", fake_series)
+    monkeypatch.setattr(radarr, "lookup", fail_lookup)
+    monkeypatch.setattr(sonarr, "lookup", fail_lookup)
+    monkeypatch.setattr(radarr, "get_by_external_id", fail_get_by_id)
+    monkeypatch.setattr(sonarr, "get_by_external_id", fail_get_by_id)
+
+    greek_movie = await subtitles.find_library_titles("Ταξιδι στη Χωρα των Θαυματων")
+    assert len(greek_movie) == 1
+    assert greek_movie[0]["tmdb_id"] == 129
+
+    alt_str_movie = await subtitles.find_library_titles("Sen to Chihiro", media_type="movie")
+    assert len(alt_str_movie) == 1
+    assert alt_str_movie[0]["tmdb_id"] == 129
+
+    orig_show = await subtitles.find_library_titles("La Casa de Papel")
+    assert len(orig_show) == 1
+    assert orig_show[0]["tvdb_id"] == 327417
+
+    greek_show = await subtitles.find_library_titles("Η Τέλεια Ληστεία", media_type="show")
+    assert len(greek_show) == 1
+    assert greek_show[0]["tvdb_id"] == 327417
+
+
+async def test_local_library_search_prioritizes_downloaded_exact_match_before_limit(monkeypatch):
+    from app.integrations.arr import radarr, sonarr
+
+    async def fail_lookup(query):
+        raise AssertionError(f"lookup should not be called: {query}")
+
+    async def fail_get_by_id(ext_id):
+        raise AssertionError(f"get_by_external_id should not be called: {ext_id}")
+
+    async def fake_movies():
+        return [
+            {"title": "Dune", "year": 2021, "tmdbId": 1, "hasFile": False},
+            {"title": "Dune: Part Two", "year": 2024, "tmdbId": 2, "hasFile": True},
+            {"title": "Dune", "year": 1984, "tmdbId": 3, "hasFile": True},
+            {"title": "Dune", "year": 2021, "tmdbId": 438631, "hasFile": True},
+        ]
+
+    async def fake_series():
+        return [
+            {"title": "Dark", "year": 2017, "tvdbId": 10, "statistics": {"episodeFileCount": 0}},
+            {"title": "Dark Matter", "year": 2024, "tvdbId": 20, "statistics": {"episodeFileCount": 9}},
+            {"title": "Dark", "year": 2017, "tvdbId": 334824, "statistics": {"episodeFileCount": 26}},
+        ]
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_library_movies", fake_movies)
+    monkeypatch.setattr(sonarr, "get_library_series", fake_series)
+    monkeypatch.setattr(radarr, "lookup", fail_lookup)
+    monkeypatch.setattr(sonarr, "lookup", fail_lookup)
+    monkeypatch.setattr(radarr, "get_by_external_id", fail_get_by_id)
+    monkeypatch.setattr(sonarr, "get_by_external_id", fail_get_by_id)
+
+    movie_result = await subtitles.find_library_titles_with_status("Dune", media_type="movie", year=2021, limit=1)
+    assert len(movie_result.items) == 1
+    assert movie_result.items[0]["tmdb_id"] == 438631
+    assert movie_result.items[0]["year"] == 2021
+
+    show_result = await subtitles.find_library_titles_with_status("Dark", media_type="show", limit=1)
+    assert len(show_result.items) == 1
+    assert show_result.items[0]["tvdb_id"] == 334824
+
+
+def test_subtitles_recent_coalesces_arr_http_calls_on_cold_and_warm_cache(as_viewer, monkeypatch):
+    from app.integrations.arr import radarr, sonarr
+    from app.integrations.tautulli import tautulli
+
+    radarr.get_library_movies.cache_clear()
+    sonarr.get_library_series.cache_clear()
+    radarr.lookup.cache_clear()
+    sonarr.lookup.cache_clear()
+    radarr.get_by_external_id.cache_clear()
+    sonarr.get_by_external_id.cache_clear()
+
+    monkeypatch.setattr(type(omnisub), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(tautulli), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+
+    history_rows = [
+        {"media_type": "movie", "title": "Dune", "year": 2021},
+        {"media_type": "movie", "title": "Interstellar", "year": 2014},
+        {"media_type": "movie", "title": "Arrival", "year": 2016},
+        {"media_type": "episode", "grandparent_title": "Severance", "year": 2022},
+        {"media_type": "episode", "grandparent_title": "Dark", "year": 2017},
+        {"media_type": "episode", "grandparent_title": "Andor", "year": 2022},
+    ]
+
+    async def fake_history(_user_id, length=15):
+        return history_rows
+
+    monkeypatch.setattr(tautulli, "get_user_history", fake_history)
+
+    radarr_calls = []
+    sonarr_calls = []
+
+    async def fake_radarr_get(path, params=None):
+        radarr_calls.append((path, params))
+        await asyncio.sleep(0)
+        assert path == "/api/v3/movie" and not params
+        return [
+            {"title": "Dune", "year": 2021, "tmdbId": 438631, "hasFile": True},
+            {"title": "Interstellar", "year": 2014, "tmdbId": 157336, "hasFile": True},
+            {"title": "Arrival", "year": 2016, "tmdbId": 329865, "hasFile": True},
+        ]
+
+    async def fake_sonarr_get(path, params=None):
+        sonarr_calls.append((path, params))
+        await asyncio.sleep(0)
+        assert path == "/api/v3/series" and not params
+        return [
+            {"title": "Severance", "year": 2022, "tvdbId": 371980, "statistics": {"episodeFileCount": 12}},
+            {"title": "Dark", "year": 2017, "tvdbId": 334824, "statistics": {"episodeFileCount": 26}},
+            {"title": "Andor", "year": 2022, "tvdbId": 393189, "statistics": {"episodeFileCount": 12}},
+        ]
+
+    monkeypatch.setattr(radarr, "get", fake_radarr_get)
+    monkeypatch.setattr(sonarr, "get", fake_sonarr_get)
+
+    # Cold cache: 6 unique watched titles coalesce to 1 Radarr + 1 Sonarr HTTP call (2 total).
+    resp_cold = as_viewer.get("/api/subtitles/recent")
+    assert resp_cold.status_code == 200
+    assert len(resp_cold.json()["items"]) == 6
+    assert len(radarr_calls) == 1
+    assert len(sonarr_calls) == 1
+
+    # Warm cache: 0 additional Arr HTTP calls.
+    resp_warm = as_viewer.get("/api/subtitles/recent")
+    assert resp_warm.status_code == 200
+    assert len(resp_warm.json()["items"]) == 6
+    assert len(radarr_calls) == 1
+    assert len(sonarr_calls) == 1
+
+
+def test_subtitles_search_uses_local_cache_with_at_most_two_cold_calls(as_viewer, monkeypatch):
+    from app.integrations.arr import radarr, sonarr
+
+    radarr.get_library_movies.cache_clear()
+    sonarr.get_library_series.cache_clear()
+    radarr.lookup.cache_clear()
+    sonarr.lookup.cache_clear()
+    radarr.get_by_external_id.cache_clear()
+    sonarr.get_by_external_id.cache_clear()
+
+    monkeypatch.setattr(type(omnisub), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+
+    radarr_calls = []
+    sonarr_calls = []
+
+    async def fake_radarr_get(path, params=None):
+        radarr_calls.append((path, params))
+        assert path == "/api/v3/movie" and not params
+        return [{"title": "Interstellar", "year": 2014, "tmdbId": 157336, "hasFile": True}]
+
+    async def fake_sonarr_get(path, params=None):
+        sonarr_calls.append((path, params))
+        assert path == "/api/v3/series" and not params
+        return [
+            {"title": "Severance", "year": 2022, "tvdbId": 371980, "statistics": {"episodeFileCount": 12}}
+        ]
+
+    monkeypatch.setattr(radarr, "get", fake_radarr_get)
+    monkeypatch.setattr(sonarr, "get", fake_sonarr_get)
+
+    # Cold cache without media_type: hits Radarr locally and does NOT call Sonarr /lookup.
+    resp_cold = as_viewer.post("/api/subtitles/search", json={"query": "Interstellar"})
+    assert resp_cold.status_code == 200
+    assert [c["title"] for c in resp_cold.json()["candidates"]] == ["Interstellar"]
+    assert len(radarr_calls) == 1
+    assert len(sonarr_calls) == 1
+
+    # Warm cache search for a different title: 0 additional Arr HTTP calls.
+    resp_warm = as_viewer.post("/api/subtitles/search", json={"query": "Severance"})
+    assert resp_warm.status_code == 200
+    assert [c["title"] for c in resp_warm.json()["candidates"]] == ["Severance"]
+    assert len(radarr_calls) == 1
+    assert len(sonarr_calls) == 1
+
+
+async def test_assistant_subtitle_tools_use_at_most_two_local_arr_calls(db, viewer, monkeypatch):
+    from app.agent.handlers import prepare_fix_subtitle_timing, prepare_request_subtitles
+    from app.integrations.arr import radarr, sonarr
+
+    monkeypatch.setattr(type(omnisub), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+
+    calls = []
+
+    async def fake_radarr_get(path, params=None):
+        calls.append(("radarr", path, params))
+        assert path == "/api/v3/movie" and not params
+        return [{"title": "Interstellar", "year": 2014, "tmdbId": 157336, "hasFile": True}]
+
+    async def fake_sonarr_get(path, params=None):
+        calls.append(("sonarr", path, params))
+        assert path == "/api/v3/series" and not params
+        return [
+            {"title": "Severance", "year": 2022, "tvdbId": 371980, "statistics": {"episodeFileCount": 12}}
+        ]
+
+    monkeypatch.setattr(radarr, "get", fake_radarr_get)
+    monkeypatch.setattr(sonarr, "get", fake_sonarr_get)
+    monkeypatch.setattr(
+        omnisub,
+        "lookup",
+        lambda _body: _async_val(
+            {
+                "episodes": [
+                    {
+                        "episode_name": "Interstellar",
+                        "state": "available",
+                        "detail": "Interstellar.el.srt",
+                    }
+                ],
+                "summary": {"available": 1, "requestable": 0, "unavailable": 0},
+            }
+        ),
+    )
+
+    ctx = ToolContext(session=db, user=viewer, conversation_id=None)
+
+    for action in (
+        lambda: check_subtitles(ctx, title="Interstellar"),
+        lambda: prepare_request_subtitles(ctx, title="Interstellar", retranslate=True),
+        lambda: prepare_fix_subtitle_timing(
+            ctx, title="Interstellar", direction="early", amount_ms=500
+        ),
+    ):
+        radarr.get_library_movies.cache_clear()
+        sonarr.get_library_series.cache_clear()
+        calls.clear()
+        result = await action()
+        assert "error" not in result
+        assert len(calls) == 2
+        assert all(path in ("/api/v3/movie", "/api/v3/series") and not params for _, path, params in calls)
 
 
 async def test_check_subtitles_movie_clamps_season_and_avoids_check_media_loop(

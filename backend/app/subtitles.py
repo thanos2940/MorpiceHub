@@ -164,43 +164,142 @@ def _show_item(candidate: dict, library: dict) -> dict:
 _YEAR_IN_QUERY_RE = re.compile(r"\s*[\(\[]\s*((?:19|20)\d{2})\s*[\)\]]\s*")
 
 
-async def _library_matches(client, id_field: str, build, query: str, limit: int) -> list[dict]:
-    candidates = [c for c in (await client.lookup(query))[:limit] if c.get(id_field)]
-    libraries = await asyncio.gather(
-        *(client.get_by_external_id(c[id_field]) for c in candidates),
-        return_exceptions=True,
-    )
-    matches = [
-        build(candidate, library)
-        for candidate, library in zip(candidates, libraries, strict=True)
-        if isinstance(library, dict)
-    ]
-    if matches:
-        return matches
-
-    # Fallback: scan the cached local library if metadata /lookup missed an existing item.
-    wanted = _normalise(query)
+def _local_match_rank(record: dict, wanted: str) -> int | None:
+    """Return local match priority (0=exact title, 1=exact alias/original, 2=partial) or None."""
     if not wanted:
-        return []
+        return None
+    primary = _normalise(record.get("title"))
+    if primary and primary == wanted:
+        return 0
+
+    others: list[str] = []
+    original = _normalise(record.get("originalTitle"))
+    if original:
+        others.append(original)
+    for alt in record.get("alternateTitles") or []:
+        alt_title = (
+            alt.get("title")
+            if isinstance(alt, dict)
+            else alt
+            if isinstance(alt, str)
+            else None
+        )
+        alt_norm = _normalise(alt_title)
+        if alt_norm:
+            others.append(alt_norm)
+
+    if any(name == wanted for name in others):
+        return 1
+
+    all_names = ([primary] if primary else []) + others
+    if any(wanted in name or name in wanted for name in all_names):
+        return 2
+    return None
+
+
+async def _fetch_local_library(client, id_field: str) -> list[dict]:
     if id_field == "tmdbId" and hasattr(client, "get_library_movies"):
-        library_rows = await client.get_library_movies()
+        rows = await client.get_library_movies()
     elif id_field == "tvdbId" and hasattr(client, "get_library_series"):
-        library_rows = await client.get_library_series()
+        rows = await client.get_library_series()
     else:
         return []
+    return rows if isinstance(rows, list) else []
 
-    found: list[dict] = []
-    for record in library_rows or []:
-        if not isinstance(record, dict) or not record.get(id_field):
+
+async def _local_library_search(
+    client,
+    id_field: str,
+    build,
+    query: str,
+    limit: int,
+    year: int | None = None,
+) -> tuple[list[dict], dict[Any, dict]]:
+    """Search the cached local Arr library and index downloaded records by external ID."""
+    wanted = _normalise(query)
+    library_rows = await _fetch_local_library(client, id_field)
+
+    downloaded_by_id: dict[Any, dict] = {}
+    ranked_matches: list[tuple[int, bool, int, dict]] = []
+    for idx, record in enumerate(library_rows):
+        if not isinstance(record, dict):
             continue
-        title_norm = _normalise(record.get("title"))
-        if not title_norm:
+        ext_id = record.get(id_field)
+        if not ext_id:
             continue
-        if title_norm == wanted or wanted in title_norm or title_norm in wanted:
-            found.append(build(record, record))
-            if len(found) >= limit:
-                break
-    return found
+        item = build(record, record)
+        if not item.get("has_file"):
+            continue
+        downloaded_by_id[ext_id] = record
+        rank = _local_match_rank(record, wanted)
+        if rank is not None:
+            year_mismatch = (item.get("year") != year) if year else False
+            ranked_matches.append((rank, year_mismatch, idx, item))
+
+    if not ranked_matches or limit <= 0:
+        return [], downloaded_by_id
+
+    ranked_matches.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+    return [entry[3] for entry in ranked_matches[:limit]], downloaded_by_id
+
+
+async def _external_library_fallback(
+    client,
+    id_field: str,
+    build,
+    query: str,
+    limit: int,
+    downloaded_by_id: dict[Any, dict],
+    year: int | None = None,
+) -> list[dict]:
+    """Resolve external metadata lookup hits against already-fetched local library records."""
+    if not downloaded_by_id or limit <= 0:
+        return []
+    wanted = _normalise(query)
+    candidates = [
+        c
+        for c in (await client.lookup(query) or [])
+        if isinstance(c, dict) and c.get(id_field)
+    ]
+    ranked_matches: list[tuple[int, bool, int, dict]] = []
+    seen_ids: set[Any] = set()
+    for idx, candidate in enumerate(candidates):
+        ext_id = candidate[id_field]
+        if ext_id in seen_ids:
+            continue
+        library = downloaded_by_id.get(ext_id)
+        if library is None:
+            continue
+        seen_ids.add(ext_id)
+        item = build(candidate, library)
+        if not item.get("has_file"):
+            continue
+        exact_mismatch = 0 if (wanted and _normalise(item.get("title")) == wanted) else 1
+        year_mismatch = (item.get("year") != year) if year else False
+        ranked_matches.append((exact_mismatch, year_mismatch, idx, item))
+
+    if not ranked_matches:
+        return []
+    ranked_matches.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+    return [entry[3] for entry in ranked_matches[:limit]]
+
+
+async def _library_matches(
+    client,
+    id_field: str,
+    build,
+    query: str,
+    limit: int,
+    year: int | None = None,
+) -> list[dict]:
+    local_matches, downloaded_by_id = await _local_library_search(
+        client, id_field, build, query, limit, year=year
+    )
+    if local_matches:
+        return local_matches
+    return await _external_library_fallback(
+        client, id_field, build, query, limit, downloaded_by_id, year=year
+    )
 
 
 @dataclass(slots=True)
@@ -235,37 +334,67 @@ async def find_library_titles_with_status(
 
     degraded: dict[str, str] = {}
     maintenance: list[str] = []
-    lookups = []
+    targets: list[tuple[str, Any, str, Any, str]] = []
     if media_type in (None, "movie") and radarr.configured:
-        lookups.append(
-            call_integration(
-                "radarr",
-                lambda: _library_matches(radarr, "tmdbId", _movie_item, clean_query, limit),
-                default=[],
-                degraded=degraded,
-                maintenance=maintenance,
-                logger=log,
-                context="Radarr library lookup for subtitles",
-            )
+        targets.append(
+            ("radarr", radarr, "tmdbId", _movie_item, "Radarr library lookup for subtitles")
         )
     if media_type in (None, "show") and sonarr.configured:
-        lookups.append(
-            call_integration(
-                "sonarr",
-                lambda: _library_matches(sonarr, "tvdbId", _show_item, clean_query, limit),
-                default=[],
-                degraded=degraded,
-                maintenance=maintenance,
-                logger=log,
-                context="Sonarr library lookup for subtitles",
-            )
+        targets.append(
+            ("sonarr", sonarr, "tvdbId", _show_item, "Sonarr library lookup for subtitles")
         )
 
     items: list[dict] = []
-    if lookups:
-        for outcome in await asyncio.gather(*lookups):
-            if isinstance(outcome.value, list):
-                items.extend(outcome.value)
+    if targets:
+        local_outcomes = await asyncio.gather(
+            *(
+                call_integration(
+                    service,
+                    lambda c=client, f=id_field, b=build: _local_library_search(
+                        c, f, b, clean_query, limit, year=year
+                    ),
+                    default=([], {}),
+                    degraded=degraded,
+                    maintenance=maintenance,
+                    logger=log,
+                    context=context,
+                )
+                for service, client, id_field, build, context in targets
+            )
+        )
+        fallback_targets: list[tuple[str, Any, str, Any, str, dict[Any, dict]]] = []
+        for target, outcome in zip(targets, local_outcomes, strict=True):
+            service, client, id_field, build, context = target
+            matches, downloaded_by_id = outcome.value
+            if isinstance(matches, list):
+                items.extend(matches)
+            if outcome.status == "ok" and downloaded_by_id:
+                fallback_targets.append(
+                    (service, client, id_field, build, context, downloaded_by_id)
+                )
+
+        if not items and fallback_targets:
+            fallback_outcomes = await asyncio.gather(
+                *(
+                    call_integration(
+                        service,
+                        lambda c=client, f=id_field, b=build, m=downloaded_by_id: (
+                            _external_library_fallback(
+                                c, f, b, clean_query, limit, m, year=year
+                            )
+                        ),
+                        default=[],
+                        degraded=degraded,
+                        maintenance=maintenance,
+                        logger=log,
+                        context=context,
+                    )
+                    for service, client, id_field, build, context, downloaded_by_id in fallback_targets
+                )
+            )
+            for outcome in fallback_outcomes:
+                if isinstance(outcome.value, list):
+                    items.extend(outcome.value)
 
     items = [i for i in items if i["has_file"]]
     wanted_norm = _normalise(clean_query)
