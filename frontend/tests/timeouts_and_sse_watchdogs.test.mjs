@@ -288,6 +288,29 @@ describe("aligned frontend timeouts and SSE streamChat watchdogs", () => {
     }
   });
 
+  it("gives a message with a photo longer to connect, since the wait covers its upload", async () => {
+    const clock = createFakeClock();
+    globalThis.fetch = (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), {
+          once: true,
+        });
+      });
+    const events = [];
+    const streamPromise = apiMod.streamChat({
+      message: "what is this?",
+      imageBase64: "AAAA",
+      imageMimeType: "image/jpeg",
+      onEvent: (ev) => events.push(ev),
+    });
+    assert.equal(clock.scheduled[0].ms, apiMod.CHAT_STREAM_IMAGE_CONNECT_TIMEOUT_MS);
+    clock.advance(apiMod.CHAT_STREAM_CONNECT_TIMEOUT_MS);
+    assert.deepEqual(events, [], "a photo still uploading after 15s must not be cut off");
+    clock.advance(apiMod.CHAT_STREAM_IMAGE_CONNECT_TIMEOUT_MS);
+    await streamPromise;
+    assert.deepEqual(events, [{ type: "error", code: "assistant_unreachable" }]);
+  });
+
   it("resets streamChat idle timer on 12s : ping keepalive frames and completes when data arrives", async () => {
     const clock = createFakeClock();
     const pendingReads = [];

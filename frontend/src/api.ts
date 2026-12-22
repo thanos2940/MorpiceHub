@@ -668,6 +668,9 @@ export const PLEX_LIBRARIES_TIMEOUT_MS = 25_000;
 export const INVITE_USER_TIMEOUT_MS = 75_000;
 /** Initial SSE fetch connection/TTFB watchdog for /chat/stream. */
 export const CHAT_STREAM_CONNECT_TIMEOUT_MS = 15_000;
+/** The connect wait includes sending the request body, and a photo can take a
+ *  slow mobile uplink far longer than a line of text. */
+export const CHAT_STREAM_IMAGE_CONNECT_TIMEOUT_MS = 90_000;
 /** Per-chunk SSE idle-read watchdog (2.5x backend SSE_KEEPALIVE_SECONDS = 12s). */
 export const CHAT_STREAM_IDLE_TIMEOUT_MS = 30_000;
 
@@ -2783,7 +2786,7 @@ export async function streamChat(
       connectTimer = null;
       connectTimedOut = true;
       streamController.abort();
-    }, CHAT_STREAM_CONNECT_TIMEOUT_MS);
+    }, payload.image_base64 ? CHAT_STREAM_IMAGE_CONNECT_TIMEOUT_MS : CHAT_STREAM_CONNECT_TIMEOUT_MS);
 
     try {
       response = await fetch(`${API_PREFIX}/chat/stream`, {
