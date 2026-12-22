@@ -116,6 +116,7 @@ export const ChatWidgets = memo(function ChatWidgets({
   resolvedEscalations?: ReadonlyMap<string, ResolvedEscalationState>;
   disabled?: boolean;
 }) {
+  const { t } = useTranslation();
   if (!widgets || widgets.length === 0) return null;
 
   return (
@@ -192,6 +193,7 @@ export const ChatWidgets = memo(function ChatWidgets({
                 key={key}
                 variant="compact"
                 resetKey={key}
+                message={t("chat.errors.chunk_admin_widget_failed")}
                 onRetry={AdminChatWidget.reset}
               >
                 <Suspense fallback={<AdminWidgetFallback />}>

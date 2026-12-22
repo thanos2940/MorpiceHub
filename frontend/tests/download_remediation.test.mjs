@@ -482,7 +482,10 @@ describe("useDownloadRemediation hook", () => {
       const apiToast = toasts.at(-1);
       assert.equal(apiToast.type, "error");
       assert.equal(apiToast.title, i18n.t("admin.ops.remediateFailedTitle"));
-      assert.equal(apiToast.message, "Dune: Part Two (2024)");
+      assert.equal(
+        apiToast.message,
+        `Dune: Part Two (2024): ${i18n.t("admin.errors.upstream_unavailable")}`,
+      );
       assert.deepEqual(apiToast.diagnostic, {
         code: "upstream_unavailable",
         detail: "Upstream 502 Bad Gateway",

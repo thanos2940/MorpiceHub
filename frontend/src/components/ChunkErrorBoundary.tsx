@@ -1,5 +1,6 @@
 import {
   Component,
+  Fragment,
   createElement,
   forwardRef,
   lazy as reactLazy,
@@ -195,7 +196,7 @@ export class ChunkErrorBoundary extends Component<
           </div>
         );
       }
-      return <div key={this.state.retryKey} className="contents">{children}</div>;
+      return <Fragment key={this.state.retryKey}>{children}</Fragment>;
     }
 
     if (!active) {

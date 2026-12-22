@@ -28,7 +28,7 @@ function checkNoStaticImport(source, fileLabel, specifierPattern, symbolDesc) {
 }
 
 function checkHasLazyImport(source, fileLabel, specifierPattern, symbolDesc) {
-  const re = new RegExp(`lazy\\(\\s*\\(\\)\\s*=>[\\s\\S]*?import\\(\\s*["']${specifierPattern}["']\\s*\\)`);
+  const re = new RegExp(`(?:\\blazy|\\bretryableLazy)\\(\\s*\\(\\)\\s*=>[\\s\\S]*?import\\(\\s*["']${specifierPattern}["']\\s*\\)`);
   if (!re.test(source)) {
     failures.push(`${fileLabel} must lazy-load ${symbolDesc} with React.lazy`);
   }

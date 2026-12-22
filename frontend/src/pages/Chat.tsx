@@ -1,7 +1,6 @@
 import {
   Suspense,
   forwardRef,
-  lazy,
   memo,
   useCallback,
   useEffect,
@@ -90,30 +89,37 @@ import {
 // landing screen — the most-visited view in the app — renders no markdown at
 // all. Deferred so the first paint doesn't pay for it, and warmed on send so
 // it has almost always arrived by the time the first token does.
-const Markdown = lazy(() => import("../components/Markdown"));
-const warmMarkdown = () => void import("../components/Markdown");
 // ChatWidgets and the confirmation cards only render once a reply arrives;
 // like Markdown they are split off the landing screen and warmed on send.
-const ChatWidgets = lazy(() =>
+//
+// Every chunk goes through `retryableLazy` so a failed download can be retried
+// in place by its `ChunkErrorBoundary`, without losing the thread or the draft.
+const Markdown = retryableLazy(() => import("../components/Markdown"));
+const ChatWidgets = retryableLazy(() =>
   import("../components/ChatWidgets").then((m) => ({ default: m.ChatWidgets })),
 );
-const warmChatWidgets = () => void import("../components/ChatWidgets");
-const warmAdminChatWidgets = () => void import("../components/AdminChatWidgets");
-const ConfirmationCard = lazy(() => import("../components/ChatConfirmationCards"));
-const warmConfirmationCards = () => void import("../components/ChatConfirmationCards");
+const ConfirmationCard = retryableLazy(() => import("../components/ChatConfirmationCards"));
 const LazyToast = retryableLazy(() =>
   import("../components/Toast").then((m) => ({ default: m.Toast })),
 );
 const ChatHistorySheet = retryableLazy(() =>
   import("../components/ChatHistorySheet").then((m) => ({ default: m.ChatHistorySheet })),
 );
-const ChatThreadSkeleton = lazy(() =>
+const ChatThreadSkeleton = retryableLazy(() =>
   import("../components/ChatThreadSkeleton").then((m) => ({ default: m.ChatThreadSkeleton })),
 );
-const warmChatThreadSkeleton = () => void import("../components/ChatThreadSkeleton");
 const PWAInstallBanner = retryableLazy(() =>
   import("../components/PWAInstallPrompt").then((m) => ({ default: m.PWAInstallBanner })),
 );
+// Warming is speculative: a failure here is retried when the chunk is needed.
+const warmMarkdown = () => void import("../components/Markdown").catch(() => undefined);
+const warmChatWidgets = () => void import("../components/ChatWidgets").catch(() => undefined);
+const warmAdminChatWidgets = () =>
+  void import("../components/AdminChatWidgets").catch(() => undefined);
+const warmConfirmationCards = () =>
+  void import("../components/ChatConfirmationCards").catch(() => undefined);
+const warmChatThreadSkeleton = () =>
+  void import("../components/ChatThreadSkeleton").catch(() => undefined);
 import {
   ChunkErrorBoundary,
   ChunkOverlayLoading,
@@ -501,10 +507,15 @@ let mediaHelpersPromise: Promise<MediaHelpers> | null = null;
 function loadMediaHelpers(): Promise<MediaHelpers> {
   if (cachedMediaHelpers) return Promise.resolve(cachedMediaHelpers);
   if (!mediaHelpersPromise) {
-    mediaHelpersPromise = import("../utils/media").then((mod) => {
-      cachedMediaHelpers = mod;
-      return mod;
-    });
+    mediaHelpersPromise = import("../utils/media")
+      .then((mod) => {
+        cachedMediaHelpers = mod;
+        return mod;
+      })
+      .catch((err) => {
+        mediaHelpersPromise = null;
+        throw err;
+      });
   }
   return mediaHelpersPromise;
 }
@@ -518,10 +529,15 @@ let statusMappersPromise: Promise<StatusMapperHelpers> | null = null;
 function loadStatusMappers(): Promise<StatusMapperHelpers> {
   if (cachedStatusMappers) return Promise.resolve(cachedStatusMappers);
   if (!statusMappersPromise) {
-    statusMappersPromise = import("../utils/statusMappers").then((mod) => {
-      cachedStatusMappers = mod;
-      return mod;
-    });
+    statusMappersPromise = import("../utils/statusMappers")
+      .then((mod) => {
+        cachedStatusMappers = mod;
+        return mod;
+      })
+      .catch((err) => {
+        statusMappersPromise = null;
+        throw err;
+      });
   }
   return statusMappersPromise;
 }
@@ -1649,31 +1665,33 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     const completed = messages.find((m) => m.id === targetId);
     if (!completed || completed.error) return;
     let cancelled = false;
-    void loadMediaHelpers().then(({ parseOptions }) => {
-      if (cancelled) return;
-      const { cleanContent } = parseOptions(completed.content);
-      const trimmedReply = cleanContent.trim();
-      if (trimmedReply) {
-        setLiveAnnouncement(
-          t("chat.assistantReplied", {
-            reply: trimmedReply,
-            defaultValue:
-              lang === "el"
-                ? `Απάντηση βοηθού: ${trimmedReply}`
-                : `Assistant replied: ${trimmedReply}`,
-          }),
-        );
-      } else if (completed.widgets?.length || completed.confirmations?.length) {
-        setLiveAnnouncement(
-          t("chat.assistantReplyReady", {
-            defaultValue:
-              lang === "el"
-                ? "Η απάντηση του βοηθού είναι έτοιμη."
-                : "Assistant reply ready.",
-          }),
-        );
-      }
-    });
+    void loadMediaHelpers()
+      .then(({ parseOptions }) => {
+        if (cancelled) return;
+        const { cleanContent } = parseOptions(completed.content);
+        const trimmedReply = cleanContent.trim();
+        if (trimmedReply) {
+          setLiveAnnouncement(
+            t("chat.assistantReplied", {
+              reply: trimmedReply,
+              defaultValue:
+                lang === "el"
+                  ? `Απάντηση βοηθού: ${trimmedReply}`
+                  : `Assistant replied: ${trimmedReply}`,
+            }),
+          );
+        } else if (completed.widgets?.length || completed.confirmations?.length) {
+          setLiveAnnouncement(
+            t("chat.assistantReplyReady", {
+              defaultValue:
+                lang === "el"
+                  ? "Η απάντηση του βοηθού είναι έτοιμη."
+                  : "Assistant reply ready.",
+            }),
+          );
+        }
+      })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
@@ -1767,7 +1785,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       if (isAdminRef.current) warmAdminChatWidgets();
       warmConfirmationCards();
       warmChatThreadSkeleton();
-      void loadMediaHelpers();
+      void loadMediaHelpers().catch(() => undefined);
 
       const assistantId = extra?.retryMessageId ?? nextId();
       if (extra?.retryMessageId) {
@@ -2020,7 +2038,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     if (isAdminRef.current) warmAdminChatWidgets();
     warmConfirmationCards();
     warmChatThreadSkeleton();
-    void loadMediaHelpers();
+    void loadMediaHelpers().catch(() => undefined);
     try {
       const conversation = await api.conversation(id);
       if (!isCurrentRequest(epoch)) return;
@@ -2928,6 +2946,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           variant="overlay"
           active={showHistory}
           resetKey={showHistory ? "open" : "closed"}
+          title={t("chat.errors.chunk_history_failed")}
           onRetry={ChatHistorySheet.reset}
           onDismiss={closeHistory}
         >
@@ -2985,13 +3004,15 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           }
         >
           {loadingConversation ? (
-            <Suspense
-              fallback={
-                <div role="status" aria-label={t("common.loading")} className="space-y-6 pb-2 pt-3" />
-              }
-            >
-              <ChatThreadSkeleton />
-            </Suspense>
+            <ChunkErrorBoundary variant="silent" onRetry={ChatThreadSkeleton.reset}>
+              <Suspense
+                fallback={
+                  <div role="status" aria-label={t("common.loading")} className="space-y-6 pb-2 pt-3" />
+                }
+              >
+                <ChatThreadSkeleton />
+              </Suspense>
+            </ChunkErrorBoundary>
           ) : threadLoadError !== null ? (
             <ThreadLoadRecoveryCard
               error={threadLoadError}
@@ -3945,9 +3966,11 @@ export function StatusCard({
   useEffect(() => {
     if (downloads.length === 0 || mediaHelpers) return;
     let cancelled = false;
-    void loadMediaHelpers().then((mod) => {
-      if (!cancelled) setMediaHelpers(mod);
-    });
+    void loadMediaHelpers()
+      .then((mod) => {
+        if (!cancelled) setMediaHelpers(mod);
+      })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
@@ -4152,9 +4175,11 @@ export const MessageBubble = memo(function MessageBubble({
   useEffect(() => {
     if (message.role !== "assistant" || mediaHelpers) return;
     let cancelled = false;
-    void loadMediaHelpers().then((mod) => {
-      if (!cancelled) setMediaHelpers(mod);
-    });
+    void loadMediaHelpers()
+      .then((mod) => {
+        if (!cancelled) setMediaHelpers(mod);
+      })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
@@ -4164,9 +4189,11 @@ export const MessageBubble = memo(function MessageBubble({
   useEffect(() => {
     if (!hasStreamLabel || statusMappers) return;
     let cancelled = false;
-    void loadStatusMappers().then((mod) => {
-      if (!cancelled) setStatusMappers(mod);
-    });
+    void loadStatusMappers()
+      .then((mod) => {
+        if (!cancelled) setStatusMappers(mod);
+      })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
@@ -4302,15 +4329,27 @@ export const MessageBubble = memo(function MessageBubble({
             // The fallback is the same text unstyled, so a slow chunk shows the
             // answer rather than a gap.
             <div className="min-w-0 space-y-2 [grid-area:1/1]">
-              <Suspense
-                fallback={
-                  <div className="prose-hub prose-chat whitespace-pre-wrap">{shownContent}</div>
-                }
+              <ChunkErrorBoundary
+                onRetry={Markdown.reset}
+                renderFallback={({ retry }) => (
+                  <div className="space-y-2">
+                    <div className="prose-hub prose-chat whitespace-pre-wrap">{shownContent}</div>
+                    <button type="button" onClick={retry} className="btn btn-sm btn-gray">
+                      {t("chat.errors.chunk_markdown_retry")}
+                    </button>
+                  </div>
+                )}
               >
-                <Markdown compact streaming={revealing} animate={revealing}>
-                  {shownContent}
-                </Markdown>
-              </Suspense>
+                <Suspense
+                  fallback={
+                    <div className="prose-hub prose-chat whitespace-pre-wrap">{shownContent}</div>
+                  }
+                >
+                  <Markdown compact streaming={revealing} animate={revealing}>
+                    {shownContent}
+                  </Markdown>
+                </Suspense>
+              </ChunkErrorBoundary>
               {isLatestAssistant && isBusy && running.length === 0 && (
                 <div
                   role="status"
@@ -4330,16 +4369,22 @@ export const MessageBubble = memo(function MessageBubble({
       )}
 
       {message.widgets && message.widgets.length > 0 && (
-        <Suspense fallback={<ChatWidgetsFallback count={message.widgets.length} />}>
-          <ChatWidgets
-            widgets={message.widgets}
-            onActionPrompt={onActionPrompt}
-            onEscalate={onEscalate}
-            resolvedApprovalIds={resolvedApprovalIds}
-            resolvedEscalations={resolvedEscalations}
-            disabled={isBusy}
-          />
-        </Suspense>
+        <ChunkErrorBoundary
+          variant="compact"
+          message={t("chat.errors.chunk_widgets_failed")}
+          onRetry={ChatWidgets.reset}
+        >
+          <Suspense fallback={<ChatWidgetsFallback count={message.widgets!.length} />}>
+            <ChatWidgets
+              widgets={message.widgets}
+              onActionPrompt={onActionPrompt}
+              onEscalate={onEscalate}
+              resolvedApprovalIds={resolvedApprovalIds}
+              resolvedEscalations={resolvedEscalations}
+              disabled={isBusy}
+            />
+          </Suspense>
+        </ChunkErrorBoundary>
       )}
 
       {isLatestAssistant && !hasPendingConfirmation && effectiveOptions.length > 0 && (
@@ -4396,27 +4441,33 @@ export const MessageBubble = memo(function MessageBubble({
       )}
 
       {confirmations.map((confirmation) => (
-        <Suspense
+        <ChunkErrorBoundary
           key={confirmation.token}
-          fallback={
-            <ConfirmationCardFallback
-              compact={confirmation.state === "cancelled" || confirmation.state === "resolved"}
-            />
-          }
+          variant="compact"
+          message={t("chat.errors.chunk_confirmation_failed")}
+          onRetry={ConfirmationCard.reset}
         >
-          <ConfirmationCard
-            confirmation={confirmation}
-            username={username}
-            isBusy={Boolean(isBusy)}
-            onConfirm={(ratingKey) => onConfirm(message.id, confirmation.token, ratingKey)}
-            onCancel={() => onCancel(message.id, confirmation.token)}
-            onCheckStatus={
-              onCheckConfirmationStatus
-                ? () => onCheckConfirmationStatus(message.id, confirmation.token)
-                : undefined
+          <Suspense
+            fallback={
+              <ConfirmationCardFallback
+                compact={confirmation.state === "cancelled" || confirmation.state === "resolved"}
+              />
             }
-          />
-        </Suspense>
+          >
+            <ConfirmationCard
+              confirmation={confirmation}
+              username={username}
+              isBusy={Boolean(isBusy)}
+              onConfirm={(ratingKey) => onConfirm(message.id, confirmation.token, ratingKey)}
+              onCancel={() => onCancel(message.id, confirmation.token)}
+              onCheckStatus={
+                onCheckConfirmationStatus
+                  ? () => onCheckConfirmationStatus(message.id, confirmation.token)
+                  : undefined
+              }
+            />
+          </Suspense>
+        </ChunkErrorBoundary>
       ))}
     </div>
   );
