@@ -514,7 +514,6 @@ async def leaving_soon(_: User = Depends(get_current_user)) -> dict[str, Any]:
 async def rescue_leaving_soon(
     payload: RescueRequest,
     user: User = Depends(get_current_user),
-    session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """Save an item from Maintainerr's upcoming deletion list."""
     if not maintainerr.configured:
@@ -568,8 +567,9 @@ async def rescue_leaving_soon(
             ensure_ascii=False,
         ),
     )
-    session.add(mutation)
-    session.commit()
+    with open_session() as session:
+        session.add(mutation)
+        session.commit()
 
     log.info(
         "User %s rescued Maintainerr item %s (collection %s, title=%r)",
@@ -1743,7 +1743,6 @@ async def search_media(
 async def create_request(
     payload: CreateRequest,
     user: User = Depends(get_current_user),
-    session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """Submit a media request by adding it to user's Plex Watchlist and audit trail."""
     if not getattr(user, "can_request", True):
@@ -1774,7 +1773,7 @@ async def create_request(
     try:
         outcome = await submit_watchlist_request(
             user,
-            session,
+            None,
             rating_key=payload.rating_key,
             title=payload.title,
             media_type=payload.media_type,
