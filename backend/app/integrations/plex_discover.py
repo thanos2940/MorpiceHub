@@ -18,8 +18,11 @@ from typing import Any
 import httpx
 
 from app.integrations.base import (
+    TTL_METADATA,
+    TTL_QUERY,
     IntegrationError,
     ServiceClient,
+    async_ttl_cache,
     build_timeout,
     format_transport_error,
 )
@@ -114,18 +117,14 @@ class PlexDiscoverClient(ServiceClient):
     async def healthcheck(self) -> Any:
         return True
 
-    async def search(
+    @async_ttl_cache(ttl=TTL_METADATA)
+    async def _search_cached(
         self,
         query: str,
         user_token: str,
-        *,
-        media_type: str | None = None,
-        limit: int = 6,
+        search_types: str,
+        limit: int,
     ) -> list[dict]:
-        """Resolve a free-text title to Discover items the watchlist can accept."""
-        search_types = (
-            _SEARCH_TYPES.get(media_type, "movies,tv") if media_type else "movies,tv"
-        )
         payload = await self.request(
             "GET",
             "/library/search",
@@ -140,6 +139,33 @@ class PlexDiscoverClient(ServiceClient):
         )
 
         return _parse_discover_items(payload, limit=limit)
+
+    async def search(
+        self,
+        query: str,
+        user_token: str,
+        *,
+        media_type: str | None = None,
+        limit: int = 6,
+    ) -> list[dict]:
+        """Resolve a free-text title to Discover items the watchlist can accept."""
+        normalized_query = query.strip().lower()
+        search_types = (
+            _SEARCH_TYPES.get(media_type, "movies,tv") if media_type else "movies,tv"
+        )
+        results = await self._search_cached(normalized_query, user_token, search_types, limit)
+        return [dict(item) for item in results]
+
+    search.cache_clear = _search_cached.cache_clear  # type: ignore[attr-defined]
+    search.cache_get = _search_cached.cache_get  # type: ignore[attr-defined]
+    search.cache_has = _search_cached.cache_has  # type: ignore[attr-defined]
+    search.cache_set = _search_cached.cache_set  # type: ignore[attr-defined]
+
+    def _clear_watchlist_cache(self) -> None:
+        if hasattr(self.get_watchlist, "cache_clear"):
+            self.get_watchlist.cache_clear()
+        else:
+            self._get_watchlist_cached.cache_clear()
 
     async def _mutate_watchlist(
         self,
@@ -164,9 +190,11 @@ class PlexDiscoverClient(ServiceClient):
             raise IntegrationError(self.name, format_transport_error(exc)) from exc
 
         if response.status_code < 300:
+            self._clear_watchlist_cache()
             return True
         if is_idempotent(response):
             log.info(idempotent_log_message, rating_key)
+            self._clear_watchlist_cache()
             return True
 
         detail = sanitize_error_message(response.text[:4000])
@@ -201,8 +229,8 @@ class PlexDiscoverClient(ServiceClient):
             idempotent_log_message="Watchlist item %s was not present or already removed",
         )
 
-    async def get_watchlist(self, user_token: str, *, limit: int = 50) -> list[dict]:
-        """Fetch items currently on the user's Plex Watchlist."""
+    @async_ttl_cache(ttl=TTL_QUERY)
+    async def _get_watchlist_cached(self, user_token: str, limit: int) -> list[dict]:
         payload = await self.request(
             "GET",
             "/library/sections/watchlist/all",
@@ -210,6 +238,16 @@ class PlexDiscoverClient(ServiceClient):
             headers=plex_client_headers(user_token),
         )
         return _parse_discover_items(payload, default_media_type="movie")
+
+    async def get_watchlist(self, user_token: str, *, limit: int = 50) -> list[dict]:
+        """Fetch items currently on the user's Plex Watchlist."""
+        results = await self._get_watchlist_cached(user_token, limit)
+        return [dict(item) for item in results]
+
+    get_watchlist.cache_clear = _get_watchlist_cached.cache_clear  # type: ignore[attr-defined]
+    get_watchlist.cache_get = _get_watchlist_cached.cache_get  # type: ignore[attr-defined]
+    get_watchlist.cache_has = _get_watchlist_cached.cache_has  # type: ignore[attr-defined]
+    get_watchlist.cache_set = _get_watchlist_cached.cache_set  # type: ignore[attr-defined]
 
 
 plex_discover = PlexDiscoverClient()

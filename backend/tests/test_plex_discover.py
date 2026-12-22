@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 import pytest
 
 from app.integrations import base as base_module
-from app.integrations.base import IntegrationError
-from app.integrations.plex_discover import PlexDiscoverClient
+from app.integrations.base import TTL_METADATA, TTL_QUERY, IntegrationError
+from app.integrations.plex_discover import PlexDiscoverClient, plex_discover
 
 
 class _StubHttpClient:
@@ -238,3 +240,353 @@ async def test_watchlist_write_non_idempotent_http_errors_and_sanitization(monke
     assert remove_503_exc.value.status_code == 503
     assert str(remove_503_exc.value).startswith("[plex-discover] HTTP 503: ")
     assert "my-secret-tok" not in str(remove_503_exc.value)
+
+
+def _watchlist_response(items: list[dict]) -> httpx.Response:
+    return httpx.Response(200, json={"MediaContainer": {"Metadata": items}})
+
+
+def _search_response(items: list[dict]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={"MediaContainer": {"SearchResult": [{"Metadata": item} for item in items]}},
+    )
+
+
+async def test_get_watchlist_caches_for_ttl_query_and_returns_isolated_copies(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(base_module.time, "monotonic", lambda: clock[0])
+
+    stub = _StubHttpClient(
+        lambda _req: _watchlist_response(
+            [{"type": "movie", "ratingKey": "rk-1", "title": "Dune", "year": 2021}]
+        )
+    )
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    first = await plex_discover.get_watchlist("token-a")
+    first.append({"title": "Mutated"})
+    first[0]["title"] = "Corrupted"
+
+    clock[0] += TTL_QUERY - 1
+    second = await plex_discover.get_watchlist("token-a", limit=50)
+
+    assert len(stub.calls) == 1
+    assert "/library/sections/watchlist/all" in stub.calls[0]["url"]
+    assert len(second) == 1
+    assert second[0]["title"] == "Dune"
+
+    # Past TTL_QUERY, a fresh upstream GET is issued.
+    clock[0] += 2
+    third = await plex_discover.get_watchlist("token-a")
+    assert len(stub.calls) == 2
+    assert third == second
+
+
+async def test_search_caches_with_normalized_query_and_canonical_args(monkeypatch):
+    clock = [2000.0]
+    monkeypatch.setattr(base_module.time, "monotonic", lambda: clock[0])
+
+    stub = _StubHttpClient(
+        lambda _req: _search_response(
+            [{"type": "movie", "ratingKey": "rk-dune", "title": "Dune", "year": 2021}]
+        )
+    )
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    first = await plex_discover.search("Dune", "token-a")
+    first.append({"title": "Mutated"})
+    first[0]["title"] = "Corrupted"
+
+    clock[0] += TTL_METADATA - 1
+    second = await plex_discover.search("  dune  ", "token-a")
+    third = await plex_discover.search("DUNE", "token-a", media_type=None, limit=6)
+
+    assert len(stub.calls) == 1
+    assert "/library/search" in stub.calls[0]["url"]
+    assert len(second) == 1
+    assert second[0]["title"] == "Dune"
+    assert third == second
+
+    # Distinct media_type or limit uses a separate cache key.
+    await plex_discover.search("dune", "token-a", media_type="movie")
+    assert len(stub.calls) == 2
+
+    # Past TTL_METADATA, the original key expires and refetches.
+    clock[0] += 2
+    await plex_discover.search("Dune", "token-a")
+    assert len(stub.calls) == 3
+
+
+async def test_concurrent_get_watchlist_and_search_coalesce_inflight_requests(monkeypatch):
+    watchlist_calls = 0
+    search_calls = 0
+    watchlist_gate = asyncio.Event()
+    search_gate = asyncio.Event()
+
+    class _SlowStubHttpClient:
+        async def request(self, method: str, url: str, **kwargs) -> httpx.Response:
+            nonlocal watchlist_calls, search_calls
+            if "/library/sections/watchlist/all" in url:
+                watchlist_calls += 1
+                await watchlist_gate.wait()
+                return _watchlist_response(
+                    [{"type": "movie", "ratingKey": "rk-1", "title": "Dune", "year": 2021}]
+                )
+            if "/library/search" in url:
+                search_calls += 1
+                await search_gate.wait()
+                return _search_response(
+                    [{"type": "movie", "ratingKey": "rk-2", "title": "Arrival", "year": 2016}]
+                )
+            raise AssertionError(f"Unexpected URL: {url}")
+
+    slow_stub = _SlowStubHttpClient()
+
+    async def fake_get_client():
+        return slow_stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    watchlist_task = asyncio.gather(
+        plex_discover.get_watchlist("token-a"),
+        plex_discover.get_watchlist("token-a"),
+        plex_discover.get_watchlist("token-a", limit=50),
+    )
+    search_task = asyncio.gather(
+        plex_discover.search("Arrival", "token-a"),
+        plex_discover.search("  arrival  ", "token-a"),
+        plex_discover.search("ARRIVAL", "token-a", limit=6),
+    )
+
+    await asyncio.sleep(0)
+    watchlist_gate.set()
+    search_gate.set()
+
+    watchlist_results = await watchlist_task
+    search_results = await search_task
+
+    assert watchlist_calls == 1
+    assert search_calls == 1
+    assert all(res == watchlist_results[0] for res in watchlist_results)
+    assert all(res == search_results[0] for res in search_results)
+
+
+async def test_cache_isolates_different_user_tokens(monkeypatch):
+    def handler(req: httpx.Request) -> httpx.Response:
+        token = req.headers.get("X-Plex-Token", "")
+        if "/library/sections/watchlist/all" in str(req.url):
+            return _watchlist_response(
+                [{"type": "movie", "ratingKey": f"rk-{token}", "title": f"List {token}"}]
+            )
+        return _search_response(
+            [{"type": "movie", "ratingKey": f"sr-{token}", "title": f"Search {token}"}]
+        )
+
+    stub = _StubHttpClient(handler)
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    wl_a = await plex_discover.get_watchlist("token-alice")
+    wl_b = await plex_discover.get_watchlist("token-bob")
+    assert wl_a[0]["rating_key"] == "rk-token-alice"
+    assert wl_b[0]["rating_key"] == "rk-token-bob"
+
+    sr_a = await plex_discover.search("Dune", "token-alice")
+    sr_b = await plex_discover.search("Dune", "token-bob")
+    assert sr_a[0]["rating_key"] == "sr-token-alice"
+    assert sr_b[0]["rating_key"] == "sr-token-bob"
+
+    # Both users' entries are cached independently; repeated calls do not add requests.
+    assert await plex_discover.get_watchlist("token-alice") == wl_a
+    assert await plex_discover.get_watchlist("token-bob") == wl_b
+    assert await plex_discover.search("dune", "token-alice") == sr_a
+    assert await plex_discover.search("dune", "token-bob") == sr_b
+    assert len(stub.calls) == 4
+
+
+async def test_watchlist_mutations_invalidate_get_watchlist_cache(monkeypatch):
+    version = [1]
+    mutation_responses: list[httpx.Response] = [
+        httpx.Response(200, text=""),
+        httpx.Response(400, text="Item already on watchlist"),
+        httpx.Response(200, text=""),
+        httpx.Response(404, text="Not found"),
+        httpx.Response(500, text="Server error"),
+    ]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "PUT":
+            return mutation_responses.pop(0)
+        if "/library/search" in str(req.url):
+            return _search_response([{"type": "movie", "ratingKey": "sr-1", "title": "Dune"}])
+        return _watchlist_response(
+            [{"type": "movie", "ratingKey": f"rk-v{version[0]}", "title": f"Item v{version[0]}"}]
+        )
+
+    stub = _StubHttpClient(handler)
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    # Prime both watchlist and search caches.
+    assert (await plex_discover.get_watchlist("token-a"))[0]["rating_key"] == "rk-v1"
+    assert (await plex_discover.search("Dune", "token-a"))[0]["rating_key"] == "sr-1"
+    get_watchlist_calls = lambda: sum(
+        1 for c in stub.calls if c["method"] == "GET" and "/library/sections/watchlist/all" in c["url"]
+    )
+    get_search_calls = lambda: sum(
+        1 for c in stub.calls if c["method"] == "GET" and "/library/search" in c["url"]
+    )
+    assert get_watchlist_calls() == 1
+    assert get_search_calls() == 1
+
+    # 1. Successful add_to_watchlist clears watchlist cache.
+    version[0] = 2
+    assert await plex_discover.add_to_watchlist("rk-v2", "token-a") is True
+    assert (await plex_discover.get_watchlist("token-a"))[0]["rating_key"] == "rk-v2"
+    assert get_watchlist_calls() == 2
+
+    # 2. Idempotent add_to_watchlist (400 already) clears watchlist cache.
+    version[0] = 3
+    assert await plex_discover.add_to_watchlist("rk-v2", "token-a") is True
+    assert (await plex_discover.get_watchlist("token-a"))[0]["rating_key"] == "rk-v3"
+    assert get_watchlist_calls() == 3
+
+    # 3. Successful remove_from_watchlist clears watchlist cache.
+    version[0] = 4
+    assert await plex_discover.remove_from_watchlist("rk-v2", "token-a") is True
+    assert (await plex_discover.get_watchlist("token-a"))[0]["rating_key"] == "rk-v4"
+    assert get_watchlist_calls() == 4
+
+    # 4. Idempotent remove_from_watchlist (404) clears watchlist cache.
+    version[0] = 5
+    assert await plex_discover.remove_from_watchlist("rk-v2", "token-a") is True
+    assert (await plex_discover.get_watchlist("token-a"))[0]["rating_key"] == "rk-v5"
+    assert get_watchlist_calls() == 5
+
+    # 5. Non-idempotent failure does not clear the watchlist cache.
+    version[0] = 6
+    with pytest.raises(IntegrationError):
+        await plex_discover.remove_from_watchlist("rk-v2", "token-a")
+    assert (await plex_discover.get_watchlist("token-a"))[0]["rating_key"] == "rk-v5"
+    assert get_watchlist_calls() == 5
+
+    # Search cache remains intact across watchlist mutations.
+    await plex_discover.search("Dune", "token-a")
+    assert get_search_calls() == 1
+
+
+async def test_integration_error_is_not_cached_for_get_watchlist_or_search(monkeypatch):
+    watchlist_outcomes: list[httpx.Response] = [
+        httpx.Response(503, text="Upstream unavailable"),
+        _watchlist_response([{"type": "movie", "ratingKey": "rk-ok", "title": "Recovered"}]),
+    ]
+    search_outcomes: list[httpx.Response] = [
+        httpx.Response(503, text="Upstream unavailable"),
+        _search_response([{"type": "movie", "ratingKey": "sr-ok", "title": "Recovered"}]),
+    ]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "/library/sections/watchlist/all" in str(req.url):
+            return watchlist_outcomes.pop(0)
+        return search_outcomes.pop(0)
+
+    stub = _StubHttpClient(handler)
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    with pytest.raises(IntegrationError):
+        await plex_discover.get_watchlist("token-a")
+    recovered_wl = await plex_discover.get_watchlist("token-a")
+    assert recovered_wl[0]["rating_key"] == "rk-ok"
+
+    with pytest.raises(IntegrationError):
+        await plex_discover.search("Dune", "token-a")
+    recovered_sr = await plex_discover.search("Dune", "token-a")
+    assert recovered_sr[0]["rating_key"] == "sr-ok"
+
+
+async def test_public_cache_helpers_exposed_on_search_and_get_watchlist():
+    for method in (plex_discover.search, plex_discover.get_watchlist):
+        for attr in ("cache_clear", "cache_get", "cache_has", "cache_set"):
+            assert callable(getattr(method, attr, None)), f"Missing {attr} on {method.__name__}"
+
+    plex_discover.get_watchlist.cache_set([{"rating_key": "seeded"}], plex_discover, "token-seed", 50)
+    assert plex_discover.get_watchlist.cache_has(plex_discover, "token-seed", 50) is True
+    assert plex_discover.get_watchlist.cache_get(plex_discover, "token-seed", 50) == [
+        {"rating_key": "seeded"}
+    ]
+    plex_discover.get_watchlist.cache_clear()
+    assert plex_discover.get_watchlist.cache_has(plex_discover, "token-seed", 50) is False
+
+
+async def test_polling_and_multi_tool_workload_reduces_upstream_http_calls(monkeypatch):
+    """Regression check: 10s active polling + multi-tool turns coalesce to 1 GET per window."""
+    clock = [5000.0]
+    monkeypatch.setattr(base_module.time, "monotonic", lambda: clock[0])
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "PUT":
+            return httpx.Response(200, text="")
+        if "/library/search" in str(req.url):
+            return _search_response([{"type": "movie", "ratingKey": "rk-dune", "title": "Dune"}])
+        return _watchlist_response([{"type": "movie", "ratingKey": "rk-1", "title": "Severance"}])
+
+    stub = _StubHttpClient(handler)
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    # Simulate 3 active 10-second polls within the 30-second TTL_QUERY window.
+    logical_watchlist_calls = 0
+    for poll_index in range(3):
+        clock[0] = 5000.0 + poll_index * 10.0
+        await plex_discover.get_watchlist("token-poll")
+        logical_watchlist_calls += 1
+
+    # Simulate a multi-tool chat turn hitting get_watchlist 6 times and search 2 times.
+    for _ in range(6):
+        await plex_discover.get_watchlist("token-poll")
+        logical_watchlist_calls += 1
+
+    await plex_discover.search("Dune", "token-poll")
+    await plex_discover.search("  dune  ", "token-poll")
+
+    watchlist_gets = sum(
+        1 for c in stub.calls if c["method"] == "GET" and "/library/sections/watchlist/all" in c["url"]
+    )
+    search_gets = sum(
+        1 for c in stub.calls if c["method"] == "GET" and "/library/search" in c["url"]
+    )
+
+    assert logical_watchlist_calls == 9
+    assert watchlist_gets == 1, f"Expected 1 upstream watchlist GET for 9 reads, got {watchlist_gets}"
+    assert search_gets == 1, f"Expected 1 upstream search GET for 2 normalized reads, got {search_gets}"
+
+    # Watchlist mutation followed by immediate refresh must bypass stale cache.
+    await plex_discover.add_to_watchlist("rk-dune", "token-poll")
+    await plex_discover.get_watchlist("token-poll")
+    watchlist_gets_after_mutation = sum(
+        1 for c in stub.calls if c["method"] == "GET" and "/library/sections/watchlist/all" in c["url"]
+    )
+    assert watchlist_gets_after_mutation == 2
+
