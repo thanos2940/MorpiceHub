@@ -42,6 +42,23 @@ test("Custom widgets expose required ARIA roles and keyboard navigation", () => 
 
   const admin = readSrc("pages/Admin.tsx");
   assert.match(admin, /role="tablist"[\s\S]*?aria-label=/, "Admin switcher must use role=tablist with aria-label");
+  const tablistMatch = admin.match(/<div\s+role="tablist"[\s\S]*?<\/SidebarSlot>/);
+  assert.ok(tablistMatch, "Admin desktop sidebar must render a role=tablist container");
+  assert.match(
+    tablistMatch[0],
+    /sectionGroups\.map\(\(group\)\s*=>\s*\(\s*<div\b[^>]*\brole="none"[^>]*>/,
+    "Admin tablist section group wrapper must use role=none",
+  );
+  assert.match(
+    tablistMatch[0],
+    /<p\b[^>]*\baria-hidden="true"[^>]*>\s*\{group\.label\}\s*<\/p>/,
+    "Admin tablist visual group headings must set aria-hidden=true",
+  );
+  assert.match(
+    tablistMatch[0],
+    /<div\b[^>]*\brole="none"[^>]*>\s*\{group\.items\.map\(/,
+    "Admin tablist button list wrapper must use role=none",
+  );
   assert.match(admin, /role="tab"[\s\S]*?aria-selected=\{selected\}[\s\S]*?aria-controls=\{`admin-panel-\$\{key\}`\}/, "Admin tabs must expose role=tab, aria-selected, and aria-controls");
   assert.match(
     admin,

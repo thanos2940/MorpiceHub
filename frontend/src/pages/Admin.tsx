@@ -1123,11 +1123,14 @@ export default function AdminPage() {
               className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 pb-3 pt-3"
             >
               {sectionGroups.map((group) => (
-                <div key={group.id}>
-                  <p className="mb-1 px-3 text-caption2 font-semibold uppercase tracking-wider text-label-3">
+                <div key={group.id} role="none">
+                  <p
+                    aria-hidden="true"
+                    className="mb-1 px-3 text-caption2 font-semibold uppercase tracking-wider text-label-3"
+                  >
                     {group.label}
                   </p>
-                  <div className="space-y-0.5">
+                  <div role="none" className="space-y-0.5">
                     {group.items.map(({ key, label, count, degraded, tone }) => {
                       const selected = tab === key;
                       const index = tabIndexByKey.get(key) ?? 0;
