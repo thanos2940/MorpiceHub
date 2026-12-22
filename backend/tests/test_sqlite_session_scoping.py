@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import inspect
 import json
+import textwrap
 import time
 from datetime import timedelta
 from pathlib import Path
@@ -1322,9 +1324,37 @@ def _collect_dependant_calls(dependant) -> list:
     return calls
 
 
+def _async_handler_contains_await(fn) -> bool:
+    """Return True if an async endpoint function's AST contains an await expression."""
+    unwrapped = inspect.unwrap(fn)
+    source = textwrap.dedent(inspect.getsource(unwrapped))
+    tree = ast.parse(source)
+    return any(
+        isinstance(node, (ast.Await, ast.AsyncFor, ast.AsyncWith))
+        for node in ast.walk(tree)
+    )
+
+
+def _route_injects_get_session(route) -> bool:
+    """Return True if a FastAPI route injects get_session directly or transitively."""
+    fn = inspect.unwrap(route.endpoint)
+    sig = inspect.signature(fn)
+    for param in sig.parameters.values():
+        if getattr(param.default, "dependency", None) is get_session:
+            return True
+    return get_session in _collect_dependant_calls(route.dependant)
+
+
 def test_audited_async_routes_do_not_inject_get_session():
-    """Route-level guard: none of the eight migrated async routes may inject Depends(get_session)."""
-    expected_routes = {
+    """AST route guard: no async FastAPI route containing an await may inject Depends(get_session),
+    except explicitly documented manual-close routes (stream_chat and get_my_requests).
+    """
+    exempt_manual_close_routes: dict[tuple[str, str], str] = {
+        ("POST", "/api/chat/stream"): "stream_chat",
+        ("GET", "/api/requests/me"): "get_my_requests",
+    }
+    expected_migrated_routes = {
+        # Migrated in PR #237
         ("POST", "/api/chat/confirm"),
         ("POST", "/api/chat/escalate"),
         ("POST", "/api/chat/prepare-escalation"),
@@ -1333,30 +1363,49 @@ def test_audited_async_routes_do_not_inject_get_session():
         ("POST", "/api/requests/watchlist/remove"),
         ("POST", "/api/auth/claim"),
         ("POST", "/api/admin/shared-mutations/{audit_id}/revert"),
+        # Migrated in this change
+        ("POST", "/api/requests/create"),
+        ("POST", "/api/requests/leaving-soon/rescue"),
+        ("GET", "/api/chat/escalation-preview"),
+        ("PATCH", "/api/admin/escalations/{escalation_id}"),
+        ("POST", "/api/admin/integrations/{service}/reset-breaker"),
+        ("PATCH", "/api/admin/integrations/{service}"),
     }
 
-    found: dict[tuple[str, str], object] = {}
+    found_migrated: set[tuple[str, str]] = set()
+    seen_exempt: set[tuple[str, str]] = set()
+    violations: list[str] = []
+
     for full_path, route in _iter_registered_api_routes(app.routes):
-        for method in route.methods or ():
+        fn = inspect.unwrap(route.endpoint)
+        is_async = inspect.iscoroutinefunction(fn)
+        has_await = is_async and _async_handler_contains_await(fn)
+        injects_session = _route_injects_get_session(route)
+
+        for method in sorted(route.methods or ()):
             key = (method.upper(), full_path)
-            if key in expected_routes:
-                found[key] = route
+            if key in expected_migrated_routes:
+                found_migrated.add(key)
 
-    assert set(found.keys()) == expected_routes, (
-        f"Missing audited routes: {expected_routes - set(found.keys())}"
+            if not (is_async and has_await and injects_session):
+                continue
+
+            if exempt_manual_close_routes.get(key) == fn.__name__:
+                seen_exempt.add(key)
+            else:
+                violations.append(f"{key[0]} {key[1]} ({fn.__module__}.{fn.__name__})")
+
+    assert found_migrated == expected_migrated_routes, (
+        f"Missing expected migrated routes: {expected_migrated_routes - found_migrated}"
     )
-
-    for key, route in sorted(found.items()):
-        fn = route.endpoint
-        sig = inspect.signature(fn)
-        for param in sig.parameters.values():
-            assert getattr(param.default, "dependency", None) is not get_session, (
-                f"{key[0]} {key[1]} ({fn.__name__}) must not inject Depends(get_session)"
-            )
-        dep_calls = _collect_dependant_calls(route.dependant)
-        assert get_session not in dep_calls, (
-            f"{key[0]} {key[1]} ({fn.__name__}) transitively depends on get_session"
-        )
+    assert seen_exempt == set(exempt_manual_close_routes.keys()), (
+        "Exempt manual-close routes out of sync: "
+        f"expected={set(exempt_manual_close_routes.keys())}, seen={seen_exempt}"
+    )
+    assert not violations, (
+        "Async routes with await expressions must not inject Depends(get_session): "
+        + ", ".join(sorted(violations))
+    )
 
 
 @pytest.mark.asyncio
@@ -1982,5 +2031,399 @@ async def test_twenty_concurrent_requests_to_migrated_routes_do_not_exhaust_sqli
     assert all(r.status_code == 200 for r in wl_responses)
     assert wl_checkedout == [0] * concurrency
     assert wl_elapsed < 2.5, f"20 concurrent /api/requests/watchlist/remove took {wl_elapsed:.2f}s"
+    assert app_engine.pool.checkedout() == 0
+
+
+@pytest.mark.asyncio
+async def test_refactored_requests_and_chat_routes_hold_zero_pool_connections(
+    viewer, db, monkeypatch
+):
+    """POST /api/requests/create, POST /api/requests/leaving-soon/rescue, and
+    GET /api/chat/escalation-preview must hold 0 QueuePool connections during awaits.
+    """
+    from app.integrations.maintainerr import maintainerr
+    from app.integrations.plex_discover import plex_discover
+    from app.models import RequestAudit, SharedMutationAudit
+    from app.routers import requests as requests_router
+    from app.security import encrypt_token
+
+    viewer.plex_token_encrypted = encrypt_token("refactored-plex-tok")
+    viewer.pulsarr_user_id = "p-ref-42"
+    viewer.tautulli_user_id = "taut-ref-42"
+    db.add(viewer)
+    db.commit()
+    viewer_id = viewer.id
+    db.close()
+    assert app_engine.pool.checkedout() == 0
+
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.local")
+    monkeypatch.setattr(pulsarr, "api_key", "secret")
+    monkeypatch.setattr(maintainerr, "base_url", "http://maintainerr.local")
+    monkeypatch.setattr(plex, "base_url", "http://plex.local")
+    monkeypatch.setattr(plex, "token", "plex-server-tok")
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli.local")
+    monkeypatch.setattr(tautulli, "api_key", "secret")
+
+    checkedout: dict[str, int] = {}
+
+    async def fake_add_to_watchlist(rating_key: str, user_token: str):
+        await asyncio.sleep(0.01)
+        checkedout["plex_discover_add"] = app_engine.pool.checkedout()
+
+    async def fake_is_complete(**kwargs) -> bool:
+        await asyncio.sleep(0.01)
+        checkedout["availability_check"] = app_engine.pool.checkedout()
+        return False
+
+    async def fake_limit_summary(pid: str):
+        await asyncio.sleep(0.01)
+        checkedout["pulsarr_quota"] = app_engine.pool.checkedout()
+        return {"movies": {"remaining": 4, "limit": 10}}
+
+    async def fake_rescue_item(media_server_id: str, collection_id: int):
+        await asyncio.sleep(0.01)
+        checkedout["maintainerr_rescue"] = app_engine.pool.checkedout()
+        return {"rescued": True, "media_server_id": media_server_id}
+
+    async def fake_get_metadata(rating_key: str):
+        await asyncio.sleep(0.01)
+        checkedout["plex_metadata"] = app_engine.pool.checkedout()
+        return {"title": "Blade Runner 2049", "media_type": "movie"}
+
+    async def fake_user_sessions(user_id: str):
+        await asyncio.sleep(0.01)
+        checkedout["tautulli_sessions"] = app_engine.pool.checkedout()
+        return []
+
+    async def fake_server_load():
+        await asyncio.sleep(0.01)
+        checkedout["tautulli_load"] = app_engine.pool.checkedout()
+        return {"stream_count": 1, "total_bandwidth_kbps": 8000}
+
+    monkeypatch.setattr(plex_discover, "add_to_watchlist", fake_add_to_watchlist)
+    monkeypatch.setattr(requests_router, "is_media_complete_on_server", fake_is_complete)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", fake_limit_summary)
+    monkeypatch.setattr(maintainerr, "rescue_item", fake_rescue_item)
+    monkeypatch.setattr(plex, "get_metadata", fake_get_metadata)
+    monkeypatch.setattr(tautulli, "get_user_sessions", fake_user_sessions)
+    monkeypatch.setattr(tautulli, "get_server_load", fake_server_load)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://testserver",
+        cookies={COOKIE_NAME: issue_session(viewer_id)},
+    ) as client:
+        # 1. POST /api/requests/create
+        r_create = await client.post(
+            "/api/requests/create",
+            json={
+                "rating_key": "rk-create-1",
+                "title": "Dune: Part Two",
+                "media_type": "movie",
+                "year": 2024,
+            },
+        )
+        assert r_create.status_code == 200, r_create.text
+        create_body = r_create.json()
+        assert create_body["ok"] is True
+        assert create_body["request_id"] is not None
+        assert create_body["request"]["title"] == "Dune: Part Two"
+        assert app_engine.pool.checkedout() == 0
+
+        # 2. POST /api/requests/leaving-soon/rescue
+        r_rescue = await client.post(
+            "/api/requests/leaving-soon/rescue",
+            json={"media_server_id": "55123", "collection_id": 7},
+        )
+        assert r_rescue.status_code == 200, r_rescue.text
+        rescue_body = r_rescue.json()
+        assert rescue_body["ok"] is True
+        assert rescue_body["rescued"] is True
+        assert app_engine.pool.checkedout() == 0
+
+        # 3. GET /api/chat/escalation-preview
+        r_preview = await client.get("/api/chat/escalation-preview")
+        assert r_preview.status_code == 200, r_preview.text
+        preview_body = r_preview.json()
+        assert set(preview_body.keys()) == {"severity", "session_count", "active_stream"}
+        assert preview_body["session_count"] == 0
+        assert app_engine.pool.checkedout() == 0
+
+    assert checkedout == {
+        "plex_discover_add": 0,
+        "availability_check": 0,
+        "pulsarr_quota": 0,
+        "maintainerr_rescue": 0,
+        "plex_metadata": 0,
+        "tautulli_sessions": 0,
+        "tautulli_load": 0,
+    }
+
+    with open_session() as s:
+        audit = s.exec(
+            select(RequestAudit).where(RequestAudit.external_id == "rk-create-1")
+        ).first()
+        assert audit is not None and audit.result == "submitted"
+        rescue_audit = s.exec(
+            select(SharedMutationAudit).where(
+                SharedMutationAudit.kind == "maintainerr_rescue"
+            )
+        ).first()
+        assert rescue_audit is not None
+        assert rescue_audit.title == "Blade Runner 2049"
+        assert rescue_audit.media_type == "movie"
+
+
+@pytest.mark.asyncio
+async def test_refactored_admin_routes_hold_zero_pool_connections(
+    owner, viewer, db, monkeypatch
+):
+    """PATCH /api/admin/escalations/{id}, POST /api/admin/integrations/{service}/reset-breaker,
+    and PATCH /api/admin/integrations/{service} must hold 0 QueuePool connections during awaits.
+    """
+    from app.integrations import base as integration_base
+    from app.integrations.arr import radarr
+    from app.models import IntegrationStateEntry, SharedMutationAudit
+
+    esc = Escalation(
+        user_id=viewer.id or 0,
+        summary="Buffering on 4K stream",
+        context_json="{}",
+    )
+    db.add(esc)
+    db.commit()
+    db.refresh(esc)
+    owner_id = owner.id
+    esc_id = esc.id
+    db.close()
+    assert app_engine.pool.checkedout() == 0
+
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.local")
+    monkeypatch.setattr(radarr, "api_key", "secret")
+    monkeypatch.setattr(integration_base, "_maintenance_flags", {})
+    monkeypatch.setattr(integration_base, "_maintenance_loaded", False)
+
+    # Trip radarr breaker so reset-breaker records a real prior state transition
+    for _ in range(radarr.breaker.threshold):
+        radarr.breaker.record_failure()
+    assert radarr.breaker.state == "open"
+
+    checkedout: dict[str, int] = {}
+    audit_committed_before_probe: dict[str, bool] = {}
+
+    async def fake_notify_escalation(user_id, status_val, escalation_id, reply=None):
+        await asyncio.sleep(0.01)
+        checkedout["web_push"] = app_engine.pool.checkedout()
+        return 1
+
+    probe_call_index = 0
+
+    async def fake_radarr_probe():
+        nonlocal probe_call_index
+        probe_call_index += 1
+        await asyncio.sleep(0.01)
+        if probe_call_index == 1:
+            checkedout["probe_reset_breaker"] = app_engine.pool.checkedout()
+            with open_session() as check_s:
+                row = check_s.exec(
+                    select(SharedMutationAudit).where(
+                        SharedMutationAudit.kind == "integration_breaker_reset"
+                    )
+                ).first()
+                audit_committed_before_probe["reset_breaker"] = row is not None
+        else:
+            checkedout["probe_update_integration"] = app_engine.pool.checkedout()
+            with open_session() as check_s:
+                row = check_s.exec(
+                    select(SharedMutationAudit).where(
+                        SharedMutationAudit.kind == "integration_maintenance"
+                    )
+                ).first()
+                state = check_s.get(IntegrationStateEntry, "radarr")
+                audit_committed_before_probe["update_integration"] = (
+                    row is not None and state is not None and state.maintenance is True
+                )
+        return {"ok": True, "configured": True, "latency_ms": 12}
+
+    monkeypatch.setattr(push_module, "notify_escalation", fake_notify_escalation)
+    monkeypatch.setattr(radarr, "probe", fake_radarr_probe)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://testserver",
+        cookies={COOKIE_NAME: issue_session(owner_id)},
+    ) as client:
+        # 1. PATCH /api/admin/escalations/{escalation_id}
+        r_esc = await client.patch(
+            f"/api/admin/escalations/{esc_id}",
+            json={"status": "resolved", "reply": "Fixed the transcoder"},
+        )
+        assert r_esc.status_code == 200, r_esc.text
+        esc_body = r_esc.json()
+        assert esc_body["status"] == "updated"
+        assert esc_body["admin_reply"] == "Fixed the transcoder"
+        assert esc_body["replied_at"] is not None
+        assert app_engine.pool.checkedout() == 0
+
+        # 2. POST /api/admin/integrations/{service}/reset-breaker
+        r_reset = await client.post("/api/admin/integrations/radarr/reset-breaker")
+        assert r_reset.status_code == 200, r_reset.text
+        reset_body = r_reset.json()
+        assert reset_body["ok"] is True
+        assert reset_body["service"] == "radarr"
+        assert reset_body["previous_state"] == "open"
+        assert reset_body["status"]["ok"] is True
+        assert app_engine.pool.checkedout() == 0
+
+        # 3. PATCH /api/admin/integrations/{service}
+        r_maint = await client.patch(
+            "/api/admin/integrations/radarr",
+            json={"maintenance": True},
+        )
+        assert r_maint.status_code == 200, r_maint.text
+        maint_body = r_maint.json()
+        assert maint_body["ok"] is True
+        assert maint_body["service"] == "radarr"
+        assert maint_body["maintenance"] is True
+        assert maint_body["status"]["ok"] is True
+        assert app_engine.pool.checkedout() == 0
+
+    assert checkedout == {
+        "web_push": 0,
+        "probe_reset_breaker": 0,
+        "probe_update_integration": 0,
+    }
+    assert audit_committed_before_probe == {
+        "reset_breaker": True,
+        "update_integration": True,
+    }
+
+    with open_session() as s:
+        updated_esc = s.get(Escalation, esc_id)
+        assert updated_esc is not None
+        assert updated_esc.admin_reply == "Fixed the transcoder"
+
+
+@pytest.mark.asyncio
+async def test_twenty_concurrent_requests_to_refactored_routes_do_not_exhaust_sqlite_pool(
+    viewer, db, monkeypatch
+):
+    """20 simultaneous requests to newly refactored routes awaiting slow upstreams
+    must hold 0 QueuePool connections during awaits and never exhaust the 15-slot pool.
+    """
+    from app.integrations.plex_discover import plex_discover
+    from app.routers import requests as requests_router
+    from app.security import encrypt_token
+
+    viewer.plex_token_encrypted = encrypt_token("conc-ref-plex-tok")
+    viewer.pulsarr_user_id = "p-conc-ref-1"
+    viewer.tautulli_user_id = "taut-conc-ref-1"
+    db.add(viewer)
+    db.commit()
+    viewer_id = viewer.id
+    db.close()
+    assert app_engine.pool.checkedout() == 0
+
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.local")
+    monkeypatch.setattr(pulsarr, "api_key", "secret")
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli.local")
+    monkeypatch.setattr(tautulli, "api_key", "secret")
+
+    concurrency = 20
+
+    # 1. 20 concurrent POST /api/requests/create
+    create_entered = 0
+    create_all_entered = asyncio.Event()
+    create_checkedout: list[int] = []
+
+    async def slow_add_watchlist(rk: str, tok: str):
+        nonlocal create_entered
+        create_entered += 1
+        if create_entered == concurrency:
+            create_all_entered.set()
+        await asyncio.wait_for(create_all_entered.wait(), timeout=3.0)
+        create_checkedout.append(app_engine.pool.checkedout())
+        await asyncio.sleep(0.3)
+
+    async def fast_not_complete(**kwargs) -> bool:
+        return False
+
+    async def fast_quota(pid: str):
+        return {"movies": {"remaining": 5, "limit": 10}}
+
+    monkeypatch.setattr(plex_discover, "add_to_watchlist", slow_add_watchlist)
+    monkeypatch.setattr(requests_router, "is_media_complete_on_server", fast_not_complete)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", fast_quota)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://testserver",
+        cookies={COOKIE_NAME: issue_session(viewer_id)},
+    ) as client:
+        t0 = time.perf_counter()
+        create_responses = await asyncio.gather(
+            *(
+                client.post(
+                    "/api/requests/create",
+                    json={
+                        "rating_key": f"rk-conc-create-{i}",
+                        "title": f"Concurrent Movie {i}",
+                        "media_type": "movie",
+                    },
+                )
+                for i in range(concurrency)
+            )
+        )
+        create_elapsed = time.perf_counter() - t0
+
+    assert len(create_responses) == concurrency
+    assert all(r.status_code == 200 for r in create_responses)
+    assert create_checkedout == [0] * concurrency
+    assert create_elapsed < 2.5, (
+        f"20 concurrent /api/requests/create took {create_elapsed:.2f}s"
+    )
+    assert app_engine.pool.checkedout() == 0
+
+    # 2. 20 concurrent GET /api/chat/escalation-preview
+    prev_entered = 0
+    prev_all_entered = asyncio.Event()
+    prev_checkedout: list[int] = []
+
+    async def fast_user_sessions(uid: str):
+        return []
+
+    async def slow_server_load():
+        nonlocal prev_entered
+        prev_entered += 1
+        if prev_entered == concurrency:
+            prev_all_entered.set()
+        await asyncio.wait_for(prev_all_entered.wait(), timeout=3.0)
+        prev_checkedout.append(app_engine.pool.checkedout())
+        await asyncio.sleep(0.3)
+        return {"stream_count": 0, "total_bandwidth_kbps": 0}
+
+    monkeypatch.setattr(tautulli, "get_user_sessions", fast_user_sessions)
+    monkeypatch.setattr(tautulli, "get_server_load", slow_server_load)
+
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://testserver",
+        cookies={COOKIE_NAME: issue_session(viewer_id)},
+    ) as client:
+        t1 = time.perf_counter()
+        prev_responses = await asyncio.gather(
+            *(client.get("/api/chat/escalation-preview") for _ in range(concurrency))
+        )
+        prev_elapsed = time.perf_counter() - t1
+
+    assert len(prev_responses) == concurrency
+    assert all(r.status_code == 200 for r in prev_responses)
+    assert prev_checkedout == [0] * concurrency
+    assert prev_elapsed < 2.5, (
+        f"20 concurrent /api/chat/escalation-preview took {prev_elapsed:.2f}s"
+    )
     assert app_engine.pool.checkedout() == 0
 

@@ -12,7 +12,7 @@ from sqlmodel import Session, col, desc, select
 
 from app import updater
 from app.auth.deps import require_admin
-from app.db import get_session
+from app.db import get_session, open_session
 from app.errors import StructuredHTTPException, map_integration_error
 from app.integrations import onboarding
 from app.integrations.base import (
@@ -151,11 +151,10 @@ async def update_escalation(
     escalation_id: int,
     payload: EscalationUpdate,
     _: User = Depends(require_admin),
-    session: Session = Depends(get_session),
 ) -> dict:
     try:
         res = await admin_ops.reply_to_escalation(
-            session,
+            None,
             escalation_id,
             status=payload.status,
             reply=payload.reply,
@@ -401,7 +400,6 @@ async def admin_test_integration(
 async def admin_reset_integration_breaker(
     service: str,
     admin: User = Depends(require_admin),
-    session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """Reset a tripped circuit breaker for one integration, audit the action, and refresh status."""
     key = service.strip().lower()
@@ -429,8 +427,9 @@ async def admin_reset_integration_breaker(
                 }
             ),
         )
-        session.add(audit)
-        session.commit()
+        with open_session() as session:
+            session.add(audit)
+            session.commit()
 
     fresh_status = await probe_single_integration(key)
     return {
@@ -446,7 +445,6 @@ async def admin_update_integration(
     service: str,
     payload: IntegrationMaintenanceUpdate,
     admin: User = Depends(require_admin),
-    session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """Toggle persisted maintenance mode for one integration and record an audit entry."""
     key = service.strip().lower()
@@ -465,28 +463,29 @@ async def admin_update_integration(
             detail=f"Integration is not configured: {key}",
         )
 
-    previous = set_service_maintenance(
-        key,
-        payload.maintenance,
-        user_id=admin.id,
-        session=session,
-    )
-
-    if admin.id is not None:
-        audit = SharedMutationAudit(
+    with open_session() as session:
+        previous = set_service_maintenance(
+            key,
+            payload.maintenance,
             user_id=admin.id,
-            kind="integration_maintenance",
-            title=f"{key} maintenance {'enabled' if payload.maintenance else 'disabled'}",
-            detail_json=json.dumps(
-                {
-                    "service": key,
-                    "maintenance": bool(payload.maintenance),
-                    "previous": previous,
-                }
-            ),
+            session=session,
         )
-        session.add(audit)
-        session.commit()
+
+        if admin.id is not None:
+            audit = SharedMutationAudit(
+                user_id=admin.id,
+                kind="integration_maintenance",
+                title=f"{key} maintenance {'enabled' if payload.maintenance else 'disabled'}",
+                detail_json=json.dumps(
+                    {
+                        "service": key,
+                        "maintenance": bool(payload.maintenance),
+                        "previous": previous,
+                    }
+                ),
+            )
+            session.add(audit)
+            session.commit()
 
     # Clear cached client responses where relevant and refresh diagnostic cache.
     if not payload.maintenance:

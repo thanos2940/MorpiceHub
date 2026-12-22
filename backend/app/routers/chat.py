@@ -603,10 +603,9 @@ def _resolve_escalation_summary(
 @router.get("/escalation-preview")
 async def escalation_preview(
     user: User = Depends(get_current_user),
-    session: Session = Depends(get_session),
 ) -> dict:
     """Return read-only live playback diagnostics for the report modal without DB writes."""
-    ctx = ToolContext(user=user, session=session, conversation_id=None)
+    ctx = ToolContext(user=user, session=None, conversation_id=None)
     result = await prepare_contact_owner(ctx, "")
     public_payload = _public_confirmation(result["confirmation"])
     return {
