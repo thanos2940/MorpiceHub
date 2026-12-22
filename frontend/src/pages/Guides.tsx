@@ -38,7 +38,7 @@ import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { BrandMark, useReportIssue } from "../components/Layout";
 import { BarButton, NavBar } from "../components/NavBar";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
-import { Toast, type ToastData } from "../components/Toast";
+import type { ToastData } from "../components/Toast";
 import {
   getGuideIndexById,
   guidesIndex,
@@ -60,6 +60,9 @@ import { scrollElementIntoView } from "../utils/scroll";
 // and warm them when the user picks an issue.
 const DeviceFrame = lazy(() => import("../components/DeviceFrame"));
 const warmDeviceFrame = () => void import("../components/DeviceFrame");
+const Toast = lazy(() =>
+  import("../components/Toast").then((m) => ({ default: m.Toast })),
+);
 
 const CATEGORY_TILE: Record<GuideIndexItem["category"], string> = {
   playback: "tile-amber",
@@ -563,6 +566,10 @@ function InteractiveGuideViewer({
   const { openReportIssue } = useReportIssue();
   const [copied, setCopied] = useState(false);
   const [toast, setToast] = useState<ToastData | null>(null);
+  const [hasShownToast, setHasShownToast] = useState(false);
+  useEffect(() => {
+    if (toast) setHasShownToast(true);
+  }, [toast]);
   const copyTimerRef = useRef<number | null>(null);
   const viewerRef = useRef<HTMLDivElement>(null);
   const platformButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -731,7 +738,11 @@ function InteractiveGuideViewer({
 
   return (
     <div ref={viewerRef} className={`${pageClass} animate-push-in`}>
-      <Toast toast={toast} onClose={() => setToast(null)} />
+      {(hasShownToast || toast !== null) && (
+        <Suspense fallback={null}>
+          <Toast toast={toast} onClose={() => setToast(null)} />
+        </Suspense>
+      )}
       <NavBar
         title={guide.title[lang]}
         large

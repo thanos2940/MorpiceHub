@@ -1,5 +1,7 @@
 import {
+  Suspense,
   forwardRef,
+  lazy,
   memo,
   useCallback,
   useEffect,
@@ -48,7 +50,6 @@ import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { useReportIssue } from "../components/Layout";
 import { BarButton, NavBar } from "../components/NavBar";
-import { NotifyPrompt } from "../components/Notifications";
 import { Poster } from "../components/Poster";
 import {
   RequestCardSkeleton,
@@ -58,8 +59,20 @@ import {
 import { PullToRefresh } from "../components/PullToRefresh";
 import { isTouchDevice } from "../utils/platform";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
-import { ConfirmSheet, Sheet } from "../components/Sheet";
-import { Toast, type ToastData, type ToastDiagnostic } from "../components/Toast";
+import type { ToastData, ToastDiagnostic } from "../components/Toast";
+
+const NotifyPrompt = lazy(() =>
+  import("../components/Notifications").then((m) => ({ default: m.NotifyPrompt })),
+);
+const ConfirmSheet = lazy(() =>
+  import("../components/Sheet").then((m) => ({ default: m.ConfirmSheet })),
+);
+const Sheet = lazy(() =>
+  import("../components/Sheet").then((m) => ({ default: m.Sheet })),
+);
+const Toast = lazy(() =>
+  import("../components/Toast").then((m) => ({ default: m.Toast })),
+);
 import { usePolling } from "../hooks/usePolling";
 import { useTabReselect } from "../hooks/useTabReselect";
 import { useTransitionFocus } from "../hooks/useTransitionFocus";
@@ -292,11 +305,21 @@ export default function SubtitlesPage() {
   const [redo, setRedo] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [toast, setToast] = useState<ToastData | null>(null);
+  const [hasShownToast, setHasShownToast] = useState(false);
   const [recentItems, setRecentItems] = useState<SubtitleCandidate[]>(
     () => peekApiCache<{ items: SubtitleCandidate[] }>("/subtitles/recent")?.items ?? [],
   );
 
   const [cancelTarget, setCancelTarget] = useState<SubtitleRequestItem | null>(null);
+  const [hasOpenedCancel, setHasOpenedCancel] = useState(false);
+
+  useEffect(() => {
+    if (toast) setHasShownToast(true);
+  }, [toast]);
+
+  useEffect(() => {
+    if (cancelTarget !== null) setHasOpenedCancel(true);
+  }, [cancelTarget]);
   const [cancelling, setCancelling] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
   const { openReportIssue } = useReportIssue();
@@ -1341,7 +1364,11 @@ export default function SubtitlesPage() {
         ) : (
           <section>
             <h2 className="section-title">{t("subtitles.myRequests")}</h2>
-          <NotifyPrompt variant="subtitles" show={hasActive} />
+          {hasActive && (
+            <Suspense fallback={null}>
+              <NotifyPrompt variant="subtitles" show />
+            </Suspense>
+          )}
 
           {mine !== null && mineError && (
             <InlineErrorBanner
@@ -1494,27 +1521,35 @@ export default function SubtitlesPage() {
         </div>
       )}
 
-      <ConfirmSheet
-        open={cancelTarget !== null}
-        onClose={() => {
-          if (!cancelling) {
-            setCancelTarget(null);
-            setCancelError(null);
-          }
-        }}
-        title={t("subtitles.cancelTitle")}
-        message={
-          cancelTarget ? t("subtitles.cancelBody", { title: cancelTarget.title }) : undefined
-        }
-        confirmLabel={t("subtitles.cancelConfirm")}
-        cancelLabel={t("subtitles.cancelKeep")}
-        onConfirm={() => void confirmCancel()}
-        busy={cancelling}
-        destructive
-        error={cancelError}
-      />
+      {(hasOpenedCancel || cancelTarget !== null) && (
+        <Suspense fallback={null}>
+          <ConfirmSheet
+            open={cancelTarget !== null}
+            onClose={() => {
+              if (!cancelling) {
+                setCancelTarget(null);
+                setCancelError(null);
+              }
+            }}
+            title={t("subtitles.cancelTitle")}
+            message={
+              cancelTarget ? t("subtitles.cancelBody", { title: cancelTarget.title }) : undefined
+            }
+            confirmLabel={t("subtitles.cancelConfirm")}
+            cancelLabel={t("subtitles.cancelKeep")}
+            onConfirm={() => void confirmCancel()}
+            busy={cancelling}
+            destructive
+            error={cancelError}
+          />
+        </Suspense>
+      )}
 
-      <Toast toast={toast} showDiagnostics={isAdmin} onClose={() => setToast(null)} />
+      {(hasShownToast || toast !== null) && (
+        <Suspense fallback={null}>
+          <Toast toast={toast} showDiagnostics={isAdmin} onClose={() => setToast(null)} />
+        </Suspense>
+      )}
     </div>
   );
 }
@@ -1834,6 +1869,10 @@ const RequestCard = memo(function RequestCard({
   const { t } = useTranslation();
   const [episodesExpanded, setEpisodesExpanded] = useState(false);
   const [actionsOpen, setActionsOpen] = useState(false);
+  const [hasOpenedActions, setHasOpenedActions] = useState(false);
+  useEffect(() => {
+    if (actionsOpen) setHasOpenedActions(true);
+  }, [actionsOpen]);
   const working = ACTIVE_STATUSES.has(request.status);
   const percent =
     request.progress != null
@@ -2087,59 +2126,63 @@ const RequestCard = memo(function RequestCard({
                 <MoreHorizontalIcon className="h-4 w-4 shrink-0" />
                 <span>{t("common.moreActions")}</span>
               </button>
-              <Sheet
-                open={actionsOpen}
-                onClose={() => setActionsOpen(false)}
-                title={t("common.actionsSheetTitle", { title: request.title })}
-              >
-                <div className="flex flex-col gap-2.5 pt-1">
-                  {isFailure && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActionsOpen(false);
-                        onAskAi(request);
-                      }}
-                      className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
-                    >
-                      <ChatIcon className="h-4 w-4 shrink-0 text-label-2" />
-                      <span>{t("subtitles.askAi")}</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActionsOpen(false);
-                      onDiscord(request);
-                    }}
-                    className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
+              {(hasOpenedActions || actionsOpen) && (
+                <Suspense fallback={null}>
+                  <Sheet
+                    open={actionsOpen}
+                    onClose={() => setActionsOpen(false)}
+                    title={t("common.actionsSheetTitle", { title: request.title })}
                   >
-                    {discordConfigured ? (
-                      <DiscordIcon className="h-4 w-4 shrink-0 text-label-2" />
-                    ) : (
-                      <SendIcon className="h-4 w-4 shrink-0 text-label-2" />
-                    )}
-                    <span>
-                      {discordConfigured
-                        ? t("subtitles.messageDiscord")
-                        : t("subtitles.messageOwner", { owner })}
-                    </span>
-                  </button>
-                  {canCancel && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActionsOpen(false);
-                        onCancel(request);
-                      }}
-                      className="btn btn-destructive btn-wrap w-full justify-start gap-3 px-4 text-left"
-                    >
-                      <XIcon className="h-4 w-4 shrink-0" />
-                      <span>{t("subtitles.cancelRequest")}</span>
-                    </button>
-                  )}
-                </div>
-              </Sheet>
+                    <div className="flex flex-col gap-2.5 pt-1">
+                      {isFailure && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActionsOpen(false);
+                            onAskAi(request);
+                          }}
+                          className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
+                        >
+                          <ChatIcon className="h-4 w-4 shrink-0 text-label-2" />
+                          <span>{t("subtitles.askAi")}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActionsOpen(false);
+                          onDiscord(request);
+                        }}
+                        className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
+                      >
+                        {discordConfigured ? (
+                          <DiscordIcon className="h-4 w-4 shrink-0 text-label-2" />
+                        ) : (
+                          <SendIcon className="h-4 w-4 shrink-0 text-label-2" />
+                        )}
+                        <span>
+                          {discordConfigured
+                            ? t("subtitles.messageDiscord")
+                            : t("subtitles.messageOwner", { owner })}
+                        </span>
+                      </button>
+                      {canCancel && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActionsOpen(false);
+                            onCancel(request);
+                          }}
+                          className="btn btn-destructive btn-wrap w-full justify-start gap-3 px-4 text-left"
+                        >
+                          <XIcon className="h-4 w-4 shrink-0" />
+                          <span>{t("subtitles.cancelRequest")}</span>
+                        </button>
+                      )}
+                    </div>
+                  </Sheet>
+                </Suspense>
+              )}
             </>
           ) : canCancel ? (
             <button

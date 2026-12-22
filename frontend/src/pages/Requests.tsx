@@ -1,5 +1,7 @@
 import {
+  Suspense,
   forwardRef,
+  lazy,
   memo,
   useCallback,
   useEffect,
@@ -62,14 +64,25 @@ import { useReportIssue } from "../components/Layout";
 import { AnimatedProgress } from "../components/Motion";
 import { BarButton, NavBar } from "../components/NavBar";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
-import { NotifyPrompt } from "../components/Notifications";
 import { Poster } from "../components/Poster";
 import { PullToRefresh } from "../components/PullToRefresh";
 import { isTouchDevice } from "../utils/platform";
 import { RequestCardSkeleton, SearchRowsSkeleton } from "../components/Skeleton";
-import { ConfirmSheet, Sheet } from "../components/Sheet";
 import { ContactOwnerActions, StuckBadge, StuckBanner, StuckReasonBlock } from "../components/StuckNotice";
-import { Toast, type ToastData, type ToastDiagnostic } from "../components/Toast";
+import type { ToastData, ToastDiagnostic } from "../components/Toast";
+
+const NotifyPrompt = lazy(() =>
+  import("../components/Notifications").then((m) => ({ default: m.NotifyPrompt })),
+);
+const ConfirmSheet = lazy(() =>
+  import("../components/Sheet").then((m) => ({ default: m.ConfirmSheet })),
+);
+const Sheet = lazy(() =>
+  import("../components/Sheet").then((m) => ({ default: m.Sheet })),
+);
+const Toast = lazy(() =>
+  import("../components/Toast").then((m) => ({ default: m.Toast })),
+);
 
 const POLL_INTERVAL = 10_000;
 const IDLE_POLL_INTERVAL = 45_000;
@@ -877,8 +890,12 @@ export default function RequestsPage() {
   const [kickstartCooldownKeys, setKickstartCooldownKeys] = useState<Record<string, boolean>>({});
   const [postKickstartFastPoll, setPostKickstartFastPoll] = useState(false);
   const [toast, setToast] = useState<ToastData | null>(null);
+  const [hasShownToast, setHasShownToast] = useState(false);
   const toastRef = useRef<ToastData | null>(toast);
   toastRef.current = toast;
+  useEffect(() => {
+    if (toast) setHasShownToast(true);
+  }, [toast]);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -925,6 +942,10 @@ export default function RequestsPage() {
 
   // Cancel dialog state
   const [itemToCancel, setItemToCancel] = useState<UserRequestItem | null>(null);
+  const [hasOpenedCancel, setHasOpenedCancel] = useState(false);
+  useEffect(() => {
+    if (itemToCancel !== null) setHasOpenedCancel(true);
+  }, [itemToCancel]);
   const [cancelling, setCancelling] = useState(false);
   // Kept separate from toast: cancel error lives inside the cancel modal
   const [cancelError, setCancelError] = useState<string | null>(null);
@@ -2141,10 +2162,11 @@ export default function RequestsPage() {
                       )}
                       {/* After the stuck warning: that one needs acting on, this
                           one is only an offer. */}
-                      <NotifyPrompt
-                        variant="requests"
-                        show={requests.some((r) => ["downloading", "importing", "queued", "stuck"].includes(r.status))}
-                      />
+                      {requests.some((r) => ["downloading", "importing", "queued", "stuck"].includes(r.status)) && (
+                        <Suspense fallback={null}>
+                          <NotifyPrompt variant="requests" show />
+                        </Suspense>
+                      )}
                       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                         {filteredRequests.map((item) => {
                           const rk = resolveRatingKey(item);
@@ -2308,30 +2330,38 @@ export default function RequestsPage() {
         </div>
       </div>
 
-      <ConfirmSheet
-        open={itemToCancel !== null}
-        onClose={() => {
-          setItemToCancel(null);
-          setCancelError(null);
-        }}
-        title={t("requests.cancelConfirmTitle")}
-        message={
-          itemToCancel ? t("requests.cancelConfirmBlurb", { title: itemToCancel.title }) : undefined
-        }
-        confirmLabel={t("requests.confirmCancel")}
-        cancelLabel={t("requests.keepRequest")}
-        busy={cancelling}
-        error={cancelError}
-        onConfirm={() => void handleConfirmCancel()}
-      />
+      {(hasOpenedCancel || itemToCancel !== null) && (
+        <Suspense fallback={null}>
+          <ConfirmSheet
+            open={itemToCancel !== null}
+            onClose={() => {
+              setItemToCancel(null);
+              setCancelError(null);
+            }}
+            title={t("requests.cancelConfirmTitle")}
+            message={
+              itemToCancel ? t("requests.cancelConfirmBlurb", { title: itemToCancel.title }) : undefined
+            }
+            confirmLabel={t("requests.confirmCancel")}
+            cancelLabel={t("requests.keepRequest")}
+            busy={cancelling}
+            error={cancelError}
+            onConfirm={() => void handleConfirmCancel()}
+          />
+        </Suspense>
+      )}
 
       {/* Floating Viewport-Sticky Toast Notification */}
-      <Toast
-        toast={toast}
-        showDiagnostics={isAdmin}
-        onClose={handleToastClose}
-        onPauseChange={setWatchlistToastPaused}
-      />
+      {(hasShownToast || toast !== null) && (
+        <Suspense fallback={null}>
+          <Toast
+            toast={toast}
+            showDiagnostics={isAdmin}
+            onClose={handleToastClose}
+            onPauseChange={setWatchlistToastPaused}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }
@@ -2598,6 +2628,10 @@ export const RequestCard = memo(function RequestCard({
     discord_configured: discordConfigured,
   } = useAppConfig();
   const [actionsOpen, setActionsOpen] = useState(false);
+  const [hasOpenedActions, setHasOpenedActions] = useState(false);
+  useEffect(() => {
+    if (actionsOpen) setHasOpenedActions(true);
+  }, [actionsOpen]);
   const isDownloading = item.status === "downloading";
   const isImporting = item.status === "importing";
   const isIdle = isIdleDownload(item);
@@ -2869,83 +2903,85 @@ export const RequestCard = memo(function RequestCard({
               )}
             </div>
           )}
-          {hasStuckOverflow && (
-            <Sheet
-              open={actionsOpen}
-              onClose={() => setActionsOpen(false)}
-              title={t("common.actionsSheetTitle", { title: item.title })}
-            >
-              <div className="flex flex-col gap-2.5 pt-1">
-                {showPlexLink && (
-                  <a
-                    href={item.plex_url!}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={() => setActionsOpen(false)}
-                    className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
-                  >
-                    <PlayIcon className="h-4 w-4 shrink-0 fill-current text-label-2" />
-                    <span className="flex-1">{t("requests.watchOnPlex")}</span>
-                    <ExternalLinkIcon className="h-4 w-4 shrink-0 text-label-3" />
-                  </a>
-                )}
-                {showSubtitlesAction && (
-                  <Link
-                    to={subtitlesDeepLink}
-                    onClick={() => setActionsOpen(false)}
-                    className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
-                  >
-                    <SubtitlesIcon className="h-4 w-4 shrink-0 text-label-2" />
-                    <span>
-                      {subBadge != null ? t("requests.openSubtitles") : t("requests.requestSubtitles")}
-                    </span>
-                  </Link>
-                )}
-                {showDiscordEscalation && (
-                  <a
-                    href={discordInvite!}
-                    target="_blank"
-                    rel="noreferrer noopener"
-                    onClick={() => setActionsOpen(false)}
-                    className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
-                  >
-                    <DiscordIcon className="h-4 w-4 shrink-0 text-label-2" />
-                    <span className="flex-1">{t("status.stuck.contactDiscord", { owner })}</span>
-                    <ExternalLinkIcon className="h-4 w-4 shrink-0 text-label-3" />
-                  </a>
-                )}
-                {showRemoveWatchlist ? (
-                  <button
-                    type="button"
-                    disabled={removingWatchlist}
-                    onClick={() => {
-                      setActionsOpen(false);
-                      if (ratingKey) onRemoveWatchlist(item, ratingKey);
-                    }}
-                    className="btn btn-destructive btn-wrap w-full justify-start gap-3 px-4 text-left"
-                  >
-                    {removingWatchlist ? (
-                      <Spinner className="h-4 w-4 shrink-0" />
-                    ) : (
-                      <TrashIcon className="h-4 w-4 shrink-0" />
-                    )}
-                    <span>{t("requests.removeFromWatchlist")}</span>
-                  </button>
-                ) : showCancel ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActionsOpen(false);
-                      onCancel(item);
-                    }}
-                    className="btn btn-destructive btn-wrap w-full justify-start gap-3 px-4 text-left"
-                  >
-                    <XIcon className="h-4 w-4 shrink-0" />
-                    <span>{t("requests.cancelRequest")}</span>
-                  </button>
-                ) : null}
-              </div>
-            </Sheet>
+          {hasStuckOverflow && (hasOpenedActions || actionsOpen) && (
+            <Suspense fallback={null}>
+              <Sheet
+                open={actionsOpen}
+                onClose={() => setActionsOpen(false)}
+                title={t("common.actionsSheetTitle", { title: item.title })}
+              >
+                <div className="flex flex-col gap-2.5 pt-1">
+                  {showPlexLink && (
+                    <a
+                      href={item.plex_url!}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => setActionsOpen(false)}
+                      className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
+                    >
+                      <PlayIcon className="h-4 w-4 shrink-0 fill-current text-label-2" />
+                      <span className="flex-1">{t("requests.watchOnPlex")}</span>
+                      <ExternalLinkIcon className="h-4 w-4 shrink-0 text-label-3" />
+                    </a>
+                  )}
+                  {showSubtitlesAction && (
+                    <Link
+                      to={subtitlesDeepLink}
+                      onClick={() => setActionsOpen(false)}
+                      className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
+                    >
+                      <SubtitlesIcon className="h-4 w-4 shrink-0 text-label-2" />
+                      <span>
+                        {subBadge != null ? t("requests.openSubtitles") : t("requests.requestSubtitles")}
+                      </span>
+                    </Link>
+                  )}
+                  {showDiscordEscalation && (
+                    <a
+                      href={discordInvite!}
+                      target="_blank"
+                      rel="noreferrer noopener"
+                      onClick={() => setActionsOpen(false)}
+                      className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
+                    >
+                      <DiscordIcon className="h-4 w-4 shrink-0 text-label-2" />
+                      <span className="flex-1">{t("status.stuck.contactDiscord", { owner })}</span>
+                      <ExternalLinkIcon className="h-4 w-4 shrink-0 text-label-3" />
+                    </a>
+                  )}
+                  {showRemoveWatchlist ? (
+                    <button
+                      type="button"
+                      disabled={removingWatchlist}
+                      onClick={() => {
+                        setActionsOpen(false);
+                        if (ratingKey) onRemoveWatchlist(item, ratingKey);
+                      }}
+                      className="btn btn-destructive btn-wrap w-full justify-start gap-3 px-4 text-left"
+                    >
+                      {removingWatchlist ? (
+                        <Spinner className="h-4 w-4 shrink-0" />
+                      ) : (
+                        <TrashIcon className="h-4 w-4 shrink-0" />
+                      )}
+                      <span>{t("requests.removeFromWatchlist")}</span>
+                    </button>
+                  ) : showCancel ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActionsOpen(false);
+                        onCancel(item);
+                      }}
+                      className="btn btn-destructive btn-wrap w-full justify-start gap-3 px-4 text-left"
+                    >
+                      <XIcon className="h-4 w-4 shrink-0" />
+                      <span>{t("requests.cancelRequest")}</span>
+                    </button>
+                  ) : null}
+                </div>
+              </Sheet>
+            </Suspense>
           )}
         </>
       )}

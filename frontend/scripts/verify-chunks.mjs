@@ -8,6 +8,9 @@ const chatSrc = fs.readFileSync(path.join(root, "src/pages/Chat.tsx"), "utf8");
 const chatWidgetsSrc = fs.readFileSync(path.join(root, "src/components/ChatWidgets.tsx"), "utf8");
 const guidesSrc = fs.readFileSync(path.join(root, "src/pages/Guides.tsx"), "utf8");
 const adminSrc = fs.readFileSync(path.join(root, "src/pages/Admin.tsx"), "utf8");
+const accountSrc = fs.readFileSync(path.join(root, "src/pages/Account.tsx"), "utf8");
+const requestsSrc = fs.readFileSync(path.join(root, "src/pages/Requests.tsx"), "utf8");
+const subtitlesSrc = fs.readFileSync(path.join(root, "src/pages/Subtitles.tsx"), "utf8");
 const assetsDir = path.join(root, "dist/assets");
 
 const failures = [];
@@ -185,6 +188,65 @@ checkHasLazyImport(
   "\\.\\./components/DeviceFrame",
   "DeviceFrame (../components/DeviceFrame)",
 );
+checkNoStaticImport(
+  guidesSrc,
+  "src/pages/Guides.tsx",
+  "\\.\\./components/Toast",
+  "Toast (../components/Toast)",
+);
+checkHasLazyImport(
+  guidesSrc,
+  "src/pages/Guides.tsx",
+  "\\.\\./components/Toast",
+  "Toast (../components/Toast)",
+);
+
+checkNoStaticImport(
+  accountSrc,
+  "src/pages/Account.tsx",
+  "\\.\\./components/PWAInstallModal",
+  "PWAInstallModal (../components/PWAInstallModal)",
+);
+checkHasLazyImport(
+  accountSrc,
+  "src/pages/Account.tsx",
+  "\\.\\./components/PWAInstallModal",
+  "PWAInstallModal (../components/PWAInstallModal)",
+);
+checkNoStaticImport(
+  accountSrc,
+  "src/pages/Account.tsx",
+  "\\.\\./components/Sheet",
+  "Sheet/ConfirmSheet (../components/Sheet)",
+);
+checkHasLazyImport(
+  accountSrc,
+  "src/pages/Account.tsx",
+  "\\.\\./components/Sheet",
+  "Sheet/ConfirmSheet (../components/Sheet)",
+);
+
+for (const [pageSrc, pageLabel] of [
+  [requestsSrc, "src/pages/Requests.tsx"],
+  [subtitlesSrc, "src/pages/Subtitles.tsx"],
+]) {
+  checkNoStaticImport(pageSrc, pageLabel, "\\.\\./components/Toast", "Toast (../components/Toast)");
+  checkHasLazyImport(pageSrc, pageLabel, "\\.\\./components/Toast", "Toast (../components/Toast)");
+  checkNoStaticImport(pageSrc, pageLabel, "\\.\\./components/Sheet", "Sheet/ConfirmSheet (../components/Sheet)");
+  checkHasLazyImport(pageSrc, pageLabel, "\\.\\./components/Sheet", "Sheet/ConfirmSheet (../components/Sheet)");
+  checkNoStaticImport(
+    pageSrc,
+    pageLabel,
+    "\\.\\./components/Notifications",
+    "NotifyPrompt (../components/Notifications)",
+  );
+  checkHasLazyImport(
+    pageSrc,
+    pageLabel,
+    "\\.\\./components/Notifications",
+    "NotifyPrompt (../components/Notifications)",
+  );
+}
 
 // Guard Admin.tsx against static imports of non-default tab dependencies and tab modules.
 const adminTabModules = [
@@ -227,6 +289,30 @@ checkNoStaticImport(
   "src/pages/Admin.tsx",
   "\\.\\./components/Switch",
   "Switch (../components/Switch)",
+);
+checkNoStaticImport(
+  adminSrc,
+  "src/pages/Admin.tsx",
+  "\\.\\./components/Sheet",
+  "Sheet/ConfirmSheet (../components/Sheet)",
+);
+checkHasLazyImport(
+  adminSrc,
+  "src/pages/Admin.tsx",
+  "\\.\\./components/Sheet",
+  "Sheet/ConfirmSheet (../components/Sheet)",
+);
+checkNoStaticImport(
+  adminSrc,
+  "src/pages/Admin.tsx",
+  "\\.\\./components/Toast",
+  "Toast (../components/Toast)",
+);
+checkHasLazyImport(
+  adminSrc,
+  "src/pages/Admin.tsx",
+  "\\.\\./components/Toast",
+  "Toast (../components/Toast)",
 );
 checkNoStaticImport(
   adminSrc,
@@ -296,6 +382,20 @@ if (!fs.existsSync(assetsDir)) {
     "Guides",
   ];
 
+  const legacyUiShared = files.find((f) => /^ui-shared-[^.]+\.js$/.test(f));
+  if (legacyUiShared) {
+    failures.push(`Monolithic ui-shared chunk must not be emitted (${legacyUiShared})`);
+  }
+
+  const uiDomainChunks = [
+    "ui-primitives",
+    "ui-notifications",
+    "ui-sheet",
+    "Toast",
+    "PWAInstallPrompt",
+    "PWAInstallModal",
+  ];
+
   const requiredAsyncChunks = [
     ...lazyRouteChunks,
     "Markdown",
@@ -304,7 +404,7 @@ if (!fs.existsSync(assetsDir)) {
     "ChatConfirmationCards",
     "ChatHistorySheet",
     "ChatThreadSkeleton",
-    "ui-shared",
+    ...uiDomainChunks,
     "media-shared",
     ...adminTabModules,
     "DeviceFrame",
@@ -338,10 +438,28 @@ if (!fs.existsSync(assetsDir)) {
       "ChatConfirmationCards",
       "ChatHistorySheet",
       "ChatThreadSkeleton",
-      "ui-shared",
+      ...uiDomainChunks,
       "media-shared",
     ]) {
       checkNoStaticChunkEdge(`Chat chunk ${foundChunks.Chat}`, chatCode, name, foundChunks[name]);
+    }
+  }
+
+  const uiChunkCeilings = [
+    ["ui-primitives", 10 * 1024],
+    ["ui-notifications", 10 * 1024],
+    ["ui-sheet", 12 * 1024],
+    ["Toast", 13 * 1024],
+    ["PWAInstallPrompt", 4 * 1024],
+    ["PWAInstallModal", 4 * 1024],
+  ];
+  for (const [name, maxBytes] of uiChunkCeilings) {
+    if (!foundChunks[name]) continue;
+    const bytes = fs.statSync(path.join(assetsDir, foundChunks[name])).size;
+    if (bytes > maxBytes) {
+      failures.push(
+        `${name} chunk ${foundChunks[name]} is ${(bytes / 1024).toFixed(2)} kB raw, exceeding ${(maxBytes / 1024).toFixed(0)} kB ceiling`,
+      );
     }
   }
 
@@ -400,15 +518,58 @@ if (!fs.existsSync(assetsDir)) {
 
   if (foundChunks.Guides) {
     const guidesCode = fs.readFileSync(path.join(assetsDir, foundChunks.Guides), "utf8");
-    for (const name of ["DeviceFrame", ...guideSceneChunks, ...guideLocaleChunks]) {
+    for (const name of [
+      "DeviceFrame",
+      ...guideSceneChunks,
+      ...guideLocaleChunks,
+      "ui-notifications",
+      "ui-sheet",
+      "Toast",
+      "PWAInstallPrompt",
+      "PWAInstallModal",
+    ]) {
       checkNoStaticChunkEdge(`Guides chunk ${foundChunks.Guides}`, guidesCode, name, foundChunks[name]);
     }
   }
 
   if (foundChunks.Admin) {
     const adminCode = fs.readFileSync(path.join(assetsDir, foundChunks.Admin), "utf8");
-    for (const name of adminTabModules) {
+    for (const name of [
+      ...adminTabModules,
+      "ui-notifications",
+      "ui-sheet",
+      "Toast",
+      "PWAInstallPrompt",
+      "PWAInstallModal",
+    ]) {
       checkNoStaticChunkEdge(`Admin chunk ${foundChunks.Admin}`, adminCode, name, foundChunks[name]);
+    }
+  }
+
+  if (foundChunks.Account) {
+    const accountCode = fs.readFileSync(path.join(assetsDir, foundChunks.Account), "utf8");
+    for (const name of [
+      "ui-primitives",
+      "ui-sheet",
+      "Toast",
+      "PWAInstallPrompt",
+      "PWAInstallModal",
+    ]) {
+      checkNoStaticChunkEdge(`Account chunk ${foundChunks.Account}`, accountCode, name, foundChunks[name]);
+    }
+  }
+
+  for (const routeName of ["Requests", "Subtitles"]) {
+    if (!foundChunks[routeName]) continue;
+    const routeCode = fs.readFileSync(path.join(assetsDir, foundChunks[routeName]), "utf8");
+    for (const name of [
+      "ui-notifications",
+      "ui-sheet",
+      "Toast",
+      "PWAInstallPrompt",
+      "PWAInstallModal",
+    ]) {
+      checkNoStaticChunkEdge(`${routeName} chunk ${foundChunks[routeName]}`, routeCode, name, foundChunks[name]);
     }
   }
 
@@ -478,5 +639,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  "Chunk split verification passed: Chat, Login, Markdown (<=25 kB raw), ChatWidgets (<=38 kB raw), AdminChatWidgets, ChatConfirmationCards, ui-shared, media-shared, Admin + 8 lazy tabs, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks, and all lazy routes stay within 6 non-vendor chunks.",
+  "Chunk split verification passed: Chat, Login, Markdown (<=25 kB raw), ChatWidgets (<=38 kB raw), AdminChatWidgets, ChatConfirmationCards, ui-primitives (<=10 kB), ui-notifications (<=10 kB), ui-sheet (<=12 kB), Toast (<=13 kB), PWAInstallPrompt (<=4 kB), PWAInstallModal (<=4 kB), media-shared, Admin + 8 lazy tabs, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks, and all lazy routes stay within 6 non-vendor chunks.",
 );

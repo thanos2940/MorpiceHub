@@ -24,19 +24,22 @@ const VENDOR_PACKAGES = new Set([
   "js-tokens",
 ]);
 
-const UI_SHARED_MODULES = new Set([
+const UI_SHEET_MODULES = new Set([
   "src/components/Sheet.tsx",
   "src/hooks/useModalDialog.ts",
-  "src/components/Toast.tsx",
-  "src/components/ScrollFadeStrip.tsx",
-  "src/components/PullToRefresh.tsx",
+]);
+
+const UI_NOTIFICATIONS_MODULES = new Set([
   "src/components/Notifications.tsx",
   "src/components/Switch.tsx",
-  "src/components/Motion.tsx",
-  "src/components/PWAInstallModal.tsx",
-  "src/components/PWAInstallPrompt.tsx",
+]);
+
+const UI_PRIMITIVES_MODULES = new Set([
   "src/components/EmptyState.tsx",
   "src/components/InlineErrorBanner.tsx",
+  "src/components/ScrollFadeStrip.tsx",
+  "src/components/PullToRefresh.tsx",
+  "src/components/Motion.tsx",
 ]);
 
 const MEDIA_SHARED_MODULES = new Set([
@@ -50,15 +53,18 @@ const MEDIA_SHARED_MODULES = new Set([
   "src/utils/maintenanceDegraded.ts",
 ]);
 
-// Tiny dependency-free helpers shared by several lazy routes. Grouped so they
-// ship as one small chunk instead of several, which keeps each route's static
-// import closure within the verify-chunks budget.
+// Tiny dependency-free helpers and icon/platform utilities shared by entry and
+// lazy routes. Grouped so they ship as one preloaded chunk instead of several,
+// which keeps each route's static import closure within the verify-chunks budget.
 const CORE_SHARED_MODULES = new Set([
   "src/hooks/useTransitionFocus.ts",
   "src/utils/focusable.ts",
   "src/utils/haptics.ts",
   "src/utils/dateFormat.ts",
   "src/hooks/usePresence.ts",
+  "src/components/Icons.tsx",
+  "src/utils/platform.ts",
+  "src/utils/modal.ts",
 ]);
 
 function getNodeModulePackageName(normalizedId: string): string | null {
@@ -98,7 +104,7 @@ export default defineConfig({
     rollupOptions: {
       output: {
         // Keep Rollup from hoisting entry-chunk dependencies (api, Icons,
-        // appConfig, haptics, etc.) into ui-shared or media-shared.
+        // appConfig, haptics, etc.) into domain chunks or media-shared.
         onlyExplicitManualChunks: true,
         manualChunks(id) {
           const cleanId = id.replace(/\\/g, "/").split("?")[0];
@@ -113,8 +119,14 @@ export default defineConfig({
           const srcPath = getFrontendSrcPath(cleanId);
           if (!srcPath) return undefined;
 
-          if (UI_SHARED_MODULES.has(srcPath)) {
-            return "ui-shared";
+          if (UI_SHEET_MODULES.has(srcPath)) {
+            return "ui-sheet";
+          }
+          if (UI_NOTIFICATIONS_MODULES.has(srcPath)) {
+            return "ui-notifications";
+          }
+          if (UI_PRIMITIVES_MODULES.has(srcPath)) {
+            return "ui-primitives";
           }
           if (MEDIA_SHARED_MODULES.has(srcPath)) {
             return "media-shared";
