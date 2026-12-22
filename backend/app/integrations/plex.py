@@ -17,6 +17,7 @@ from typing import Any
 from app import __version__
 from app.config import settings
 from app.integrations.base import (
+    TRANSIENT_SERVICE_ERRORS,
     TTL_METADATA,
     TTL_QUERY,
     IntegrationError,
@@ -352,6 +353,8 @@ class PlexClient(ServiceClient):
             return None
         try:
             payload = await self.get(f"/library/metadata/{rating_key}")
+        except TRANSIENT_SERVICE_ERRORS:
+            raise
         except IntegrationError:
             return None
         meta_list = ((payload or {}).get("MediaContainer") or {}).get("Metadata") or []
