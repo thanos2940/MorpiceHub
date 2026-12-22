@@ -1723,20 +1723,29 @@ async def search_media(
     """Search Plex Discover for movies and TV shows to request."""
     plex_token = decrypt_token(user.plex_token_encrypted)
     if not plex_token:
-        return {"candidates": [], "degraded": {}}
+        return {"candidates": [], "degraded": {}, "maintenance": []}
 
-    try:
-        candidates = await plex_discover.search(
+    degraded: dict[str, str] = {}
+    maintenance: list[str] = []
+    outcome = await call_integration(
+        "plex_discover",
+        lambda: plex_discover.search(
             query=payload.query,
             user_token=plex_token,
             media_type=payload.media_type,
             limit=10,
-        )
-        return {"candidates": candidates, "degraded": {}}
-    except Exception as exc:
-        sanitized = sanitize_error_message(exc)
-        log.warning("Plex Discover search failed: %s", sanitized)
-        return {"candidates": [], "degraded": {"plex_discover": sanitized}}
+        ),
+        default=[],
+        degraded=degraded,
+        maintenance=maintenance,
+        logger=log,
+        context="Plex Discover search",
+    )
+    return {
+        "candidates": outcome.value,
+        "degraded": degraded,
+        "maintenance": maintenance,
+    }
 
 
 @router.post("/create")
@@ -2232,6 +2241,7 @@ async def cancel_request(
             matching_radarr_queue,
             matching_sonarr_queue,
             arr_lookup_failures,
+            arr_lookup_maintenance,
         ) = await _find_user_arr_queue_matches(
             username=username,
             is_admin=is_admin,
@@ -2329,6 +2339,7 @@ async def cancel_request(
             prematched_radarr=matching_radarr_queue,
             prematched_sonarr=matching_sonarr_queue,
             prematched_failures=arr_lookup_failures,
+            prematched_maintenance=arr_lookup_maintenance,
         )
 
         with open_session() as session:
@@ -2341,6 +2352,7 @@ async def cancel_request(
         return _build_cancel_response(
             request_id=str(audit_id),
             failed_services=teardown["failed_services"],
+            maintenance_services=teardown["maintenance_services"],
         )
 
     # If the request was a synthetic hashless download item (dl-synth-<digest>)
@@ -2410,18 +2422,19 @@ async def cancel_request(
         cancelled_something = False
         delete_failed = False
         delete_integration_errors: list[IntegrationError] = []
+        failed_services: list[str] = []
+        maintenance_services: list[str] = []
         titles_to_cancel: list[str] = []
         for dl in matched_items:
             _dl_name, dl_media_type, _dl_season = _download_card_identity(dl)
             media_kind = (dl_media_type or "").strip().lower()
-            client = (
-                radarr
-                if media_kind == "movie"
-                else sonarr
-                if media_kind in {"show", "series"}
-                else None
-            )
-            if client is None:
+            if media_kind == "movie":
+                client = radarr
+                service_name = "radarr"
+            elif media_kind in {"show", "series"}:
+                client = sonarr
+                service_name = "sonarr"
+            else:
                 continue
 
             item_cancelled = False
@@ -2438,20 +2451,32 @@ async def cancel_request(
                         cancelled_something = True
                     else:
                         delete_failed = True
+                        failed_services.append(service_name)
                         log.warning(
                             "Failed to cancel %s queue item %s for %s",
                             media_kind,
                             queue_id,
                             request_id,
                         )
+                except ServiceMaintenanceError as exc:
+                    delete_integration_errors.append(exc)
+                    record_maintenance(maintenance_services, exc.service or service_name)
+                    _log_cancel_integration_error(
+                        f"Failed to cancel {media_kind} queue item {queue_id} for {request_id}",
+                        exc,
+                    )
                 except IntegrationError as exc:
                     delete_integration_errors.append(exc)
+                    failed_services.append(
+                        (exc.service or service_name).strip().lower() or service_name
+                    )
                     _log_cancel_integration_error(
                         f"Failed to cancel {media_kind} queue item {queue_id} for {request_id}",
                         exc,
                     )
                 except Exception as exc:
                     delete_failed = True
+                    failed_services.append(service_name)
                     log.warning(
                         "Failed to cancel %s queue item %s for %s: %s",
                         media_kind,
@@ -2477,13 +2502,11 @@ async def cancel_request(
                     for title_to_cancel in titles_to_cancel:
                         _cancel_matching_audits(session, user.id, title_to_cancel)
                     session.commit()
-            return {
-                "ok": True,
-                "id": request_id,
-                "status": "cancelled",
-                "message_key": "requests.cancelSuccess",
-                "message": "Request cancelled.",
-            }
+            return _build_cancel_response(
+                request_id=request_id,
+                failed_services=failed_services,
+                maintenance_services=maintenance_services,
+            )
 
         if delete_integration_errors:
             raise map_integration_error(
@@ -2824,6 +2847,7 @@ async def cancel_request(
         return _build_cancel_response(
             request_id=request_id,
             failed_services=failed_services,
+            maintenance_services=teardown["maintenance_services"],
         )
 
     raise StructuredHTTPException(
@@ -2839,49 +2863,80 @@ async def _find_user_arr_queue_matches(
     is_admin: bool,
     title: str,
     media_type: str | None = None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], list[str]]:
     """Find user-scoped Radarr and Sonarr queue items matching a title."""
     matching_radarr_queue: list[dict[str, Any]] = []
     matching_sonarr_queue: list[dict[str, Any]] = []
     failed_services: list[str] = []
+    maintenance_services: list[str] = []
 
     cleaned_title = (title or "").strip()
     if not cleaned_title:
-        return matching_radarr_queue, matching_sonarr_queue, failed_services
+        return (
+            matching_radarr_queue,
+            matching_sonarr_queue,
+            failed_services,
+            maintenance_services,
+        )
 
     norm_type = (media_type or "").strip().lower() or None
 
     if radarr.configured and norm_type in {"movie", None}:
-        try:
-            user_tags = await radarr.get_user_tag_ids(username)
-            queue = await radarr.get_queue()
-            for r in queue or []:
-                movie = r.get("movie") or {}
-                tags = set(movie.get("tags") or [])
-                if is_admin or bool(user_tags & tags):
-                    candidate_title = movie.get("title") or r.get("title") or ""
-                    if _matches_title(cleaned_title, candidate_title):
-                        matching_radarr_queue.append(r)
-        except Exception as exc:
-            log.warning("Could not inspect Radarr queue: %s", exc)
-            failed_services.append("radarr")
+        if is_service_in_maintenance("radarr"):
+            log.debug("Radarr queue inspection skipped (maintenance mode)")
+            record_maintenance(maintenance_services, "radarr")
+        else:
+            try:
+                user_tags = await radarr.get_user_tag_ids(username)
+                queue = await radarr.get_queue()
+                for r in queue or []:
+                    movie = r.get("movie") or {}
+                    tags = set(movie.get("tags") or [])
+                    if is_admin or bool(user_tags & tags):
+                        candidate_title = movie.get("title") or r.get("title") or ""
+                        if _matches_title(cleaned_title, candidate_title):
+                            matching_radarr_queue.append(r)
+            except ServiceMaintenanceError as exc:
+                _log_cancel_integration_error("Could not inspect Radarr queue", exc)
+                record_maintenance(maintenance_services, exc.service or "radarr")
+            except IntegrationError as exc:
+                _log_cancel_integration_error("Could not inspect Radarr queue", exc)
+                failed_services.append("radarr")
+            except Exception as exc:
+                log.warning("Could not inspect Radarr queue: %s", redact_secrets(str(exc)))
+                failed_services.append("radarr")
 
     if sonarr.configured and norm_type in {"show", "series", "tv", None}:
-        try:
-            user_tags = await sonarr.get_user_tag_ids(username)
-            queue = await sonarr.get_queue()
-            for s in queue or []:
-                series = s.get("series") or {}
-                tags = set(series.get("tags") or [])
-                if is_admin or bool(user_tags & tags):
-                    candidate_title = series.get("title") or s.get("title") or ""
-                    if _matches_title(cleaned_title, candidate_title):
-                        matching_sonarr_queue.append(s)
-        except Exception as exc:
-            log.warning("Could not inspect Sonarr queue: %s", exc)
-            failed_services.append("sonarr")
+        if is_service_in_maintenance("sonarr"):
+            log.debug("Sonarr queue inspection skipped (maintenance mode)")
+            record_maintenance(maintenance_services, "sonarr")
+        else:
+            try:
+                user_tags = await sonarr.get_user_tag_ids(username)
+                queue = await sonarr.get_queue()
+                for s in queue or []:
+                    series = s.get("series") or {}
+                    tags = set(series.get("tags") or [])
+                    if is_admin or bool(user_tags & tags):
+                        candidate_title = series.get("title") or s.get("title") or ""
+                        if _matches_title(cleaned_title, candidate_title):
+                            matching_sonarr_queue.append(s)
+            except ServiceMaintenanceError as exc:
+                _log_cancel_integration_error("Could not inspect Sonarr queue", exc)
+                record_maintenance(maintenance_services, exc.service or "sonarr")
+            except IntegrationError as exc:
+                _log_cancel_integration_error("Could not inspect Sonarr queue", exc)
+                failed_services.append("sonarr")
+            except Exception as exc:
+                log.warning("Could not inspect Sonarr queue: %s", redact_secrets(str(exc)))
+                failed_services.append("sonarr")
 
-    return matching_radarr_queue, matching_sonarr_queue, failed_services
+    return (
+        matching_radarr_queue,
+        matching_sonarr_queue,
+        failed_services,
+        maintenance_services,
+    )
 
 
 async def _teardown_user_downloads(
@@ -2892,6 +2947,7 @@ async def _teardown_user_downloads(
     prematched_radarr: list[dict[str, Any]] | None = None,
     prematched_sonarr: list[dict[str, Any]] | None = None,
     prematched_failures: list[str] | None = None,
+    prematched_maintenance: list[str] | None = None,
 ) -> dict[str, Any]:
     """Tear down user-scoped Radarr/Sonarr queue items and lingering qBittorrent torrents."""
     cleaned_title = (title or "").strip()
@@ -2900,6 +2956,7 @@ async def _teardown_user_downloads(
             "removed_arr": 0,
             "removed_torrents": 0,
             "failed_services": list(dict.fromkeys(prematched_failures or [])),
+            "maintenance_services": list(dict.fromkeys(prematched_maintenance or [])),
         }
 
     is_admin = getattr(user, "role", None) in {Role.ADMIN, "admin"}
@@ -2910,6 +2967,7 @@ async def _teardown_user_downloads(
             matching_radarr_queue,
             matching_sonarr_queue,
             failed_services,
+            maintenance_services,
         ) = await _find_user_arr_queue_matches(
             username=username,
             is_admin=is_admin,
@@ -2920,77 +2978,131 @@ async def _teardown_user_downloads(
         matching_radarr_queue = list(prematched_radarr or [])
         matching_sonarr_queue = list(prematched_sonarr or [])
         failed_services = list(prematched_failures or [])
+        maintenance_services = list(prematched_maintenance or [])
 
     removed_arr = 0
     removed_torrents = 0
     removed_arr_hashes: set[str] = set()
 
-    for r in matching_radarr_queue:
-        if queue_id := r.get("id"):
-            try:
-                deleted = await _delete_arr_queue_item(radarr, queue_id, r)
-                if deleted is False:
-                    log.warning("Radarr failed to remove queue item %s during cancel", queue_id)
-                    failed_services.append("radarr")
-                else:
-                    removed_arr += 1
-                    dl_id = str(r.get("downloadId") or "").strip().lower()
-                    if dl_id:
-                        removed_arr_hashes.add(dl_id)
-            except Exception as exc:
-                log.warning("Could not remove from Radarr queue: %s", exc)
-                failed_services.append("radarr")
+    if matching_radarr_queue:
+        if is_service_in_maintenance("radarr"):
+            log.debug("Radarr queue deletion skipped (maintenance mode)")
+            record_maintenance(maintenance_services, "radarr")
+        else:
+            for r in matching_radarr_queue:
+                if queue_id := r.get("id"):
+                    try:
+                        deleted = await _delete_arr_queue_item(radarr, queue_id, r)
+                        if deleted is False:
+                            log.warning(
+                                "Radarr failed to remove queue item %s during cancel", queue_id
+                            )
+                            failed_services.append("radarr")
+                        else:
+                            removed_arr += 1
+                            dl_id = str(r.get("downloadId") or "").strip().lower()
+                            if dl_id:
+                                removed_arr_hashes.add(dl_id)
+                    except ServiceMaintenanceError as exc:
+                        _log_cancel_integration_error("Could not remove from Radarr queue", exc)
+                        record_maintenance(maintenance_services, exc.service or "radarr")
+                    except IntegrationError as exc:
+                        _log_cancel_integration_error("Could not remove from Radarr queue", exc)
+                        failed_services.append("radarr")
+                    except Exception as exc:
+                        log.warning(
+                            "Could not remove from Radarr queue: %s", redact_secrets(str(exc))
+                        )
+                        failed_services.append("radarr")
 
-    for s in matching_sonarr_queue:
-        if queue_id := s.get("id"):
-            try:
-                deleted = await _delete_arr_queue_item(sonarr, queue_id, s)
-                if deleted is False:
-                    log.warning("Sonarr failed to remove queue item %s during cancel", queue_id)
-                    failed_services.append("sonarr")
-                else:
-                    removed_arr += 1
-                    dl_id = str(s.get("downloadId") or "").strip().lower()
-                    if dl_id:
-                        removed_arr_hashes.add(dl_id)
-            except Exception as exc:
-                log.warning("Could not remove from Sonarr queue: %s", exc)
-                failed_services.append("sonarr")
+    if matching_sonarr_queue:
+        if is_service_in_maintenance("sonarr"):
+            log.debug("Sonarr queue deletion skipped (maintenance mode)")
+            record_maintenance(maintenance_services, "sonarr")
+        else:
+            for s in matching_sonarr_queue:
+                if queue_id := s.get("id"):
+                    try:
+                        deleted = await _delete_arr_queue_item(sonarr, queue_id, s)
+                        if deleted is False:
+                            log.warning(
+                                "Sonarr failed to remove queue item %s during cancel", queue_id
+                            )
+                            failed_services.append("sonarr")
+                        else:
+                            removed_arr += 1
+                            dl_id = str(s.get("downloadId") or "").strip().lower()
+                            if dl_id:
+                                removed_arr_hashes.add(dl_id)
+                    except ServiceMaintenanceError as exc:
+                        _log_cancel_integration_error("Could not remove from Sonarr queue", exc)
+                        record_maintenance(maintenance_services, exc.service or "sonarr")
+                    except IntegrationError as exc:
+                        _log_cancel_integration_error("Could not remove from Sonarr queue", exc)
+                        failed_services.append("sonarr")
+                    except Exception as exc:
+                        log.warning(
+                            "Could not remove from Sonarr queue: %s", redact_secrets(str(exc))
+                        )
+                        failed_services.append("sonarr")
 
     if qbittorrent.configured:
-        try:
-            dl_telemetry = await get_filtered_download_telemetry(user)
-            degraded = dl_telemetry.get("degraded") or {}
-            if not dl_telemetry.get("available", True) or (
-                isinstance(degraded, dict) and "qbittorrent" in degraded
-            ):
-                failed_services.append("qbittorrent")
-            for dl in dl_telemetry.get("downloads", []) or []:
-                dl_hash = str(dl.get("hash") or "").strip().lower()
-                if not dl_hash or dl_hash in removed_arr_hashes:
-                    continue
-                candidates = (
-                    dl.get("clean_title") or "",
-                    dl.get("title") or "",
-                    dl.get("name") or "",
+        if is_service_in_maintenance("qbittorrent"):
+            log.debug("qBittorrent download cleanup skipped (maintenance mode)")
+            record_maintenance(maintenance_services, "qbittorrent")
+        else:
+            try:
+                dl_telemetry = await get_filtered_download_telemetry(user)
+                degraded = dl_telemetry.get("degraded") or {}
+                is_qb_degraded = isinstance(degraded, dict) and "qbittorrent" in degraded
+                if dl_telemetry.get("maintenance"):
+                    log.debug(
+                        "qBittorrent download cleanup skipped (telemetry in maintenance mode)"
+                    )
+                    record_maintenance(maintenance_services, "qbittorrent")
+                elif not dl_telemetry.get("available", True) or is_qb_degraded:
+                    failed_services.append("qbittorrent")
+                for dl in dl_telemetry.get("downloads", []) or []:
+                    dl_hash = str(dl.get("hash") or "").strip().lower()
+                    if not dl_hash or dl_hash in removed_arr_hashes:
+                        continue
+                    candidates = (
+                        dl.get("clean_title") or "",
+                        dl.get("title") or "",
+                        dl.get("name") or "",
+                    )
+                    if any(c and _matches_title(cleaned_title, c) for c in candidates):
+                        deleted = await qbittorrent.delete_torrent(dl_hash, delete_files=True)
+                        if deleted is False:
+                            log.warning(
+                                "qBittorrent failed to delete torrent %s during cancel", dl_hash
+                            )
+                            failed_services.append("qbittorrent")
+                        else:
+                            removed_torrents += 1
+            except ServiceMaintenanceError as exc:
+                _log_cancel_integration_error(
+                    f"Could not clean up qBittorrent downloads for '{cleaned_title}'", exc
                 )
-                if any(c and _matches_title(cleaned_title, c) for c in candidates):
-                    deleted = await qbittorrent.delete_torrent(dl_hash, delete_files=True)
-                    if deleted is False:
-                        log.warning(
-                            "qBittorrent failed to delete torrent %s during cancel", dl_hash
-                        )
-                        failed_services.append("qbittorrent")
-                    else:
-                        removed_torrents += 1
-        except Exception as exc:
-            log.warning("Could not clean up qBittorrent downloads for '%s': %s", cleaned_title, exc)
-            failed_services.append("qbittorrent")
+                record_maintenance(maintenance_services, exc.service or "qbittorrent")
+            except IntegrationError as exc:
+                _log_cancel_integration_error(
+                    f"Could not clean up qBittorrent downloads for '{cleaned_title}'", exc
+                )
+                failed_services.append("qbittorrent")
+            except Exception as exc:
+                log.warning(
+                    "Could not clean up qBittorrent downloads for '%s': %s",
+                    cleaned_title,
+                    redact_secrets(str(exc)),
+                )
+                failed_services.append("qbittorrent")
 
     return {
         "removed_arr": removed_arr,
         "removed_torrents": removed_torrents,
         "failed_services": list(dict.fromkeys(failed_services)),
+        "maintenance_services": list(dict.fromkeys(maintenance_services)),
     }
 
 
@@ -2998,12 +3110,16 @@ def _build_cancel_response(
     *,
     request_id: str,
     failed_services: list[str] | None = None,
+    maintenance_services: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Build backward-compatible cancel response with optional partial-failure metadata."""
+    """Build backward-compatible cancel response with optional partial-failure and maintenance metadata."""
     deduped_failures = list(dict.fromkeys(failed_services or []))
+    deduped_maintenance = [
+        svc for svc in dict.fromkeys(maintenance_services or []) if svc not in deduped_failures
+    ]
     if deduped_failures:
         services_label = ", ".join(deduped_failures)
-        return {
+        response: dict[str, Any] = {
             "ok": True,
             "id": request_id,
             "status": "cancelled",
@@ -3017,6 +3133,22 @@ def _build_cancel_response(
             "message": (
                 "Removed from your Watchlist, but the active download could not be stopped "
                 "automatically. Please retry or check it manually."
+            ),
+        }
+        if deduped_maintenance:
+            response["maintenance_services"] = deduped_maintenance
+        return response
+    if deduped_maintenance:
+        return {
+            "ok": True,
+            "id": request_id,
+            "status": "cancelled",
+            "partial_failure": False,
+            "warning": None,
+            "maintenance_services": deduped_maintenance,
+            "message_key": "requests.cancelMaintenanceNote",
+            "message": (
+                "Request cancelled. Download cleanup was skipped for services in maintenance mode."
             ),
         }
     return {

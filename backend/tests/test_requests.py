@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import sys
 
 import pytest
@@ -14,6 +15,7 @@ from app.integrations.base import (
     CircuitBreakerOpenError,
     IntegrationError,
     ServiceMaintenanceError,
+    set_service_maintenance,
 )
 from app.integrations.plex import plex
 from app.integrations.plex_discover import plex_discover
@@ -2652,11 +2654,15 @@ def test_cancel_audit_propagates_plex_watchlist_integration_errors_and_preserves
 
 
 @pytest.mark.parametrize(
-    "exc_factory",
+    ("exc_factory", "expect_warning"),
     [
-        lambda: ServiceMaintenanceError("radarr"),
-        lambda: CircuitBreakerOpenError("radarr", retry_after=25),
-        lambda: IntegrationError("radarr", "HTTP 502: http://radarr-lan:7878 apikey=abc", status_code=502),
+        (lambda: CircuitBreakerOpenError("radarr", retry_after=25), False),
+        (
+            lambda: IntegrationError(
+                "radarr", "HTTP 502: http://radarr-lan:7878 apikey=abc", status_code=502
+            ),
+            True,
+        ),
     ],
 )
 def test_cancel_audit_reports_radarr_queue_inspection_errors_as_partial_failure(
@@ -2665,10 +2671,12 @@ def test_cancel_audit_reports_radarr_queue_inspection_errors_as_partial_failure(
     db: Session,
     stub_plex_discover,
     monkeypatch,
+    caplog,
     exc_factory,
+    expect_warning: bool,
 ):
-    """A Radarr outage must not block cancelling the Watchlist request itself:
-    the request is cancelled and the response flags the cleanup gap."""
+    """A Radarr outage or open circuit breaker must not block cancelling the Watchlist request:
+    the request is cancelled and the response flags the cleanup gap; open circuit breakers do not emit WARNING logs."""
     monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
     monkeypatch.setattr(radarr, "api_key", "test-key")
     monkeypatch.setattr(sonarr, "base_url", None)
@@ -2692,25 +2700,29 @@ def test_cancel_audit_reports_radarr_queue_inspection_errors_as_partial_failure(
     db.refresh(audit)
 
     client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
-    resp = client.post(f"/api/requests/{audit.id}/cancel")
+    with caplog.at_level(logging.WARNING, logger="app.routers.requests"):
+        resp = client.post(f"/api/requests/{audit.id}/cancel")
     assert resp.status_code == 200
     body = resp.json()
     assert body["partial_failure"] is True
     assert body["failed_services"] == ["radarr"]
     assert body["message_key"] == "requests.cancelPartialWarning"
     assert "radarr-lan" not in str(body)
+    warnings = [
+        r for r in caplog.records if r.name == "app.routers.requests" and r.levelno >= logging.WARNING
+    ]
+    assert bool(warnings) is expect_warning
 
     db.refresh(audit)
     assert audit.result == "cancelled"
 
 
 @pytest.mark.parametrize(
-    "delete_behavior",
+    ("delete_behavior", "expect_warning"),
     [
-        lambda: ServiceMaintenanceError("sonarr"),
-        lambda: CircuitBreakerOpenError("sonarr", retry_after=18),
-        lambda: IntegrationError("sonarr", "HTTP 500: upstream error", status_code=500),
-        None,
+        (lambda: CircuitBreakerOpenError("sonarr", retry_after=18), False),
+        (lambda: IntegrationError("sonarr", "HTTP 500: upstream error", status_code=500), True),
+        (None, True),
     ],
 )
 def test_cancel_audit_reports_sonarr_queue_delete_failures_as_partial_failure(
@@ -2719,7 +2731,9 @@ def test_cancel_audit_reports_sonarr_queue_delete_failures_as_partial_failure(
     db: Session,
     stub_plex_discover,
     monkeypatch,
+    caplog,
     delete_behavior,
+    expect_warning: bool,
 ):
     """When Sonarr cannot drop the queue item, the Watchlist request is still
     cancelled and the response names Sonarr as the service left to clean up."""
@@ -2762,11 +2776,16 @@ def test_cancel_audit_reports_sonarr_queue_delete_failures_as_partial_failure(
     db.refresh(audit)
 
     client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
-    resp = client.post(f"/api/requests/{audit.id}/cancel")
+    with caplog.at_level(logging.WARNING, logger="app.routers.requests"):
+        resp = client.post(f"/api/requests/{audit.id}/cancel")
     assert resp.status_code == 200
     body = resp.json()
     assert body["partial_failure"] is True
     assert body["failed_services"] == ["sonarr"]
+    warnings = [
+        r for r in caplog.records if r.name == "app.routers.requests" and r.levelno >= logging.WARNING
+    ]
+    assert bool(warnings) is expect_warning
 
     db.refresh(audit)
     assert audit.result == "cancelled"
@@ -3363,4 +3382,265 @@ def test_cancel_wl_request_partial_failure_returns_warning_metadata(
 
     db.refresh(audit)
     assert audit.result == "cancelled"
+
+
+@pytest.mark.parametrize(
+    ("service_name", "media_type", "title", "external_id"),
+    [
+        ("radarr", "movie", "Inception", "rk-inception-maint"),
+        ("sonarr", "show", "Andor", "rk-andor-maint"),
+        ("qbittorrent", "movie", "Interstellar", "rk-interstellar-maint"),
+    ],
+)
+def test_cancel_audit_records_maintenance_without_partial_failure_or_warning(
+    client: TestClient,
+    linked_viewer: User,
+    db: Session,
+    stub_plex_discover,
+    monkeypatch,
+    caplog,
+    service_name: str,
+    media_type: str,
+    title: str,
+    external_id: str,
+):
+    """Planned maintenance on Radarr, Sonarr, or qBittorrent during audit cancel
+    returns partial_failure=False, records maintenance_services, and emits zero WARNING logs."""
+    monkeypatch.setattr(
+        radarr, "base_url", "http://radarr-test:7878" if service_name == "radarr" else None
+    )
+    monkeypatch.setattr(radarr, "api_key", "test-key" if service_name == "radarr" else None)
+    monkeypatch.setattr(
+        sonarr, "base_url", "http://sonarr-test:8989" if service_name == "sonarr" else None
+    )
+    monkeypatch.setattr(sonarr, "api_key", "test-key" if service_name == "sonarr" else None)
+    monkeypatch.setattr(
+        qbittorrent, "base_url", "http://qb-test:8080" if service_name == "qbittorrent" else None
+    )
+
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type=media_type,
+        title=title,
+        external_id=external_id,
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    set_service_maintenance(service_name, True)
+    try:
+        with caplog.at_level(logging.WARNING, logger="app.routers.requests"):
+            resp = client.post(f"/api/requests/audit-{audit.id}/cancel")
+    finally:
+        set_service_maintenance(service_name, False)
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["partial_failure"] is False
+    assert body["warning"] is None
+    assert body["maintenance_services"] == [service_name]
+    assert "failed_services" not in body
+    assert body["message_key"] == "requests.cancelMaintenanceNote"
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    db.refresh(audit)
+    assert audit.result == "cancelled"
+
+
+def test_cancel_wl_request_maintenance_telemetry_records_maintenance_without_warning(
+    client: TestClient,
+    linked_viewer: User,
+    db: Session,
+    stub_plex_discover,
+    monkeypatch,
+    caplog,
+):
+    """When Radarr raises ServiceMaintenanceError and download telemetry reports maintenance=True,
+    wl-* cancel returns partial_failure=False with maintenance_services and zero WARNING logs."""
+    async def maint_radarr_tags(_username: str):
+        raise ServiceMaintenanceError("radarr")
+
+    async def maint_telemetry(_user):
+        return {
+            "available": False,
+            "maintenance": True,
+            "downloads": [],
+        }
+
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "test-key")
+    monkeypatch.setattr(radarr, "get_user_tag_ids", maint_radarr_tags)
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb-test:8080")
+    monkeypatch.setattr("app.routers.requests.get_filtered_download_telemetry", maint_telemetry)
+
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Challengers",
+        external_id="rk-challengers-maint",
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    with caplog.at_level(logging.WARNING, logger="app.routers.requests"):
+        resp = client.post("/api/requests/wl-rk-challengers-maint/cancel")
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["partial_failure"] is False
+    assert body["warning"] is None
+    assert body["maintenance_services"] == ["radarr", "qbittorrent"]
+    assert "failed_services" not in body
+    assert body["message_key"] == "requests.cancelMaintenanceNote"
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    db.refresh(audit)
+    assert audit.result == "cancelled"
+
+
+@pytest.mark.parametrize(
+    ("second_delete_behavior", "expect_partial_failure", "expect_warning_log"),
+    [
+        (
+            lambda: IntegrationError("sonarr", "HTTP 503: upstream error", status_code=503),
+            True,
+            True,
+        ),
+        (
+            lambda: CircuitBreakerOpenError("sonarr", retry_after=30),
+            True,
+            False,
+        ),
+        (
+            None,
+            True,
+            True,
+        ),
+        (
+            lambda: ServiceMaintenanceError("sonarr"),
+            False,
+            False,
+        ),
+    ],
+)
+def test_cancel_synthetic_multi_record_reports_partial_failure_or_maintenance(
+    client: TestClient,
+    linked_viewer: User,
+    monkeypatch,
+    caplog,
+    second_delete_behavior,
+    expect_partial_failure: bool,
+    expect_warning_log: bool,
+):
+    """Multi-record dl-synth-* cancel reports partial_failure=True when one record succeeds and
+    another fails, or maintenance_services without partial_failure when another hits maintenance."""
+    from app.integrations.downloads import get_filtered_download_telemetry
+
+    monkeypatch.setattr(
+        "app.routers.requests.get_filtered_download_telemetry",
+        get_filtered_download_telemetry,
+    )
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr-test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "test-key")
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+
+    records = [
+        {
+            "id": 911,
+            "downloadId": "",
+            "title": "Severance.S02.1080p.WEB-DL",
+            "status": "downloading",
+            "trackedDownloadStatus": "ok",
+            "trackedDownloadState": "downloading",
+            "size": 1000,
+            "sizeleft": 400,
+            "series": {"id": 88, "title": "Severance", "year": 2022, "tags": [12]},
+            "episode": {"seasonNumber": 2, "episodeNumber": 1},
+        },
+        {
+            "id": 912,
+            "downloadId": "",
+            "title": "Severance.S02.1080p.WEB-DL",
+            "status": "downloading",
+            "trackedDownloadStatus": "ok",
+            "trackedDownloadState": "downloading",
+            "size": 1000,
+            "sizeleft": 600,
+            "series": {"id": 88, "title": "Severance", "year": 2022, "tags": [12]},
+            "episode": {"seasonNumber": 2, "episodeNumber": 2},
+        },
+    ]
+
+    async def fake_telemetry(_user, *, include_queue_records: bool = False):
+        item = {
+            "hash": "",
+            "title": "Severance - S02 (2 episodes)",
+            "name": "Severance - S02 (2 episodes)",
+            "clean_title": "Severance - S02 (2 episodes)",
+            "base_title": "Severance",
+            "media_type": "show",
+            "season": 2,
+            "progress": 50.0,
+            "stuck": False,
+        }
+        if include_queue_records:
+            item["_arr_records"] = list(records)
+        return {"available": True, "downloads": [item]}
+
+    async def partial_delete(queue_id: int, remove_from_client: bool = True, blocklist: bool = False):
+        if queue_id == 911:
+            return True
+        if second_delete_behavior is None:
+            return False
+        raise second_delete_behavior()
+
+    async def empty_watchlist(_token, *, limit=50):
+        return []
+
+    monkeypatch.setattr("app.routers.requests.get_filtered_download_telemetry", fake_telemetry)
+    monkeypatch.setattr(sonarr, "delete_queue_item", partial_delete)
+    monkeypatch.setattr(plex_discover, "get_watchlist", empty_watchlist)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    me_resp = client.get("/api/requests/me")
+    assert me_resp.status_code == 200
+    synth_id = me_resp.json()["requests"][0]["id"]
+    assert synth_id.startswith("dl-synth-")
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="app.routers.requests"):
+        resp = client.post(f"/api/requests/{synth_id}/cancel")
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["id"] == synth_id
+    assert body["status"] == "cancelled"
+    if expect_partial_failure:
+        assert body["partial_failure"] is True
+        assert body["failed_services"] == ["sonarr"]
+        assert body["message_key"] == "requests.cancelPartialWarning"
+    else:
+        assert body["partial_failure"] is False
+        assert body["warning"] is None
+        assert body["maintenance_services"] == ["sonarr"]
+        assert "failed_services" not in body
+        assert body["message_key"] == "requests.cancelMaintenanceNote"
+
+    warnings = [
+        r for r in caplog.records if r.name == "app.routers.requests" and r.levelno >= logging.WARNING
+    ]
+    assert bool(warnings) is expect_warning_log
 

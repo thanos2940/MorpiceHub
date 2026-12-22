@@ -360,4 +360,35 @@ test("Admin Quotas tab tracks maintenance flag and renders amber maintenance Emp
   }
 });
 
+test("Requests separates search maintenance notice and cancel maintenance info toast from failures in EN and EL", () => {
+  const requestsSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Requests.tsx"), "utf8");
+  const apiSrc = fs.readFileSync(path.join(frontendRoot, "src/api.ts"), "utf8");
+
+  assert.match(apiSrc, /searchMedia:[\s\S]*?maintenance\?: string\[\];/);
+  assert.match(apiSrc, /cancelRequest:[\s\S]*?maintenance_services\?: string\[\];/);
+
+  assert.match(requestsSrc, /const \[searchMaintenance, setSearchMaintenance\] = useState\(false\);/);
+  assert.match(requestsSrc, /setSearchMaintenance\(searchInMaintenance\);/);
+  assert.match(
+    requestsSrc,
+    /searchMaintenance && !searchError \? \([\s\S]*?role="status"[\s\S]*?requests\.searchMaintenanceTitle[\s\S]*?requests\.searchMaintenanceBlurb[\s\S]*?\) : searchError \? \(/,
+  );
+  assert.match(
+    requestsSrc,
+    /else if \(res\.maintenance_services && res\.maintenance_services\.length > 0\) \{[\s\S]*?type: "info"[\s\S]*?requests\.cancelMaintenanceTitle[\s\S]*?requests\.cancelMaintenanceNote/,
+  );
+
+  for (const lang of ["en", "el"]) {
+    const tFixed = i18n.getFixedT(lang);
+    for (const key of [
+      "requests.searchMaintenanceTitle",
+      "requests.searchMaintenanceBlurb",
+      "requests.cancelMaintenanceTitle",
+      "requests.cancelMaintenanceNote",
+    ]) {
+      assert.ok(tFixed(key) !== key, `Missing ${lang} translation for ${key}`);
+    }
+  }
+});
+
 

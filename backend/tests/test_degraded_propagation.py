@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from unittest.mock import AsyncMock
 
 import pytest
@@ -12,7 +13,11 @@ from sqlmodel import Session
 from app.agent import handlers
 from app.agent.handlers import ToolContext, admin_get_server_health, get_download_status
 from app.integrations.arr import radarr, sonarr
-from app.integrations.base import IntegrationError
+from app.integrations.base import (
+    IntegrationError,
+    ServiceMaintenanceError,
+    set_service_maintenance,
+)
 from app.integrations.maintainerr import maintainerr
 from app.integrations.plex import plex
 from app.integrations.plex_discover import plex_discover
@@ -695,3 +700,62 @@ def test_requests_search_returns_degraded_on_plex_discover_failure(
     assert data["candidates"] == []
     assert "plex_discover" in data["degraded"]
     assert "503" in data["degraded"]["plex_discover"]
+    assert data["maintenance"] == []
+
+
+def test_requests_search_returns_maintenance_without_warning_when_plex_discover_paused(
+    as_viewer: TestClient,
+    viewer: User,
+    db: Session,
+    monkeypatch,
+    caplog,
+):
+    viewer.plex_token_encrypted = encrypt_token("viewer-plex-token")
+    db.add(viewer)
+    db.commit()
+
+    search_mock = AsyncMock(return_value=[{"rating_key": "1", "title": "Dune"}])
+    monkeypatch.setattr(plex_discover, "search", search_mock)
+
+    set_service_maintenance("plex_discover", True)
+    try:
+        with caplog.at_level(logging.WARNING, logger="app.routers.requests"):
+            resp = as_viewer.post("/api/requests/search", json={"query": "Dune"})
+    finally:
+        set_service_maintenance("plex_discover", False)
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["candidates"] == []
+    assert data["degraded"] == {}
+    assert data["maintenance"] == ["plex_discover"]
+    assert search_mock.await_count == 0
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_requests_search_returns_maintenance_without_warning_on_service_maintenance_error(
+    as_viewer: TestClient,
+    viewer: User,
+    db: Session,
+    monkeypatch,
+    caplog,
+):
+    viewer.plex_token_encrypted = encrypt_token("viewer-plex-token")
+    db.add(viewer)
+    db.commit()
+
+    monkeypatch.setattr(
+        plex_discover,
+        "search",
+        AsyncMock(side_effect=ServiceMaintenanceError("plex_discover")),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.routers.requests"):
+        resp = as_viewer.post("/api/requests/search", json={"query": "Dune"})
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["candidates"] == []
+    assert data["degraded"] == {}
+    assert data["maintenance"] == ["plex_discover"]
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
