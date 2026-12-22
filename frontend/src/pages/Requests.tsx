@@ -466,6 +466,40 @@ const DISCOVER_STATUS_PRIORITY: Record<DiscoverRequestStatus, number> = {
   completed: 1,
 };
 
+export interface DiscoverStatusBadgeConfig {
+  toneClass: string;
+  labelKey: `requests.status.${DiscoverRequestStatus}`;
+  icon: "check" | "clock" | "alert";
+}
+
+export const DISCOVER_STATUS_BADGE: Record<DiscoverRequestStatus, DiscoverStatusBadgeConfig> = {
+  completed: {
+    toneClass: "bg-positive/[0.14] text-positive",
+    labelKey: "requests.status.completed",
+    icon: "check",
+  },
+  downloading: {
+    toneClass: "bg-accent/[0.15] text-accent-text",
+    labelKey: "requests.status.downloading",
+    icon: "clock",
+  },
+  importing: {
+    toneClass: "bg-info/[0.14] text-info",
+    labelKey: "requests.status.importing",
+    icon: "clock",
+  },
+  queued: {
+    toneClass: "bg-fill-2 text-label-2",
+    labelKey: "requests.status.queued",
+    icon: "clock",
+  },
+  stuck: {
+    toneClass: "bg-warning/[0.14] text-warning",
+    labelKey: "requests.status.stuck",
+    icon: "alert",
+  },
+};
+
 function pickHigherDiscoverStatus(
   current: DiscoverRequestStatus | null,
   next: DiscoverRequestStatus,
@@ -2597,18 +2631,12 @@ const DiscoverCandidateRow = memo(function DiscoverCandidateRow({
     normalizeRequestMediaType(candidate.media_type) === "movie"
       ? t("subtitles.movie")
       : t("subtitles.show");
-  const statusToneClass =
-    existingStatus === "completed"
+  const badgeConfig = existingStatus ? DISCOVER_STATUS_BADGE[existingStatus] : null;
+  const statusToneClass = badgeConfig
+    ? badgeConfig.toneClass
+    : isSessionRequested
       ? "bg-positive/[0.14] text-positive"
-      : existingStatus === "downloading" || existingStatus === "importing"
-        ? "bg-accent/[0.15] text-accent-text"
-        : existingStatus === "queued"
-          ? "bg-fill-2 text-label-2"
-          : existingStatus === "stuck"
-            ? "bg-warning/[0.14] text-warning"
-            : isSessionRequested
-              ? "bg-positive/[0.14] text-positive"
-              : "btn-tinted";
+      : "btn-tinted";
 
   return (
     <li className="row gap-3.5 py-3">
@@ -2647,25 +2675,16 @@ const DiscoverCandidateRow = memo(function DiscoverCandidateRow({
       >
         {isRequesting ? (
           <Spinner className="h-4 w-4" />
-        ) : existingStatus === "completed" ? (
+        ) : badgeConfig ? (
           <>
-            <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
-            <span>{t("requests.status.completed")}</span>
-          </>
-        ) : existingStatus === "downloading" ? (
-          <>
-            <ClockIcon className="h-4 w-4 [stroke-width:2.2]" />
-            <span>{t("requests.status.downloading")}</span>
-          </>
-        ) : existingStatus === "queued" ? (
-          <>
-            <ClockIcon className="h-4 w-4 [stroke-width:2.2]" />
-            <span>{t("requests.status.queued")}</span>
-          </>
-        ) : existingStatus === "stuck" ? (
-          <>
-            <AlertIcon className="h-4 w-4 [stroke-width:2.2]" />
-            <span>{t("requests.status.stuck")}</span>
+            {badgeConfig.icon === "check" ? (
+              <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
+            ) : badgeConfig.icon === "alert" ? (
+              <AlertIcon className="h-4 w-4 [stroke-width:2.2]" />
+            ) : (
+              <ClockIcon className="h-4 w-4 [stroke-width:2.2]" />
+            )}
+            <span>{t(badgeConfig.labelKey)}</span>
           </>
         ) : isSessionRequested ? (
           <>
