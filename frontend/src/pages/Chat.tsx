@@ -103,6 +103,9 @@ const ConfirmationCard = retryableLazy(() => import("../components/ChatConfirmat
 const LazyToast = retryableLazy(() =>
   import("../components/Toast").then((m) => ({ default: m.Toast })),
 );
+const InlineErrorBanner = retryableLazy(() =>
+  import("../components/InlineErrorBanner").then((m) => ({ default: m.InlineErrorBanner })),
+);
 const ChatHistorySheet = retryableLazy(() =>
   import("../components/ChatHistorySheet").then((m) => ({ default: m.ChatHistorySheet })),
 );
@@ -855,6 +858,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const [history, setHistory] = useState<ChatHistoryItem[]>([]);
   const historyRef = useRef<ChatHistoryItem[]>(history);
   historyRef.current = history;
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const historyLoadingRef = useRef(false);
+  const [historyError, setHistoryError] = useState(false);
+  const historyEpochRef = useRef(0);
   const isConversationHiddenRef = useRef<(id: number) => boolean>(() => false);
   const hasPendingConversationDeleteRef = useRef<() => boolean>(() => false);
   const [showHistory, setShowHistory] = useState(false);
@@ -1024,16 +1031,30 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   );
 
   const historyLoadedOkRef = useRef(false);
-  const loadHistory = useCallback(async () => {
+  const loadHistory = useCallback(async (options?: { force?: boolean }) => {
+    const requestEpoch = ++historyEpochRef.current;
+    historyLoadingRef.current = true;
+    setHistoryLoading(true);
     try {
-      const { conversations } = consumeBootConversations() ?? (await api.conversations());
+      // The first load may already be in memory from startup; a retry never is.
+      const { conversations } =
+        (options?.force ? null : consumeBootConversations()) ??
+        (await api.conversations(options?.force ? { force: true } : undefined));
+      if (!mountedRef.current || requestEpoch !== historyEpochRef.current) return;
       setHistory(
         conversations.filter((c) => !isConversationHiddenRef.current(c.id)),
       );
+      setHistoryError(false);
       historyLoadedOkRef.current = true;
     } catch {
+      if (!mountedRef.current || requestEpoch !== historyEpochRef.current) return;
       historyLoadedOkRef.current = false;
-      /* history is a convenience; failing to load it is not worth surfacing */
+      setHistoryError(true);
+    } finally {
+      if (mountedRef.current && requestEpoch === historyEpochRef.current) {
+        historyLoadingRef.current = false;
+        setHistoryLoading(false);
+      }
     }
   }, []);
 
@@ -2805,10 +2826,17 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     [isBusy, send],
   );
 
+  const retryHistory = useCallback(() => {
+    void loadHistory({ force: true });
+  }, [loadHistory]);
+
   const openHistory = useCallback(() => {
     setHasOpenedHistory(true);
     setShowHistory(true);
-  }, []);
+    if (!historyLoadedOkRef.current && !historyLoadingRef.current) {
+      void loadHistory({ force: true });
+    }
+  }, [loadHistory]);
 
   const closeHistory = useCallback(() => setShowHistory(false), []);
 
@@ -2822,11 +2850,16 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       },
       move: (dx) => historyDrawerRef.current?.dragTo(dx),
       end: (commit) => {
-        if (commit) setShowHistory(true);
+        if (commit) {
+          setShowHistory(true);
+          if (!historyLoadedOkRef.current && !historyLoadingRef.current) {
+            void loadHistory({ force: true });
+          }
+        }
         setHistoryPeeking(false);
       },
     }),
-    [],
+    [loadHistory],
   );
   useTabSwipeLeading(active ? historySwipe : null);
   const handleAttachImageClick = useCallback(() => {
@@ -2938,6 +2971,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       {active && (
         <ChatHistorySidebar
           history={history}
+          loading={historyLoading}
+          error={historyError}
+          onRetry={retryHistory}
           conversationId={conversationId}
           lang={lang}
           onNewChat={startNewChat}
@@ -2963,6 +2999,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
               peeking={historyPeeking}
               onClose={closeHistory}
               history={history}
+              loading={historyLoading}
+              error={historyError}
+              onRetry={retryHistory}
               conversationId={conversationId}
               lang={lang}
               onNewChat={startNewChat}
@@ -3794,8 +3833,13 @@ export const ChatComposer = memo(
   }),
 );
 
+const NOOP_RETRY = () => {};
+
 export const ChatHistorySidebar = memo(function ChatHistorySidebar({
   history,
+  loading = false,
+  error = false,
+  onRetry = NOOP_RETRY,
   conversationId,
   lang,
   onNewChat,
@@ -3803,6 +3847,9 @@ export const ChatHistorySidebar = memo(function ChatHistorySidebar({
   onRemoveConversation,
 }: {
   history: ChatHistoryItem[];
+  loading?: boolean;
+  error?: boolean;
+  onRetry?: () => void;
   conversationId: number | null;
   lang: "el" | "en";
   onNewChat: () => void;
@@ -3829,7 +3876,36 @@ export const ChatHistorySidebar = memo(function ChatHistorySidebar({
         </div>
 
         <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-3 pb-3">
-          {history.length === 0 ? (
+          {error && (
+            // A dead connection takes the banner's own chunk down with it, so the
+            // boundary shows the same message and retry by itself.
+            <ChunkErrorBoundary
+              variant="compact"
+              message={t("chat.historyLoadFailed")}
+              onRetry={() => {
+                InlineErrorBanner.reset();
+                onRetry?.();
+              }}
+            >
+              <Suspense fallback={null}>
+                <InlineErrorBanner
+                  message={t("chat.historyLoadFailed")}
+                  onRetry={onRetry}
+                  retrying={loading}
+                  className="mb-2 flex-wrap px-3 py-2.5"
+                />
+              </Suspense>
+            </ChunkErrorBoundary>
+          )}
+          {loading && history.length === 0 ? (
+            <div role="status" aria-label={t("common.loading")} className="space-y-1">
+              {Array.from({ length: 4 }, (_, i) => (
+                <div key={i} className="rounded-xl px-3 py-2.5">
+                  <div className={`skeleton h-4 ${i % 2 === 0 ? "w-4/5" : "w-3/5"}`} />
+                </div>
+              ))}
+            </div>
+          ) : !loading && !error && history.length === 0 ? (
             <p className="px-2 py-3 text-subhead text-label-3">
               {t("chat.historyEmpty", {
                 defaultValue:
@@ -3838,7 +3914,7 @@ export const ChatHistorySidebar = memo(function ChatHistorySidebar({
                     : "Your conversations will show up here.",
               })}
             </p>
-          ) : (
+          ) : history.length > 0 ? (
             history.map((conversation) => {
               const current = conversationId === conversation.id;
               return (
@@ -3871,7 +3947,7 @@ export const ChatHistorySidebar = memo(function ChatHistorySidebar({
                 </div>
               );
             })
-          )}
+          ) : null}
         </div>
       </div>
     </SidebarSlot>

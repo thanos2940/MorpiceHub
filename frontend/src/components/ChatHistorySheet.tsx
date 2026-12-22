@@ -4,7 +4,10 @@ import { useTranslation } from "react-i18next";
 import { UNDO_DELETE_DURATION_SECONDS } from "../utils/undo";
 
 import { ComposeIcon, TrashIcon } from "./Icons";
+import { InlineErrorBanner } from "./InlineErrorBanner";
 import { Drawer, type DrawerHandle } from "./Drawer";
+
+const NOOP = () => {};
 
 export interface ChatHistoryItem {
   id: number;
@@ -37,6 +40,9 @@ export const ChatHistorySheet = memo(
       peeking?: boolean;
       onClose: () => void;
       history: ChatHistoryItem[];
+      loading?: boolean;
+      error?: boolean;
+      onRetry?: () => void;
       conversationId: number | null;
       lang: "el" | "en";
       onNewChat: () => void;
@@ -49,6 +55,9 @@ export const ChatHistorySheet = memo(
       peeking = false,
       onClose,
       history,
+      loading = false,
+      error = false,
+      onRetry = NOOP,
       conversationId,
       lang,
       onNewChat,
@@ -84,14 +93,34 @@ export const ChatHistorySheet = memo(
           <span>{t("chat.newChat")}</span>
         </button>
 
-        {history.length === 0 ? (
+        {error && (
+          <InlineErrorBanner
+            message={t("chat.historyLoadFailed")}
+            onRetry={onRetry}
+            retrying={loading}
+            className="mt-4"
+          />
+        )}
+
+        {loading && history.length === 0 ? (
+          <div role="status" aria-label={t("common.loading")} className="mt-4 space-y-0.5">
+            {Array.from({ length: 4 }, (_, i) => (
+              <div key={i} className="flex min-h-[52px] items-center rounded-[14px] px-3 py-2">
+                <div className="min-w-0 flex-1 space-y-2">
+                  <div className={`skeleton h-4 ${i % 2 === 0 ? "w-2/3" : "w-1/2"}`} />
+                  <div className="skeleton h-3 w-1/3" />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : !loading && !error && history.length === 0 ? (
           <p className="px-4 py-10 text-center text-subhead text-label-2">
             {t("chat.historyEmptySheet", {
               defaultValue:
                 lang === "el" ? "Δεν υπάρχουν προηγούμενες συνομιλίες" : "No previous conversations",
             })}
           </p>
-        ) : (
+        ) : history.length > 0 ? (
           <ul className="mt-4 space-y-0.5">
             {history.map((conversation) => {
               const current = conversationId === conversation.id;
@@ -133,7 +162,7 @@ export const ChatHistorySheet = memo(
               );
             })}
           </ul>
-        )}
+        ) : null}
         {history.length > 0 && (
           <p className="mt-3 px-3 text-footnote text-label-3">
             {t("chat.historyDeleteHint", {
