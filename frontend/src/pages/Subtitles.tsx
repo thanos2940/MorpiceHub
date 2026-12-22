@@ -19,6 +19,7 @@ import {
   NetworkError,
   peekApiCache,
   RequestTimeoutError,
+  resolveApiErrorCodeMessage,
   subscribeApiCache,
   type SubtitleCandidate,
   type SubtitleEpisode,
@@ -164,7 +165,13 @@ export function resolveSubtitleError(
     const errorCode = err.errorCode?.trim() || undefined;
     if (errorCode) {
       return {
-        message: t(`subtitles.errors.${errorCode}`, { defaultValue: fallback }),
+        message: resolveApiErrorCodeMessage(
+          errorCode,
+          err.retryAfterSeconds,
+          t,
+          "subtitles.errors",
+          fallback,
+        ),
         diagnostic: { code: errorCode },
       };
     }

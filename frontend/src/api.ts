@@ -1,4 +1,5 @@
 /** Typed client for the hub API. */
+import type { TFunction } from "i18next";
 
 export interface User {
   id: number;
@@ -488,16 +489,94 @@ export interface SubtitleTarget {
   retranslate?: boolean;
 }
 
+/**
+ * Parse an HTTP `Retry-After` header value into whole non-negative seconds.
+ * Supports integer delta-seconds and HTTP-date values; returns `undefined`
+ * when the header is missing or invalid.
+ */
+export function parseRetryAfterHeader(
+  headerValue: string | null | undefined,
+  nowMs: number = Date.now(),
+): number | undefined {
+  if (typeof headerValue !== "string") return undefined;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return undefined;
+
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    return Number.isSafeInteger(seconds) && seconds >= 0 ? seconds : undefined;
+  }
+
+  // Reject signed or decimal numeric strings so Date.parse cannot misinterpret them.
+  if (/^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) {
+    return undefined;
+  }
+
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedMs)) return undefined;
+  const deltaMs = parsedMs - nowMs;
+  if (deltaMs <= 0) return 0;
+  return Math.ceil(deltaMs / 1000);
+}
+
+export type ApiErrorTranslationNamespace =
+  | "admin.errors"
+  | "requests.errors"
+  | "subtitles.errors";
+
+/**
+ * Resolve a structured `ApiError.errorCode` against an i18n error catalog,
+ * formatting the `service_temporarily_unavailable_retry` variant when a
+ * positive `retryAfterSeconds` cooldown is present.
+ */
+export function resolveApiErrorCodeMessage(
+  errorCode: string,
+  retryAfterSeconds: number | undefined,
+  t: TFunction,
+  namespace: ApiErrorTranslationNamespace,
+  fallback: string,
+): string {
+  if (
+    errorCode === "service_temporarily_unavailable" &&
+    typeof retryAfterSeconds === "number" &&
+    Number.isFinite(retryAfterSeconds) &&
+    retryAfterSeconds > 0
+  ) {
+    const seconds = Math.floor(retryAfterSeconds);
+    const timelessFallback = t(`${namespace}.service_temporarily_unavailable`, {
+      defaultValue: fallback,
+    });
+    return t(`${namespace}.service_temporarily_unavailable_retry`, {
+      seconds,
+      defaultValue: timelessFallback,
+    });
+  }
+  return t(`${namespace}.${errorCode}`, { defaultValue: fallback });
+}
+
 export class ApiError extends Error {
   status: number;
   detail: unknown;
   errorCode?: string;
+  retryAfterSeconds?: number;
 
-  constructor(status: number, detail: unknown, errorCode?: string) {
+  constructor(
+    status: number,
+    detail: unknown,
+    errorCode?: string,
+    retryAfterSeconds?: number,
+  ) {
     super(typeof detail === "string" ? detail : `Request failed (${status})`);
     this.status = status;
     this.detail = detail;
     this.errorCode = errorCode;
+    if (
+      typeof retryAfterSeconds === "number" &&
+      Number.isFinite(retryAfterSeconds) &&
+      retryAfterSeconds >= 0
+    ) {
+      this.retryAfterSeconds = Math.floor(retryAfterSeconds);
+    }
   }
 }
 
@@ -1186,7 +1265,8 @@ async function rawRequest<T>(
       if (error instanceof NetworkError) throw error;
       /* non-JSON error body */
     }
-    throw new ApiError(response.status, detail, errorCode);
+    const retryAfterSeconds = parseRetryAfterHeader(response.headers?.get?.("Retry-After"));
+    throw new ApiError(response.status, detail, errorCode, retryAfterSeconds);
   }
 
   emitApiTransport({ type: "online" });
@@ -1411,7 +1491,8 @@ async function claimLogin(): Promise<User | typeof PIN_PENDING> {
       if (error instanceof NetworkError) throw error;
       /* non-JSON error body */
     }
-    throw new ApiError(response.status, detail, errorCode);
+    const retryAfterSeconds = parseRetryAfterHeader(response.headers?.get?.("Retry-After"));
+    throw new ApiError(response.status, detail, errorCode, retryAfterSeconds);
   }
 
   emitApiTransport({ type: "online" });

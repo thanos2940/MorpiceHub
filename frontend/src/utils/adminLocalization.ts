@@ -4,6 +4,7 @@ import {
   ApiError,
   NetworkError,
   RequestTimeoutError,
+  resolveApiErrorCodeMessage,
   type IntegrationDiagnostic,
   type PlexLibrariesError,
   type SharedMutationItem,
@@ -37,7 +38,13 @@ export function resolveAdminError(
       typeof err.detail === "string" && err.detail.trim() ? err.detail.trim() : undefined;
     const errorCode = err.errorCode?.trim() || undefined;
     const message = errorCode
-      ? t(`admin.errors.${errorCode}`, { defaultValue: fallback })
+      ? resolveApiErrorCodeMessage(
+          errorCode,
+          err.retryAfterSeconds,
+          t,
+          "admin.errors",
+          fallback,
+        )
       : fallback;
     const code = errorCode ?? err.status;
     return {
