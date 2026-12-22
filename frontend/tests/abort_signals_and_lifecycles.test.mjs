@@ -1071,7 +1071,7 @@ describe("Search, subtitle lookup, closeSelection, and page polling abort lifecy
     );
     assert.match(
       layoutSrc,
-      /api\.adminOverview\(\{\s*signal,\s*revalidate:\s*"await"\s*\}\)/,
+      /api\.adminAttention\(\{\s*signal,\s*revalidate:\s*"await"\s*\}\)/,
       "Layout.tsx useAdminAttentionCount must poll with revalidate: 'await'",
     );
   });

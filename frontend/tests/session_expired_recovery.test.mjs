@@ -243,16 +243,10 @@ describe("Session-expired recovery & badge polling pause", () => {
       if (url.endsWith("/subtitles/unseen")) {
         return jsonResponse({ unseen: 2 });
       }
-      if (url.endsWith("/admin/overview")) {
+      if (url.endsWith("/admin/attention")) {
         return jsonResponse({
           open_escalations: 1,
-          unresolved_escalations: 1,
           pending_approvals: 1,
-          stuck_downloads: 0,
-          active_streams: 0,
-          services: {},
-          disks: [],
-          arr_health: { radarr: [], sonarr: [] },
         });
       }
       return jsonResponse({});
@@ -270,6 +264,7 @@ describe("Session-expired recovery & badge polling pause", () => {
     await flushMicrotasks();
 
     assert.equal(fetchCalls.filter((c) => c.url.endsWith("/subtitles/unseen")).length, 0);
+    assert.equal(fetchCalls.filter((c) => c.url.endsWith("/admin/attention")).length, 0);
     assert.equal(fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length, 0);
 
     // Flipping paused to false (session restored) resumes polling immediately.
@@ -278,7 +273,8 @@ describe("Session-expired recovery & badge polling pause", () => {
     await flushMicrotasks();
 
     assert.equal(fetchCalls.filter((c) => c.url.endsWith("/subtitles/unseen")).length, 1);
-    assert.equal(fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length, 1);
+    assert.equal(fetchCalls.filter((c) => c.url.endsWith("/admin/attention")).length, 1);
+    assert.equal(fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length, 0);
     assert.equal(subHook.current, 2);
     assert.equal(adminHook.current, 2);
 

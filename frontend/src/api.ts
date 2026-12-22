@@ -666,6 +666,7 @@ const STATIC: CachePolicy = { ttlMs: 300_000, staleMs: 600_000 };
  * them without going through `request()`.
  */
 const EXACT_CACHE_POLICIES: Record<string, CachePolicy> = {
+  "/admin/attention": LIVE,
   "/admin/overview": LIVE,
   "/status": LIVE,
   "/status/me": LIVE,
@@ -774,6 +775,22 @@ function writeCacheEntry<T>(path: string, data: T, policy: CachePolicy): T {
   }
   if (!isUnchanged) {
     notifyCacheListeners(path, storedData);
+  }
+  if (path === "/admin/overview" && storedData && typeof storedData === "object") {
+    const ov = storedData as Partial<AdminOverview>;
+    if (
+      typeof ov.open_escalations === "number" ||
+      typeof ov.pending_approvals === "number"
+    ) {
+      writeCacheEntry<AdminAttention>(
+        "/admin/attention",
+        {
+          open_escalations: Math.max(0, ov.open_escalations ?? 0),
+          pending_approvals: Math.max(0, ov.pending_approvals ?? 0),
+        },
+        EXACT_CACHE_POLICIES["/admin/attention"],
+      );
+    }
   }
   return storedData;
 }
@@ -943,6 +960,7 @@ const INTEGRATION_SERVICE_INVALIDATION_TARGETS: Record<string, readonly string[]
     "/requests/upcoming",
   ],
   pulsarr: [
+    "/admin/attention",
     "/admin/approvals",
     "/admin/quotas",
     "/requests/me",
@@ -1035,6 +1053,7 @@ function invalidationTargetsForMutation(path: string, method: string): string[] 
     return [
       "/status/escalations/mine",
       "/admin/escalations",
+      "/admin/attention",
       "/admin/overview",
       "/chat/conversations",
       "/chat/conversations/",
@@ -1054,6 +1073,7 @@ function invalidationTargetsForMutation(path: string, method: string): string[] 
       "/admin/requests",
       "/admin/approvals",
       "/admin/quotas",
+      "/admin/attention",
       "/admin/overview",
     ];
   }
@@ -1077,11 +1097,23 @@ function invalidationTargetsForMutation(path: string, method: string): string[] 
     return ["/subtitles/me", "/subtitles/unseen"];
   }
   if (path.startsWith("/subtitles/") && path.endsWith("/escalate")) {
-    return ["/subtitles/me", "/status/escalations/mine", "/admin/escalations", "/admin/overview"];
+    return [
+      "/subtitles/me",
+      "/status/escalations/mine",
+      "/admin/escalations",
+      "/admin/attention",
+      "/admin/overview",
+    ];
   }
 
   if (path.startsWith("/admin/approvals/")) {
-    return ["/admin/approvals", "/admin/overview", "/admin/quotas", "/requests/me"];
+    return [
+      "/admin/approvals",
+      "/admin/attention",
+      "/admin/overview",
+      "/admin/quotas",
+      "/requests/me",
+    ];
   }
   if (path === "/admin/downloads/remediate") {
     return ["/admin/downloads", "/status/downloads", "/admin/overview", "/requests/me"];
@@ -1090,7 +1122,12 @@ function invalidationTargetsForMutation(path: string, method: string): string[] 
     return ["/admin/shared-mutations", "/admin/overview"];
   }
   if (path.startsWith("/admin/escalations/")) {
-    return ["/admin/escalations", "/admin/overview", "/status/escalations/mine"];
+    return [
+      "/admin/escalations",
+      "/admin/attention",
+      "/admin/overview",
+      "/status/escalations/mine",
+    ];
   }
   if (path.startsWith("/admin/integrations/")) {
     return invalidationTargetsForIntegration(parseIntegrationServiceFromMutationPath(path));
@@ -1743,6 +1780,8 @@ export const api = {
     }),
 
   // --- admin --------------------------------------------------------------
+  adminAttention: (options?: GetRequestOptions) =>
+    request<AdminAttention>("/admin/attention", undefined, DEFAULT_TIMEOUT_MS, options),
   adminOverview: (options?: GetRequestOptions) =>
     request<AdminOverview>("/admin/overview", undefined, DEFAULT_TIMEOUT_MS, options),
   testIntegration: (service: string) =>
@@ -1863,6 +1902,11 @@ export const api = {
     }),
   pushTest: () => request<{ delivered: number }>("/push/test", { method: "POST" }),
 };
+
+export interface AdminAttention {
+  open_escalations: number;
+  pending_approvals: number;
+}
 
 export interface AdminOverview {
   open_escalations: number;
