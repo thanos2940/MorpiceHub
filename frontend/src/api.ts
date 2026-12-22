@@ -823,12 +823,40 @@ export function peekApiCache<T>(path: string): T | undefined {
   return entry.data as T;
 }
 
+function hasNonEmptyRecord(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  for (const key in value) {
+    if (Object.prototype.hasOwnProperty.call(value, key)) return true;
+  }
+  return false;
+}
+
 function isDegradedErrorPayload(path: string, data: unknown): boolean {
-  if (!data || typeof data !== "object") return false;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+  const record = data as Record<string, unknown>;
   const queryIndex = path.indexOf("?");
   const pathname = queryIndex === -1 ? path : path.slice(0, queryIndex);
-  if (pathname === "/admin/plex/libraries") {
-    return Boolean((data as Record<string, unknown>).libraries_error);
+  if (pathname === "/admin/plex/libraries" && Boolean(record.libraries_error)) {
+    return true;
+  }
+  if (hasNonEmptyRecord(record.degraded)) {
+    return true;
+  }
+  const arrHealth = record.arr_health;
+  if (
+    arrHealth &&
+    typeof arrHealth === "object" &&
+    !Array.isArray(arrHealth) &&
+    hasNonEmptyRecord((arrHealth as Record<string, unknown>).degraded)
+  ) {
+    return true;
+  }
+  if (
+    record.available === false &&
+    record.maintenance !== true &&
+    record.telemetry_state !== "unconfigured"
+  ) {
+    return true;
   }
   return false;
 }
