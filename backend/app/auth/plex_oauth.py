@@ -13,7 +13,12 @@ from typing import Any
 from urllib.parse import urlencode
 
 from app.config import settings
-from app.integrations.base import IntegrationError, ServiceClient
+from app.integrations.base import (
+    CircuitBreakerOpenError,
+    IntegrationError,
+    ServiceClient,
+    ServiceMaintenanceError,
+)
 from app.integrations.plex import PLEX_TV, client_identifier, plex_client_headers
 from app.integrations.tautulli import tautulli
 
@@ -92,11 +97,47 @@ def _public_error(exc: Exception) -> str:
     return "upstream check failed"
 
 
+def _log_authorisation_error(backend: str, exc: Exception) -> None:
+    """Log expected maintenance/breaker cooldowns at INFO and unexpected errors at WARNING."""
+    if isinstance(exc, ServiceMaintenanceError):
+        log.info("%s authorisation check skipped (maintenance mode): %s", backend, exc)
+    elif isinstance(exc, CircuitBreakerOpenError):
+        log.info("%s authorisation check skipped (circuit breaker open): %s", backend, exc)
+    else:
+        log.warning("%s authorisation check failed: %s", backend, exc)
+
+
+def _select_primary_integration_error(
+    errors: list[IntegrationError],
+) -> IntegrationError | None:
+    """Pick the most actionable IntegrationError across failed auth backends.
+
+    Precedence:
+    1. ServiceMaintenanceError
+    2. CircuitBreakerOpenError (shortest positive retry_after when multiple are open)
+    3. First generic IntegrationError
+    """
+    if not errors:
+        return None
+    for err in errors:
+        if isinstance(err, ServiceMaintenanceError):
+            return err
+    breaker_errors = [err for err in errors if isinstance(err, CircuitBreakerOpenError)]
+    if breaker_errors:
+        positive_breakers = [err for err in breaker_errors if err.retry_after > 0]
+        if positive_breakers:
+            return min(positive_breakers, key=lambda err: err.retry_after)
+        return breaker_errors[0]
+    return errors[0]
+
+
 async def authorise(account: dict, token: str) -> dict:
     """Decide whether this Plex account may use the hub, and with what role.
 
     Returns {"allowed": bool, "is_admin": bool, "tautulli_user_id": str | None,
-             "reason": str}.
+             "reason": str, "upstream_error": str | None,
+             "upstream_exception": IntegrationError | None,
+             "upstream_errors": list[IntegrationError]}.
     """
     plex_user_id = account["plex_user_id"]
 
@@ -114,6 +155,7 @@ async def authorise(account: dict, token: str) -> dict:
 
     checks_attempted = 0
     errors: list[str] = []
+    integration_errors: list[IntegrationError] = []
 
     # Primary check: Tautulli knows every account that has streamed here, and
     # gives us the id needed for per-user session lookups in one step.
@@ -127,10 +169,14 @@ async def authorise(account: dict, token: str) -> dict:
                     "tautulli_user_id": str(user.get("user_id")),
                     "reason": "known to Tautulli",
                     "upstream_error": None,
+                    "upstream_exception": None,
+                    "upstream_errors": [],
                 }
         except Exception as exc:  # noqa: BLE001 - fall through to the backup check
-            log.warning("Tautulli authorisation check failed: %s", exc)
+            _log_authorisation_error("Tautulli", exc)
             errors.append(_public_error(exc))
+            if isinstance(exc, IntegrationError):
+                integration_errors.append(exc)
 
     # Fallback: a user with access who has never streamed won't be in Tautulli
     # yet, but the server will appear among their Plex resources.
@@ -145,10 +191,14 @@ async def authorise(account: dict, token: str) -> dict:
                         "tautulli_user_id": None,
                         "reason": "shared server access",
                         "upstream_error": None,
+                        "upstream_exception": None,
+                        "upstream_errors": [],
                     }
         except Exception as exc:  # noqa: BLE001
-            log.warning("Plex resources authorisation check failed: %s", exc)
+            _log_authorisation_error("Plex resources", exc)
             errors.append(_public_error(exc))
+            if isinstance(exc, IntegrationError):
+                integration_errors.append(exc)
 
     if checks_attempted > 0 and len(errors) == checks_attempted:
         return {
@@ -157,6 +207,8 @@ async def authorise(account: dict, token: str) -> dict:
             "tautulli_user_id": None,
             "reason": "authorisation backends unavailable",
             "upstream_error": "; ".join(errors),
+            "upstream_exception": _select_primary_integration_error(integration_errors),
+            "upstream_errors": integration_errors,
         }
 
     return {
@@ -165,4 +217,6 @@ async def authorise(account: dict, token: str) -> dict:
         "tautulli_user_id": None,
         "reason": "no access to this server",
         "upstream_error": None,
+        "upstream_exception": None,
+        "upstream_errors": [],
     }

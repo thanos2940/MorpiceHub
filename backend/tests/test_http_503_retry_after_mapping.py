@@ -11,6 +11,7 @@ from starlette.requests import Request
 
 from app import subtitles
 from app.auth.plex_oauth import plex_tv
+from app.config import settings
 from app.errors import (
     StructuredHTTPException,
     integration_error_response,
@@ -32,6 +33,7 @@ from app.integrations.omnisub import (
 )
 from app.integrations.plex_discover import plex_discover
 from app.integrations.pulsarr import pulsarr
+from app.integrations.tautulli import tautulli
 from app.main import integration_error_handler
 from app.models import SubtitleRequest, User
 from app.routers.admin import _raise_http_error
@@ -340,6 +342,210 @@ def test_auth_pin_and_claim_map_maintenance_breaker_and_generic_errors(
     r_acct_502 = client.post("/api/auth/claim")
     assert r_acct_502.status_code == 502
     assert r_acct_502.json()["error_code"] == "plex_auth_failed"
+
+
+def _setup_claim_authorise_env(client: TestClient, monkeypatch, *, plex_user_id: str = "2002") -> None:
+    client.cookies.set(PIN_COOKIE_NAME, issue_pin_cookie(1234, "ABCD"))
+    monkeypatch.setattr(settings, "admin_plex_user_id", "1")
+    monkeypatch.setattr(settings, "plex_machine_id", "machine-abc")
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli-503:8181")
+    monkeypatch.setattr(tautulli, "api_key", "tautulli-key")
+    monkeypatch.setattr(pulsarr, "base_url", "")
+    monkeypatch.setattr(pulsarr, "api_key", "")
+
+    async def ok_check_pin(_pin_id: int, _code: str):
+        return "plex-auth-token"
+
+    async def ok_get_account(_token: str):
+        return {
+            "plex_user_id": plex_user_id,
+            "plex_uuid": f"uuid-{plex_user_id}",
+            "username": f"user-{plex_user_id}",
+            "email": f"user-{plex_user_id}@example.com",
+            "avatar_url": None,
+        }
+
+    monkeypatch.setattr(plex_tv, "check_pin", ok_check_pin)
+    monkeypatch.setattr(plex_tv, "get_account", ok_get_account)
+
+
+def test_auth_claim_authorise_maintenance_breaker_mixed_and_generic_502(
+    client: TestClient, monkeypatch, caplog
+):
+    _setup_claim_authorise_env(client, monkeypatch)
+
+    # 1. Both backends in maintenance -> 503, service_in_maintenance, no Retry-After, INFO only
+    async def maint_tautulli(_uid: str):
+        raise ServiceMaintenanceError("tautulli")
+
+    async def maint_resources(_tok: str):
+        raise ServiceMaintenanceError("plex.tv")
+
+    monkeypatch.setattr(tautulli, "find_user", maint_tautulli)
+    monkeypatch.setattr(plex_tv, "get_resources", maint_resources)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="app.auth.plex_oauth"):
+        with caplog.at_level(logging.INFO, logger="app.routers.auth"):
+            r_maint = client.post("/api/auth/claim")
+    assert r_maint.status_code == 503
+    assert "retry-after" not in {k.lower() for k in r_maint.headers}
+    body_maint = r_maint.json()
+    assert body_maint["error_code"] == "service_in_maintenance"
+    assert "tautulli" in body_maint["detail"].lower()
+    assert "plex.tv" in body_maint["detail"].lower()
+    assert _warnings_or_higher(caplog.records) == []
+
+    # 2. Both backends open circuit breakers -> 503, shortest positive Retry-After, INFO only
+    async def cb_tautulli_45(_uid: str):
+        raise CircuitBreakerOpenError("tautulli", 45)
+
+    async def cb_resources_14(_tok: str):
+        raise CircuitBreakerOpenError("plex.tv", 14)
+
+    monkeypatch.setattr(tautulli, "find_user", cb_tautulli_45)
+    monkeypatch.setattr(plex_tv, "get_resources", cb_resources_14)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="app.auth.plex_oauth"):
+        with caplog.at_level(logging.INFO, logger="app.routers.auth"):
+            r_cb = client.post("/api/auth/claim")
+    assert r_cb.status_code == 503
+    assert r_cb.headers.get("retry-after") == "14"
+    body_cb = r_cb.json()
+    assert body_cb["error_code"] == "service_temporarily_unavailable"
+    assert "tautulli" in body_cb["detail"].lower()
+    assert "plex.tv" in body_cb["detail"].lower()
+    assert _warnings_or_higher(caplog.records) == []
+
+    # 2b. Zero retry_after vs positive retry_after -> prefers shortest positive retry_after
+    async def cb_tautulli_zero(_uid: str):
+        raise CircuitBreakerOpenError("tautulli", 0)
+
+    async def cb_resources_19(_tok: str):
+        raise CircuitBreakerOpenError("plex.tv", 19)
+
+    monkeypatch.setattr(tautulli, "find_user", cb_tautulli_zero)
+    monkeypatch.setattr(plex_tv, "get_resources", cb_resources_19)
+    r_cb_pos = client.post("/api/auth/claim")
+    assert r_cb_pos.status_code == 503
+    assert r_cb_pos.headers.get("retry-after") == "19"
+    assert r_cb_pos.json()["error_code"] == "service_temporarily_unavailable"
+
+    # 3a. Mixed: maintenance + circuit breaker -> maintenance wins (no Retry-After), INFO only
+    monkeypatch.setattr(tautulli, "find_user", maint_tautulli)
+    monkeypatch.setattr(plex_tv, "get_resources", cb_resources_14)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="app.auth.plex_oauth"):
+        with caplog.at_level(logging.INFO, logger="app.routers.auth"):
+            r_mixed_mc = client.post("/api/auth/claim")
+    assert r_mixed_mc.status_code == 503
+    assert "retry-after" not in {k.lower() for k in r_mixed_mc.headers}
+    assert r_mixed_mc.json()["error_code"] == "service_in_maintenance"
+    assert _warnings_or_higher(caplog.records) == []
+
+    # 3b. Mixed: generic IntegrationError + maintenance -> maintenance wins, no raw leak
+    async def generic_tautulli(_uid: str):
+        raise IntegrationError("tautulli", "secret-tautulli-body: HTTP 500", status_code=500)
+
+    monkeypatch.setattr(tautulli, "find_user", generic_tautulli)
+    monkeypatch.setattr(plex_tv, "get_resources", maint_resources)
+    r_mixed_gm = client.post("/api/auth/claim")
+    assert r_mixed_gm.status_code == 503
+    assert "retry-after" not in {k.lower() for k in r_mixed_gm.headers}
+    body_gm = r_mixed_gm.json()
+    assert body_gm["error_code"] == "service_in_maintenance"
+    assert "secret-tautulli-body" not in body_gm["detail"]
+
+    # 3c. Mixed: generic IntegrationError + circuit breaker -> breaker wins with Retry-After
+    monkeypatch.setattr(tautulli, "find_user", generic_tautulli)
+    monkeypatch.setattr(plex_tv, "get_resources", cb_resources_14)
+    r_mixed_gc = client.post("/api/auth/claim")
+    assert r_mixed_gc.status_code == 503
+    assert r_mixed_gc.headers.get("retry-after") == "14"
+    assert r_mixed_gc.json()["error_code"] == "service_temporarily_unavailable"
+
+    # 4. Both backends generic IntegrationError -> 502, plex_auth_failed, mentions both backends, WARNING
+    async def generic_resources(_tok: str):
+        raise IntegrationError("plex.tv", "secret-plex-body: timeout")
+
+    monkeypatch.setattr(tautulli, "find_user", generic_tautulli)
+    monkeypatch.setattr(plex_tv, "get_resources", generic_resources)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="app.auth.plex_oauth"):
+        with caplog.at_level(logging.INFO, logger="app.routers.auth"):
+            r_502 = client.post("/api/auth/claim")
+    assert r_502.status_code == 502
+    assert "retry-after" not in {k.lower() for k in r_502.headers}
+    body_502 = r_502.json()
+    assert body_502["error_code"] == "plex_auth_failed"
+    assert "tautulli" in body_502["detail"].lower()
+    assert "plex.tv" in body_502["detail"].lower()
+    assert "secret-tautulli-body" not in body_502["detail"]
+    assert "secret-plex-body" not in body_502["detail"]
+    assert len(_warnings_or_higher(caplog.records)) >= 1
+
+
+def test_auth_claim_single_backend_fallback_and_pulsarr_mapping_log_levels(
+    client: TestClient, monkeypatch, caplog
+):
+    _setup_claim_authorise_env(client, monkeypatch, plex_user_id="3003")
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr-503:3003")
+    monkeypatch.setattr(pulsarr, "api_key", "pulsarr-key")
+
+    async def maint_tautulli(_uid: str):
+        raise ServiceMaintenanceError("tautulli")
+
+    async def ok_resources(_tok: str):
+        return [{"clientIdentifier": "machine-abc"}]
+
+    monkeypatch.setattr(tautulli, "find_user", maint_tautulli)
+    monkeypatch.setattr(plex_tv, "get_resources", ok_resources)
+
+    # 1. Pulsarr in maintenance + Tautulli in maintenance (Plex fallback succeeds) -> 200, INFO only
+    async def maint_pulsarr(_username: str, _uuid: str | None = None):
+        raise ServiceMaintenanceError("pulsarr")
+
+    monkeypatch.setattr(pulsarr, "find_user", maint_pulsarr)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="app.auth.plex_oauth"):
+        with caplog.at_level(logging.INFO, logger="app.routers.auth"):
+            r_maint = client.post("/api/auth/claim")
+    assert r_maint.status_code == 200
+    assert _warnings_or_higher(caplog.records) == []
+    assert any(
+        r.name == "app.routers.auth" and "maintenance mode" in r.getMessage()
+        for r in caplog.records
+    )
+
+    # 2. Pulsarr circuit breaker open -> 200, INFO only
+    client.cookies.set(PIN_COOKIE_NAME, issue_pin_cookie(1234, "ABCD"))
+
+    async def cb_pulsarr(_username: str, _uuid: str | None = None):
+        raise CircuitBreakerOpenError("pulsarr", 30)
+
+    monkeypatch.setattr(pulsarr, "find_user", cb_pulsarr)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="app.auth.plex_oauth"):
+        with caplog.at_level(logging.INFO, logger="app.routers.auth"):
+            r_cb = client.post("/api/auth/claim")
+    assert r_cb.status_code == 200
+    assert _warnings_or_higher(caplog.records) == []
+    assert any(
+        r.name == "app.routers.auth" and "circuit breaker open" in r.getMessage()
+        for r in caplog.records
+    )
+
+    # 3. Pulsarr unexpected IntegrationError -> 200, WARNING logged
+    client.cookies.set(PIN_COOKIE_NAME, issue_pin_cookie(1234, "ABCD"))
+
+    async def broken_pulsarr(_username: str, _uuid: str | None = None):
+        raise IntegrationError("pulsarr", "HTTP 500: boom", status_code=500)
+
+    monkeypatch.setattr(pulsarr, "find_user", broken_pulsarr)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="app.routers.auth"):
+        r_err = client.post("/api/auth/claim")
+    assert r_err.status_code == 200
+    assert len(_warnings_or_higher(caplog.records)) == 1
 
 
 # ---------------------------------------------------------------------------
