@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { StaticRouter } from "react-router-dom/server.js";
 import { createServer } from "vite";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const srcDir = path.resolve(__dirname, "../src");
 
 const server = await createServer({
   server: { middlewareMode: true },
@@ -240,13 +246,22 @@ test("Markdown preserves direct-child .prose-hub.prose-chat DOM, cross-block ref
   const completedHtml = renderMarkdownHtml(complexDoc, { compact: true, streaming: false });
   const normalizeInterTagNewlines = (html) => html.replace(/>\n+</g, "><");
 
-  // Streaming and completed renders must emit identical direct-child HTML elements with no extra wrapper divs.
+  // Streaming and completed renders must emit identical direct-child HTML elements
+  // (only tables use the dedicated .prose-table-wrap scroll container).
   assert.equal(
     normalizeInterTagNewlines(streamingHtml),
     normalizeInterTagNewlines(completedHtml),
   );
   assert.ok(streamingHtml.startsWith('<div class="prose-hub prose-chat"><h2>Summary</h2>'));
-  assert.equal((streamingHtml.match(/<div\b/g) ?? []).length, 1, "Must not add wrapper divs around blocks");
+  const withoutTableWrap = streamingHtml.replace(
+    /<div class="prose-table-wrap[^"]*">[\s\S]*?<\/table><\/div><div[^>]*data-scroll-fade="left"[^>]*><\/div><div[^>]*data-scroll-fade="right"[^>]*><\/div><\/div>/g,
+    "",
+  );
+  assert.equal(
+    (withoutTableWrap.match(/<div\b/g) ?? []).length,
+    1,
+    "Must not add wrapper divs around non-table blocks",
+  );
 
   // Internal links stay client-routed without target="_blank"; external links get target + rel.
   assert.ok(streamingHtml.includes('<a href="/guides/direct-play">Direct Play Guide</a>'));
@@ -653,3 +668,99 @@ test("Markdown lexer handles pathological delimiter and bracket inputs in linear
     `Pathological delimiter inputs took too long (${elapsedMs.toFixed(1)} ms); expected < 500 ms`,
   );
 });
+
+test("Markdown wraps tables in a horizontal scroll container with edge fades and preserves alignment while streaming", () => {
+  const tableDoc = [
+    "Here is a 4-column Plex stream comparison:",
+    "",
+    "| Title | Player | Quality | Status |",
+    "| :--- | :---: | :---: | ---: |",
+    "| Oppenheimer (2023) | Apple TV 4K | 2160p HDR10 | Direct Play |",
+    "| Dune: Part Two | Samsung Smart TV | 1080p SDR | Transcoding |",
+  ].join("\n");
+
+  const streamingHtml = renderMarkdownHtml(tableDoc, { compact: true, streaming: true });
+  const completedHtml = renderMarkdownHtml(tableDoc, { compact: true, streaming: false });
+  const normalizeInterTagNewlines = (html) => html.replace(/>\n+</g, "><");
+
+  assert.equal(
+    normalizeInterTagNewlines(streamingHtml),
+    normalizeInterTagNewlines(completedHtml),
+  );
+
+  assert.match(
+    streamingHtml,
+    /<div class="prose-table-wrap relative max-w-full"><div class="prose-table-scroll overflow-x-auto overscroll-x-contain scrollbar-none"><table>/,
+    "Table must be wrapped in .prose-table-wrap and .prose-table-scroll",
+  );
+  assert.match(
+    streamingHtml,
+    /<div aria-hidden="true" data-scroll-fade="left" class="pointer-events-none absolute inset-y-0 left-0 w-10 bg-gradient-to-r from-canvas via-canvas\/80 to-transparent transition-opacity duration-200 opacity-0"><\/div>/,
+    "Table wrapper must include a warm-canvas left scroll fade overlay",
+  );
+  assert.match(
+    streamingHtml,
+    /<div aria-hidden="true" data-scroll-fade="right" class="pointer-events-none absolute inset-y-0 right-0 w-10 bg-gradient-to-l from-canvas via-canvas\/80 to-transparent transition-opacity duration-200 opacity-0"><\/div>/,
+    "Table wrapper must include a warm-canvas right scroll fade overlay",
+  );
+
+  // Column alignments survive in both streaming and completed renders.
+  for (const html of [streamingHtml, completedHtml]) {
+    assert.ok(html.includes('<th style="text-align:left">Title</th>'));
+    assert.ok(html.includes('<th style="text-align:center">Player</th>'));
+    assert.ok(html.includes('<th style="text-align:center">Quality</th>'));
+    assert.ok(html.includes('<th style="text-align:right">Status</th>'));
+    assert.ok(html.includes('<td style="text-align:left">Oppenheimer (2023)</td>'));
+    assert.ok(html.includes('<td style="text-align:right">Direct Play</td>'));
+  }
+
+  // Verify MarkdownTableScroll.tsx attaches ResizeObserver, MutationObserver, and rAF cleanup.
+  const tableScrollSrc = fs.readFileSync(path.join(srcDir, "components/MarkdownTableScroll.tsx"), "utf8");
+  assert.match(tableScrollSrc, /new ResizeObserver\(/, "Table wrapper must observe ResizeObserver");
+  assert.match(tableScrollSrc, /new MutationObserver\(/, "Table wrapper must observe MutationObserver");
+  assert.match(tableScrollSrc, /\brequestAnimationFrame\(/, "Table wrapper must coalesce reads with rAF");
+  assert.match(tableScrollSrc, /\bcancelAnimationFrame\(/, "Table wrapper must cancel pending rAF on unmount");
+});
+
+test("index.css keeps overflow-wrap: anywhere on .prose-hub while resetting table layout and cell wrapping", () => {
+  const css = fs.readFileSync(path.join(srcDir, "index.css"), "utf8");
+
+  // Non-table prose retains overflow-wrap: anywhere.
+  assert.match(
+    css,
+    /\.prose-hub\s*\{[^}]*overflow-wrap:\s*anywhere;/,
+    ".prose-hub must keep overflow-wrap: anywhere for non-table prose",
+  );
+
+  // Scroll viewport isolates horizontal overscroll gestures.
+  assert.match(
+    css,
+    /\.prose-hub\s+\.prose-table-scroll\s*\{[^}]*overscroll-behavior-x:\s*contain;/,
+    ".prose-table-scroll must set overscroll-behavior-x: contain",
+  );
+
+  // Table uses standard display: table (not block overflow-x-auto) and resets overflow-wrap / word-break.
+  const tableRuleMatch = css.match(/\.prose-hub\s+table\s*\{([^}]*)\}/);
+  assert.ok(tableRuleMatch, "Expected .prose-hub table rule in index.css");
+  const tableRule = tableRuleMatch[1];
+  assert.doesNotMatch(tableRule, /\bblock\b/, ".prose-hub table must not use display: block");
+  assert.doesNotMatch(tableRule, /\boverflow-x-auto\b/, ".prose-hub table must delegate scrolling to wrapper");
+  assert.match(tableRule, /display:\s*table;/, ".prose-hub table must use standard display: table");
+  assert.match(tableRule, /overflow-wrap:\s*normal;/, ".prose-hub table must reset overflow-wrap to normal");
+  assert.match(tableRule, /word-break:\s*normal;/, ".prose-hub table must reset word-break to normal");
+
+  // Cells reset overflow-wrap / word-break and keep headers single-line with bounded td widths.
+  const cellRuleMatch = css.match(/\.prose-hub\s+th,\s*\.prose-hub\s+td\s*\{([^}]*)\}/);
+  assert.ok(cellRuleMatch, "Expected .prose-hub th, .prose-hub td rule in index.css");
+  assert.match(cellRuleMatch[1], /overflow-wrap:\s*normal;/, "Table cells must reset overflow-wrap");
+  assert.match(cellRuleMatch[1], /word-break:\s*normal;/, "Table cells must reset word-break");
+
+  const thRuleMatch = css.match(/\}\s*\.prose-hub\s+th\s*\{([^}]*)\}/);
+  assert.ok(thRuleMatch, "Expected .prose-hub th rule in index.css");
+  assert.match(thRuleMatch[1], /\bwhitespace-nowrap\b/, ".prose-hub th must keep header text on one line");
+
+  const tdRuleMatch = css.match(/\}\s*\.prose-hub\s+td\s*\{([^}]*)\}/);
+  assert.ok(tdRuleMatch, "Expected .prose-hub td rule in index.css");
+  assert.match(tdRuleMatch[1], /max-width:\s*260px;/, ".prose-hub td must cap cell width for verbose descriptions");
+});
+

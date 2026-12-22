@@ -63,6 +63,7 @@ const CORE_SHARED_MODULES = new Set([
   "src/utils/dateFormat.ts",
   "src/utils/undo.ts",
   "src/hooks/usePresence.ts",
+  "src/components/MarkdownTableScroll.tsx",
 ]);
 
 function getNodeModulePackageName(normalizedId: string): string | null {

@@ -922,6 +922,7 @@
     .prose-reveal > pre,
     .prose-reveal > blockquote,
     .prose-reveal > table,
+    .prose-reveal > .prose-table-wrap,
     .prose-reveal > hr,
     .prose-reveal > h1,
     .prose-reveal > h2,
@@ -1344,15 +1345,30 @@
 .prose-hub hr {
   @apply border-sep;
 }
+.prose-hub .prose-table-scroll {
+  overscroll-behavior-x: contain;
+}
 .prose-hub table {
-  @apply block w-full overflow-x-auto border-collapse text-subhead;
+  @apply border-collapse text-subhead;
+  display: table;
+  min-width: 100%;
+  width: max-content;
+  overflow-wrap: normal;
+  word-break: normal;
 }
 .prose-hub th,
 .prose-hub td {
-  @apply border-b border-sep px-3 py-2 text-left;
+  @apply border-b border-sep px-3 py-2 text-left first:pl-0 last:pr-2;
+  overflow-wrap: normal;
+  word-break: normal;
 }
 .prose-hub th {
-  @apply font-semibold text-label;
+  @apply whitespace-nowrap font-semibold text-label;
+}
+.prose-hub td {
+  @apply whitespace-normal align-top;
+  max-width: 260px;
+  overflow-wrap: break-word;
 }
 
 /* Tighter rhythm inside a conversation. */
