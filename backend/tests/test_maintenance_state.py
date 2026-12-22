@@ -4,6 +4,7 @@ watchdog loops, composite routers, and download telemetry.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from unittest.mock import AsyncMock
 
@@ -923,4 +924,80 @@ async def test_get_server_health_skips_composite_downloads_degraded_when_in_main
         arr_health_fn=arr_mock,
     )
     assert "downloads" in health_outage["degraded"]
+
+
+@pytest.mark.asyncio
+async def test_warm_cached_client_method_raises_maintenance_immediately_without_cache_clear(
+    monkeypatch,
+):
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    radarr.get_queue.cache_clear()
+
+    calls = 0
+
+    async def fake_get(path: str, **kwargs):
+        nonlocal calls
+        calls += 1
+        return {"records": [{"id": 101, "title": "Dune"}]}
+
+    monkeypatch.setattr(radarr, "get", fake_get)
+
+    warm = await radarr.get_queue()
+    assert len(warm) == 1
+    assert calls == 1
+    assert radarr.get_queue.cache_has(radarr) is True
+    assert radarr.get_queue.cache_get(radarr) == warm
+
+    # Enabling maintenance must immediately gate warm cached reads even without cache_clear().
+    set_service_maintenance("radarr", True)
+    with pytest.raises(ServiceMaintenanceError) as exc_info:
+        await radarr.get_queue()
+    assert exc_info.value.service == "radarr"
+    assert radarr.get_queue.cache_has(radarr) is False
+    assert radarr.get_queue.cache_get(radarr) is None
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_inflight_cached_client_method_does_not_repopulate_after_maintenance_toggle(
+    monkeypatch,
+):
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    radarr.get_queue.cache_clear()
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def fake_get(path: str, **kwargs):
+        nonlocal calls
+        calls += 1
+        call_num = calls
+        if call_num == 1:
+            started.set()
+            await release.wait()
+        return {"records": [{"id": call_num}]}
+
+    monkeypatch.setattr(radarr, "get", fake_get)
+
+    inflight = asyncio.create_task(radarr.get_queue())
+    await started.wait()
+
+    # Mimic admin maintenance toggle while the request is in flight.
+    set_service_maintenance("radarr", True)
+    radarr.get_queue.cache_clear()
+
+    with pytest.raises(ServiceMaintenanceError):
+        await radarr.get_queue()
+
+    # Pre-toggle caller finishes cleanly, but must not repopulate the cache.
+    release.set()
+    assert await inflight == [{"id": 1}]
+
+    set_service_maintenance("radarr", False)
+    assert radarr.get_queue.cache_has(radarr) is False
+    assert await radarr.get_queue() == [{"id": 2}]
+    assert calls == 2
 

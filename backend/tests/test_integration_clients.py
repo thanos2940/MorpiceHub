@@ -12,8 +12,10 @@ from app.integrations.base import (
     CircuitBreakerOpenError,
     IntegrationError,
     NotConfigured,
+    ServiceClient,
     ServiceMaintenanceError,
     async_ttl_cache,
+    set_service_maintenance,
 )
 from app.integrations.discord import DiscordClient
 from app.integrations.maintainerr import MaintainerrClient
@@ -550,6 +552,186 @@ async def test_async_ttl_cache_upstream_error_propagates_without_caching_or_warn
         loop.set_exception_handler(previous_handler)
 
     assert unhandled == []
+
+
+async def test_async_ttl_cache_clear_during_inflight_starts_fresh_fetch_and_blocks_stale_writeback():
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    second_started = asyncio.Event()
+    release_second = asyncio.Event()
+    calls = 0
+
+    @async_ttl_cache(ttl=60)
+    async def fetch(key: str) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        call_num = calls
+        if call_num == 1:
+            first_started.set()
+            await release_first.wait()
+        elif call_num == 2:
+            second_started.set()
+            await release_second.wait()
+        return {"key": key, "call": call_num}
+
+    first = asyncio.create_task(fetch("k"))
+    await first_started.wait()
+
+    # Invalidate while the first fetch is in flight; existing caller must not be cancelled.
+    fetch.cache_clear()
+
+    # A caller arriving after cache_clear() launches a fresh fetch instead of coalescing.
+    second = asyncio.create_task(fetch("k"))
+    await second_started.wait()
+    assert calls == 2
+
+    # Fresh fetch finishes first and populates the cache.
+    release_second.set()
+    assert await second == {"key": "k", "call": 2}
+    assert fetch.cache_get("k") == {"key": "k", "call": 2}
+
+    # Stale pre-invalidation fetch finishes cleanly without overwriting entries.
+    release_first.set()
+    assert await first == {"key": "k", "call": 1}
+    assert fetch.cache_get("k") == {"key": "k", "call": 2}
+    assert await fetch("k") == {"key": "k", "call": 2}
+    assert calls == 2
+
+    # Also verify a stale fetch finishing with no newer fetch never repopulates entries.
+    stale_started = asyncio.Event()
+    release_stale = asyncio.Event()
+
+    @async_ttl_cache(ttl=60)
+    async def fetch_only_stale(key: str) -> dict[str, Any]:
+        stale_started.set()
+        await release_stale.wait()
+        return {"key": key, "stale": True}
+
+    stale_task = asyncio.create_task(fetch_only_stale("solo"))
+    await stale_started.wait()
+    fetch_only_stale.cache_clear()
+    release_stale.set()
+    assert await stale_task == {"key": "solo", "stale": True}
+    assert not fetch_only_stale.cache_has("solo")
+    assert fetch_only_stale.cache_get("solo") is None
+
+
+async def test_async_ttl_cache_service_client_maintenance_gates_warm_cache_and_helpers():
+    calls = 0
+
+    class _CachedClient(ServiceClient):
+        name = "radarr"
+
+        @async_ttl_cache(ttl=60)
+        async def get_item(self, item_id: int) -> dict[str, Any]:
+            nonlocal calls
+            self._require()
+            calls += 1
+            return {"id": item_id, "call": calls}
+
+    client = _CachedClient("http://radarr.test:7878")
+    assert await client.get_item(7) == {"id": 7, "call": 1}
+    assert client.get_item.cache_has(client, 7) is True
+    assert client.get_item.cache_get(client, 7) == {"id": 7, "call": 1}
+
+    # Enabling maintenance takes effect immediately without calling cache_clear().
+    set_service_maintenance("radarr", True)
+    with pytest.raises(ServiceMaintenanceError) as exc_info:
+        await client.get_item(7)
+    assert exc_info.value.service == "radarr"
+    assert client.get_item.cache_has(client, 7) is False
+    assert client.get_item.cache_get(client, 7) is None
+    assert calls == 1
+
+    # Disabling maintenance restores access.
+    set_service_maintenance("radarr", False)
+    assert client.get_item.cache_has(client, 7) is True
+    assert client.get_item.cache_get(client, 7) == {"id": 7, "call": 1}
+    assert await client.get_item(7) == {"id": 7, "call": 1}
+    assert calls == 1
+
+
+async def test_async_ttl_cache_unconfigured_client_keeps_not_configured_precedence(monkeypatch):
+    class _UnconfiguredClient(ServiceClient):
+        name = "radarr"
+
+        @async_ttl_cache(ttl=60)
+        async def get_item(self, item_id: int) -> dict[str, Any]:
+            self._require()
+            return {"id": item_id}
+
+    set_service_maintenance("radarr", True)
+
+    def _fail_maintenance_lookup(_service: str) -> bool:
+        raise AssertionError("unconfigured client must not query maintenance state")
+
+    monkeypatch.setattr("app.integrations.base.is_service_in_maintenance", _fail_maintenance_lookup)
+
+    client = _UnconfiguredClient(None)
+    assert client.get_item.cache_has(client, 1) is False
+    assert client.get_item.cache_get(client, 1) is None
+    with pytest.raises(NotConfigured) as exc_info:
+        await client.get_item(1)
+    assert exc_info.value.service == "radarr"
+
+
+async def test_async_ttl_cache_maintenance_enabled_mid_inflight_skips_writeback_and_blocks_waiters():
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    class _SlowClient(ServiceClient):
+        name = "radarr"
+
+        @async_ttl_cache(ttl=60)
+        async def get_item(self, item_id: int) -> dict[str, Any]:
+            nonlocal calls
+            self._require()
+            calls += 1
+            call_num = calls
+            if call_num == 1:
+                started.set()
+                await release.wait()
+            return {"id": item_id, "call": call_num}
+
+    client = _SlowClient("http://radarr.test:7878")
+    inflight_task = asyncio.create_task(client.get_item(9))
+    await started.wait()
+
+    # Toggle maintenance on while the first fetch is still running.
+    set_service_maintenance("radarr", True)
+
+    # New callers immediately fail with ServiceMaintenanceError instead of coalescing.
+    with pytest.raises(ServiceMaintenanceError):
+        await client.get_item(9)
+
+    # The already-running caller finishes cleanly, but must not repopulate the cache.
+    release.set()
+    assert await inflight_task == {"id": 9, "call": 1}
+
+    # Even after maintenance is turned off, the stale in-flight result is not cached.
+    set_service_maintenance("radarr", False)
+    assert client.get_item.cache_has(client, 9) is False
+    assert client.get_item.cache_get(client, 9) is None
+    assert await client.get_item(9) == {"id": 9, "call": 2}
+    assert calls == 2
+
+
+async def test_async_ttl_cache_standalone_function_unaffected_by_maintenance_mode():
+    calls = 0
+
+    @async_ttl_cache(ttl=60)
+    async def probe(service: str) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {"service": service, "call": calls}
+
+    set_service_maintenance("radarr", True)
+    assert await probe("radarr") == {"service": "radarr", "call": 1}
+    assert probe.cache_has("radarr") is True
+    assert probe.cache_get("radarr") == {"service": "radarr", "call": 1}
+    assert await probe("radarr") == {"service": "radarr", "call": 1}
+    assert calls == 1
 
 
 async def test_plex_get_metadata_recovers_after_transient_error(monkeypatch):
