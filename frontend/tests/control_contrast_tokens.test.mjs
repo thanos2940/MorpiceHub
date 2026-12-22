@@ -136,7 +136,7 @@ test("interactive UI controls reference semantic control-border and focus-ring t
   assert.equal(shellMatches.length, 1, "ChatComposer should share a single ComposerAuraShell");
   assert.equal(formMatches.length, 1, "ChatComposer should share a single <form>");
   assert.equal(textareaMatches.length, 1, "ChatComposer should share a single <textarea>");
-  assert.match(composerSection, /overflow-hidden text-ellipsis whitespace-nowrap/);
+  assert.match(composerSection, /whitespace-normal break-words/);
   assert.match(composerSection, /ring-1 ring-inset ring-control-border/, "ChatComposer form should keep a resting control-border");
   assert.doesNotMatch(chatTsx, /focus-within:ring-1 focus-within:ring-accent\/45/);
 

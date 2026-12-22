@@ -3594,11 +3594,11 @@ export const ChatComposer = memo(
           >
             <ImageAttachIcon className={iconSizeClass} />
           </button>
-          <div className="relative flex min-w-0 flex-1 items-center">
+          <div className="grid min-w-0 flex-1 grid-cols-1 items-center">
             {input.length === 0 && (
               <span
                 aria-hidden="true"
-                className="pointer-events-none absolute inset-x-0 top-1/2 block -translate-y-1/2 select-none overflow-hidden text-ellipsis whitespace-nowrap text-body text-label-3"
+                className="pointer-events-none col-start-1 row-start-1 min-w-0 select-none whitespace-normal break-words py-2.5 text-body text-label-3"
               >
                 {placeholderText}
               </span>
@@ -3622,7 +3622,7 @@ export const ChatComposer = memo(
               onBlur={onBlur}
               enterKeyHint="send"
               aria-label={textareaAriaLabel}
-              className={`block max-h-[160px] min-h-[44px] w-full min-w-0 resize-none select-text bg-transparent py-2.5 text-body text-label outline-none ${
+              className={`col-start-1 row-start-1 block max-h-[160px] min-h-[44px] w-full min-w-0 resize-none select-text bg-transparent py-2.5 text-body text-label outline-none ${
                 textareaOverflow
                   ? "touch-pan-y overflow-y-auto overscroll-contain"
                   : isLanding

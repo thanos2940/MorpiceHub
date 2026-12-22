@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { createServer } from "vite";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const chatWidgetsSrc = fs.readFileSync(
+  path.resolve(__dirname, "../src/components/ChatWidgets.tsx"),
+  "utf8",
+);
 
 // Load the TS sources through Vite so plain `node --test` can run this file.
 const server = await createServer({
@@ -548,4 +557,48 @@ test("appendUniqueWidget suppresses exact duplicates across key orders and prese
   const withFirstOrder = appendUniqueWidget([], differentArrayOrder);
   const withSwappedOrder = appendUniqueWidget(withFirstOrder, swappedArrayOrder);
   assert.equal(withSwappedOrder.length, 2);
+});
+
+test("MediaStatusWidget and DownloadsWidget wrap download ETA and speed metadata without truncating", () => {
+  const mediaStatusStart = chatWidgetsSrc.indexOf("function MediaStatusWidget(");
+  const mediaStatusEnd = chatWidgetsSrc.indexOf("function QuotaWatchlistWidget(");
+  assert.ok(mediaStatusStart !== -1 && mediaStatusEnd > mediaStatusStart, "MediaStatusWidget block must exist");
+  const mediaStatusSrc = chatWidgetsSrc.slice(mediaStatusStart, mediaStatusEnd);
+
+  assert.match(
+    mediaStatusSrc,
+    /<div className="flex items-baseline justify-between gap-3 text-footnote">\s*<span className="min-w-0 whitespace-normal break-words text-label-2">/,
+    "MediaStatusWidget download metadata span should wrap instead of truncating",
+  );
+  assert.doesNotMatch(
+    mediaStatusSrc,
+    /min-w-0 truncate text-label-2/,
+    "MediaStatusWidget must not truncate download metadata",
+  );
+  assert.match(
+    mediaStatusSrc,
+    /<span className=\{`shrink-0 font-semibold tabular-nums/,
+    "MediaStatusWidget percentage readout should remain shrink-0",
+  );
+
+  const downloadsStart = chatWidgetsSrc.indexOf("function DownloadsWidget(");
+  const downloadsEnd = chatWidgetsSrc.indexOf("function PlaybackWidget(");
+  assert.ok(downloadsStart !== -1 && downloadsEnd > downloadsStart, "DownloadsWidget block must exist");
+  const downloadsSrc = chatWidgetsSrc.slice(downloadsStart, downloadsEnd);
+
+  assert.match(
+    downloadsSrc,
+    /<div className="mt-1\.5 flex items-baseline justify-between gap-3 text-footnote">\s*<span className="min-w-0 whitespace-normal break-words text-label-2">/,
+    "DownloadsWidget download metadata span should wrap instead of truncating",
+  );
+  assert.doesNotMatch(
+    downloadsSrc,
+    /min-w-0 truncate text-label-2/,
+    "DownloadsWidget must not truncate download metadata",
+  );
+  assert.match(
+    downloadsSrc,
+    /<span className=\{`shrink-0 font-semibold tabular-nums/,
+    "DownloadsWidget percentage readout should remain shrink-0",
+  );
 });

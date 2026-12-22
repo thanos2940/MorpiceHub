@@ -320,7 +320,7 @@ function MediaStatusWidget({
       {dl && (
         <div className="mt-3.5">
           <div className="flex items-baseline justify-between gap-3 text-footnote">
-            <span className="min-w-0 truncate text-label-2">
+            <span className="min-w-0 whitespace-normal break-words text-label-2">
               {isImportingDl
                 ? t("requests.importingToLibrary")
                 : isIdleDl
@@ -763,7 +763,7 @@ function DownloadsWidget({
               </div>
 
               <div className="mt-1.5 flex items-baseline justify-between gap-3 text-footnote">
-                <span className="min-w-0 truncate text-label-2">
+                <span className="min-w-0 whitespace-normal break-words text-label-2">
                   {isImporting
                     ? t("requests.importingToLibrary")
                     : [eta ? t("now.timeLeft", { time: eta }) : null, activeSpeed]
