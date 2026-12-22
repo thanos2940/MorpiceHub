@@ -1836,18 +1836,20 @@ async def test_get_my_requests_paginates_lightweight_projections_and_hydrates_on
                 title=f"Archive Film {i:03d}",
                 external_id=f"rk-arch-{i:03d}",
                 backend="pulsarr",
-                result="completed",
+                # 006 is still pending; every other row is finished.
+                result="submitted" if i == 6 else "completed",
                 detail=json.dumps({"year": 2024, "note": large_note}),
                 created_at=base_time + timedelta(minutes=100 + i),
             )
         )
     db.commit()
 
-    # Older title (Archive Film 005) lives deep in history; on page 1 it must still
-    # suppress synthetic download/watchlist cards via all_audit_titles / all_audit_external_ids.
+    # Both titles live deep in history. A pending older request (006) must still suppress
+    # its synthetic page-1 card via all_audit_titles / all_audit_external_ids, while a
+    # completed one (005) that is downloading again must surface.
     downloads = [
         {
-            "hash": "hash-old-suppressed",
+            "hash": "hash-old-redownload",
             "name": "Archive Film 005",
             "clean_title": "Archive Film 005",
             "media_type": "movie",
@@ -1929,8 +1931,9 @@ async def test_get_my_requests_paginates_lightweight_projections_and_hydrates_on
         p1_titles = [r["title"] for r in page1["requests"]]
         assert p1_titles[:20] == [f"Archive Film {349 - i:03d}" for i in range(20)]
         assert page1["requests"][0]["year"] == 2024
-        # Older rows from later batches must still suppress synthetic page-1 cards
-        assert "Archive Film 005" not in p1_titles
+        # Pending rows from later batches still suppress synthetic page-1 cards;
+        # completed ones do not hide a fresh download of the same title.
+        assert "Archive Film 005" in p1_titles
         assert "Archive Film 006" not in p1_titles
         assert "Fresh Unmatched Film" in p1_titles
         assert "Fresh Watchlist Film" in p1_titles

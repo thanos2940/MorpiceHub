@@ -35,6 +35,11 @@ try {
     "function",
     "fetchOlderRequestsPage must be exported",
   );
+  assert.strictEqual(
+    typeof requestsMod.reconcileRetainedOlderRequests,
+    "function",
+    "reconcileRetainedOlderRequests must be exported",
+  );
 
   // 1. Hardened mergeRequestPages deduplicates by id AND normalized title + media identity
   {
@@ -316,6 +321,155 @@ try {
   }
   console.log("✓ Immediate cancel removal and manual full-window refresh (>200 chunks) verified");
 
+  // 4b. Retained older items reconciliation: post-kickstart live updates, completion
+  //     transitions, stuck departures, and degraded-telemetry guardrail.
+  {
+    const olderQueued = {
+      id: "55",
+      audit_id: 55,
+      title: "Older Movie",
+      media_type: "movie",
+      status: "queued",
+      progress: 0,
+      download_speed: null,
+      eta: null,
+      has_file: false,
+      in_library: true,
+    };
+    const olderShow = {
+      id: "56",
+      audit_id: 56,
+      title: "Ongoing Show",
+      media_type: "show",
+      status: "completed",
+      progress: 100,
+      download_speed: null,
+      eta: null,
+      has_file: true,
+      in_library: true,
+    };
+    const olderStuck = {
+      id: "57",
+      audit_id: 57,
+      title: "Stalled Classic",
+      media_type: "movie",
+      status: "stuck",
+      progress: 15,
+      download_speed: "0 B/s",
+      eta: null,
+      has_file: false,
+      in_library: true,
+      stuck_reason: "no_seeds",
+      stuck_message: "No seeds",
+      stuck_for_seconds: 1800,
+      needs_owner: false,
+    };
+    const untouchedCompleted = {
+      id: "58",
+      audit_id: 58,
+      title: "Settled Film",
+      media_type: "movie",
+      status: "completed",
+      progress: 100,
+      download_speed: null,
+      eta: null,
+      has_file: true,
+      in_library: true,
+    };
+
+    let retainedOlder = [olderQueued, olderShow, olderStuck, untouchedCompleted];
+
+    // Step 1: Post-kickstart poll pins olderQueued (#55) and olderShow (#56) onto page 1
+    const page1Active = [
+      { id: "100", title: "Newest Request", media_type: "movie", status: "completed", progress: 100 },
+      {
+        id: "55",
+        audit_id: 55,
+        title: "Older Movie",
+        media_type: "movie",
+        status: "downloading",
+        progress: 42.5,
+        download_speed: "6.2 MB/s",
+        eta: "3m 10s",
+        has_file: false,
+        in_library: true,
+      },
+      {
+        id: "56",
+        audit_id: 56,
+        title: "Ongoing Show",
+        media_type: "show",
+        status: "importing",
+        progress: 100,
+        download_speed: null,
+        eta: null,
+        has_file: true,
+        in_library: true,
+      },
+      { ...olderStuck },
+    ];
+
+    retainedOlder = requestsMod.reconcileRetainedOlderRequests(retainedOlder, page1Active);
+    const mergedActive = requestsMod.mergeRequestPages(page1Active, retainedOlder);
+
+    assert.strictEqual(
+      mergedActive.filter((r) => r.id === "55").length,
+      1,
+      "Pinned older item #55 must render once without duplicates",
+    );
+    assert.strictEqual(mergedActive.find((r) => r.id === "55").status, "downloading");
+    assert.strictEqual(mergedActive.find((r) => r.id === "55").progress, 42.5);
+    assert.strictEqual(mergedActive.find((r) => r.id === "55").download_speed, "6.2 MB/s");
+    assert.strictEqual(
+      retainedOlder.find((r) => r.id === "55").status,
+      "downloading",
+      "retainedOlderRequestsRef must stay synced with live page-1 telemetry",
+    );
+    assert.strictEqual(retainedOlder.find((r) => r.id === "56").status, "importing");
+
+    // Step 2: Transient degraded download telemetry must NOT prematurely clear moving older items
+    const page1Degraded = [
+      { id: "100", title: "Newest Request", media_type: "movie", status: "completed", progress: 100 },
+    ];
+    const retainedDuringOutage = requestsMod.reconcileRetainedOlderRequests(
+      retainedOlder,
+      page1Degraded,
+      { downloadsDegraded: true },
+    );
+    assert.strictEqual(
+      retainedDuringOutage,
+      retainedOlder,
+      "Degraded download telemetry must preserve moving older items rather than falsely transitioning them",
+    );
+
+    // Step 3: Healthy poll where #55, #56, and #57 leave page 1 (downloads finished / cleared)
+    const page1Settled = [
+      { id: "100", title: "Newest Request", media_type: "movie", status: "completed", progress: 100 },
+    ];
+    retainedOlder = requestsMod.reconcileRetainedOlderRequests(retainedOlder, page1Settled);
+    const mergedSettled = requestsMod.mergeRequestPages(page1Settled, retainedOlder);
+
+    const finishedMovie = mergedSettled.find((r) => r.id === "55");
+    assert.strictEqual(finishedMovie.status, "completed", "Finished older download must not stay frozen as downloading");
+    assert.strictEqual(finishedMovie.progress, 100);
+    assert.strictEqual(finishedMovie.download_speed, null);
+    assert.strictEqual(finishedMovie.eta, null);
+
+    const finishedShow = mergedSettled.find((r) => r.id === "56");
+    assert.strictEqual(finishedShow.status, "completed", "Finished older importing show must transition to completed");
+    assert.strictEqual(finishedShow.progress, 100);
+
+    const clearedStuck = mergedSettled.find((r) => r.id === "57");
+    assert.strictEqual(clearedStuck.status, "queued", "Departed stuck older item must leave stuck state");
+    assert.strictEqual(clearedStuck.stuck_reason, null);
+    assert.strictEqual(clearedStuck.stuck_message, null);
+    assert.strictEqual(clearedStuck.download_speed, null);
+
+    const stillSettled = mergedSettled.find((r) => r.id === "58");
+    assert.strictEqual(stillSettled, untouchedCompleted, "Unchanged settled older item must remain untouched");
+  }
+  console.log("✓ reconcileRetainedOlderRequests syncs live pinned items and transitions departed moving items cleanly");
+
   // 5. Static wiring checks on Requests.tsx
   const src = fs.readFileSync("./src/pages/Requests.tsx", "utf-8").replace(/\r\n/g, "\n");
 
@@ -330,6 +484,10 @@ try {
     "Cache subscriber must branch on loadedLimitRef.current <= REQUESTS_PAGE_SIZE",
   );
   assert(
+    subMatch[1].includes("reconcileRetainedOlderRequests("),
+    "Cache subscriber must reconcile retainedOlderRequestsRef against incoming page-1 data",
+  );
+  assert(
     subMatch[1].includes("mergeRequestPages(data.requests, retainedOlderRequestsRef.current)"),
     "Cache subscriber must merge page-0 cache updates ahead of retained older items when paginated",
   );
@@ -342,6 +500,10 @@ try {
   assert(
     fetchMyReqMatch[1].includes("const targetLimit = force ? loadedLimitRef.current : REQUESTS_PAGE_SIZE;"),
     "fetchMyRequests must fetch only page 0 unless force is true",
+  );
+  assert(
+    fetchMyReqMatch[1].includes("reconcileRetainedOlderRequests("),
+    "fetchMyRequests must reconcile retainedOlderRequestsRef against incoming page-1 results",
   );
   assert(
     fetchMyReqMatch[1].includes("mergeRequestPages(res.requests, retainedOlderRequestsRef.current)"),
