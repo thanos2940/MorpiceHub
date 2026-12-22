@@ -65,6 +65,7 @@ import {
   type PrependScrollAnchor,
 } from "../utils/chatScrollFollow";
 import { getScrollBehavior, scrollElementTo } from "../utils/scroll";
+import { UNDO_DELETE_DURATION_MS } from "../utils/undo";
 import {
   AlertIcon,
   ArrowDownIcon,
@@ -2300,7 +2301,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     isHidden: isConversationHidden,
     hasPending: hasPendingConversationDelete,
   } = useUndoableDelete<number, PendingConversationDelete>({
-    durationMs: 5000,
+    durationMs: UNDO_DELETE_DURATION_MS,
     active,
     commit: commitConversationDelete,
     onUndo: handleConversationDeleteUndo,
@@ -2360,7 +2361,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         type: "info",
         title: t("chat.deletedToastTitle"),
         message: item.title,
-        durationMs: 10000,
+        durationMs: UNDO_DELETE_DURATION_MS,
         undoLabel: t("common.undo"),
         onUndo: () => undoConversationDelete(id),
       });

@@ -521,3 +521,118 @@ test("Toast marks notification region with data-toast-region='true' and Pages wi
   assert.match(chatSrc, /!isConversationHiddenRef\.current\(c\.id\)/);
   assert.match(chatSrc, /onPauseChange=\{setConversationToastPaused\}/);
 });
+
+test("shared 10-second undo duration governs default useUndoableDelete timing, Toast, and localized EN/EL hints", async () => {
+  const { UNDO_DELETE_DURATION_MS, UNDO_DELETE_DURATION_SECONDS } = await server.ssrLoadModule(
+    "./src/utils/undo.ts",
+  );
+  const { useUndoableDelete } = await server.ssrLoadModule("./src/hooks/useUndoableDelete.ts");
+  const { default: i18n, en, el } = await server.ssrLoadModule("./src/i18n.ts");
+  const { createRoot } = await import("react-dom/client");
+  const { act } = React;
+
+  assert.equal(UNDO_DELETE_DURATION_MS, 10_000);
+  assert.equal(UNDO_DELETE_DURATION_SECONDS, 10);
+
+  // Toast and useUndoableDelete both reference the shared constant module.
+  const toastSrc = readSrc("components/Toast.tsx");
+  const hookSrc = readSrc("hooks/useUndoableDelete.ts");
+  assert.match(toastSrc, /import \{ UNDO_DELETE_DURATION_MS \} from "\.\.\/utils\/undo"/);
+  assert.match(hookSrc, /import \{ UNDO_DELETE_DURATION_MS \} from "\.\.\/utils\/undo"/);
+
+  // Chat.tsx keeps Toast lazy-loaded (no eager runtime import of components/Toast).
+  const chatSrc = readSrc("pages/Chat.tsx");
+  assert.doesNotMatch(chatSrc, /^import\s+\{[^}]*\}\s+from\s+["']\.\.\/components\/Toast["']/m);
+
+  // Default useUndoableDelete timing: does not commit at 5s, undoable at 6s, commits at 10s.
+  await withStubDom(async (dom) => {
+    await withFakeClock(async (clock) => {
+      const container = dom.stubDocument.createElement("div");
+      const root = createRoot(container);
+
+      const commits = [];
+      const undos = [];
+      const flushes = [];
+      let hookApi = null;
+
+      function DefaultDurationHarness() {
+        hookApi = useUndoableDelete({
+          commit: async (payload, options) => {
+            commits.push({ payload, options });
+          },
+          onUndo: (payload) => undos.push(payload),
+          onFlush: (toastId) => flushes.push(toastId),
+        });
+        return null;
+      }
+
+      await act(async () => {
+        root.render(React.createElement(DefaultDurationHarness));
+      });
+
+      // Scenario 1: Undo at 6 seconds succeeds (still pending past 5 seconds).
+      await act(async () => {
+        hookApi.schedule("conv-1", { id: "conv-1" }, "toast-conv-1");
+      });
+      await act(async () => {
+        clock.advance(5000);
+        await Promise.resolve();
+      });
+      assert.equal(commits.length, 0, "default delete must NOT commit at 5 seconds");
+      assert.equal(hookApi.hasPending(), true, "delete must still be pending at 5 seconds");
+
+      await act(async () => {
+        clock.advance(1000);
+        await Promise.resolve();
+      });
+      assert.equal(commits.length, 0, "default delete must NOT commit at 6 seconds");
+      await act(async () => {
+        assert.equal(hookApi.undo("conv-1"), true, "delete must still be undoable at 6 seconds");
+      });
+      assert.equal(undos.length, 1);
+      assert.equal(commits.length, 0);
+
+      // Scenario 2: Letting the full 10-second window expire commits once at 10,000 ms.
+      await act(async () => {
+        hookApi.schedule("wl-1", { id: "wl-1" }, "toast-wl-1");
+      });
+      await act(async () => {
+        clock.advance(9999);
+        await Promise.resolve();
+      });
+      assert.equal(commits.length, 0, "default delete must NOT commit before 10 seconds");
+      assert.equal(hookApi.hasPending(), true);
+
+      await act(async () => {
+        clock.advance(1);
+        await Promise.resolve();
+      });
+      assert.equal(commits.length, 1, "default delete must commit at 10 seconds");
+      assert.deepEqual(commits[0], { payload: { id: "wl-1" }, options: { keepalive: false } });
+      assert.deepEqual(flushes, ["toast-wl-1"]);
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  });
+
+  // Localized hints parameterize {{seconds}} and interpolate to 10 in both EN and EL.
+  for (const key of ["historyDeleteHint", "historySwipeHint"]) {
+    assert.match(en.chat[key], /\{\{seconds\}\}/, `en.chat.${key} must use {{seconds}} placeholder`);
+    assert.match(el.chat[key], /\{\{seconds\}\}/, `el.chat.${key} must use {{seconds}} placeholder`);
+    assert.doesNotMatch(en.chat[key], /\b5\b/, `en.chat.${key} must not hardcode 5`);
+    assert.doesNotMatch(el.chat[key], /\b5\b/, `el.chat.${key} must not hardcode 5`);
+
+    const enText = i18n.t(`chat.${key}`, { lng: "en", seconds: UNDO_DELETE_DURATION_SECONDS });
+    const elText = i18n.t(`chat.${key}`, { lng: "el", seconds: UNDO_DELETE_DURATION_SECONDS });
+    assert.match(enText, /\b10 seconds\b/);
+    assert.match(elText, /\b10 δευτερόλεπτα/);
+  }
+
+  // ChatHistorySheet wires UNDO_DELETE_DURATION_SECONDS for both translations and fallbacks.
+  const sheetSrc = readSrc("components/ChatHistorySheet.tsx");
+  assert.match(sheetSrc, /import \{ UNDO_DELETE_DURATION_SECONDS \} from "\.\.\/utils\/undo"/);
+  assert.match(sheetSrc, /seconds:\s*UNDO_DELETE_DURATION_SECONDS/);
+  assert.doesNotMatch(sheetSrc, /5 seconds|5 δευτερόλεπτα/);
+});

@@ -58,6 +58,7 @@ const CORE_SHARED_MODULES = new Set([
   "src/utils/focusable.ts",
   "src/utils/haptics.ts",
   "src/utils/dateFormat.ts",
+  "src/utils/undo.ts",
   "src/hooks/usePresence.ts",
 ]);
 

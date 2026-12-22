@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 
 import { haptic } from "../utils/haptics";
+import { UNDO_DELETE_DURATION_MS } from "../utils/undo";
 
 import {
   AlertIcon,
@@ -47,7 +48,6 @@ const EXIT_MS = 240;
 const SNAP_BACK_FALLBACK_MS = 400;
 const DISMISS_OFFSET = -36;
 const DISMISS_VELOCITY = -0.3; // px per ms (-300 px/s)
-const UNDO_MIN_DURATION_MS = 10_000;
 
 function isEditableElement(el: Element | null): boolean {
   if (!el) return false;
@@ -166,12 +166,12 @@ export function Toast({ toast, onClose, showDiagnostics = false, onPauseChange }
     (activeToast?.type === "error"
       ? 12_000
       : activeToast?.onUndo
-        ? UNDO_MIN_DURATION_MS
+        ? UNDO_DELETE_DURATION_MS
         : 5000);
   const durationMs = isPersistent
     ? 0
     : activeToast?.onUndo
-      ? Math.max(rawDurationMs, UNDO_MIN_DURATION_MS)
+      ? Math.max(rawDurationMs, UNDO_DELETE_DURATION_MS)
       : rawDurationMs;
   const remainingRef = useRef(durationMs);
   const startedAtRef = useRef(0);

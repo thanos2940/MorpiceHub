@@ -237,18 +237,38 @@ test("Admin.tsx guards reject, blocklist_and_research, and revert_mutation with 
 
 test("Chat.tsx and Requests.tsx implement delayed commit with 10s undo, flush on dismiss/leave/unmount, and error restoration", () => {
   const chatSrc = readSrc("pages/Chat.tsx");
+  assert.match(chatSrc, /import \{ UNDO_DELETE_DURATION_MS \} from "\.\.\/utils\/undo"/);
   assert.match(chatSrc, /useUndoableDelete/);
   assert.match(chatSrc, /undoConversationDelete/);
   assert.match(chatSrc, /flushConversationDeleteIfToast/);
-  assert.match(chatSrc, /durationMs:\s*10000/);
+  assert.equal(
+    (chatSrc.match(/durationMs:\s*UNDO_DELETE_DURATION_MS/g) ?? []).length >= 2,
+    true,
+    "Chat.tsx must pass UNDO_DELETE_DURATION_MS to both useUndoableDelete and setToast",
+  );
+  assert.doesNotMatch(
+    chatSrc,
+    /useUndoableDelete<[\s\S]{0,200}durationMs:\s*5000/,
+    "Chat.tsx must not pass 5000 to useUndoableDelete",
+  );
   assert.match(chatSrc, /undoLabel:\s*t\("common\.undo"\)/);
   assert.match(chatSrc, /onClose=\{handleToastClose\}/);
 
   const reqSrc = readSrc("pages/Requests.tsx");
+  assert.match(reqSrc, /import \{ UNDO_DELETE_DURATION_MS \} from "\.\.\/utils\/undo"/);
   assert.match(reqSrc, /useUndoableDelete/);
   assert.match(reqSrc, /undoWatchlistRemove/);
   assert.match(reqSrc, /flushWatchlistDeleteIfToast/);
-  assert.match(reqSrc, /durationMs:\s*10000/);
+  assert.equal(
+    (reqSrc.match(/durationMs:\s*UNDO_DELETE_DURATION_MS/g) ?? []).length >= 2,
+    true,
+    "Requests.tsx must pass UNDO_DELETE_DURATION_MS to both useUndoableDelete and setToast",
+  );
+  assert.doesNotMatch(
+    reqSrc,
+    /useUndoableDelete<[\s\S]{0,200}durationMs:\s*5000/,
+    "Requests.tsx must not pass 5000 to useUndoableDelete",
+  );
   assert.match(reqSrc, /undoLabel:\s*t\("common\.undo"\)/);
   assert.match(reqSrc, /onClose=\{handleToastClose\}/);
 });
