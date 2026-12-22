@@ -192,6 +192,136 @@ async def test_gemini_google_search_cache_is_scoped_per_model():
     assert any(t.get("type") == "google_search" for t in fallback_first_call.get("tools", []))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error_message",
+    [
+        "google_search cannot be combined with function_calling in this interaction",
+        "tool_choice is not supported for this interaction",
+        "google_search is incompatible with previous_interaction_id",
+    ],
+)
+@respx.mock
+async def test_gemini_chained_turn_google_search_400_retries_in_place_and_caches(
+    error_message: str,
+):
+    breaker.reset()
+    client = GeminiClient(google_search_incompat_ttl=3600)
+    client.api_key = "test-key"
+    client.models = ["gemini-3.5-flash-lite"]
+
+    route = respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(400, json={"error": {"message": error_message}}),
+            _ok_sse("int_turn_2", "Chained retry ok"),
+            _ok_sse("int_turn_3", "Chained cached ok"),
+        ]
+    )
+
+    events1 = [
+        ev
+        async for ev in client.stream(
+            user_input="follow-up 1",
+            tools=SAMPLE_TOOLS,
+            previous_interaction_id="int_turn_1",
+        )
+    ]
+    assert events1[-1].kind == "complete"
+    assert events1[-1].result.text == "Chained retry ok"
+    assert route.call_count == 2
+    assert client._is_google_search_incompatible("gemini-3.5-flash-lite")
+
+    body0 = json.loads(route.calls[0].request.content)
+    body1 = json.loads(route.calls[1].request.content)
+    assert body0["previous_interaction_id"] == "int_turn_1"
+    assert body1["previous_interaction_id"] == "int_turn_1"
+    assert any(t.get("type") == "google_search" for t in body0.get("tools", []))
+    assert not any(t.get("type") == "google_search" for t in body1.get("tools", []))
+    assert "tool_choice" not in body1.get("generation_config", {})
+
+    # Next chained turn skips the probe and completes in 1 HTTP call
+    events2 = [
+        ev
+        async for ev in client.stream(
+            user_input="follow-up 2",
+            tools=SAMPLE_TOOLS,
+            previous_interaction_id="int_turn_2",
+        )
+    ]
+    assert events2[-1].kind == "complete"
+    assert events2[-1].result.text == "Chained cached ok"
+    assert route.call_count == 3
+    assert breaker.failures == 0
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_gemini_chained_turn_stale_interaction_400_does_not_poison_search_cache():
+    breaker.reset()
+    client = GeminiClient(google_search_incompat_ttl=3600)
+    client.api_key = "test-key"
+    client.models = ["gemini-3.5-flash-lite"]
+
+    route = respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(
+            400, json={"error": {"message": "Interaction not found"}}
+        )
+    )
+
+    events = [
+        ev
+        async for ev in client.stream(
+            user_input="follow-up on stale id",
+            tools=SAMPLE_TOOLS,
+            previous_interaction_id="int_stale_999",
+        )
+    ]
+    assert route.call_count == 1
+    assert len(events) == 1
+    assert events[0].kind == "error"
+    assert events[0].text == "stale_interaction"
+    assert breaker.failures == 0
+    assert not client._is_google_search_incompatible("gemini-3.5-flash-lite")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error_message",
+    [
+        "Invalid interaction payload: bad parameter",
+        "Requested tool not found in declarations",
+    ],
+)
+@respx.mock
+async def test_gemini_non_stale_400_with_interaction_or_not_found_returns_assistant_error(
+    error_message: str,
+):
+    breaker.reset()
+    client = GeminiClient(google_search_incompat_ttl=3600)
+    client.api_key = "test-key"
+    client.models = ["gemini-3.5-flash-lite"]
+
+    route = respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(
+            400, json={"error": {"message": error_message}}
+        )
+    )
+
+    # No custom tools -> google_search_added is False; must fall through to assistant_error
+    events = [
+        ev
+        async for ev in client.stream(
+            user_input="hello",
+            previous_interaction_id="int_valid_1",
+        )
+    ]
+    assert route.call_count == 1
+    assert len(events) == 1
+    assert events[0].kind == "error"
+    assert events[0].text == "assistant_error"
+    assert breaker.failures == 1
+
+
 def test_all_guides_parse_into_expected_h2_sections_without_dropping_text():
     guides = load_guides(force=True)
     assert len(guides) == 10
