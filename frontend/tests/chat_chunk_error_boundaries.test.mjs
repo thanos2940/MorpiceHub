@@ -616,13 +616,12 @@ describe("Chat.tsx, ChatWidgets.tsx, and i18n.ts wiring contracts", () => {
     assert.match(chatWidgetsSrc, /message=\{t\("chat\.errors\.chunk_admin_widget_failed"\)\}/);
   });
 
-  it("catches rejections on all 5 speculative warm* helpers and clears/catches loadMediaHelpers and loadStatusMappers", () => {
+  it("catches rejections on all speculative warm* helpers and clears/catches loadMediaHelpers and loadStatusMappers", () => {
     for (const warmer of [
       "warmMarkdown",
       "warmChatWidgets",
       "warmAdminChatWidgets",
       "warmConfirmationCards",
-      "warmChatThreadSkeleton",
     ]) {
       assert.match(
         chatSrc,

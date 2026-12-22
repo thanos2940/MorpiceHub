@@ -12,6 +12,7 @@ import {
   type ClipboardEvent,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { Link, useLocation, useNavigate, useNavigationType } from "react-router-dom";
@@ -109,9 +110,6 @@ const InlineErrorBanner = retryableLazy(() =>
 const ChatHistorySheet = retryableLazy(() =>
   import("../components/ChatHistorySheet").then((m) => ({ default: m.ChatHistorySheet })),
 );
-const ChatThreadSkeleton = retryableLazy(() =>
-  import("../components/ChatThreadSkeleton").then((m) => ({ default: m.ChatThreadSkeleton })),
-);
 const PWAInstallBanner = retryableLazy(() =>
   import("../components/PWAInstallPrompt").then((m) => ({ default: m.PWAInstallBanner })),
 );
@@ -122,17 +120,16 @@ const warmAdminChatWidgets = () =>
   void import("../components/AdminChatWidgets").catch(() => undefined);
 const warmConfirmationCards = () =>
   void import("../components/ChatConfirmationCards").catch(() => undefined);
-const warmChatThreadSkeleton = () =>
-  void import("../components/ChatThreadSkeleton").catch(() => undefined);
 import {
   ChunkErrorBoundary,
-  ChunkOverlayLoading,
   SilentToastAnnouncer,
   retryableLazy,
 } from "../components/ChunkErrorBoundary";
 import type { Confirmation } from "../components/ChatConfirmationCards";
 import type { ChatHistoryItem } from "../components/ChatHistorySheet";
+import { ChatThreadSkeleton } from "../components/ChatThreadSkeleton";
 import type { DrawerHandle } from "../components/Drawer";
+import { RowsSkeleton } from "../components/RowsSkeleton";
 import type { ReportIssueResult } from "../components/ReportIssueSheet";
 import {
   ChatStage,
@@ -856,9 +853,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   } = useChatRequestLifecycle();
   const [conversationId, setConversationId] = useState<number | null>(null);
   const [history, setHistory] = useState<ChatHistoryItem[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(true);
   const historyRef = useRef<ChatHistoryItem[]>(history);
   historyRef.current = history;
-  const [historyLoading, setHistoryLoading] = useState(false);
   const historyLoadingRef = useRef(false);
   const [historyError, setHistoryError] = useState(false);
   const historyEpochRef = useRef(0);
@@ -1811,8 +1808,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       warmChatWidgets();
       if (isAdminRef.current) warmAdminChatWidgets();
       warmConfirmationCards();
-      warmChatThreadSkeleton();
-      void loadMediaHelpers().catch(() => undefined);
+      void loadMediaHelpers();
 
       const assistantId = extra?.retryMessageId ?? nextId();
       if (extra?.retryMessageId) {
@@ -2064,8 +2060,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     warmChatWidgets();
     if (isAdminRef.current) warmAdminChatWidgets();
     warmConfirmationCards();
-    warmChatThreadSkeleton();
-    void loadMediaHelpers().catch(() => undefined);
+    void loadMediaHelpers();
     try {
       const conversation = await api.conversation(id);
       if (!isCurrentRequest(epoch)) return;
@@ -2957,7 +2952,6 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     name: user?.username || "",
   });
 
-
   return (
     <div className="relative isolate flex h-full min-h-0 flex-1 flex-col overflow-hidden">
       <ChatStage phase={stagePhase} invokeKey={stageInvokeKey} active={active} />
@@ -2992,7 +2986,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           onRetry={ChatHistorySheet.reset}
           onDismiss={closeHistory}
         >
-          <Suspense fallback={showHistory ? <ChunkOverlayLoading /> : null}>
+          <Suspense
+            fallback={<ChatHistorySheetFallback open={showHistory} onClose={closeHistory} />}
+          >
             <ChatHistorySheet
               ref={historyDrawerRef}
               open={showHistory}
@@ -3049,15 +3045,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           }
         >
           {loadingConversation ? (
-            <ChunkErrorBoundary variant="silent" onRetry={ChatThreadSkeleton.reset}>
-              <Suspense
-                fallback={
-                  <div role="status" aria-label={t("common.loading")} className="space-y-6 pb-2 pt-3" />
-                }
-              >
-                <ChatThreadSkeleton />
-              </Suspense>
-            </ChunkErrorBoundary>
+            <ChatThreadSkeleton />
           ) : threadLoadError !== null ? (
             <ThreadLoadRecoveryCard
               error={threadLoadError}
@@ -3834,6 +3822,59 @@ export const ChatComposer = memo(
 );
 
 const NOOP_RETRY = () => {};
+
+function ChatHistorySheetFallback({
+  open,
+  onClose,
+}: {
+  open: boolean;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+  if (!open || typeof document === "undefined") return null;
+
+  return createPortal(
+    <div className="fixed inset-0 z-[60]">
+      <div
+        aria-hidden="true"
+        onClick={onClose}
+        className="absolute inset-0 bg-black/55"
+      />
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("chat.history")}
+        className="absolute inset-y-0 left-0 flex w-[min(320px,86vw)] flex-col border-r border-sep bg-surface-solid shadow-[10px_0_40px_rgb(0_0_0/0.45)] outline-none"
+        style={{
+          paddingTop: "calc(var(--safe-top) + 12px)",
+          paddingBottom: "max(var(--safe-bottom), 16px)",
+          paddingLeft: "var(--safe-left)",
+        }}
+      >
+        <div className="flex min-h-[52px] shrink-0 items-center gap-3 px-4">
+          <h2 className="min-w-0 flex-1 text-title2 font-bold text-label">
+            {t("chat.history")}
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label={t("common.close")}
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-fill-2 text-label transition-transform active:scale-90"
+          >
+            <XIcon className="h-[18px] w-[18px]" />
+          </button>
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-3 pt-2">
+          <div className="skeleton h-12 w-full rounded-full" aria-hidden="true" />
+          <div className="mt-4">
+            <RowsSkeleton count={4} />
+          </div>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
 
 export const ChatHistorySidebar = memo(function ChatHistorySidebar({
   history,

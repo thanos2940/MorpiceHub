@@ -16,12 +16,12 @@ test("Chat.tsx tracks historyLoading, historyError, and request epoch with mount
 
   assert.match(
     chat,
-    /const InlineErrorBanner = lazy\(\(\) =>\s*import\("\.\.\/components\/InlineErrorBanner"\)\.then\(\(m\) => \(\{ default: m\.InlineErrorBanner \}\)\),\s*\);/,
+    /const InlineErrorBanner = retryableLazy\(\(\) =>\s*import\("\.\.\/components\/InlineErrorBanner"\)\.then\(\(m\) => \(\{ default: m\.InlineErrorBanner \}\)\),\s*\);/,
     "Chat.tsx must lazy-load InlineErrorBanner to keep ui-shared off the initial Chat chunk",
   );
   assert.match(
     chat,
-    /const \[historyLoading, setHistoryLoading\] = useState\(false\);/,
+    /const \[historyLoading, setHistoryLoading\] = useState\(true\);/,
     "Chat.tsx must track historyLoading state",
   );
   assert.match(
@@ -85,11 +85,11 @@ test("ChatHistorySidebar renders skeleton, InlineErrorBanner, stale list with er
   const chat = readSrc("pages/Chat.tsx");
   const sidebarStart = chat.indexOf("export const ChatHistorySidebar = memo(");
   assert.ok(sidebarStart > 0, "ChatHistorySidebar must exist in Chat.tsx");
-  const sidebarSrc = chat.slice(sidebarStart, sidebarStart + 3600);
+  const sidebarSrc = chat.slice(sidebarStart, sidebarStart + 4400);
 
   assert.match(
     sidebarSrc,
-    /\{error && \(\s*<Suspense fallback=\{null\}>\s*<InlineErrorBanner[\s\S]*?message=\{t\("chat\.historyLoadFailed"\)\}[\s\S]*?onRetry=\{onRetry\}[\s\S]*?retrying=\{loading\}[\s\S]*?\/>\s*<\/Suspense>\s*\)\}/,
+    /\{error && \([\s\S]*?<ChunkErrorBoundary[\s\S]*?<Suspense fallback=\{null\}>\s*<InlineErrorBanner[\s\S]*?message=\{t\("chat\.historyLoadFailed"\)\}[\s\S]*?onRetry=\{onRetry\}[\s\S]*?retrying=\{loading\}[\s\S]*?\/>\s*<\/Suspense>\s*<\/ChunkErrorBoundary>\s*\)\}/,
     "ChatHistorySidebar must render InlineErrorBanner above list rows with t('chat.historyLoadFailed') and retrying={loading}",
   );
   assert.match(
