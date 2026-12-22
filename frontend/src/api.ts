@@ -1678,6 +1678,7 @@ export const api = {
     request<{
       candidates: RequestSearchCandidate[];
       degraded?: Record<string, string>;
+      maintenance?: string[];
     }>("/requests/search", {
       method: "POST",
       body: JSON.stringify({ query, media_type: media_type ?? null }),
@@ -1719,6 +1720,7 @@ export const api = {
       partial_failure?: boolean;
       warning?: string | null;
       failed_services?: string[];
+      maintenance_services?: string[];
       message_key?: string | null;
       message?: string;
     }>(`/requests/${requestId}/cancel`, {

@@ -958,6 +958,7 @@ export default function RequestsPage() {
   const [searchType, setSearchType] = useState<MediaTypeFilter>("all");
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState(false);
+  const [searchMaintenance, setSearchMaintenance] = useState(false);
   const [searchNonce, setSearchNonce] = useState(0);
   const [candidates, setCandidates] = useState<RequestSearchCandidate[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
@@ -1322,6 +1323,7 @@ export default function RequestsPage() {
       setCandidates([]);
       setHasSearched(false);
       setSearchError(false);
+      setSearchMaintenance(false);
       setSearching(false);
       return;
     }
@@ -1330,6 +1332,7 @@ export default function RequestsPage() {
     const seq = ++searchSeqRef.current;
     setSearching(true);
     setSearchError(false);
+    setSearchMaintenance(false);
     void api
       .searchMedia(
         trimmed,
@@ -1339,7 +1342,9 @@ export default function RequestsPage() {
       .then((res) => {
         if (seq !== searchSeqRef.current || controller.signal.aborted) return; // a newer search has started
         const searchDegraded = Boolean(res.degraded && Object.keys(res.degraded).length > 0);
+        const searchInMaintenance = Boolean(res.maintenance && res.maintenance.length > 0);
         setCandidates(res.candidates);
+        setSearchMaintenance(searchInMaintenance);
         setSearchError(searchDegraded);
         setHasSearched(true);
       })
@@ -1347,6 +1352,7 @@ export default function RequestsPage() {
         if (isAbortError(err) || seq !== searchSeqRef.current) return;
         console.warn("Discover search error:", err);
         setCandidates([]);
+        setSearchMaintenance(false);
         setSearchError(true);
         setHasSearched(true);
       })
@@ -1632,6 +1638,18 @@ export default function RequestsPage() {
             "requests.cancelPartialWarning",
             t("requests.cancelPartialWarning"),
             res.warning || res.message,
+          ),
+        });
+      } else if (res.maintenance_services && res.maintenance_services.length > 0) {
+        setToast({
+          id: `cancel-${Date.now()}`,
+          type: "info",
+          title: t("requests.cancelMaintenanceTitle"),
+          message: resolveApiMessage(
+            res.message_key,
+            "requests.cancelMaintenanceNote",
+            t("requests.cancelMaintenanceNote"),
+            res.message,
           ),
         });
       } else {
@@ -2053,7 +2071,15 @@ export default function RequestsPage() {
                 ))}
               </ul>
             ) : hasSearched && !searching ? (
-              searchError ? (
+              searchMaintenance && !searchError ? (
+                <div role="status" className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
+                  <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
+                    <ClockIcon className="h-6 w-6" />
+                  </span>
+                  <p className="mt-3 text-body font-semibold text-label">{t("requests.searchMaintenanceTitle")}</p>
+                  <p className="mt-1.5 max-w-sm text-subhead text-label-2">{t("requests.searchMaintenanceBlurb")}</p>
+                </div>
+              ) : searchError ? (
                 <div role="alert" className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
                   <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
                     <AlertIcon className="h-6 w-6" />
