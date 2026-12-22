@@ -28,6 +28,7 @@ from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
     TTL_METADATA,
     TTL_QUERY,
+    CircuitBreakerOpenError,
     IntegrationCallResult,
     IntegrationError,
     ServiceMaintenanceError,
@@ -1313,9 +1314,12 @@ async def submit_watchlist_request(
 ) -> dict[str, Any]:
     """Add a title to the user's Plex Watchlist, record `RequestAudit`, and check Pulsarr quota.
 
-    When `record_error_audit=True`, `IntegrationError` from `plex_discover.add_to_watchlist`
-    is caught and persisted as an `error` `RequestAudit` row; when `False`, exceptions
-    propagate directly to the caller without writing an audit row.
+    When `record_error_audit=True`, generic `IntegrationError` from
+    `plex_discover.add_to_watchlist` is caught and persisted as an `error`
+    `RequestAudit` row, while `ServiceMaintenanceError` and
+    `CircuitBreakerOpenError` propagate directly without writing an audit row.
+    When `False`, all exceptions propagate directly to the caller without
+    writing an audit row.
     """
     result = "submitted"
     error_detail: str | None = None
@@ -1323,6 +1327,8 @@ async def submit_watchlist_request(
     if record_error_audit:
         try:
             await plex_discover.add_to_watchlist(rating_key, plex_token)
+        except (ServiceMaintenanceError, CircuitBreakerOpenError):
+            raise
         except IntegrationError as exc:
             log.warning("Watchlist add failed for %s: %s", title, exc)
             result = "error"

@@ -80,6 +80,11 @@ from app.services.admin_ops import AdminOpsError
 
 log = logging.getLogger(__name__)
 
+_DEFERRED_INTEGRATION_ERRORS: tuple[type[IntegrationError], ...] = (
+    ServiceMaintenanceError,
+    CircuitBreakerOpenError,
+)
+
 
 @dataclass
 class ToolContext:
@@ -142,6 +147,13 @@ async def _fetch_limit_summary(ctx: ToolContext) -> dict[str, Any] | None:
             ctx.user.username,
         )
         return None
+    except CircuitBreakerOpenError as exc:
+        log.info(
+            "Pulsarr user resolution skipped for %s: circuit breaker open (retry in %ds)",
+            ctx.user.username,
+            exc.retry_after,
+        )
+        return None
     except Exception as exc:  # noqa: BLE001 - limits never break core chat
         log.warning("Could not resolve Pulsarr user for %s: %s", ctx.user.username, exc)
         return None
@@ -151,6 +163,13 @@ async def _fetch_limit_summary(ctx: ToolContext) -> dict[str, Any] | None:
         return await pulsarr.get_user_limit_summary(pid)
     except ServiceMaintenanceError:
         log.info("Pulsarr limit summary skipped for %s: service in maintenance mode", pid)
+        return None
+    except CircuitBreakerOpenError as exc:
+        log.info(
+            "Pulsarr limit summary skipped for %s: circuit breaker open (retry in %ds)",
+            pid,
+            exc.retry_after,
+        )
         return None
     except Exception as exc:  # noqa: BLE001
         log.warning("Could not read Pulsarr limit summary for %s: %s", pid, exc)
@@ -700,6 +719,26 @@ def _partial_maintenance_note(labels: list[str], locale: str = "en") -> str:
     )
 
 
+def _partial_circuit_breaker_note(
+    labels: list[str],
+    retry_after: int = 0,
+    locale: str = "en",
+) -> str:
+    joined = ", ".join(labels)
+    retry_s = max(0, int(retry_after))
+    if locale == "el":
+        retry_hint = f" (δοκίμασε ξανά σε {retry_s} δευτερόλεπτα)" if retry_s > 0 else ""
+        return (
+            f"Προσωρινά μη διαθέσιμο λόγω ανάκαμψης (cooldown): {joined}{retry_hint}. "
+            "Εξήγησε απλά ότι η υπηρεσία ανακάμπτει προσωρινά και μην προτείνεις ειδοποίηση στον διαχειριστή."
+        )
+    retry_hint = f" (try again in {retry_s}s)" if retry_s > 0 else ""
+    return (
+        f"Temporarily cooling down after recent errors: {joined}{retry_hint}. "
+        "Note this plainly as a temporary cooldown and do NOT offer to notify the server owner."
+    )
+
+
 # --------------------------------------------------------------------------
 # Read tools
 # --------------------------------------------------------------------------
@@ -720,7 +759,7 @@ async def get_my_playback(ctx: ToolContext) -> dict:
 
     try:
         sessions = await tautulli.get_user_sessions(ctx.user.tautulli_user_id)
-    except ServiceMaintenanceError:
+    except _DEFERRED_INTEGRATION_ERRORS:
         raise
     except IntegrationError as exc:
         log.warning("get_my_playback failed: %s", exc)
@@ -863,7 +902,7 @@ async def get_my_playback_history(ctx: ToolContext, limit: int = 8) -> dict:
             _fetch_fallback_checkup(),
             return_exceptions=True,
         )
-        if isinstance(history_res, ServiceMaintenanceError):
+        if isinstance(history_res, _DEFERRED_INTEGRATION_ERRORS):
             raise history_res
         if isinstance(history_res, IntegrationError):
             log.warning("get_my_playback_history failed: %s", history_res)
@@ -879,7 +918,7 @@ async def get_my_playback_history(ctx: ToolContext, limit: int = 8) -> dict:
         checkup_issue = cache_get(tautulli_uid)
         try:
             rows = await _fetch_tautulli_user_history(tautulli_uid, length=safe_limit)
-        except ServiceMaintenanceError:
+        except _DEFERRED_INTEGRATION_ERRORS:
             raise
         except IntegrationError as exc:
             log.warning("get_my_playback_history failed: %s", exc)
@@ -893,7 +932,7 @@ async def get_my_playback_history(ctx: ToolContext, limit: int = 8) -> dict:
                 tautulli_uid,
                 length=max(safe_limit, 10),
             )
-        except ServiceMaintenanceError:
+        except _DEFERRED_INTEGRATION_ERRORS:
             raise
         except IntegrationError as exc:
             log.warning("get_my_playback_history failed: %s", exc)
@@ -1013,7 +1052,7 @@ async def get_server_load(ctx: ToolContext) -> dict:
         return {"error": "Stream monitoring is not configured on this server."}
     try:
         load = await tautulli.get_server_load()
-    except ServiceMaintenanceError:
+    except _DEFERRED_INTEGRATION_ERRORS:
         raise
     except IntegrationError as exc:
         log.warning("get_server_load failed: %s", exc)
@@ -1043,6 +1082,8 @@ async def check_media(
     errors: list[str] = []
     maintenance_labels: list[str] = []
     maintenance_errors: list[ServiceMaintenanceError] = []
+    breaker_labels: list[str] = []
+    breaker_errors: list[CircuitBreakerOpenError] = []
 
     want_radarr = media_type in (None, "movie") and radarr.configured
     want_sonarr = media_type in (None, "show") and sonarr.configured
@@ -1070,6 +1111,14 @@ async def check_media(
             log.info("Radarr lookup skipped for %r: service in maintenance mode", title)
             maintenance_errors.append(radarr_res)
             maintenance_labels.append("η διαχείριση ταινιών" if el else "the movie manager")
+        elif isinstance(radarr_res, CircuitBreakerOpenError):
+            log.info(
+                "Radarr lookup skipped for %r: circuit breaker open (retry in %ds)",
+                title,
+                radarr_res.retry_after,
+            )
+            breaker_errors.append(radarr_res)
+            breaker_labels.append("η διαχείριση ταινιών" if el else "the movie manager")
         elif isinstance(radarr_res, IntegrationError):
             log.warning("Radarr lookup failed for %r: %s", title, radarr_res)
             errors.append("the movie manager")
@@ -1087,6 +1136,14 @@ async def check_media(
             log.info("Sonarr lookup skipped for %r: service in maintenance mode", title)
             maintenance_errors.append(sonarr_res)
             maintenance_labels.append("η διαχείριση σειρών" if el else "the series manager")
+        elif isinstance(sonarr_res, CircuitBreakerOpenError):
+            log.info(
+                "Sonarr lookup skipped for %r: circuit breaker open (retry in %ds)",
+                title,
+                sonarr_res.retry_after,
+            )
+            breaker_errors.append(sonarr_res)
+            breaker_labels.append("η διαχείριση σειρών" if el else "the series manager")
         elif isinstance(sonarr_res, IntegrationError):
             log.warning("Sonarr lookup failed for %r: %s", title, sonarr_res)
             errors.append("the series manager")
@@ -1105,6 +1162,14 @@ async def check_media(
             log.info("Plex search skipped for %r: service in maintenance mode", title)
             maintenance_errors.append(plex_res)
             maintenance_labels.append("το Plex" if el else "Plex")
+        elif isinstance(plex_res, CircuitBreakerOpenError):
+            log.info(
+                "Plex search skipped for %r: circuit breaker open (retry in %ds)",
+                title,
+                plex_res.retry_after,
+            )
+            breaker_errors.append(plex_res)
+            breaker_labels.append("το Plex" if el else "Plex")
         elif isinstance(plex_res, IntegrationError):
             log.warning("Plex search failed for %r: %s", title, plex_res)
         elif isinstance(plex_res, BaseException):
@@ -1112,10 +1177,28 @@ async def check_media(
         else:
             plex_hits = plex_res
 
-    if tasks and len(maintenance_errors) == len(tasks):
-        if len(maintenance_errors) == 1:
-            raise maintenance_errors[0]
-        return build_maintenance_tool_result("media", ctx.locale)
+    deferred_errors: list[IntegrationError] = [*maintenance_errors, *breaker_errors]
+    if tasks and len(deferred_errors) == len(tasks):
+        if len(deferred_errors) == 1:
+            raise deferred_errors[0]
+        if maintenance_errors and not breaker_errors:
+            return build_maintenance_tool_result("media", ctx.locale)
+        max_retry = max(e.retry_after for e in breaker_errors)
+        return build_circuit_breaker_tool_result("media", max_retry, ctx.locale)
+
+    def _attach_partial_deferred(target_payload: dict[str, Any]) -> None:
+        if maintenance_labels:
+            target_payload["maintenance"] = True
+            target_payload["maintenance_note"] = _partial_maintenance_note(
+                maintenance_labels, ctx.locale
+            )
+        if breaker_labels:
+            max_retry = max(e.retry_after for e in breaker_errors)
+            target_payload["circuit_breaker_open"] = True
+            target_payload["retry_after"] = max_retry
+            target_payload["circuit_breaker_note"] = _partial_circuit_breaker_note(
+                breaker_labels, max_retry, ctx.locale
+            )
 
     from app.integrations.downloads import (
         clean_media_title,
@@ -1159,11 +1242,7 @@ async def check_media(
                     }
                 ],
             }
-            if maintenance_labels:
-                plex_payload["maintenance"] = True
-                plex_payload["maintenance_note"] = _partial_maintenance_note(
-                    maintenance_labels, ctx.locale
-                )
+            _attach_partial_deferred(plex_payload)
             return plex_payload
         # Fallback to direct qBittorrent lookup in qBittorrent-only mode, or
         # privacy-filtered find_user_download when an Arr lookup failed.
@@ -1242,11 +1321,7 @@ async def check_media(
                     }
                     if errors:
                         fallback_payload["partial"] = f"{' and '.join(errors)} did not respond."
-                    if maintenance_labels:
-                        fallback_payload["maintenance"] = True
-                        fallback_payload["maintenance_note"] = _partial_maintenance_note(
-                            maintenance_labels, ctx.locale
-                        )
+                    _attach_partial_deferred(fallback_payload)
                     return fallback_payload
             except (IntegrationError, ServiceMaintenanceError):
                 pass
@@ -1296,6 +1371,11 @@ async def check_media(
             not_found_note += f" Note: {' and '.join(errors)} did not respond."
         if maintenance_labels:
             not_found_note += f" {_partial_maintenance_note(maintenance_labels, ctx.locale)}"
+        if breaker_labels:
+            max_retry = max(e.retry_after for e in breaker_errors)
+            not_found_note += (
+                f" {_partial_circuit_breaker_note(breaker_labels, max_retry, ctx.locale)}"
+            )
         not_found_payload: dict[str, Any] = {
             "found": False,
             "title": title,
@@ -1303,11 +1383,7 @@ async def check_media(
             "note": not_found_note,
             "_options": not_found_options,
         }
-        if maintenance_labels:
-            not_found_payload["maintenance"] = True
-            not_found_payload["maintenance_note"] = _partial_maintenance_note(
-                maintenance_labels, ctx.locale
-            )
+        _attach_partial_deferred(not_found_payload)
         return not_found_payload
 
     # Prefer a result that is actually playable, then one that is at least known.
@@ -1577,9 +1653,7 @@ async def check_media(
                 )
     if errors:
         payload["partial"] = f"{' and '.join(errors)} did not respond."
-    if maintenance_labels:
-        payload["maintenance"] = True
-        payload["maintenance_note"] = _partial_maintenance_note(maintenance_labels, ctx.locale)
+    _attach_partial_deferred(payload)
 
     dl_widget: dict[str, Any] | None = None
     raw_dl = payload.get("downloading")
@@ -1723,7 +1797,7 @@ async def get_media_tracks(
         hits = await plex.search(title.strip(), limit=8)
         if not hits and clean_query != title.strip():
             hits = await plex.search(clean_query, limit=8)
-    except ServiceMaintenanceError:
+    except _DEFERRED_INTEGRATION_ERRORS:
         raise
     except IntegrationError as exc:
         log.warning("get_media_tracks search failed for %r: %s", title, exc)
@@ -1778,7 +1852,7 @@ async def get_media_tracks(
         if resolved_season is not None and resolved_episode is not None:
             try:
                 ep_keys = await plex.episode_keys(rk, resolved_season, [resolved_episode])
-            except ServiceMaintenanceError:
+            except _DEFERRED_INTEGRATION_ERRORS:
                 raise
             except IntegrationError as exc:
                 log.warning("get_media_tracks episode lookup failed: %s", exc)
@@ -1801,7 +1875,7 @@ async def get_media_tracks(
             ep_keys = []
             try:
                 ep_keys = await plex.episode_keys(rk, sample_season, [1])
-            except ServiceMaintenanceError:
+            except _DEFERRED_INTEGRATION_ERRORS:
                 raise
             except IntegrationError:
                 ep_keys = []
@@ -2212,7 +2286,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
 
     try:
         telemetry = await get_filtered_download_telemetry(ctx.user)
-    except ServiceMaintenanceError:
+    except _DEFERRED_INTEGRATION_ERRORS:
         raise
     except IntegrationError as exc:
         log.warning("get_download_status failed: %s", exc)
@@ -2447,7 +2521,7 @@ async def get_playback_logs(ctx: ToolContext) -> dict:
     outcomes = dict(zip((name for name, _ in tasks), raw_outcomes))
 
     plex_res = outcomes["plex"]
-    if isinstance(plex_res, ServiceMaintenanceError):
+    if isinstance(plex_res, _DEFERRED_INTEGRATION_ERRORS):
         raise plex_res
     if isinstance(plex_res, IntegrationError):
         log.warning("get_playback_logs failed: %s", plex_res)
@@ -2612,6 +2686,44 @@ async def get_my_requests(ctx: ToolContext) -> dict:
             )
     except ServiceMaintenanceError:
         raise
+    except CircuitBreakerOpenError as exc:
+        log.info(
+            "Pulsarr user lookup skipped for %s: circuit breaker open (retry in %ds)",
+            ctx.user.username,
+            exc.retry_after,
+        )
+        watchlist_fallback: list[dict] = []
+        if token:
+            try:
+                watchlist_fallback = await plex_discover.get_watchlist(token)
+            except _DEFERRED_INTEGRATION_ERRORS as wl_exc:
+                log.info(
+                    "Plex watchlist fallback skipped for %s: %s",
+                    ctx.user.username,
+                    wl_exc.public_message,
+                )
+                watchlist_fallback = []
+            except IntegrationError:
+                watchlist_fallback = []
+        if watchlist_fallback:
+            enriched = await _enrich_watchlist_items(watchlist_fallback)
+            retry_s = max(0, int(exc.retry_after))
+            out_breaker_fb: dict[str, Any] = {
+                "requests": [],
+                "watchlist": _compact_watchlist_for_model(enriched),
+                "_widgets": [_build_quota_watchlist_widget(None, enriched)],
+                "circuit_breaker_open": True,
+                "retry_after": retry_s,
+                "degraded": {"pulsarr": sanitize_error_message(exc)},
+                "note": (
+                    f"{_partial_circuit_breaker_note(['το σύστημα αιτημάτων' if el else 'the request system'], retry_s, ctx.locale)} "
+                    "Their Plex watchlist items are shown in the interactive card below."
+                ),
+            }
+            if len(enriched) > 15:
+                out_breaker_fb["watchlist_total"] = len(enriched)
+            return out_breaker_fb
+        raise
     except Exception as exc:  # noqa: BLE001
         sanitized_lookup_err = sanitize_error_message(exc)
         log.warning("Pulsarr user lookup failed for %s: %s", ctx.user.username, sanitized_lookup_err)
@@ -2683,7 +2795,7 @@ async def get_my_requests(ctx: ToolContext) -> dict:
         pulsarr.get_user_limit_summary(pid),
         return_exceptions=True,
     )
-    if isinstance(req_res, ServiceMaintenanceError):
+    if isinstance(req_res, _DEFERRED_INTEGRATION_ERRORS):
         raise req_res
     if isinstance(req_res, IntegrationError):
         log.warning("Pulsarr requests failed: %s", req_res)
@@ -2697,10 +2809,19 @@ async def get_my_requests(ctx: ToolContext) -> dict:
     )
     degraded: dict[str, str] = {}
     limit_maintenance = False
+    limit_breaker: CircuitBreakerOpenError | None = None
     if isinstance(limit_res, ServiceMaintenanceError):
         limit_maintenance = True
         degraded["pulsarr"] = sanitize_error_message(limit_res)
         log.info("Pulsarr limit summary skipped for %s: service in maintenance mode", pid)
+    elif isinstance(limit_res, CircuitBreakerOpenError):
+        limit_breaker = limit_res
+        degraded["pulsarr"] = sanitize_error_message(limit_res)
+        log.info(
+            "Pulsarr limit summary skipped for %s: circuit breaker open (retry in %ds)",
+            pid,
+            limit_res.retry_after,
+        )
     elif isinstance(limit_res, Exception):
         sanitized_limit_err = sanitize_error_message(limit_res)
         degraded["pulsarr"] = sanitized_limit_err
@@ -2716,6 +2837,13 @@ async def get_my_requests(ctx: ToolContext) -> dict:
     if not raw_watchlist and token:
         try:
             raw_watchlist = await plex_discover.get_watchlist(token)
+        except _DEFERRED_INTEGRATION_ERRORS as wl_exc:
+            log.info(
+                "Plex watchlist enrichment skipped for %s: %s",
+                ctx.user.username,
+                wl_exc.public_message,
+            )
+            raw_watchlist = []
         except IntegrationError:
             raw_watchlist = []
 
@@ -2743,6 +2871,12 @@ async def get_my_requests(ctx: ToolContext) -> dict:
                     "Quota details are temporarily unavailable due to planned maintenance. "
                     "Summarize their requests and watchlist concisely, mention this plainly as "
                     "planned maintenance (not an outage), and do NOT offer to notify the server owner."
+                )
+            elif limit_breaker is not None:
+                note = (
+                    f"{_partial_circuit_breaker_note(['το σύστημα αιτημάτων' if el else 'the request system'], limit_breaker.retry_after, ctx.locale)} "
+                    "Summarize their requests and watchlist concisely and let them know quota "
+                    "details will be available again shortly."
                 )
             else:
                 note = (
@@ -2787,6 +2921,9 @@ async def get_my_requests(ctx: ToolContext) -> dict:
     }
     if degraded:
         out_req["degraded"] = degraded
+    if limit_breaker is not None:
+        out_req["circuit_breaker_open"] = True
+        out_req["retry_after"] = max(0, int(limit_breaker.retry_after))
     if len(enriched_items) > 15:
         out_req["watchlist_total"] = len(enriched_items)
 
@@ -3006,6 +3143,13 @@ def _subtitle_error(exc: OmnisubError, locale: str = "en") -> dict:
             "error": subtitles.error_message("maintenance", locale),
             "note": MAINTENANCE_MODEL_NOTE,
         }
+    if isinstance(exc, CircuitBreakerOpenError):
+        log.info(
+            "Subtitle service circuit breaker open (retry in %ds): %s",
+            exc.retry_after,
+            exc,
+        )
+        return build_circuit_breaker_tool_result(exc.service, exc.retry_after, locale)
     if exc.code == "unreachable":
         return {"error": "The subtitle service is not responding right now."}
     if exc.code == "unauthorized":
@@ -3939,7 +4083,7 @@ async def prepare_request_media(
     )
     if isinstance(limit_res, BaseException):
         raise limit_res
-    if isinstance(search_res, ServiceMaintenanceError):
+    if isinstance(search_res, _DEFERRED_INTEGRATION_ERRORS):
         raise search_res
     if isinstance(search_res, IntegrationError):
         log.warning("Discover search failed for %r: %s", title, search_res)
@@ -4045,7 +4189,7 @@ async def prepare_remove_from_watchlist(
 
     try:
         watchlist = await plex_discover.get_watchlist(token)
-    except ServiceMaintenanceError:
+    except _DEFERRED_INTEGRATION_ERRORS:
         raise
     except IntegrationError as exc:
         log.warning("Watchlist fetch failed for %s: %s", ctx.user.username, exc)
@@ -4107,7 +4251,7 @@ async def prepare_rescue_leaving_soon(
 
     try:
         leaving = await maintainerr.get_leaving_soon()
-    except ServiceMaintenanceError:
+    except _DEFERRED_INTEGRATION_ERRORS:
         raise
     except IntegrationError as exc:
         log.warning("Maintainerr leaving-soon fetch failed: %s", exc)
@@ -4630,7 +4774,7 @@ async def execute_remove_from_watchlist(ctx: ToolContext, payload: dict) -> dict
             cache_targets=("get_user_watchlist", "get_quota_status"),
             refresh_quota=False,
         )
-    except ServiceMaintenanceError:
+    except _DEFERRED_INTEGRATION_ERRORS:
         raise
     except IntegrationError as exc:
         log.warning("Watchlist remove failed for %s: %s", title, exc)
@@ -4674,7 +4818,7 @@ async def execute_rescue_leaving_soon(ctx: ToolContext, payload: dict) -> dict:
 
     try:
         await maintainerr.rescue_item(ms_id, int(coll_id))
-    except ServiceMaintenanceError:
+    except _DEFERRED_INTEGRATION_ERRORS:
         raise
     except IntegrationError as exc:
         log.warning("Maintainerr rescue failed for %s: %s", title, exc)
@@ -4729,7 +4873,7 @@ async def execute_request_subtitles(ctx: ToolContext, payload: dict) -> dict:
             message = subtitles.outcome_message(row, response, ctx.locale)
     except subtitles.SubtitleError as exc:
         return {"ok": False, "message": subtitles.error_message(exc.code, ctx.locale, exc.extra)}
-    except ServiceMaintenanceError:
+    except _DEFERRED_INTEGRATION_ERRORS:
         raise
     except OmnisubError as exc:
         log.warning("Subtitle request failed for %s: %s", ctx.user.username, exc)
@@ -4749,7 +4893,7 @@ async def execute_fix_subtitle_timing(ctx: ToolContext, payload: dict) -> dict:
     offset = amount if payload.get("direction") == "early" else -amount
     try:
         await subtitles.shift_timing(item, payload.get("season"), payload.get("episode"), offset)
-    except ServiceMaintenanceError:
+    except _DEFERRED_INTEGRATION_ERRORS:
         raise
     except OmnisubError as exc:
         log.warning("Timing fix failed for %s: %s", ctx.user.username, exc)
@@ -5511,13 +5655,33 @@ async def _find_admin_download_target(
     ctx: ToolContext,
     title: str,
     media_type: str | None,
+    *,
+    deferred_errors: list[IntegrationError] | None = None,
 ) -> dict[str, Any] | None:
 
     downloads_list: list[dict[str, Any]] = []
     try:
         telemetry = await admin_ops.get_downloads(ctx.user)
         downloads_list = list(telemetry.get("downloads") or [])
-    except (AdminOpsError, IntegrationError):
+        if (
+            not downloads_list
+            and telemetry.get("available") is False
+            and telemetry.get("maintenance")
+            and deferred_errors is not None
+        ):
+            log.info(
+                "_find_admin_download_target telemetry skipped: download services in maintenance mode"
+            )
+            deferred_errors.append(ServiceMaintenanceError("downloads"))
+    except (AdminOpsError, IntegrationError) as exc:
+        cause = _unwrap_integration_cause(exc)
+        if isinstance(cause, _DEFERRED_INTEGRATION_ERRORS):
+            log.info(
+                "_find_admin_download_target telemetry deferred: %s",
+                cause.public_message,
+            )
+            if deferred_errors is not None:
+                deferred_errors.append(cause)
         downloads_list = []
 
     target_lower = title.strip().lower()
@@ -5542,6 +5706,15 @@ async def _find_admin_download_target(
     for client, mtype in queue_sources:
         try:
             records = await client.get_queue()
+        except _DEFERRED_INTEGRATION_ERRORS as exc:
+            log.info(
+                "_find_admin_download_target queue scan deferred for %s: %s",
+                exc.service,
+                exc.public_message,
+            )
+            if deferred_errors is not None:
+                deferred_errors.append(exc)
+            continue
         except IntegrationError:
             continue
         matched_recs: list[dict[str, Any]] = []
@@ -5613,10 +5786,34 @@ async def prepare_admin_fix_stuck_download(
     if norm_action == "blocklist_and_research" and not (radarr.configured or sonarr.configured):
         return {"error": "Radarr and Sonarr are not configured on this server."}
 
-    target = await _find_admin_download_target(ctx, clean_title, media_type)
+    deferred_errors: list[IntegrationError] = []
+    find_fn = _find_admin_download_target
+    try:
+        find_params = inspect.signature(find_fn).parameters
+        accepts_deferred = "deferred_errors" in find_params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in find_params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_deferred = False
+    if accepts_deferred:
+        target = await find_fn(
+            ctx,
+            clean_title,
+            media_type,
+            deferred_errors=deferred_errors,
+        )
+    else:
+        target = await find_fn(ctx, clean_title, media_type)
     if target is None and norm_action in {"resume_torrent", "reannounce_torrent"}:
         try:
             qbit_hit = await qbittorrent.find_download(clean_title)
+        except _DEFERRED_INTEGRATION_ERRORS as exc:
+            log.info(
+                "prepare_admin_fix_stuck_download qBittorrent lookup deferred: %s",
+                exc.public_message,
+            )
+            deferred_errors.append(exc)
+            qbit_hit = None
         except IntegrationError:
             qbit_hit = None
         if qbit_hit:
@@ -5628,6 +5825,37 @@ async def prepare_admin_fix_stuck_download(
             }
 
     if target is None:
+        if norm_action in {"resume_torrent", "reannounce_torrent"}:
+            required_services = {"qbittorrent", "downloads"}
+        else:
+            required_services = {"downloads"}
+            if media_type in {None, "movie"}:
+                required_services.add("radarr")
+            if media_type in {None, "show"}:
+                required_services.add("sonarr")
+        relevant_deferred = [
+            exc
+            for exc in deferred_errors
+            if (exc.service or "").strip().lower() in required_services
+        ]
+        if relevant_deferred:
+            specific = [
+                exc
+                for exc in relevant_deferred
+                if (exc.service or "").strip().lower() != "downloads"
+            ]
+            pool = specific or relevant_deferred
+            distinct_services = {(exc.service or "").strip().lower() for exc in pool}
+            if len(distinct_services) > 1:
+                if all(isinstance(exc, ServiceMaintenanceError) for exc in pool):
+                    return build_maintenance_tool_result("downloads", ctx.locale)
+                breaker_pool = [
+                    exc for exc in pool if isinstance(exc, CircuitBreakerOpenError)
+                ]
+                if breaker_pool:
+                    max_retry = max(exc.retry_after for exc in breaker_pool)
+                    return build_circuit_breaker_tool_result("downloads", max_retry, ctx.locale)
+            return build_integration_tool_error(pool[0], ctx.locale)
         return {"error": f"No active or stuck download matching '{clean_title}' was found."}
 
     resolved_type = target.get("media_type") or media_type
