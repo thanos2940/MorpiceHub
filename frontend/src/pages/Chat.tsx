@@ -3123,7 +3123,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                           type="button"
                           onClick={handleDetachStream}
                           aria-label={`${t("chat.attachedStream.detach")}: ${attachedStream.title?.trim() || t("chat.attachedStream.defaultTitle")}`}
-                          className="group -my-2 -mr-1 inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-end px-1 text-caption1 font-medium text-label-2 transition-[transform,color] active:scale-95"
+                          className="group -my-2 -mr-1 inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-end px-1 text-caption font-medium text-label-2 transition-[transform,color] active:scale-95"
                         >
                           <span className="inline-flex items-center gap-1 rounded-full bg-surface-2 px-2.5 py-1 ring-1 ring-inset ring-sep transition-colors group-hover:bg-surface-3 group-hover:text-label">
                             <XIcon className="h-3 w-3 shrink-0" />
@@ -3202,7 +3202,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
               {hasMoreMessages && (
                 <div className="flex flex-col items-center gap-2 pb-1">
                   {loadEarlierError && (
-                    <p className="text-center text-caption1 text-danger-text">
+                    <p className="text-center text-caption text-danger-text">
                       {t("chat.loadEarlierFailed")}
                     </p>
                   )}

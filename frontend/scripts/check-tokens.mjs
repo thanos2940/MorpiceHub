@@ -14,6 +14,72 @@ const LEGACY_VH_RE = /(?<![a-zA-Z])\d+(?:\.\d+)?vh\b/g;
 const LEGACY_COLOR_CLASS_RE =
   /\b(?:bg|text|border|ring|from|via|to|fill|stroke|divide|outline|decoration|accent|caret|shadow)-(?:(?:cocoa|sand|ink|haze)-\d+|(?:sage|iris|tangerine)-(?:\d+|soft)|(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink)-\d+|(?:mint|amber|rose)(?=\b|\/))/g;
 
+const BUILTIN_TEXT_UTILITIES = new Set([
+  // Alignment
+  "left",
+  "center",
+  "right",
+  "justify",
+  "start",
+  "end",
+  // Wrapping
+  "wrap",
+  "nowrap",
+  "balance",
+  "pretty",
+  // Overflow
+  "ellipsis",
+  "clip",
+  // Special CSS color keywords built into Tailwind
+  "inherit",
+  "current",
+  "transparent",
+  "black",
+  "white",
+]);
+
+function collectTailwindColorTokens(colorsObj, prefix = "") {
+  const tokens = [];
+  if (!colorsObj || typeof colorsObj !== "object") return tokens;
+  for (const [key, value] of Object.entries(colorsObj)) {
+    if (key === "DEFAULT") {
+      if (prefix) tokens.push(prefix);
+      continue;
+    }
+    const next = prefix ? `${prefix}-${key}` : key;
+    if (typeof value === "string") {
+      tokens.push(next);
+    } else if (value && typeof value === "object") {
+      tokens.push(...collectTailwindColorTokens(value, next));
+    }
+  }
+  return tokens;
+}
+
+export const VALID_TEXT_TOKENS = new Set([
+  ...BUILTIN_TEXT_UTILITIES,
+  ...Object.keys(tailwindConfig.theme?.extend?.fontSize ?? {}),
+  ...collectTailwindColorTokens(tailwindConfig.theme?.extend?.colors ?? {}),
+]);
+
+const TEXT_UTILITY_RE =
+  /(?<![a-zA-Z0-9_-])text-(?:\[[^\]]+\]|([a-zA-Z0-9-]+)(?:\/(?:\[[^\]]+\]|[a-zA-Z0-9_.]+))?)(?!\s*:)/g;
+
+export function findUndefinedTextTokens(line) {
+  if (/^\s*(?:\/\/|\/\*|\*)/.test(line)) return [];
+  const invalid = [];
+  for (const match of line.matchAll(TEXT_UTILITY_RE)) {
+    const [fullMatch, token] = match;
+    if (!token) continue; // Arbitrary text-[...] value
+    LEGACY_COLOR_CLASS_RE.lastIndex = 0;
+    if (LEGACY_COLOR_CLASS_RE.test(fullMatch)) continue; // Already flagged as legacy color scale
+    if (!VALID_TEXT_TOKENS.has(token)) {
+      invalid.push(fullMatch);
+    }
+  }
+  return invalid;
+}
+
 /**
  * Third-party Plex device mockup files exempt from semantic token enforcement
  * per DESIGN.md ("Documented Exemptions").
@@ -166,7 +232,14 @@ function lookupTailwindColor(tailwindColors, cssSuffix) {
   return undefined;
 }
 
-export function scanSourceForViolations({ relPath, content, startLine = 1, checkColors = true, checkVh = true }) {
+export function scanSourceForViolations({
+  relPath,
+  content,
+  startLine = 1,
+  checkColors = true,
+  checkVh = true,
+  checkTextTokens = checkColors,
+}) {
   const violations = [];
   const lines = content.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
@@ -187,6 +260,15 @@ export function scanSourceForViolations({ relPath, content, startLine = 1, check
       if (legacyMatches) {
         violations.push(
           `${relPath}:${lineNo}: legacy Tailwind color scale (${legacyMatches.join(", ")})`,
+        );
+      }
+    }
+
+    if (checkTextTokens) {
+      const undefinedTextTokens = findUndefinedTextTokens(line);
+      if (undefinedTextTokens.length > 0) {
+        violations.push(
+          `${relPath}:${lineNo}: undefined text-* Tailwind utility (${undefinedTextTokens.join(", ")}) — not defined in tailwind.config.js`,
         );
       }
     }
@@ -241,15 +323,22 @@ export function runTokenChecks() {
     }
   }
 
-  // 2. Scan src/pages/*.tsx and non-mockup src/components/*.tsx for hex literals & legacy scales
-  const pageFiles = walkFiles(path.join(frontendDir, "src/pages"), (p) => /\.tsx$/.test(p));
-  const componentFiles = walkFiles(path.join(frontendDir, "src/components"), (p) => /\.tsx$/.test(p));
+  // 2. Scan all non-mockup .tsx files under src/ for hex literals, legacy scales, & undefined text-* tokens
+  const tsxFiles = walkFiles(path.join(frontendDir, "src"), (p) => /\.tsx$/.test(p));
 
-  for (const fullPath of [...pageFiles, ...componentFiles]) {
+  for (const fullPath of tsxFiles) {
     const relPath = toPosix(path.relative(frontendDir, fullPath));
     if (isMockupExempt(relPath)) continue;
     const content = fs.readFileSync(fullPath, "utf8");
-    failures.push(...scanSourceForViolations({ relPath, content, checkColors: true, checkVh: false }));
+    failures.push(
+      ...scanSourceForViolations({
+        relPath,
+        content,
+        checkColors: true,
+        checkVh: false,
+        checkTextTokens: true,
+      }),
+    );
   }
 
   // 3. Scan @layer components in src/index.css for hex literals & legacy scales

@@ -173,3 +173,67 @@ test("Admin Quotas degraded banner and Toast Undo buttons enforce 44px tap targe
     "Toast Undo button must have at least a 44px touch target height and press feedback",
   );
 });
+
+test("check-tokens validates text-* typography and color utilities against tailwind.config.js", () => {
+  const validSnippet = `
+    <div className="text-caption2 text-caption text-footnote text-subhead text-callout text-body text-title3 text-title2 text-title1 text-large">
+      <span className="text-label text-label-2 text-label-3 text-warning text-warning/80 text-danger-text text-accent-text hover:text-positive sm:text-info" />
+      <p className="text-left text-center text-right text-justify text-start text-end text-wrap text-nowrap text-balance text-pretty text-ellipsis text-clip text-transparent" />
+      <span className="text-[11px] text-[calc(31px*var(--dt,1))]" />
+    </div>
+  `;
+  assert.deepEqual(
+    scanSourceForViolations({
+      relPath: "src/components/Example.tsx",
+      content: validSnippet,
+    }),
+    [],
+  );
+
+  const undefinedTypography = scanSourceForViolations({
+    relPath: "src/components/Example.tsx",
+    content: '<p className="text-caption1 sm:text-headline text-label-2" />',
+  });
+  assert.equal(undefinedTypography.length, 1);
+  assert.match(undefinedTypography[0], /text-caption1/);
+  assert.match(undefinedTypography[0], /text-headline/);
+
+  const undefinedColor = scanSourceForViolations({
+    relPath: "src/pages/Example.tsx",
+    content: '<p className="text-footnote text-tint-amber hover:text-brand-gold" />',
+  });
+  assert.equal(undefinedColor.length, 1);
+  assert.match(undefinedColor[0], /text-tint-amber/);
+  assert.match(undefinedColor[0], /text-brand-gold/);
+});
+
+test("Chat, ChatWidgets, AdminChatWidgets, and Requests use canonical caption/warning tokens and alert roles", () => {
+  const chatWidgetsSrc = fs.readFileSync(path.join(frontendDir, "src/components/ChatWidgets.tsx"), "utf8");
+  const adminChatWidgetsSrc = fs.readFileSync(
+    path.join(frontendDir, "src/components/AdminChatWidgets.tsx"),
+    "utf8",
+  );
+  const chatSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Chat.tsx"), "utf8");
+  const requestsSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Requests.tsx"), "utf8");
+
+  for (const src of [chatWidgetsSrc, adminChatWidgetsSrc, chatSrc, requestsSrc]) {
+    assert.doesNotMatch(src, /\btext-caption1\b/);
+    assert.doesNotMatch(src, /\btext-tint-amber\b/);
+  }
+
+  assert.match(
+    chatSrc,
+    /onClick=\{handleDetachStream\}[\s\S]{0,300}min-h-\[44px\] min-w-\[44px\][\s\S]{0,120}text-caption/,
+    "Chat stream detach button must keep its 44px touch target and use text-caption",
+  );
+
+  const alertMatches =
+    requestsSrc.match(
+      /<p role="alert" className="text-footnote text-warning">\s*\{t\("requests\.loadOlderFailed"\)\}\s*<\/p>/g,
+    ) ?? [];
+  assert.equal(
+    alertMatches.length,
+    2,
+    "Both requests.loadOlderFailed error paragraphs must use text-warning and role='alert'",
+  );
+});
