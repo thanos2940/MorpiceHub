@@ -11,6 +11,12 @@ interface PollingOptions {
   isActive?: boolean;
   /** Set false to stop polling entirely. */
   enabled?: boolean;
+  /**
+   * Minimum milliseconds that must have elapsed since the last completed
+   * visible poll before returning to the tab triggers an immediate poll.
+   * Defaults to the active cadence (`activeMs` when active, `idleMs` when idle).
+   */
+  resumeMinElapsedMs?: number;
 }
 
 /**
@@ -32,12 +38,13 @@ interface PollingOptions {
  *   immediately when something starts, rather than waiting out the long idle
  *   delay that was already scheduled.
  *
- * Coming back to the tab polls immediately, so the first thing you see is
- * current rather than however stale it was when you left.
+ * Coming back to the tab polls immediately once at least `resumeMinElapsedMs`
+ * (defaulting to the current cadence) has elapsed since the last completed
+ * visible poll; shorter switches reschedule only the remaining delay.
  */
 export function usePolling(
   poll: (signal: AbortSignal) => Promise<unknown>,
-  { activeMs, idleMs, isActive = false, enabled = true }: PollingOptions,
+  { activeMs, idleMs, isActive = false, enabled = true, resumeMinElapsedMs }: PollingOptions,
 ): void {
   // Held in refs so a re-render with a new callback or a changed cadence does
   // not tear down and restart the timer.
@@ -47,6 +54,9 @@ export function usePolling(
   const delay = isActive || idleMs === undefined ? activeMs : idleMs;
   const delayRef = useRef(delay);
   delayRef.current = delay;
+
+  const resumeMinElapsedRef = useRef(resumeMinElapsedMs);
+  resumeMinElapsedRef.current = resumeMinElapsedMs;
 
   // Shared with the cadence effect below so it can pull a scheduled tick
   // forward without starting a competing chain.
@@ -66,11 +76,12 @@ export function usePolling(
     // on that spinner until someone looked at it.
     let isFirstRun = true;
     let activeController: AbortController | null = null;
+    let lastCompletedAt: number | null = null;
 
-    const schedule = () => {
+    const schedule = (ms = delayRef.current) => {
       window.clearTimeout(timerRef.current);
-      scheduledDelayRef.current = delayRef.current;
-      timerRef.current = window.setTimeout(() => void run(), delayRef.current);
+      scheduledDelayRef.current = ms;
+      timerRef.current = window.setTimeout(() => void run(), ms);
     };
 
     const run = async () => {
@@ -78,6 +89,7 @@ export function usePolling(
       running = true;
       try {
         if (isFirstRun || !document.hidden) {
+          const wasVisible = !document.hidden;
           isFirstRun = false;
           const controller = new AbortController();
           activeController = controller;
@@ -88,6 +100,9 @@ export function usePolling(
           } finally {
             if (activeController === controller) {
               activeController = null;
+            }
+            if (!cancelled && !controller.signal.aborted && (wasVisible || !document.hidden)) {
+              lastCompletedAt = Date.now();
             }
           }
         }
@@ -102,7 +117,15 @@ export function usePolling(
     void run();
 
     const onVisibilityChange = () => {
-      if (cancelled || document.hidden) return;
+      if (cancelled || document.hidden || running) return;
+      if (lastCompletedAt !== null) {
+        const minElapsed = resumeMinElapsedRef.current ?? delayRef.current;
+        const elapsed = Math.max(0, Date.now() - lastCompletedAt);
+        if (elapsed < minElapsed) {
+          schedule(Math.max(0, delayRef.current - elapsed));
+          return;
+        }
+      }
       window.clearTimeout(timerRef.current);
       void run();
     };
