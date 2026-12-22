@@ -36,7 +36,6 @@ const UI_SHARED_MODULES = new Set([
   "src/components/PWAInstallModal.tsx",
   "src/components/PWAInstallPrompt.tsx",
   "src/components/EmptyState.tsx",
-  "src/components/InlineErrorBanner.tsx",
 ]);
 
 const MEDIA_SHARED_MODULES = new Set([
@@ -59,6 +58,14 @@ const CORE_SHARED_MODULES = new Set([
   "src/utils/haptics.ts",
   "src/utils/dateFormat.ts",
   "src/hooks/usePresence.ts",
+  "src/hooks/useUndoableDelete.ts",
+]);
+
+const ROUTE_CHROME_MODULES = new Set([
+  "src/components/NavBar.tsx",
+  "src/hooks/useSwipeBack.ts",
+  "src/components/InlineErrorBanner.tsx",
+  "src/components/ChatChunkBoundary.tsx",
 ]);
 
 function getNodeModulePackageName(normalizedId: string): string | null {
@@ -121,6 +128,9 @@ export default defineConfig({
           }
           if (CORE_SHARED_MODULES.has(srcPath)) {
             return "core-shared";
+          }
+          if (ROUTE_CHROME_MODULES.has(srcPath)) {
+            return "route-chrome";
           }
 
           return undefined;

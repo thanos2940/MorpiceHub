@@ -58,6 +58,7 @@ import {
   TvIcon,
   WrenchIcon,
 } from "./Icons";
+import { ChatChunkBoundary } from "./ChatChunkBoundary";
 import { Poster } from "./Poster";
 import { QuotaMeterRow } from "./QuotaMeterRow";
 
@@ -70,9 +71,16 @@ type MediaTracksData = Extract<ChatWidget, { kind: "media_tracks" }>;
 type WhatsNewData = Extract<ChatWidget, { kind: "whats_new" }>;
 type PlaybackHistoryData = Extract<ChatWidget, { kind: "playback_history" }>;
 
-const AdminChatWidget = lazy(() =>
-  import("./AdminChatWidgets").then((m) => ({ default: m.AdminChatWidget })),
-);
+const createLazyAdminChatWidget = () =>
+  lazy(() =>
+    import("./AdminChatWidgets").then((m) => ({ default: m.AdminChatWidget })),
+  );
+
+let AdminChatWidget = createLazyAdminChatWidget();
+
+function resetLazyAdminChatWidget() {
+  AdminChatWidget = createLazyAdminChatWidget();
+}
 
 function AdminWidgetFallback() {
   const { t } = useTranslation();
@@ -114,6 +122,7 @@ export const ChatWidgets = memo(function ChatWidgets({
   resolvedEscalations?: ReadonlyMap<string, ResolvedEscalationState>;
   disabled?: boolean;
 }) {
+  const { t } = useTranslation();
   if (!widgets || widgets.length === 0) return null;
 
   return (
@@ -186,15 +195,27 @@ export const ChatWidgets = memo(function ChatWidgets({
           case "admin_escalations":
           case "admin_quotas":
             return (
-              <Suspense key={key} fallback={<AdminWidgetFallback />}>
-                <AdminChatWidget
-                  widget={widget}
-                  onActionPrompt={onActionPrompt}
-                  resolvedApprovalIds={resolvedApprovalIds}
-                  resolvedEscalations={resolvedEscalations}
-                  disabled={disabled}
-                />
-              </Suspense>
+              <ChatChunkBoundary
+                key={key}
+                mode="banner"
+                errorMessage={t("chat.errors.chunk_admin_widget_failed")}
+                onRetryChunk={resetLazyAdminChatWidget}
+              >
+                {() => {
+                  const CurrentAdminChatWidget = AdminChatWidget;
+                  return (
+                    <Suspense fallback={<AdminWidgetFallback />}>
+                      <CurrentAdminChatWidget
+                        widget={widget}
+                        onActionPrompt={onActionPrompt}
+                        resolvedApprovalIds={resolvedApprovalIds}
+                        resolvedEscalations={resolvedEscalations}
+                        disabled={disabled}
+                      />
+                    </Suspense>
+                  );
+                }}
+              </ChatChunkBoundary>
             );
           default:
             return null;

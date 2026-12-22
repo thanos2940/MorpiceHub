@@ -11,6 +11,7 @@ import {
   useRef,
   useState,
   type ClipboardEvent,
+  type ComponentType,
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
@@ -18,6 +19,7 @@ import type { TFunction } from "i18next";
 import { Link, useLocation, useNavigate, useNavigationType } from "react-router-dom";
 
 import type { ToastData } from "../components/Toast";
+import { ChatChunkBoundary } from "../components/ChatChunkBoundary";
 import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { MobileChatNoticeSlot } from "../components/MobileChatNoticeSlot";
 import { triggerInPlaceSignIn } from "../components/SessionExpiredBanner";
@@ -88,30 +90,57 @@ import {
 // landing screen — the most-visited view in the app — renders no markdown at
 // all. Deferred so the first paint doesn't pay for it, and warmed on send so
 // it has almost always arrived by the time the first token does.
-const Markdown = lazy(() => import("../components/Markdown"));
-const warmMarkdown = () => void import("../components/Markdown");
 // ChatWidgets and the confirmation cards only render once a reply arrives;
 // like Markdown they are split off the landing screen and warmed on send.
-const ChatWidgets = lazy(() =>
-  import("../components/ChatWidgets").then((m) => ({ default: m.ChatWidgets })),
-);
-const warmChatWidgets = () => void import("../components/ChatWidgets");
-const warmAdminChatWidgets = () => void import("../components/AdminChatWidgets");
-const ConfirmationCard = lazy(() => import("../components/ChatConfirmationCards"));
-const warmConfirmationCards = () => void import("../components/ChatConfirmationCards");
-const LazyToast = lazy(() =>
-  import("../components/Toast").then((m) => ({ default: m.Toast })),
-);
-const ChatHistorySheet = lazy(() =>
-  import("../components/ChatHistorySheet").then((m) => ({ default: m.ChatHistorySheet })),
-);
-const ChatThreadSkeleton = lazy(() =>
-  import("../components/ChatThreadSkeleton").then((m) => ({ default: m.ChatThreadSkeleton })),
-);
-const warmChatThreadSkeleton = () => void import("../components/ChatThreadSkeleton");
-const PWAInstallBanner = lazy(() =>
-  import("../components/PWAInstallPrompt").then((m) => ({ default: m.PWAInstallBanner })),
-);
+const LAZY_CHAT_FACTORIES = {
+  markdown: () => lazy(() => import("../components/Markdown")),
+  chatWidgets: () =>
+    lazy(() => import("../components/ChatWidgets").then((m) => ({ default: m.ChatWidgets }))),
+  confirmationCard: () => lazy(() => import("../components/ChatConfirmationCards")),
+  toast: () => lazy(() => import("../components/Toast").then((m) => ({ default: m.Toast }))),
+  historySheet: () =>
+    lazy(() =>
+      import("../components/ChatHistorySheet").then((m) => ({ default: m.ChatHistorySheet })),
+    ),
+  threadSkeleton: () =>
+    lazy(() =>
+      import("../components/ChatThreadSkeleton").then((m) => ({ default: m.ChatThreadSkeleton })),
+    ),
+  pwaInstallBanner: () =>
+    lazy(() =>
+      import("../components/PWAInstallPrompt").then((m) => ({ default: m.PWAInstallBanner })),
+    ),
+} as const;
+
+type LazyChatChunk = keyof typeof LAZY_CHAT_FACTORIES;
+
+type LazyChatComponentMap = {
+  [K in LazyChatChunk]: ReturnType<(typeof LAZY_CHAT_FACTORIES)[K]>;
+};
+
+const lazyChatComponents: LazyChatComponentMap = {
+  markdown: LAZY_CHAT_FACTORIES.markdown(),
+  chatWidgets: LAZY_CHAT_FACTORIES.chatWidgets(),
+  confirmationCard: LAZY_CHAT_FACTORIES.confirmationCard(),
+  toast: LAZY_CHAT_FACTORIES.toast(),
+  historySheet: LAZY_CHAT_FACTORIES.historySheet(),
+  threadSkeleton: LAZY_CHAT_FACTORIES.threadSkeleton(),
+  pwaInstallBanner: LAZY_CHAT_FACTORIES.pwaInstallBanner(),
+};
+
+function resetLazyChatChunk(target: LazyChatChunk) {
+  (lazyChatComponents as Record<LazyChatChunk, ComponentType<never>>)[target] =
+    LAZY_CHAT_FACTORIES[target]() as ComponentType<never>;
+}
+
+const warmMarkdown = () => void import("../components/Markdown").catch(() => undefined);
+const warmChatWidgets = () => void import("../components/ChatWidgets").catch(() => undefined);
+const warmAdminChatWidgets = () =>
+  void import("../components/AdminChatWidgets").catch(() => undefined);
+const warmConfirmationCards = () =>
+  void import("../components/ChatConfirmationCards").catch(() => undefined);
+const warmChatThreadSkeleton = () =>
+  void import("../components/ChatThreadSkeleton").catch(() => undefined);
 import type { Confirmation } from "../components/ChatConfirmationCards";
 import type { ChatHistoryItem } from "../components/ChatHistorySheet";
 import type { DrawerHandle } from "../components/Drawer";
@@ -491,10 +520,15 @@ let mediaHelpersPromise: Promise<MediaHelpers> | null = null;
 function loadMediaHelpers(): Promise<MediaHelpers> {
   if (cachedMediaHelpers) return Promise.resolve(cachedMediaHelpers);
   if (!mediaHelpersPromise) {
-    mediaHelpersPromise = import("../utils/media").then((mod) => {
-      cachedMediaHelpers = mod;
-      return mod;
-    });
+    mediaHelpersPromise = import("../utils/media")
+      .then((mod) => {
+        cachedMediaHelpers = mod;
+        return mod;
+      })
+      .catch((err) => {
+        mediaHelpersPromise = null;
+        throw err;
+      });
   }
   return mediaHelpersPromise;
 }
@@ -508,10 +542,15 @@ let statusMappersPromise: Promise<StatusMapperHelpers> | null = null;
 function loadStatusMappers(): Promise<StatusMapperHelpers> {
   if (cachedStatusMappers) return Promise.resolve(cachedStatusMappers);
   if (!statusMappersPromise) {
-    statusMappersPromise = import("../utils/statusMappers").then((mod) => {
-      cachedStatusMappers = mod;
-      return mod;
-    });
+    statusMappersPromise = import("../utils/statusMappers")
+      .then((mod) => {
+        cachedStatusMappers = mod;
+        return mod;
+      })
+      .catch((err) => {
+        statusMappersPromise = null;
+        throw err;
+      });
   }
   return statusMappersPromise;
 }
@@ -1633,31 +1672,33 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     const completed = messages.find((m) => m.id === targetId);
     if (!completed || completed.error) return;
     let cancelled = false;
-    void loadMediaHelpers().then(({ parseOptions }) => {
-      if (cancelled) return;
-      const { cleanContent } = parseOptions(completed.content);
-      const trimmedReply = cleanContent.trim();
-      if (trimmedReply) {
-        setLiveAnnouncement(
-          t("chat.assistantReplied", {
-            reply: trimmedReply,
-            defaultValue:
-              lang === "el"
-                ? `Απάντηση βοηθού: ${trimmedReply}`
-                : `Assistant replied: ${trimmedReply}`,
-          }),
-        );
-      } else if (completed.widgets?.length || completed.confirmations?.length) {
-        setLiveAnnouncement(
-          t("chat.assistantReplyReady", {
-            defaultValue:
-              lang === "el"
-                ? "Η απάντηση του βοηθού είναι έτοιμη."
-                : "Assistant reply ready.",
-          }),
-        );
-      }
-    });
+    void loadMediaHelpers()
+      .then(({ parseOptions }) => {
+        if (cancelled) return;
+        const { cleanContent } = parseOptions(completed.content);
+        const trimmedReply = cleanContent.trim();
+        if (trimmedReply) {
+          setLiveAnnouncement(
+            t("chat.assistantReplied", {
+              reply: trimmedReply,
+              defaultValue:
+                lang === "el"
+                  ? `Απάντηση βοηθού: ${trimmedReply}`
+                  : `Assistant replied: ${trimmedReply}`,
+            }),
+          );
+        } else if (completed.widgets?.length || completed.confirmations?.length) {
+          setLiveAnnouncement(
+            t("chat.assistantReplyReady", {
+              defaultValue:
+                lang === "el"
+                  ? "Η απάντηση του βοηθού είναι έτοιμη."
+                  : "Assistant reply ready.",
+            }),
+          );
+        }
+      })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
@@ -1750,7 +1791,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       if (isAdminRef.current) warmAdminChatWidgets();
       warmConfirmationCards();
       warmChatThreadSkeleton();
-      void loadMediaHelpers();
+      void loadMediaHelpers().catch(() => undefined);
 
       const assistantId = extra?.retryMessageId ?? nextId();
       if (extra?.retryMessageId) {
@@ -1980,7 +2021,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     if (isAdminRef.current) warmAdminChatWidgets();
     warmConfirmationCards();
     warmChatThreadSkeleton();
-    void loadMediaHelpers();
+    void loadMediaHelpers().catch(() => undefined);
     try {
       const conversation = await api.conversation(id);
       if (!isCurrentRequest(epoch)) return;
@@ -2866,20 +2907,33 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
       {/* History sheet (phones and tablets) */}
       {hasOpenedHistory && (
-        <Suspense fallback={null}>
-          <ChatHistorySheet
-            ref={historyDrawerRef}
-            open={showHistory}
-            peeking={historyPeeking}
-            onClose={closeHistory}
-            history={history}
-            conversationId={conversationId}
-            lang={lang}
-            onNewChat={startNewChat}
-            onOpenConversation={openConversation}
-            onRemoveConversation={removeConversation}
-          />
-        </Suspense>
+        <ChatChunkBoundary
+          mode="banner"
+          showFallback={showHistory || historyPeeking}
+          errorMessage={t("chat.errors.chunk_history_failed")}
+          onRetryChunk={() => resetLazyChatChunk("historySheet")}
+          className="mx-4 mt-2 sm:mx-6"
+        >
+          {() => {
+            const ChatHistorySheet = lazyChatComponents.historySheet;
+            return (
+              <Suspense fallback={null}>
+                <ChatHistorySheet
+                  ref={historyDrawerRef}
+                  open={showHistory}
+                  peeking={historyPeeking}
+                  onClose={closeHistory}
+                  history={history}
+                  conversationId={conversationId}
+                  lang={lang}
+                  onNewChat={startNewChat}
+                  onOpenConversation={openConversation}
+                  onRemoveConversation={removeConversation}
+                />
+              </Suspense>
+            );
+          }}
+        </ChatChunkBoundary>
       )}
 
       <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
@@ -2919,13 +2973,23 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           }
         >
           {loadingConversation ? (
-            <Suspense
-              fallback={
-                <div role="status" aria-label={t("common.loading")} className="space-y-6 pb-2 pt-3" />
-              }
+            <ChatChunkBoundary
+              mode="silent"
+              onRetryChunk={() => resetLazyChatChunk("threadSkeleton")}
             >
-              <ChatThreadSkeleton />
-            </Suspense>
+              {() => {
+                const ChatThreadSkeleton = lazyChatComponents.threadSkeleton;
+                return (
+                  <Suspense
+                    fallback={
+                      <div role="status" aria-label={t("common.loading")} className="space-y-6 pb-2 pt-3" />
+                    }
+                  >
+                    <ChatThreadSkeleton />
+                  </Suspense>
+                );
+              }}
+            </ChatChunkBoundary>
           ) : threadLoadError !== null ? (
             <ThreadLoadRecoveryCard
               error={threadLoadError}
@@ -3084,9 +3148,19 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   )}
 
                   {showPWABanner && (
-                    <Suspense fallback={null}>
-                      <PWAInstallBanner />
-                    </Suspense>
+                    <ChatChunkBoundary
+                      mode="silent"
+                      onRetryChunk={() => resetLazyChatChunk("pwaInstallBanner")}
+                    >
+                      {() => {
+                        const PWAInstallBanner = lazyChatComponents.pwaInstallBanner;
+                        return (
+                          <Suspense fallback={null}>
+                            <PWAInstallBanner />
+                          </Suspense>
+                        );
+                      }}
+                    </ChatChunkBoundary>
                   )}
                 </div>
               </div>
@@ -3359,13 +3433,23 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         </div>
       </div>
       {hasShownToast && (
-        <Suspense fallback={null}>
-          <LazyToast
-            toast={toast}
-            onClose={handleToastClose}
-            onPauseChange={setConversationToastPaused}
-          />
-        </Suspense>
+        <ChatChunkBoundary
+          mode="silent"
+          onRetryChunk={() => resetLazyChatChunk("toast")}
+        >
+          {() => {
+            const LazyToast = lazyChatComponents.toast;
+            return (
+              <Suspense fallback={null}>
+                <LazyToast
+                  toast={toast}
+                  onClose={handleToastClose}
+                  onPauseChange={setConversationToastPaused}
+                />
+              </Suspense>
+            );
+          }}
+        </ChatChunkBoundary>
       )}
     </div>
   );
@@ -3830,9 +3914,11 @@ function StatusCard({
   useEffect(() => {
     if (downloads.length === 0 || mediaHelpers) return;
     let cancelled = false;
-    void loadMediaHelpers().then((mod) => {
-      if (!cancelled) setMediaHelpers(mod);
-    });
+    void loadMediaHelpers()
+      .then((mod) => {
+        if (!cancelled) setMediaHelpers(mod);
+      })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
@@ -4020,9 +4106,11 @@ export const MessageBubble = memo(function MessageBubble({
   useEffect(() => {
     if (message.role !== "assistant" || mediaHelpers) return;
     let cancelled = false;
-    void loadMediaHelpers().then((mod) => {
-      if (!cancelled) setMediaHelpers(mod);
-    });
+    void loadMediaHelpers()
+      .then((mod) => {
+        if (!cancelled) setMediaHelpers(mod);
+      })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
@@ -4032,9 +4120,11 @@ export const MessageBubble = memo(function MessageBubble({
   useEffect(() => {
     if (!hasStreamLabel || statusMappers) return;
     let cancelled = false;
-    void loadStatusMappers().then((mod) => {
-      if (!cancelled) setStatusMappers(mod);
-    });
+    void loadStatusMappers()
+      .then((mod) => {
+        if (!cancelled) setStatusMappers(mod);
+      })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
@@ -4172,15 +4262,27 @@ export const MessageBubble = memo(function MessageBubble({
             // The fallback is the same text unstyled, so a slow chunk shows the
             // answer rather than a gap.
             <div className="min-w-0 space-y-2 [grid-area:1/1]">
-              <Suspense
-                fallback={
-                  <div className="prose-hub prose-chat whitespace-pre-wrap">{shownContent}</div>
-                }
+              <ChatChunkBoundary
+                mode="plain-text"
+                plainText={shownContent}
+                retryLabel={t("chat.errors.chunk_markdown_retry")}
+                onRetryChunk={() => resetLazyChatChunk("markdown")}
               >
-                <Markdown compact streaming={revealing} animate={revealing}>
-                  {shownContent}
-                </Markdown>
-              </Suspense>
+                {() => {
+                  const Markdown = lazyChatComponents.markdown;
+                  return (
+                    <Suspense
+                      fallback={
+                        <div className="prose-hub prose-chat whitespace-pre-wrap">{shownContent}</div>
+                      }
+                    >
+                      <Markdown compact streaming={revealing} animate={revealing}>
+                        {shownContent}
+                      </Markdown>
+                    </Suspense>
+                  );
+                }}
+              </ChatChunkBoundary>
               {isLatestAssistant && isBusy && running.length === 0 && (
                 <div
                   role="status"
@@ -4200,16 +4302,27 @@ export const MessageBubble = memo(function MessageBubble({
       )}
 
       {message.widgets && message.widgets.length > 0 && (
-        <Suspense fallback={<ChatWidgetsFallback count={message.widgets.length} />}>
-          <ChatWidgets
-            widgets={message.widgets}
-            onActionPrompt={onActionPrompt}
-            onEscalate={onEscalate}
-            resolvedApprovalIds={resolvedApprovalIds}
-            resolvedEscalations={resolvedEscalations}
-            disabled={isBusy}
-          />
-        </Suspense>
+        <ChatChunkBoundary
+          mode="banner"
+          errorMessage={t("chat.errors.chunk_widgets_failed")}
+          onRetryChunk={() => resetLazyChatChunk("chatWidgets")}
+        >
+          {() => {
+            const ChatWidgets = lazyChatComponents.chatWidgets;
+            return (
+              <Suspense fallback={<ChatWidgetsFallback count={message.widgets!.length} />}>
+                <ChatWidgets
+                  widgets={message.widgets}
+                  onActionPrompt={onActionPrompt}
+                  onEscalate={onEscalate}
+                  resolvedApprovalIds={resolvedApprovalIds}
+                  resolvedEscalations={resolvedEscalations}
+                  disabled={isBusy}
+                />
+              </Suspense>
+            );
+          }}
+        </ChatChunkBoundary>
       )}
 
       {isLatestAssistant && !hasPendingConfirmation && effectiveOptions.length > 0 && (
@@ -4266,27 +4379,38 @@ export const MessageBubble = memo(function MessageBubble({
       )}
 
       {confirmations.map((confirmation) => (
-        <Suspense
+        <ChatChunkBoundary
           key={confirmation.token}
-          fallback={
-            <ConfirmationCardFallback
-              compact={confirmation.state === "cancelled" || confirmation.state === "resolved"}
-            />
-          }
+          mode="banner"
+          errorMessage={t("chat.errors.chunk_confirmation_failed")}
+          onRetryChunk={() => resetLazyChatChunk("confirmationCard")}
         >
-          <ConfirmationCard
-            confirmation={confirmation}
-            username={username}
-            isBusy={Boolean(isBusy)}
-            onConfirm={(ratingKey) => onConfirm(message.id, confirmation.token, ratingKey)}
-            onCancel={() => onCancel(message.id, confirmation.token)}
-            onCheckStatus={
-              onCheckConfirmationStatus
-                ? () => onCheckConfirmationStatus(message.id, confirmation.token)
-                : undefined
-            }
-          />
-        </Suspense>
+          {() => {
+            const ConfirmationCard = lazyChatComponents.confirmationCard;
+            return (
+              <Suspense
+                fallback={
+                  <ConfirmationCardFallback
+                    compact={confirmation.state === "cancelled" || confirmation.state === "resolved"}
+                  />
+                }
+              >
+                <ConfirmationCard
+                  confirmation={confirmation}
+                  username={username}
+                  isBusy={Boolean(isBusy)}
+                  onConfirm={(ratingKey) => onConfirm(message.id, confirmation.token, ratingKey)}
+                  onCancel={() => onCancel(message.id, confirmation.token)}
+                  onCheckStatus={
+                    onCheckConfirmationStatus
+                      ? () => onCheckConfirmationStatus(message.id, confirmation.token)
+                      : undefined
+                  }
+                />
+              </Suspense>
+            );
+          }}
+        </ChatChunkBoundary>
       ))}
     </div>
   );
