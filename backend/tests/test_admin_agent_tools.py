@@ -577,7 +577,7 @@ async def test_prepare_admin_fix_stuck_download_guards_and_paths(
         type(handlers.qbittorrent), "configured", property(lambda self: True)
     )
 
-    async def no_target(_ctx, _title, _mtype):
+    async def no_target(_ctx, _title, _mtype, **_kw):
         return None
 
     async def fail_qbit_find(_title):
@@ -605,7 +605,7 @@ async def test_prepare_admin_fix_stuck_download_guards_and_paths(
     assert prep_reannounce["confirm_button_label"] == "Επανασύνδεση tracker"
 
     # Missing hash for torrent action
-    async def no_hash_target(_ctx, _title, _mtype):
+    async def no_hash_target(_ctx, _title, _mtype, **_kw):
         return {"title": "Dune", "media_type": "movie", "queue_id": 1}
 
     monkeypatch.setattr(handlers, "_find_admin_download_target", no_hash_target)
@@ -616,7 +616,7 @@ async def test_prepare_admin_fix_stuck_download_guards_and_paths(
     # blocklist_and_research missing queue_id or media_type, then happy path
     monkeypatch.setattr(type(handlers.radarr), "configured", property(lambda self: True))
 
-    async def no_qid_target(_ctx, _title, _mtype):
+    async def no_qid_target(_ctx, _title, _mtype, **_kw):
         return {"title": "Dune", "media_type": "movie"}
 
     monkeypatch.setattr(handlers, "_find_admin_download_target", no_qid_target)
@@ -624,7 +624,7 @@ async def test_prepare_admin_fix_stuck_download_guards_and_paths(
         await prepare_admin_fix_stuck_download(ctx, "Dune", "blocklist_and_research")
     )["error"]
 
-    async def no_type_target(_ctx, _title, _mtype):
+    async def no_type_target(_ctx, _title, _mtype, **_kw):
         return {"title": "Dune", "queue_id": 12}
 
     monkeypatch.setattr(handlers, "_find_admin_download_target", no_type_target)
@@ -632,7 +632,7 @@ async def test_prepare_admin_fix_stuck_download_guards_and_paths(
         await prepare_admin_fix_stuck_download(ctx, "Dune", "blocklist_and_research")
     )["error"]
 
-    async def good_arr_target(_ctx, _title, _mtype):
+    async def good_arr_target(_ctx, _title, _mtype, **_kw):
         return {
             "title": "Dune: Part Two",
             "media_type": "movie",

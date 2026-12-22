@@ -1177,16 +1177,28 @@ async def check_media(
         else:
             plex_hits = plex_res
 
-    if tasks and len(maintenance_errors) == len(tasks):
-        if len(maintenance_errors) == 1:
-            raise maintenance_errors[0]
-        return build_maintenance_tool_result("media", ctx.locale)
-
-    if tasks and len(breaker_errors) == len(tasks):
-        if len(breaker_errors) == 1:
-            raise breaker_errors[0]
+    deferred_errors: list[IntegrationError] = [*maintenance_errors, *breaker_errors]
+    if tasks and len(deferred_errors) == len(tasks):
+        if len(deferred_errors) == 1:
+            raise deferred_errors[0]
+        if maintenance_errors and not breaker_errors:
+            return build_maintenance_tool_result("media", ctx.locale)
         max_retry = max(e.retry_after for e in breaker_errors)
         return build_circuit_breaker_tool_result("media", max_retry, ctx.locale)
+
+    def _attach_partial_deferred(target_payload: dict[str, Any]) -> None:
+        if maintenance_labels:
+            target_payload["maintenance"] = True
+            target_payload["maintenance_note"] = _partial_maintenance_note(
+                maintenance_labels, ctx.locale
+            )
+        if breaker_labels:
+            max_retry = max(e.retry_after for e in breaker_errors)
+            target_payload["circuit_breaker_open"] = True
+            target_payload["retry_after"] = max_retry
+            target_payload["circuit_breaker_note"] = _partial_circuit_breaker_note(
+                breaker_labels, max_retry, ctx.locale
+            )
 
     from app.integrations.downloads import (
         clean_media_title,
@@ -1230,18 +1242,7 @@ async def check_media(
                     }
                 ],
             }
-            if maintenance_labels:
-                plex_payload["maintenance"] = True
-                plex_payload["maintenance_note"] = _partial_maintenance_note(
-                    maintenance_labels, ctx.locale
-                )
-            if breaker_labels:
-                max_retry = max((e.retry_after for e in breaker_errors), default=0)
-                plex_payload["circuit_breaker_open"] = True
-                plex_payload["retry_after"] = max_retry
-                plex_payload["circuit_breaker_note"] = _partial_circuit_breaker_note(
-                    breaker_labels, max_retry, ctx.locale
-                )
+            _attach_partial_deferred(plex_payload)
             return plex_payload
         # Fallback to direct qBittorrent lookup in qBittorrent-only mode, or
         # privacy-filtered find_user_download when an Arr lookup failed.
@@ -1322,18 +1323,7 @@ async def check_media(
                     }
                     if errors:
                         fallback_payload["partial"] = f"{' and '.join(errors)} did not respond."
-                    if maintenance_labels:
-                        fallback_payload["maintenance"] = True
-                        fallback_payload["maintenance_note"] = _partial_maintenance_note(
-                            maintenance_labels, ctx.locale
-                        )
-                    if breaker_labels:
-                        max_retry = max((e.retry_after for e in breaker_errors), default=0)
-                        fallback_payload["circuit_breaker_open"] = True
-                        fallback_payload["retry_after"] = max_retry
-                        fallback_payload["circuit_breaker_note"] = _partial_circuit_breaker_note(
-                            breaker_labels, max_retry, ctx.locale
-                        )
+                    _attach_partial_deferred(fallback_payload)
                     return fallback_payload
             except TRANSIENT_SERVICE_ERRORS as exc:
                 if not tasks:
@@ -1402,7 +1392,7 @@ async def check_media(
         if maintenance_labels:
             not_found_note += f" {_partial_maintenance_note(maintenance_labels, ctx.locale)}"
         if breaker_labels:
-            max_retry = max((e.retry_after for e in breaker_errors), default=0)
+            max_retry = max(e.retry_after for e in breaker_errors)
             not_found_note += (
                 f" {_partial_circuit_breaker_note(breaker_labels, max_retry, ctx.locale)}"
             )
@@ -1413,18 +1403,7 @@ async def check_media(
             "note": not_found_note,
             "_options": not_found_options,
         }
-        if maintenance_labels:
-            not_found_payload["maintenance"] = True
-            not_found_payload["maintenance_note"] = _partial_maintenance_note(
-                maintenance_labels, ctx.locale
-            )
-        if breaker_labels:
-            max_retry = max((e.retry_after for e in breaker_errors), default=0)
-            not_found_payload["circuit_breaker_open"] = True
-            not_found_payload["retry_after"] = max_retry
-            not_found_payload["circuit_breaker_note"] = _partial_circuit_breaker_note(
-                breaker_labels, max_retry, ctx.locale
-            )
+        _attach_partial_deferred(not_found_payload)
         return not_found_payload
 
     # Prefer a result that is actually playable, then one that is at least known.
@@ -1694,16 +1673,7 @@ async def check_media(
                 )
     if errors:
         payload["partial"] = f"{' and '.join(errors)} did not respond."
-    if maintenance_labels:
-        payload["maintenance"] = True
-        payload["maintenance_note"] = _partial_maintenance_note(maintenance_labels, ctx.locale)
-    if breaker_labels:
-        max_retry = max((e.retry_after for e in breaker_errors), default=0)
-        payload["circuit_breaker_open"] = True
-        payload["retry_after"] = max_retry
-        payload["circuit_breaker_note"] = _partial_circuit_breaker_note(
-            breaker_labels, max_retry, ctx.locale
-        )
+    _attach_partial_deferred(payload)
 
     dl_widget: dict[str, Any] | None = None
     raw_dl = payload.get("downloading")
@@ -2801,7 +2771,45 @@ async def get_my_requests(ctx: ToolContext) -> dict:
                 ctx.session,
                 raise_on_error=True,
             )
-    except TRANSIENT_SERVICE_ERRORS:
+    except ServiceMaintenanceError:
+        raise
+    except CircuitBreakerOpenError as exc:
+        log.info(
+            "Pulsarr user lookup skipped for %s: circuit breaker open (retry in %ds)",
+            ctx.user.username,
+            exc.retry_after,
+        )
+        watchlist_fallback: list[dict] = []
+        if token:
+            try:
+                watchlist_fallback = await plex_discover.get_watchlist(token)
+            except TRANSIENT_SERVICE_ERRORS as wl_exc:
+                log.info(
+                    "Plex watchlist fallback skipped for %s: %s",
+                    ctx.user.username,
+                    wl_exc.public_message,
+                )
+                watchlist_fallback = []
+            except IntegrationError:
+                watchlist_fallback = []
+        if watchlist_fallback:
+            enriched = await _enrich_watchlist_items(watchlist_fallback)
+            retry_s = max(0, int(exc.retry_after))
+            out_breaker_fb: dict[str, Any] = {
+                "requests": [],
+                "watchlist": _compact_watchlist_for_model(enriched),
+                "_widgets": [_build_quota_watchlist_widget(None, enriched)],
+                "circuit_breaker_open": True,
+                "retry_after": retry_s,
+                "degraded": {"pulsarr": sanitize_error_message(exc)},
+                "note": (
+                    f"{_partial_circuit_breaker_note(['το σύστημα αιτημάτων' if el else 'the request system'], retry_s, ctx.locale)} "
+                    "Their Plex watchlist items are shown in the interactive card below."
+                ),
+            }
+            if len(enriched) > 15:
+                out_breaker_fb["watchlist_total"] = len(enriched)
+            return out_breaker_fb
         raise
     except Exception as exc:  # noqa: BLE001
         sanitized_lookup_err = sanitize_error_message(exc)
@@ -2888,11 +2896,13 @@ async def get_my_requests(ctx: ToolContext) -> dict:
     )
     degraded: dict[str, str] = {}
     limit_maintenance = False
+    limit_breaker: CircuitBreakerOpenError | None = None
     if isinstance(limit_res, ServiceMaintenanceError):
         limit_maintenance = True
         degraded["pulsarr"] = sanitize_error_message(limit_res)
         log.info("Pulsarr limit summary skipped for %s: service in maintenance mode", pid)
     elif isinstance(limit_res, CircuitBreakerOpenError):
+        limit_breaker = limit_res
         degraded["pulsarr"] = sanitize_error_message(limit_res)
         log.info(
             "Pulsarr limit summary skipped for %s: circuit breaker open (retry in %ds)",
@@ -2914,6 +2924,13 @@ async def get_my_requests(ctx: ToolContext) -> dict:
     if not raw_watchlist and token:
         try:
             raw_watchlist = await plex_discover.get_watchlist(token)
+        except TRANSIENT_SERVICE_ERRORS as wl_exc:
+            log.info(
+                "Plex watchlist enrichment skipped for %s: %s",
+                ctx.user.username,
+                wl_exc.public_message,
+            )
+            raw_watchlist = []
         except IntegrationError:
             raw_watchlist = []
 
@@ -2941,6 +2958,12 @@ async def get_my_requests(ctx: ToolContext) -> dict:
                     "Quota details are temporarily unavailable due to planned maintenance. "
                     "Summarize their requests and watchlist concisely, mention this plainly as "
                     "planned maintenance (not an outage), and do NOT offer to notify the server owner."
+                )
+            elif limit_breaker is not None:
+                note = (
+                    f"{_partial_circuit_breaker_note(['το σύστημα αιτημάτων' if el else 'the request system'], limit_breaker.retry_after, ctx.locale)} "
+                    "Summarize their requests and watchlist concisely and let them know quota "
+                    "details will be available again shortly."
                 )
             else:
                 note = (
@@ -2985,6 +3008,9 @@ async def get_my_requests(ctx: ToolContext) -> dict:
     }
     if degraded:
         out_req["degraded"] = degraded
+    if limit_breaker is not None:
+        out_req["circuit_breaker_open"] = True
+        out_req["retry_after"] = max(0, int(limit_breaker.retry_after))
     if len(enriched_items) > 15:
         out_req["watchlist_total"] = len(enriched_items)
 
@@ -3206,10 +3232,11 @@ def _subtitle_error(exc: OmnisubError, locale: str = "en") -> dict:
         }
     if isinstance(exc, CircuitBreakerOpenError):
         log.info(
-            "Subtitle service circuit breaker open (retry in %ds)",
+            "Subtitle service circuit breaker open (retry in %ds): %s",
             exc.retry_after,
+            exc,
         )
-        return build_circuit_breaker_tool_result("omnisub", exc.retry_after, locale)
+        return build_circuit_breaker_tool_result(exc.service, exc.retry_after, locale)
     if exc.code == "unreachable":
         return {"error": "The subtitle service is not responding right now."}
     if exc.code == "unauthorized":
@@ -5725,17 +5752,33 @@ async def _find_admin_download_target(
     ctx: ToolContext,
     title: str,
     media_type: str | None,
+    *,
+    deferred_errors: list[IntegrationError] | None = None,
 ) -> dict[str, Any] | None:
 
     downloads_list: list[dict[str, Any]] = []
-    transient_error: IntegrationError | None = None
     try:
         telemetry = await admin_ops.get_downloads(ctx.user)
         downloads_list = list(telemetry.get("downloads") or [])
+        if (
+            not downloads_list
+            and telemetry.get("available") is False
+            and telemetry.get("maintenance")
+            and deferred_errors is not None
+        ):
+            log.info(
+                "_find_admin_download_target telemetry skipped: download services in maintenance mode"
+            )
+            deferred_errors.append(ServiceMaintenanceError("downloads"))
     except (AdminOpsError, IntegrationError) as exc:
         cause = _unwrap_integration_cause(exc)
         if isinstance(cause, TRANSIENT_SERVICE_ERRORS):
-            transient_error = cause
+            log.info(
+                "_find_admin_download_target telemetry deferred: %s",
+                cause.public_message,
+            )
+            if deferred_errors is not None:
+                deferred_errors.append(cause)
         downloads_list = []
 
     target_lower = title.strip().lower()
@@ -5761,8 +5804,13 @@ async def _find_admin_download_target(
         try:
             records = await client.get_queue()
         except TRANSIENT_SERVICE_ERRORS as exc:
-            if transient_error is None:
-                transient_error = exc
+            log.info(
+                "_find_admin_download_target queue scan deferred for %s: %s",
+                exc.service,
+                exc.public_message,
+            )
+            if deferred_errors is not None:
+                deferred_errors.append(exc)
             continue
         except IntegrationError:
             continue
@@ -5807,8 +5855,6 @@ async def _find_admin_download_target(
                 "episode_ids": ep_ids or None,
                 "hash": str(first.get("downloadId") or "").strip().lower() or None,
             }
-    if transient_error is not None:
-        raise transient_error
     return None
 
 
@@ -5837,18 +5883,20 @@ async def prepare_admin_fix_stuck_download(
     if norm_action == "blocklist_and_research" and not (radarr.configured or sonarr.configured):
         return {"error": "Radarr and Sonarr are not configured on this server."}
 
-    first_transient: IntegrationError | None = None
-    target: dict[str, Any] | None = None
-    try:
-        target = await _find_admin_download_target(ctx, clean_title, media_type)
-    except TRANSIENT_SERVICE_ERRORS as exc:
-        first_transient = exc
-
+    deferred_errors: list[IntegrationError] = []
+    target = await _find_admin_download_target(
+        ctx, clean_title, media_type, deferred_errors=deferred_errors
+    )
     if target is None and norm_action in {"resume_torrent", "reannounce_torrent"}:
         try:
             qbit_hit = await qbittorrent.find_download(clean_title)
-        except TRANSIENT_SERVICE_ERRORS:
-            raise
+        except TRANSIENT_SERVICE_ERRORS as exc:
+            log.info(
+                "prepare_admin_fix_stuck_download qBittorrent lookup deferred: %s",
+                exc.public_message,
+            )
+            deferred_errors.append(exc)
+            qbit_hit = None
         except IntegrationError:
             qbit_hit = None
         if qbit_hit:
@@ -5859,10 +5907,38 @@ async def prepare_admin_fix_stuck_download(
                 "hash": qbit_hit.get("hash"),
             }
 
-    if target is None and first_transient is not None:
-        raise first_transient
-
     if target is None:
+        if norm_action in {"resume_torrent", "reannounce_torrent"}:
+            required_services = {"qbittorrent", "downloads"}
+        else:
+            required_services = {"downloads"}
+            if media_type in {None, "movie"}:
+                required_services.add("radarr")
+            if media_type in {None, "show"}:
+                required_services.add("sonarr")
+        relevant_deferred = [
+            exc
+            for exc in deferred_errors
+            if (exc.service or "").strip().lower() in required_services
+        ]
+        if relevant_deferred:
+            specific = [
+                exc
+                for exc in relevant_deferred
+                if (exc.service or "").strip().lower() != "downloads"
+            ]
+            pool = specific or relevant_deferred
+            distinct_services = {(exc.service or "").strip().lower() for exc in pool}
+            if len(distinct_services) > 1:
+                if all(isinstance(exc, ServiceMaintenanceError) for exc in pool):
+                    return build_maintenance_tool_result("downloads", ctx.locale)
+                breaker_pool = [
+                    exc for exc in pool if isinstance(exc, CircuitBreakerOpenError)
+                ]
+                if breaker_pool:
+                    max_retry = max(exc.retry_after for exc in breaker_pool)
+                    return build_circuit_breaker_tool_result("downloads", max_retry, ctx.locale)
+            return build_integration_tool_error(pool[0], ctx.locale)
         return {"error": f"No active or stuck download matching '{clean_title}' was found."}
 
     resolved_type = target.get("media_type") or media_type
