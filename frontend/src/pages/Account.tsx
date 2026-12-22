@@ -1,10 +1,11 @@
-import { Suspense, lazy, useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 
 import { useAuth } from "../auth";
 import { Avatar } from "../components/Avatar";
+import { LazySheetSlot, retryableLazy as lazy } from "../components/ChunkErrorBoundary";
 import {
   ChevronRight,
   LogOutIcon,
@@ -161,13 +162,21 @@ export default function AccountPage() {
       </div>
 
       {(hasOpenedInstall || showInstall) && (
-        <Suspense fallback={null}>
+        <LazySheetSlot
+          chunk={PWAInstallModal}
+          open={showInstall}
+          onClose={() => setShowInstall(false)}
+        >
           <PWAInstallModal isOpen={showInstall} onClose={() => setShowInstall(false)} />
-        </Suspense>
+        </LazySheetSlot>
       )}
 
       {(hasOpenedSignOut || confirmSignOut) && (
-        <Suspense fallback={null}>
+        <LazySheetSlot
+          chunk={ConfirmSheet}
+          open={confirmSignOut}
+          onClose={() => setConfirmSignOut(false)}
+        >
           <ConfirmSheet
             open={confirmSignOut}
             onClose={() => setConfirmSignOut(false)}
@@ -180,7 +189,7 @@ export default function AccountPage() {
               void signOut();
             }}
           />
-        </Suspense>
+        </LazySheetSlot>
       )}
     </div>
   );

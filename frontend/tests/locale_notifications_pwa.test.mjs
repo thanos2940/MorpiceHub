@@ -297,8 +297,8 @@ test("Account.tsx lazy-loads PWAInstallModal inside Suspense only after first op
   );
   assert.match(
     accountSrc,
-    /\{\(hasOpenedInstall \|\| showInstall\)\s*&&\s*\(\s*<Suspense\s+fallback=\{null\}>\s*<PWAInstallModal\s+isOpen=\{showInstall\}\s+onClose=\{\(\)\s*=>\s*setShowInstall\(false\)\}\s*\/>\s*<\/Suspense>\s*\)\}/,
-    "Account.tsx must gate PWAInstallModal behind hasOpenedInstall inside Suspense",
+    /\{\(hasOpenedInstall \|\| showInstall\)\s*&&\s*\(\s*<LazySheetSlot\s+chunk=\{PWAInstallModal\}\s+open=\{showInstall\}[\s\S]*?>\s*<PWAInstallModal\s+isOpen=\{showInstall\}\s+onClose=\{\(\)\s*=>\s*setShowInstall\(false\)\}\s*\/>\s*<\/LazySheetSlot>\s*\)\}/,
+    "Account.tsx must gate PWAInstallModal behind hasOpenedInstall inside LazySheetSlot",
   );
 });
 

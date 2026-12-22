@@ -46,7 +46,12 @@ import {
   XIcon,
 } from "../components/Icons";
 import { AnimatedProgress, StaggerItem } from "../components/Motion";
-import { ChunkErrorBoundary, retryableLazy as lazy } from "../components/ChunkErrorBoundary";
+import {
+  ChunkErrorBoundary,
+  LazySheetSlot,
+  LazyToastSlot,
+  retryableLazy as lazy,
+} from "../components/ChunkErrorBoundary";
 import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { ServiceStatusNotice } from "../components/ServiceStatusNotice";
@@ -1405,9 +1410,11 @@ export default function SubtitlesPage() {
           <section>
             <h2 className="section-title">{t("subtitles.myRequests")}</h2>
           {hasActive && (
-            <Suspense fallback={null}>
-              <NotifyPrompt variant="subtitles" show />
-            </Suspense>
+            <ChunkErrorBoundary variant="silent" onRetry={NotifyPrompt.reset}>
+              <Suspense fallback={null}>
+                <NotifyPrompt variant="subtitles" show />
+              </Suspense>
+            </ChunkErrorBoundary>
           )}
 
           {mine !== null && mineError && (
@@ -1563,7 +1570,11 @@ export default function SubtitlesPage() {
       )}
 
       {actionsTarget !== null && (
-        <Suspense fallback={null}>
+        <LazySheetSlot
+          chunk={Sheet}
+          open={actionsOpen}
+          onClose={closeCardActions}
+        >
           <Sheet
             open={actionsOpen}
             onClose={closeCardActions}
@@ -1620,11 +1631,20 @@ export default function SubtitlesPage() {
               </div>
             )}
           </Sheet>
-        </Suspense>
+        </LazySheetSlot>
       )}
 
       {(hasOpenedCancel || cancelTarget !== null) && (
-        <Suspense fallback={null}>
+        <LazySheetSlot
+          chunk={ConfirmSheet}
+          open={cancelTarget !== null}
+          onClose={() => {
+            if (!cancelling) {
+              setCancelTarget(null);
+              setCancelError(null);
+            }
+          }}
+        >
           <ConfirmSheet
             open={cancelTarget !== null}
             onClose={() => {
@@ -1644,13 +1664,13 @@ export default function SubtitlesPage() {
             destructive
             error={cancelError}
           />
-        </Suspense>
+        </LazySheetSlot>
       )}
 
       {(hasShownToast || toast !== null) && (
-        <Suspense fallback={null}>
+        <LazyToastSlot chunk={Toast} toast={toast}>
           <Toast toast={toast} showDiagnostics={isAdmin} onClose={() => setToast(null)} />
-        </Suspense>
+        </LazyToastSlot>
       )}
     </div>
   );

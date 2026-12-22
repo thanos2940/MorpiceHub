@@ -222,11 +222,11 @@ test("Admin.tsx guards reject, blocklist_and_research, and revert_mutation with 
 
   assert.match(
     adminSrc,
-    /const ConfirmSheet = lazy\(\(\) =>[\s\S]*?import\("\.\.\/components\/Sheet"\)\.then\(\(m\) => \(\{ default: m\.ConfirmSheet \}\)\)/,
+    /const ConfirmSheet = retryableLazy\(\(\) =>[\s\S]*?import\("\.\.\/components\/Sheet"\)\.then\(\(m\) => \(\{ default: m\.ConfirmSheet \}\)\)/,
   );
   assert.match(
     adminSrc,
-    /const Sheet = lazy\(\(\) =>[\s\S]*?import\("\.\.\/components\/Sheet"\)\.then\(\(m\) => \(\{ default: m\.Sheet \}\)\)/,
+    /const Sheet = retryableLazy\(\(\) =>[\s\S]*?import\("\.\.\/components\/Sheet"\)\.then\(\(m\) => \(\{ default: m\.Sheet \}\)\)/,
   );
   assert.match(adminSrc, /<ConfirmSheet\b/);
   assert.match(approvalsSrc, /onRequestConfirm\(\{\s*kind: "reject_approval",\s*item,\s*note,/);

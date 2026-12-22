@@ -17,7 +17,7 @@ import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
-import { ChunkErrorBoundary } from "../components/ChunkErrorBoundary";
+import { ChunkErrorBoundary, LazySheetSlot, LazyToastSlot, retryableLazy } from "../components/ChunkErrorBoundary";
 
 import {
   api,
@@ -61,13 +61,13 @@ import { SidebarSlot } from "../components/SidebarSlot";
 import { AdminCardSkeleton, RowsSkeleton, StatusGridSkeleton } from "../components/Skeleton";
 import type { ToastData } from "../components/Toast";
 
-const ConfirmSheet = lazy(() =>
+const ConfirmSheet = retryableLazy(() =>
   import("../components/Sheet").then((m) => ({ default: m.ConfirmSheet })),
 );
-const Sheet = lazy(() =>
+const Sheet = retryableLazy(() =>
   import("../components/Sheet").then((m) => ({ default: m.Sheet })),
 );
-const Toast = lazy(() =>
+const Toast = retryableLazy(() =>
   import("../components/Toast").then((m) => ({ default: m.Toast })),
 );
 import { usePolling } from "../hooks/usePolling";
@@ -1501,7 +1501,11 @@ export default function AdminPage() {
       </AdminPanelContainer>
 
       {(hasOpenedSectionSheet || sectionSheetOpen) && (
-        <Suspense fallback={null}>
+        <LazySheetSlot
+          chunk={Sheet}
+          open={sectionSheetOpen}
+          onClose={() => setSectionSheetOpen(false)}
+        >
           <Sheet
             open={sectionSheetOpen}
             onClose={() => setSectionSheetOpen(false)}
@@ -1556,11 +1560,18 @@ export default function AdminPage() {
               ))}
             </div>
           </Sheet>
-        </Suspense>
+        </LazySheetSlot>
       )}
 
       {(hasOpenedConfirm || pendingConfirm !== null) && (
-        <Suspense fallback={null}>
+        <LazySheetSlot
+          chunk={ConfirmSheet}
+          open={pendingConfirm !== null}
+          onClose={() => {
+            setPendingConfirm(null);
+            setConfirmError(null);
+          }}
+        >
           <ConfirmSheet
             open={pendingConfirm !== null}
             onClose={() => {
@@ -1596,13 +1607,13 @@ export default function AdminPage() {
             error={confirmError}
             onConfirm={() => void handleConfirmAdminAction()}
           />
-        </Suspense>
+        </LazySheetSlot>
       )}
 
       {(hasShownToast || toast !== null) && (
-        <Suspense fallback={null}>
+        <LazyToastSlot chunk={Toast} toast={toast}>
           <Toast toast={toast} showDiagnostics onClose={() => setToast(null)} />
-        </Suspense>
+        </LazyToastSlot>
       )}
     </div>
   );

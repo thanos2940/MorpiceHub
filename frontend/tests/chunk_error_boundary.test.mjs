@@ -702,3 +702,41 @@ test("main.tsx, Layout.tsx, ChatWidgets.tsx, Chat.tsx, PWAInstallPrompt.tsx, Adm
     "ChunkErrorBoundary.tsx must only type-import Toast",
   );
 });
+
+test("page-level lazy sheets, toasts and prompts are isolated so a failed chunk cannot take the page down", () => {
+  const boundarySrc = readSrc("components/ChunkErrorBoundary.tsx");
+  assert.match(
+    boundarySrc,
+    /function LazySheetSlot[\s\S]*?variant="overlay"\s+active=\{open\}\s+resetKey=\{open\}\s+onRetry=\{chunk\.reset\}\s+onDismiss=\{onClose\}/,
+  );
+  assert.match(
+    boundarySrc,
+    /function LazyToastSlot[\s\S]*?variant="silent"[\s\S]*?onRetry=\{chunk\.reset\}[\s\S]*?SilentToastAnnouncer/,
+  );
+
+  for (const page of [
+    "pages/Admin.tsx",
+    "pages/Account.tsx",
+    "pages/Requests.tsx",
+    "pages/Subtitles.tsx",
+    "pages/guides/InteractiveGuideViewer.tsx",
+  ]) {
+    const src = readSrc(page);
+    const count = (re) => (src.match(re) ?? []).length;
+    assert.equal(
+      count(/<(?:Sheet|ConfirmSheet|PWAInstallModal)\b/g),
+      count(/<LazySheetSlot\b/g),
+      `${page}: every lazy sheet needs its own LazySheetSlot`,
+    );
+    assert.equal(
+      count(/<Toast\b/g),
+      count(/<LazyToastSlot\b/g),
+      `${page}: every lazy toast needs its own LazyToastSlot`,
+    );
+    assert.equal(
+      count(/<NotifyPrompt\b/g),
+      count(/onRetry=\{NotifyPrompt\.reset\}/g),
+      `${page}: the lazy notification prompt needs a silent boundary`,
+    );
+  }
+});

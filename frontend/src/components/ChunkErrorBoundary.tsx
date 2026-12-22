@@ -1,6 +1,7 @@
 import {
   Component,
   Fragment,
+  Suspense,
   createElement,
   forwardRef,
   lazy as reactLazy,
@@ -357,6 +358,56 @@ export function SilentToastAnnouncer({ toast }: { toast: ToastData | null }) {
   }, [toast?.id, toast?.type, toast?.title, toast?.message, announce]);
 
   return null;
+}
+
+/**
+ * Slot for a lazy sheet: a spinner pill while it downloads, and a dismissible
+ * retry card if the download fails, instead of taking the whole page down.
+ */
+export function LazySheetSlot({
+  chunk,
+  open,
+  onClose,
+  children,
+}: {
+  chunk: { reset: () => void };
+  open: boolean;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <ChunkErrorBoundary
+      variant="overlay"
+      active={open}
+      resetKey={open}
+      onRetry={chunk.reset}
+      onDismiss={onClose}
+    >
+      <Suspense fallback={open ? <ChunkOverlayLoading /> : null}>{children}</Suspense>
+    </ChunkErrorBoundary>
+  );
+}
+
+/** Slot for a lazy toast: if its chunk fails, the text is still announced. */
+export function LazyToastSlot({
+  chunk,
+  toast,
+  children,
+}: {
+  chunk: { reset: () => void };
+  toast: ToastData | null;
+  children: ReactNode;
+}) {
+  return (
+    <ChunkErrorBoundary
+      variant="silent"
+      resetKey={toast?.id ?? "none"}
+      onRetry={chunk.reset}
+      fallback={<SilentToastAnnouncer toast={toast} />}
+    >
+      <Suspense fallback={null}>{children}</Suspense>
+    </ChunkErrorBoundary>
+  );
 }
 
 export default ChunkErrorBoundary;

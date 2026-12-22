@@ -28,7 +28,11 @@ import {
   SparklesIcon,
   TvIcon,
 } from "../../components/Icons";
-import { ChunkErrorBoundary, retryableLazy as lazy } from "../../components/ChunkErrorBoundary";
+import {
+  ChunkErrorBoundary,
+  LazyToastSlot,
+  retryableLazy as lazy,
+} from "../../components/ChunkErrorBoundary";
 import { InlineErrorBanner } from "../../components/InlineErrorBanner";
 import { useReportIssue } from "../../components/Layout";
 import { BarButton, NavBar } from "../../components/NavBar";
@@ -373,9 +377,9 @@ export default function InteractiveGuideViewer({
   return (
     <div ref={viewerRef} className={`${pageClass} animate-push-in`}>
       {(hasShownToast || toast !== null) && (
-        <Suspense fallback={null}>
+        <LazyToastSlot chunk={Toast} toast={toast}>
           <Toast toast={toast} onClose={() => setToast(null)} />
-        </Suspense>
+        </LazyToastSlot>
       )}
       <NavBar
         title={guide.title[lang]}

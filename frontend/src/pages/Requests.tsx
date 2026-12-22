@@ -55,7 +55,12 @@ import {
   TrashIcon,
   XIcon,
 } from "../components/Icons";
-import { ChunkErrorBoundary, retryableLazy as lazy } from "../components/ChunkErrorBoundary";
+import {
+  ChunkErrorBoundary,
+  LazySheetSlot,
+  LazyToastSlot,
+  retryableLazy as lazy,
+} from "../components/ChunkErrorBoundary";
 import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { ServiceStatusNotice } from "../components/ServiceStatusNotice";
@@ -2440,9 +2445,11 @@ export default function RequestsPage() {
                       {/* After the stuck warning: that one needs acting on, this
                           one is only an offer. */}
                       {requests.some((r) => ["downloading", "importing", "queued", "stuck"].includes(r.status)) && (
-                        <Suspense fallback={null}>
-                          <NotifyPrompt variant="requests" show />
-                        </Suspense>
+                        <ChunkErrorBoundary variant="silent" onRetry={NotifyPrompt.reset}>
+                          <Suspense fallback={null}>
+                            <NotifyPrompt variant="requests" show />
+                          </Suspense>
+                        </ChunkErrorBoundary>
                       )}
                       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                         {filteredRequests.map((item) => {
@@ -2625,7 +2632,11 @@ export default function RequestsPage() {
       </div>
 
       {actionsTarget !== null && (
-        <Suspense fallback={null}>
+        <LazySheetSlot
+          chunk={Sheet}
+          open={actionsOpen}
+          onClose={closeCardActions}
+        >
           <Sheet
             open={actionsOpen}
             onClose={closeCardActions}
@@ -2700,11 +2711,18 @@ export default function RequestsPage() {
               </div>
             )}
           </Sheet>
-        </Suspense>
+        </LazySheetSlot>
       )}
 
       {(hasOpenedCancel || itemToCancel !== null) && (
-        <Suspense fallback={null}>
+        <LazySheetSlot
+          chunk={ConfirmSheet}
+          open={itemToCancel !== null}
+          onClose={() => {
+            setItemToCancel(null);
+            setCancelError(null);
+          }}
+        >
           <ConfirmSheet
             open={itemToCancel !== null}
             onClose={() => {
@@ -2721,19 +2739,19 @@ export default function RequestsPage() {
             error={cancelError}
             onConfirm={() => void handleConfirmCancel()}
           />
-        </Suspense>
+        </LazySheetSlot>
       )}
 
       {/* Floating Viewport-Sticky Toast Notification */}
       {(hasShownToast || toast !== null) && (
-        <Suspense fallback={null}>
+        <LazyToastSlot chunk={Toast} toast={toast}>
           <Toast
             toast={toast}
             showDiagnostics={isAdmin}
             onClose={handleToastClose}
             onPauseChange={setWatchlistToastPaused}
           />
-        </Suspense>
+        </LazyToastSlot>
       )}
     </div>
   );
