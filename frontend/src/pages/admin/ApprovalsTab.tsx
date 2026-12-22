@@ -7,12 +7,14 @@ import { AlertIcon, CheckIcon, Spinner, XIcon } from "../../components/Icons";
 import { Poster } from "../../components/Poster";
 import type { ToastData } from "../../components/Toast";
 import { resolveAdminError } from "../../utils/adminLocalization";
+import { AdminMaintenanceState } from "./AdminMaintenanceState";
 import { formatDateTime } from "./adminFormatters";
 import type { PendingAdminConfirm } from "./types";
 
 export interface ApprovalsTabProps {
   approvals: AdminApprovalItem[];
   approvalsConfigured: boolean;
+  approvalsMaintenance?: boolean;
   lang: "el" | "en";
   onRemoveApproval: (id: string) => void;
   onRequestConfirm: (confirm: PendingAdminConfirm) => void;
@@ -23,6 +25,7 @@ export interface ApprovalsTabProps {
 export default function ApprovalsTab({
   approvals,
   approvalsConfigured,
+  approvalsMaintenance = false,
   lang,
   onRemoveApproval,
   onRequestConfirm,
@@ -109,6 +112,11 @@ export default function ApprovalsTab({
           icon={<AlertIcon className="h-7 w-7" />}
           title={t("admin.ops.pulsarrNotConfigured")}
           blurb={t("admin.ops.pulsarrNotConfiguredBlurb")}
+        />
+      ) : approvalsMaintenance ? (
+        <AdminMaintenanceState
+          title={t("admin.ops.approvalsMaintenanceTitle")}
+          blurb={t("admin.ops.approvalsMaintenanceBlurb")}
         />
       ) : approvals.length === 0 ? (
         <EmptyState

@@ -336,10 +336,15 @@ test("Admin Downloads and Streams tabs check maintenance before unavailable with
   }
 });
 
-test("Admin Quotas tab tracks maintenance flag and renders amber maintenance EmptyState in EN and EL", () => {
+test("Admin Quotas tab tracks maintenance flag and renders shared amber maintenance state in EN and EL", () => {
   const adminSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Admin.tsx"), "utf8");
   const apiSrc = fs.readFileSync(path.join(frontendRoot, "src/api.ts"), "utf8");
+  const sharedMaintenanceSrc = fs.readFileSync(
+    path.join(frontendRoot, "src/pages/admin/AdminMaintenanceState.tsx"),
+    "utf8",
+  );
 
+  assert.match(sharedMaintenanceSrc, /<EmptyState[\s\S]*?framed[\s\S]*?tone="amber"[\s\S]*?<InfoIcon/);
   assert.match(apiSrc, /export interface AdminQuotasResponse[\s\S]*?maintenance\?: boolean;/);
   assert.match(
     adminSrc,
@@ -350,13 +355,91 @@ test("Admin Quotas tab tracks maintenance flag and renders amber maintenance Emp
   const quotasTabSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/admin/QuotasTab.tsx"), "utf8");
   assert.match(
     quotasTabSrc,
-    /\) : quotasMaintenance \? \([\s\S]*?<EmptyState[\s\S]*?tone="amber"[\s\S]*?admin\.ops\.quotasMaintenanceTitle[\s\S]*?admin\.ops\.quotasMaintenanceBlurb[\s\S]*?\) : quotas\.length === 0 \? \(/,
+    /\) : quotasMaintenance \? \([\s\S]*?<AdminMaintenanceState[\s\S]*?admin\.ops\.quotasMaintenanceTitle[\s\S]*?admin\.ops\.quotasMaintenanceBlurb[\s\S]*?\) : quotas\.length === 0 \? \(/,
   );
 
   for (const lang of ["en", "el"]) {
     const tFixed = i18n.getFixedT(lang);
     assert.ok(tFixed("admin.ops.quotasMaintenanceTitle") !== "admin.ops.quotasMaintenanceTitle");
     assert.ok(tFixed("admin.ops.quotasMaintenanceBlurb") !== "admin.ops.quotasMaintenanceBlurb");
+  }
+});
+
+test("Every Pulsarr-backed admin tab in INTEGRATION_DEPENDENT_TABS tracks and renders shared amber maintenance state in EN and EL", () => {
+  const adminSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Admin.tsx"), "utf8");
+  const apiSrc = fs.readFileSync(path.join(frontendRoot, "src/api.ts"), "utf8");
+  const sharedMaintenanceSrc = fs.readFileSync(
+    path.join(frontendRoot, "src/pages/admin/AdminMaintenanceState.tsx"),
+    "utf8",
+  );
+
+  assert.match(
+    sharedMaintenanceSrc,
+    /<EmptyState[\s\S]*?framed[\s\S]*?tone="amber"[\s\S]*?icon=\{<InfoIcon/,
+    "AdminMaintenanceState must render a framed amber EmptyState with InfoIcon",
+  );
+
+  const depsMatch = adminSrc.match(
+    /const INTEGRATION_DEPENDENT_TABS:[\s\S]*?pulsarr:\s*\[([^\]]+)\]/,
+  );
+  assert.ok(depsMatch, "INTEGRATION_DEPENDENT_TABS.pulsarr must be declared in Admin.tsx");
+  const pulsarrTabs = Array.from(depsMatch[1].matchAll(/"([^"]+)"/g), (m) => m[1]);
+  assert.ok(pulsarrTabs.length >= 2, "Expected at least approvals and quotas under pulsarr");
+  assert.ok(pulsarrTabs.includes("approvals"));
+  assert.ok(pulsarrTabs.includes("quotas"));
+
+  for (const tab of pulsarrTabs) {
+    const pascal = tab.charAt(0).toUpperCase() + tab.slice(1);
+    const titleKey = `admin.ops.${tab}MaintenanceTitle`;
+    const blurbKey = `admin.ops.${tab}MaintenanceBlurb`;
+
+    assert.match(
+      apiSrc,
+      new RegExp(`export interface Admin${pascal}Response[\\s\\S]*?maintenance\\?: boolean;`),
+      `Admin${pascal}Response in api.ts must declare maintenance?: boolean`,
+    );
+    assert.match(
+      adminSrc,
+      new RegExp(
+        `const \\[${tab}Maintenance, set${pascal}Maintenance\\] = useState\\(\\s*\\(\\) => Boolean\\(initialCache\\.${tab}\\?\\.maintenance\\),?\\s*\\);`,
+      ),
+      `Admin.tsx must initialize ${tab}Maintenance from initialCache.${tab}?.maintenance`,
+    );
+    assert.match(
+      adminSrc,
+      new RegExp(`set${pascal}Maintenance\\(Boolean\\([a-zA-Z0-9_]+\\.maintenance\\)\\);`),
+      `Admin.tsx loadTab must update ${tab}Maintenance from API response`,
+    );
+    assert.match(
+      adminSrc,
+      new RegExp(`${tab}Maintenance=\\{${tab}Maintenance\\}`),
+      `Admin.tsx must pass ${tab}Maintenance to ${pascal}Tab`,
+    );
+
+    const tabSrc = fs.readFileSync(
+      path.join(frontendRoot, `src/pages/admin/${pascal}Tab.tsx`),
+      "utf8",
+    );
+    assert.match(
+      tabSrc,
+      new RegExp(`${tab}Maintenance\\?: boolean;`),
+      `${pascal}Tab.tsx must accept ${tab}Maintenance?: boolean`,
+    );
+    assert.match(
+      tabSrc,
+      new RegExp(
+        `!${tab}Configured \\?[\\s\\S]*?\\) : ${tab}Maintenance \\? \\([\\s\\S]*?<AdminMaintenanceState[\\s\\S]*?${titleKey.replace(/\./g, "\\.")}[\\s\\S]*?${blurbKey.replace(/\./g, "\\.")}[\\s\\S]*?\\) : ${tab}\\.length === 0 \\? \\(`,
+      ),
+      `${pascal}Tab.tsx must render AdminMaintenanceState after !${tab}Configured and before ${tab}.length === 0`,
+    );
+
+    for (const lang of ["en", "el"]) {
+      const tFixed = i18n.getFixedT(lang);
+      const titleVal = tFixed(titleKey);
+      const blurbVal = tFixed(blurbKey);
+      assert.ok(titleVal && titleVal !== titleKey, `Missing ${lang} translation for ${titleKey}`);
+      assert.ok(blurbVal && blurbVal !== blurbKey, `Missing ${lang} translation for ${blurbKey}`);
+    }
   }
 });
 

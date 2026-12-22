@@ -185,8 +185,9 @@ async def get_attention_counts(session: Session | None) -> dict[str, int]:
         except ServiceMaintenanceError:
             log.debug("Admin attention counts skipped Pulsarr approvals (maintenance mode)")
         except Exception as exc:
-            sanitized = sanitize_error_message(exc)
-            log.warning("Admin attention counts failed to load Pulsarr approvals: %s", sanitized)
+            log_integration_failure(
+                log, "Admin attention counts failed to load Pulsarr approvals", exc
+            )
 
     return {
         "open_escalations": open_escalations,
@@ -411,6 +412,24 @@ async def get_live_sessions() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+async def _run_pulsarr_read(
+    operation: Callable[[], Awaitable[dict[str, Any]]],
+    maintenance_payload: Callable[[], dict[str, Any]],
+) -> dict[str, Any]:
+    """Run a Pulsarr-backed read operation with unified maintenance handling.
+
+    Short-circuits before calling Pulsarr when maintenance is active and
+    converts any mid-flight ``ServiceMaintenanceError`` into the same
+    structured maintenance response without emitting warning logs.
+    """
+    if is_service_in_maintenance("pulsarr"):
+        return maintenance_payload()
+    try:
+        return await operation()
+    except ServiceMaintenanceError:
+        return maintenance_payload()
+
+
 async def get_pulsarr_approvals(
     *,
     status: str | None = None,
@@ -420,43 +439,58 @@ async def get_pulsarr_approvals(
     if not pulsarr.configured:
         return {"configured": False, "approvals": [], "stats": {}}
 
-    approvals_coro = (
-        pulsarr.get_approval_requests(status=status)
-        if status
-        else pulsarr.get_all_pending_approvals()
-    )
-    if include_stats:
-        approvals_res, stats_res = await asyncio.gather(
-            approvals_coro,
-            pulsarr.get_approval_stats(),
-            return_exceptions=True,
+    def _maintenance_response() -> dict[str, Any]:
+        return {
+            "configured": True,
+            "maintenance": True,
+            "approvals": [],
+            "stats": {},
+        }
+
+    async def _load() -> dict[str, Any]:
+        approvals_coro = (
+            pulsarr.get_approval_requests(status=status)
+            if status
+            else pulsarr.get_all_pending_approvals()
         )
-    else:
-        stats_res = {}
-        try:
-            approvals_res = await approvals_coro
-        except Exception as exc:  # noqa: BLE001
-            approvals_res = exc
+        if include_stats:
+            approvals_res, stats_res = await asyncio.gather(
+                approvals_coro,
+                pulsarr.get_approval_stats(),
+                return_exceptions=True,
+            )
+        else:
+            stats_res = {}
+            try:
+                approvals_res = await approvals_coro
+            except Exception as exc:  # noqa: BLE001
+                approvals_res = exc
 
-    if isinstance(approvals_res, IntegrationError):
-        raise AdminOpsError(
-            "upstream",
-            str(approvals_res),
-            public_message=approvals_res.public_message,
-            cause=approvals_res,
-            error_code="approvals_load_failed",
-        ) from approvals_res
-    if isinstance(approvals_res, Exception):
-        raise AdminOpsError(
-            "upstream",
-            redact_secrets(str(approvals_res)),
-            public_message="[pulsarr] request failed",
-            cause=approvals_res,
-            error_code="approvals_load_failed",
-        ) from approvals_res
+        if isinstance(approvals_res, ServiceMaintenanceError):
+            raise approvals_res
+        if isinstance(stats_res, ServiceMaintenanceError):
+            raise stats_res
+        if isinstance(approvals_res, IntegrationError):
+            raise AdminOpsError(
+                "upstream",
+                str(approvals_res),
+                public_message=approvals_res.public_message,
+                cause=approvals_res,
+                error_code="approvals_load_failed",
+            ) from approvals_res
+        if isinstance(approvals_res, Exception):
+            raise AdminOpsError(
+                "upstream",
+                redact_secrets(str(approvals_res)),
+                public_message="[pulsarr] request failed",
+                cause=approvals_res,
+                error_code="approvals_load_failed",
+            ) from approvals_res
 
-    stats = stats_res if isinstance(stats_res, dict) else {}
-    return {"configured": True, "approvals": approvals_res or [], "stats": stats}
+        stats = stats_res if isinstance(stats_res, dict) else {}
+        return {"configured": True, "approvals": approvals_res or [], "stats": stats}
+
+    return await _run_pulsarr_read(_load, _maintenance_response)
 
 
 async def review_pulsarr_approval(
@@ -1166,7 +1200,7 @@ async def get_quotas() -> dict[str, Any]:
             "degraded": {},
         }
 
-    if is_service_in_maintenance("pulsarr"):
+    def _maintenance_response() -> dict[str, Any]:
         return {
             "configured": True,
             "maintenance": True,
@@ -1185,150 +1219,146 @@ async def get_quotas() -> dict[str, Any]:
             "degraded": {},
         }
 
-    degraded: dict[str, str] = {}
-    pulsarr_in_maintenance = False
+    async def _load() -> dict[str, Any]:
+        degraded: dict[str, str] = {}
 
-    # Lazily map any unmapped Hub users in a single list_users() call.
-    unmapped = [u for u in user_snapshots if not u["pulsarr_user_id"]]
-    if unmapped:
-        try:
-            p_users = await pulsarr.list_users()
-            by_uuid = {
-                str(pu.get("plex_uuid") or pu.get("plexUuid") or "").strip().lower(): str(pu["id"])
-                for pu in p_users
-                if isinstance(pu, dict) and pu.get("id") is not None
-            }
-            by_name: dict[str, str] = {}
-            for pu in p_users:
-                if not isinstance(pu, dict) or pu.get("id") is None:
-                    continue
-                for field_name in ("name", "username"):
-                    val = str(pu.get(field_name) or "").strip().lower()
-                    if val:
-                        by_name.setdefault(val, str(pu["id"]))
-            updates: dict[int, str] = {}
-            for u in unmapped:
-                matched_id = by_uuid.get((u["plex_uuid"] or "").strip().lower()) or by_name.get(
-                    (u["username"] or "").strip().lower()
-                )
-                if matched_id:
-                    u["pulsarr_user_id"] = matched_id
-                    if u["id"] is not None:
-                        updates[u["id"]] = matched_id
-            if updates:
-                with Session(engine, expire_on_commit=False) as db:
-                    for uid, matched_id in updates.items():
-                        db_user = db.get(User, uid)
-                        if db_user is not None:
-                            db_user.pulsarr_user_id = matched_id
-                            db.add(db_user)
-                    db.commit()
-        except ServiceMaintenanceError:
-            pulsarr_in_maintenance = True
-            log.debug("Admin quotas skipped Pulsarr user mapping (maintenance mode)")
-        except Exception as exc:  # noqa: BLE001
-            sanitized = log_integration_failure(
-                log,
-                "Could not refresh Pulsarr user mappings",
-                exc,
-            )
-            degraded["pulsarr"] = sanitized
-
-    pids = [str(u["pulsarr_user_id"]) for u in user_snapshots if u["pulsarr_user_id"]]
-    bulk_map: dict[str, dict[str, Any]] = {}
-    bulk_failed = False
-    if pids and not pulsarr_in_maintenance:
-        try:
-            bulk_map = await pulsarr.get_bulk_quota_status(pids)
-        except ServiceMaintenanceError:
-            pulsarr_in_maintenance = True
-            bulk_failed = True
-            log.debug("Admin quotas skipped bulk quota fetch (Pulsarr in maintenance mode)")
-        except Exception as exc:  # noqa: BLE001
-            bulk_failed = True
-            sanitized = log_integration_failure(log, "Bulk quota fetch failed", exc)
-            degraded["pulsarr"] = sanitized
-
-    # Ensure pending_held counts exist even when the bulk endpoint returned raw status only,
-    # but short-circuit per-user fallback calls if the bulk Pulsarr fetch already failed.
-    held_by_pid: dict[str, dict[str, int]] = {}
-    if not bulk_failed and not pulsarr_in_maintenance:
-        missing_held_pids = [
-            pid
-            for pid in pids
-            if not (
-                isinstance(bulk_map.get(pid), dict)
-                and (
-                    isinstance(bulk_map[pid].get("movie"), dict)
-                    or isinstance(bulk_map[pid].get("show"), dict)
-                    or "pending_held" in bulk_map[pid]
-                )
-            )
-        ]
-        if missing_held_pids:
-            sem = asyncio.Semaphore(MISSING_HELD_CONCURRENCY)
-
-            async def _fetch_held(pid: str) -> dict[str, int]:
-                async with sem:
-                    return await pulsarr.get_pending_held_count(pid)
-
-            held_results = await asyncio.gather(
-                *(_fetch_held(pid) for pid in missing_held_pids),
-                return_exceptions=True,
-            )
-            for pid, hres in zip(missing_held_pids, held_results, strict=True):
-                if isinstance(hres, dict):
-                    held_by_pid[pid] = {
-                        "movie": int(hres.get("movie") or 0),
-                        "show": int(hres.get("show") or 0),
-                    }
-                elif isinstance(hres, ServiceMaintenanceError):
-                    pulsarr_in_maintenance = True
-                    log.debug(
-                        "Pending held count skipped for Pulsarr user %s (maintenance mode)",
-                        pid,
+        # Lazily map any unmapped Hub users in a single list_users() call.
+        unmapped = [u for u in user_snapshots if not u["pulsarr_user_id"]]
+        if unmapped:
+            try:
+                p_users = await pulsarr.list_users()
+                by_uuid = {
+                    str(pu.get("plex_uuid") or pu.get("plexUuid") or "").strip().lower(): str(pu["id"])
+                    for pu in p_users
+                    if isinstance(pu, dict) and pu.get("id") is not None
+                }
+                by_name: dict[str, str] = {}
+                for pu in p_users:
+                    if not isinstance(pu, dict) or pu.get("id") is None:
+                        continue
+                    for field_name in ("name", "username"):
+                        val = str(pu.get(field_name) or "").strip().lower()
+                        if val:
+                            by_name.setdefault(val, str(pu["id"]))
+                updates: dict[int, str] = {}
+                for u in unmapped:
+                    matched_id = by_uuid.get((u["plex_uuid"] or "").strip().lower()) or by_name.get(
+                        (u["username"] or "").strip().lower()
                     )
-                elif isinstance(hres, Exception):
-                    sanitized = log_integration_failure(
-                        log,
-                        f"Pending held count failed for Pulsarr user {pid}",
-                        hres,
+                    if matched_id:
+                        u["pulsarr_user_id"] = matched_id
+                        if u["id"] is not None:
+                            updates[u["id"]] = matched_id
+                if updates:
+                    with Session(engine, expire_on_commit=False) as db:
+                        for uid, matched_id in updates.items():
+                            db_user = db.get(User, uid)
+                            if db_user is not None:
+                                db_user.pulsarr_user_id = matched_id
+                                db.add(db_user)
+                        db.commit()
+            except ServiceMaintenanceError:
+                log.debug("Admin quotas skipped Pulsarr user mapping (maintenance mode)")
+                raise
+            except Exception as exc:  # noqa: BLE001
+                sanitized = log_integration_failure(
+                    log, "Could not refresh Pulsarr user mappings", exc
+                )
+                degraded["pulsarr"] = sanitized
+
+        pids = [str(u["pulsarr_user_id"]) for u in user_snapshots if u["pulsarr_user_id"]]
+        bulk_map: dict[str, dict[str, Any]] = {}
+        bulk_failed = False
+        if pids:
+            try:
+                bulk_map = await pulsarr.get_bulk_quota_status(pids)
+            except ServiceMaintenanceError:
+                log.debug("Admin quotas skipped bulk quota fetch (Pulsarr in maintenance mode)")
+                raise
+            except Exception as exc:  # noqa: BLE001
+                bulk_failed = True
+                sanitized = log_integration_failure(log, "Bulk quota fetch failed", exc)
+                degraded["pulsarr"] = sanitized
+
+        # Ensure pending_held counts exist even when the bulk endpoint returned raw status only,
+        # but short-circuit per-user fallback calls if the bulk Pulsarr fetch already failed.
+        held_by_pid: dict[str, dict[str, int]] = {}
+        if not bulk_failed:
+            missing_held_pids = [
+                pid
+                for pid in pids
+                if not (
+                    isinstance(bulk_map.get(pid), dict)
+                    and (
+                        isinstance(bulk_map[pid].get("movie"), dict)
+                        or isinstance(bulk_map[pid].get("show"), dict)
+                        or "pending_held" in bulk_map[pid]
                     )
-                    degraded.setdefault("pulsarr", sanitized)
+                )
+            ]
+            if missing_held_pids:
+                sem = asyncio.Semaphore(MISSING_HELD_CONCURRENCY)
 
-    items: list[dict[str, Any]] = []
-    for u in user_snapshots:
-        pid = str(u["pulsarr_user_id"]) if u["pulsarr_user_id"] else None
-        raw_q = bulk_map.get(pid) if pid else None
-        if isinstance(raw_q, dict) and (
-            isinstance(raw_q.get("movie"), dict) or isinstance(raw_q.get("show"), dict)
-        ):
-            held = {
-                "movie": int((raw_q.get("movie") or {}).get("pending_held") or 0),
-                "show": int((raw_q.get("show") or {}).get("pending_held") or 0),
-            }
-        elif pid and pid in held_by_pid:
-            held = held_by_pid[pid]
-        elif isinstance(raw_q, dict) and isinstance(raw_q.get("pending_held"), dict):
-            held = raw_q["pending_held"]
-        else:
-            held = {"movie": 0, "show": 0}
+                async def _fetch_held(pid: str) -> dict[str, int]:
+                    async with sem:
+                        return await pulsarr.get_pending_held_count(pid)
 
-        items.append(
-            {
-                "user_id": u["id"],
-                "username": u["username"],
-                "role": u["role"],
-                "pulsarr_user_id": pid,
-                "can_request": u["can_request"],
-                "quota": raw_q,
-                "pending_held": held,
-            }
-        )
-    response: dict[str, Any] = {"configured": True, "users": items, "degraded": degraded}
-    if pulsarr_in_maintenance:
-        response["maintenance"] = True
-    return response
+                held_results = await asyncio.gather(
+                    *(_fetch_held(pid) for pid in missing_held_pids),
+                    return_exceptions=True,
+                )
+                for pid, hres in zip(missing_held_pids, held_results, strict=True):
+                    if isinstance(hres, dict):
+                        held_by_pid[pid] = {
+                            "movie": int(hres.get("movie") or 0),
+                            "show": int(hres.get("show") or 0),
+                        }
+                    elif isinstance(hres, ServiceMaintenanceError):
+                        log.debug(
+                            "Pending held count skipped for Pulsarr user %s (maintenance mode)",
+                            pid,
+                        )
+                        raise hres
+                    elif isinstance(hres, Exception):
+                        sanitized = log_integration_failure(
+                            log,
+                            f"Pending held count failed for Pulsarr user {pid}",
+                            hres,
+                        )
+                        degraded.setdefault("pulsarr", sanitized)
+
+        items: list[dict[str, Any]] = []
+        for u in user_snapshots:
+            pid = str(u["pulsarr_user_id"]) if u["pulsarr_user_id"] else None
+            raw_q = bulk_map.get(pid) if pid else None
+            if isinstance(raw_q, dict) and (
+                isinstance(raw_q.get("movie"), dict) or isinstance(raw_q.get("show"), dict)
+            ):
+                held = {
+                    "movie": int((raw_q.get("movie") or {}).get("pending_held") or 0),
+                    "show": int((raw_q.get("show") or {}).get("pending_held") or 0),
+                }
+            elif pid and pid in held_by_pid:
+                held = held_by_pid[pid]
+            elif isinstance(raw_q, dict) and isinstance(raw_q.get("pending_held"), dict):
+                held = raw_q["pending_held"]
+            else:
+                held = {"movie": 0, "show": 0}
+
+            items.append(
+                {
+                    "user_id": u["id"],
+                    "username": u["username"],
+                    "role": u["role"],
+                    "pulsarr_user_id": pid,
+                    "can_request": u["can_request"],
+                    "quota": raw_q,
+                    "pending_held": held,
+                }
+            )
+        return {"configured": True, "users": items, "degraded": degraded}
+
+    return await _run_pulsarr_read(_load, _maintenance_response)
 
 
 # ---------------------------------------------------------------------------

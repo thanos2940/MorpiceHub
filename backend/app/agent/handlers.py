@@ -5312,6 +5312,14 @@ async def admin_get_pulsarr_approvals(
             "_widgets": [{"kind": "admin_approvals", "title": widget_title, "items": []}],
         }
 
+    if res.get("maintenance"):
+        return {
+            "configured": True,
+            "maintenance": True,
+            "count": 0,
+            "items": [],
+        }
+
     _max_approvals = 15
     items = [item for item in res["approvals"] if isinstance(item, dict)]
     truncated = len(items) > _max_approvals
