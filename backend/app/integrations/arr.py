@@ -203,6 +203,8 @@ class ArrClient(ServiceClient):
             self.get_by_external_id.cache_clear()
         if hasattr(self.get_queue, "cache_clear"):
             self.get_queue.cache_clear()
+        if hasattr(self.get_calendar, "cache_clear"):
+            self.get_calendar.cache_clear()
         for attr in ("get_library_movies", "get_library_series"):
             fn = getattr(self, attr, None)
             if fn is not None and hasattr(fn, "cache_clear"):
@@ -517,8 +519,9 @@ class ArrClient(ServiceClient):
             "command": cmd,
         }
 
+    @async_ttl_cache(ttl=TTL_QUERY)
     async def get_calendar(self, days: int = 14) -> list[dict]:
-        """Fetch upcoming releases/episodes over the next `days` UTC days."""
+        """Fetch upcoming releases/episodes over the next `days` UTC days (cached 30s)."""
         if not self.configured:
             return []
         start = datetime.now(UTC)

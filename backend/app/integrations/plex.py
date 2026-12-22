@@ -367,8 +367,9 @@ class PlexClient(ServiceClient):
             **tracks,
         }
 
+    @async_ttl_cache(ttl=TTL_QUERY)
     async def get_recently_added(self, limit: int = 12) -> list[dict[str, Any]]:
-        """Fetch recently added items from Plex."""
+        """Fetch recently added items from Plex (cached 30s)."""
         if not self.configured:
             return []
         safe_limit = max(1, min(int(limit), 50))
