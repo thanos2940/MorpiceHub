@@ -1,8 +1,9 @@
 import { forwardRef, memo } from "react";
 import { useTranslation } from "react-i18next";
 
-import { ComposeIcon, TrashIcon } from "./Icons";
+import { AlertIcon, ComposeIcon, TrashIcon } from "./Icons";
 import { Drawer, type DrawerHandle } from "./Drawer";
+import { RowsSkeleton } from "./RowsSkeleton";
 
 export interface ChatHistoryItem {
   id: number;
@@ -35,6 +36,9 @@ export const ChatHistorySheet = memo(
       peeking?: boolean;
       onClose: () => void;
       history: ChatHistoryItem[];
+      loading?: boolean;
+      error?: boolean;
+      onRetry?: () => void;
       conversationId: number | null;
       lang: "el" | "en";
       onNewChat: () => void;
@@ -47,6 +51,9 @@ export const ChatHistorySheet = memo(
       peeking = false,
       onClose,
       history,
+      loading = false,
+      error = false,
+      onRetry,
       conversationId,
       lang,
       onNewChat,
@@ -83,12 +90,56 @@ export const ChatHistorySheet = memo(
         </button>
 
         {history.length === 0 ? (
-          <p className="px-4 py-10 text-center text-subhead text-label-2">
-            {t("chat.historyEmptySheet", {
-              defaultValue:
-                lang === "el" ? "Δεν υπάρχουν προηγούμενες συνομιλίες" : "No previous conversations",
-            })}
-          </p>
+          loading ? (
+            <div className="mt-4">
+              <RowsSkeleton count={4} />
+            </div>
+          ) : error ? (
+            <div
+              role="alert"
+              className="mt-4 flex flex-col gap-3.5 rounded-card border border-danger/25 bg-danger/[0.1] p-4"
+            >
+              <div className="flex items-start gap-2.5">
+                <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-danger" />
+                <div className="min-w-0 flex-1 space-y-1">
+                  <h3 className="text-body font-semibold text-label">
+                    {t("chat.historyLoadFailedTitle", {
+                      defaultValue:
+                        lang === "el"
+                          ? "Δεν ήταν δυνατή η φόρτωση των συνομιλιών"
+                          : "Couldn't load conversations",
+                    })}
+                  </h3>
+                  <p className="text-footnote text-label-2">
+                    {t("chat.historyLoadFailed", {
+                      defaultValue:
+                        lang === "el"
+                          ? "Έλεγξε τη σύνδεσή σου και δοκίμασε ξανά."
+                          : "Check your connection and try again.",
+                    })}
+                  </p>
+                </div>
+              </div>
+              {onRetry && (
+                <button
+                  type="button"
+                  onClick={onRetry}
+                  className="btn btn-filled h-11 w-full text-subhead font-semibold"
+                >
+                  {t("chat.retryHistory", {
+                    defaultValue: lang === "el" ? "Δοκίμασε ξανά" : "Try again",
+                  })}
+                </button>
+              )}
+            </div>
+          ) : (
+            <p className="px-4 py-10 text-center text-subhead text-label-2">
+              {t("chat.historyEmptySheet", {
+                defaultValue:
+                  lang === "el" ? "Δεν υπάρχουν προηγούμενες συνομιλίες" : "No previous conversations",
+              })}
+            </p>
+          )
         ) : (
           <ul className="mt-4 space-y-0.5">
             {history.map((conversation) => {

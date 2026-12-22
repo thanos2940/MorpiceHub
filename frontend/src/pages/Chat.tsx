@@ -13,6 +13,7 @@ import {
   type ClipboardEvent,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { Link, useLocation, useNavigate, useNavigationType } from "react-router-dom";
@@ -105,16 +106,14 @@ const LazyToast = lazy(() =>
 const ChatHistorySheet = lazy(() =>
   import("../components/ChatHistorySheet").then((m) => ({ default: m.ChatHistorySheet })),
 );
-const ChatThreadSkeleton = lazy(() =>
-  import("../components/ChatThreadSkeleton").then((m) => ({ default: m.ChatThreadSkeleton })),
-);
-const warmChatThreadSkeleton = () => void import("../components/ChatThreadSkeleton");
 const PWAInstallBanner = lazy(() =>
   import("../components/PWAInstallPrompt").then((m) => ({ default: m.PWAInstallBanner })),
 );
 import type { Confirmation } from "../components/ChatConfirmationCards";
 import type { ChatHistoryItem } from "../components/ChatHistorySheet";
+import { ChatThreadSkeleton } from "../components/ChatThreadSkeleton";
 import type { DrawerHandle } from "../components/Drawer";
+import { RowsSkeleton } from "../components/RowsSkeleton";
 import type { ReportIssueResult } from "../components/ReportIssueSheet";
 import {
   ChatStage,
@@ -821,6 +820,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   } = useChatRequestLifecycle();
   const [conversationId, setConversationId] = useState<number | null>(null);
   const [history, setHistory] = useState<ChatHistoryItem[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(true);
+  const [historyError, setHistoryError] = useState(false);
   const historyRef = useRef<ChatHistoryItem[]>(history);
   historyRef.current = history;
   const isConversationHiddenRef = useRef<(id: number) => boolean>(() => false);
@@ -992,18 +993,33 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   );
 
   const historyLoadedOkRef = useRef(false);
+  const historyRequestIdRef = useRef(0);
   const loadHistory = useCallback(async () => {
+    const requestId = ++historyRequestIdRef.current;
+    setHistoryLoading(true);
+    setHistoryError(false);
     try {
       const { conversations } = await api.conversations();
+      if (!mountedRef.current || historyRequestIdRef.current !== requestId) return;
       setHistory(
         conversations.filter((c) => !isConversationHiddenRef.current(c.id)),
       );
       historyLoadedOkRef.current = true;
+      setHistoryError(false);
     } catch {
+      if (!mountedRef.current || historyRequestIdRef.current !== requestId) return;
       historyLoadedOkRef.current = false;
-      /* history is a convenience; failing to load it is not worth surfacing */
+      setHistoryError(true);
+    } finally {
+      if (mountedRef.current && historyRequestIdRef.current === requestId) {
+        setHistoryLoading(false);
+      }
     }
   }, []);
+
+  const retryLoadHistory = useCallback(() => {
+    void loadHistory();
+  }, [loadHistory]);
 
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -1749,7 +1765,6 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       warmChatWidgets();
       if (isAdminRef.current) warmAdminChatWidgets();
       warmConfirmationCards();
-      warmChatThreadSkeleton();
       void loadMediaHelpers();
 
       const assistantId = extra?.retryMessageId ?? nextId();
@@ -1979,7 +1994,6 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     warmChatWidgets();
     if (isAdminRef.current) warmAdminChatWidgets();
     warmConfirmationCards();
-    warmChatThreadSkeleton();
     void loadMediaHelpers();
     try {
       const conversation = await api.conversation(id);
@@ -2856,6 +2870,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       {active && (
         <ChatHistorySidebar
           history={history}
+          loading={historyLoading}
+          error={historyError}
+          onRetry={retryLoadHistory}
           conversationId={conversationId}
           lang={lang}
           onNewChat={startNewChat}
@@ -2866,13 +2883,20 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
       {/* History sheet (phones and tablets) */}
       {hasOpenedHistory && (
-        <Suspense fallback={null}>
+        <Suspense
+          fallback={
+            <ChatHistorySheetFallback open={showHistory} onClose={closeHistory} />
+          }
+        >
           <ChatHistorySheet
             ref={historyDrawerRef}
             open={showHistory}
             peeking={historyPeeking}
             onClose={closeHistory}
             history={history}
+            loading={historyLoading}
+            error={historyError}
+            onRetry={retryLoadHistory}
             conversationId={conversationId}
             lang={lang}
             onNewChat={startNewChat}
@@ -2919,13 +2943,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           }
         >
           {loadingConversation ? (
-            <Suspense
-              fallback={
-                <div role="status" aria-label={t("common.loading")} className="space-y-6 pb-2 pt-3" />
-              }
-            >
-              <ChatThreadSkeleton />
-            </Suspense>
+            <ChatThreadSkeleton />
           ) : threadLoadError !== null ? (
             <ThreadLoadRecoveryCard
               error={threadLoadError}
@@ -3661,8 +3679,64 @@ export const ChatComposer = memo(
   }),
 );
 
+function ChatHistorySheetFallback({
+  open,
+  onClose,
+}: {
+  open: boolean;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+  if (!open || typeof document === "undefined") return null;
+
+  return createPortal(
+    <div className="fixed inset-0 z-[60]">
+      <div
+        aria-hidden="true"
+        onClick={onClose}
+        className="absolute inset-0 bg-black/55"
+      />
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("chat.history")}
+        className="absolute inset-y-0 left-0 flex w-[min(320px,86vw)] flex-col border-r border-sep bg-surface-solid shadow-[10px_0_40px_rgb(0_0_0/0.45)] outline-none"
+        style={{
+          paddingTop: "calc(var(--safe-top) + 12px)",
+          paddingBottom: "max(var(--safe-bottom), 16px)",
+          paddingLeft: "var(--safe-left)",
+        }}
+      >
+        <div className="flex min-h-[52px] shrink-0 items-center gap-3 px-4">
+          <h2 className="min-w-0 flex-1 text-title2 font-bold text-label">
+            {t("chat.history")}
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label={t("common.close")}
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-fill-2 text-label transition-transform active:scale-90"
+          >
+            <XIcon className="h-[18px] w-[18px]" />
+          </button>
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-3 pt-2">
+          <div className="skeleton h-12 w-full rounded-full" aria-hidden="true" />
+          <div className="mt-4">
+            <RowsSkeleton count={4} />
+          </div>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
 export const ChatHistorySidebar = memo(function ChatHistorySidebar({
   history,
+  loading = false,
+  error = false,
+  onRetry,
   conversationId,
   lang,
   onNewChat,
@@ -3670,6 +3744,9 @@ export const ChatHistorySidebar = memo(function ChatHistorySidebar({
   onRemoveConversation,
 }: {
   history: ChatHistoryItem[];
+  loading?: boolean;
+  error?: boolean;
+  onRetry?: () => void;
   conversationId: number | null;
   lang: "el" | "en";
   onNewChat: () => void;
@@ -3697,14 +3774,58 @@ export const ChatHistorySidebar = memo(function ChatHistorySidebar({
 
         <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-3 pb-3">
           {history.length === 0 ? (
-            <p className="px-2 py-3 text-subhead text-label-3">
-              {t("chat.historyEmpty", {
-                defaultValue:
-                  lang === "el"
-                    ? "Οι συζητήσεις σου θα εμφανίζονται εδώ."
-                    : "Your conversations will show up here.",
-              })}
-            </p>
+            loading ? (
+              <div className="py-1">
+                <RowsSkeleton count={4} />
+              </div>
+            ) : error ? (
+              <div
+                role="alert"
+                className="mt-1 flex flex-col gap-2.5 rounded-[14px] border border-danger/25 bg-danger/[0.1] p-3"
+              >
+                <div className="flex items-start gap-2">
+                  <AlertIcon className="mt-0.5 h-4 w-4 shrink-0 text-danger" />
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <p className="text-subhead font-semibold text-label">
+                      {t("chat.historyLoadFailedTitle", {
+                        defaultValue:
+                          lang === "el"
+                            ? "Δεν ήταν δυνατή η φόρτωση των συνομιλιών"
+                            : "Couldn't load conversations",
+                      })}
+                    </p>
+                    <p className="text-footnote text-label-2">
+                      {t("chat.historyLoadFailed", {
+                        defaultValue:
+                          lang === "el"
+                            ? "Έλεγξε τη σύνδεσή σου και δοκίμασε ξανά."
+                            : "Check your connection and try again.",
+                      })}
+                    </p>
+                  </div>
+                </div>
+                {onRetry && (
+                  <button
+                    type="button"
+                    onClick={onRetry}
+                    className="btn btn-sm btn-filled w-full"
+                  >
+                    {t("chat.retryHistory", {
+                      defaultValue: lang === "el" ? "Δοκίμασε ξανά" : "Try again",
+                    })}
+                  </button>
+                )}
+              </div>
+            ) : (
+              <p className="px-2 py-3 text-subhead text-label-3">
+                {t("chat.historyEmpty", {
+                  defaultValue:
+                    lang === "el"
+                      ? "Οι συζητήσεις σου θα εμφανίζονται εδώ."
+                      : "Your conversations will show up here.",
+                })}
+              </p>
+            )
           ) : (
             history.map((conversation) => {
               const current = conversationId === conversation.id;

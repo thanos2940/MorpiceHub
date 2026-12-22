@@ -8,6 +8,7 @@ import ErrorBoundary from "./components/ErrorBoundary";
 import Layout, { BrandMark } from "./components/Layout";
 import { SkipToContentLink } from "./components/SkipToContentLink";
 import { Spinner } from "./components/Icons";
+import { RowsSkeleton } from "./components/RowsSkeleton";
 import { StatusBannerSlot, useActiveStatusBanner } from "./components/StatusBannerSlot";
 import { clearReturnPath, peekReturnPath, saveReturnPath } from "./utils/returnPath";
 // Split off route pages so signed-out visitors on /login or /guides never
@@ -120,11 +121,38 @@ function AuthCallbackRedirect() {
   return <Navigate to={target} replace />;
 }
 
-function RouteFallback() {
+export function RouteFallback({
+  variant = "signed-in",
+}: {
+  variant?: "signed-in" | "signed-out";
+} = {}) {
   const { t } = useTranslation();
+  const isSignedOut = variant === "signed-out";
   return (
-    <div role="status" aria-live="polite" className="flex min-h-0 flex-1 items-center justify-center p-10">
-      <Spinner className="h-6 w-6 text-label-3" />
+    <div
+      role="status"
+      aria-live="polite"
+      aria-label={t("common.loading", { defaultValue: "Loading…" })}
+      className={`flex min-h-full flex-1 flex-col ${
+        isSignedOut ? "pb-[calc(var(--safe-bottom)+32px)]" : "pb-tabbar"
+      }`}
+    >
+      <div className="sticky top-0 z-30 shrink-0 pt-nav-safe" aria-hidden="true">
+        <div className="pt-2">
+          <div className="mx-auto flex h-14 w-full max-w-3xl items-center px-5 sm:px-6 lg:px-8" />
+        </div>
+      </div>
+
+      <div
+        aria-hidden="true"
+        className="mx-auto w-full max-w-3xl px-5 pb-5 pt-1 sm:px-6 lg:px-8"
+      >
+        <div className="skeleton h-9 w-44 rounded-lg" />
+      </div>
+
+      <div className="mx-auto w-full max-w-3xl px-5 sm:px-6 lg:px-8">
+        <RowsSkeleton count={isSignedOut ? 3 : 4} decorative />
+      </div>
       <span className="sr-only">{t("common.loading", { defaultValue: "Loading…" })}</span>
     </div>
   );
@@ -202,7 +230,7 @@ export default function App() {
           className="relative z-[1] flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden overscroll-contain focus:outline-none"
         >
           <ErrorBoundary resetKey={location.pathname}>
-            <Suspense fallback={<RouteFallback />}>
+            <Suspense fallback={<RouteFallback variant="signed-out" />}>
               <Routes>
                 {/* Guides stay readable signed-out: someone who can't get Plex
                     working yet still needs the setup guide. */}

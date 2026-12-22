@@ -227,7 +227,6 @@ test("Chat.tsx and built Chat-*.js have no static edge to interaction-only sub-c
     "../components/Toast",
     "../components/Sheet",
     "../components/Skeleton",
-    "../components/ChatThreadSkeleton",
     "../components/ChatHistorySheet",
     "../components/PWAInstallPrompt",
     "../components/PWAInstallModal",
@@ -256,7 +255,6 @@ test("Chat.tsx and built Chat-*.js have no static edge to interaction-only sub-c
         "PWAInstallPrompt",
         "PWAInstallModal",
         "ChatHistorySheet",
-        "ChatThreadSkeleton",
         "media",
         "statusMappers",
       ]) {

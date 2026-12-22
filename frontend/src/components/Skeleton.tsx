@@ -3,27 +3,7 @@ import { useTranslation } from "react-i18next";
 
 import { resolveTmdbPosterImage } from "../utils/tmdbImage";
 
-/**
- * Loading placeholders shaped like what is coming. A spinner says "wait";
- * a skeleton says "this is where your list will be", and nothing jumps when
- * the data lands.
- */
-export function RowsSkeleton({ count = 4 }: { count?: number }) {
-  const { t } = useTranslation();
-  return (
-    <div role="status" aria-label={t("common.loading")} className="group-list">
-      {Array.from({ length: count }, (_, i) => (
-        <div key={i} className="row">
-          <div className="min-w-0 flex-1 space-y-2 py-1">
-            <div className="skeleton h-4 w-2/3" />
-            <div className="skeleton h-3 w-1/3" />
-          </div>
-          <div className="skeleton h-6 w-16 rounded-full" />
-        </div>
-      ))}
-    </div>
-  );
-}
+export { RowsSkeleton } from "./RowsSkeleton";
 
 const REQUEST_TITLE_WIDTHS = ["w-4/5", "w-3/4", "w-5/6"] as const;
 const REQUEST_SUBTITLE_WIDTHS = ["w-1/2", "w-2/5", "w-1/2"] as const;

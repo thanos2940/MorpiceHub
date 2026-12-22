@@ -102,12 +102,6 @@ checkNoStaticImport(
 checkNoStaticImport(
   chatSrc,
   "src/pages/Chat.tsx",
-  "\\.\\./components/ChatThreadSkeleton",
-  "ChatThreadSkeleton (../components/ChatThreadSkeleton)",
-);
-checkNoStaticImport(
-  chatSrc,
-  "src/pages/Chat.tsx",
   "\\.\\./components/ChatHistorySheet",
   "ChatHistorySheet (../components/ChatHistorySheet)",
 );
@@ -303,7 +297,6 @@ if (!fs.existsSync(assetsDir)) {
     "AdminChatWidgets",
     "ChatConfirmationCards",
     "ChatHistorySheet",
-    "ChatThreadSkeleton",
     "ui-shared",
     "media-shared",
     ...adminTabModules,
@@ -337,7 +330,6 @@ if (!fs.existsSync(assetsDir)) {
       "AdminChatWidgets",
       "ChatConfirmationCards",
       "ChatHistorySheet",
-      "ChatThreadSkeleton",
       "ui-shared",
       "media-shared",
     ]) {
