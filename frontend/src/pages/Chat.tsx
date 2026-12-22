@@ -171,6 +171,13 @@ export function resolveConfirmationErrorText(
   return result.message || t("common.error");
 }
 
+export function resolveConfirmationCaughtError(err: unknown, t: TFunction): string {
+  if (err instanceof ApiError) {
+    return resolveConfirmationErrorText({ error_code: err.errorCode }, t);
+  }
+  return t("common.error");
+}
+
 interface PendingImage {
   base64: string;
   mimeType: "image/jpeg" | "image/png" | "image/webp";
@@ -2500,16 +2507,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           }
           return;
         }
-        const errorText =
-          err instanceof ApiError
-            ? resolveConfirmationErrorText(
-                {
-                  error_code: err.errorCode,
-                  message: typeof err.detail === "string" ? err.detail : undefined,
-                },
-                t,
-              )
-            : t("common.error");
+        const errorText = resolveConfirmationCaughtError(err, t);
         setMessages((current) =>
           current.map((m) =>
             m.id === messageId
