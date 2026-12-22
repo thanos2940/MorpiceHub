@@ -57,7 +57,7 @@ export function NotificationSettings({
     try {
       let res = await api.pushTest();
       if (!res.delivered) {
-        await syncPush();
+        await syncPush({ force: true });
         res = await api.pushTest();
       }
       setNote(res.delivered > 0 ? t("push.testSent") : t("push.testFailed"));

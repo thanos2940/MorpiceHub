@@ -662,11 +662,13 @@ const STATIC: CachePolicy = { ttlMs: 300_000, staleMs: 600_000 };
 /**
  * Per-endpoint fresh (ttlMs) and stale-while-revalidate (staleMs) windows.
  * Caching is opt-in: a GET path not listed here always goes to the network.
- * Chat conversations are deliberately absent, since `streamChat` changes
- * them without going through `request()`.
+ * Individual `/chat/conversations/:id` threads stay uncached, while the
+ * summary list is cached with `SLOW` and invalidated by `streamChat` on `done`
+ * and by chat mutations.
  */
 const EXACT_CACHE_POLICIES: Record<string, CachePolicy> = {
   "/admin/overview": LIVE,
+  "/chat/conversations": SLOW,
   "/status": LIVE,
   "/status/me": LIVE,
   "/status/downloads": LIVE,
@@ -2612,7 +2614,10 @@ export async function streamChat(
       try {
         const parsed = JSON.parse(data) as ChatEvent;
         if (signal?.aborted) return;
-        if (parsed.type === "done" || parsed.type === "error") {
+        if (parsed.type === "done") {
+          sawTerminalEvent = true;
+          invalidateApiCache(["/chat/conversations"]);
+        } else if (parsed.type === "error") {
           sawTerminalEvent = true;
         }
         onEvent(parsed);

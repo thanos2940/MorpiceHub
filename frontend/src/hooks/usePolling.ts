@@ -11,6 +11,8 @@ interface PollingOptions {
   isActive?: boolean;
   /** Set false to stop polling entirely. */
   enabled?: boolean;
+  /** Optional startup delay before the first poll tick runs. */
+  initialDelayMs?: number;
 }
 
 /**
@@ -37,7 +39,7 @@ interface PollingOptions {
  */
 export function usePolling(
   poll: (signal: AbortSignal) => Promise<unknown>,
-  { activeMs, idleMs, isActive = false, enabled = true }: PollingOptions,
+  { activeMs, idleMs, isActive = false, enabled = true, initialDelayMs = 0 }: PollingOptions,
 ): void {
   // Held in refs so a re-render with a new callback or a changed cadence does
   // not tear down and restart the timer.
@@ -47,6 +49,9 @@ export function usePolling(
   const delay = isActive || idleMs === undefined ? activeMs : idleMs;
   const delayRef = useRef(delay);
   delayRef.current = delay;
+
+  const initialDelayRef = useRef(initialDelayMs);
+  initialDelayRef.current = initialDelayMs;
 
   // Shared with the cadence effect below so it can pull a scheduled tick
   // forward without starting a competing chain.
@@ -99,10 +104,23 @@ export function usePolling(
     };
 
     runRef.current = () => void run();
-    void run();
+    const startDelay = Math.max(0, initialDelayRef.current);
+    if (startDelay > 0) {
+      scheduledDelayRef.current = startDelay;
+      timerRef.current = window.setTimeout(() => void run(), startDelay);
+    } else {
+      void run();
+    }
 
     const onVisibilityChange = () => {
-      if (cancelled || document.hidden) return;
+      if (cancelled) return;
+      if (document.hidden) {
+        if (isFirstRun && startDelay > 0) {
+          window.clearTimeout(timerRef.current);
+          timerRef.current = undefined;
+        }
+        return;
+      }
       window.clearTimeout(timerRef.current);
       void run();
     };

@@ -303,7 +303,7 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     unsub();
   });
 
-  it("only caches listed endpoints: chat conversations and unlisted GETs always hit the network", async () => {
+  it("only caches listed endpoints: /chat/conversations uses SLOW cache while individual threads and unlisted GETs always hit the network", async () => {
     globalThis.fetch = async (url, init) => {
       fetchCalls.push({ url, method: init?.method ?? "GET" });
       return jsonResponse({ id: 7, title: "t", messages: [], conversations: [] });
@@ -313,8 +313,8 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     await apiMod.api.conversation(7);
     await apiMod.api.conversations();
     await apiMod.api.conversations();
-    assert.equal(fetchCalls.length, 4, "chat reads must never be served from cache");
-    assert.equal(apiMod.peekApiCache("/chat/conversations"), undefined);
+    assert.equal(fetchCalls.length, 3, "individual thread reads must hit network while /chat/conversations reuses SLOW cache");
+    assert.ok(apiMod.peekApiCache("/chat/conversations"));
     assert.equal(apiMod.peekApiCache("/chat/conversations/7"), undefined);
   });
 
@@ -882,11 +882,11 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     apiMod.setApiCache("/status/integrations?force=true", { plex: { detail: "bad" } });
     apiMod.setApiCache("/requests/me?limit=100&force=true", { requests: [] });
     apiMod.setApiCache("/auth/me?next=/requests", { username: "alice" });
-    apiMod.setApiCache("/chat/conversations?limit=10", { conversations: [] });
+    apiMod.setApiCache("/chat/conversations/7?limit=10", { id: 7, messages: [] });
     assert.equal(apiMod.peekApiCache("/status/integrations?force=true"), undefined);
     assert.equal(apiMod.peekApiCache("/requests/me?limit=100&force=true"), undefined);
     assert.equal(apiMod.peekApiCache("/auth/me?next=/requests"), undefined);
-    assert.equal(apiMod.peekApiCache("/chat/conversations?limit=10"), undefined);
+    assert.equal(apiMod.peekApiCache("/chat/conversations/7?limit=10"), undefined);
   });
 
   it("api.integrations(true) invalidates both /status/integrations and /admin/overview so overview reloads fresh health", async () => {
@@ -1425,6 +1425,20 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
   });
 
   it("switching across four tabs in 15s triggers zero extra badge requests and pauses on /subtitles", async () => {
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const scheduled = [];
+    let nextId = 1;
+    globalThis.setTimeout = (fn, delay) => {
+      const id = nextId++;
+      scheduled.push({ id, fn, delay, cleared: false });
+      return id;
+    };
+    globalThis.clearTimeout = (id) => {
+      const item = scheduled.find((t) => t.id === id);
+      if (item) item.cleared = true;
+    };
+
     globalThis.fetch = async (url, init) => {
       fetchCalls.push({ url, method: init?.method ?? "GET" });
       if (url.endsWith("/subtitles/unseen")) {
@@ -1445,58 +1459,71 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
       return jsonResponse({});
     };
 
-    const subHook = renderHook(
-      ({ signedIn, section }) => layoutMod.useUnseenSubtitles(signedIn, section),
-      { signedIn: true, section: "" },
-    );
-    const adminHook = renderHook(({ enabled }) => layoutMod.useAdminAttentionCount(enabled), {
-      enabled: true,
-    });
+    try {
+      const subHook = renderHook(
+        ({ signedIn, section }) => layoutMod.useUnseenSubtitles(signedIn, section),
+        { signedIn: true, section: "" },
+      );
+      const adminHook = renderHook(({ enabled }) => layoutMod.useAdminAttentionCount(enabled), {
+        enabled: true,
+      });
 
-    await flushMicrotasks();
-    assert.equal(subHook.current, 4);
-    assert.equal(adminHook.current, 3);
-    assert.equal(fetchCalls.filter((c) => c.url.endsWith("/subtitles/unseen")).length, 1);
-    assert.equal(fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length, 1);
+      await flushMicrotasks();
+      assert.equal(fetchCalls.length, 0, "badge hooks must defer initial poll past synchronous mount");
 
-    // Switch across 4 tabs within 15 seconds: requests -> subtitles -> status -> admin
-    now += 3_000;
-    subHook.rerender({ signedIn: true, section: "requests" });
-    adminHook.rerender({ enabled: true });
-    await flushMicrotasks();
+      // Fire initial startup delay timers
+      for (const t of scheduled.filter((item) => !item.cleared && item.delay === 1_500)) {
+        t.cleared = true;
+        t.fn();
+      }
+      await flushMicrotasks();
+      assert.equal(subHook.current, 4);
+      assert.equal(adminHook.current, 3);
+      assert.equal(fetchCalls.filter((c) => c.url.endsWith("/subtitles/unseen")).length, 1);
+      assert.equal(fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length, 1);
 
-    now += 3_000;
-    subHook.rerender({ signedIn: true, section: "subtitles" });
-    await flushMicrotasks();
-    assert.equal(subHook.current, 0, "visiting /subtitles clears badge to 0");
-    assert.deepEqual(
-      apiMod.peekApiCache("/subtitles/unseen"),
-      { unseen: 0 },
-      "visiting /subtitles clears cached unseen count to 0",
-    );
+      // Switch across 4 tabs within 15 seconds: requests -> subtitles -> status -> admin
+      now += 3_000;
+      subHook.rerender({ signedIn: true, section: "requests" });
+      adminHook.rerender({ enabled: true });
+      await flushMicrotasks();
 
-    now += 3_000;
-    subHook.rerender({ signedIn: true, section: "status" });
-    await flushMicrotasks();
+      now += 3_000;
+      subHook.rerender({ signedIn: true, section: "subtitles" });
+      await flushMicrotasks();
+      assert.equal(subHook.current, 0, "visiting /subtitles clears badge to 0");
+      assert.deepEqual(
+        apiMod.peekApiCache("/subtitles/unseen"),
+        { unseen: 0 },
+        "visiting /subtitles clears cached unseen count to 0",
+      );
 
-    now += 3_000;
-    subHook.rerender({ signedIn: true, section: "admin" });
-    await flushMicrotasks();
+      now += 3_000;
+      subHook.rerender({ signedIn: true, section: "status" });
+      await flushMicrotasks();
 
-    // Zero extra requests from Layout across all four tab switches
-    assert.equal(
-      fetchCalls.filter((c) => c.url.endsWith("/subtitles/unseen")).length,
-      1,
-      "zero extra /subtitles/unseen requests across tab switches",
-    );
-    assert.equal(
-      fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
-      1,
-      "zero extra /admin/overview requests across tab switches",
-    );
+      now += 3_000;
+      subHook.rerender({ signedIn: true, section: "admin" });
+      await flushMicrotasks();
 
-    subHook.unmount();
-    adminHook.unmount();
+      // Zero extra requests from Layout across all four tab switches
+      assert.equal(
+        fetchCalls.filter((c) => c.url.endsWith("/subtitles/unseen")).length,
+        1,
+        "zero extra /subtitles/unseen requests across tab switches",
+      );
+      assert.equal(
+        fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
+        1,
+        "zero extra /admin/overview requests across tab switches",
+      );
+
+      subHook.unmount();
+      adminHook.unmount();
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
   });
 
   it("stays silent on /subtitles when mounted directly on /subtitles", async () => {
@@ -1522,6 +1549,20 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
   });
 
   it("synchronizes Layout badges via cache subscription when overview updates elsewhere", async () => {
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const scheduled = [];
+    let nextId = 1;
+    globalThis.setTimeout = (fn, delay) => {
+      const id = nextId++;
+      scheduled.push({ id, fn, delay, cleared: false });
+      return id;
+    };
+    globalThis.clearTimeout = (id) => {
+      const item = scheduled.find((t) => t.id === id);
+      if (item) item.cleared = true;
+    };
+
     let pending = 1;
     globalThis.fetch = async (url, init) => {
       fetchCalls.push({ url, method: init?.method ?? "GET" });
@@ -1540,20 +1581,29 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
       return jsonResponse({ ok: true });
     };
 
-    const adminHook = renderHook(({ enabled }) => layoutMod.useAdminAttentionCount(enabled), {
-      enabled: true,
-    });
-    await flushMicrotasks();
-    assert.equal(adminHook.current, 2);
+    try {
+      const adminHook = renderHook(({ enabled }) => layoutMod.useAdminAttentionCount(enabled), {
+        enabled: true,
+      });
+      for (const t of scheduled.filter((item) => !item.cleared && item.delay === 1_500)) {
+        t.cleared = true;
+        t.fn();
+      }
+      await flushMicrotasks();
+      assert.equal(adminHook.current, 2);
 
-    // Simulate AdminPage approving a request and reloading overview
-    pending = 0;
-    await apiMod.api.approvePulsarrRequest("req-1");
-    await apiMod.api.adminOverview();
-    await flushMicrotasks();
+      // Simulate AdminPage approving a request and reloading overview
+      pending = 0;
+      await apiMod.api.approvePulsarrRequest("req-1");
+      await apiMod.api.adminOverview();
+      await flushMicrotasks();
 
-    assert.equal(adminHook.current, 1, "badge updates immediately via cache subscription");
-    adminHook.unmount();
+      assert.equal(adminHook.current, 1, "badge updates immediately via cache subscription");
+      adminHook.unmount();
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
   });
 
   it("pauses useAdminAttentionCount polling on section === 'admin' without clearing badge and stays synced via cache", async () => {
@@ -1658,6 +1708,10 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
         enabled: true,
       });
 
+      for (const t of scheduled.filter((item) => !item.cleared && item.delay === 1_500)) {
+        t.cleared = true;
+        t.fn();
+      }
       await flushMicrotasks();
       assert.equal(subHook.current, 1);
       assert.equal(adminHook.current, 2);
@@ -1701,6 +1755,20 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
   });
 
   it("pauses useAdminAttentionCount polling on /admin, updates from cache writes, and resumes off /admin", async () => {
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const scheduled = [];
+    let nextId = 1;
+    globalThis.setTimeout = (fn, delay) => {
+      const id = nextId++;
+      scheduled.push({ id, fn, delay, cleared: false });
+      return id;
+    };
+    globalThis.clearTimeout = (id) => {
+      const item = scheduled.find((t) => t.id === id);
+      if (item) item.cleared = true;
+    };
+
     let openEscalations = 2;
     let pendingApprovals = 3;
     globalThis.fetch = async (url, init) => {
@@ -1720,82 +1788,101 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
       return jsonResponse({});
     };
 
-    const adminHook = renderHook(
-      ({ enabled, section }) => layoutMod.useAdminAttentionCount(enabled, section),
-      { enabled: true, section: "admin" },
-    );
-    await flushMicrotasks();
+    try {
+      const adminHook = renderHook(
+        ({ enabled, section }) => layoutMod.useAdminAttentionCount(enabled, section),
+        { enabled: true, section: "admin" },
+      );
+      await flushMicrotasks();
 
-    assert.equal(
-      fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
-      0,
-      "useAdminAttentionCount(true, 'admin') must issue zero /admin/overview fetches",
-    );
-    assert.equal(adminHook.current, 0);
+      assert.equal(
+        fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
+        0,
+        "useAdminAttentionCount(true, 'admin') must issue zero /admin/overview fetches",
+      );
+      assert.equal(adminHook.current, 0);
 
-    // Cache writes (e.g. from AdminPage's overview poller) still update the badge on /admin
-    apiMod.setApiCache("/admin/overview", {
-      open_escalations: 2,
-      unresolved_escalations: 2,
-      pending_approvals: 1,
-      stuck_downloads: 0,
-      active_streams: 0,
-      services: {},
-      disks: [],
-      arr_health: { radarr: [], sonarr: [] },
-    });
-    await flushMicrotasks();
-    assert.equal(
-      adminHook.current,
-      3,
-      "badge must reflect cache writes and not reset to zero on /admin",
-    );
-    assert.equal(
-      fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
-      0,
-      "cache write while on /admin must not trigger a Layout fetch",
-    );
+      // Cache writes (e.g. from AdminPage's overview poller) still update the badge on /admin
+      apiMod.setApiCache("/admin/overview", {
+        open_escalations: 2,
+        unresolved_escalations: 2,
+        pending_approvals: 1,
+        stuck_downloads: 0,
+        active_streams: 0,
+        services: {},
+        disks: [],
+        arr_health: { radarr: [], sonarr: [] },
+      });
+      await flushMicrotasks();
+      assert.equal(
+        adminHook.current,
+        3,
+        "badge must reflect cache writes and not reset to zero on /admin",
+      );
+      assert.equal(
+        fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
+        0,
+        "cache write while on /admin must not trigger a Layout fetch",
+      );
 
-    // Leaving /admin while cache is still fresh (< 4s TTL) reuses cache with zero extra network calls
-    now += 1_000;
-    adminHook.rerender({ enabled: true, section: "requests" });
-    await flushMicrotasks();
-    assert.equal(
-      fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
-      0,
-      "resuming off /admin within 4s cache TTL should reuse fresh cache",
-    );
-    assert.equal(adminHook.current, 3);
+      // Leaving /admin while cache is still fresh (< 4s TTL) reuses cache with zero extra network calls
+      now += 1_000;
+      adminHook.rerender({ enabled: true, section: "requests" });
+      for (const t of scheduled.filter((item) => !item.cleared && item.delay === 1_500)) {
+        t.cleared = true;
+        t.fn();
+      }
+      await flushMicrotasks();
+      assert.equal(
+        fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
+        0,
+        "resuming off /admin within 4s cache TTL should reuse fresh cache",
+      );
+      assert.equal(adminHook.current, 3);
 
-    // Re-entering /admin and leaving after cache TTL expires (> 4s) resumes network polling
-    adminHook.rerender({ enabled: true, section: "admin" });
-    await flushMicrotasks();
-    now += 5_000;
-    openEscalations = 4;
-    pendingApprovals = 2;
-    adminHook.rerender({ enabled: true, section: "requests" });
-    await flushMicrotasks();
+      // Re-entering /admin and leaving after cache TTL expires (> 4s) resumes network polling
+      adminHook.rerender({ enabled: true, section: "admin" });
+      await flushMicrotasks();
+      now += 5_000;
+      openEscalations = 4;
+      pendingApprovals = 2;
+      adminHook.rerender({ enabled: true, section: "requests" });
+      for (const t of scheduled.filter((item) => !item.cleared && item.delay === 1_500)) {
+        t.cleared = true;
+        t.fn();
+      }
+      await flushMicrotasks();
 
-    assert.equal(
-      fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
-      1,
-      "leaving /admin after cache TTL expires must resume /admin/overview polling",
-    );
-    assert.equal(adminHook.current, 6);
+      assert.equal(
+        fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
+        1,
+        "leaving /admin after cache TTL expires must resume /admin/overview polling",
+      );
+      assert.equal(adminHook.current, 6);
 
-    adminHook.unmount();
+      adminHook.unmount();
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
   });
 
   it("uses 180s idle interval when attention count is 0 and 60s active interval when count > 0 off /admin", async () => {
     const scheduledDelays = [];
+    const scheduled = [];
     const origSetTimeout = globalThis.setTimeout;
     const origClearTimeout = globalThis.clearTimeout;
     let nextTimerId = 1;
-    globalThis.setTimeout = (_fn, delay) => {
+    globalThis.setTimeout = (fn, delay) => {
+      const id = nextTimerId++;
       scheduledDelays.push(delay);
-      return nextTimerId++;
+      scheduled.push({ id, fn, delay, cleared: false });
+      return id;
     };
-    globalThis.clearTimeout = () => {};
+    globalThis.clearTimeout = (id) => {
+      const item = scheduled.find((t) => t.id === id);
+      if (item) item.cleared = true;
+    };
 
     let openEscalations = 0;
     globalThis.fetch = async (url, init) => {
@@ -1817,6 +1904,10 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
         ({ enabled, section }) => layoutMod.useAdminAttentionCount(enabled, section),
         { enabled: true, section: "requests" },
       );
+      for (const t of scheduled.filter((item) => !item.cleared && item.delay === 1_500)) {
+        t.cleared = true;
+        t.fn();
+      }
       await flushMicrotasks();
 
       assert.equal(adminHook.current, 0);

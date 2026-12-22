@@ -15,9 +15,73 @@ import { isIOS, isStandalone } from "./platform";
 export type PushState = "unsupported" | "needs-install" | "denied" | "off" | "on";
 
 const OPT_OUT_KEY = "morpice_push_opted_out";
+export const PUSH_SYNC_FINGERPRINT_KEY = "morpice_push_sync_fp";
+export const PUSH_SYNC_REFRESH_MS = 24 * 60 * 60 * 1000;
 const READY_TIMEOUT_MS = 8000;
 
+interface PushSyncFingerprint {
+  userId: number;
+  endpoint: string;
+  publicKey: string;
+  syncedAt: number;
+}
+
+export interface SyncPushOptions {
+  userId?: number | null;
+  force?: boolean;
+}
+
 let inflightSync: Promise<boolean> | null = null;
+
+function readSyncFingerprint(): PushSyncFingerprint | null {
+  try {
+    const raw = localStorage.getItem(PUSH_SYNC_FINGERPRINT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PushSyncFingerprint> | null;
+    if (
+      !parsed ||
+      typeof parsed.userId !== "number" ||
+      typeof parsed.endpoint !== "string" ||
+      typeof parsed.publicKey !== "string" ||
+      typeof parsed.syncedAt !== "number"
+    ) {
+      return null;
+    }
+    return parsed as PushSyncFingerprint;
+  } catch {
+    return null;
+  }
+}
+
+function writeSyncFingerprint(fp: PushSyncFingerprint): void {
+  try {
+    localStorage.setItem(PUSH_SYNC_FINGERPRINT_KEY, JSON.stringify(fp));
+  } catch {
+    /* per-device optimization only */
+  }
+}
+
+export function clearPushSyncFingerprint(): void {
+  try {
+    localStorage.removeItem(PUSH_SYNC_FINGERPRINT_KEY);
+  } catch {
+    /* per-device optimization only */
+  }
+}
+
+function fingerprintMatches(
+  fp: PushSyncFingerprint | null,
+  userId: number,
+  endpoint: string,
+  publicKey: string,
+): boolean {
+  if (!fp) return false;
+  if (fp.userId !== userId || fp.endpoint !== endpoint || fp.publicKey !== publicKey) {
+    return false;
+  }
+  const age = Date.now() - fp.syncedAt;
+  return age >= 0 && age < PUSH_SYNC_REFRESH_MS;
+}
 
 function isOptedOut(): boolean {
   try {
@@ -114,10 +178,26 @@ async function register(subscription: PushSubscription): Promise<void> {
  * and registered in the backend DB. Only runs when Notification permission is
  * already granted and the user has not explicitly opted out.
  */
-async function ensureSubscribed(registration: ServiceWorkerRegistration): Promise<PushSubscription> {
+async function ensureSubscribed(
+  registration: ServiceWorkerRegistration,
+  options?: SyncPushOptions,
+): Promise<PushSubscription> {
   const { public_key } = await api.pushKey();
   let subscription = await registration.pushManager.getSubscription();
-  if (subscription && !keysMatch(subscription.options.applicationServerKey, public_key)) {
+  const hasMatchingKey =
+    subscription != null && keysMatch(subscription.options.applicationServerKey, public_key);
+
+  if (
+    !options?.force &&
+    subscription &&
+    hasMatchingKey &&
+    typeof options?.userId === "number" &&
+    fingerprintMatches(readSyncFingerprint(), options.userId, subscription.endpoint, public_key)
+  ) {
+    return subscription;
+  }
+
+  if (subscription && !hasMatchingKey) {
     await subscription.unsubscribe().catch(() => undefined);
     subscription = null;
   }
@@ -126,6 +206,16 @@ async function ensureSubscribed(registration: ServiceWorkerRegistration): Promis
     applicationServerKey: keyBytes(public_key),
   });
   await register(subscription);
+  if (typeof options?.userId === "number") {
+    writeSyncFingerprint({
+      userId: options.userId,
+      endpoint: subscription.endpoint,
+      publicKey: public_key,
+      syncedAt: Date.now(),
+    });
+  } else {
+    clearPushSyncFingerprint();
+  }
   return subscription;
 }
 
@@ -157,7 +247,7 @@ export async function getPushState(options?: { heal?: boolean }): Promise<PushSt
  * iOS only shows the permission prompt inside a user gesture, so the prompt
  * is the very first thing awaited.
  */
-export async function enablePush(): Promise<PushState> {
+export async function enablePush(userId?: number | null): Promise<PushState> {
   if (isIOS() && !isStandalone()) return "needs-install";
   if (!supported()) return "unsupported";
   const permission = await Notification.requestPermission();
@@ -165,14 +255,16 @@ export async function enablePush(): Promise<PushState> {
   if (permission !== "granted") return "off";
 
   setOptedOut(false);
+  clearPushSyncFingerprint();
   const registration = await readyRegistration();
   if (!registration) throw new Error("service worker not ready");
-  await ensureSubscribed(registration);
+  await ensureSubscribed(registration, { userId, force: true });
   return "on";
 }
 
 export async function disablePush(): Promise<PushState> {
   setOptedOut(true);
+  clearPushSyncFingerprint();
   const subscription = await currentSubscription().catch(() => null);
   if (subscription) {
     await api.pushUnsubscribe(subscription.endpoint).catch(() => undefined);
@@ -186,24 +278,32 @@ export async function disablePush(): Promise<PushState> {
  * sign-in, SW updates, or returning to the app. Cheap, deduplicated, and keeps
  * both Android and iOS devices subscribed without resetting the toggle.
  */
-export async function syncPush(): Promise<boolean> {
+export async function syncPush(options?: SyncPushOptions): Promise<boolean> {
   if (isIOS() && !isStandalone()) return false;
   if (!supported() || Notification.permission !== "granted" || isOptedOut()) return false;
-  if (inflightSync) return inflightSync;
+  if (options?.force) {
+    clearPushSyncFingerprint();
+  } else if (inflightSync) {
+    return inflightSync;
+  }
 
-  inflightSync = (async () => {
+  let run: Promise<boolean> | null = null;
+  run = (async () => {
     try {
       const registration = await readyRegistration();
       if (!registration) return false;
-      await ensureSubscribed(registration);
+      await ensureSubscribed(registration, options);
       return true;
     } catch {
       /* next launch or resume tries again */
       return false;
     } finally {
-      inflightSync = null;
+      if (inflightSync === run) {
+        inflightSync = null;
+      }
     }
   })();
 
-  return inflightSync;
+  inflightSync = run;
+  return run;
 }

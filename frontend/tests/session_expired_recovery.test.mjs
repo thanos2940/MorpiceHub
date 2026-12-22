@@ -238,6 +238,20 @@ describe("Session-expired recovery & badge polling pause", () => {
   });
 
   it("pauses useUnseenSubtitles and useAdminAttentionCount polling when paused (sessionExpired) and resumes on recovery", async () => {
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const scheduled = [];
+    let nextId = 1;
+    globalThis.setTimeout = (fn, delay) => {
+      const id = nextId++;
+      scheduled.push({ id, fn, delay, cleared: false });
+      return id;
+    };
+    globalThis.clearTimeout = (id) => {
+      const item = scheduled.find((t) => t.id === id);
+      if (item) item.cleared = true;
+    };
+
     globalThis.fetch = async (url, init) => {
       fetchCalls.push({ url, method: init?.method ?? "GET" });
       if (url.endsWith("/subtitles/unseen")) {
@@ -258,32 +272,41 @@ describe("Session-expired recovery & badge polling pause", () => {
       return jsonResponse({});
     };
 
-    // Mounted with paused = true: zero background badge requests should fire.
-    const subHook = renderHook(
-      ({ signedIn, section, paused }) => layoutMod.useUnseenSubtitles(signedIn, section, paused),
-      { signedIn: true, section: "", paused: true },
-    );
-    const adminHook = renderHook(
-      ({ enabled, section, paused }) => layoutMod.useAdminAttentionCount(enabled, section, paused),
-      { enabled: true, section: "", paused: true },
-    );
-    await flushMicrotasks();
+    try {
+      // Mounted with paused = true: zero background badge requests should fire.
+      const subHook = renderHook(
+        ({ signedIn, section, paused }) => layoutMod.useUnseenSubtitles(signedIn, section, paused),
+        { signedIn: true, section: "", paused: true },
+      );
+      const adminHook = renderHook(
+        ({ enabled, section, paused }) => layoutMod.useAdminAttentionCount(enabled, section, paused),
+        { enabled: true, section: "", paused: true },
+      );
+      await flushMicrotasks();
 
-    assert.equal(fetchCalls.filter((c) => c.url.endsWith("/subtitles/unseen")).length, 0);
-    assert.equal(fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length, 0);
+      assert.equal(fetchCalls.filter((c) => c.url.endsWith("/subtitles/unseen")).length, 0);
+      assert.equal(fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length, 0);
 
-    // Flipping paused to false (session restored) resumes polling immediately.
-    subHook.rerender({ signedIn: true, section: "", paused: false });
-    adminHook.rerender({ enabled: true, section: "", paused: false });
-    await flushMicrotasks();
+      // Flipping paused to false (session restored) schedules polling via initialDelayMs.
+      subHook.rerender({ signedIn: true, section: "", paused: false });
+      adminHook.rerender({ enabled: true, section: "", paused: false });
+      for (const t of scheduled.filter((item) => !item.cleared && item.delay === 1_500)) {
+        t.cleared = true;
+        t.fn();
+      }
+      await flushMicrotasks();
 
-    assert.equal(fetchCalls.filter((c) => c.url.endsWith("/subtitles/unseen")).length, 1);
-    assert.equal(fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length, 1);
-    assert.equal(subHook.current, 2);
-    assert.equal(adminHook.current, 2);
+      assert.equal(fetchCalls.filter((c) => c.url.endsWith("/subtitles/unseen")).length, 1);
+      assert.equal(fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length, 1);
+      assert.equal(subHook.current, 2);
+      assert.equal(adminHook.current, 2);
 
-    subHook.unmount();
-    adminHook.unmount();
+      subHook.unmount();
+      adminHook.unmount();
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
   });
 
   it("auth.tsx preserves user on mid-session 401, clears signed-in hint, and clears sessionExpired on refresh or signOut", () => {
