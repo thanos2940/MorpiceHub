@@ -413,16 +413,16 @@
     @apply bg-accent/[0.14] text-accent-text hover:bg-accent/[0.2] active:bg-accent/[0.26];
   }
   .btn-gray {
-    @apply bg-fill-2 text-label hover:bg-fill-3;
+    @apply bg-fill-2 text-label hover:bg-fill-3 active:bg-[rgb(255_246_236/0.2)];
   }
   .btn-plain {
     @apply min-h-[44px] px-2 text-accent-text hover:opacity-80 active:bg-fill-2;
   }
   .btn-destructive {
-    @apply bg-danger/[0.16] text-danger-text hover:bg-danger/[0.22];
+    @apply bg-danger/[0.16] text-danger-text hover:bg-danger/[0.22] active:bg-danger/[0.28];
   }
   .btn-destructive-tinted {
-    @apply bg-danger/[0.12] text-danger-text hover:bg-danger/[0.18];
+    @apply bg-danger/[0.12] text-danger-text hover:bg-danger/[0.18] active:bg-danger/[0.24];
   }
 
   /* --- Surfaces ---------------------------------------------------------- */

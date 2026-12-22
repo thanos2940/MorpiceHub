@@ -222,7 +222,7 @@ export default function IntegrationsTab({
           type="button"
           disabled={forceRefreshingIntegrations}
           onClick={() => void handleForceRefreshIntegrations()}
-          className="btn btn-sm btn-gray inline-flex min-h-[40px] items-center gap-2"
+          className="btn btn-sm btn-gray inline-flex items-center gap-2"
         >
           <RefreshIcon
             className={`h-4 w-4 ${forceRefreshingIntegrations ? "animate-spin text-accent-text" : ""}`}
@@ -361,7 +361,7 @@ export default function IntegrationsTab({
                           type="button"
                           disabled={isResetting || isTesting || isToggling}
                           onClick={() => void handleResetBreaker(name)}
-                          className="btn btn-sm btn-tinted inline-flex min-h-[38px] items-center gap-1.5"
+                          className="btn btn-sm btn-tinted inline-flex items-center gap-1.5"
                         >
                           {isResetting ? (
                             <Spinner className="h-3.5 w-3.5" />
@@ -385,7 +385,7 @@ export default function IntegrationsTab({
                           isResetting
                         }
                         onClick={() => void handleTestIntegration(name)}
-                        className="btn btn-sm btn-gray inline-flex min-h-[38px] items-center gap-1.5"
+                        className="btn btn-sm btn-gray inline-flex items-center gap-1.5"
                       >
                         {isTesting ? (
                           <Spinner className="h-3.5 w-3.5" />

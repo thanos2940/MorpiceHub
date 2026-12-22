@@ -154,7 +154,7 @@ export default function DownloadsTab({
               })()}
 
               {hasDownloadActions && (
-                <div className="mt-3 flex flex-col gap-2 border-t border-sep pt-3 sm:flex-row sm:flex-wrap">
+                <div className="mt-3 flex flex-col gap-3 border-t border-sep pt-3 sm:flex-row sm:flex-wrap">
                   {canBlocklistDownload(item) && (
                     <button
                       type="button"
@@ -171,7 +171,7 @@ export default function DownloadsTab({
                         });
                       }}
                       aria-label={`${t("admin.ops.blocklistAndResearch")} — ${cleanTitle}`}
-                      className="btn btn-sm btn-destructive w-full justify-center gap-1.5 sm:w-auto"
+                      className="btn btn-destructive w-full justify-center gap-1.5 sm:w-auto"
                     >
                       {blocklisting && <Spinner className="h-3.5 w-3.5" />}
                       <span>{t("admin.ops.blocklistAndResearch")}</span>
@@ -183,7 +183,7 @@ export default function DownloadsTab({
                       disabled={itemBusy}
                       onClick={() => void handleDownloadAction(item, "resume_torrent")}
                       aria-label={`${t("admin.ops.resumeTorrent")} — ${cleanTitle}`}
-                      className="btn btn-sm btn-tinted w-full justify-center gap-1.5 sm:w-auto"
+                      className="btn btn-tinted w-full justify-center gap-1.5 sm:w-auto"
                     >
                       {resuming && <Spinner className="h-3.5 w-3.5" />}
                       <span>{t("admin.ops.resumeTorrent")}</span>

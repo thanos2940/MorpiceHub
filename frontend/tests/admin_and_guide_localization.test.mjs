@@ -369,5 +369,5 @@ test("Admin.tsx wires shared download helpers and guards empty download action f
   assert.match(displaySrc, /isIdleDownloadState/);
   assert.match(displaySrc, /localizeDownloadState/);
   assert.match(downloadsSrc, /const hasDownloadActions =\s*canBlocklistDownload\(item\) \|\| canResumeDownload\(item\);/);
-  assert.match(downloadsSrc, /\{hasDownloadActions && \(\s*<div className="mt-3 flex flex-col gap-2 border-t border-sep pt-3 sm:flex-row sm:flex-wrap">/);
+  assert.match(downloadsSrc, /\{hasDownloadActions && \(\s*<div className="mt-3 flex flex-col gap-3 border-t border-sep pt-3 sm:flex-row sm:flex-wrap">/);
 });

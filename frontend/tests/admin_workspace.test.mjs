@@ -161,7 +161,7 @@ test("Admin.tsx renders grouped SidebarSlot navigation, compact mobile picker, a
   const downloadsTab = readSrc("pages/admin/DownloadsTab.tsx");
   assert.match(
     downloadsTab,
-    /flex flex-col gap-2 border-t border-sep pt-3 sm:flex-row sm:flex-wrap/,
+    /flex flex-col gap-3 border-t border-sep pt-3 sm:flex-row sm:flex-wrap/,
     "Downloads remediation action container must stack full-width on narrow mobile viewports",
   );
   assert.doesNotMatch(

@@ -246,7 +246,7 @@ const UserInviteForm = memo(function UserInviteForm({
                   type="button"
                   disabled={retryingLibraries}
                   onClick={onRetryLibraries}
-                  className="hit-44 inline-flex shrink-0 items-center justify-center rounded-[8px] border border-warning/45 px-2.5 py-1 text-caption font-medium text-warning transition-colors hover:bg-warning/15 disabled:pointer-events-none disabled:opacity-50"
+                  className="hit-44 inline-flex shrink-0 items-center justify-center rounded-[8px] border border-warning/45 px-2.5 py-1 text-caption font-medium text-warning transition-colors hover:bg-warning/15 active:bg-warning/25 disabled:pointer-events-none disabled:opacity-50"
                 >
                   {retryingLibraries ? <Spinner className="h-3.5 w-3.5" /> : t("common.retry")}
                 </button>
@@ -332,7 +332,7 @@ const UserInviteForm = memo(function UserInviteForm({
           </div>
         )}
 
-        <div className="flex flex-wrap items-center gap-2 pt-1">
+        <div className="flex flex-wrap items-center gap-3 pt-1">
           <button
             type="submit"
             disabled={inviting || !inviteIdentifier.trim()}

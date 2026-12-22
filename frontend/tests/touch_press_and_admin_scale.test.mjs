@@ -1,0 +1,160 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const frontendDir = path.resolve(__dirname, "..");
+
+function readSrc(relPath) {
+  return fs.readFileSync(path.join(frontendDir, "src", relPath), "utf8");
+}
+
+test("tailwind.config.js preserves hoverOnlyWhenSupported: true", () => {
+  const cfg = fs.readFileSync(path.join(frontendDir, "tailwind.config.js"), "utf8");
+  assert.match(cfg, /hoverOnlyWhenSupported:\s*true/);
+});
+
+test("index.css defines explicit active: background states on .btn-gray, .btn-destructive, and .btn-destructive-tinted", () => {
+  const css = readSrc("index.css");
+  assert.match(
+    css,
+    /\.btn-gray\s*\{[^}]*hover:bg-fill-3[^}]*active:bg-/,
+    ".btn-gray must define an explicit active: background state",
+  );
+  assert.match(
+    css,
+    /\.btn-destructive\s*\{[^}]*hover:bg-danger\/\[0\.22\][^}]*active:bg-danger\/\[0\.28\]/,
+    ".btn-destructive must define active:bg-danger/[0.28]",
+  );
+  assert.match(
+    css,
+    /\.btn-destructive-tinted\s*\{[^}]*hover:bg-danger\/\[0\.18\][^}]*active:bg-danger\/\[0\.24\]/,
+    ".btn-destructive-tinted must define active:bg-danger/[0.24]",
+  );
+});
+
+test("MobileRequestsAlertStrip and MobileChatNoticeSlot disclosure buttons use .row-press", () => {
+  const requestsSrc = readSrc("pages/Requests.tsx");
+  const alertStripStart = requestsSrc.indexOf("export function MobileRequestsAlertStrip");
+  assert.ok(alertStripStart !== -1, "Expected MobileRequestsAlertStrip in Requests.tsx");
+  const alertStripSrc = requestsSrc.slice(alertStripStart);
+  const disclosureMatches = alertStripSrc.match(/aria-expanded=\{expanded\}[\s\S]{0,220}className="row-press /g) ?? [];
+  assert.equal(
+    disclosureMatches.length,
+    2,
+    "Both MobileRequestsAlertStrip disclosure buttons must apply .row-press",
+  );
+
+  const noticeSrc = readSrc("components/MobileChatNoticeSlot.tsx");
+  assert.match(
+    noticeSrc,
+    /aria-expanded=\{active === "checkup"\}[\s\S]{0,300}className="row-press /,
+    "MobileChatNoticeSlot switcher button must apply .row-press",
+  );
+});
+
+test("Chat.tsx Copy button uses .btn .btn-sm with active: background and text feedback, and image controls define active: states", () => {
+  const chatSrc = readSrc("pages/Chat.tsx");
+
+  assert.match(
+    chatSrc,
+    /aria-label=\{t\("chat\.copyMessage"[\s\S]{0,160}className="btn btn-sm [^"]*active:bg-fill-3[^"]*active:text-label"/,
+    "Assistant reply Copy button must include .btn, .btn-sm, and active: background + text classes",
+  );
+
+  const previewStart = chatSrc.indexOf("function ImageAttachmentPreview");
+  assert.ok(previewStart !== -1, "Expected ImageAttachmentPreview in Chat.tsx");
+  const previewSrc = chatSrc.slice(previewStart, previewStart + 2500);
+  assert.match(
+    previewSrc,
+    /onClick=\{onDismissError\}[\s\S]{0,220}active:bg-danger\/\[0\.22\]/,
+    "ImageAttachmentPreview error dismiss button must define active:bg-danger/[0.22]",
+  );
+  assert.match(
+    previewSrc,
+    /onClick=\{onRemove\}[\s\S]{0,400}active:bg-fill-3 active:text-label/,
+    "ImageAttachmentPreview remove button must define active:bg-fill-3 active:text-label",
+  );
+});
+
+test("ChatHistorySheet mobile delete button and Admin warning banner buttons define active: press feedback", () => {
+  const historySheetSrc = readSrc("components/ChatHistorySheet.tsx");
+  assert.match(
+    historySheetSrc,
+    /onClick=\{\(\) => onRemoveConversation\(conversation\.id\)\}[\s\S]{0,220}active:bg-danger\/\[0\.14\] active:text-danger-text/,
+    "ChatHistorySheet delete button must define active: background and text feedback",
+  );
+
+  const adminSrc = readSrc("pages/Admin.tsx");
+  assert.match(
+    adminSrc,
+    /onClick=\{\(\) => selectTab\("integrations"\)\}[\s\S]{0,220}active:bg-warning\/30/,
+    "Admin degraded banner button must define active:bg-warning/30",
+  );
+
+  const usersTabSrc = readSrc("pages/admin/UsersTab.tsx");
+  assert.match(
+    usersTabSrc,
+    /onClick=\{onRetryLibraries\}[\s\S]{0,260}active:bg-warning\/25/,
+    "UsersTab retry libraries warning button must define active:bg-warning/25",
+  );
+});
+
+test("Admin Downloads stacked mobile actions use 44px .btn pills with gap-3 separation and zero btn-sm overlap", () => {
+  const downloadsSrc = readSrc("pages/admin/DownloadsTab.tsx");
+  const actionsStart = downloadsSrc.indexOf("{hasDownloadActions && (");
+  assert.ok(actionsStart !== -1, "Expected hasDownloadActions block in DownloadsTab.tsx");
+  const actionsBlock = downloadsSrc.slice(actionsStart);
+
+  assert.match(
+    actionsBlock,
+    /flex flex-col gap-3 border-t border-sep pt-3 sm:flex-row sm:flex-wrap/,
+    "DownloadsTab action container must use gap-3",
+  );
+  assert.doesNotMatch(
+    actionsBlock,
+    /\bbtn-sm\b/,
+    "DownloadsTab stacked actions must use 44px .btn instead of .btn-sm",
+  );
+  assert.match(
+    actionsBlock,
+    /className="btn btn-destructive w-full justify-center gap-1\.5 sm:w-auto"/,
+    "Blocklist & Re-search must use 44px .btn .btn-destructive",
+  );
+  assert.match(
+    actionsBlock,
+    /className="btn btn-tinted w-full justify-center gap-1\.5 sm:w-auto"/,
+    "Resume torrent must use 44px .btn .btn-tinted",
+  );
+});
+
+test("Admin tabs avoid ad-hoc 38px/40px heights and use gap-3 on wrapped .btn-sm action groups", () => {
+  const integrationsSrc = readSrc("pages/admin/IntegrationsTab.tsx");
+  assert.doesNotMatch(integrationsSrc, /min-h-\[38px\]/, "IntegrationsTab must not use min-h-[38px]");
+  assert.doesNotMatch(integrationsSrc, /min-h-\[40px\]/, "IntegrationsTab must not use min-h-[40px]");
+
+  const adminSrc = readSrc("pages/Admin.tsx");
+  assert.doesNotMatch(adminSrc, /min-h-\[38px\]/, "Admin.tsx must not use min-h-[38px]");
+  assert.doesNotMatch(adminSrc, /min-h-\[40px\]/, "Admin.tsx must not use min-h-[40px]");
+  assert.match(
+    adminSrc,
+    /<div className="flex flex-wrap gap-3">\s*<button[\s\S]{0,200}handleStatusSubmit\("resolved"\)/,
+    "Escalations wrapped .btn-sm action group must use gap-3",
+  );
+
+  const approvalsSrc = readSrc("pages/admin/ApprovalsTab.tsx");
+  assert.match(
+    approvalsSrc,
+    /<div className="flex flex-wrap gap-3">\s*<button[\s\S]{0,200}onApprove\(item, note\)/,
+    "Approvals wrapped .btn-sm action group must use gap-3",
+  );
+
+  const usersSrc = readSrc("pages/admin/UsersTab.tsx");
+  assert.match(
+    usersSrc,
+    /<div className="flex flex-wrap items-center gap-3 pt-1">\s*<button[\s\S]{0,200}type="submit"/,
+    "UserInviteForm wrapped .btn-sm action group must use gap-3",
+  );
+});
