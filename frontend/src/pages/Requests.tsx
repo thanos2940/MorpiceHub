@@ -19,6 +19,7 @@ import { useUndoableDelete } from "../hooks/useUndoableDelete";
 import { useAppConfig } from "../appConfig";
 import { formatShortDate } from "../utils/dateFormat";
 import { getActiveDownloadSpeed, humanEtaLabel, isIdleDownloadSpeed } from "../utils/media";
+import { UNDO_DELETE_DURATION_MS } from "../utils/undo";
 
 import {
   api,
@@ -1793,7 +1794,7 @@ export default function RequestsPage() {
     setToastPaused: setWatchlistToastPaused,
     hasPending: hasPendingWatchlistDelete,
   } = useUndoableDelete<string, { ratingKey: string; title: string }>({
-    durationMs: 5000,
+    durationMs: UNDO_DELETE_DURATION_MS,
     commit: commitWatchlistRemove,
     onCommitError: handleWatchlistCommitError,
     onFlush: handleWatchlistFlush,
@@ -1826,7 +1827,7 @@ export default function RequestsPage() {
         type: "info",
         title: t("requests.watchlistRemovedTitle"),
         message: t("requests.watchlistRemovedToast", { title: item.title }),
-        durationMs: 10000,
+        durationMs: UNDO_DELETE_DURATION_MS,
         undoLabel: t("common.undo"),
         onUndo: () => undoWatchlistRemove(ratingKey),
       });

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { UNDO_DELETE_DURATION_MS } from "../utils/undo";
+
 export interface PendingUndoableDelete<TKey extends string | number, TPayload> {
   key: TKey;
   payload: TPayload;
@@ -39,7 +41,7 @@ export interface UseUndoableDeleteResult<TKey extends string | number, TPayload>
   hasPending: () => boolean;
 }
 
-const DEFAULT_DURATION_MS = 5000;
+const DEFAULT_DURATION_MS = UNDO_DELETE_DURATION_MS;
 
 /**
  * Shared undoable-delete state machine decoupled from Toast visibility.
