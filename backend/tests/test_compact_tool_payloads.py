@@ -809,3 +809,206 @@ async def test_admin_get_server_health_omits_unconfigured_null_error_code_and_he
     # Widget retains complete raw services including unconfigured service and healthy breakers
     assert result["_widgets"][0]["services"] == raw_services
 
+
+async def test_check_media_compacts_downloads_caps_non_stuck_and_preserves_widget(
+    monkeypatch, db: Session, viewer: User
+):
+    from app.integrations.arr import sonarr
+    from app.integrations.plex import plex
+
+    ctx = ToolContext(user=viewer, session=db)
+    monkeypatch.setattr(plex, "base_url", "")
+    monkeypatch.setattr(plex, "token", "")
+    monkeypatch.setattr(radarr, "base_url", "")
+    monkeypatch.setattr(radarr, "api_key", "")
+    monkeypatch.setattr(pulsarr, "base_url", "")
+    monkeypatch.setattr(pulsarr, "api_key", "")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "sk")
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb.test:8080")
+    monkeypatch.setattr(qbittorrent, "username", "admin")
+    monkeypatch.setattr(qbittorrent, "password", "pass")
+
+    async def fake_can_see(*_args, **_kwargs):
+        return True
+
+    monkeypatch.setattr("app.integrations.downloads.user_can_see_media_download", fake_can_see)
+
+    # 1. Show with 8 healthy + 2 stuck queue entries (10 total)
+    healthy_entries = [
+        {
+            "season": 1,
+            "episode": i + 1,
+            "episode_title": f"Episode {i + 1}",
+            "status": "downloading",
+            "progress_percent": 10.0 + i,
+            "time_left": None,
+            "error": None,
+            "stuck": False,
+            "stuck_reason": None,
+            "stuck_explanation": None,
+            "needs_owner": False,
+            "_download_id": f"hash-healthy-{i}",
+        }
+        for i in range(8)
+    ]
+    stuck_entries = [
+        {
+            "season": 1,
+            "episode": 9,
+            "episode_title": "Episode 9",
+            "status": "downloading",
+            "progress_percent": 99.0,
+            "time_left": None,
+            "error": "Import failed",
+            "stuck": True,
+            "stuck_reason": "import_failed",
+            "stuck_explanation": "The finished file could not be imported automatically.",
+            "needs_owner": True,
+            "_download_id": "hash-stuck-1",
+        },
+        {
+            "season": 1,
+            "episode": 10,
+            "episode_title": "Episode 10",
+            "status": "downloading",
+            "progress_percent": 50.0,
+            "time_left": None,
+            "error": None,
+            "stuck": True,
+            "stuck_reason": "slow_or_stalled",
+            "stuck_explanation": "Waiting for peers.",
+            "needs_owner": False,
+            "_download_id": "hash-stuck-2",
+        },
+    ]
+
+    async def fake_sonarr_describe(_title, season=None):
+        return {
+            "media_type": "show",
+            "title": "Severance",
+            "year": 2022,
+            "available": False,
+            "in_library": True,
+            "episode_count": 10,
+            "episode_file_count": 0,
+            "seasons": [{"season": 1, "episode_file_count": 0, "episode_count": 10}],
+            "downloads": [dict(e) for e in healthy_entries + stuck_entries],
+        }
+
+    async def fake_enrichment(_entries, **_kwargs):
+        return {}
+
+    monkeypatch.setattr(sonarr, "describe", fake_sonarr_describe)
+    monkeypatch.setattr("app.integrations.downloads.fetch_targeted_download_enrichment", fake_enrichment)
+
+    result = await handlers.check_media(ctx, title="Severance", media_type="show")
+    assert result["found"] is True
+    assert result["downloading_count"] == 10
+    assert len(result["downloading"]) == 7  # 5 non-stuck + 2 stuck
+
+    healthy_out = [d for d in result["downloading"] if not d.get("stuck")]
+    stuck_out = [d for d in result["downloading"] if d.get("stuck")]
+    assert len(healthy_out) == 5
+    assert len(stuck_out) == 2
+
+    for item in healthy_out:
+        assert all(v is not None for v in item.values())
+        assert "stuck" not in item
+        assert "needs_owner" not in item
+        assert "stuck_reason" not in item
+        assert "stuck_explanation" not in item
+        assert "error" not in item
+        assert "time_left" not in item
+        assert "_download_id" not in item
+
+    assert stuck_out[0]["stuck"] is True
+    assert stuck_out[0]["needs_owner"] is True
+    assert stuck_out[0]["stuck_reason"] == "import_failed"
+    assert stuck_out[0]["stuck_explanation"]
+    assert "time_left" not in stuck_out[0]
+    assert stuck_out[1]["stuck"] is True
+    assert stuck_out[1]["needs_owner"] is False
+    assert "error" not in stuck_out[1]
+
+    # dl_widget picked the primary stuck+needs_owner item and kept full widget schema
+    dl_widget = result["_widgets"][0]["downloading"]
+    assert dl_widget["stuck"] is True
+    assert dl_widget["needs_owner"] is True
+    assert dl_widget["stuck_reason"] == "import_failed"
+    assert dl_widget["progress_percent"] == 99.0
+
+    # 2. All-healthy list of 10 where item #7 has live speed: dl_widget must still pick item #7
+    ten_healthy = [
+        {
+            "season": 1,
+            "episode": i + 1,
+            "status": "downloading",
+            "progress_percent": 5.0 * (i + 1),
+            "time_left": None,
+            "error": None,
+            "stuck": False,
+            "stuck_reason": None,
+            "stuck_explanation": None,
+            "needs_owner": False,
+        }
+        for i in range(10)
+    ]
+
+    async def fake_sonarr_describe_healthy(_title, season=None):
+        return {
+            "media_type": "show",
+            "title": "Severance",
+            "year": 2022,
+            "available": False,
+            "in_library": True,
+            "downloads": [dict(e) for e in ten_healthy],
+        }
+
+    async def fake_enrichment_idx7(_entries, **_kwargs):
+        return {
+            7: {
+                "name": "Severance.S01E08.mkv",
+                "title": "Severance",
+                "download_speed_human": "12.5 MB/s",
+                "eta_human": "4m",
+                "stuck": False,
+            }
+        }
+
+    monkeypatch.setattr(sonarr, "describe", fake_sonarr_describe_healthy)
+    monkeypatch.setattr("app.integrations.downloads.fetch_targeted_download_enrichment", fake_enrichment_idx7)
+
+    healthy_res = await handlers.check_media(ctx, title="Severance", media_type="show")
+    assert healthy_res["downloading_count"] == 10
+    assert len(healthy_res["downloading"]) == 5
+    # Widget saw item #7 before the 5-item cap was applied
+    assert healthy_res["_widgets"][0]["downloading"]["speed"] == "12.5 MB/s"
+    assert healthy_res["_widgets"][0]["downloading"]["eta"] == "4m"
+    assert healthy_res["_widgets"][0]["downloading"]["progress_percent"] == 40.0
+    assert healthy_res["_widgets"][0]["downloading"]["stuck"] is False
+    assert healthy_res["_widgets"][0]["downloading"]["needs_owner"] is False
+
+    # 3. Non-truncated list (<= 5 healthy items) omits downloading_count
+    async def fake_sonarr_describe_small(_title, season=None):
+        return {
+            "media_type": "show",
+            "title": "Severance",
+            "year": 2022,
+            "available": False,
+            "in_library": True,
+            "downloads": [dict(e) for e in ten_healthy[:4]],
+        }
+
+    monkeypatch.setattr(sonarr, "describe", fake_sonarr_describe_small)
+    monkeypatch.setattr("app.integrations.downloads.fetch_targeted_download_enrichment", fake_enrichment)
+
+    small_res = await handlers.check_media(ctx, title="Severance", media_type="show")
+    assert len(small_res["downloading"]) == 4
+    assert "downloading_count" not in small_res
+    for item in small_res["downloading"]:
+        assert "stuck" not in item
+        assert "needs_owner" not in item
+        assert all(v is not None for v in item.values())
+
+

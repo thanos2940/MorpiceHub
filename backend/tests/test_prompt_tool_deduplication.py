@@ -877,3 +877,156 @@ async def test_bilingual_check_subtitles_trimmed_state_notes(monkeypatch, db: Se
     assert overview_res["found"] is True
     assert "overview" in overview_res["note"].lower()
     assert len(overview_res["note"]) <= 80
+
+
+# ---------------------------------------------------------------------------
+# 6. google_search & get_whats_new_and_upcoming gating regression tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("locale", ["el", "en"])
+def test_google_search_prompt_omitted_when_disabled_or_incompatible(monkeypatch, locale: str):
+    from app.agent.gemini import GeminiClient
+
+    _configure_all_integrations(monkeypatch)
+    u1 = User(username="nikos", role=Role.USER, locale=locale, can_request=True)
+    u2 = User(username="maria", role=Role.USER, locale=locale, can_request=True)
+
+    monkeypatch.setattr(settings, "gemini_enable_google_search", True)
+    prompt_on = build_system_instruction(u1)
+    assert "## Movie Recommendations & Web Search (`google_search`)" in prompt_on
+    assert "Use `google_search` ONLY for live external facts" in prompt_on
+
+    # Explicitly disabled via kwarg saves exactly 212 chars
+    prompt_kwarg_off = build_system_instruction(u1, google_search_enabled=False)
+    assert "## Movie Recommendations\n" in prompt_kwarg_off
+    assert "google_search" not in prompt_kwarg_off
+    assert len(prompt_on) - len(prompt_kwarg_off) == 212
+
+    # Disabled via setting defaults build_system_instruction & build_shared_prompt_prefix to off
+    monkeypatch.setattr(settings, "gemini_enable_google_search", False)
+    prompt_setting_off_u1 = build_system_instruction(u1)
+    prompt_setting_off_u2 = build_system_instruction(u2)
+    expected_prefix = build_shared_prompt_prefix(locale, tool_names(u1))
+    assert prompt_setting_off_u1 == prompt_kwarg_off
+    assert prompt_setting_off_u1.startswith(expected_prefix)
+    assert prompt_setting_off_u2.startswith(expected_prefix)
+    assert "google_search" not in expected_prefix
+
+    # GeminiClient.is_google_search_enabled reflects setting and per-model incompat cache
+    client = GeminiClient(google_search_incompat_ttl=60.0)
+    client.api_key = "test-key"
+    client.models = ["gemini-primary", "gemini-fallback"]
+    assert client.is_google_search_enabled("gemini-primary") is False
+
+    monkeypatch.setattr(settings, "gemini_enable_google_search", True)
+    assert client.is_google_search_enabled() is True
+    assert client.is_google_search_enabled("gemini-primary") is True
+    assert client.is_google_search_enabled("gemini-fallback") is True
+
+    client._mark_google_search_incompatible("gemini-primary")
+    assert client.is_google_search_enabled() is False
+    assert client.is_google_search_enabled("gemini-primary") is False
+    assert client.is_google_search_enabled("gemini-fallback") is True
+
+
+@pytest.mark.asyncio
+async def test_run_turn_passes_active_model_google_search_availability(
+    monkeypatch, db: Session, viewer: User
+):
+    from app.agent import loop as loop_mod
+    from app.agent.gemini import Event, GeminiClient, InteractionResult
+    from app.models import Conversation
+
+    _configure_all_integrations(monkeypatch)
+    monkeypatch.setattr(settings, "gemini_enable_google_search", True)
+
+    fake_gemini = GeminiClient(google_search_incompat_ttl=60.0)
+    fake_gemini.api_key = "test-key"
+    fake_gemini.models = ["gemini-primary", "gemini-fallback"]
+    fake_gemini._mark_google_search_incompatible("gemini-primary")
+
+    captured_instructions: list[str | None] = []
+
+    async def fake_stream(
+        *,
+        user_input,
+        system_instruction=None,
+        tools=None,
+        previous_interaction_id=None,
+        previous_interaction_model=None,
+        thinking_level=None,
+        fallback_input_builder=None,
+    ):
+        captured_instructions.append(system_instruction)
+        yield Event(kind="text", text="Hello!")
+        yield Event(
+            kind="complete",
+            result=InteractionResult(
+                interaction_id="int-1",
+                status="completed",
+                text="Hello!",
+                model=previous_interaction_model or "gemini-primary",
+            ),
+        )
+
+    monkeypatch.setattr(fake_gemini, "stream", fake_stream)
+    monkeypatch.setattr(loop_mod, "gemini", fake_gemini)
+
+    ctx = ToolContext(user=viewer, session=db)
+
+    # New conversation defaults to gemini.models[0] ("gemini-primary", cached incompatible)
+    conv_primary = Conversation(user_id=viewer.id or 0)
+    events = [ev async for ev in loop_mod.run_turn(ctx, conv_primary, "Hi", persist_user_message=False)]
+    assert any(ev.get("type") == "done" for ev in events)
+    assert captured_instructions[-1] is not None
+    assert "google_search" not in captured_instructions[-1]
+
+    # Existing conversation pinned to "gemini-fallback" (still compatible) includes google_search
+    conv_fallback = Conversation(user_id=viewer.id or 0, gemini_interaction_model="gemini-fallback")
+    events2 = [ev async for ev in loop_mod.run_turn(ctx, conv_fallback, "Hi again", persist_user_message=False)]
+    assert any(ev.get("type") == "done" for ev in events2)
+    assert captured_instructions[-1] is not None
+    assert "google_search" in captured_instructions[-1]
+
+
+def test_get_whats_new_and_upcoming_gating_and_tracks_fallback(monkeypatch):
+    u1 = User(username="nikos", role=Role.USER, locale="en", can_request=True)
+    u2 = User(username="maria", role=Role.USER, locale="en", can_request=True)
+
+    # All three (Plex, Radarr, Sonarr) unconfigured -> tool and prompt section omitted
+    _unconfigure_optional_integrations(monkeypatch)
+    assert "get_whats_new_and_upcoming" not in tool_names(u1)
+    p1 = build_system_instruction(u1)
+    p2 = build_system_instruction(u2)
+    shared = build_shared_prompt_prefix("en", tool_names(u1))
+    assert p1.startswith(shared)
+    assert p2.startswith(shared)
+    assert "get_whats_new_and_upcoming" not in p1
+    assert "## What's New / Upcoming" not in p1
+
+    # Radarr-only (Plex & Sonarr off) -> tool and section stay available
+    with monkeypatch.context() as m:
+        m.setattr(radarr, "base_url", "http://radarr.test")
+        m.setattr(radarr, "api_key", "key")
+        assert "get_whats_new_and_upcoming" in tool_names(u1)
+        prompt_radarr = build_system_instruction(u1)
+        assert "## What's New / Upcoming" in prompt_radarr
+        assert "get_whats_new_and_upcoming" in prompt_radarr
+
+    # Sonarr-only (Plex & Radarr off) -> tool and section stay available
+    with monkeypatch.context() as m:
+        m.setattr(sonarr, "base_url", "http://sonarr.test")
+        m.setattr(sonarr, "api_key", "key")
+        assert "get_whats_new_and_upcoming" in tool_names(u1)
+        prompt_sonarr = build_system_instruction(u1)
+        assert "## What's New / Upcoming" in prompt_sonarr
+        assert "get_whats_new_and_upcoming" in prompt_sonarr
+
+    # Tracks-only fallback when get_media_tracks is active without get_whats_new_and_upcoming
+    tracks_only_prefix = build_shared_prompt_prefix("en", {"check_media", "get_media_tracks"})
+    assert "## Media Tracks\n" in tracks_only_prefix
+    assert "get_media_tracks" in tracks_only_prefix
+    assert "get_whats_new_and_upcoming" not in tracks_only_prefix
+    assert "What's New" not in tracks_only_prefix
+
