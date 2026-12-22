@@ -26,6 +26,7 @@ import {
   subscribeApiTransport,
   type AdminApprovalItem,
   type AdminApprovalsResponse,
+  type AdminAttention,
   type AdminEscalation,
   type AdminOverview,
   type AdminQuotaUser,
@@ -323,7 +324,7 @@ export function resolveAdminErrorMessage(
 }
 
 export function shouldAutoRouteToApprovals(
-  overview: Pick<AdminOverview, "open_escalations" | "pending_approvals"> | null | undefined,
+  overview: Pick<AdminAttention, "open_escalations" | "pending_approvals"> | null | undefined,
 ): boolean {
   if (!overview) return false;
   return (overview.open_escalations ?? 0) === 0 && (overview.pending_approvals ?? 0) > 0;
@@ -338,6 +339,7 @@ export default function AdminPage() {
 
   const [initialCache] = useState(() => ({
     overview: peekApiCache<AdminOverview>("/admin/overview"),
+    attention: peekApiCache<AdminAttention>("/admin/attention"),
     escalations: peekApiCache<{ escalations: AdminEscalation[] }>("/admin/escalations"),
     approvals: peekApiCache<AdminApprovalsResponse>("/admin/approvals"),
     downloads: peekApiCache<DownloadTelemetry>("/admin/downloads"),
@@ -359,7 +361,9 @@ export default function AdminPage() {
     if (initialTabParam && VALID_TABS.includes(initialTabParam)) {
       return initialTabParam;
     }
-    return shouldAutoRouteToApprovals(initialCache.overview) ? "approvals" : "escalations";
+    return shouldAutoRouteToApprovals(initialCache.overview ?? initialCache.attention)
+      ? "approvals"
+      : "escalations";
   });
 
   useEffect(() => {

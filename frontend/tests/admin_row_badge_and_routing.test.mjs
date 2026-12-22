@@ -214,8 +214,8 @@ describe("useAdminAttentionCounts shared cache hook", () => {
     };
   });
 
-  it("exposes openEscalations, pendingApprovals, and total from /admin/overview cache without polling", async () => {
-    apiMod.setApiCache("/admin/overview", makeOverview(0, 1));
+  it("exposes openEscalations, pendingApprovals, and total from /admin/attention cache (and /admin/overview sync) without polling", async () => {
+    apiMod.setApiCache("/admin/attention", { open_escalations: 0, pending_approvals: 1 });
 
     const hook = renderHook(({ enabled }) => layoutMod.useAdminAttentionCounts(enabled), {
       enabled: true,
@@ -228,7 +228,7 @@ describe("useAdminAttentionCounts shared cache hook", () => {
     });
     assert.equal(fetchCalls.length, 0, "useAdminAttentionCounts must not trigger network fetches");
 
-    // Live cache update propagates without extra API calls
+    // Live /admin/overview cache write propagates into /admin/attention without extra API calls
     apiMod.setApiCache("/admin/overview", makeOverview(1, 2));
     await flushMicrotasks();
     assert.deepEqual(hook.current, {
@@ -248,7 +248,7 @@ describe("useAdminAttentionCounts shared cache hook", () => {
     });
 
     // Disabled hook always returns zeroes even when cache is populated
-    apiMod.setApiCache("/admin/overview", makeOverview(2, 3));
+    apiMod.setApiCache("/admin/attention", { open_escalations: 2, pending_approvals: 3 });
     hook.rerender({ enabled: false });
     await flushMicrotasks();
     assert.deepEqual(hook.current, {
@@ -363,8 +363,25 @@ describe("AdminPage smart approval routing", () => {
     );
     assert.match(
       adminSource,
+      /shouldAutoRouteToApprovals\(initialCache\.overview \?\? initialCache\.attention\)/,
+      "AdminPage must fall back to cached /admin/attention counts on mount when /admin/overview is not cached",
+    );
+    assert.match(
+      adminSource,
       /if \(!overview \|\| autoRoutedRef\.current \|\| userPickedTabRef\.current\) return;[\s\S]*?if \(shouldAutoRouteToApprovals\(overview\)\)[\s\S]*?setTab\("approvals"\)[\s\S]*?next\.set\("tab", "approvals"\)/,
       "AdminPage must switch untargeted visits to approvals and sync the query param once overview shows only pending approvals",
+    );
+  });
+
+  it("auto-routes immediately to approvals on mount when only /admin/attention is cached with 0 escalations and pending approvals", () => {
+    apiMod.clearApiCache();
+    apiMod.setApiCache("/admin/attention", { open_escalations: 0, pending_approvals: 2 });
+    assert.equal(apiMod.peekApiCache("/admin/overview"), undefined);
+    assert.equal(
+      adminMod.shouldAutoRouteToApprovals(
+        apiMod.peekApiCache("/admin/overview") ?? apiMod.peekApiCache("/admin/attention"),
+      ),
+      true,
     );
   });
 });

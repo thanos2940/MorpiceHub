@@ -986,6 +986,7 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
 
     const seedAllCaches = () => {
       apiMod.setApiCache("/status/integrations", { plex: { configured: true, reachable: false } });
+      apiMod.setApiCache("/admin/attention", { open_escalations: 1, pending_approvals: 2 });
       apiMod.setApiCache("/admin/overview", { open_escalations: 0 });
       apiMod.setApiCache("/admin/shared-mutations", { mutations: [{ id: 1 }] });
       apiMod.setApiCache("/status", { available: true });
@@ -1037,6 +1038,7 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
           "/requests/leaving-soon",
         ],
         retained: [
+          "/admin/attention",
           "/admin/sessions",
           "/admin/downloads",
           "/admin/approvals",
@@ -1060,6 +1062,7 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
           "/requests/upcoming",
         ],
         retained: [
+          "/admin/attention",
           "/admin/plex/libraries",
           "/admin/sessions",
           "/admin/approvals",
@@ -1073,6 +1076,7 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
         run: () => apiMod.api.testIntegration("pulsarr"),
         cleared: [
           "/status/integrations",
+          "/admin/attention",
           "/admin/overview",
           "/admin/shared-mutations",
           "/status",
@@ -1103,6 +1107,7 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
           "/subtitles/recent",
         ],
         retained: [
+          "/admin/attention",
           "/admin/plex/libraries",
           "/admin/downloads",
           "/admin/approvals",
@@ -1123,6 +1128,7 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
           "/subtitles/unseen",
         ],
         retained: [
+          "/admin/attention",
           "/admin/plex/libraries",
           "/admin/downloads",
           "/admin/sessions",
@@ -1144,6 +1150,7 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
           "/requests/me?limit=100",
         ],
         retained: [
+          "/admin/attention",
           "/admin/plex/libraries",
           "/admin/sessions",
           "/admin/approvals",
@@ -1161,6 +1168,7 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
           "/requests/leaving-soon",
         ],
         retained: [
+          "/admin/attention",
           "/admin/plex/libraries",
           "/admin/downloads",
           "/admin/sessions",
@@ -1173,6 +1181,7 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
         run: () => apiMod.api.testIntegration("future-service"),
         cleared: [
           "/status/integrations",
+          "/admin/attention",
           "/admin/overview",
           "/admin/shared-mutations",
           "/status",
@@ -1394,32 +1403,65 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
     Date.now = REAL_DATE_NOW;
   });
 
-  it("opening /admin or /status issues exactly one GET /api/admin/overview across Layout and page", async () => {
+  it("non-admin routes poll /admin/attention instead of /admin/overview while /admin updates propagate with zero extra calls", async () => {
     globalThis.fetch = async (url, init) => {
       fetchCalls.push({ url, method: init?.method ?? "GET" });
-      return jsonResponse({
-        open_escalations: 2,
-        unresolved_escalations: 2,
-        pending_approvals: 3,
-        stuck_downloads: 0,
-        active_streams: 1,
-        services: {},
-        disks: [],
-        arr_health: { radarr: [], sonarr: [] },
-      });
+      if (url.endsWith("/admin/attention")) {
+        return jsonResponse({
+          open_escalations: 2,
+          pending_approvals: 3,
+        });
+      }
+      if (url.endsWith("/admin/overview")) {
+        return jsonResponse({
+          open_escalations: 1,
+          unresolved_escalations: 1,
+          pending_approvals: 1,
+          stuck_downloads: 0,
+          active_streams: 1,
+          services: {},
+          disks: [],
+          arr_health: { radarr: [], sonarr: [] },
+        });
+      }
+      return jsonResponse({});
     };
 
-    // Mount Layout's admin badge hook and simulate StatusPage/AdminPage calling api.adminOverview() in the same cycle
-    const hook = renderHook(({ enabled }) => layoutMod.useAdminAttentionCount(enabled), {
-      enabled: true,
-    });
-    const pagePromise = apiMod.api.adminOverview();
-    await pagePromise;
+    // Mount Layout's admin badge hook on a non-admin route: must poll /admin/attention, never /admin/overview
+    const hook = renderHook(
+      ({ enabled, section }) => layoutMod.useAdminAttentionCount(enabled, section),
+      { enabled: true, section: "requests" },
+    );
     await flushMicrotasks();
 
-    const overviewCalls = fetchCalls.filter((c) => c.url.endsWith("/admin/overview"));
-    assert.equal(overviewCalls.length, 1, "Layout + page mount must share one /admin/overview request");
+    assert.equal(
+      fetchCalls.filter((c) => c.url.endsWith("/admin/attention")).length,
+      1,
+      "non-admin badge mount must poll /admin/attention",
+    );
+    assert.equal(
+      fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
+      0,
+      "non-admin badge mount must never call /admin/overview",
+    );
     assert.equal(hook.current, 5);
+
+    // Entering /admin and loading /admin/overview updates the badge via cache sync with zero /admin/attention calls
+    hook.rerender({ enabled: true, section: "admin" });
+    await apiMod.api.adminOverview();
+    await flushMicrotasks();
+
+    assert.equal(
+      fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
+      1,
+      "AdminPage should issue one /admin/overview request",
+    );
+    assert.equal(
+      fetchCalls.filter((c) => c.url.endsWith("/admin/attention")).length,
+      1,
+      "overview update must propagate into badge without extra /admin/attention calls",
+    );
+    assert.equal(hook.current, 2);
 
     hook.unmount();
   });
@@ -1430,16 +1472,10 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
       if (url.endsWith("/subtitles/unseen")) {
         return jsonResponse({ unseen: 4 });
       }
-      if (url.endsWith("/admin/overview")) {
+      if (url.endsWith("/admin/attention")) {
         return jsonResponse({
           open_escalations: 1,
-          unresolved_escalations: 1,
           pending_approvals: 2,
-          stuck_downloads: 0,
-          active_streams: 0,
-          services: {},
-          disks: [],
-          arr_health: { radarr: [], sonarr: [] },
         });
       }
       return jsonResponse({});
@@ -1457,7 +1493,8 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
     assert.equal(subHook.current, 4);
     assert.equal(adminHook.current, 3);
     assert.equal(fetchCalls.filter((c) => c.url.endsWith("/subtitles/unseen")).length, 1);
-    assert.equal(fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length, 1);
+    assert.equal(fetchCalls.filter((c) => c.url.endsWith("/admin/attention")).length, 1);
+    assert.equal(fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length, 0);
 
     // Switch across 4 tabs within 15 seconds: requests -> subtitles -> status -> admin
     now += 3_000;
@@ -1490,9 +1527,14 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
       "zero extra /subtitles/unseen requests across tab switches",
     );
     assert.equal(
-      fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
+      fetchCalls.filter((c) => c.url.endsWith("/admin/attention")).length,
       1,
-      "zero extra /admin/overview requests across tab switches",
+      "zero extra /admin/attention requests across tab switches",
+    );
+    assert.equal(
+      fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
+      0,
+      "zero /admin/overview requests from Layout badge polling",
     );
 
     subHook.unmount();
@@ -1525,6 +1567,12 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
     let pending = 1;
     globalThis.fetch = async (url, init) => {
       fetchCalls.push({ url, method: init?.method ?? "GET" });
+      if (url.endsWith("/admin/attention")) {
+        return jsonResponse({
+          open_escalations: 1,
+          pending_approvals: pending,
+        });
+      }
       if (url.endsWith("/admin/overview")) {
         return jsonResponse({
           open_escalations: 1,
@@ -1549,10 +1597,20 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
     // Simulate AdminPage approving a request and reloading overview
     pending = 0;
     await apiMod.api.approvePulsarrRequest("req-1");
+    assert.equal(
+      apiMod.peekApiCache("/admin/attention"),
+      undefined,
+      "approval mutation must invalidate /admin/attention",
+    );
     await apiMod.api.adminOverview();
     await flushMicrotasks();
 
-    assert.equal(adminHook.current, 1, "badge updates immediately via cache subscription");
+    assert.equal(adminHook.current, 1, "badge updates immediately via cache sync");
+    assert.equal(
+      fetchCalls.filter((c) => c.url.endsWith("/admin/attention")).length,
+      1,
+      "overview refresh must not trigger an extra /admin/attention request",
+    );
     adminHook.unmount();
   });
 
@@ -1573,15 +1631,9 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
     };
 
     // Pre-seed cache so we also verify entering /admin does NOT clear badge to 0
-    apiMod.setApiCache("/admin/overview", {
+    apiMod.setApiCache("/admin/attention", {
       open_escalations: 2,
-      unresolved_escalations: 2,
       pending_approvals: 1,
-      stuck_downloads: 0,
-      active_streams: 0,
-      services: {},
-      disks: [],
-      arr_health: { radarr: [], sonarr: [] },
     });
 
     const adminHook = renderHook(
@@ -1592,12 +1644,17 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
 
     assert.equal(adminHook.current, 3, "entering /admin must preserve cached attention count");
     assert.equal(
+      fetchCalls.filter((c) => c.url.endsWith("/admin/attention")).length,
+      0,
+      "useAdminAttentionCount must trigger zero /admin/attention fetches while on /admin",
+    );
+    assert.equal(
       fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
       0,
-      "useAdminAttentionCount must trigger zero polling fetches while on /admin",
+      "useAdminAttentionCount must trigger zero /admin/overview fetches while on /admin",
     );
 
-    // Admin.tsx fetching api.adminOverview() still updates the badge via cache subscription
+    // Admin.tsx fetching api.adminOverview() still updates the badge via cache sync
     openEscalations = 0;
     await apiMod.api.adminOverview({ force: true });
     await flushMicrotasks();
@@ -1607,6 +1664,11 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
       fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
       1,
       "only the explicit Admin.tsx fetch should have hit the network",
+    );
+    assert.equal(
+      fetchCalls.filter((c) => c.url.endsWith("/admin/attention")).length,
+      0,
+      "Admin.tsx overview fetch must not trigger extra /admin/attention calls",
     );
 
     adminHook.unmount();
@@ -1634,16 +1696,10 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
       if (url.endsWith("/subtitles/unseen")) {
         return jsonResponse({ unseen: unseenVal });
       }
-      if (url.endsWith("/admin/overview")) {
+      if (url.endsWith("/admin/attention")) {
         return jsonResponse({
           open_escalations: openEscalations,
-          unresolved_escalations: openEscalations,
           pending_approvals: 0,
-          stuck_downloads: 0,
-          active_streams: 0,
-          services: {},
-          disks: [],
-          arr_health: { radarr: [], sonarr: [] },
         });
       }
       return jsonResponse({});
@@ -1665,7 +1721,7 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
       const subRendersBefore = subHook.renderCount;
       const adminRendersBefore = adminHook.renderCount;
 
-      // Advance 60s into stale window for both (/subtitles/unseen SLOW 30s/180s, /admin/overview LIVE 4s/120s)
+      // Advance 60s into stale window for both (/subtitles/unseen SLOW 30s/180s, /admin/attention LIVE 4s/120s)
       now += 60_000;
       unseenVal = 4;
       openEscalations = 5;
@@ -1705,16 +1761,10 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
     let pendingApprovals = 3;
     globalThis.fetch = async (url, init) => {
       fetchCalls.push({ url, method: init?.method ?? "GET" });
-      if (url.endsWith("/admin/overview")) {
+      if (url.endsWith("/admin/attention")) {
         return jsonResponse({
           open_escalations: openEscalations,
-          unresolved_escalations: openEscalations,
           pending_approvals: pendingApprovals,
-          stuck_downloads: 0,
-          active_streams: 0,
-          services: {},
-          disks: [],
-          arr_health: { radarr: [], sonarr: [] },
         });
       }
       return jsonResponse({});
@@ -1727,9 +1777,9 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
     await flushMicrotasks();
 
     assert.equal(
-      fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
+      fetchCalls.filter((c) => c.url.endsWith("/admin/attention")).length,
       0,
-      "useAdminAttentionCount(true, 'admin') must issue zero /admin/overview fetches",
+      "useAdminAttentionCount(true, 'admin') must issue zero /admin/attention fetches",
     );
     assert.equal(adminHook.current, 0);
 
@@ -1751,7 +1801,7 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
       "badge must reflect cache writes and not reset to zero on /admin",
     );
     assert.equal(
-      fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
+      fetchCalls.filter((c) => c.url.endsWith("/admin/attention")).length,
       0,
       "cache write while on /admin must not trigger a Layout fetch",
     );
@@ -1761,7 +1811,7 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
     adminHook.rerender({ enabled: true, section: "requests" });
     await flushMicrotasks();
     assert.equal(
-      fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
+      fetchCalls.filter((c) => c.url.endsWith("/admin/attention")).length,
       0,
       "resuming off /admin within 4s cache TTL should reuse fresh cache",
     );
@@ -1777,9 +1827,14 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
     await flushMicrotasks();
 
     assert.equal(
-      fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
+      fetchCalls.filter((c) => c.url.endsWith("/admin/attention")).length,
       1,
-      "leaving /admin after cache TTL expires must resume /admin/overview polling",
+      "leaving /admin after cache TTL expires must resume /admin/attention polling",
+    );
+    assert.equal(
+      fetchCalls.filter((c) => c.url.endsWith("/admin/overview")).length,
+      0,
+      "resuming off /admin must not call /admin/overview",
     );
     assert.equal(adminHook.current, 6);
 
@@ -1800,6 +1855,12 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
     let openEscalations = 0;
     globalThis.fetch = async (url, init) => {
       fetchCalls.push({ url, method: init?.method ?? "GET" });
+      if (url.endsWith("/admin/attention")) {
+        return jsonResponse({
+          open_escalations: openEscalations,
+          pending_approvals: 0,
+        });
+      }
       return jsonResponse({
         open_escalations: openEscalations,
         unresolved_escalations: openEscalations,
@@ -1825,7 +1886,7 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
         `expected 180_000ms idle poll interval when count === 0, saw ${JSON.stringify(scheduledDelays)}`,
       );
 
-      // Attention item appears via cache update -> cadence tightens to 60_000ms
+      // Attention item appears via overview cache sync -> cadence tightens to 60_000ms
       openEscalations = 2;
       await apiMod.api.adminOverview({ force: true });
       await flushMicrotasks();

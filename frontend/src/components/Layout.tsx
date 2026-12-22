@@ -21,7 +21,7 @@ import {
   peekApiCache,
   setApiCache,
   subscribeApiCache,
-  type AdminOverview,
+  type AdminAttention,
   type PlaybackSession,
 } from "../api";
 import { useAppConfig } from "../appConfig";
@@ -631,7 +631,7 @@ const ZERO_ADMIN_ATTENTION: AdminAttentionCounts = {
   total: 0,
 };
 
-function readAdminAttentionCounts(data: AdminOverview | undefined): AdminAttentionCounts {
+function readAdminAttentionCounts(data: AdminAttention | undefined): AdminAttentionCounts {
   if (!data) return ZERO_ADMIN_ATTENTION;
   const openEscalations = Math.max(0, data.open_escalations ?? 0);
   const pendingApprovals = Math.max(0, data.pending_approvals ?? 0);
@@ -643,7 +643,7 @@ function readAdminAttentionCounts(data: AdminOverview | undefined): AdminAttenti
 }
 
 /**
- * Read-only subscription to the shared `/admin/overview` cache entry.
+ * Read-only subscription to the shared `/admin/attention` cache entry.
  * Exposes open escalations, pending approvals, and their combined total so
  * secondary screens (like AccountPage) reuse the polling already owned by
  * `Layout` and `AdminPage` without issuing extra API calls.
@@ -651,7 +651,7 @@ function readAdminAttentionCounts(data: AdminOverview | undefined): AdminAttenti
 export function useAdminAttentionCounts(enabled: boolean): AdminAttentionCounts {
   const [counts, setCounts] = useState<AdminAttentionCounts>(() =>
     enabled
-      ? readAdminAttentionCounts(peekApiCache<AdminOverview>("/admin/overview"))
+      ? readAdminAttentionCounts(peekApiCache<AdminAttention>("/admin/attention"))
       : ZERO_ADMIN_ATTENTION,
   );
 
@@ -660,14 +660,14 @@ export function useAdminAttentionCounts(enabled: boolean): AdminAttentionCounts 
       setCounts(ZERO_ADMIN_ATTENTION);
       return;
     }
-    const cached = readAdminAttentionCounts(peekApiCache<AdminOverview>("/admin/overview"));
+    const cached = readAdminAttentionCounts(peekApiCache<AdminAttention>("/admin/attention"));
     setCounts((prev) =>
       prev.openEscalations === cached.openEscalations &&
       prev.pendingApprovals === cached.pendingApprovals
         ? prev
         : cached,
     );
-    return subscribeApiCache<AdminOverview>("/admin/overview", (data) => {
+    return subscribeApiCache<AdminAttention>("/admin/attention", (data) => {
       const next = readAdminAttentionCounts(data);
       setCounts((prev) =>
         prev.openEscalations === next.openEscalations &&
@@ -683,18 +683,18 @@ export function useAdminAttentionCounts(enabled: boolean): AdminAttentionCounts 
 
 /**
  * Open escalations and pending Pulsarr approvals needing owner action.
- * Polls via `usePolling` while away from `/admin` (slowing down when idle),
- * pauses on `/admin` where `AdminPage` owns the 60s overview timer, and stays
- * synchronized via cache subscription whenever `api.adminOverview()` updates
- * from any page.
+ * Polls `/admin/attention` via `usePolling` while away from `/admin` (slowing
+ * down when idle), pauses on `/admin` where `AdminPage` owns the 60s overview
+ * timer, and stays synchronized via cache subscription whenever
+ * `api.adminAttention()` or `api.adminOverview()` updates from any page.
  */
 export function useAdminAttentionCount(enabled: boolean, section = "", paused = false): number {
   const [count, setCount] = useState(() => {
     if (!enabled) return 0;
-    return readAdminAttentionCounts(peekApiCache<AdminOverview>("/admin/overview")).total;
+    return readAdminAttentionCounts(peekApiCache<AdminAttention>("/admin/attention")).total;
   });
-  const lastPayloadRef = useRef<AdminOverview | undefined>(
-    enabled ? peekApiCache<AdminOverview>("/admin/overview") : undefined,
+  const lastPayloadRef = useRef<AdminAttention | undefined>(
+    enabled ? peekApiCache<AdminAttention>("/admin/attention") : undefined,
   );
 
   useEffect(() => {
@@ -703,14 +703,14 @@ export function useAdminAttentionCount(enabled: boolean, section = "", paused = 
       setCount(0);
       return;
     }
-    return subscribeApiCache<AdminOverview>("/admin/overview", (data) => {
+    return subscribeApiCache<AdminAttention>("/admin/attention", (data) => {
       lastPayloadRef.current = data;
       setCount(readAdminAttentionCounts(data).total);
     });
   }, [enabled]);
 
   const poll = useCallback(async (signal: AbortSignal) => {
-    const res = await api.adminOverview({ signal, revalidate: "await" });
+    const res = await api.adminAttention({ signal, revalidate: "await" });
     if (signal.aborted || lastPayloadRef.current === res) return;
     lastPayloadRef.current = res;
     setCount(readAdminAttentionCounts(res).total);

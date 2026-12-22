@@ -356,6 +356,14 @@ async def invite_user(
     }
 
 
+@router.get("/attention")
+async def admin_attention(
+    _: User = Depends(require_admin),
+) -> dict[str, int]:
+    """Lightweight attention counts for the Admin badge — open escalations and pending approvals."""
+    return await admin_ops.get_attention_counts(None)
+
+
 @router.get("/overview")
 async def admin_overview(
     _: User = Depends(require_admin),

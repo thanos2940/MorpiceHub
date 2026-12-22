@@ -25,6 +25,7 @@ from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
     IntegrationError,
     ServiceMaintenanceError,
+    ensure_maintenance_state_loaded,
     is_service_in_maintenance,
     sanitize_error_message,
 )
@@ -136,14 +137,18 @@ async def _zero() -> int:
     return 0
 
 
-def _count_escalations(session: Session) -> tuple[int, int]:
-    open_count = int(
+def _count_open_escalations(session: Session) -> int:
+    return int(
         session.exec(
             select(func.count())
             .select_from(Escalation)
             .where(Escalation.status == EscalationStatus.OPEN)
         ).one()
     )
+
+
+def _count_escalations(session: Session) -> tuple[int, int]:
+    open_count = _count_open_escalations(session)
     unresolved_count = int(
         session.exec(
             select(func.count())
@@ -152,6 +157,40 @@ def _count_escalations(session: Session) -> tuple[int, int]:
         ).one()
     )
     return open_count, unresolved_count
+
+
+async def get_attention_counts(session: Session | None) -> dict[str, int]:
+    """Return lightweight admin badge counts: open escalations and pending approvals.
+
+    With ``session`` None, opens a short-lived SQLite session for the indexed
+    ``COUNT`` query (and maintenance-state preload) and closes it before
+    awaiting Pulsarr I/O.
+    """
+    if session is None:
+        with Session(engine) as db:
+            open_escalations = _count_open_escalations(db)
+            ensure_maintenance_state_loaded(session=db)
+    else:
+        open_escalations = _count_open_escalations(session)
+        ensure_maintenance_state_loaded(session=session)
+
+    pending_approvals = 0
+    if pulsarr.configured and not is_service_in_maintenance("pulsarr"):
+        try:
+            count = await _fetch_pending_approvals_count()
+            pending_approvals = (
+                count if isinstance(count, int) and not isinstance(count, bool) else 0
+            )
+        except ServiceMaintenanceError:
+            log.debug("Admin attention counts skipped Pulsarr approvals (maintenance mode)")
+        except Exception as exc:
+            sanitized = sanitize_error_message(exc)
+            log.warning("Admin attention counts failed to load Pulsarr approvals: %s", sanitized)
+
+    return {
+        "open_escalations": open_escalations,
+        "pending_approvals": pending_approvals,
+    }
 
 
 async def get_server_health(

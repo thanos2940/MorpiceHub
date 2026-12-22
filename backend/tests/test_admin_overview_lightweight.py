@@ -612,3 +612,189 @@ async def test_lightweight_overview_reduces_upstream_calls_and_latency(
     assert light_calls < full_calls
     assert light_calls == 7
     assert light_elapsed < full_elapsed
+
+
+def test_admin_attention_requires_authentication(client: TestClient):
+    assert client.get("/api/admin/attention").status_code == 401
+
+
+def test_admin_attention_requires_admin_role(as_viewer: TestClient):
+    assert as_viewer.get("/api/admin/attention").status_code == 403
+
+
+def test_admin_attention_returns_counts_and_closes_session_before_pulsarr(
+    as_owner: TestClient,
+    db: Session,
+    viewer: User,
+    monkeypatch,
+):
+    db.add_all(
+        [
+            Escalation(user_id=viewer.id, summary="open one", status=EscalationStatus.OPEN),
+            Escalation(user_id=viewer.id, summary="open two", status=EscalationStatus.OPEN),
+            Escalation(
+                user_id=viewer.id,
+                summary="acknowledged one",
+                status=EscalationStatus.ACKNOWLEDGED,
+            ),
+            Escalation(user_id=viewer.id, summary="resolved one", status=EscalationStatus.RESOLVED),
+        ]
+    )
+    db.commit()
+
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test:3003")
+    monkeypatch.setattr(pulsarr, "api_key", "pulsarr-key")
+
+    executed_sql: list[str] = []
+
+    def _capture_sql(_conn, _cursor, statement, _parameters, _context, _executemany):
+        executed_sql.append(statement)
+
+    active_sessions = 0
+    sessions_during_pulsarr: list[int] = []
+    real_session_cls = Session
+
+    class _TrackingSession(real_session_cls):
+        def __enter__(self):
+            nonlocal active_sessions
+            active_sessions += 1
+            return super().__enter__()
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            nonlocal active_sessions
+            try:
+                return super().__exit__(exc_type, exc_val, exc_tb)
+            finally:
+                active_sessions -= 1
+
+    async def _pulsarr_get(path, **_kwargs):
+        sessions_during_pulsarr.append(active_sessions)
+        assert path == "/v1/approval/stats"
+        return {"pending": 3, "approved": 9}
+
+    monkeypatch.setattr("app.services.admin_ops.Session", _TrackingSession)
+    monkeypatch.setattr(pulsarr, "get", _pulsarr_get)
+
+    event.listen(engine, "before_cursor_execute", _capture_sql)
+    try:
+        resp = as_owner.get("/api/admin/attention")
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture_sql)
+
+    assert resp.status_code == 200
+    assert resp.json() == {"open_escalations": 2, "pending_approvals": 3}
+
+    escalation_queries = [q.lower() for q in executed_sql if "escalations" in q.lower()]
+    assert len(escalation_queries) == 1
+    assert "count(" in escalation_queries[0]
+    assert "select escalations.id" not in escalation_queries[0]
+    assert sessions_during_pulsarr == [0], "SQLite session must be closed before awaiting Pulsarr"
+
+
+def test_admin_attention_skips_unconfigured_or_maintenance_and_degrades_on_error(
+    as_owner: TestClient,
+    monkeypatch,
+    caplog,
+):
+    from app.integrations.base import set_service_maintenance
+
+    # 1. Unconfigured Pulsarr -> skips Pulsarr and returns 0.
+    monkeypatch.setattr(pulsarr, "base_url", "")
+    monkeypatch.setattr(pulsarr, "api_key", "")
+    fail_pulsarr = AsyncMock(side_effect=AssertionError("Pulsarr must not be called"))
+    monkeypatch.setattr(pulsarr, "get_approval_stats", fail_pulsarr)
+
+    resp = as_owner.get("/api/admin/attention")
+    assert resp.status_code == 200
+    assert resp.json() == {"open_escalations": 0, "pending_approvals": 0}
+    assert fail_pulsarr.await_count == 0
+
+    # 2. Maintenance mode -> skips Pulsarr and returns 0 without warning logs.
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test:3003")
+    monkeypatch.setattr(pulsarr, "api_key", "pulsarr-key")
+    set_service_maintenance("pulsarr", True)
+    try:
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="app.services.admin_ops"):
+            resp = as_owner.get("/api/admin/attention")
+        assert resp.status_code == 200
+        assert resp.json() == {"open_escalations": 0, "pending_approvals": 0}
+        assert fail_pulsarr.await_count == 0
+        assert not [r for r in caplog.records if r.levelname == "WARNING"]
+    finally:
+        set_service_maintenance("pulsarr", False)
+
+    # 3. Upstream error -> degrades safely to 0 with a sanitized warning.
+    monkeypatch.setattr(
+        pulsarr,
+        "get_approval_stats",
+        AsyncMock(
+            side_effect=IntegrationError(
+                "pulsarr",
+                "GET http://pulsarr.test:3003/v1/approval/stats?apikey=supersecret123 failed",
+            )
+        ),
+    )
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="app.services.admin_ops"):
+        resp = as_owner.get("/api/admin/attention")
+    assert resp.status_code == 200
+    assert resp.json() == {"open_escalations": 0, "pending_approvals": 0}
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert warnings, "Expected a sanitized warning log when Pulsarr fails"
+    assert "supersecret123" not in warnings[0]
+
+
+def test_admin_attention_triggers_zero_heavy_overview_probes(
+    as_owner: TestClient,
+    monkeypatch,
+):
+    from app.integrations.tautulli import tautulli
+
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test:3003")
+    monkeypatch.setattr(pulsarr, "api_key", "pulsarr-key")
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli.test:8181")
+    monkeypatch.setattr(tautulli, "api_key", "tautulli-key")
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "sonarr-key")
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb.test:8080")
+
+    monkeypatch.setattr(pulsarr, "get_approval_stats", AsyncMock(return_value={"pending": 1}))
+
+    probe_mock = AsyncMock(side_effect=AssertionError("_probe_integrations must not be called"))
+    downloads_mock = AsyncMock(
+        side_effect=AssertionError("get_admin_stuck_downloads_summary must not be called")
+    )
+    tautulli_mock = AsyncMock(side_effect=AssertionError("tautulli.get_activity must not be called"))
+    arr_health_mock = AsyncMock(
+        side_effect=AssertionError("get_arr_health_summary must not be called")
+    )
+    disk_calls = 0
+
+    def _fail_disks():
+        nonlocal disk_calls
+        disk_calls += 1
+        raise AssertionError("get_disk_metrics must not be called")
+
+    monkeypatch.setattr("app.routers.status._probe_integrations", probe_mock)
+    monkeypatch.setattr("app.routers.admin._probe_integrations", probe_mock)
+    monkeypatch.setattr(
+        "app.integrations.downloads.get_admin_stuck_downloads_summary",
+        downloads_mock,
+    )
+    monkeypatch.setattr(tautulli, "get_activity", tautulli_mock)
+    monkeypatch.setattr("app.routers.status.get_arr_health_summary", arr_health_mock)
+    monkeypatch.setattr("app.routers.admin.get_arr_health_summary", arr_health_mock)
+    monkeypatch.setattr("app.routers.status.get_disk_metrics", _fail_disks)
+
+    resp = as_owner.get("/api/admin/attention")
+    assert resp.status_code == 200
+    assert resp.json() == {"open_escalations": 0, "pending_approvals": 1}
+    assert probe_mock.await_count == 0
+    assert downloads_mock.await_count == 0
+    assert tautulli_mock.await_count == 0
+    assert arr_health_mock.await_count == 0
+    assert disk_calls == 0
+
