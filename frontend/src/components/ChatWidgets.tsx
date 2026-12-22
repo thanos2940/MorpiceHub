@@ -7,6 +7,7 @@ import {
   ApiError,
   NetworkError,
   RequestTimeoutError,
+  resolveApiErrorCodeMessage,
   type ChatWidget,
   type QuotaMeter,
   type StuckReason,
@@ -507,8 +508,14 @@ function QuotaWatchlistWidget({
       setAnnouncement(t("chat.widgets.removedAnnouncement", { title: item.title }));
     } catch (err) {
       let msg = t("chat.widgets.removeFailed", { title: item.title });
-      if (err instanceof ApiError && err.errorCode) {
-        msg = t(`requests.errors.${err.errorCode}`, { defaultValue: msg });
+      if (err instanceof ApiError && err.errorCode?.trim()) {
+        msg = resolveApiErrorCodeMessage(
+          err.errorCode.trim(),
+          err.retryAfterSeconds,
+          t,
+          "requests.errors",
+          msg,
+        );
       } else if (err instanceof RequestTimeoutError) {
         msg = t("common.requestTimeout");
       } else if (err instanceof NetworkError) {

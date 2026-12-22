@@ -1,0 +1,547 @@
+import assert from "node:assert/strict";
+import { after, afterEach, before, describe, it } from "node:test";
+import React from "react";
+import { createServer } from "vite";
+
+const ReactInternals = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED;
+
+function depsChanged(prev, next) {
+  if (!prev || !next) return true;
+  if (prev.length !== next.length) return true;
+  for (let i = 0; i < prev.length; i++) {
+    if (!Object.is(prev[i], next[i])) return true;
+  }
+  return false;
+}
+
+function renderHook(hookFn) {
+  const states = [];
+  const effects = [];
+  let cursor = 0;
+  let result;
+  let pendingRerender = false;
+  let unmounted = false;
+
+  const scheduleRerender = () => {
+    if (unmounted || pendingRerender) return;
+    pendingRerender = true;
+    queueMicrotask(() => {
+      pendingRerender = false;
+      if (!unmounted) render();
+    });
+  };
+
+  const dispatcher = {
+    useState(initial) {
+      const idx = cursor++;
+      if (!(idx in states)) {
+        states[idx] = typeof initial === "function" ? initial() : initial;
+      }
+      const setState = (next) => {
+        const value = typeof next === "function" ? next(states[idx]) : next;
+        if (!Object.is(value, states[idx])) {
+          states[idx] = value;
+          scheduleRerender();
+        }
+      };
+      return [states[idx], setState];
+    },
+    useRef(initial) {
+      const idx = cursor++;
+      if (!(idx in states)) {
+        states[idx] = { current: initial };
+      }
+      return states[idx];
+    },
+    useCallback(fn, deps) {
+      const idx = cursor++;
+      const prev = states[idx];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        states[idx] = { fn, deps };
+      }
+      return states[idx].fn;
+    },
+    useMemo(factory, deps) {
+      const idx = cursor++;
+      const prev = states[idx];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        states[idx] = { value: factory(), deps };
+      }
+      return states[idx].value;
+    },
+    useContext(ctx) {
+      return ctx._currentValue;
+    },
+    useEffect(create, deps) {
+      const idx = cursor++;
+      effects.push({ idx, create, deps });
+    },
+  };
+
+  const effectSlots = new Map();
+
+  function render() {
+    cursor = 0;
+    effects.length = 0;
+    const prevDispatcher = ReactInternals.ReactCurrentDispatcher.current;
+    ReactInternals.ReactCurrentDispatcher.current = dispatcher;
+    try {
+      result = hookFn();
+    } finally {
+      ReactInternals.ReactCurrentDispatcher.current = prevDispatcher;
+    }
+
+    for (const eff of effects) {
+      const prev = effectSlots.get(eff.idx);
+      if (!prev || depsChanged(prev.deps, eff.deps)) {
+        if (typeof prev?.cleanup === "function") prev.cleanup();
+        const cleanup = eff.create();
+        effectSlots.set(eff.idx, { deps: eff.deps, cleanup });
+      }
+    }
+  }
+
+  render();
+
+  return {
+    get current() {
+      return result;
+    },
+    unmount() {
+      unmounted = true;
+      for (const slot of effectSlots.values()) {
+        if (typeof slot.cleanup === "function") slot.cleanup();
+      }
+      effectSlots.clear();
+    },
+  };
+}
+
+const flushMicrotasks = async (turns = 6) => {
+  for (let i = 0; i < turns; i++) {
+    await new Promise((resolve) => queueMicrotask(resolve));
+  }
+};
+
+function makeDownload(overrides = {}) {
+  return {
+    hash: "abc123",
+    name: "Dune.Part.Two.2024.1080p.WEB-DL-GROUP",
+    clean_title: "Dune: Part Two (2024)",
+    progress: 42,
+    download_speed: 0,
+    download_speed_human: "0 B/s",
+    upload_speed: 0,
+    upload_speed_human: "0 B/s",
+    eta: null,
+    eta_human: "unknown",
+    state: "stalled",
+    raw_state: "stalledDL",
+    size: 1024,
+    size_human: "1 GB",
+    downloaded: 430,
+    downloaded_human: "430 MB",
+    seeds: 0,
+    peers: 0,
+    media_type: "movie",
+    stuck: true,
+    queue_id: 77,
+    item_id: 12,
+    episode_ids: [101, 102],
+    ...overrides,
+  };
+}
+
+if (!globalThis.window) {
+  globalThis.window = globalThis;
+}
+if (!globalThis.document) {
+  globalThis.document = {
+    documentElement: { lang: "en" },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+}
+
+let server;
+let i18n;
+let api;
+let ApiError;
+let clearApiCache;
+let parseRetryAfterHeader;
+let resolveAdminError;
+let resolvePlexLibrariesError;
+let useDownloadRemediation;
+let resolveRequestMutationError;
+let resolveSubtitleError;
+
+const originalFetch = globalThis.fetch;
+
+before(async () => {
+  server = await createServer({
+    server: { middlewareMode: true },
+    appType: "custom",
+    logLevel: "silent",
+  });
+  const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
+  const apiMod = await server.ssrLoadModule("./src/api.ts");
+  const adminLocMod = await server.ssrLoadModule("./src/utils/adminLocalization.ts");
+  const remediationMod = await server.ssrLoadModule("./src/hooks/useDownloadRemediation.ts");
+  const requestsMod = await server.ssrLoadModule("./src/pages/Requests.tsx");
+  const subtitlesMod = await server.ssrLoadModule("./src/pages/Subtitles.tsx");
+
+  i18n = i18nMod.default;
+  api = apiMod.api;
+  ApiError = apiMod.ApiError;
+  clearApiCache = apiMod.clearApiCache;
+  parseRetryAfterHeader = apiMod.parseRetryAfterHeader;
+  resolveAdminError = adminLocMod.resolveAdminError;
+  resolvePlexLibrariesError = adminLocMod.resolvePlexLibrariesError;
+  useDownloadRemediation = remediationMod.useDownloadRemediation;
+  resolveRequestMutationError = requestsMod.resolveRequestMutationError;
+  resolveSubtitleError = subtitlesMod.resolveSubtitleError;
+});
+
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+  clearApiCache?.();
+});
+
+after(async () => {
+  globalThis.fetch = originalFetch;
+  await server?.close();
+});
+
+describe("parseRetryAfterHeader", () => {
+  it("parses non-negative integer delta-seconds including zero and surrounding whitespace", () => {
+    assert.equal(parseRetryAfterHeader("45"), 45);
+    assert.equal(parseRetryAfterHeader(" 120 "), 120);
+    assert.equal(parseRetryAfterHeader("0"), 0);
+  });
+
+  it("parses HTTP-date values relative to nowMs and clamps past dates to 0", () => {
+    const nowMs = Date.parse("Wed, 21 Oct 2026 07:28:00 GMT");
+    assert.equal(
+      parseRetryAfterHeader("Wed, 21 Oct 2026 07:28:35 GMT", nowMs),
+      35,
+    );
+    assert.equal(
+      parseRetryAfterHeader("Wed, 21 Oct 2026 07:28:01 GMT", nowMs + 250),
+      1,
+    );
+    assert.equal(
+      parseRetryAfterHeader("Wed, 21 Oct 2026 07:28:00 GMT", nowMs),
+      0,
+    );
+    assert.equal(
+      parseRetryAfterHeader("Wed, 21 Oct 2026 07:27:00 GMT", nowMs),
+      0,
+    );
+  });
+
+  it("returns undefined for missing, empty, negative, fractional, or malformed headers", () => {
+    assert.equal(parseRetryAfterHeader(null), undefined);
+    assert.equal(parseRetryAfterHeader(undefined), undefined);
+    assert.equal(parseRetryAfterHeader(""), undefined);
+    assert.equal(parseRetryAfterHeader("   "), undefined);
+    assert.equal(parseRetryAfterHeader("-10"), undefined);
+    assert.equal(parseRetryAfterHeader("+10"), undefined);
+    assert.equal(parseRetryAfterHeader("12.5"), undefined);
+    assert.equal(parseRetryAfterHeader("not-a-valid-header"), undefined);
+  });
+});
+
+describe("ApiError Retry-After preservation in rawRequest and claimLogin", () => {
+  it("preserves integer and HTTP-date Retry-After on ApiError from rawRequest", async () => {
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          detail: "Radarr circuit breaker open",
+          error_code: "service_temporarily_unavailable",
+        }),
+        {
+          status: 503,
+          headers: {
+            "Content-Type": "application/json",
+            "Retry-After": "42",
+          },
+        },
+      );
+
+    await assert.rejects(
+      () => api.me(),
+      (err) => {
+        assert.ok(err instanceof ApiError);
+        assert.equal(err.status, 503);
+        assert.equal(err.errorCode, "service_temporarily_unavailable");
+        assert.equal(err.retryAfterSeconds, 42);
+        return true;
+      },
+    );
+
+    const futureDate = new Date(Date.now() + 25_000).toUTCString();
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          detail: "Tautulli circuit breaker open",
+          error_code: "service_temporarily_unavailable",
+        }),
+        {
+          status: 503,
+          headers: {
+            "Content-Type": "application/json",
+            "Retry-After": futureDate,
+          },
+        },
+      );
+
+    await assert.rejects(
+      () => api.me(),
+      (err) => {
+        assert.ok(err instanceof ApiError);
+        assert.equal(err.errorCode, "service_temporarily_unavailable");
+        assert.ok(
+          typeof err.retryAfterSeconds === "number" &&
+            err.retryAfterSeconds >= 23 &&
+            err.retryAfterSeconds <= 26,
+          `Expected retryAfterSeconds near 25, got ${err.retryAfterSeconds}`,
+        );
+        return true;
+      },
+    );
+  });
+
+  it("omits retryAfterSeconds in rawRequest when Retry-After is missing or malformed", async () => {
+    for (const headers of [
+      { "Content-Type": "application/json" },
+      { "Content-Type": "application/json", "Retry-After": "garbage" },
+    ]) {
+      globalThis.fetch = async () =>
+        new Response(
+          JSON.stringify({
+            detail: "Circuit open",
+            error_code: "service_temporarily_unavailable",
+          }),
+          { status: 503, headers },
+        );
+
+      await assert.rejects(
+        () => api.me(),
+        (err) => {
+          assert.ok(err instanceof ApiError);
+          assert.equal(err.retryAfterSeconds, undefined);
+          return true;
+        },
+      );
+    }
+  });
+
+  it("preserves Retry-After on ApiError thrown by claimLogin", async () => {
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          detail: "Plex circuit breaker open",
+          error_code: "service_temporarily_unavailable",
+        }),
+        {
+          status: 503,
+          headers: {
+            "Content-Type": "application/json",
+            "Retry-After": "18",
+          },
+        },
+      );
+
+    await assert.rejects(
+      () => api.claimLogin(),
+      (err) => {
+        assert.ok(err instanceof ApiError);
+        assert.equal(err.status, 503);
+        assert.equal(err.errorCode, "service_temporarily_unavailable");
+        assert.equal(err.retryAfterSeconds, 18);
+        return true;
+      },
+    );
+  });
+});
+
+describe("localized circuit breaker and upstream error resolution in EN and EL", () => {
+  it("resolveAdminError and resolvePlexLibrariesError localize service_temporarily_unavailable and upstream_unavailable", async () => {
+    for (const lng of ["en", "el"]) {
+      await i18n.changeLanguage(lng);
+      const t = i18n.t.bind(i18n);
+      const fallback = t("admin.loadError");
+
+      // Positive Retry-After -> localized copy with seconds, raw detail isolated in diagnostic
+      const breakerWithRetry = new ApiError(
+        503,
+        "Radarr circuit breaker open",
+        "service_temporarily_unavailable",
+        30,
+      );
+      const resRetry = resolveAdminError(breakerWithRetry, t, fallback);
+      assert.equal(
+        resRetry.message,
+        t("admin.errors.service_temporarily_unavailable_retry", { seconds: 30 }),
+      );
+      assert.ok(resRetry.message.includes("30"));
+      assert.ok(!resRetry.message.includes("{{seconds}}"));
+      assert.ok(!resRetry.message.includes("NaN"));
+      assert.ok(!resRetry.message.includes("Radarr circuit breaker open"));
+      assert.deepEqual(resRetry.diagnostic, {
+        code: "service_temporarily_unavailable",
+        detail: "Radarr circuit breaker open",
+      });
+      if (lng === "el") {
+        assert.match(resRetry.message, /[\u0370-\u03FF]/);
+      }
+
+      // Zero or missing Retry-After -> timeless localized copy
+      for (const retryVal of [0, undefined, Number.NaN, -5]) {
+        const breakerNoRetry = new ApiError(
+          503,
+          "Radarr circuit breaker open",
+          "service_temporarily_unavailable",
+          retryVal,
+        );
+        const resTimeless = resolveAdminError(breakerNoRetry, t, fallback);
+        assert.equal(resTimeless.message, t("admin.errors.service_temporarily_unavailable"));
+        assert.notEqual(resTimeless.message, fallback);
+        assert.ok(!resTimeless.message.includes("{{seconds}}"));
+        assert.ok(!resTimeless.message.includes("NaN"));
+      }
+
+      // HTTP 502 upstream_unavailable -> localized copy, raw detail isolated in diagnostic
+      const upstreamErr = new ApiError(502, "Upstream 502 Bad Gateway", "upstream_unavailable");
+      const resUpstream = resolveAdminError(upstreamErr, t, fallback);
+      assert.equal(resUpstream.message, t("admin.errors.upstream_unavailable"));
+      assert.notEqual(resUpstream.message, fallback);
+      assert.deepEqual(resUpstream.diagnostic, {
+        code: "upstream_unavailable",
+        detail: "Upstream 502 Bad Gateway",
+      });
+
+      // resolvePlexLibrariesError resolves both breaker and upstream codes
+      const plexBreaker = resolvePlexLibrariesError(
+        { error_code: "service_temporarily_unavailable", detail: "Plex breaker open" },
+        t,
+      );
+      assert.equal(plexBreaker.message, t("admin.errors.service_temporarily_unavailable"));
+      assert.deepEqual(plexBreaker.diagnostic, {
+        code: "service_temporarily_unavailable",
+        detail: "Plex breaker open",
+      });
+
+      const plexUpstream = resolvePlexLibrariesError(
+        { error_code: "upstream_unavailable", detail: "Plex unreachable" },
+        t,
+      );
+      assert.equal(plexUpstream.message, t("admin.errors.upstream_unavailable"));
+      assert.deepEqual(plexUpstream.diagnostic, {
+        code: "upstream_unavailable",
+        detail: "Plex unreachable",
+      });
+    }
+  });
+
+  it("useDownloadRemediation formats localized breaker cooldown and upstream_unavailable in EN and EL", async () => {
+    const item = makeDownload({ hash: "hash-breaker", clean_title: "Dune: Part Two (2024)" });
+    const originalRemediate = api.remediateDownload;
+
+    for (const lng of ["en", "el"]) {
+      await i18n.changeLanguage(lng);
+      const t = i18n.t.bind(i18n);
+      const toasts = [];
+
+      const hook = renderHook(() =>
+        useDownloadRemediation({
+          onToast: (toast) => toasts.push(toast),
+        }),
+      );
+
+      try {
+        // Breaker with positive Retry-After
+        api.remediateDownload = async () => {
+          throw new ApiError(503, "Radarr circuit breaker open", "service_temporarily_unavailable", 24);
+        };
+        await hook.current.remediate(item, "blocklist_and_research");
+        await flushMicrotasks();
+        assert.equal(
+          toasts.at(-1).diagnostic,
+          t("admin.errors.service_temporarily_unavailable_retry", { seconds: 24 }),
+        );
+
+        // Breaker without Retry-After
+        api.remediateDownload = async () => {
+          throw new ApiError(503, "Radarr circuit breaker open", "service_temporarily_unavailable", 0);
+        };
+        await hook.current.remediate(item, "resume_torrent");
+        await flushMicrotasks();
+        assert.equal(
+          toasts.at(-1).diagnostic,
+          t("admin.errors.service_temporarily_unavailable"),
+        );
+
+        // Upstream unavailable
+        api.remediateDownload = async () => {
+          throw new ApiError(502, "qBittorrent 502", "upstream_unavailable");
+        };
+        await hook.current.remediate(item, "resume_torrent");
+        await flushMicrotasks();
+        assert.equal(toasts.at(-1).diagnostic, t("admin.errors.upstream_unavailable"));
+      } finally {
+        api.remediateDownload = originalRemediate;
+        hook.unmount();
+      }
+    }
+  });
+
+  it("resolveRequestMutationError and resolveSubtitleError include cooldown seconds when positive and fall back cleanly when zero or absent", async () => {
+    for (const lng of ["en", "el"]) {
+      await i18n.changeLanguage(lng);
+      const t = i18n.t.bind(i18n);
+
+      const reqFallback = t("requests.errors.unknown");
+      const reqRetry = resolveRequestMutationError(
+        new ApiError(503, "Pulsarr breaker open", "service_temporarily_unavailable", 15),
+        t,
+        reqFallback,
+      );
+      assert.equal(
+        reqRetry.message,
+        t("requests.errors.service_temporarily_unavailable_retry", { seconds: 15 }),
+      );
+      assert.ok(reqRetry.message.includes("15"));
+      assert.ok(!reqRetry.message.includes("{{seconds}}"));
+      assert.deepEqual(reqRetry.diagnostic, { code: "service_temporarily_unavailable" });
+
+      const reqZero = resolveRequestMutationError(
+        new ApiError(503, "Pulsarr breaker open", "service_temporarily_unavailable", 0),
+        t,
+        reqFallback,
+      );
+      assert.equal(reqZero.message, t("requests.errors.service_temporarily_unavailable"));
+
+      const subFallback = t("subtitles.lookupFailed");
+      const subRetry = resolveSubtitleError(
+        new ApiError(503, "Omnisub breaker open", "service_temporarily_unavailable", 27),
+        t,
+        subFallback,
+      );
+      assert.equal(
+        subRetry.message,
+        t("subtitles.errors.service_temporarily_unavailable_retry", { seconds: 27 }),
+      );
+      assert.ok(subRetry.message.includes("27"));
+      assert.ok(!subRetry.message.includes("{{seconds}}"));
+      assert.deepEqual(subRetry.diagnostic, { code: "service_temporarily_unavailable" });
+
+      const subMissing = resolveSubtitleError(
+        new ApiError(503, "Omnisub breaker open", "service_temporarily_unavailable"),
+        t,
+        subFallback,
+      );
+      assert.equal(subMissing.message, t("subtitles.errors.service_temporarily_unavailable"));
+    }
+  });
+});

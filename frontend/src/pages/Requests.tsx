@@ -28,6 +28,7 @@ import {
   NetworkError,
   peekApiCache,
   RequestTimeoutError,
+  resolveApiErrorCodeMessage,
   subscribeApiCache,
   type GetRequestOptions,
   type LeavingSoonItem,
@@ -249,7 +250,13 @@ export function resolveRequestMutationError(
     const errorCode = err.errorCode?.trim() || undefined;
     if (errorCode) {
       return {
-        message: t(`requests.errors.${errorCode}`, { defaultValue: fallback }),
+        message: resolveApiErrorCodeMessage(
+          errorCode,
+          err.retryAfterSeconds,
+          t,
+          "requests.errors",
+          fallback,
+        ),
         diagnostic: { code: errorCode },
       };
     }
@@ -1781,16 +1788,20 @@ export default function RequestsPage() {
   const handleWatchlistCommitError = useCallback(
     (payload: { ratingKey: string; title: string }, err: unknown) => {
       if (!mountedRef.current || hasPendingWatchlistDeleteRef.current()) return;
-      const errorCode = err instanceof ApiError ? err.errorCode : undefined;
+      const errorCode = err instanceof ApiError ? err.errorCode?.trim() || undefined : undefined;
       const errMsg =
         err instanceof RequestTimeoutError
           ? t("common.requestTimeout")
           : err instanceof NetworkError
             ? t("common.offline")
-            : errorCode
-              ? t(`requests.errors.${errorCode}`, {
-                  defaultValue: t("requests.watchlistRemoveFailed"),
-                })
+            : err instanceof ApiError && errorCode
+              ? resolveApiErrorCodeMessage(
+                  errorCode,
+                  err.retryAfterSeconds,
+                  t,
+                  "requests.errors",
+                  t("requests.watchlistRemoveFailed"),
+                )
               : t("requests.watchlistRemoveFailed");
       setToast({
         id: `wl-rm-err-${Date.now()}-${payload.ratingKey}`,
