@@ -152,8 +152,16 @@ test("integration_maintenance mutation badge and title localize cleanly in EN an
     title: "omnisub maintenance disabled",
     detail: { service: "omnisub", maintenance: false, previous: true },
   };
-  assert.equal(formatMutationTitle(disabledItem, tEn), "Omnisub maintenance disabled");
-  assert.equal(formatMutationTitle(disabledItem, tEl), "Απενεργοποιήθηκε η συντήρηση για Omnisub");
+  assert.equal(formatMutationTitle(disabledItem, tEn), "OmniSub maintenance disabled");
+  assert.equal(formatMutationTitle(disabledItem, tEl), "Απενεργοποιήθηκε η συντήρηση για OmniSub");
+
+  const qbItem = {
+    kind: "integration_maintenance",
+    title: "qbittorrent maintenance enabled",
+    detail: { service: "qbittorrent", maintenance: true, previous: false },
+  };
+  assert.equal(formatMutationTitle(qbItem, tEn), "qBittorrent maintenance enabled");
+  assert.equal(formatMutationTitle(qbItem, tEl), "Ενεργοποιήθηκε η συντήρηση για qBittorrent");
 
   // Other mutation kinds preserve their original media title
   const timingItem = {

@@ -3,21 +3,18 @@ import type { TFunction } from "i18next";
 import type { ArrHealthSummary, ArrServiceState, ServerLoad, TelemetryState } from "../api";
 import {
   COMPOSITE_DEGRADED_GROUPS,
+  INTEGRATION_DISPLAY_NAMES,
+  formatDegradedSourceName,
+  formatIntegrationName,
   isCompositeDegradedKeyInMaintenance,
 } from "./maintenanceDegraded";
 
-export { COMPOSITE_DEGRADED_GROUPS, isCompositeDegradedKeyInMaintenance };
-
-/** Canonical brand capitalization for every upstream integration key. */
-export const INTEGRATION_DISPLAY_NAMES: Record<string, string> = {
-  plex: "Plex",
-  tautulli: "Tautulli",
-  radarr: "Radarr",
-  sonarr: "Sonarr",
-  pulsarr: "Pulsarr",
-  qbittorrent: "qBittorrent",
-  omnisub: "OmniSub",
-  maintainerr: "Maintainerr",
+export {
+  COMPOSITE_DEGRADED_GROUPS,
+  INTEGRATION_DISPLAY_NAMES,
+  formatDegradedSourceName,
+  formatIntegrationName,
+  isCompositeDegradedKeyInMaintenance,
 };
 
 /**
@@ -36,19 +33,6 @@ export function filterDegradedForMaintenance(
         !isCompositeDegradedKeyInMaintenance(key, services),
     ),
   );
-}
-
-/**
- * Resolve a raw integration key (e.g. `qbittorrent`, `omnisub`) to its canonical
- * brand display name without relying on CSS `capitalize`.
- */
-export function formatIntegrationName(key: string): string {
-  const normalized = key.trim().toLowerCase();
-  if (INTEGRATION_DISPLAY_NAMES[normalized]) {
-    return INTEGRATION_DISPLAY_NAMES[normalized];
-  }
-  const trimmed = key.trim();
-  return trimmed ? trimmed.charAt(0).toUpperCase() + trimmed.slice(1) : key;
 }
 
 export type ResolvedTelemetryState = TelemetryState | "unreachable";

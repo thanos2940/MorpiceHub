@@ -827,6 +827,11 @@ export const en = {
     unavailable: "Unavailable",
     degradedBannerTitle: "Partial outage: {{services}}",
     degradedBannerAction: "Inspect integrations",
+    degradedSources: {
+      arr_health: "Arr health",
+      downloads: "Downloads",
+      integrations: "Integrations",
+    },
     quotasDegradedBanner: "Pulsarr quota data is currently unavailable. Live limits and held counts could not be loaded.",
     integrationDiag: {
       forceRefresh: "Force refresh",
@@ -2155,6 +2160,11 @@ export const el: typeof en = {
     unavailable: "Μη διαθέσιμο",
     degradedBannerTitle: "Μερική διακοπή: {{services}}",
     degradedBannerAction: "Έλεγχος συνδέσεων",
+    degradedSources: {
+      arr_health: "Υγεία Radarr / Sonarr",
+      downloads: "Λήψεις",
+      integrations: "Συνδέσεις",
+    },
     quotasDegradedBanner: "Τα όρια του Pulsarr δεν είναι διαθέσιμα αυτή τη στιγμή. Δεν ήταν δυνατή η φόρτωση ορίων και εκκρεμών κρατήσεων.",
     integrationDiag: {
       forceRefresh: "Άμεση ανανέωση",

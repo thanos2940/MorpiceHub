@@ -65,7 +65,10 @@ import {
   resolvePlexLibrariesError,
   type ResolvedAdminError,
 } from "../utils/adminLocalization";
-import { isCompositeDegradedKeyInMaintenance } from "../utils/maintenanceDegraded";
+import {
+  formatDegradedSourceName,
+  isCompositeDegradedKeyInMaintenance,
+} from "../utils/maintenanceDegraded";
 import { formatDateOnly, formatDateTime } from "./admin/adminFormatters";
 import type { LazyTab, PendingAdminConfirm, Tab } from "./admin/types";
 
@@ -979,7 +982,8 @@ export default function AdminPage() {
       : {};
     const keys = Object.keys(degradedMap);
     const names = keys
-      .map((k) => k.charAt(0).toUpperCase() + k.slice(1))
+      .map((k) => formatDegradedSourceName(k, t))
+      .filter(Boolean)
       .join(", ");
     return {
       degradedKeys: keys,
@@ -992,7 +996,7 @@ export default function AdminPage() {
         "qbittorrent" in degradedMap,
       streamsDegraded: "tautulli" in degradedMap,
     };
-  }, [overview]);
+  }, [overview, t]);
 
   const { sectionGroups, tabs, tabIndexByKey } = useMemo(() => {
     const groups: SectionGroup[] = [

@@ -11,7 +11,10 @@ import {
   localizePlaybackState,
   resolvePlaybackReasons,
 } from "../utils/widgetI18n";
-import { filterDegradedForMaintenance } from "../utils/statusMappers";
+import {
+  filterDegradedForMaintenance,
+  formatDegradedSourceName,
+} from "../utils/statusMappers";
 import {
   BellIcon,
   CheckIcon,
@@ -263,7 +266,8 @@ export function AdminHealthWidget({ widget }: { widget: AdminHealthData }) {
   );
   const degradedKeys = Object.keys(degradedMap);
   const degradedNames = degradedKeys
-    .map((k) => (k.toLowerCase() === "qbittorrent" ? "qBittorrent" : k.charAt(0).toUpperCase() + k.slice(1)))
+    .map((k) => formatDegradedSourceName(k, t))
+    .filter(Boolean)
     .join(", ");
 
   const configuredServices = services.filter(([, info]) => info.configured);
