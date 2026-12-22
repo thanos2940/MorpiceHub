@@ -26,6 +26,7 @@ from app.db import open_session
 from app.integrations.arr import arr_poster as _arr_poster
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
+    TRANSIENT_SERVICE_ERRORS,
     TTL_METADATA,
     TTL_QUERY,
     IntegrationCallResult,
@@ -1323,6 +1324,8 @@ async def submit_watchlist_request(
     if record_error_audit:
         try:
             await plex_discover.add_to_watchlist(rating_key, plex_token)
+        except TRANSIENT_SERVICE_ERRORS:
+            raise
         except IntegrationError as exc:
             log.warning("Watchlist add failed for %s: %s", title, exc)
             result = "error"

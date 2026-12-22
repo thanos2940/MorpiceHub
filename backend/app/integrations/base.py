@@ -489,6 +489,12 @@ class ServiceMaintenanceError(IntegrationError):
         )
 
 
+TRANSIENT_SERVICE_ERRORS: tuple[type[IntegrationError], ...] = (
+    ServiceMaintenanceError,
+    CircuitBreakerOpenError,
+)
+
+
 def format_service_unavailable_reason(service_label: str, exc: IntegrationError) -> str:
     """Return a safe, user-facing unavailable reason classified by failure type."""
     if isinstance(exc, ServiceMaintenanceError):

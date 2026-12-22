@@ -9,6 +9,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from sqlmodel import select
+
+from app import subtitles
 from app.agent import handlers
 from app.agent.handlers import (
     ToolContext,
@@ -23,18 +26,26 @@ from app.agent.handlers import (
     prepare_download_media,
 )
 from app.agent.loop import _dispatch, execute_confirmation, pending
+from app.integrations import downloads as downloads_mod
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
     CircuitBreakerOpenError,
     IntegrationError,
     ServiceMaintenanceError,
 )
+from app.integrations.maintainerr import maintainerr
 from app.integrations.omnisub import (
     OmnisubCircuitBreakerOpenError,
     OmnisubMaintenanceError,
     omnisub,
 )
-from app.models import User
+from app.integrations.plex import plex
+from app.integrations.plex_discover import plex_discover
+from app.integrations.pulsarr import pulsarr
+from app.integrations.qbittorrent import qbittorrent
+from app.integrations.tautulli import tautulli
+from app.models import RequestAudit, User
+from app.security import encrypt_token
 from app.services import admin_ops
 from app.services.admin_ops import AdminOpsError
 
@@ -665,3 +676,562 @@ async def test_loop_dispatch_and_execute_confirmation_handle_circuit_breaker(
     assert exec_res["retry_after"] == 29
     assert "29" in exec_res["message"]
     assert exec_res["_confirmation_kind"] == "download_media"
+
+
+# ---------------------------------------------------------------------------
+# 6. Real-handler circuit breaker propagation (21 handlers + 2 shared helpers)
+# ---------------------------------------------------------------------------
+
+
+def _assert_cooldown_tool_payload(res: dict, retry_after: int, locale: str) -> None:
+    assert res["circuit_breaker_open"] is True
+    assert res["retryable"] is True
+    assert res["retry_after"] == retry_after
+    assert str(retry_after) in res["error"]
+    if locale == "el":
+        assert "δευτερόλεπτα" in res["error"]
+    else:
+        assert "cooling down" in res["error"].lower()
+    assert "_options" not in res
+
+
+def _assert_cooldown_exec_payload(res: dict, retry_after: int, locale: str, kind: str) -> None:
+    assert res["ok"] is False
+    assert res["retryable"] is True
+    assert res["circuit_breaker_open"] is True
+    assert res["retry_after"] == retry_after
+    assert str(retry_after) in res["message"]
+    if locale == "el":
+        assert "δευτερόλεπτα" in res["message"]
+    else:
+        assert "cooling down" in res["message"].lower()
+    assert res["_confirmation_kind"] == kind
+
+
+def _ensure_viewer_tokens(viewer: User, db) -> None:
+    viewer.tautulli_user_id = viewer.tautulli_user_id or "42"
+    viewer.plex_token_encrypted = encrypt_token("viewer-plex-token")
+    db.add(viewer)
+    db.commit()
+    db.refresh(viewer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+async def test_real_viewer_read_handlers_propagate_circuit_breaker(
+    viewer: User,
+    db,
+    monkeypatch,
+    caplog,
+    locale: str,
+):
+    _ensure_viewer_tokens(viewer, db)
+    ctx = _ctx(viewer, db, locale=locale)
+
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli.test")
+    monkeypatch.setattr(tautulli, "api_key", "key")
+    monkeypatch.setattr(plex, "base_url", "http://plex.test")
+    monkeypatch.setattr(plex, "token", "plex-token")
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test")
+    monkeypatch.setattr(radarr, "api_key", "key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test")
+    monkeypatch.setattr(sonarr, "api_key", "key")
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qbit.test")
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test")
+    monkeypatch.setattr(pulsarr, "api_key", "key")
+
+    with caplog.at_level(logging.INFO, logger="app"):
+        # 1. get_my_playback
+        monkeypatch.setattr(
+            tautulli,
+            "get_user_sessions",
+            AsyncMock(side_effect=CircuitBreakerOpenError("tautulli", retry_after=15)),
+        )
+        res = await _dispatch(ctx, "get_my_playback", {})
+        _assert_cooldown_tool_payload(res, 15, locale)
+
+        # 2. get_my_playback_history
+        monkeypatch.setattr(
+            handlers,
+            "_fetch_tautulli_user_history",
+            AsyncMock(side_effect=CircuitBreakerOpenError("tautulli", retry_after=16)),
+        )
+        res = await _dispatch(ctx, "get_my_playback_history", {})
+        _assert_cooldown_tool_payload(res, 16, locale)
+
+        # 3. get_server_load
+        monkeypatch.setattr(
+            tautulli,
+            "get_server_load",
+            AsyncMock(side_effect=CircuitBreakerOpenError("tautulli", retry_after=17)),
+        )
+        res = await _dispatch(ctx, "get_server_load", {})
+        _assert_cooldown_tool_payload(res, 17, locale)
+
+        # 4a. check_media: all queried services open -> max retry_after
+        monkeypatch.setattr(
+            radarr,
+            "describe",
+            AsyncMock(side_effect=CircuitBreakerOpenError("radarr", retry_after=11)),
+        )
+        monkeypatch.setattr(
+            plex,
+            "search",
+            AsyncMock(side_effect=CircuitBreakerOpenError("plex", retry_after=24)),
+        )
+        res = await _dispatch(ctx, "check_media", {"title": "Arrival", "media_type": "movie"})
+        _assert_cooldown_tool_payload(res, 24, locale)
+
+        # 4b. check_media: partial open breaker -> omit escalate option, attach localized note
+        monkeypatch.setattr(
+            plex,
+            "search",
+            AsyncMock(return_value=[]),
+        )
+        res_partial = await _dispatch(
+            ctx, "check_media", {"title": "Arrival", "media_type": "movie"}
+        )
+        assert res_partial["found"] is False
+        assert res_partial["circuit_breaker_open"] is True
+        assert res_partial["retry_after"] == 11
+        assert "11" in res_partial["circuit_breaker_note"]
+        if locale == "el":
+            assert "δευτερόλεπτα" in res_partial["circuit_breaker_note"]
+        else:
+            assert "cooling down" in res_partial["circuit_breaker_note"].lower()
+        assert all(
+            opt.get("intent") != "escalate" for opt in (res_partial.get("_options") or [])
+        )
+
+        # 5a. get_media_tracks: plex.search open breaker
+        monkeypatch.setattr(
+            plex,
+            "search",
+            AsyncMock(side_effect=CircuitBreakerOpenError("plex", retry_after=18)),
+        )
+        res = await _dispatch(ctx, "get_media_tracks", {"title": "Arrival"})
+        _assert_cooldown_tool_payload(res, 18, locale)
+
+        # 5b. get_media_tracks + PlexClient.get_media_tracks: plex.get open breaker & maintenance
+        monkeypatch.setattr(
+            plex,
+            "search",
+            AsyncMock(
+                return_value=[
+                    {"rating_key": "999", "title": "Arrival", "year": 2016, "media_type": "movie"}
+                ]
+            ),
+        )
+        monkeypatch.setattr(
+            plex,
+            "get",
+            AsyncMock(side_effect=CircuitBreakerOpenError("plex", retry_after=19)),
+        )
+        res = await _dispatch(ctx, "get_media_tracks", {"title": "Arrival"})
+        _assert_cooldown_tool_payload(res, 19, locale)
+        assert res.get("found") is not False
+
+        monkeypatch.setattr(
+            plex,
+            "get",
+            AsyncMock(side_effect=ServiceMaintenanceError("plex")),
+        )
+        res_maint = await _dispatch(ctx, "get_media_tracks", {"title": "Arrival"})
+        assert res_maint["maintenance"] is True
+        assert res_maint["retryable"] is True
+        assert res_maint.get("found") is not False
+
+        # 6. get_download_status
+        monkeypatch.setattr(
+            downloads_mod,
+            "get_filtered_download_telemetry",
+            AsyncMock(side_effect=CircuitBreakerOpenError("qbittorrent", retry_after=20)),
+        )
+        res = await _dispatch(ctx, "get_download_status", {})
+        _assert_cooldown_tool_payload(res, 20, locale)
+
+        # 7. get_playback_logs
+        monkeypatch.setattr(
+            plex,
+            "get_server_log",
+            AsyncMock(side_effect=CircuitBreakerOpenError("plex", retry_after=21)),
+        )
+        monkeypatch.setattr(tautulli, "get_users", AsyncMock(return_value=[]))
+        res = await _dispatch(ctx, "get_playback_logs", {})
+        _assert_cooldown_tool_payload(res, 21, locale)
+
+        # 8. get_my_requests
+        monkeypatch.setattr(
+            handlers,
+            "ensure_pulsarr_user_id",
+            AsyncMock(side_effect=CircuitBreakerOpenError("pulsarr", retry_after=22)),
+        )
+        res = await _dispatch(ctx, "get_my_requests", {})
+        _assert_cooldown_tool_payload(res, 22, locale)
+
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+async def test_real_viewer_prepare_and_execute_handlers_propagate_circuit_breaker(
+    viewer: User,
+    db,
+    monkeypatch,
+    caplog,
+    locale: str,
+):
+    _ensure_viewer_tokens(viewer, db)
+    ctx = _ctx(viewer, db, locale=locale)
+
+    monkeypatch.setattr(maintainerr, "base_url", "http://maintainerr.test")
+    monkeypatch.setattr(pulsarr, "base_url", None)
+
+    with caplog.at_level(logging.INFO, logger="app"):
+        # 9. prepare_request_media
+        monkeypatch.setattr(
+            plex_discover,
+            "search",
+            AsyncMock(side_effect=CircuitBreakerOpenError("plex-discover", retry_after=23)),
+        )
+        res = await _dispatch(ctx, "request_media", {"title": "Dune"})
+        _assert_cooldown_tool_payload(res, 23, locale)
+
+        # 10. prepare_remove_from_watchlist
+        monkeypatch.setattr(
+            plex_discover,
+            "get_watchlist",
+            AsyncMock(side_effect=CircuitBreakerOpenError("plex-discover", retry_after=24)),
+        )
+        res = await _dispatch(ctx, "remove_from_watchlist", {"title": "Dune"})
+        _assert_cooldown_tool_payload(res, 24, locale)
+
+        # 11. prepare_rescue_leaving_soon
+        monkeypatch.setattr(
+            maintainerr,
+            "get_leaving_soon",
+            AsyncMock(side_effect=CircuitBreakerOpenError("maintainerr", retry_after=25)),
+        )
+        res = await _dispatch(ctx, "rescue_leaving_soon", {"title": "Dune"})
+        _assert_cooldown_tool_payload(res, 25, locale)
+
+        # 12a. execute_request_media: CircuitBreakerOpenError -> releases token & 0 error audits
+        monkeypatch.setattr(
+            plex_discover,
+            "add_to_watchlist",
+            AsyncMock(side_effect=CircuitBreakerOpenError("plex-discover", retry_after=26)),
+        )
+        before_audits = len(db.exec(select(RequestAudit)).all())
+        tok = pending.add(
+            viewer.id or 0,
+            1,
+            {
+                "kind": "request_media",
+                "candidates": [{"rating_key": "rk-1", "title": "Dune", "media_type": "movie"}],
+            },
+        )
+        try:
+            exec_res = await execute_confirmation(ctx, tok, 0)
+            assert pending.claim(tok, viewer.id or 0) is not None
+        finally:
+            pending.consume(tok)
+        _assert_cooldown_exec_payload(exec_res, 26, locale, "request_media")
+        assert len(db.exec(select(RequestAudit)).all()) == before_audits
+
+        # 12b. execute_request_media: ServiceMaintenanceError -> releases token & 0 error audits
+        monkeypatch.setattr(
+            plex_discover,
+            "add_to_watchlist",
+            AsyncMock(side_effect=ServiceMaintenanceError("plex-discover")),
+        )
+        tok_m = pending.add(
+            viewer.id or 0,
+            1,
+            {
+                "kind": "request_media",
+                "candidates": [{"rating_key": "rk-1", "title": "Dune", "media_type": "movie"}],
+            },
+        )
+        try:
+            maint_res = await execute_confirmation(ctx, tok_m, 0)
+            assert pending.claim(tok_m, viewer.id or 0) is not None
+        finally:
+            pending.consume(tok_m)
+        assert maint_res["ok"] is False
+        assert maint_res["retryable"] is True
+        assert maint_res["maintenance"] is True
+        assert len(db.exec(select(RequestAudit)).all()) == before_audits
+
+        # 13. execute_remove_from_watchlist
+        monkeypatch.setattr(
+            plex_discover,
+            "remove_from_watchlist",
+            AsyncMock(side_effect=CircuitBreakerOpenError("plex-discover", retry_after=27)),
+        )
+        tok_rm = pending.add(
+            viewer.id or 0,
+            1,
+            {"kind": "remove_from_watchlist", "rating_key": "rk-1", "title": "Dune"},
+        )
+        try:
+            rm_res = await execute_confirmation(ctx, tok_rm, None)
+            assert pending.claim(tok_rm, viewer.id or 0) is not None
+        finally:
+            pending.consume(tok_rm)
+        _assert_cooldown_exec_payload(rm_res, 27, locale, "remove_from_watchlist")
+
+        # 14. execute_rescue_leaving_soon
+        monkeypatch.setattr(
+            maintainerr,
+            "rescue_item",
+            AsyncMock(side_effect=CircuitBreakerOpenError("maintainerr", retry_after=28)),
+        )
+        tok_rescue = pending.add(
+            viewer.id or 0,
+            1,
+            {
+                "kind": "rescue_leaving_soon",
+                "media_server_id": "ms-1",
+                "collection_id": 7,
+                "title": "Dune",
+            },
+        )
+        try:
+            rescue_res = await execute_confirmation(ctx, tok_rescue, None)
+            assert pending.claim(tok_rescue, viewer.id or 0) is not None
+        finally:
+            pending.consume(tok_rescue)
+        _assert_cooldown_exec_payload(rescue_res, 28, locale, "rescue_leaving_soon")
+
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+async def test_real_subtitle_handlers_propagate_circuit_breaker(
+    viewer: User,
+    db,
+    monkeypatch,
+    caplog,
+    locale: str,
+):
+    ctx = _ctx(viewer, db, locale=locale)
+    monkeypatch.setattr(omnisub, "base_url", "http://omnisub.test")
+    monkeypatch.setattr(omnisub, "api_key", "omni-key")
+
+    movie_item = {
+        "media_type": "movie",
+        "title": "Arrival",
+        "year": 2016,
+        "tmdb_id": 329865,
+        "poster": None,
+    }
+    show_item = {
+        "media_type": "show",
+        "title": "Severance",
+        "year": 2022,
+        "tvdb_id": 371980,
+        "poster": None,
+        "seasons": [
+            {"season": 1, "episode_file_count": 9},
+            {"season": 2, "episode_file_count": 10},
+        ],
+    }
+
+    with caplog.at_level(logging.INFO, logger="app"):
+        # 15. check_subtitles
+        monkeypatch.setattr(
+            subtitles,
+            "find_library_titles_with_status",
+            AsyncMock(
+                return_value=subtitles.LibraryTitleSearchResult(
+                    items=[movie_item], degraded={}, maintenance=[]
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            subtitles,
+            "lookup",
+            AsyncMock(side_effect=OmnisubCircuitBreakerOpenError(29)),
+        )
+        res = await _dispatch(ctx, "check_subtitles", {"title": "Arrival"})
+        _assert_cooldown_tool_payload(res, 29, locale)
+
+        # 16a. prepare_request_subtitles (single lookup)
+        monkeypatch.setattr(subtitles, "find_library_titles", AsyncMock(return_value=[movie_item]))
+        monkeypatch.setattr(
+            subtitles,
+            "lookup",
+            AsyncMock(side_effect=OmnisubCircuitBreakerOpenError(30)),
+        )
+        res = await _dispatch(ctx, "request_subtitles", {"title": "Arrival"})
+        _assert_cooldown_tool_payload(res, 30, locale)
+
+        # 16b. prepare_request_subtitles -> _prepare_whole_show
+        monkeypatch.setattr(subtitles, "find_library_titles", AsyncMock(return_value=[show_item]))
+        monkeypatch.setattr(
+            subtitles,
+            "show_plan",
+            AsyncMock(side_effect=OmnisubCircuitBreakerOpenError(31)),
+        )
+        res = await _dispatch(ctx, "request_subtitles", {"title": "Severance"})
+        _assert_cooldown_tool_payload(res, 31, locale)
+
+        # 17. prepare_fix_subtitle_timing
+        monkeypatch.setattr(subtitles, "find_library_titles", AsyncMock(return_value=[movie_item]))
+        monkeypatch.setattr(
+            subtitles,
+            "lookup",
+            AsyncMock(side_effect=OmnisubCircuitBreakerOpenError(32)),
+        )
+        res = await _dispatch(
+            ctx,
+            "fix_subtitle_timing",
+            {"title": "Arrival", "direction": "early", "amount_ms": 500},
+        )
+        _assert_cooldown_tool_payload(res, 32, locale)
+
+        # 18. execute_request_subtitles
+        monkeypatch.setattr(
+            subtitles,
+            "submit",
+            AsyncMock(side_effect=OmnisubCircuitBreakerOpenError(33)),
+        )
+        tok_sub = pending.add(
+            viewer.id or 0,
+            1,
+            {"kind": "request_subtitles", "item": movie_item, "season": None, "episodes": None},
+        )
+        try:
+            sub_res = await execute_confirmation(ctx, tok_sub, None)
+            assert pending.claim(tok_sub, viewer.id or 0) is not None
+        finally:
+            pending.consume(tok_sub)
+        _assert_cooldown_exec_payload(sub_res, 33, locale, "request_subtitles")
+
+        # 19. execute_fix_subtitle_timing
+        monkeypatch.setattr(
+            subtitles,
+            "shift_timing",
+            AsyncMock(side_effect=OmnisubCircuitBreakerOpenError(34)),
+        )
+        tok_fix = pending.add(
+            viewer.id or 0,
+            1,
+            {
+                "kind": "fix_subtitle_timing",
+                "item": movie_item,
+                "direction": "early",
+                "amount_ms": 500,
+            },
+        )
+        try:
+            fix_res = await execute_confirmation(ctx, tok_fix, None)
+            assert pending.claim(tok_fix, viewer.id or 0) is not None
+        finally:
+            pending.consume(tok_fix)
+        _assert_cooldown_exec_payload(fix_res, 34, locale, "fix_subtitle_timing")
+
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+async def test_real_admin_prepare_handlers_propagate_maintenance_and_circuit_breaker(
+    owner: User,
+    db,
+    monkeypatch,
+    caplog,
+    locale: str,
+):
+    ctx = _ctx(owner, db, locale=locale)
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test")
+    monkeypatch.setattr(pulsarr, "api_key", "key")
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test")
+    monkeypatch.setattr(radarr, "api_key", "key")
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qbit.test")
+
+    with caplog.at_level(logging.INFO, logger="app"):
+        # 20. prepare_admin_review_pulsarr_approval: CircuitBreakerOpenError & ServiceMaintenanceError
+        monkeypatch.setattr(
+            pulsarr,
+            "get_all_pending_approvals",
+            AsyncMock(side_effect=CircuitBreakerOpenError("pulsarr", retry_after=35)),
+        )
+        res = await _dispatch(
+            ctx,
+            "admin_review_pulsarr_approval",
+            {"request_id": "101", "decision": "approve"},
+        )
+        _assert_cooldown_tool_payload(res, 35, locale)
+        assert "confirmation" not in res
+
+        monkeypatch.setattr(
+            pulsarr,
+            "get_all_pending_approvals",
+            AsyncMock(side_effect=ServiceMaintenanceError("pulsarr")),
+        )
+        res_m = await _dispatch(
+            ctx,
+            "admin_review_pulsarr_approval",
+            {"request_id": "101", "decision": "approve"},
+        )
+        assert res_m["maintenance"] is True
+        assert res_m["retryable"] is True
+        assert "confirmation" not in res_m
+
+        # 21a. prepare_admin_fix_stuck_download (blocklist_and_research): AdminOpsError.cause breaker
+        breaker_radarr = CircuitBreakerOpenError("radarr", retry_after=36)
+        monkeypatch.setattr(
+            admin_ops,
+            "get_downloads",
+            AsyncMock(
+                side_effect=AdminOpsError(
+                    "upstream",
+                    "downloads unavailable",
+                    cause=breaker_radarr,
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            radarr,
+            "get_queue",
+            AsyncMock(side_effect=breaker_radarr),
+        )
+        res = await _dispatch(
+            ctx,
+            "admin_fix_stuck_download",
+            {"title": "Arrival", "action": "blocklist_and_research", "media_type": "movie"},
+        )
+        _assert_cooldown_tool_payload(res, 36, locale)
+
+        # 21b. prepare_admin_fix_stuck_download (resume_torrent): ServiceMaintenanceError
+        maint_qbit = ServiceMaintenanceError("qbittorrent")
+        monkeypatch.setattr(
+            admin_ops,
+            "get_downloads",
+            AsyncMock(
+                side_effect=AdminOpsError(
+                    "upstream",
+                    "downloads paused",
+                    cause=maint_qbit,
+                )
+            ),
+        )
+        monkeypatch.setattr(radarr, "get_queue", AsyncMock(return_value=[]))
+        monkeypatch.setattr(
+            qbittorrent,
+            "find_download",
+            AsyncMock(side_effect=maint_qbit),
+        )
+        res_m2 = await _dispatch(
+            ctx,
+            "admin_fix_stuck_download",
+            {"title": "Arrival", "action": "resume_torrent", "media_type": "movie"},
+        )
+        assert res_m2["maintenance"] is True
+        assert res_m2["retryable"] is True
+
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
