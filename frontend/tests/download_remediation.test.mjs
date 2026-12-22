@@ -172,9 +172,12 @@ function makeDownload(overrides = {}) {
 
 let viteServer;
 let helpers;
+let hookMod;
 let useDownloadRemediation;
 let api;
 let ApiError;
+let NetworkError;
+let RequestTimeoutError;
 let i18n;
 
 const originalFetch = globalThis.fetch;
@@ -191,11 +194,13 @@ before(async () => {
   i18n = i18nMod.default;
   await i18n.changeLanguage("en");
   helpers = await viteServer.ssrLoadModule("/src/utils/downloadRemediation.ts");
-  const hookMod = await viteServer.ssrLoadModule("/src/hooks/useDownloadRemediation.ts");
+  hookMod = await viteServer.ssrLoadModule("/src/hooks/useDownloadRemediation.ts");
   const apiMod = await viteServer.ssrLoadModule("/src/api.ts");
   useDownloadRemediation = hookMod.useDownloadRemediation;
   api = apiMod.api;
   ApiError = apiMod.ApiError;
+  NetworkError = apiMod.NetworkError;
+  RequestTimeoutError = apiMod.RequestTimeoutError;
 });
 
 after(async () => {
@@ -278,24 +283,9 @@ describe("downloadRemediation pure helpers", () => {
     });
   });
 
-  it("resolves error details from ApiError, Error, and fallback", () => {
-    assert.equal(
-      helpers.resolveRemediationErrorDetail(new ApiError(502, "Radarr rejected blocklist"), "Fallback"),
-      "Radarr rejected blocklist",
-    );
-    assert.equal(
-      helpers.resolveRemediationErrorDetail(new ApiError(500, ""), "Fallback"),
-      "Fallback",
-    );
-    assert.equal(
-      helpers.resolveRemediationErrorDetail(new Error("Custom error"), "Fallback"),
-      "Custom error",
-    );
-    assert.equal(
-      helpers.resolveRemediationErrorDetail(new Error("network_unavailable"), "Fallback"),
-      "Fallback",
-    );
-    assert.equal(helpers.resolveRemediationErrorDetail("oops", "Fallback"), "Fallback");
+  it("retires resolveRemediationErrorDetail so callers cannot bypass resolveAdminError", () => {
+    assert.equal("resolveRemediationErrorDetail" in helpers, false);
+    assert.equal("resolveRemediationErrorDetail" in hookMod, false);
   });
 });
 
@@ -363,7 +353,7 @@ describe("useDownloadRemediation hook", () => {
     }
   });
 
-  it("emits standardized error toast with cleanTitle in message and detail in diagnostic", async () => {
+  it("emits standardized error toast with cleanTitle in message and structured diagnostic", async () => {
     const item = makeDownload({ hash: "hash-err", clean_title: "Andor - S01E01" });
     const originalRemediate = api.remediateDownload;
     api.remediateDownload = async () => {
@@ -393,10 +383,114 @@ describe("useDownloadRemediation hook", () => {
       assert.equal(errToast.type, "error");
       assert.equal(errToast.title, i18n.t("admin.ops.remediateFailedTitle"));
       assert.equal(errToast.message, "Andor - S01E01");
-      assert.equal(errToast.diagnostic, "qBittorrent unreachable");
+      assert.deepEqual(errToast.diagnostic, {
+        code: 502,
+        detail: "qBittorrent unreachable",
+      });
     } finally {
       api.remediateDownload = originalRemediate;
       hook.unmount();
+    }
+  });
+
+  it("localizes Greek remediation errors for onError and toast diagnostics, including NetworkError and RequestTimeoutError", async () => {
+    const item = makeDownload({ hash: "hash-el", clean_title: "Dune: Part Two (2024)" });
+    const originalRemediate = api.remediateDownload;
+    await i18n.changeLanguage("el");
+
+    const toasts = [];
+    const inlineErrors = [];
+    const hook = renderHook(() =>
+      useDownloadRemediation({
+        onToast: (toast) => toasts.push(toast),
+      }),
+    );
+
+    try {
+      // 1. Unmapped ApiError with onError passes Greek fallback instead of raw English detail
+      api.remediateDownload = async () => {
+        throw new ApiError(503, "Radarr upstream unavailable", "service_temporarily_unavailable");
+      };
+      const ok1 = await hook.current.remediate(item, "blocklist_and_research", {
+        onError: (msg) => inlineErrors.push(msg),
+      });
+      await flushMicrotasks();
+      assert.equal(ok1, false);
+      assert.equal(inlineErrors.at(-1), i18n.t("common.error"));
+      assert.match(inlineErrors.at(-1), /[\u0370-\u03FF]/);
+      assert.notEqual(inlineErrors.at(-1), "Radarr upstream unavailable");
+
+      // 2. Mapped ApiError with onError passes Greek admin.errors.<errorCode>
+      api.remediateDownload = async () => {
+        throw new ApiError(503, "qBittorrent is not configured.", "qbittorrent_not_configured");
+      };
+      await hook.current.remediate(item, "blocklist_and_research", {
+        onError: (msg) => inlineErrors.push(msg),
+      });
+      await flushMicrotasks();
+      assert.equal(inlineErrors.at(-1), i18n.t("admin.errors.qbittorrent_not_configured"));
+      assert.match(inlineErrors.at(-1), /[\u0370-\u03FF]/);
+
+      // 3. Plain Error with onError passes Greek fallback instead of raw English message
+      api.remediateDownload = async () => {
+        throw new Error("Raw English failure");
+      };
+      await hook.current.remediate(item, "blocklist_and_research", {
+        onError: (msg) => inlineErrors.push(msg),
+      });
+      await flushMicrotasks();
+      assert.equal(inlineErrors.at(-1), i18n.t("common.error"));
+      assert.notEqual(inlineErrors.at(-1), "Raw English failure");
+
+      // 4. NetworkError with onError localizes to Greek common.offline
+      api.remediateDownload = async () => {
+        throw new NetworkError();
+      };
+      await hook.current.remediate(item, "blocklist_and_research", {
+        onError: (msg) => inlineErrors.push(msg),
+      });
+      await flushMicrotasks();
+      assert.equal(inlineErrors.at(-1), i18n.t("common.offline"));
+      assert.match(inlineErrors.at(-1), /[\u0370-\u03FF]/);
+
+      // 5. NetworkError without onError sets toast message to Greek common.offline
+      await hook.current.remediate(item, "resume_torrent");
+      await flushMicrotasks();
+      const netToast = toasts.at(-1);
+      assert.equal(netToast.type, "error");
+      assert.equal(netToast.title, i18n.t("admin.ops.remediateFailedTitle"));
+      assert.equal(netToast.message, i18n.t("common.offline"));
+      assert.equal(netToast.diagnostic, undefined);
+
+      // 6. RequestTimeoutError without onError sets toast message to Greek common.requestTimeout
+      api.remediateDownload = async () => {
+        throw new RequestTimeoutError();
+      };
+      await hook.current.remediate(item, "resume_torrent");
+      await flushMicrotasks();
+      const timeoutToast = toasts.at(-1);
+      assert.equal(timeoutToast.type, "error");
+      assert.equal(timeoutToast.message, i18n.t("common.requestTimeout"));
+      assert.equal(timeoutToast.diagnostic, undefined);
+
+      // 7. Unmapped ApiError without onError keeps raw detail inside toast diagnostic
+      api.remediateDownload = async () => {
+        throw new ApiError(502, "Upstream 502 Bad Gateway", "upstream_unavailable");
+      };
+      await hook.current.remediate(item, "resume_torrent");
+      await flushMicrotasks();
+      const apiToast = toasts.at(-1);
+      assert.equal(apiToast.type, "error");
+      assert.equal(apiToast.title, i18n.t("admin.ops.remediateFailedTitle"));
+      assert.equal(apiToast.message, "Dune: Part Two (2024)");
+      assert.deepEqual(apiToast.diagnostic, {
+        code: "upstream_unavailable",
+        detail: "Upstream 502 Bad Gateway",
+      });
+    } finally {
+      api.remediateDownload = originalRemediate;
+      hook.unmount();
+      await i18n.changeLanguage("en");
     }
   });
 });

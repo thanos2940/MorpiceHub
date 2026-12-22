@@ -4,6 +4,9 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { StaticRouter } from "react-router-dom/server.js";
 import { createServer } from "vite";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -28,10 +31,12 @@ const server = await createServer({
 const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
 const apiMod = await server.ssrLoadModule("./src/api.ts");
 const adminMod = await server.ssrLoadModule("./src/pages/Admin.tsx");
+const streamsTabMod = await server.ssrLoadModule("./src/pages/admin/StreamsTab.tsx");
 const chatMod = await server.ssrLoadModule("./src/pages/Chat.tsx");
 const i18n = i18nMod.default;
 const { ApiError, NetworkError } = apiMod;
 const { resolveAdminErrorMessage } = adminMod;
+const StreamsTab = streamsTabMod.default;
 const { resolveConfirmationErrorText } = chatMod;
 
 test.after(() => server.close());
@@ -159,4 +164,75 @@ test("handleResetBreaker routes probe failures through resolveProbeError and err
     /resolveAdminErrorMessage\(/,
     "handleResetBreaker must not call resolveAdminErrorMessage",
   );
+});
+
+test("StreamsTab always renders localized status.arrHealthErrorFallback ahead of secondary monospace err.errorDetail", async () => {
+  const streamsSrc = fs.readFileSync(
+    path.join(FRONTEND_ROOT, "src/pages/admin/StreamsTab.tsx"),
+    "utf8",
+  );
+
+  assert.doesNotMatch(
+    streamsSrc,
+    /err\.errorDetail\s*\|\|\s*t\("status\.arrHealthErrorFallback"\)/,
+    "StreamsTab.tsx must never render raw err.errorDetail ahead of localized status.arrHealthErrorFallback",
+  );
+  assert.match(
+    streamsSrc,
+    /\{t\("status\.arrHealthErrorFallback"\)\}[\s\S]*?\{err\.errorDetail\s*&&\s*\(\s*<p[^>]*font-mono text-caption text-label-2[^>]*>\s*\{err\.errorDetail\}\s*<\/p>\s*\)\}/,
+    "StreamsTab.tsx must render status.arrHealthErrorFallback as primary copy above secondary monospace err.errorDetail",
+  );
+
+  await i18n.changeLanguage("el");
+  try {
+    const html = renderToStaticMarkup(
+      React.createElement(
+        StaticRouter,
+        { location: "/admin" },
+        React.createElement(StreamsTab, {
+          overview: {
+            services: {
+              radarr: { configured: true, reachable: false },
+              sonarr: { configured: true, reachable: false },
+            },
+            disks: [],
+            arr_health: {
+              radarr: [],
+              sonarr: [],
+              degraded: {
+                radarr: "Connection refused by upstream",
+                sonarr: "   ",
+              },
+            },
+          },
+          sessionsData: null,
+          hasStreamsError: false,
+          retrying: false,
+          onRetry: () => {},
+        }),
+      ),
+    );
+
+    const greekFallback = i18n.t("status.arrHealthErrorFallback");
+    assert.match(greekFallback, /[\u0370-\u03FF]/);
+
+    const fallbackIdx = html.indexOf(greekFallback);
+    const detailIdx = html.indexOf("Connection refused by upstream");
+    assert.ok(fallbackIdx !== -1, "Expected Greek arrHealthErrorFallback in rendered HTML");
+    assert.ok(detailIdx !== -1, "Expected secondary monospace errorDetail in rendered HTML");
+    assert.ok(
+      fallbackIdx < detailIdx,
+      "Localized arrHealthErrorFallback must appear before raw errorDetail",
+    );
+
+    // Count secondary diagnostic monospace paragraphs: only Radarr has non-empty detail, Sonarr's whitespace-only detail is omitted
+    const diagMatches = html.match(/font-mono text-caption text-label-2/g) ?? [];
+    assert.equal(
+      diagMatches.length,
+      1,
+      "Expected secondary monospace diagnostic line only for non-empty errorDetail (whitespace-only omitted)",
+    );
+  } finally {
+    await i18n.changeLanguage("en");
+  }
 });

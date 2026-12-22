@@ -1,4 +1,4 @@
-import { ApiError, type DownloadItem, type DownloadRemediatePayload } from "../api";
+import type { DownloadItem, DownloadRemediatePayload } from "../api";
 import { getCleanMediaTitle } from "./media";
 
 export type DownloadRemediationAction = "blocklist_and_research" | "resume_torrent";
@@ -43,14 +43,4 @@ export function buildDownloadRemediatePayload(
     media_type: item.media_type ?? null,
     title: cleanTitle,
   };
-}
-
-export function resolveRemediationErrorDetail(err: unknown, fallback: string): string {
-  if (err instanceof ApiError && typeof err.detail === "string" && err.detail) {
-    return err.detail;
-  }
-  if (err instanceof Error && err.message && err.message !== "network_unavailable") {
-    return err.message;
-  }
-  return fallback;
 }

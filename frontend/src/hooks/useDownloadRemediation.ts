@@ -1,15 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { api, ApiError, type DownloadItem } from "../api";
+import { api, NetworkError, RequestTimeoutError, type DownloadItem } from "../api";
 import type { ToastData } from "../components/Toast";
+import { resolveAdminError } from "../utils/adminLocalization";
 import {
   buildDownloadRemediatePayload,
   canBlocklistDownload,
   canResumeDownload,
   getDownloadActionKey,
   getDownloadItemKey,
-  resolveRemediationErrorDetail,
   type DownloadRemediationAction,
 } from "../utils/downloadRemediation";
 import { getCleanMediaTitle } from "../utils/media";
@@ -20,7 +20,6 @@ export {
   canResumeDownload,
   getDownloadActionKey,
   getDownloadItemKey,
-  resolveRemediationErrorDetail,
   type DownloadRemediationAction,
 };
 
@@ -95,22 +94,19 @@ export function useDownloadRemediation({
         return true;
       } catch (err) {
         if (!mountedRef.current) return false;
-        // Prefer the localized admin.errors.<error_code> copy over the raw English detail.
-        const detail =
-          err instanceof ApiError && err.errorCode
-            ? t(`admin.errors.${err.errorCode}`, {
-                defaultValue: resolveRemediationErrorDetail(err, t("common.error")),
-              })
-            : resolveRemediationErrorDetail(err, t("common.error"));
+        const resolved = resolveAdminError(err, t, t("common.error"));
         if (options?.onError) {
-          options.onError(detail);
+          options.onError(resolved.message);
         } else {
           onToastRef.current({
             id: `remediate-err-${Date.now()}`,
             type: "error",
             title: t("admin.ops.remediateFailedTitle"),
-            message: cleanTitle,
-            diagnostic: detail,
+            message:
+              err instanceof NetworkError || err instanceof RequestTimeoutError
+                ? resolved.message
+                : cleanTitle,
+            diagnostic: resolved.diagnostic,
           });
         }
         return false;
