@@ -17,7 +17,18 @@ import pytest
 import respx
 
 from app.agent.handlers import ToolContext, get_playback_logs
-from app.agent.log_analysis import _parse_timestamp, extract_relevant_lines, redact
+from app.agent.log_analysis import (
+    BORING,
+    INTERESTING,
+    LINE_RE,
+    LOUD,
+    _iter_lines_reversed,
+    _normalize_markers,
+    _parse_timestamp,
+    _redact_secrets_only,
+    extract_relevant_lines,
+    redact,
+)
 from app.integrations.base import (
     DEFAULT_CONNECT_TIMEOUT,
     CircuitBreakerOpenError,
@@ -580,5 +591,230 @@ def test_marker_scaling_preserves_output_across_marker_counts():
     assert len(out_60["lines"]) == 6
     assert out_60["scanned"] == 6_000
     assert all("other_user_42" not in ln for ln in out_60["lines"])
+
+
+# ---------------------------------------------------------------------------
+# Streaming reverse scan, microsecond cutoffs, irregular headers, and parity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "\n",
+        "\r\n",
+        "\n\n",
+        "\r\n\r\n",
+        "single line",
+        "single line\n",
+        "single line\r\n",
+        "first\nsecond\nthird",
+        "first\nsecond\nthird\n",
+        "first\r\nsecond\r\nthird\r\n",
+        "first\r\nsecond\nthird\r\n\n",
+        "first\rsecond\rthird\r",
+        "\nleading empty\n",
+    ],
+)
+def test_iter_lines_reversed_matches_splitlines_exactly(raw: str):
+    assert list(_iter_lines_reversed(raw)) == list(reversed(raw.splitlines()))
+
+
+def test_extract_relevant_lines_handles_crlf_trailing_newlines_and_cr_only():
+    entries = [
+        line(2, "DEBUG", "Transcoding Dune: Part Two for nikos"),
+        line(1, "ERROR", "Transcoder stalled"),
+    ]
+    expected = extract_relevant_lines("\n".join(entries), own_markers=["nikos"], now=NOW)
+    assert extract_relevant_lines("\n".join(entries) + "\n", own_markers=["nikos"], now=NOW) == expected
+    assert extract_relevant_lines("\r\n".join(entries) + "\r\n", own_markers=["nikos"], now=NOW) == expected
+    assert extract_relevant_lines("\r".join(entries) + "\r", own_markers=["nikos"], now=NOW) == expected
+
+
+def test_microsecond_cutoff_boundaries_match_datetime_comparison():
+    # Exact millisecond cutoff (microsecond % 1000 == 0): equal ms is KEPT, -1 ms breaks.
+    now_exact = datetime(2026, 9, 9, 21, 0, 0, 123_000)
+    raw_exact = build(
+        "Sep 09, 2026 20:30:00.122 [0x1] ERROR - Transcoder before cutoff",
+        "Sep 09, 2026 20:30:00.123 [0x1] ERROR - Transcoder exact cutoff",
+        "Sep 09, 2026 20:30:00.124 [0x1] ERROR - Transcoder after cutoff",
+    )
+    out_exact = extract_relevant_lines(raw_exact, within_minutes=30, now=now_exact)
+    assert [ln.split(" - ", 1)[1] for ln in out_exact["lines"]] == [
+        "Transcoder exact cutoff",
+        "Transcoder after cutoff",
+    ]
+    assert out_exact["scanned"] == 3
+
+    # Nonzero sub-millisecond cutoff (microsecond % 1000 != 0): equal ms is < cutoff so it BREAKS.
+    now_sub_ms = datetime(2026, 9, 9, 21, 0, 0, 123_456)
+    out_sub_ms = extract_relevant_lines(raw_exact, within_minutes=30, now=now_sub_ms)
+    assert [ln.split(" - ", 1)[1] for ln in out_sub_ms["lines"]] == [
+        "Transcoder after cutoff",
+    ]
+    assert out_sub_ms["scanned"] == 2
+
+
+def test_irregular_whitespace_and_nonstandard_headers_match_line_re():
+    ts = (NOW - timedelta(minutes=2)).strftime("%b %d, %Y %H:%M:%S.%f")[:-3]
+    raw = build(
+        f"{ts}  [0x7f00]  ERROR  -  Transcoder multi-space header",
+        f"{ts}\t[0x7f00]\tDEBUG\t-\tTranscoding Dune: Part Two for nikos",
+        f"{ts} [0x7f00] TRACE - Transcoding Dune: Part Two for nikos",
+        f"{ts} [0x7f00] ERROR -   leading spaces stripped like LINE_RE",
+        f"{ts} [0x7f00] ERROR - ",
+        f"{ts} [0x7f00] ERROR - [bracket] in message still works",
+        f"!!! 09, 2026 20:58:00.000 [0x7f00] ERROR - non-word month rejected",
+        f"{ts} [bad]bracket] ERROR - stray bracket rejected",
+    )
+    out = extract_relevant_lines(raw, own_markers=["nikos"], now=NOW)
+    messages = [ln.split(" - ", 1)[1] for ln in out["lines"]]
+    assert messages == [
+        "Transcoder multi-space header",
+        "Transcoding Dune: Part Two for nikos",
+        "Transcoding Dune: Part Two for nikos",
+        "leading spaces stripped like LINE_RE",
+        "",
+        "[bracket] in message still works",
+    ]
+
+
+def test_invalid_dates_and_times_do_not_trigger_cutoff_break():
+    raw = build(
+        line(2, "ERROR", "Transcoder earliest valid error"),
+        "Feb 29, 2025 13:45:01.234 [0x7f00] ERROR - Transcoder invalid leap day",
+        "Foo 09, 2025 13:45:01.234 [0x7f00] ERROR - Transcoder invalid month",
+        "Jun 09, 2025 24:00:00.000 [0x7f00] ERROR - Transcoder invalid hour on old date",
+        "Sep 09, 2026 13:60:00.000 [0x7f00] ERROR - Transcoder invalid minute",
+        "Sep 09, 2026 13:45:60.000 [0x7f00] ERROR - Transcoder invalid second",
+        line(1, "ERROR", "Transcoder latest valid error"),
+    )
+    out = extract_relevant_lines(raw, within_minutes=30, now=NOW)
+    assert len(out["lines"]) == 7
+    assert out["scanned"] == 7
+
+
+def test_loud_boring_lines_are_dropped_and_old_boring_still_breaks():
+    raw = build(
+        line(10, "ERROR", "Transcoder error before old boring line"),
+        line(45, "DEBUG", "Statistics: old boring triggers break"),
+        line(2, "ERROR", "Completed: GET /library/metadata/1/thumb"),
+        line(1, "WARN", "Statistics: wrote 9 rows"),
+        line(1, "ERROR", "Transcoder real error"),
+    )
+    out = extract_relevant_lines(raw, within_minutes=30, now=NOW)
+    assert len(out["lines"]) == 1
+    assert "Transcoder real error" in out["lines"][0]
+    assert out["scanned"] == 4
+
+
+def _reference_extract_relevant_lines(
+    raw: str,
+    *,
+    own_markers=(),
+    foreign_markers=(),
+    within_minutes: int = 30,
+    max_lines: int = 60,
+    max_chars: int = 6000,
+    now: datetime | None = None,
+    admin_unfiltered: bool = False,
+) -> dict:
+    """Unoptimized baseline reference matching the original algorithm."""
+    if not raw:
+        return {"lines": [], "scanned": 0, "matched": 0, "truncated": False}
+    reference = now or datetime.now()
+    cutoff = reference - timedelta(minutes=within_minutes)
+    foreign_needles = (
+        _normalize_markers(foreign_markers)
+        if not admin_unfiltered and foreign_markers
+        else ()
+    )
+    own_needles = (
+        _normalize_markers(own_markers)
+        if not admin_unfiltered and own_markers
+        else ()
+    )
+    picked: list[str] = []
+    scanned = 0
+    matched = 0
+    budget = max_chars
+    for ln in reversed(raw.splitlines()):
+        scanned += 1
+        parsed = LINE_RE.match(ln)
+        if not parsed:
+            continue
+        stamp = _parse_timestamp(parsed["ts"])
+        if stamp is not None and stamp < cutoff:
+            break
+        message = parsed["message"]
+        lowered = message.lower()
+        if BORING.search(lowered):
+            continue
+        level = parsed["level"]
+        is_loud = level in LOUD
+        if not is_loud and not INTERESTING.search(lowered):
+            continue
+        if foreign_needles and any(m in lowered for m in foreign_needles):
+            continue
+        if not is_loud and own_needles and not any(m in lowered for m in own_needles):
+            continue
+        matched += 1
+        cleaned = _redact_secrets_only(message) if admin_unfiltered else redact(message)
+        entry = f"{parsed['ts']} {level} - {cleaned}"
+        if len(entry) > 400:
+            entry = entry[:400] + "…"
+        if len(entry) + 1 > budget or len(picked) >= max_lines:
+            break
+        budget -= len(entry) + 1
+        picked.append(entry)
+    picked.reverse()
+    return {
+        "lines": picked,
+        "scanned": scanned,
+        "matched": matched,
+        "truncated": matched > len(picked),
+    }
+
+
+@pytest.mark.parametrize("early_exit", [True, False])
+@pytest.mark.parametrize("admin_unfiltered", [False, True])
+def test_optimized_scan_matches_reference_parity(early_exit: bool, admin_unfiltered: bool):
+    entries = []
+    if early_exit:
+        for i in range(400):
+            entries.append(line(45 + (i % 30), "DEBUG", f"Request: /status/sessions {i}"))
+    for i in range(600):
+        minutes_ago = i % 29
+        if i % 90 == 0:
+            entries.append(
+                line(minutes_ago, "DEBUG", f"Transcoding Dune: Part Two for nikos from 10.0.0.{i % 250}")
+            )
+        elif i % 90 == 30:
+            entries.append(
+                line(minutes_ago, "ERROR", f"Playback failed for maria watching SecretShow {i}")
+            )
+        elif i % 90 == 60:
+            entries.append(
+                line(minutes_ago, "WARNING", f"Hardware transcoder throttled X-Plex-Token=SECRET{i}")
+            )
+        elif i % 5 == 0:
+            entries.append(
+                line(minutes_ago, "DEBUG", f"Completed: GET /library/metadata/{i}/thumb")
+            )
+        else:
+            entries.append(
+                line(minutes_ago, "DEBUG", f"Auth: authenticated user 1 as nikos session {i}")
+            )
+    raw = "\r\n".join(entries) + "\r\n"
+    kwargs = dict(
+        own_markers=["nikos", "Dune: Part Two"],
+        foreign_markers=["maria", "other_user"],
+        within_minutes=30,
+        now=NOW + timedelta(microseconds=500),
+        admin_unfiltered=admin_unfiltered,
+    )
+    assert extract_relevant_lines(raw, **kwargs) == _reference_extract_relevant_lines(raw, **kwargs)
+
 
 
